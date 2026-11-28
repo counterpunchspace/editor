@@ -2755,9 +2755,9 @@ export class CloudPlugin extends FilesystemPlugin {
         const idToName = new Map(
             catalog.map((entry) => [entry.glyphId, entry.name])
         );
-        const previousWorkingIds = [
-            ...(bridge.listSparseWorkingGlyphIds?.() ?? [])
-        ];
+        const previousWorkingIds = (
+            bridge.listSparseWorkingGlyphIds?.() ?? []
+        ).filter((glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId)));
         const rememberWorkingIds = (workingIds: string[]): boolean => {
             if (!isCurrent()) {
                 return false;

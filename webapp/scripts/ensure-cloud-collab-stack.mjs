@@ -505,7 +505,9 @@ export function localCloudEnv() {
         CLOUD_AUTHORIZE_SERVICE_TOKEN: 'e2e-p0-authorize',
         CLOUD_ATTEST_SERVICE_TOKEN: 'e2e-p0-attest',
         VALIDATOR_SHARED_TOKEN: 'e2e-p0-validator',
-        COMPACTOR_SHARED_TOKEN: 'e2e-p0-compactor'
+        COMPACTOR_SHARED_TOKEN: 'e2e-p0-compactor',
+        WRANGLER_SEND_METRICS: 'false',
+        NO_UPDATE_NOTIFIER: '1'
     };
 }
 

@@ -5475,4 +5475,62 @@ describe('CloudPlugin Phase B hardening', () => {
             fetchRoomTokenSpy.mockRestore();
         }
     });
+
+    test('_hydrateOverviewGlyphs (ui planner) skips emptied glyph still present in previousWorkingIds', async () => {
+        const plugin = new CloudPlugin();
+        Object.defineProperty(plugin, '_websiteBaseUrl', {
+            get: () => 'https://site.test'
+        });
+        plugin._activeAssetId = 'asset-1';
+        const fetchRoomTokenSpy = jest
+            .spyOn(plugin, '_fetchRoomToken')
+            .mockResolvedValue({
+                token: 'tok',
+                roomUrl: 'wss://rooms.example/room/asset-1'
+            });
+        const fontJson = {
+            glyphOrder: ['a'],
+            glyphs: [{ id: 'id-a', name: 'a', layers: [] }],
+            format_specific: {
+                'com.counterpunch.cloud': {
+                    glyphCatalog: {
+                        'id-a': { glyphId: 'id-a', name: 'a', deleted: false },
+                        'id-del': {
+                            glyphId: 'id-del',
+                            name: 'deletedGlyph',
+                            deleted: false
+                        }
+                    },
+                    codepointIndex: {}
+                }
+            }
+        };
+        const prevBridge = window.patchSyncEngine;
+        window.patchSyncEngine = {
+            refreshOwnedCatalogFromYDoc: jest.fn(),
+            getFontJsonSnapshot: () => fontJson,
+            listSparseWorkingGlyphIds: () => ['id-a', 'id-del'],
+            listLiveGlyphDocumentIds: () => ['glyph:id-a'],
+            hasSparseWorkingSet: () => true,
+            isDeletedGlyphDocument: () => false,
+            isEmptyGlyphDocument: (docId) => docId === 'glyph:id-del',
+            depsDoc: { getMap: () => new Map() },
+            replaceSparseWorkingGlyphIds: jest.fn(),
+            beginDeferredAfterSync: jest.fn(),
+            endDeferredAfterSync: jest.fn()
+        };
+        plugin._currentFontJson = () => fontJson;
+        try {
+            await plugin._hydrateOverviewGlyphs({
+                glyphNames: ['a'],
+                purpose: 'ui'
+            });
+            // id-del is emptied and must not be fetched even though it is still
+            // in previousWorkingIds and the not-yet-tombstoned catalog.
+            expect(fetchRoomTokenSpy).not.toHaveBeenCalled();
+        } finally {
+            window.patchSyncEngine = prevBridge;
+            fetchRoomTokenSpy.mockRestore();
+        }
+    });
 });

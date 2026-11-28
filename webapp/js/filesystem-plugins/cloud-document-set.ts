@@ -228,6 +228,9 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
                     }
                 ])
             )
+    ).filter(
+        (glyphId) =>
+            session.isDeletedGlyphDocument?.(glyphDocumentId(glyphId)) !== true
     );
     const glyphBytes = new Map<string, Uint8Array>();
     const loadedIds = new Set(session.loadedGlyphIds());
@@ -241,7 +244,11 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     ];
     const residency = applySparseResidencyBudget({
         requiredIds,
-        extraIds: options.previousWorkingIds ?? []
+        extraIds: (options.previousWorkingIds ?? []).filter(
+            (glyphId) =>
+                session.isDeletedGlyphDocument?.(glyphDocumentId(glyphId)) !==
+                true
+        )
     });
     const previousWorkingIds = residency.keepExtraIds;
     const previewOnly = residency.previewOnly;
