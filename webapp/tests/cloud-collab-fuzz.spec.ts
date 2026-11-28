@@ -2041,13 +2041,38 @@ test.describe('cloud collaboration fuzz', () => {
                     [...counts].filter(([, n]) => n >= 2).map(([g]) => g)
                 );
             };
+            const drawingSetChangedGlyphs = (item: HistoryItem) => {
+                const glyphs = new Set<string>();
+                for (const key of item.changed) {
+                    if (!key.startsWith('props:')) continue;
+                    const beforeLayers = item.before[key]
+                        ? Object.keys(
+                              JSON.parse(item.before[key])?.layers ?? {}
+                          )
+                              .sort()
+                              .join('\0')
+                        : '';
+                    const afterLayers = item.after[key]
+                        ? Object.keys(JSON.parse(item.after[key])?.layers ?? {})
+                              .sort()
+                              .join('\0')
+                        : '';
+                    if (beforeLayers !== afterLayers) {
+                        glyphs.add(key.slice('props:'.length));
+                    }
+                }
+                return glyphs;
+            };
             // Clean: since the edit, only its own undo and redo changed its
             // data. An edit that changed a glyph's drawings together is not
             // clean once another change touched a different drawing of that
-            // glyph (a collaborator added or removed one): the editor then
-            // refuses its undo, which would leave the drawings incompatible.
+            // glyph (a collaborator added or removed one), and symmetrically a
+            // drawing-set edit is not clean once another change edited drawings
+            // of that glyph: the editor then refuses its undo to keep drawings
+            // compatible.
             const isClean = (item: HistoryItem) => {
                 const structural = structurallyEditedGlyphs(item);
+                const drawingSet = drawingSetChangedGlyphs(item);
                 return changeLog.every(
                     (change) =>
                         change.step <= item.step ||
@@ -2059,7 +2084,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 (key) =>
                                     !item.changed.includes(key) &&
                                     !key.includes(':') &&
-                                    structural.has(key.split('/')[0])
+                                    key.includes('/') &&
+                                    (structural.has(key.split('/')[0]) ||
+                                        drawingSet.has(key.split('/')[0]))
                             ))
                 );
             };

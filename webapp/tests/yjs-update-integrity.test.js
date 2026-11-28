@@ -317,3 +317,41 @@ describe('broken records by document id', () => {
         clearBrokenDocumentScope(other);
     });
 });
+
+describe('assertCompleteGlyphState', () => {
+    const { assertCompleteGlyphState } = require('../js/yjs-update-integrity');
+
+    test('accepts a complete deleted glyph state while still refusing a clock-0 partial delta', () => {
+        for (const gc of [false, true]) {
+            const deleted = new Y.Doc({ gc });
+            deleted.clientID = 101;
+            deleted.transact(() => {
+                deleted.getMap('glyph').set('name', 'fuzz.g251436');
+                deleted.getMap('glyph').set('width', 500);
+            });
+            deleted.transact(() => {
+                const glyphMap = deleted.getMap('glyph');
+                for (const key of [...glyphMap.keys()]) {
+                    glyphMap.delete(key);
+                }
+            });
+            const completeDeletedState = Y.encodeStateAsUpdate(deleted);
+            expect(() =>
+                assertCompleteGlyphState(
+                    completeDeletedState,
+                    'glyph:e495fb0d-e8f7-41b3-9015-c3e88bce41e4'
+                )
+            ).not.toThrow();
+        }
+
+        // A clock-0 partial delta that never created `name` must still be refused.
+        const partial = docWithClient(202);
+        partial.getMap('glyph').set('width', 600);
+        expect(() =>
+            assertCompleteGlyphState(
+                Y.encodeStateAsUpdate(partial),
+                'glyph:e495fb0d-e8f7-41b3-9015-c3e88bce41e4'
+            )
+        ).toThrow(ClockGapError);
+    });
+});

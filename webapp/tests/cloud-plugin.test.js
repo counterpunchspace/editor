@@ -5326,4 +5326,51 @@ describe('CloudPlugin Phase B hardening', () => {
 
         expect(plugin._liveGlyphCount()).toBe(2);
     });
+
+    test('linked-window delete with stale catalog name still tombstones by context.documentId', () => {
+        const glyphId = 'e495fb0d-e8f7-41b3-9015-c3e88bce41e4';
+        const fontJson = {
+            glyphOrder: ['a'],
+            glyphs: [{ id: 'id-a', name: 'a' }],
+            format_specific: {
+                'com.counterpunch.cloud': {
+                    glyphCatalog: {
+                        'id-a': { glyphId: 'id-a', name: 'a', deleted: false },
+                        [glyphId]: {
+                            glyphId,
+                            name: 'fuzz.g642574',
+                            deleted: false
+                        }
+                    },
+                    codepointIndex: {}
+                }
+            }
+        };
+        const syncCloudOwnedProjection = jest.fn();
+        window.patchSyncEngine = {
+            syncCloudOwnedProjection
+        };
+        const plugin = new CloudPlugin();
+        plugin._currentFontJson = () => fontJson;
+        plugin._refreshAssetLimitsAfterCatalogChange = jest.fn();
+
+        plugin._syncCatalogFromCommittedChange(
+            [
+                {
+                    op: 'remove',
+                    path: 'glyphs.fuzz.g251436:',
+                    historyAction: 'change'
+                }
+            ],
+            {
+                origin: 'remote',
+                fromLinkedWindow: true,
+                documentId: `glyph:${glyphId}`
+            }
+        );
+
+        expect(syncCloudOwnedProjection).toHaveBeenCalledTimes(1);
+        const synced = syncCloudOwnedProjection.mock.calls[0][0];
+        expect(synced.glyphCatalog[glyphId]?.deleted).toBe(true);
+    });
 });

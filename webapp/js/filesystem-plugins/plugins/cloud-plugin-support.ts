@@ -88,10 +88,14 @@ export function committedEntryAsApplied<T extends ChangeLogEntry>(entry: T): T {
 
 export function deletedGlyphIdsFromCommittedEntries(
     entries: Array<{ op?: string; path?: string | Array<string | number> }>,
-    fontJson: Record<string, unknown>
+    fontJson: Record<string, unknown>,
+    documentId?: string
 ): string[] {
     const owned = catalogFromCoreJson(fontJson);
     const ids = new Set<string>();
+    const contextGlyphId = documentId
+        ? glyphIdFromDocumentId(documentId)
+        : null;
     for (const entry of entries) {
         if (entry.op !== 'remove') {
             continue;
@@ -108,7 +112,10 @@ export function deletedGlyphIdsFromCommittedEntries(
             (glyph) => String(glyph.name || '') === name
         );
         const glyphId =
-            fromCatalog || (fromBody ? String(fromBody.id || '') : '') || name;
+            fromCatalog ||
+            (fromBody ? String(fromBody.id || '') : '') ||
+            contextGlyphId ||
+            name;
         if (glyphId) {
             ids.add(glyphId);
         }

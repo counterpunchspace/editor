@@ -14464,4 +14464,182 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             bridge.destroy();
         }
     });
+
+    test('canvas undo refuses to jump over a newer active feature-surface edit on an overlapping path (Seed 3001 step 269)', () => {
+        const fontJson = {
+            axes: [],
+            masters: [{ id: 'M1', name: 'Regular', location: {} }],
+            features: {
+                classes: {},
+                prefixes: {},
+                features: [['ss01', { code: 'sub a by b;' }]]
+            },
+            glyphs: []
+        };
+        const bridge = new ChangeBridge('win-multisurface');
+        try {
+            bridge.initFromJson(fontJson);
+
+            // Step 1: whole-features edit (canvas surface affinity, no historyTargetKey)
+            const prevFeatures = JSON.parse(JSON.stringify(fontJson.features));
+            const nextFeatures = {
+                ...prevFeatures,
+                features: [
+                    ...prevFeatures.features,
+                    ['ss02', { code: 'sub o by odieresis;' }]
+                ]
+            };
+            fontJson.features = nextFeatures;
+            bridge.beginTransaction('Edit features', null, {
+                compileChangeSource: 'feature-code',
+                compileEditType: 'feature'
+            });
+            bridge.recordChange([], 'features', prevFeatures, nextFeatures);
+            bridge.endTransaction();
+
+            // Step 2: feature-surface edit to ss01 code (historyTargetKey = 'feature:ss01:1')
+            bridge.beginTransaction(
+                'Edit feature code',
+                { type: 'feature', key: 'feature:ss01:1', label: 'ss01' },
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature'
+                }
+            );
+            fontJson.features.features[0][1].code = 'sub a by c;';
+            bridge.applySyntheticChangeSet(
+                'Edit feature code',
+                [
+                    {
+                        op: 'set',
+                        path: ['features', 'features', 0, 1, 'code'],
+                        oldValue: 'sub a by b;',
+                        newValue: 'sub a by c;'
+                    }
+                ],
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature'
+                }
+            );
+            bridge.endTransaction();
+
+            // Canvas-surface undo must NOT jump over Step 2 and clobber ss01's code
+            const warn = jest
+                .spyOn(console, 'warn')
+                .mockImplementation(() => {});
+            const undone = bridge.undo(undefined, null, null, 'canvas');
+            warn.mockRestore();
+            expect(undone).toBeNull();
+            expect(fontJson.features.features[0][1].code).toBe('sub a by c;');
+            expect(fontJson.features.features).toHaveLength(2);
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('undo of removing a drawing is refused after a collaborator edits another drawing of the same glyph (Seed 3002 step 119)', () => {
+        const makeFont = () => ({
+            axes: [
+                {
+                    name: 'Weight',
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [{ id: 'M1', name: 'Regular', location: { wght: 400 } }],
+            glyphs: [
+                {
+                    name: 'p',
+                    codepoints: [112],
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 0, y: 0, nodetype: 'Line' },
+                                        { x: 100, y: 0, nodetype: 'Line' },
+                                        { x: 100, y: 100, nodetype: 'Line' },
+                                        { x: 0, y: 100, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            id: 'free-1',
+                            master: { type: 'FreeFloating' },
+                            location: { wght: 500 },
+                            width: 500,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 0, y: 0, nodetype: 'Line' },
+                                        { x: 100, y: 0, nodetype: 'Line' },
+                                        { x: 100, y: 100, nodetype: 'Line' },
+                                        { x: 0, y: 100, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        const bridgeA = new ChangeBridge('win-drawset-a');
+        const bridgeB = new ChangeBridge('win-drawset-b');
+        try {
+            const jsonA = makeFont();
+            const jsonB = makeFont();
+            bridgeA.initFromJson(jsonA);
+            bridgeB.setFontJson(jsonB);
+            bridgeB.applyDocumentSetState(bridgeA.encodeDocumentSet());
+
+            const relay = (from, to) => {
+                from.onLocalUpdate((update, msg, entries, documentId) => {
+                    to.applyRemoteUpdate(
+                        update,
+                        entries,
+                        msg ? [msg] : undefined,
+                        documentId,
+                        { captureInUndo: false, fromCollaborator: true }
+                    );
+                });
+            };
+            relay(bridgeA, bridgeB);
+            relay(bridgeB, bridgeA);
+
+            // A removes free-1
+            const removed = jsonA.glyphs[0].layers.splice(1, 1)[0];
+            bridgeA.recordRemove(['glyphs', 'p', 'layers', 'free-1'], removed);
+            expect(jsonA.glyphs[0].layers).toHaveLength(1);
+
+            // Collaborator B removes a node from M1
+            const removedNode =
+                jsonB.glyphs[0].layers[0].shapes[0].nodes.splice(3, 1)[0];
+            bridgeB.recordRemove(
+                ['glyphs', 'p', 'layers', 'M1', 'shapes', 0, 'nodes', 3],
+                removedNode
+            );
+
+            // A's undo of removing free-1 must be refused (would resurrect 4-node free-1 alongside 3-node M1)
+            const warn = jest
+                .spyOn(console, 'warn')
+                .mockImplementation(() => {});
+            const undone = bridgeA.undo('p');
+            warn.mockRestore();
+            expect(undone).toBeNull();
+            expect(jsonA.glyphs[0].layers).toHaveLength(1);
+        } finally {
+            bridgeA.destroy();
+            bridgeB.destroy();
+        }
+    });
 });

@@ -3100,7 +3100,8 @@ export class CloudPlugin extends FilesystemPlugin {
         );
         const deletedGlyphIds = deletedGlyphIdsFromCommittedEntries(
             entries,
-            fontJson
+            fontJson,
+            context.documentId
         );
         const depsGlyphs = new Set(depsGlyphNamesFromCommittedEntries(entries));
         if (!catalogDirty && depsGlyphs.size === 0) {

@@ -54,6 +54,7 @@ import {
     type UndoSurfaceAffinity,
     type WorkerReplayTarget,
     type GlyphRename,
+    buildHistoryStackItems,
     createLogEntry,
     deriveGlyphName,
     deriveDrawingId,
@@ -10523,6 +10524,17 @@ export class PatchSyncEngine {
             });
             return null;
         }
+        if (
+            this._historyItemOverlapsLaterActiveOwnItem(
+                historyItem,
+                historyAction
+            )
+        ) {
+            console.warn(
+                `Skipping ${historyAction}: a newer active edit on another surface overlaps history item ${historyItem.id}`
+            );
+            return null;
+        }
         if (!this._canReplayHistoryItem(historyItem, historyAction)) {
             console.warn(
                 `Skipping ${historyAction}: history item ${historyItem.id} has no replayable values`
@@ -16137,14 +16149,85 @@ export class PatchSyncEngine {
                 .filter(historyEntryChangesInterpolationStructure)
                 .map((entry) => historyPathSegments(String(entry.path))[1])
         );
-        return (
+        if (
             structurallyChangedGlyphs.size > 0 &&
             this._collaboratorDrawingSetTouches.some(
                 (touch) =>
                     touch.seq > item.transitionSeq &&
                     structurallyChangedGlyphs.has(touch.glyphName)
             )
+        ) {
+            return true;
+        }
+        // Symmetric guard: if this item added or removed a drawing of a glyph
+        // (e.g. a free or variation drawing) and a collaborator later edited
+        // drawings of that same glyph, replaying the drawing-set change would
+        // resurrect a stale pre-edit topology and break interpolation.
+        const drawingSetChangedGlyphs = new Set(
+            item.entries
+                .map((entry) => drawingSetChangeGlyphName(String(entry.path)))
+                .filter((name): name is string => Boolean(name))
         );
+        if (drawingSetChangedGlyphs.size > 0) {
+            return this._collaboratorTouches.some((touch) => {
+                if (touch.seq <= item.transitionSeq) {
+                    return false;
+                }
+                const segs = historyPathSegments(touch.path);
+                return (
+                    segs.length >= 3 &&
+                    segs[0] === 'glyphs' &&
+                    segs[2] === 'layers' &&
+                    drawingSetChangedGlyphs.has(segs[1])
+                );
+            });
+        }
+        return false;
+    }
+
+    /**
+     * Multi-surface undo/redo may skip disjoint edits on other surfaces, but
+     * must never jump over a newer active own edit whose touched paths overlap
+     * `item` (e.g. a `'feature'`-surface edit to `features.features.0.1.code`
+     * sitting above a `'canvas'`-surface whole-`features` edit).
+     */
+    private _historyItemOverlapsLaterActiveOwnItem(
+        item: HistoryStackItem,
+        direction: 'undo' | 'redo'
+    ): boolean {
+        const paths = item.entries
+            .map((entry) => String(entry.path || ''))
+            .filter(Boolean);
+        if (!paths.length) {
+            return false;
+        }
+        const stack = buildHistoryStackItems(this._changeLog);
+        for (const other of stack) {
+            if (other.id === item.id || !other.isActive) {
+                continue;
+            }
+            // On undo, any active edit applied/redone after `item` sits above
+            // it. On redo, only a *new* edit created after `item` was undone
+            // conflicts — an earlier item just redone in LIFO order does not.
+            const isLater =
+                direction === 'undo'
+                    ? other.transitionSeq > item.transitionSeq
+                    : other.createdSeq > item.transitionSeq;
+            if (!isLater) {
+                continue;
+            }
+            const otherPaths = other.entries
+                .map((entry) => String(entry.path || ''))
+                .filter(Boolean);
+            if (
+                otherPaths.some((otherPath) =>
+                    paths.some((path) => historyPathsOverlap(path, otherPath))
+                )
+            ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private _canReplayHistoryItem(

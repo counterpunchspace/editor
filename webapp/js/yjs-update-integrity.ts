@@ -368,8 +368,16 @@ export function assertCompleteGlyphState(
         assertUpdateIntegrates(probe, update, documentId);
         Y.applyUpdate(probe, update);
         assertNoPendingState(probe, documentId);
-        const name = probe.getMap('glyph').get('name');
-        if (typeof name !== 'string' || !name) {
+        const glyphMap = probe.getMap('glyph');
+        const name = glyphMap.get('name');
+        const nameHistoryItem = (
+            glyphMap as unknown as {
+                _map?: Map<string, { deleted?: boolean }>;
+            }
+        )._map?.get('name');
+        const isCompleteDeletedGlyph =
+            glyphMap.size === 0 && nameHistoryItem?.deleted === true;
+        if ((typeof name !== 'string' || !name) && !isCompleteDeletedGlyph) {
             const [client = 0] = Y.decodeStateVector(
                 Y.encodeStateVectorFromUpdate(update)
             ).keys();
