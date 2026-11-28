@@ -3843,22 +3843,25 @@ export function applyWorkerGeneratedYjsUpdate(
             documentUpdates?: Array<{
                 documentId: string;
                 update: Uint8Array;
-            }>
+            }>,
+            postApplyOperations?: TransactionBufferedOperation[]
         ) => unknown;
     },
     update: Uint8Array,
     operations: TransactionBufferedOperation[],
     label: string | null,
-    documentUpdates?: Array<{ documentId: string; update: Uint8Array }>
+    documentUpdates?: Array<{ documentId: string; update: Uint8Array }>,
+    postApplyOperations?: TransactionBufferedOperation[]
 ): unknown {
     assertModelMutationAllowed();
-    if (documentUpdates?.length) {
+    if (documentUpdates?.length || postApplyOperations?.length) {
         return bridge.applyLocalGeneratedYjsUpdate(
             update,
             operations,
             label,
             null,
-            documentUpdates
+            documentUpdates?.length ? documentUpdates : undefined,
+            postApplyOperations?.length ? postApplyOperations : undefined
         );
     }
     return bridge.applyLocalGeneratedYjsUpdate(update, operations, label);
@@ -13417,7 +13420,8 @@ export class Station extends ArrayElementBase {
                       documentUpdates?: Array<{
                           documentId: string;
                           update: Uint8Array;
-                      }>
+                      }>,
+                      postApplyOperations?: TransactionBufferedOperation[]
                   ) => unknown;
               })
             | null;
@@ -16300,7 +16304,8 @@ export class Font extends ModelBase {
                       documentUpdates?: Array<{
                           documentId: string;
                           update: Uint8Array;
-                      }>
+                      }>,
+                      postApplyOperations?: TransactionBufferedOperation[]
                   ) => unknown;
               })
             | null;
@@ -16394,6 +16399,32 @@ export class Font extends ModelBase {
                     }
                 }
 
+                // Remove promoted free drawings inside the same atomic update
+                // and Font-scoped history item as the station addition so a
+                // single Undo restores the free drawing alongside removing the
+                // station instead of splitting across Canvas and Font stacks.
+                const freeDrawingRemoveOperations: TransactionBufferedOperation[] =
+                    [];
+                for (const { glyphName, freeDrawingId } of freeDrawings) {
+                    const glyphData = this._data.glyphs?.find(
+                        (candidate: Unsafe) => candidate?.name === glyphName
+                    );
+                    const removedDrawing = glyphData?.layers?.find(
+                        (candidate: Unsafe) => candidate?.id === freeDrawingId
+                    );
+                    if (!removedDrawing) {
+                        continue;
+                    }
+                    freeDrawingRemoveOperations.push({
+                        op: 'remove',
+                        path: ['glyphs', glyphName, 'layers', freeDrawingId],
+                        oldValue: cloneForHistory(removedDrawing),
+                        newValue: undefined,
+                        compileChangeSource: 'station-topology',
+                        compileEditType: 'station-topology'
+                    });
+                }
+
                 applied = true;
                 applyWorkerGeneratedYjsUpdate(
                     bridge,
@@ -16406,24 +16437,22 @@ export class Font extends ModelBase {
                         })
                     ),
                     'Add station',
-                    documentUpdates?.length ? documentUpdates : undefined
+                    documentUpdates?.length ? documentUpdates : undefined,
+                    freeDrawingRemoveOperations.length
+                        ? freeDrawingRemoveOperations
+                        : undefined
                 );
-                if (freeDrawings.length) {
-                    withBridgeTransaction(
-                        'Add station',
-                        'station-topology',
-                        'station-topology',
-                        () => {
-                            for (const {
-                                glyphName,
+                if (freeDrawingRemoveOperations.length) {
+                    withSuppressedModelRecording(() => {
+                        for (const {
+                            glyphName,
+                            freeDrawingId
+                        } of freeDrawings) {
+                            this.findGlyph(glyphName)?.removeDrawingById(
                                 freeDrawingId
-                            } of freeDrawings) {
-                                this.findGlyph(glyphName)?.removeDrawingById(
-                                    freeDrawingId
-                                );
-                            }
+                            );
                         }
-                    );
+                    });
                 }
             } catch (error) {
                 if (
@@ -16501,7 +16530,8 @@ export class Font extends ModelBase {
                       documentUpdates?: Array<{
                           documentId: string;
                           update: Uint8Array;
-                      }>
+                      }>,
+                      postApplyOperations?: TransactionBufferedOperation[]
                   ) => unknown;
               })
             | null;
@@ -16578,7 +16608,8 @@ export class Font extends ModelBase {
                       documentUpdates?: Array<{
                           documentId: string;
                           update: Uint8Array;
-                      }>
+                      }>,
+                      postApplyOperations?: TransactionBufferedOperation[]
                   ) => unknown;
               })
             | null;

@@ -30,6 +30,43 @@ export const cloudPluginCatchUpMethods = {
             typeof context.documentId === 'string' &&
             layoutDocumentKind(context.documentId) === 'catalog';
         if (
+            typeof context.documentId === 'string' &&
+            context.documentId.startsWith('glyph:')
+        ) {
+            if (
+                this._liveSession?.hasSyncedLiveDocument?.(context.documentId)
+            ) {
+                const bridge = this._activeAssetSizeBridge;
+                const glyphId = glyphIdFromDocumentId(context.documentId);
+                if (bridge && glyphId) {
+                    const token = (
+                        bridge.listGlyphRevisionTokens?.() ?? []
+                    ).find(
+                        (entry) => entry?.glyphId === glyphId && entry.revision
+                    );
+                    if (token?.revision) {
+                        const docRevision = bridge
+                            .getDocumentInstance?.(context.documentId)
+                            ?.getMap?.('__sync__')
+                            ?.get?.('revision');
+                        if (
+                            bridge.glyphHasCatchUpRevision?.(
+                                context.documentId,
+                                token.revision
+                            ) === true ||
+                            docRevision === token.revision
+                        ) {
+                            bridge.noteGlyphRevisionFetched?.(
+                                glyphId,
+                                token.revision
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (
             context.documentId &&
             context.documentId !== FONT_CORE_DOCUMENT_ID &&
             context.documentId !== FONT_DEPS_DOCUMENT_ID &&
@@ -261,11 +298,21 @@ export const cloudPluginCatchUpMethods = {
                 if (
                     this._liveSession.hasSyncedLiveDocument?.(target.documentId)
                 ) {
-                    // The socket delivers every update of this glyph.
-                    bridge.noteGlyphRevisionFetched?.(
-                        target.documentId.slice('glyph:'.length),
-                        target.expectedRevision
-                    );
+                    // Only clear the awaited revision once the glyph shard
+                    // actually holds it; font-core's revision stamp can arrive
+                    // ahead of the glyph socket's frame.
+                    if (
+                        !target.expectedRevision ||
+                        bridge.glyphHasCatchUpRevision?.(
+                            target.documentId,
+                            target.expectedRevision
+                        ) === true
+                    ) {
+                        bridge.noteGlyphRevisionFetched?.(
+                            target.documentId.slice('glyph:'.length),
+                            target.expectedRevision
+                        );
+                    }
                     return skip(target, 'live socket');
                 }
                 // A loaded glyph with no revision stamp has not changed since

@@ -2613,4 +2613,179 @@ describe('CloudLiveSession', () => {
         session.disconnect();
         await expect(waiting).rejects.toThrow('cloud session disconnected');
     });
+
+    test('disconnect closes the WAL', async () => {
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip'
+        });
+        const closeSpy = jest.spyOn(session._wal, 'close');
+        session.disconnect();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test('glyph edit made while socket is in _connectingAdapters hands off to HTTP if glyph is dropped', async () => {
+        const prevIdb = global.indexedDB;
+        global.indexedDB = createIndexedDbMock();
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip'
+        });
+        try {
+            await session.syncLiveDocumentIds([]);
+            global.fetch = jest.fn(async (_url, opts) => durableLiveAck(opts));
+
+            // Hold connectWithCredentials open while an edit is persisted and the
+            // glyph is dropped from _desiredDocumentIds.
+            let releaseConnect;
+            const {
+                CloudAdapter: MockCloudAdapter
+            } = require('../js/cloud-adapter');
+            MockCloudAdapter.mockImplementationOnce((options = {}) => ({
+                documentId: options.documentId,
+                status: 'connecting',
+                connectWithCredentials: jest.fn(
+                    () =>
+                        new Promise((resolve) => {
+                            releaseConnect = resolve;
+                        })
+                ),
+                disconnect: jest.fn(),
+                getAccessSnapshot: jest.fn(() => ({ status: 'disconnected' }))
+            }));
+
+            session._desiredDocumentIds.add('glyph:race');
+            const connectPromise = session._connectDocument('glyph:race');
+            await session.persistOutgoingUpdate(
+                new Uint8Array([1, 2, 3]),
+                testEnvelope(),
+                'glyph:race'
+            );
+            session._desiredDocumentIds.delete('glyph:race');
+            releaseConnect();
+            await connectPromise;
+            await session.flushPendingHttpPublishes();
+
+            expect(global.fetch).toHaveBeenCalledTimes(1);
+            expect(session.pendingSyncCount).toBe(0);
+        } finally {
+            session.disconnect();
+            global.indexedDB = prevIdb;
+        }
+    });
+
+    test('font-deps failed connect schedules a retry and resumeAfterSignIn reconnects missing deps', async () => {
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip'
+        });
+        await session.syncLiveDocumentIds([]);
+        session._adapters.delete('font-deps');
+        const prevPrefix = glyphConnectControl.prefix;
+        glyphConnectControl.prefix = 'font-deps';
+        glyphConnectControl.failuresRemaining = 1;
+        try {
+            await session._connectDocument('font-deps');
+            expect(session._connectRetryTimers.has('font-deps')).toBe(true);
+        } finally {
+            glyphConnectControl.prefix = prevPrefix;
+            glyphConnectControl.failuresRemaining = 0;
+        }
+
+        // Clear retry timer and verify resumeAfterSignIn reconnects font-deps.
+        session._clearConnectRetry('font-deps');
+        const resumeConnect = jest
+            .spyOn(session, '_connectDocument')
+            .mockResolvedValue(undefined);
+        session.resumeAfterSignIn();
+        expect(resumeConnect).toHaveBeenCalledWith('font-deps', {
+            loadRoomState: false
+        });
+        session.disconnect();
+    });
+
+    test('HTTP publish stops retrying when 403 refresh fails with access revoked', async () => {
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip',
+            refreshCredentials: async () => {
+                throw new Error(
+                    'room-token request failed: 403 {"error":"Forbidden"}'
+                );
+            }
+        });
+        await session.syncLiveDocumentIds([]);
+        global.fetch = jest.fn(async () => ({
+            ok: false,
+            status: 403,
+            text: async () => 'forbidden'
+        }));
+
+        await session._enqueueDependentPublish(
+            'glyph:revoked',
+            new Uint8Array([4, 5]),
+            testEnvelope('tx-revoked')
+        );
+        await new Promise((r) => setTimeout(r, 20));
+        const outbox = session._httpOutboxes.get('glyph:revoked');
+        expect(outbox?.retryTimer).toBeNull();
+        expect(session._accessRevoked).toBe(true);
+        session.disconnect();
+    });
+
+    test('_drainGlyphSocketBeforeClose settles when adapter prunes outbound queue after WAL ack', async () => {
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip'
+        });
+        session._glyphSocketDrainMs = 10_000;
+        session._wal._loaded = true;
+        await session.syncLiveDocumentIds(['glyph:drain']);
+        const adapter = session._adapters.get('glyph:drain');
+        const envelope = testEnvelope();
+        await session
+            .persistOutgoingUpdate(new Uint8Array([9]), envelope, 'glyph:drain')
+            .catch(() => {});
+        const txId =
+            session._wal.recordsFor('glyph:drain')[0].clientTransactionId;
+        let pendingPackets = [{ clientTransactionId: txId }];
+        adapter.unacknowledgedOutboundPackets = () => pendingPackets;
+        adapter.isTransportSynced = () => true;
+
+        // Switching away starts draining.
+        const syncPromise = session.syncLiveDocumentIds([]);
+        await syncPromise;
+        expect(session._adapters.has('glyph:drain')).toBe(true);
+
+        // Simulate CloudAdapter._commitDurableTransactionDrop: WAL acks first,
+        // then pendingPackets is pruned on the next microtask.
+        await session._wal
+            .acknowledgeMany('asset-1', 'glyph:drain', [txId])
+            .catch(() => {});
+        pendingPackets = [];
+        await new Promise((r) => setTimeout(r, 25));
+
+        expect(session._adapters.has('glyph:drain')).toBe(false);
+        session.disconnect();
+    });
 });

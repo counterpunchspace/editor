@@ -297,6 +297,7 @@ export class CloudPlugin extends FilesystemPlugin {
     private _eligibility: CloudEligibility | null = null;
     private _assetLimits: CloudAssetLimits | null = null;
     private _assetLimitsEpoch = 0;
+    private _catalogSyncEpoch = 0;
     private _catalogGlyphCountTarget: { assetId: string } | null = null;
     private _catalogGlyphCountDrain: Promise<void> | null = null;
     private _glyphOrphanState: {
@@ -3625,7 +3626,27 @@ export class CloudPlugin extends FilesystemPlugin {
     /** First retry delay of a failed glyph orphan post; doubles after. */
     _glyphOrphanRetryDelayMs = 500;
 
+    private _isAssetStillActiveForCatalogSync(assetId: string): boolean {
+        const currentAssetId = this.getCurrentAssetIdForSharing();
+        if (currentAssetId !== null) {
+            return currentAssetId === assetId;
+        }
+        if (this._activeAssetId !== null) {
+            return this._activeAssetId === assetId;
+        }
+        // Switched to a non-cloud font (Memory/Disk): never report its glyphs
+        // against a previously open cloud asset.
+        if (window.fontManager?.currentFont) {
+            return false;
+        }
+        return true;
+    }
+
     private async _syncGlyphOrphans(assetId: string): Promise<void> {
+        if (!this._isAssetStillActiveForCatalogSync(assetId)) {
+            return;
+        }
+        const syncEpoch = this._catalogSyncEpoch;
         let state = this._glyphOrphanState;
         if (!state || state.assetId !== assetId) {
             state = {
@@ -3689,7 +3710,11 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             }
         );
-        if (ok) {
+        if (
+            ok &&
+            this._catalogSyncEpoch === syncEpoch &&
+            this._glyphOrphanState === state
+        ) {
             if (body.live) {
                 state.reconciled = true;
             }
@@ -3729,18 +3754,35 @@ export class CloudPlugin extends FilesystemPlugin {
     private async _drainCatalogGlyphCount(): Promise<void> {
         while (this._catalogGlyphCountTarget) {
             const { assetId } = this._catalogGlyphCountTarget;
+            const syncEpoch = this._catalogSyncEpoch;
             this._catalogGlyphCountTarget = null;
-            for (let wait = 0; wait < 120; wait += 1) {
+            let stillActive =
+                this._catalogSyncEpoch === syncEpoch &&
+                this._isAssetStillActiveForCatalogSync(assetId);
+            for (let wait = 0; stillActive && wait < 120; wait += 1) {
                 const durability = await this.waitForCloudGlyphDurability();
-                if (durability.durable) {
+                stillActive =
+                    this._catalogSyncEpoch === syncEpoch &&
+                    this._isAssetStillActiveForCatalogSync(assetId);
+                if (!stillActive || durability.durable) {
                     break;
                 }
                 await new Promise((resolve) => setTimeout(resolve, 250));
+                stillActive =
+                    this._catalogSyncEpoch === syncEpoch &&
+                    this._isAssetStillActiveForCatalogSync(assetId);
+            }
+            if (!stillActive) {
+                continue;
             }
             await this._syncGlyphOrphans(assetId);
             let transportFailures = 0;
             for (let attempt = 0; attempt < 8; attempt += 1) {
-                if (this._catalogGlyphCountTarget) {
+                if (
+                    this._catalogGlyphCountTarget ||
+                    this._catalogSyncEpoch !== syncEpoch ||
+                    !this._isAssetStillActiveForCatalogSync(assetId)
+                ) {
                     break;
                 }
                 const glyphCount = this._liveGlyphCount();
@@ -3874,6 +3916,9 @@ export class CloudPlugin extends FilesystemPlugin {
 
     private _disconnectCurrent(): void {
         this._assetLimitsEpoch += 1;
+        this._catalogSyncEpoch += 1;
+        this._catalogGlyphCountTarget = null;
+        this._glyphOrphanState = null;
         this._assetLimits = null;
         this._stopTrackingActiveAssetSize();
         this._stopEditingSubsetSync();

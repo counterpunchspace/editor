@@ -224,7 +224,11 @@ function shouldPostponeDeferredFullCompile(): boolean {
         return false;
     }
 
-    return !!canvas.outlineEditor?.draggingSomething;
+    return !!(
+        canvas.outlineEditor?.draggingSomething ||
+        canvas.outlineEditor?.hasPendingKeyboardPreviewCommit?.() ||
+        canvas.hasActiveLiveKerningPreview?.()
+    );
 }
 
 /**

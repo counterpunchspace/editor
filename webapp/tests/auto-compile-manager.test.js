@@ -84,4 +84,39 @@ describe('auto-compile-manager failure latch', () => {
         expect(recompileEditingFont).toHaveBeenCalledTimes(1);
         expect(currentFont.needsRecompile).toBe(true);
     });
+
+    test('does not latch failure on a newer compile request that arrived mid-flight', async () => {
+        const currentFont = {
+            needsRecompile: true,
+            compileRequestVersion: 10
+        };
+        const recompileEditingFont = jest
+            .fn()
+            .mockImplementationOnce(async () => {
+                // Newer edit arrives while v10 is compiling
+                currentFont.compileRequestVersion = 11;
+                currentFont.needsRecompile = true;
+                throw new Error('stale v10 compile failed');
+            })
+            .mockImplementationOnce(async () => {
+                currentFont.needsRecompile = false;
+                return false;
+            });
+
+        jest.doMock('../js/font-manager', () => ({
+            __esModule: true,
+            default: {
+                currentFont,
+                isReady: jest.fn(() => true),
+                recompileEditingFont
+            }
+        }));
+
+        require('../js/auto-compile-manager');
+
+        await window.autoCompileManager.forceTrigger();
+
+        expect(recompileEditingFont).toHaveBeenCalledTimes(2);
+        expect(currentFont.needsRecompile).toBe(false);
+    });
 });

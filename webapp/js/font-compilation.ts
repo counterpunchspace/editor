@@ -62,6 +62,7 @@ interface CompilationOptions {
     subset_glyphs?: Array<string>;
     drop_incompatible_paths?: boolean;
     produce_varc_table?: boolean;
+    apply_preview_overlay?: boolean;
 }
 
 export type StableWorkerStateDependencies = {
@@ -615,6 +616,7 @@ export class FontCompilation {
     lastEditingSubsetKey: string | null;
     workerCacheDocumentReady: boolean;
     private inFlightDocumentMutationCount: number;
+    private documentMutationPoisoned: boolean;
     /**
      * The worker holds the bridge's documents (it was seeded from them), so
      * the bridge's Yjs updates apply on top. Unlike `workerCacheDocumentReady`
@@ -650,6 +652,7 @@ export class FontCompilation {
         this.lastEditingSubsetKey = null;
         this.workerCacheDocumentReady = false;
         this.inFlightDocumentMutationCount = 0;
+        this.documentMutationPoisoned = false;
         this.workerDocumentsSeeded = false;
         this.pendingWorkerDocumentSync = Promise.resolve();
         this.pendingWorkerDocumentSyncCount = 0;
@@ -663,7 +666,9 @@ export class FontCompilation {
     /** Mark whether editing compiles may rely on the worker's current document cache. */
     setWorkerCacheDocumentReady(isReady: boolean): void {
         this.workerCacheDocumentReady = isReady;
-        if (!isReady) {
+        if (isReady) {
+            this.documentMutationPoisoned = false;
+        } else {
             // Callers clear readiness when the worker's documents are no
             // longer the bridge's; the next seed reads them whole.
             this.workerDocumentsSeeded = false;
@@ -1718,16 +1723,32 @@ export class FontCompilation {
                     this.noteWorkerDocumentsLoaded(messageType, data);
                     this.lastStoredFontJson = null;
                 }
+                if (
+                    messageType === 'seedYdoc' ||
+                    messageType === 'storeFontJson'
+                ) {
+                    this.documentMutationPoisoned = false;
+                }
+                if (
+                    messageType === 'applyYjsUpdate' &&
+                    value?.skipped === 'ydoc_not_initialized'
+                ) {
+                    this.documentMutationPoisoned = true;
+                }
                 if (isDocumentMutation) {
                     this.inFlightDocumentMutationCount = Math.max(
                         0,
                         this.inFlightDocumentMutationCount - 1
                     );
-                    if (this.inFlightDocumentMutationCount === 0) {
+                    if (
+                        this.inFlightDocumentMutationCount === 0 &&
+                        !this.documentMutationPoisoned
+                    ) {
                         this.workerCacheDocumentReady = true;
                     }
                 } else if (messageType === 'clearCache') {
                     this.workerCacheDocumentReady = false;
+                    this.documentMutationPoisoned = false;
                     this.lastStoredFontJson = null;
                 }
                 resolve(value);
@@ -1739,6 +1760,7 @@ export class FontCompilation {
                         0,
                         this.inFlightDocumentMutationCount - 1
                     );
+                    this.documentMutationPoisoned = true;
                     this.workerCacheDocumentReady = false;
                 }
                 if (messageType === 'storeFontJson') {
@@ -1830,6 +1852,7 @@ export class FontCompilation {
                         0,
                         this.inFlightDocumentMutationCount - 1
                     );
+                    this.documentMutationPoisoned = true;
                     this.workerCacheDocumentReady = false;
                 }
                 timelineMark(
@@ -2081,7 +2104,8 @@ export class FontCompilation {
                     id,
                     babelfontJson,
                     filename,
-                    options
+                    options,
+                    featureOverlay: this.compileFeatureOverlay
                 });
                 timelineSpanEnd(postMessageSpanId);
             } catch (error) {
@@ -2093,7 +2117,8 @@ export class FontCompilation {
 
     async compileCached(
         target: string | CompilationOptions = 'user',
-        filename: string = 'font.ttf'
+        filename: string = 'font.ttf',
+        extraOptions?: { applyPreviewOverlay?: boolean }
     ): Promise<{ result: Uint8Array; filename: string; time_taken: number }> {
         const compileSpanId = timelineSpanStart(
             'fontCompilation.compileCached'
@@ -2123,7 +2148,10 @@ export class FontCompilation {
             const options: CompilationOptions =
                 typeof target === 'string'
                     ? { ...COMPILATION_TARGETS[target] }
-                    : target;
+                    : { ...target };
+            if (extraOptions?.applyPreviewOverlay) {
+                options.apply_preview_overlay = true;
+            }
 
             const result = await this.sendMessage({
                 type: 'compileCached',

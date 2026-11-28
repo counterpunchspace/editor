@@ -254,10 +254,11 @@ async function compileFullFont(): Promise<{
             'Binary font export could not snapshot the committed font state.'
     });
     const compileFilters = await prepareCompileFilters(null);
-    if (compileFilters.drawingUpdates.length > 0) {
+    const hasFilterDrawingUpdates = compileFilters.drawingUpdates.length > 0;
+    if (hasFilterDrawingUpdates) {
         await fullFontCompilation.sendMessage({
             type: 'applyPreviewDrawingOverlay',
-            drawingUpdates: compileFilters.drawingUpdates,
+            layerUpdates: compileFilters.drawingUpdates,
             changedGlyphs: compileFilters.drawingUpdates.map(
                 (update) => update.glyphName
             ),
@@ -268,12 +269,24 @@ async function compileFullFont(): Promise<{
     fullFontCompilation.setCompileFeatureOverlay(compileFilters.features || '');
 
     const filename = getSuggestedFilename(currentFont.path);
-    const compiled = await fullFontCompilation.compileCached('user', filename);
-    return {
-        bytes: compiled.result,
-        filename: compiled.filename || filename,
-        timeTakenMs: compiled.time_taken
-    };
+    try {
+        const compiled = hasFilterDrawingUpdates
+            ? await fullFontCompilation.compileCached('user', filename, {
+                  applyPreviewOverlay: true
+              })
+            : await fullFontCompilation.compileCached('user', filename);
+        return {
+            bytes: compiled.result,
+            filename: compiled.filename || filename,
+            timeTakenMs: compiled.time_taken
+        };
+    } finally {
+        if (hasFilterDrawingUpdates) {
+            await fullFontCompilation
+                .sendMessage({ type: 'clearPreviewDrawingOverlay' })
+                .catch(() => undefined);
+        }
+    }
 }
 
 function getErrorMessage(error: unknown): string {

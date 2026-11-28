@@ -902,7 +902,9 @@ export class WindowSync {
         }
 
         if (
-            (this._pendingYjsMessages.length > 0 || this._pendingResidency) &&
+            (this._pendingYjsMessages.length > 0 ||
+                this._pendingResidency ||
+                this._hasLoadedHeldDeltas()) &&
             !this._inboundFlushScheduled
         ) {
             this._inboundFlushScheduled = true;
@@ -1145,84 +1147,92 @@ export class WindowSync {
 
     private async _emitFullStateSnapshot(): Promise<void> {
         const transferId = `${this._bridge.windowId}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-        const residency = this._readSparseResidency();
-        const postedBegin = this._send({
-            type: 'full-state-begin',
-            documents: this._encodeDocuments([
-                FONT_CORE_DOCUMENT_ID,
-                FONT_DEPS_DOCUMENT_ID,
-                // Room layout 2: the font is not whole without these.
-                ...(this._bridge.layoutDocumentIds?.() ?? [])
-            ]),
-            changeLog: linkedWindowChangeLogSlice(
-                this._bridge.getChangeLog(),
-                LINKED_BOOTSTRAP_HISTORY_LIMIT
-            ),
-            collaborationLog: this._bridge
-                .getCollaborationLog()
-                .slice(-LINKED_BOOTSTRAP_HISTORY_LIMIT),
-            cloudRelayState:
-                window.windowRole?.isMainWindow() &&
-                window.cloudPlugin?.getRelayConnectionState
-                    ? window.cloudPlugin.getRelayConnectionState()
-                    : undefined,
-            residency,
-            transferId,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
-        });
-        if (!postedBegin) {
-            this._abortFullStateSnapshot(
-                transferId,
-                'Linked-window snapshot failed to send font-core'
-            );
-            return;
-        }
-        const liveIds = this._bridge.listLiveGlyphDocumentIds?.() ?? [];
-        let postedGlyphCount = 0;
-        for (
-            let index = 0;
-            index < liveIds.length;
-            index += LINKED_WINDOW_GLYPH_BATCH
-        ) {
-            if (index > 0) {
-                await yieldToEventLoop();
-            }
-            const documents = this._encodeDocuments(
-                liveIds.slice(index, index + LINKED_WINDOW_GLYPH_BATCH)
-            );
-            if (!documents.length) {
-                continue;
-            }
-            const posted = this._send({
-                type: 'full-state-glyphs',
-                documents,
+        try {
+            const residency = this._readSparseResidency();
+            const postedBegin = this._send({
+                type: 'full-state-begin',
+                documents: this._encodeDocuments([
+                    FONT_CORE_DOCUMENT_ID,
+                    FONT_DEPS_DOCUMENT_ID,
+                    // Room layout 2: the font is not whole without these.
+                    ...(this._bridge.layoutDocumentIds?.() ?? [])
+                ]),
+                changeLog: linkedWindowChangeLogSlice(
+                    this._bridge.getChangeLog(),
+                    LINKED_BOOTSTRAP_HISTORY_LIMIT
+                ),
+                collaborationLog: this._bridge
+                    .getCollaborationLog()
+                    .slice(-LINKED_BOOTSTRAP_HISTORY_LIMIT),
+                cloudRelayState:
+                    window.windowRole?.isMainWindow() &&
+                    window.cloudPlugin?.getRelayConnectionState
+                        ? window.cloudPlugin.getRelayConnectionState()
+                        : undefined,
+                residency,
                 transferId,
                 windowId: this._bridge.windowId,
                 sessionId: this._sessionId
             });
-            if (!posted) {
+            if (!postedBegin) {
                 this._abortFullStateSnapshot(
                     transferId,
-                    'Linked-window snapshot failed to send glyph shards'
+                    'Linked-window snapshot failed to send font-core'
                 );
                 return;
             }
-            postedGlyphCount += documents.length;
-        }
-        this._sendGlyphRevisions();
-        const postedEnd = this._send({
-            type: 'full-state-end',
-            transferId,
-            glyphCount: postedGlyphCount,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
-        });
-        if (!postedEnd) {
+            const liveIds = this._bridge.listLiveGlyphDocumentIds?.() ?? [];
+            let postedGlyphCount = 0;
+            for (
+                let index = 0;
+                index < liveIds.length;
+                index += LINKED_WINDOW_GLYPH_BATCH
+            ) {
+                if (index > 0) {
+                    await yieldToEventLoop();
+                }
+                const documents = this._encodeDocuments(
+                    liveIds.slice(index, index + LINKED_WINDOW_GLYPH_BATCH)
+                );
+                if (!documents.length) {
+                    continue;
+                }
+                const posted = this._send({
+                    type: 'full-state-glyphs',
+                    documents,
+                    transferId,
+                    windowId: this._bridge.windowId,
+                    sessionId: this._sessionId
+                });
+                if (!posted) {
+                    this._abortFullStateSnapshot(
+                        transferId,
+                        'Linked-window snapshot failed to send glyph shards'
+                    );
+                    return;
+                }
+                postedGlyphCount += documents.length;
+            }
+            this._sendGlyphRevisions();
+            const postedEnd = this._send({
+                type: 'full-state-end',
+                transferId,
+                glyphCount: postedGlyphCount,
+                windowId: this._bridge.windowId,
+                sessionId: this._sessionId
+            });
+            if (!postedEnd) {
+                this._abortFullStateSnapshot(
+                    transferId,
+                    'Linked-window snapshot failed to finish'
+                );
+            }
+        } catch (error) {
             this._abortFullStateSnapshot(
                 transferId,
-                'Linked-window snapshot failed to finish'
+                error instanceof Error ? error.message : String(error)
             );
+            throw error;
         }
     }
 
@@ -1707,7 +1717,9 @@ export class WindowSync {
             return;
         }
         this._pendingFullStateRequests = 0;
-        this.sendFullStateSnapshot();
+        void this.sendFullStateSnapshot().catch((error) => {
+            console.warn('WindowSync: full-state snapshot failed', error);
+        });
     }
 
     notifyCloudBootstrapPending(): void {
@@ -2400,7 +2412,12 @@ export class WindowSync {
                     this._pendingFullStateRequests += 1;
                     break;
                 }
-                this.sendFullStateSnapshot();
+                void this.sendFullStateSnapshot().catch((error) => {
+                    console.warn(
+                        'WindowSync: full-state snapshot failed',
+                        error
+                    );
+                });
                 break;
 
             case 'full-state-begin':

@@ -5373,4 +5373,49 @@ describe('CloudPlugin Phase B hardening', () => {
         const synced = syncCloudOwnedProjection.mock.calls[0][0];
         expect(synced.glyphCatalog[glyphId]?.deleted).toBe(true);
     });
+
+    test('_drainCatalogGlyphCount aborts without posting orphans or count after switching fonts', async () => {
+        const plugin = new CloudPlugin();
+        Object.defineProperty(plugin, '_websiteBaseUrl', {
+            get: () => 'https://site.test'
+        });
+        plugin._activeAssetId = 'asset-A';
+        let resolveDurability;
+        plugin.waitForCloudGlyphDurability = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDurability = resolve;
+                })
+        );
+        const originalFontManager = window.fontManager;
+        window.fontManager = {
+            currentFont: {
+                sourcePlugin: plugin,
+                path: 'cloud://asset-A'
+            }
+        };
+        plugin._currentFontJson = () => ({
+            glyphs: [{ id: 'g-b1', name: 'b1', layers: [] }]
+        });
+        const originalFetch = global.fetch;
+        const fetchMock = jest.fn(async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ glyphCount: 1 })
+        }));
+        global.fetch = fetchMock;
+        try {
+            plugin.syncCatalogGlyphCount();
+            // Switch to another cloud font while durability wait is pending.
+            plugin._disconnectCurrent();
+            plugin._activeAssetId = 'asset-B';
+            window.fontManager.currentFont.path = 'cloud://asset-B';
+            resolveDurability({ durable: true, pendingCount: 0 });
+            await plugin._catalogGlyphCountDrain;
+            expect(fetchMock).not.toHaveBeenCalled();
+        } finally {
+            global.fetch = originalFetch;
+            window.fontManager = originalFontManager;
+        }
+    });
 });

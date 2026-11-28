@@ -237,7 +237,11 @@ export function requestedLiveGlyphDocumentIds(
  * of live glyphs changes.
  */
 function retriesConnect(documentId: string): boolean {
-    return documentId.startsWith('glyph:') || isLayoutDocumentId(documentId);
+    return (
+        documentId === FONT_DEPS_DOCUMENT_ID ||
+        documentId.startsWith('glyph:') ||
+        isLayoutDocumentId(documentId)
+    );
 }
 
 /** Merged HTTP publishes stay well under the room's packet limit. */
@@ -351,6 +355,7 @@ export class CloudLiveSession {
     /** Documents (or the reconnect barrier) currently failed, with detail. */
     private _erroredDocuments = new Map<string, string>();
     private _signedOut = false;
+    private _accessRevoked = false;
     private _httpPublishSeq = 0;
     /**
      * This session's writer name for HTTP publishes. Every session (and
@@ -719,6 +724,7 @@ export class CloudLiveSession {
     }
 
     markAccessRevoked(detail = 'Access revoked'): void {
+        this._accessRevoked = true;
         for (const adapter of this._adapters.values()) {
             adapter.markAccessRevoked?.(detail);
         }
@@ -735,10 +741,12 @@ export class CloudLiveSession {
         }
         for (const documentId of this._desiredDocumentIds) {
             if (
-                documentId.startsWith('glyph:') &&
+                documentId !== FONT_CORE_DOCUMENT_ID &&
                 !this._adapters.has(documentId)
             ) {
-                void this._connectDocument(documentId);
+                void this._connectDocument(documentId, {
+                    loadRoomState: isLayoutDocumentId(documentId)
+                });
             }
         }
         void this._replayPendingHttpWal({ includeLiveAdapters: false }).catch(
@@ -1201,6 +1209,14 @@ export class CloudLiveSession {
         this._httpPublishInFlight.clear();
         this._httpEnqueueInFlight.clear();
         this._lastEmittedTransferActivity = 'idle';
+        const pendingWalWrites = [...this._walWriteChains.values()];
+        if (pendingWalWrites.length) {
+            void Promise.allSettled(pendingWalWrites).then(() => {
+                this._wal.close?.();
+            });
+        } else {
+            this._wal.close?.();
+        }
     }
 
     destroy(): void {
@@ -2089,6 +2105,7 @@ export class CloudLiveSession {
                 this._disconnected ||
                 this._writeAccessLost ||
                 this._signedOut ||
+                this._accessRevoked ||
                 outbox.sending ||
                 outbox.halted ||
                 outbox.retryTimer ||
@@ -2213,7 +2230,11 @@ export class CloudLiveSession {
                         )
                     });
                     outbox.refreshed = false;
-                    if (this._signedOut) {
+                    if (
+                        this._signedOut ||
+                        this._accessRevoked ||
+                        isForbiddenCloudCredentialError(refreshError)
+                    ) {
                         return;
                     }
                 }
@@ -2529,6 +2550,7 @@ export class CloudLiveSession {
         }
         this._connectingAdapters.set(documentId, adapter);
         let connectTimer: ReturnType<typeof setTimeout> | null = null;
+        let handOffToHttp = false;
         try {
             await adapter.connectWithCredentials(
                 bridge,
@@ -2570,6 +2592,9 @@ export class CloudLiveSession {
                 this._emitTransferActivity();
             } else {
                 adapter.disconnect();
+                if (!this._disconnected && documentId.startsWith('glyph:')) {
+                    handOffToHttp = true;
+                }
             }
         } catch (error) {
             adapter.disconnect();
@@ -2586,6 +2611,8 @@ export class CloudLiveSession {
                 this._desiredDocumentIds.has(documentId)
             ) {
                 this._scheduleConnectRetry(documentId);
+            } else if (!this._disconnected && documentId.startsWith('glyph:')) {
+                handOffToHttp = true;
             }
         } finally {
             if (connectTimer !== null) {
@@ -2597,6 +2624,14 @@ export class CloudLiveSession {
             }
             if (retries) {
                 this._connectInFlight.delete(documentId);
+            }
+            if (
+                handOffToHttp &&
+                !this._disconnected &&
+                !this._adapters.has(documentId) &&
+                !this._connectingAdapters.has(documentId)
+            ) {
+                this._queueWalRowsForHttp(new Set([documentId]));
             }
         }
     }
@@ -2916,15 +2951,28 @@ export class CloudLiveSession {
             this._cancelGlyphSocketDrain(documentId);
             this._closeDrainedGlyphSocket(documentId, adapter, outcome);
         };
-        drain.unsubscribe = this._wal.onChange(() => {
+        const checkSettled = (): void => {
+            if (settled || this._glyphSocketDrains.get(documentId) !== drain) {
+                return;
+            }
+            const chain = this._walWriteChains.get(documentId);
+            if (chain) {
+                void chain.then(checkSettled);
+                return;
+            }
             if (
-                !settled &&
                 this._wal.pendingCountFor(documentId) === 0 &&
-                (adapter.unacknowledgedOutboundPackets?.().length ?? 0) === 0 &&
-                !this._walWriteChains.has(documentId)
+                (adapter.unacknowledgedOutboundPackets?.().length ?? 0) === 0
             ) {
-                // Not inside the WAL change (an ack the socket is handling).
-                this._scheduleTimer(() => settle('acknowledged'), 0);
+                settle('acknowledged');
+            }
+        };
+        drain.unsubscribe = this._wal.onChange(() => {
+            if (!settled) {
+                // Defer past CloudAdapter._commitDurableTransactionDrop's
+                // post-acknowledgeMany pruning of _pendingOutboundPackets and
+                // _walWriteChains cleanup.
+                this._scheduleTimer(checkSettled, 0);
             }
         });
         drain.timer = this._scheduleTimer(
@@ -2932,6 +2980,9 @@ export class CloudLiveSession {
             this._glyphSocketDrainMs
         );
         this._glyphSocketDrains.set(documentId, drain);
+        if (this._walWriteChains.has(documentId)) {
+            this._scheduleTimer(checkSettled, 0);
+        }
         recordCollabTrace('glyph-socket-drain', [], {
             document: documentId,
             pending: this._wal.pendingCountFor(documentId)

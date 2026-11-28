@@ -204,4 +204,52 @@ describe('glyph catch-up settle', () => {
             undefined
         );
     });
+
+    test('live-socket skip does not clear awaited revision until glyph shard receives it', () => {
+        let hasRevision = false;
+        const bridge = {
+            listGlyphRevisionTokens: () => [
+                { glyphId: 'a', revision: 'rev-2' }
+            ],
+            glyphHasCatchUpRevision: (_docId, rev) =>
+                hasRevision && rev === 'rev-2',
+            hasResidentGlyphDocument: () => true,
+            isDeletedGlyphDocument: () => false,
+            glyphNameForId: (id) => id,
+            noteGlyphRevisionFetched: jest.fn(),
+            getDocumentInstance: () => ({
+                getMap: () => ({
+                    get: () => (hasRevision ? 'rev-2' : 'rev-1')
+                })
+            })
+        };
+        const host = {
+            ...settleHost(),
+            _activeAssetSizeBridge: bridge,
+            _liveSession: {
+                hasSyncedLiveDocument: (docId) => docId === 'glyph:a',
+                catchUpDocuments: jest.fn(async () => [])
+            },
+            _editingSubsetGlyphIdsForCatchUp: () => ['a'],
+            _glyphIdEligibleForCatchUp: () => true
+        };
+
+        // Revision arrived on font-core before the glyph socket frame: do not clear yet.
+        cloudPluginCatchUpMethods._enqueueGlyphCatchUp.call(host, ['a'], {
+            includeUnloaded: true
+        });
+        expect(bridge.noteGlyphRevisionFetched).not.toHaveBeenCalled();
+
+        // Once the remote live-socket update lands on glyph:a with rev-2, clear it.
+        hasRevision = true;
+        cloudPluginCatchUpMethods._syncGlyphCatchUpFromCommittedChange.call(
+            host,
+            [],
+            { origin: 'remote', documentId: 'glyph:a' }
+        );
+        expect(bridge.noteGlyphRevisionFetched).toHaveBeenCalledWith(
+            'a',
+            'rev-2'
+        );
+    });
 });

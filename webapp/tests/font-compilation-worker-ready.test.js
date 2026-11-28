@@ -908,5 +908,78 @@ describe('FontCompilation worker document readiness', () => {
                 errorSpy.mockRestore();
             }
         });
+
+        test('does not re-open workerCacheDocumentReady when a concurrent mutation resolves after an earlier mutation failed', async () => {
+            const fc = new FontCompilation({ connectInterpolation: false });
+            const posted = [];
+            fc.worker = {
+                postMessage: (message) => {
+                    posted.push(message);
+                }
+            };
+            fc.isInitialized = true;
+            fc.setWorkerCacheDocumentReady(true);
+
+            const p1 = fc.sendMessage({
+                type: 'applyYjsUpdate',
+                update: new Uint8Array([1, 2, 3]),
+                documentId: 'font-core'
+            });
+            const p2 = fc.sendMessage({
+                type: 'applyYjsUpdate',
+                update: new Uint8Array([4, 5, 6]),
+                documentId: 'font-core'
+            });
+
+            // Mutation 1 fails (worker discards Y.Doc)
+            fc.handleWorkerMessage({
+                data: {
+                    id: posted[0].id,
+                    type: 'applyYjsUpdate',
+                    error: 'apply_yjs_update failed'
+                }
+            });
+            await expect(p1).rejects.toThrow('apply_yjs_update failed');
+            expect(fc.hasWorkerCacheDocument()).toBe(false);
+
+            // Mutation 2 resolves with skipped: 'ydoc_not_initialized' (or even ok)
+            fc.handleWorkerMessage({
+                data: {
+                    id: posted[1].id,
+                    type: 'applyYjsUpdate',
+                    success: true,
+                    skipped: 'ydoc_not_initialized'
+                }
+            });
+            await p2;
+            expect(fc.hasWorkerCacheDocument()).toBe(false);
+        });
+
+        test('compileFromJson forwards compileFeatureOverlay in worker payload', async () => {
+            const fc = new FontCompilation({ connectInterpolation: false });
+            const posted = [];
+            fc.worker = {
+                postMessage: (message) => {
+                    posted.push(message);
+                    queueMicrotask(() => {
+                        fc.handleWorkerMessage({
+                            data: {
+                                id: message.id,
+                                type: 'compiled',
+                                result: new Uint8Array([0, 1, 0, 0]).buffer,
+                                time_taken: 1
+                            }
+                        });
+                    });
+                }
+            };
+            fc.isInitialized = true;
+            fc.setCompileFeatureOverlay('pos A B -25;');
+
+            await fc.compileFromJson('{"glyphs":[]}', 'test.ttf', 'user');
+
+            expect(posted[0].type).toBe('compile');
+            expect(posted[0].featureOverlay).toBe('pos A B -25;');
+        });
     });
 });

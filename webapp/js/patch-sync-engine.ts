@@ -811,6 +811,35 @@ function collaboratorTouchPathForEntry(entry: {
     }
     return path;
 }
+
+/**
+ * Expand a collaborator change entry into all paths that guard local undo:
+ * in addition to `collaboratorTouchPathForEntry`, a rename (`glyphs.<old>:name`
+ * or `glyphRenames`) guards the glyph root under both its old and new names so
+ * pre-rename local edits cannot bypass the overlap check.
+ */
+function collaboratorTouchPathsForEntry(entry: {
+    op?: string;
+    path?: string;
+    glyphRenames?: GlyphRename[];
+}): string[] {
+    const primary = collaboratorTouchPathForEntry(entry);
+    const paths: string[] = primary ? [primary] : [];
+    const segments = primary ? historyPathSegments(primary) : [];
+    if (
+        segments.length === 3 &&
+        segments[0] === 'glyphs' &&
+        segments[2] === 'name' &&
+        segments[1]
+    ) {
+        paths.push(joinPathWithGlyphSeparator(['glyphs', segments[1]]));
+    }
+    for (const rename of normalizeGlyphRenames(entry.glyphRenames)) {
+        paths.push(joinPathWithGlyphSeparator(['glyphs', rename.oldName]));
+        paths.push(joinPathWithGlyphSeparator(['glyphs', rename.newName]));
+    }
+    return paths;
+}
 /**
  * The glyph whose set of drawings this change path adds, removes or
  * replaces whole (a station drawing, free drawing or variation drawing, or
@@ -1392,6 +1421,12 @@ export class PatchSyncEngine {
     private _historyReplayBaselines: Map<string, Uint8Array> | null = null;
     /** Dependent composite drawings the current replay recomposed outside the item's own entries. */
     private _historyReplayDependentTargets: WorkerReplayTarget[] = [];
+    private _historyReplayDependentRollbacks: Array<{
+        documentId: string;
+        glyphName: string;
+        drawingId: string;
+        beforeJson: Record<string, unknown>;
+    }> = [];
     private _changeLog: ChangeLogEntry[] = [];
     /** Unique window identifier */
     readonly windowId: string;
@@ -2817,7 +2852,8 @@ export class PatchSyncEngine {
      */
     private _layoutSetPath(
         path: Array<string | number>,
-        value: unknown
+        value: unknown,
+        options?: { insert?: boolean }
     ): boolean {
         if (path[0] === LAYOUT_MAP_KEY) {
             // Only adoptRoomLayout (and a later rebase) writes the layout.
@@ -2893,7 +2929,7 @@ export class PatchSyncEngine {
             const id = (value as { id?: unknown } | null)?.id;
             const isNew =
                 typeof id === 'string' && !this._stationIds().includes(id);
-            setYPath(this.fontMap, path, this._withoutKerning(value));
+            setYPath(this.fontMap, path, this._withoutKerning(value), options);
             if (isNew) {
                 this._writeStationKerningFromValue(value);
             }
@@ -4235,7 +4271,7 @@ export class PatchSyncEngine {
         if (described?.length) {
             // Guard exactly what changed (glyph, core, or layout rooms).
             this._noteCollaboratorTouches(
-                described.map(collaboratorTouchPathForEntry)
+                described.flatMap(collaboratorTouchPathsForEntry)
             );
         } else if (touchedGlyphName) {
             // Whole-glyph fallback only when the change could not be described.
@@ -5738,7 +5774,7 @@ export class PatchSyncEngine {
             this._removeGlyphDoc(String(path[1]));
             return;
         }
-        if (this._layoutSetPath(path, value)) {
+        if (this._layoutSetPath(path, value, options)) {
             return;
         }
         const routed = this._routedYPath(path, { forWrite: true });
@@ -10611,8 +10647,15 @@ export class PatchSyncEngine {
 
             this._historyReplayBaselines = localUpdateBaselines;
             this._historyReplayDependentTargets = [];
+            this._historyReplayDependentRollbacks = [];
             let writtenTargets: WorkerReplayTarget[] = [];
             let dependentTargets: WorkerReplayTarget[];
+            let dependentRollbacks: Array<{
+                documentId: string;
+                glyphName: string;
+                drawingId: string;
+                beforeJson: Record<string, unknown>;
+            }>;
             let failure: { error: unknown } | null = null;
             try {
                 writtenTargets = this._applyHistoryItem(
@@ -10625,8 +10668,10 @@ export class PatchSyncEngine {
                 failure = { error };
             } finally {
                 dependentTargets = this._historyReplayDependentTargets;
+                dependentRollbacks = this._historyReplayDependentRollbacks;
                 this._historyReplayBaselines = null;
                 this._historyReplayDependentTargets = [];
+                this._historyReplayDependentRollbacks = [];
             }
             if (failure) {
                 this._abandonHistoryReplay(
@@ -10639,7 +10684,8 @@ export class PatchSyncEngine {
                         loggedEntry,
                         loggedEntryIndex,
                         baselines: localUpdateBaselines,
-                        dependentTargets
+                        dependentTargets,
+                        dependentRollbacks
                     },
                     failure.error
                 );
@@ -11071,14 +11117,16 @@ export class PatchSyncEngine {
                 }
                 return false;
             }
-            if (options?.fromCollaborator) {
-                this._noteCollaboratorTouches(
-                    effectiveRemoteEntries.map(collaboratorTouchPathForEntry)
-                );
-            }
             this._reconcileGlyphDocsAfterRemoteEntries(effectiveRemoteEntries);
             this._bindAppliedGlyphDocument(resolvedDocumentId);
             this._renameWholeDocumentGlyphEntries(wholeDocumentGlyphEntries);
+            if (options?.fromCollaborator) {
+                this._noteCollaboratorTouches(
+                    effectiveRemoteEntries.flatMap(
+                        collaboratorTouchPathsForEntry
+                    )
+                );
+            }
             if (effectiveRemoteEntries.length) {
                 this._syncRemoteJsonFromYDoc(effectiveRemoteEntries);
             }
@@ -11549,7 +11597,10 @@ export class PatchSyncEngine {
             const isGlyphRootSet =
                 pathSegments.length === 2 && entry.op === 'set';
             const isWholeGlyphChange =
-                !drawingId && (entry.undoScope !== 'layer' || isGlyphRootSet);
+                !drawingId &&
+                (entry.undoScope !== 'layer' ||
+                    isGlyphRootSet ||
+                    entry.op === 'remove');
             const isWholeDrawingChange =
                 drawingId !== null &&
                 pathSegments.length === 4 &&
@@ -11630,8 +11681,6 @@ export class PatchSyncEngine {
                 this._syncTopLevelFontKeyFromYDoc(key);
             }
         }
-
-        this._applyExplicitPropertyRemovalsToFontJson(entries);
 
         if (previousFingerprintSnapshot) {
             this._emitDrawingFingerprintChangedEvents(
@@ -12229,90 +12278,6 @@ export class PatchSyncEngine {
         return true;
     }
 
-    private _applyExplicitPropertyRemovalsToFontJson(
-        remoteEntries?: ChangeLogEntry[]
-    ): void {
-        if (!remoteEntries?.length || !this._fontJson) {
-            return;
-        }
-
-        const glyphs = Array.isArray((this._fontJson as Unsafe).glyphs)
-            ? ((this._fontJson as Unsafe).glyphs as Unsafe[])
-            : null;
-        if (!glyphs) {
-            return;
-        }
-
-        for (const entry of remoteEntries) {
-            if (entry.op !== 'remove' || entry.historyAction === 'undo') {
-                continue;
-            }
-
-            const pathSegments = this._getPathSegments(
-                String(entry.path || '')
-            );
-            if (pathSegments[0] !== 'glyphs') {
-                continue;
-            }
-
-            const glyphName = pathSegments[1];
-            const glyphIndex = glyphs.findIndex(
-                (glyph) => glyph?.name === glyphName
-            );
-            if (glyphIndex < 0) {
-                continue;
-            }
-
-            if (pathSegments.length === 2) {
-                glyphs.splice(glyphIndex, 1);
-                continue;
-            }
-
-            const glyphRecord = glyphs[glyphIndex];
-
-            if (pathSegments.length === 3) {
-                delete glyphRecord[pathSegments[2]];
-                continue;
-            }
-
-            if (pathSegments.length === 4 && pathSegments[2] === 'layers') {
-                const drawingId = pathSegments[3];
-                const drawings = Array.isArray(glyphRecord.layers)
-                    ? (glyphRecord.layers as Unsafe[])
-                    : null;
-                if (!drawings) {
-                    continue;
-                }
-
-                const drawingIndex = drawings.findIndex(
-                    (drawing) => drawing?.id === drawingId
-                );
-                if (drawingIndex >= 0) {
-                    drawings.splice(drawingIndex, 1);
-                }
-                continue;
-            }
-
-            if (pathSegments.length !== 5 || pathSegments[2] !== 'layers') {
-                continue;
-            }
-
-            const drawingId = pathSegments[3];
-            const propertyKey = pathSegments[4];
-            const drawings = Array.isArray(glyphRecord.layers)
-                ? (glyphRecord.layers as Unsafe[])
-                : null;
-            const drawingRecord = drawings?.find(
-                (drawing) => drawing?.id === drawingId
-            );
-            if (!drawingRecord) {
-                continue;
-            }
-
-            delete drawingRecord[propertyKey];
-        }
-    }
-
     /**
      * Export the full Y.Doc state for bootstrapping a new window.
      */
@@ -12441,15 +12406,24 @@ export class PatchSyncEngine {
         operations: TransactionBufferedOperation[],
         label: string | null,
         historyTarget?: TransactionHistoryTarget | null,
-        documentUpdates?: Array<{ documentId: string; update: YjsUpdate }>
+        documentUpdates?: Array<{ documentId: string; update: YjsUpdate }>,
+        postApplyOperations?: TransactionBufferedOperation[]
     ): TransactionCommitResult | null {
         this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         const packets = (documentUpdates || []).filter(
             (packet) => packet.update?.length
         );
-        const normalizedOperations = operations
+        const normalizedPostApplyOperations = (postApplyOperations || [])
             .filter((operation) => operation.path.length > 0)
             .map((operation) => this._normalizeBufferedOperation(operation));
+        const normalizedOperations = [
+            ...operations
+                .filter((operation) => operation.path.length > 0)
+                .map((operation) =>
+                    this._normalizeBufferedOperation(operation)
+                ),
+            ...normalizedPostApplyOperations
+        ];
         if (
             (!update?.length && !packets.length) ||
             !normalizedOperations.length
@@ -12553,10 +12527,25 @@ export class PatchSyncEngine {
                           update
                       }
                   ];
-        for (const packet of packetsToApply) {
+        const postApplyDocIds = [
+            ...new Set(
+                normalizedPostApplyOperations.map((operation) =>
+                    this.documentIdForPath(
+                        this._toYDocPath(operation.applyPath ?? operation.path)
+                    )
+                )
+            )
+        ];
+        const allTouchedDocIds = [
+            ...new Set([
+                ...packetsToApply.map((packet) => packet.documentId),
+                ...postApplyDocIds
+            ])
+        ];
+        for (const documentId of allTouchedDocIds) {
             assertDocumentWritable(
-                this._requireDocForId(packet.documentId),
-                packet.documentId,
+                this._requireDocForId(documentId),
+                documentId,
                 this._brokenScope
             );
         }
@@ -12582,6 +12571,27 @@ export class PatchSyncEngine {
                     this._brokenScope
                 );
             }
+            for (const documentId of postApplyDocIds) {
+                const targetDoc = this._requireDocForId(documentId);
+                const opsForDoc = normalizedPostApplyOperations.filter(
+                    (operation) =>
+                        this.documentIdForPath(
+                            this._toYDocPath(
+                                operation.applyPath ?? operation.path
+                            )
+                        ) === documentId
+                );
+                this._transactOrMarkBroken(
+                    targetDoc,
+                    documentId,
+                    () => {
+                        for (const operation of opsForDoc) {
+                            this._applyBufferedOperation(operation);
+                        }
+                    },
+                    this._originForDocument(documentId, scopeInfo.origin)
+                );
+            }
             // Reads back what this window generated and just wrote.
             this._withGlyphModelRebuild(
                 'read-back',
@@ -12604,8 +12614,7 @@ export class PatchSyncEngine {
                 // glyph packets.
                 const glyphIds = [
                     ...new Set(
-                        packetsToApply
-                            .map((packet) => packet.documentId)
+                        allTouchedDocIds
                             .filter((documentId) =>
                                 documentId.startsWith('glyph:')
                             )
@@ -12616,13 +12625,7 @@ export class PatchSyncEngine {
                 ];
                 this._withGlyphRevisionCatchUp(glyphIds, () => {
                     this._emitLocalUpdateBatch(
-                        [
-                            ...new Set(
-                                packetsToApply.map(
-                                    (packet) => packet.documentId
-                                )
-                            )
-                        ]
+                        allTouchedDocIds
                             .map((documentId) => ({
                                 update: this._takeOutbox(documentId),
                                 entries: changeLogEntries,
@@ -14006,7 +14009,6 @@ export class PatchSyncEngine {
                 this._brokenScope
             );
         }
-        this._appendChangeLogEntries(changeLogEntries);
 
         const glyphNameRemaps = routedOperations.flatMap((operation) => {
             const applyPath = this._toYDocPath(
@@ -14088,6 +14090,10 @@ export class PatchSyncEngine {
         } finally {
             this._popApplyKind();
         }
+
+        // Append to history only after every document transaction succeeded so
+        // a write error never leaves phantom uncommitted entries in _changeLog.
+        this._appendChangeLogEntries(changeLogEntries);
 
         // Every commit is sent, a commit made while a remote update applies
         // included: each touched room's packet is its queued updates.
@@ -15409,11 +15415,66 @@ export class PatchSyncEngine {
             loggedEntryIndex: number;
             baselines: Map<string, Uint8Array>;
             dependentTargets: WorkerReplayTarget[];
+            dependentRollbacks: Array<{
+                documentId: string;
+                glyphName: string;
+                drawingId: string;
+                beforeJson: Record<string, unknown>;
+            }>;
         },
         failure: unknown
     ): void {
         const reverse = replay.historyAction === 'undo' ? 'redo' : 'undo';
         const notRolledBack: string[] = [];
+        for (const rollback of [...replay.dependentRollbacks].reverse()) {
+            const doc = this._docForId(rollback.documentId);
+            if (
+                !doc ||
+                isDocumentBroken(doc) ||
+                this.isDocumentIdBroken(rollback.documentId)
+            ) {
+                notRolledBack.push(rollback.documentId);
+                continue;
+            }
+            try {
+                this._transactOrMarkBroken(
+                    doc,
+                    rollback.documentId,
+                    () => {
+                        const glyphMap = this._glyphMapForName(
+                            rollback.glyphName
+                        );
+                        const drawingsMap =
+                            glyphMap instanceof Y.Map
+                                ? glyphMap.get('layers')
+                                : null;
+                        const drawingMap =
+                            drawingsMap instanceof Y.Map
+                                ? drawingsMap.get(rollback.drawingId)
+                                : null;
+                        if (drawingMap instanceof Y.Map) {
+                            this._replaceDrawingMapContents(
+                                drawingMap,
+                                rollback.beforeJson
+                            );
+                        } else {
+                            this._applyDrawingDelta(
+                                rollback.glyphName,
+                                rollback.drawingId,
+                                rollback.beforeJson
+                            );
+                        }
+                    },
+                    HISTORY_REPLAY_ORIGIN
+                );
+            } catch (error) {
+                notRolledBack.push(rollback.documentId);
+                console.error(
+                    `Could not take back the derived drawing ${rollback.glyphName}/${rollback.drawingId} after failed ${replay.historyAction}:`,
+                    error
+                );
+            }
+        }
         for (const [documentId, entries] of [...replay.committed].reverse()) {
             const doc = this._docForId(documentId);
             if (
@@ -15728,6 +15789,10 @@ export class PatchSyncEngine {
             this._deleteRoutedYPath(path);
             return;
         }
+        if (entry.op === 'set' && replayValue === undefined) {
+            this._deleteRoutedYPath(path);
+            return;
+        }
         this._setRoutedYPath(
             path,
             replayValue,
@@ -15933,6 +15998,15 @@ export class PatchSyncEngine {
             }
             return false;
         }
+        this._historyReplayDependentRollbacks.push({
+            documentId,
+            glyphName,
+            drawingId,
+            beforeJson: cloneHistoryValue(yDrawingJson) as Record<
+                string,
+                unknown
+            >
+        });
         return true;
     }
 
@@ -16261,9 +16335,7 @@ export class PatchSyncEngine {
             const deletesPath =
                 (entry.op === 'add' && direction === 'undo') ||
                 (entry.op === 'remove' && direction === 'redo') ||
-                (entry.op === 'set' &&
-                    direction === 'undo' &&
-                    replayValue === undefined);
+                (entry.op === 'set' && replayValue === undefined);
             if (deletesPath) {
                 return true;
             }

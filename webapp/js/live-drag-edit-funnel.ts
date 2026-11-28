@@ -266,7 +266,11 @@ export class LiveDragEditFunnel {
     }
 
     private clearOrphanedPreviewOverlay(request: LiveDragEditRequest): void {
-        if (request.kind !== 'sidebearing' && request.kind !== 'anchor') {
+        if (
+            request.kind !== 'outline' &&
+            request.kind !== 'sidebearing' &&
+            request.kind !== 'anchor'
+        ) {
             return;
         }
         window.fontManager?.clearLiveDragPreview?.();

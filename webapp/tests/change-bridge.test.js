@@ -9009,7 +9009,7 @@ describe('syncGlyphFromJson', () => {
 
         expect(receiverBridge.applyRemoteUpdate(lastUpdate)).toBe(false);
         expect(workerCallback).not.toHaveBeenCalled();
-        expect('guides' in receiverFontJson.glyphs[0].layers[0]).toBe(false);
+        expect(receiverFontJson.glyphs[0].layers[0].guides).toEqual([]);
 
         senderBridge.destroy();
         receiverBridge.destroy();

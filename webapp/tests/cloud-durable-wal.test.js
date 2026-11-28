@@ -456,3 +456,60 @@ test('acknowledge retires in-memory row and unblocks dependsOn even when IDB del
     expect(idb.records.has('asset-1:glyph:a:glyph-tx')).toBe(false);
     wal.close();
 });
+
+test('load does not resurrect acknowledged rows and preserves concurrent appends', async () => {
+    const idb = createIndexedDbMock();
+    global.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    await wal.load('asset-1');
+    const acked = sampleRecord('tx-acked');
+    const concurrent = sampleRecord('tx-concurrent');
+    await wal.append(acked);
+    // Simulate a retry load() whose getAll snapshot saw tx-acked before it was
+    // acknowledged and missed tx-concurrent appended concurrently.
+    const realEnsureDb = wal._ensureDb.bind(wal);
+    let releaseLoad;
+    jest.spyOn(wal, '_ensureDb').mockImplementationOnce(async () => {
+        const db = await realEnsureDb();
+        const origTx = db.transaction.bind(db);
+        return {
+            transaction: (store, mode) => {
+                const tx = origTx(store, mode);
+                const origStore = tx.objectStore.bind(tx);
+                return {
+                    objectStore: (name) => {
+                        const s = origStore(name);
+                        const origGetAll = s.getAll.bind(s);
+                        return {
+                            getAll: () => {
+                                const req = origGetAll();
+                                const wrapped = {};
+                                req.onsuccess = () => {
+                                    wrapped.result = req.result;
+                                    releaseLoad = () => wrapped.onsuccess?.();
+                                };
+                                req.onerror = () => {
+                                    wrapped.error = req.error;
+                                    wrapped.onerror?.();
+                                };
+                                return wrapped;
+                            }
+                        };
+                    }
+                };
+            }
+        };
+    });
+
+    const loadPromise = wal.load('asset-1');
+    await new Promise((r) => setTimeout(r, 10));
+    await wal.acknowledge(acked);
+    await wal.append(concurrent);
+    releaseLoad();
+    await loadPromise;
+
+    expect(wal.recordsFor().map((r) => r.clientTransactionId)).toEqual([
+        'tx-concurrent'
+    ]);
+    wal.close();
+});

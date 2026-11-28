@@ -546,13 +546,23 @@ export class CloudDurableWal {
                     };
                 }
             );
-            const unpersisted = [...this._unpersisted].flatMap((key) => {
-                const record = this._records.get(key);
-                return record ? [record] : [];
-            });
+            const existingForAsset = [...this._records.entries()].flatMap(
+                ([key, record]) =>
+                    record.assetId === assetId && !this._ackedKeys.has(key)
+                        ? [[key, record] as const]
+                        : []
+            );
             this._records.clear();
-            for (const record of [...records, ...unpersisted]) {
-                this._records.set(recordKey(record), record);
+            for (const record of records) {
+                const key = recordKey(record);
+                if (!this._ackedKeys.has(key)) {
+                    this._records.set(key, record);
+                }
+            }
+            for (const [key, record] of existingForAsset) {
+                if (!this._records.has(key) || this._unpersisted.has(key)) {
+                    this._records.set(key, record);
+                }
             }
             this._loadedAssetId = assetId;
             this._loaded = true;

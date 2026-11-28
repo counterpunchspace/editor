@@ -409,4 +409,37 @@ describe('binary font export', () => {
                 .classList.contains('exporting')
         ).toBe(false);
     });
+
+    test('forwards compile-filter drawing updates as layerUpdates and clears preview overlay after export', async () => {
+        const filterDrawingUpdates = [
+            { glyphName: 'A', layerId: 'L1', layerData: { width: 500 } }
+        ];
+        jest.doMock('../js/compile-filter-host', () => ({
+            prepareCompileFilters: jest.fn().mockResolvedValue({
+                drawingUpdates: filterDrawingUpdates,
+                features: 'pos A B -20;'
+            })
+        }));
+
+        const { fullFontCompilation } = require('../js/font-compilation');
+        const { exportBinaryFont } = require('../js/binary-font-export.ts');
+
+        const exportPromise = exportBinaryFont();
+        await flushAsyncWork();
+        finishPicker();
+        await exportPromise;
+
+        expect(fullFontCompilation.sendMessage).toHaveBeenCalledWith(
+            expect.objectContaining({
+                type: 'applyPreviewDrawingOverlay',
+                layerUpdates: filterDrawingUpdates
+            })
+        );
+        expect(compileCachedMock).toHaveBeenCalledWith('user', 'Example.ttf', {
+            applyPreviewOverlay: true
+        });
+        expect(fullFontCompilation.sendMessage).toHaveBeenCalledWith({
+            type: 'clearPreviewDrawingOverlay'
+        });
+    });
 });

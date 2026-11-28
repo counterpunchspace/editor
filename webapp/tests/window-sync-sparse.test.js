@@ -1046,4 +1046,74 @@ describe('linked window collaborator relay', () => {
             window.fontManager = prevFontManager;
         }
     });
+
+    test('_resolveFullStateBootstrap drains held deltas even without queued yjs messages', async () => {
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => false,
+            isLinkedWindow: () => true
+        };
+        const glyphDocId = 'glyph:held-boot';
+        let loaded = false;
+        const applyRemoteUpdate = jest.fn(() => true);
+        const bridge = {
+            windowId: 'linked',
+            onLocalUpdate: () => {},
+            getDocumentInstance: (id) =>
+                id === glyphDocId && !loaded ? null : {},
+            hasResidentGlyphDocument: (id) =>
+                id === glyphDocId ? loaded : true,
+            applyRemoteUpdate
+        };
+        const sync = new WindowSync(bridge, 'test-bootstrap-held-drain');
+        try {
+            sync._heldUntilLoaded.hold(glyphDocId, {
+                documentId: glyphDocId,
+                update: new Uint8Array([1, 2, 3])
+            });
+            loaded = true;
+            sync._resolveFullStateBootstrap(null);
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(applyRemoteUpdate).toHaveBeenCalledTimes(1);
+            expect(sync.heldUntilLoadedCount(glyphDocId)).toBe(0);
+        } finally {
+            sync.destroy();
+        }
+    });
+
+    test('_emitFullStateSnapshot sends full-state-abort when encoding throws mid-transfer', async () => {
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => true,
+            isLinkedWindow: () => false
+        };
+        const bridge = {
+            windowId: 'main',
+            onLocalUpdate: () => {},
+            getChangeLog: () => [],
+            getCollaborationLog: () => [],
+            listLiveGlyphDocumentIds: () => ['glyph:broken'],
+            encodeDocumentState: (id) => {
+                if (id === 'glyph:broken') {
+                    throw new Error('broken shard');
+                }
+                return new Uint8Array([0, 0]);
+            }
+        };
+        const sync = new WindowSync(bridge, 'test-snapshot-abort-on-throw');
+        const sent = [];
+        sync._send = (msg) => {
+            sent.push(msg);
+            return true;
+        };
+        try {
+            await expect(sync.sendFullStateSnapshot()).rejects.toThrow(
+                'broken shard'
+            );
+            expect(sent.some((m) => m.type === 'full-state-abort')).toBe(true);
+        } finally {
+            sync.destroy();
+        }
+    });
 });

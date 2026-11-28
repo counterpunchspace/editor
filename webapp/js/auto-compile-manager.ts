@@ -144,18 +144,29 @@ import fontManager from './font-manager';
                     // the manager ready. Requiring an existing result here
                     // turns a transient startup failure into a permanent one.
                     if (fontManager?.currentFont) {
+                        const startedVersion =
+                            getCurrentCompileRequestVersion();
                         try {
                             needsRecompile =
                                 await fontManager.recompileEditingFont();
                             failedCompileRequestVersion = null;
                         } catch (err) {
-                            failedCompileRequestVersion =
-                                getCurrentCompileRequestVersion();
-                            if (fontManager.currentFont) {
-                                fontManager.currentFont.needsRecompile = false;
-                            }
                             console.error('Compilation error:', err);
-                            needsRecompile = false;
+                            if (
+                                getCurrentCompileRequestVersion() ===
+                                startedVersion
+                            ) {
+                                failedCompileRequestVersion = startedVersion;
+                                if (fontManager.currentFont) {
+                                    fontManager.currentFont.needsRecompile = false;
+                                }
+                                needsRecompile = false;
+                            } else {
+                                // A newer compile request arrived while this
+                                // one failed; do not latch failure on it.
+                                failedCompileRequestVersion = null;
+                                needsRecompile = true;
+                            }
                         }
                     } else {
                         needsRecompile = false;

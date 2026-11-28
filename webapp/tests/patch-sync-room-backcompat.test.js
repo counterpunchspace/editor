@@ -189,6 +189,60 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
         );
     });
 
+    test('keeps station guides flat and preserves legacy undefined keys', () => {
+        const engine = openRoom(writer, `backcompat-guides-undef-${writer}`);
+
+        // Adding a guide to a station without an existing guides array keeps
+        // Master.guides as a flat Y.Array (never creating guidesById).
+        engine.beginTransaction('Add station guide', null, {
+            compileChangeSource: 'test-sync',
+            compileEditType: null
+        });
+        engine.recordAdd(['masters', 0, 'guides', 0], {
+            id: 'station-g1',
+            pos: { x: 0, y: 500, angle: 0 }
+        });
+        engine.endTransaction();
+
+        const masterYMap = engine.fontMap.get('masters').get(0);
+        expect(masterYMap.has('guidesById')).toBe(false);
+        expect(masterYMap.get('guides')).toBeInstanceOf(Y.Array);
+        const masterJson = fromYType(masterYMap);
+        expect(masterJson.shapes).toBeUndefined();
+        expect(masterJson.master).toBeUndefined();
+        expect(masterJson.guides).toHaveLength(1);
+
+        // Legacy rooms that stored `undefined` directly in a Y.Map key remain
+        // readable, while new clears via recordChange(..., undefined) delete
+        // the key and support both undo and redo.
+        engine.yDoc.transact(() => {
+            engine.fontMap.set('note', undefined);
+        });
+        expect(fromYType(engine.fontMap).note).toBeUndefined();
+
+        engine.beginTransaction('Set note', null, {
+            compileChangeSource: 'test-sync',
+            compileEditType: null
+        });
+        engine.recordChange([], 'note', undefined, 'hello');
+        engine.endTransaction();
+        expect(engine.fontMap.get('note')).toBe('hello');
+
+        engine.beginTransaction('Clear note', null, {
+            compileChangeSource: 'test-sync',
+            compileEditType: null
+        });
+        engine.recordChange([], 'note', 'hello', undefined);
+        engine.endTransaction();
+        expect(engine.fontMap.has('note')).toBe(false);
+
+        expect(engine.undo(undefined, null, null, 'font')).not.toBeNull();
+        expect(engine.fontMap.get('note')).toBe('hello');
+
+        expect(engine.redo(undefined, null, null, 'font')).not.toBeNull();
+        expect(engine.fontMap.has('note')).toBe(false);
+    });
+
     test('seeds the real compile worker, which compiles it', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-room-'));
         try {

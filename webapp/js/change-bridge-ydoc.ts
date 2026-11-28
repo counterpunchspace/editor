@@ -781,7 +781,10 @@ function replaceYMapContentsInternal(
         }
         const current = yMapGet(targetMap, key);
         if (
-            (key === 'anchors' || key === 'guides' || key === 'features') &&
+            (key === 'features' ||
+                ((key === 'anchors' || key === 'guides') &&
+                    (targetIsDrawing ||
+                        getIndexedByIdMap(targetMap, key) !== null))) &&
             Array.isArray(value)
         ) {
             applyIndexedMapArray(targetMap, key, value);
@@ -2840,13 +2843,24 @@ export function setYPath(
             // Always use the indexed-map structure for these keys,
             // creating it if it doesn't exist yet.
             if (typeof seg === 'string' && INDEXED_MAP_KEYS[segStr]) {
-                // Station guides are a flat Y.Array. Creating guidesById
-                // here discards that array and turns each pos.x / pos.y
-                // write into a new guide.
+                // Station guides are a flat Y.Array; only drawings (or legacy
+                // maps that already hold a keyed pair) use *ById + *Order.
                 const existingById = getIndexedByIdMap(current, segStr);
                 const flatArray = current.get(segStr);
                 if (!existingById && isYArray(flatArray)) {
                     next = flatArray;
+                    current = next;
+                    i += 1;
+                    continue;
+                }
+                if (
+                    !existingById &&
+                    (segStr === 'anchors' || segStr === 'guides') &&
+                    !isDrawingYMap(current)
+                ) {
+                    const createdArray = new Y.Array<unknown>();
+                    current.set(segStr, createdArray);
+                    next = createdArray;
                     current = next;
                     i += 1;
                     continue;
@@ -3095,7 +3109,10 @@ export function setYPath(
     if (
         current instanceof Y.Map &&
         INDEXED_MAP_KEYS[lastSegStr] &&
-        Array.isArray(value)
+        Array.isArray(value) &&
+        (lastSegStr === 'features' ||
+            isDrawingYMap(current) ||
+            getIndexedByIdMap(current, lastSegStr) !== null)
     ) {
         applyIndexedMapArray(current, lastSegStr, value as unknown[]);
         return;
@@ -3259,6 +3276,13 @@ export function setYPath(
         lastSegStr === DRAWING_FORMAT_SPECIFIC_KEY
     ) {
         writeDrawingFormatSpecific(current, value);
+        return;
+    }
+
+    if (current instanceof Y.Map && value === undefined) {
+        if (current.has(lastSegStr)) {
+            current.delete(lastSegStr);
+        }
         return;
     }
 

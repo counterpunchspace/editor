@@ -9630,6 +9630,10 @@ class GlyphCanvas {
         });
     }
 
+    hasActiveLiveKerningPreview(): boolean {
+        return !!(this._liveKerningPreview || this.textModeKerningHandleDrag);
+    }
+
     private commitLiveKerningPreview(): void {
         const preview = this._liveKerningPreview;
         if (!preview) {
