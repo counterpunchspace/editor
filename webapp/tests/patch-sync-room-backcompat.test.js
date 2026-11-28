@@ -176,6 +176,51 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
         ).toMatchObject({ shapes: [] });
     });
 
+    test('reads legacy-only shapes and never resurrects stale legacy shapes over empty normalized geometry', () => {
+        const doc = new Y.Doc({ gc: false });
+        const layers = doc.getMap('glyph').set('layers', new Y.Map());
+
+        // Legacy-only drawing: no geometryTopology, only flat legacy shapes Y.Array.
+        const legacyOnly = new Y.Map();
+        legacyOnly.set('id', 'legacy-l1');
+        legacyOnly.set('width', 500);
+        legacyOnly.set('master', {
+            type: 'DefaultForMaster',
+            master: 'm-thin'
+        });
+        const legacyShapes = new Y.Array();
+        legacyShapes.push([
+            { reference: 'A', transform: { translation: [0, 0] } }
+        ]);
+        legacyOnly.set('shapes', legacyShapes);
+        layers.set('legacy-l1', legacyOnly);
+
+        expect(fromYType(legacyOnly).shapes).toHaveLength(1);
+        expect(fromYType(legacyOnly).shapes[0].reference).toBe('A');
+
+        // Empty normalized geometry coexisting with a stale legacy shapes array:
+        // normalized geometry is authoritative and must read back as empty.
+        const emptied = new Y.Map();
+        emptied.set('id', 'emptied-l1');
+        emptied.set('width', 500);
+        emptied.set('master', { type: 'DefaultForMaster', master: 'm-thin' });
+        emptied.set(
+            'geometryTopology',
+            JSON.stringify({ v: 1, g: 2, shapes: [] })
+        );
+        emptied.set('nodePositionsById', new Y.Map());
+        emptied.set('shapeDataById', new Y.Map());
+        const staleShapes = new Y.Array();
+        staleShapes.push([
+            { reference: 'A', transform: { translation: [0, 0] } }
+        ]);
+        emptied.set('shapes', staleShapes);
+        layers.set('emptied-l1', emptied);
+
+        expect(fromYType(emptied).shapes).toEqual([]);
+        doc.destroy();
+    });
+
     test('hands its documents on to another window', () => {
         const engine = openRoom(writer, `backcompat-source-${writer}`);
         const next = new PatchSyncEngine(`backcompat-next-${writer}`);

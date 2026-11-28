@@ -9042,7 +9042,6 @@ export class Drawing extends ArrayElementBase {
         const isPlainNumericInput = isPlainNumericText(input);
         const forceLocal = input.startsWith('==');
         const useLocalKeyStorage = forceLocal;
-        const suppressDerivedHistory = forceLocal;
         const updateScope: 'layer' | 'font' =
             !isPlainNumericInput && !useLocalKeyStorage ? 'font' : 'layer';
         const glyphNameList = [glyphName].filter(Boolean) as string[];
@@ -9050,14 +9049,9 @@ export class Drawing extends ArrayElementBase {
         const recomputeDependentMetrics = (
             affectedGlyphNames: Set<string>
         ): void => {
-            const recompute = () =>
+            const dependentGlyphNames =
                 this.getFont()?.recomputeMetricsKeys(affectedGlyphNames) ||
                 new Set<string>();
-            const bridge = getPatchSyncEngine();
-            const dependentGlyphNames =
-                suppressDerivedHistory && bridge?.runWithoutRecording
-                    ? bridge.runWithoutRecording(recompute)
-                    : recompute();
             for (const dependentGlyphName of dependentGlyphNames) {
                 affectedGlyphNames.add(dependentGlyphName);
             }

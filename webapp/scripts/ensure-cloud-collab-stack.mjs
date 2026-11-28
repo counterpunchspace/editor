@@ -700,7 +700,11 @@ async function ensureCloudCollabStackLocked() {
                 '--file',
                 path.join(websiteRoot, 'schema.sql')
             ],
-            { cwd: websiteRoot, stdio: 'inherit', env: localCloudEnv() }
+            {
+                cwd: websiteRoot,
+                stdio: 'inherit',
+                env: { ...localCloudEnv(), CI: 'true' }
+            }
         );
         const child = spawnLogged(
             websiteWrangler,

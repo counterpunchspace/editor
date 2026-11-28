@@ -1556,6 +1556,24 @@ export class FontCompilation {
         if (window.term) {
             window.term.error(`Worker error: ${e.message}`);
         }
+        const workerError = new Error(
+            `Font compilation worker error: ${e.message || 'unknown error'}`
+        );
+        this.workerCacheDocumentReady = false;
+        this.workerDocumentsSeeded = false;
+        this.workerLoadedDocumentIds = new Set();
+        this.inFlightDocumentMutationCount = 0;
+        this.documentMutationPoisoned = true;
+        this.pendingStoreFontJsonPromise = null;
+        this.pendingStoreFontJsonPayload = null;
+        const pending = Array.from(this.pendingCompilations.values());
+        this.pendingCompilations.clear();
+        for (const entry of pending) {
+            if (entry.spanId) {
+                timelineSpanEnd(entry.spanId);
+            }
+            entry.reject(workerError);
+        }
     }
 
     /**
@@ -1774,8 +1792,6 @@ export class FontCompilation {
                 ) {
                     // The worker discards its documents when one of these fails.
                     this.workerDocumentsSeeded = false;
-                }
-                if (messageType === 'seedYdoc') {
                     this.workerLoadedDocumentIds = new Set();
                 }
                 reject(reason);

@@ -1313,23 +1313,15 @@ function fromYDrawingMap(drawingMap: Y.Map<unknown>): Record<string, unknown> {
     const normalizedShapes = geometryHasNormalizedStorage(drawingMap)
         ? readDrawingGeometry(drawingMap)
         : null;
-    if (normalizedShapes && normalizedShapes.length > 0) {
+    if (normalizedShapes !== null) {
         obj.shapes = normalizedShapes;
     } else {
         const shapes = readShapesArray();
-        if (shapes && shapes.length > 0) {
-            obj.shapes = shapes;
-        } else if (normalizedShapes) {
-            obj.shapes = normalizedShapes;
-        } else if (shapes) {
-            obj.shapes = shapes;
-        } else {
-            // Rooms written before every drawing map was created with its
-            // geometry hold a drawing without shapes as its plain keys
-            // alone. It has no shapes: a whole drawing always reads with
-            // its `shapes` list, as Drawing.toJSON writes it.
-            obj.shapes = [];
-        }
+        // Rooms written before every drawing map was created with its
+        // geometry hold a drawing without shapes as its plain keys
+        // alone. It has no shapes: a whole drawing always reads with
+        // its `shapes` list, as Drawing.toJSON writes it.
+        obj.shapes = shapes ?? [];
     }
 
     // anchorsById + anchorOrder → anchors array

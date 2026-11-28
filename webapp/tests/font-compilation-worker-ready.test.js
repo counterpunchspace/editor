@@ -981,5 +981,69 @@ describe('FontCompilation worker document readiness', () => {
             expect(posted[0].type).toBe('compile');
             expect(posted[0].featureOverlay).toBe('pos A B -25;');
         });
+
+        test('handleWorkerError rejects pendingCompilations and clears worker readiness/loaded docs', async () => {
+            const fc = new FontCompilation({ connectInterpolation: false });
+            fc.worker = { postMessage: jest.fn() };
+            fc.isInitialized = true;
+            fc.workerDocumentsSeeded = true;
+            fc.workerLoadedDocumentIds = new Set(['font-core', 'glyph:g1']);
+            fc.setWorkerCacheDocumentReady(true);
+
+            const pendingCompile = fc.sendMessage({
+                type: 'compileEditingCached',
+                babelfontJson: '__incremental_drawing__'
+            });
+
+            const errorSpy = jest
+                .spyOn(console, 'error')
+                .mockImplementation(() => undefined);
+            try {
+                fc.handleWorkerError({ message: 'RuntimeError: unreachable' });
+                await expect(pendingCompile).rejects.toThrow(
+                    'Font compilation worker error: RuntimeError: unreachable'
+                );
+            } finally {
+                errorSpy.mockRestore();
+            }
+
+            expect(fc.pendingCompilations.size).toBe(0);
+            expect(fc.hasWorkerCacheDocument()).toBe(false);
+            expect(fc.hasSeededWorkerDocuments()).toBe(false);
+            expect(fc.workerHoldsDocument('glyph:g1')).toBe(false);
+        });
+
+        test('failed applyYjsUpdate clears workerLoadedDocumentIds alongside workerDocumentsSeeded', async () => {
+            const fc = new FontCompilation({ connectInterpolation: false });
+            const posted = [];
+            fc.worker = {
+                postMessage: (message) => {
+                    posted.push(message);
+                }
+            };
+            fc.isInitialized = true;
+            fc.workerDocumentsSeeded = true;
+            fc.workerLoadedDocumentIds = new Set(['font-core', 'glyph:g1']);
+            fc.setWorkerCacheDocumentReady(true);
+
+            const pending = fc.sendMessage({
+                type: 'applyYjsUpdate',
+                update: new Uint8Array([1, 2, 3]),
+                documentId: 'glyph:g1'
+            });
+
+            fc.handleWorkerMessage({
+                data: {
+                    id: posted[0].id,
+                    type: 'applyYjsUpdate',
+                    error: 'apply_yjs_update failed'
+                }
+            });
+
+            await expect(pending).rejects.toThrow('apply_yjs_update failed');
+            expect(fc.hasSeededWorkerDocuments()).toBe(false);
+            expect(fc.workerHoldsDocument('glyph:g1')).toBe(false);
+            expect(fc.workerHoldsDocument('font-core')).toBe(false);
+        });
     });
 });

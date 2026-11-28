@@ -402,6 +402,26 @@ fn automatic_left_sidebearing_delta(
         .unwrap_or(0.0)
 }
 
+fn bake_automatic_sidebearing_offset_on_layer(
+    layer: &mut babelfont::Layer,
+    glyph_left_key: &Option<String>,
+) {
+    if !layer_is_automatic_aligned(layer) {
+        return;
+    }
+
+    let left_delta = automatic_left_sidebearing_delta(layer, glyph_left_key);
+    if left_delta.abs() <= f64::EPSILON {
+        return;
+    }
+
+    for shape in &mut layer.shapes {
+        if let babelfont::Shape::Component(component) = shape {
+            component.transform.translation.0 += left_delta;
+        }
+    }
+}
+
 /// Local-only compile-read bake of logical automatic `=+/-=` layers.
 ///
 /// Resting Y.Doc / canonical caches keep unoffset component translates. Fontc
@@ -427,20 +447,7 @@ fn bake_automatic_sidebearing_offsets_in_font(
             if skip_layers.contains(&target) {
                 continue;
             }
-            if !layer_is_automatic_aligned(layer) {
-                continue;
-            }
-
-            let left_delta = automatic_left_sidebearing_delta(layer, &glyph_left_key);
-            if left_delta.abs() <= f64::EPSILON {
-                continue;
-            }
-
-            for shape in &mut layer.shapes {
-                if let babelfont::Shape::Component(component) = shape {
-                    component.transform.translation.0 += left_delta;
-                }
-            }
+            bake_automatic_sidebearing_offset_on_layer(layer, &glyph_left_key);
         }
     }
 }
@@ -629,8 +636,14 @@ fn patch_filtered_font_cache_for_visual_commit(
     }
 
     let mut font = (*base_arc).clone();
-    for (target, incoming_layer) in parsed_layers {
+    // `base_arc` in `FILTERED_FONT_CACHE` is already baked for every untouched
+    // layer. Bake ONLY the newly deserialized resting layers so untouched
+    // automatic `=+/-=` composites are never shifted cumulatively.
+    for (target, mut incoming_layer) in parsed_layers {
         if let Some(glyph) = font.glyphs.get_mut(target.glyph_name.as_str()) {
+            let glyph_left_key =
+                format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
+            bake_automatic_sidebearing_offset_on_layer(&mut incoming_layer, &glyph_left_key);
             if let Some(slot) = glyph
                 .layers
                 .iter_mut()
@@ -640,7 +653,6 @@ fn patch_filtered_font_cache_for_visual_commit(
             }
         }
     }
-    bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
 
     let mut cache = FILTERED_FONT_CACHE.lock().unwrap();
     if let Some(entry) = cache.as_mut() {
@@ -3473,24 +3485,63 @@ fn try_build_filtered_preview_from_cache(
         closure_subset,
     )?;
 
-    let can_patch_in_place = overlay_layers.iter().all(|(target, _)| {
-        filtered_glyph_has_layer(&base_filtered_arc, &target.glyph_name, &target.layer_id)
-            && !glyph_has_variation_glyphs(&base_filtered_arc, &target.glyph_name)
-    });
-    if !can_patch_in_place {
-        return Ok(None);
+    let mut parsed_overlays: Vec<(&LayerTarget, babelfont::Layer)> =
+        Vec::with_capacity(overlay_layers.len());
+    for (target, layer_json) in overlay_layers {
+        if !filtered_glyph_has_layer(&base_filtered_arc, &target.glyph_name, &target.layer_id)
+            || glyph_has_variation_glyphs(&base_filtered_arc, &target.glyph_name)
+        {
+            return Ok(None);
+        }
+        let incoming_layer: babelfont::Layer =
+            serde_json::from_value(layer_json.clone()).map_err(|error| {
+                JsValue::from_str(&format!(
+                    "apply_preview_layer_overlay: failed to deserialize layer {}:{}: {}",
+                    target.glyph_name, target.layer_id, error
+                ))
+            })?;
+        let Some(existing_layer) = base_filtered_arc
+            .glyphs
+            .get(target.glyph_name.as_str())
+            .and_then(|g| {
+                g.layers
+                    .iter()
+                    .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
+            })
+        else {
+            return Ok(None);
+        };
+        if !layer_shape_topology_matches(existing_layer, &incoming_layer) {
+            return Ok(None);
+        }
+        parsed_overlays.push((target, incoming_layer));
     }
 
     let mut patched = (*base_filtered_arc).clone();
-    for (target, layer_json) in overlay_layers {
-        replace_layer_in_font_cache(
-            &mut patched,
-            &target.glyph_name,
-            &target.layer_id,
-            Some(layer_json),
-        )?;
+    // `base_filtered_arc` is already baked for every untouched layer. Never
+    // re-bake untouched layers; bake ONLY overlay layers not listed in
+    // `skip_layers` (physical preview overlays are in `skip_layers`).
+    for (target, mut incoming_layer) in parsed_overlays {
+        if let Some(glyph) = patched.glyphs.get_mut(target.glyph_name.as_str()) {
+            if !skip_layers.contains(target) {
+                let glyph_left_key =
+                    format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
+                bake_automatic_sidebearing_offset_on_layer(&mut incoming_layer, &glyph_left_key);
+            }
+            if let Some(slot) = glyph
+                .layers
+                .iter_mut()
+                .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
+            {
+                *slot = incoming_layer;
+            }
+            if glyph_has_subtraction_or_smart_composite(glyph)
+                || glyph_has_incompatible_components(glyph)
+            {
+                return Ok(None);
+            }
+        }
     }
-    bake_automatic_sidebearing_offsets_in_font(&mut patched, skip_layers);
     Ok(Some(patched))
 }
 
@@ -3721,9 +3772,17 @@ fn try_fast_patch_compiled_ttf(
             continue;
         }
         let glyph = subset_font.glyphs.get(&name)?;
+        let var_prefix = format!("{name}.VAR.");
         if !glyph.exported
             || glyph_has_subtraction_or_smart_composite(glyph)
             || glyph_has_incompatible_components(glyph)
+            || glyph
+                .layers
+                .iter()
+                .any(|layer| layer.is_feature_variation())
+            || base_glyph_order
+                .iter()
+                .any(|entry| entry.starts_with(var_prefix.as_str()))
         {
             return None;
         }
@@ -7201,16 +7260,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
 
     // -- 1. Apply binary update to the addressed document -----------------
     let document_id = parse_document_id_from_metadata(update_metadata_json);
-    let gated_apply = |txn: &mut yrs::TransactionMut, document_id: &str| {
-        update_integrity::apply_update_with_integrity(txn, update, document_id)
-            .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))
-    };
-    let mut pending_core_update = Some(update);
-    if let Some(glyph_id) = glyph_id_from_document_id(&document_id) {
-        if let Some(update) = pending_core_update.take() {
-            apply_update_to_glyph_doc(glyph_id, update)?;
-        }
-    } else if document_id == FONT_DEPS_DOCUMENT_ID || is_catalog_document_id(&document_id) {
+    if document_id == FONT_DEPS_DOCUMENT_ID || is_catalog_document_id(&document_id) {
         // The worker keeps no copy of these documents (seed_ydoc_document
         // ignores them too): nothing here reads the catalog or the deps
         // index, and glyph names come from glyph documents.
@@ -7225,6 +7275,29 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         });
         return serde_json::to_string(&result)
             .map_err(|e| JsValue::from_str(&format!("apply_yjs_update: result serialize: {}", e)));
+    }
+    // Check that the core Y.Doc is seeded BEFORE mutating any shard document.
+    // Otherwise a glyph/feature/kerning update arriving pre-seed or after an
+    // error teardown would either mutate an orphaned shard or fail with a
+    // terminal ClockGapError instead of returning `ydoc_not_initialized`.
+    if Y_DOC.lock().unwrap().is_none() {
+        let result = serde_json::json!({
+            "changedGlyphs": [],
+            "changedLayerIds": [],
+            "skipped": "ydoc_not_initialized"
+        });
+        return serde_json::to_string(&result)
+            .map_err(|e| JsValue::from_str(&format!("apply_yjs_update: result serialize: {}", e)));
+    }
+    let gated_apply = |txn: &mut yrs::TransactionMut, document_id: &str| {
+        update_integrity::apply_update_with_integrity(txn, update, document_id)
+            .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))
+    };
+    let mut pending_core_update = Some(update);
+    if let Some(glyph_id) = glyph_id_from_document_id(&document_id) {
+        if let Some(update) = pending_core_update.take() {
+            apply_update_to_glyph_doc(glyph_id, update)?;
+        }
     } else if document_id == FONT_FEATURES_DOCUMENT_ID {
         if pending_core_update.take().is_some() {
             let mut guard = FEATURES_DOC.lock().unwrap();
@@ -8127,14 +8200,13 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
 
     if let Err(error) = &result {
         // Log the full diagnostic before discarding the worker mirror. Yrs
-        // cannot roll back an applied update, so a rejected packet still
-        // drops Y_DOC; the error string is the only remaining payload dump.
+        // cannot roll back an applied update, so a rejected packet drops the
+        // entire Y.Doc set (core + shards) and all derived caches.
         let message = error.as_string().unwrap_or_else(|| format!("{error:?}"));
         web_sys::console::error_1(
             &format!("[Rust] apply_yjs_update rejected; discarding worker Y.Doc: {message}").into(),
         );
-        *Y_DOC.lock().unwrap() = None;
-        clear_font_cache();
+        reset_ydoc_set();
     }
 
     result
@@ -9523,8 +9595,11 @@ fn try_fast_patch_or_build_filtered_overlay(
     anchors_changed_by_overlay: bool,
 ) -> Result<OverlayCompileOutcome, JsValue> {
     let dirty_glyph_names = collect_overlay_dirty_glyphs(overlay_layers);
+    let touches_feature_variation = overlay_layers
+        .iter()
+        .any(|(_, layer_json)| layer_json_is_feature_variation(layer_json));
     let current_compile_fp = options_compile_fingerprint(compilation_options);
-    let cached_base_ttf = if anchors_changed_by_overlay {
+    let cached_base_ttf = if anchors_changed_by_overlay || touches_feature_variation {
         None
     } else {
         lookup_patchable_ttf_base(
@@ -9984,15 +10059,16 @@ pub fn compile_cached_font_from_last_layout_closure(options: &JsValue) -> Result
     let _filter_cache_span =
         PerfSpan::start("compile_cached_font_from_last_layout_closure.filter_cache");
     let filtered_font = if !overlay_layers.is_empty() {
-        let anchors_changed_by_overlay =
-            overlay_layers_change_anchors(&subset_font, &overlay_layers);
+        // Authoritative/committed compiles (e.g. linked compile-filter
+        // drawing updates) MUST NEVER splice via `fast_ttf_patch` — direct TTF
+        // splicing is strictly live-preview only (`compile_preview_*`).
         let compile_font = prepare_compile_facing_font(subset_font, &overlay_layers)?;
         let skip_layers: HashSet<LayerTarget> = overlay_layers
             .iter()
             .map(|(target, _)| target.clone())
             .collect();
-        match try_fast_patch_or_build_filtered_overlay(
-            compile_font,
+        let dirty_glyph_names = collect_overlay_dirty_glyphs(&overlay_layers);
+        let filtered_preview = match try_build_filtered_preview_from_cache(
             &prepared_subset_key,
             current_filter_epoch,
             current_cache_epoch,
@@ -10000,17 +10076,12 @@ pub fn compile_cached_font_from_last_layout_closure(options: &JsValue) -> Result
             &closure_subset,
             &overlay_layers,
             &skip_layers,
-            anchors_changed_by_overlay,
         )? {
-            OverlayCompileOutcome::Patched(patched) => {
-                drop(_filter_cache_span);
-                return Ok(patched);
-            }
-            OverlayCompileOutcome::Filtered(filtered_preview, dirty_glyph_names) => {
-                overlay_dirty_glyphs_for_cache = Some(dirty_glyph_names);
-                Arc::new(filtered_preview)
-            }
-        }
+            Some(patched_filtered) => patched_filtered,
+            None => apply_filter_pipeline_owned(compile_font, &compilation_options, false)?,
+        };
+        overlay_dirty_glyphs_for_cache = Some(dirty_glyph_names);
+        Arc::new(filtered_preview)
     } else {
         // Use filtered font cache: bake + apply_filters() once, then reuse.
         let cached_hit = {
@@ -10155,7 +10226,8 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
         None => build_subset_font_from_closure_subset(&closure_subset)?,
     };
 
-    let filtered_font = apply_filter_pipeline_owned(subset_font, &compilation_options, false)?;
+    let compile_font = prepare_compile_facing_font(subset_font, &[])?;
+    let filtered_font = apply_filter_pipeline_owned(compile_font, &compilation_options, false)?;
     let compiled_font = compile_filtered_with_feature_debug_context(
         filtered_font,
         &compilation_options,
@@ -10299,8 +10371,8 @@ pub fn compile_cached_font(options: &JsValue) -> Result<Vec<u8>, JsValue> {
 
     let _cache_read_span = PerfSpan::start("compile_cached_font.cache_read");
     let mut font_clone = get_or_rebuild_font_cache_owned()?;
-    if get_option(options, "apply_preview_overlay", false) {
-        let overlay_layers: Vec<(LayerTarget, serde_json::Value)> = {
+    let overlay_layers: Vec<(LayerTarget, serde_json::Value)> =
+        if get_option(options, "apply_preview_overlay", false) {
             let preview_lock = PREVIEW_OVERLAY.lock().unwrap();
             preview_lock
                 .as_ref()
@@ -10315,11 +10387,13 @@ pub fn compile_cached_font(options: &JsValue) -> Result<Vec<u8>, JsValue> {
                         .collect()
                 })
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        if !overlay_layers.is_empty() {
-            font_clone = prepare_compile_facing_font(font_clone, &overlay_layers)?;
-        }
-    }
+    // Always bake logical automatic `=+/-=` sidebearing offsets into the
+    // compile-facing clone (even when no preview overlay is applied) so
+    // exported TTFs and assistant analysis match the editing canvas.
+    font_clone = prepare_compile_facing_font(font_clone, &overlay_layers)?;
     remove_background_layers_for_generation(&mut font_clone);
     drop(_cache_read_span);
 
@@ -18451,6 +18525,330 @@ mod tests {
                 .contains_key(&(SmolStr::from("@A_grp"), SmolStr::from("@Z_grp"))),
             "kerning pair referencing pruned group must be dropped from FILTERED_FONT_CACHE"
         );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn patch_filtered_font_cache_does_not_double_bake_untouched_automatic_composites() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        // Build a font with base glyph `a`, automatic composite `adieresis`
+        // carrying `metricLeft = "=+20"`, and unrelated glyph `b`.
+        let mut font_json = serde_json::to_value(babelfont::Font::new()).expect("serialize empty");
+        font_json["masters"] = serde_json::json!([{
+            "id": "M1",
+            "name": { "dflt": "Regular" },
+            "location": {},
+            "metrics": {},
+            "guides": [],
+            "kerning": {}
+        }]);
+        font_json["glyphs"] = serde_json::json!([
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "M1",
+                        "master": { "type": "DefaultForMaster", "master": "M1" },
+                        "width": 500.0,
+                        "shapes": [{
+                            "nodes": [
+                                { "x": 0.0, "y": 0.0, "nodetype": "Line" },
+                                { "x": 100.0, "y": 0.0, "nodetype": "Line" },
+                                { "x": 100.0, "y": 100.0, "nodetype": "Line" }
+                            ],
+                            "closed": true
+                        }]
+                    }]
+                },
+                {
+                    "name": "adieresis",
+                    "category": "Base",
+                    "exported": true,
+                    "format_specific": { "metric_left": "=+20" },
+                    "layers": [{
+                        "id": "M1",
+                        "master": { "type": "DefaultForMaster", "master": "M1" },
+                        "width": 520.0,
+                        "shapes": [{
+                            "reference": "a",
+                            "transform": { "translation": [0.0, 0.0] },
+                            "format_specific": { "com.schriftgestalt.Glyphs.alignment": 1 }
+                        }]
+                    }]
+                },
+                {
+                    "name": "b",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "M1",
+                        "master": { "type": "DefaultForMaster", "master": "M1" },
+                        "width": 600.0,
+                        "shapes": [{
+                            "nodes": [
+                                { "x": 0.0, "y": 0.0, "nodetype": "Line" },
+                                { "x": 200.0, "y": 0.0, "nodetype": "Line" },
+                                { "x": 200.0, "y": 200.0, "nodetype": "Line" }
+                            ],
+                            "closed": true
+                        }]
+                    }]
+                }
+        ]);
+
+        let full_font: babelfont::Font = serde_json::from_value(font_json).expect("deserialize");
+        let baked_subset =
+            prepare_compile_facing_font(full_font.clone(), &[]).expect("initial bake");
+        let initial_x = match &baked_subset.glyphs.get("adieresis").unwrap().layers[0].shapes[0] {
+            babelfont::Shape::Component(c) => c.transform.translation.0,
+            _ => panic!("expected component"),
+        };
+        assert!(
+            (initial_x - 20.0).abs() < 1e-6,
+            "initial bake should shift adieresis component X to +20, got {initial_x}"
+        );
+
+        install_native_font_cache(full_font);
+        let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        let subset_key = "a\u{1f}adieresis\u{1f}b";
+        *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
+            subset_key: subset_key.to_string(),
+            filter_epoch,
+            cache_epoch: base_epoch,
+            options_fingerprint: 0,
+            font: Arc::new(baked_subset),
+        });
+
+        // Visual commit touching ONLY `b` must NOT re-bake untouched `adieresis`.
+        let updated_b_layer = serde_json::json!({
+            "id": "M1",
+            "master": { "type": "DefaultForMaster", "master": "M1" },
+            "width": 610.0,
+            "shapes": [{
+                "nodes": [
+                    { "x": 5.0, "y": 0.0, "nodetype": "Line" },
+                    { "x": 205.0, "y": 0.0, "nodetype": "Line" },
+                    { "x": 205.0, "y": 200.0, "nodetype": "Line" }
+                ],
+                "closed": true
+            }]
+        });
+        let changed_layers = vec![(
+            LayerTarget {
+                glyph_name: "b".to_string(),
+                layer_id: "M1".to_string(),
+            },
+            Some(updated_b_layer.clone()),
+        )];
+        let layer_target_glyphs: HashSet<String> = ["b".to_string()].into_iter().collect();
+        let patched = patch_filtered_font_cache_for_visual_commit(
+            subset_key,
+            &changed_layers,
+            &[],
+            &layer_target_glyphs,
+        )
+        .expect("patch should succeed");
+        assert!(
+            patched,
+            "patch_filtered_font_cache_for_visual_commit should hit"
+        );
+
+        let after_commit_x = {
+            let guard = FILTERED_FONT_CACHE.lock().unwrap();
+            let font = &guard.as_ref().unwrap().font;
+            match &font.glyphs.get("adieresis").unwrap().layers[0].shapes[0] {
+                babelfont::Shape::Component(c) => c.transform.translation.0,
+                _ => panic!("expected component"),
+            }
+        };
+        assert!(
+            (after_commit_x - 20.0).abs() < 1e-6,
+            "untouched adieresis must stay at +20 (not double-baked to +40), got {after_commit_x}"
+        );
+
+        // Live preview overlay touching ONLY `b` must also NOT re-bake `adieresis`.
+        let skip_layers: HashSet<LayerTarget> = [LayerTarget {
+            glyph_name: "b".to_string(),
+            layer_id: "M1".to_string(),
+        }]
+        .into_iter()
+        .collect();
+        let preview_layers = vec![(
+            LayerTarget {
+                glyph_name: "b".to_string(),
+                layer_id: "M1".to_string(),
+            },
+            updated_b_layer,
+        )];
+        let opts = CompilationOptions {
+            skip_kerning: false,
+            skip_features: false,
+            skip_metrics: false,
+            skip_outlines: false,
+            dont_use_production_names: true,
+            drop_incompatible_paths: true,
+            produce_varc_table: true,
+            ..Default::default()
+        };
+        // Align options_fingerprint in cache with `opts`.
+        FILTERED_FONT_CACHE
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .options_fingerprint = options_filter_fingerprint(&opts);
+        let preview_font = try_build_filtered_preview_from_cache(
+            subset_key,
+            filter_epoch,
+            base_epoch,
+            &opts,
+            &["a".to_string(), "adieresis".to_string(), "b".to_string()],
+            &preview_layers,
+            &skip_layers,
+        )
+        .expect("preview cache build ok")
+        .expect("preview cache should hit");
+        let after_preview_x =
+            match &preview_font.glyphs.get("adieresis").unwrap().layers[0].shapes[0] {
+                babelfont::Shape::Component(c) => c.transform.translation.0,
+                _ => panic!("expected component"),
+            };
+        assert!(
+            (after_preview_x - 20.0).abs() < 1e-6,
+            "preview overlay on b must keep untouched adieresis at +20, got {after_preview_x}"
+        );
+
+        // Topology change in overlay must bail out (return None) so DropIncompatiblePaths runs.
+        let topo_changed_b = serde_json::json!({
+            "id": "M1",
+            "master": { "type": "DefaultForMaster", "master": "M1" },
+            "width": 610.0,
+            "shapes": [{
+                "nodes": [
+                    { "x": 5.0, "y": 0.0, "nodetype": "Line" },
+                    { "x": 205.0, "y": 0.0, "nodetype": "Line" },
+                    { "x": 205.0, "y": 200.0, "nodetype": "Line" },
+                    { "x": 5.0, "y": 200.0, "nodetype": "Line" }
+                ],
+                "closed": true
+            }]
+        });
+        let topo_preview = try_build_filtered_preview_from_cache(
+            subset_key,
+            filter_epoch,
+            base_epoch,
+            &opts,
+            &["a".to_string(), "adieresis".to_string(), "b".to_string()],
+            &[(
+                LayerTarget {
+                    glyph_name: "b".to_string(),
+                    layer_id: "M1".to_string(),
+                },
+                topo_changed_b,
+            )],
+            &skip_layers,
+        )
+        .expect("topo check ok");
+        assert!(
+            topo_preview.is_none(),
+            "overlay with changed outline topology must bail out of FILTERED_FONT_CACHE"
+        );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn fast_ttf_patch_bails_out_for_feature_variation_glyphs() {
+        let mut font_json = serde_json::to_value(babelfont::Font::new()).expect("serialize empty");
+        font_json["axes"] = serde_json::json!([{
+            "tag": "wght",
+            "name": { "dflt": "Weight" },
+            "min": 400.0,
+            "default": 400.0,
+            "max": 700.0
+        }]);
+        font_json["masters"] = serde_json::json!([{
+            "id": "M1",
+            "name": { "dflt": "Regular" },
+            "location": { "wght": 400.0 },
+            "metrics": {},
+            "guides": [],
+            "kerning": {}
+        }]);
+        font_json["glyphs"] = serde_json::json!([{
+            "name": "dollar",
+            "category": "Base",
+            "exported": true,
+            "layers": [
+                {
+                    "id": "M1",
+                    "master": { "type": "DefaultForMaster", "master": "M1" },
+                    "width": 500.0,
+                    "shapes": []
+                },
+                {
+                    "id": "M1-var",
+                    "master": { "type": "AssociatedWithMaster", "master": "M1" },
+                    "width": 500.0,
+                    "shapes": [],
+                    "format_specific": {
+                        "com.schriftgestalt.Glyphs.attributes": {
+                            "axisRules": [{ "min": 550, "max": 700 }]
+                        }
+                    }
+                }
+            ]
+        }]);
+        let font: babelfont::Font = serde_json::from_value(font_json).expect("deserialize");
+        let opts = CompilationOptions {
+            skip_kerning: false,
+            skip_features: false,
+            skip_metrics: false,
+            skip_outlines: false,
+            dont_use_production_names: true,
+            drop_incompatible_paths: true,
+            produce_varc_table: false,
+            ..Default::default()
+        };
+        let result = try_fast_patch_compiled_ttf(
+            &font,
+            &[SmolStr::from("dollar")],
+            &opts,
+            &[],
+            &[
+                SmolStr::from(".notdef"),
+                SmolStr::from("dollar"),
+                SmolStr::from("dollar.VAR.0"),
+            ],
+        );
+        assert!(
+            result.is_none(),
+            "try_fast_patch_compiled_ttf must bail out when dirty glyph has feature variations"
+        );
+    }
+
+    #[test]
+    fn apply_yjs_update_for_glyph_shard_before_seed_skips_instead_of_clock_gap() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let meta = serde_json::json!({
+            "documentId": "glyph:g-unseeded",
+            "changedGlyphs": ["a"],
+            "layerTargets": []
+        })
+        .to_string();
+        let res = apply_yjs_update(&[0u8, 0u8], &meta).expect("should skip, not ClockGapError");
+        let parsed: serde_json::Value = serde_json::from_str(&res).expect("valid json");
+        assert_eq!(parsed["skipped"], "ydoc_not_initialized");
+        assert!(GLYPH_DOCS.lock().unwrap().is_empty());
 
         clear_font_cache();
         reset_ydoc_set();

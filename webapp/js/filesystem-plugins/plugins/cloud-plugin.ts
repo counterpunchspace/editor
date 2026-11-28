@@ -1515,6 +1515,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 ...(assetId === this._activeAssetId
                     ? {
                           canMutate: this._sessionAllowsMutation(),
+                          offlineLevel: this._offlineEditLimit.level,
                           readOnlyReason: this._engineReadOnlyReason()
                       }
                     : {}),
@@ -1556,6 +1557,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 ...(assetId === this._activeAssetId
                     ? {
                           canMutate: this._sessionAllowsMutation(),
+                          offlineLevel: this._offlineEditLimit.level,
                           readOnlyReason: this._engineReadOnlyReason()
                       }
                     : {}),
@@ -1935,17 +1937,20 @@ export class CloudPlugin extends FilesystemPlugin {
         if (state.readOnlyReason !== undefined) {
             window.patchSyncEngine?.setReadOnly?.(state.readOnlyReason);
         }
-        const offlineLevel: OfflineLevel =
-            state.offlineLevel === 'offline' || state.offlineLevel === 'paused'
-                ? state.offlineLevel
-                : 'none';
-        if (offlineLevel !== this._relayedOfflineLevel) {
-            this._relayedOfflineLevel = offlineLevel;
-            window.dispatchEvent(
-                new CustomEvent(OFFLINE_LEVEL_EVENT, {
-                    detail: { assetId: state.assetId, level: offlineLevel }
-                })
-            );
+        if (state.offlineLevel !== undefined) {
+            const offlineLevel: OfflineLevel =
+                state.offlineLevel === 'offline' ||
+                state.offlineLevel === 'paused'
+                    ? state.offlineLevel
+                    : 'none';
+            if (offlineLevel !== this._relayedOfflineLevel) {
+                this._relayedOfflineLevel = offlineLevel;
+                window.dispatchEvent(
+                    new CustomEvent(OFFLINE_LEVEL_EVENT, {
+                        detail: { assetId: state.assetId, level: offlineLevel }
+                    })
+                );
+            }
         }
         if (state.assetId) {
             this.setAssetNotice(state.assetId, state.notice ?? null);
@@ -4016,6 +4021,16 @@ export class CloudPlugin extends FilesystemPlugin {
                         status,
                         detail
                     );
+                }
+            },
+            onCoreTransportStatus: (status) => {
+                if (
+                    options.assetId === this._activeAssetId &&
+                    (this._liveSession === session ||
+                        this._attachingSession === session) &&
+                    !window.windowRole?.isLinkedWindow?.()
+                ) {
+                    this._offlineEditLimit.noteStatus(status);
                 }
             },
             onPendingSyncCountChange: (count) => {

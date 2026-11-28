@@ -121,6 +121,13 @@ export type CloudLiveSessionOptions = {
         status: CloudConnectionStatus,
         detail?: string
     ) => void;
+    /**
+     * Fired on every core transport disconnect/reconnect transition (even
+     * after first ready, when `onConnectionStatus` stays quiet to avoid UI
+     * flicker). Feeds `OfflineEditLimit` so offline detection and recovery
+     * stay accurate.
+     */
+    onCoreTransportStatus?: (status: CloudConnectionStatus) => void;
     onPendingSyncCountChange?: (count: number) => void;
     onTransferActivityChange?: (activity: CloudTransferActivity) => void;
     refreshCredentials?: () => Promise<{ token: string; roomUrl: string }>;
@@ -1105,7 +1112,8 @@ export class CloudLiveSession {
                     update,
                     collaborationMessage,
                     socketDocumentId,
-                    dependsOn
+                    dependsOn,
+                    { handToHttpIfSocketClosed: true }
                 );
             } catch (error) {
                 if (!(error instanceof CloudWalPersistError)) {
@@ -2671,12 +2679,14 @@ export class CloudLiveSession {
             status === 'authenticating' ||
             status === 'disconnected'
         ) {
+            this._options.onCoreTransportStatus?.(status);
             if (this._readyOnce) {
                 return;
             }
             this._reportedConnected = false;
         }
         if (status === 'error') {
+            this._options.onCoreTransportStatus?.(status);
             this._erroredDocuments.set(
                 FONT_CORE_DOCUMENT_ID,
                 detail || 'cloud connection error'
@@ -2772,6 +2782,7 @@ export class CloudLiveSession {
                 ].some(Boolean) && this._erroredDocuments.size === 0;
             const wasDegraded = this._degradedRetries > 0;
             this._degradedRetries = 0;
+            this._options.onCoreTransportStatus?.('connected');
             if (!stayConnected || recovered || wasDegraded) {
                 this._options.onConnectionStatus?.('connected');
             }
@@ -2806,6 +2817,7 @@ export class CloudLiveSession {
                 );
                 this._reportedConnected = true;
                 this._readyOnce = true;
+                this._options.onCoreTransportStatus?.('connected');
                 this._options.onConnectionStatus?.(
                     'connected',
                     `Degraded: ${detail}`

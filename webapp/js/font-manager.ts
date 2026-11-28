@@ -4866,7 +4866,9 @@ class FontManager {
                           features: ''
                       }
                     : await prepareCompileFilters(subsetForCompile ?? null);
-                if (compileFilters.drawingUpdates.length > 0) {
+                const stagedCompileFilterOverlay =
+                    compileFilters.drawingUpdates.length > 0;
+                if (stagedCompileFilterOverlay) {
                     await this.sendWorkerPreviewDrawingOverlay(
                         compileFilters.drawingUpdates as Array<{
                             glyphName: string;
@@ -4893,28 +4895,43 @@ class FontManager {
                     this.pendingFusedPreviewOverlay = null;
                 }
 
-                result = await fontCompilation.compileEditingFromJsonCached(
-                    requestedRevisionKey,
-                    subsetForCompile ?? [],
-                    {
-                        dragActive: dragActiveAtRequest,
-                        compileSource: incrementalChangeSource || undefined,
-                        selectedFeatures: resolvedFeatures,
-                        optionOverrides,
-                        usePatchedWorkerCache:
-                            dataFreshnessModeAtRequest ===
-                                'authoritative-worker-yjs' ||
-                            (isIncrementalEditingCompile &&
-                                wasJsonStale &&
-                                !forceFullWorkerCompile),
-                        usePreviewDrawingOverlay:
-                            dataFreshnessModeAtRequest ===
-                            'live-drag-worker-preview',
-                        ...(fusedPreviewOverlay
-                            ? { previewOverlay: fusedPreviewOverlay }
-                            : undefined)
+                try {
+                    result = await fontCompilation.compileEditingFromJsonCached(
+                        requestedRevisionKey,
+                        subsetForCompile ?? [],
+                        {
+                            dragActive: dragActiveAtRequest,
+                            compileSource: incrementalChangeSource || undefined,
+                            selectedFeatures: resolvedFeatures,
+                            optionOverrides,
+                            usePatchedWorkerCache:
+                                dataFreshnessModeAtRequest ===
+                                    'authoritative-worker-yjs' ||
+                                (isIncrementalEditingCompile &&
+                                    wasJsonStale &&
+                                    !forceFullWorkerCompile),
+                            usePreviewDrawingOverlay:
+                                dataFreshnessModeAtRequest ===
+                                'live-drag-worker-preview',
+                            ...(fusedPreviewOverlay
+                                ? { previewOverlay: fusedPreviewOverlay }
+                                : undefined)
+                        }
+                    );
+                } finally {
+                    // Only clear PREVIEW_OVERLAY when this compile staged
+                    // compile-filter drawing updates, so unrelated compiles
+                    // never clobber an active drag preview.
+                    if (stagedCompileFilterOverlay) {
+                        await this.enqueueWorkerPreviewSend(async () => {
+                            await fontCompilation
+                                .sendMessage({
+                                    type: 'clearPreviewDrawingOverlay'
+                                })
+                                .catch(() => undefined);
+                        });
                     }
-                );
+                }
 
                 timelineMark(
                     'font.compileEditing.closureToCompileBridge.compileResultReceived'

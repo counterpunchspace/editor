@@ -844,8 +844,32 @@ export class CloudAdapter implements FileSystemAdapter {
             checkpointLogId?: number | null;
         }
     ): Promise<void> {
-        if (this._destroyed) {
-            console.warn('CloudAdapter: already destroyed');
+        const generation = ++this._connectGeneration;
+        return this._connectWithCredentials(
+            bridge,
+            token,
+            roomUrl,
+            options,
+            generation
+        );
+    }
+
+    private async _connectWithCredentials(
+        bridge: PatchSyncEngine,
+        token: string,
+        roomUrl: string,
+        options:
+            | {
+                  bootstrapMode?: 'required' | 'if-present' | 'skip';
+                  checkpointLogId?: number | null;
+              }
+            | undefined,
+        generation: number
+    ): Promise<void> {
+        if (this._destroyed || generation !== this._connectGeneration) {
+            if (this._destroyed) {
+                console.warn('CloudAdapter: already destroyed');
+            }
             return;
         }
         this._hasSynced = false;
@@ -860,6 +884,9 @@ export class CloudAdapter implements FileSystemAdapter {
         this._bridge = bridge;
         this._directConnection = { token, roomUrl };
         await this._restorePersistentOutboxIntoBridge();
+        if (this._destroyed || generation !== this._connectGeneration) {
+            return;
+        }
         this._registerOutboundHook();
         this._subscribeFontModelReady();
         this._subscribeBrowserNetworkEvents();
@@ -889,6 +916,13 @@ export class CloudAdapter implements FileSystemAdapter {
             }
         } else if (options?.bootstrapMode !== 'skip') {
             await this._bootstrapFromR2(token, roomUrl);
+        }
+        if (this._destroyed || generation !== this._connectGeneration) {
+            return;
+        }
+        if (this._isBrowserOffline()) {
+            this._setStatus('disconnected', 'Browser is offline');
+            return;
         }
 
         await this._openWebSocket(token, roomUrl);
@@ -1130,7 +1164,12 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _handleBrowserOffline(): void {
-        if (this._destroyed) {
+        if (
+            this._destroyed ||
+            this._reconnectForbidden ||
+            this._accessRevoked ||
+            this._signedOut
+        ) {
             return;
         }
 
@@ -1159,7 +1198,13 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _handleBrowserOnline(): void {
-        if (this._destroyed || !this._bridge) {
+        if (
+            this._destroyed ||
+            !this._bridge ||
+            this._reconnectForbidden ||
+            this._accessRevoked ||
+            this._signedOut
+        ) {
             return;
         }
 
@@ -1775,7 +1820,14 @@ export class CloudAdapter implements FileSystemAdapter {
     // ── WebSocket lifecycle ───────────────────────────────────────
 
     private async _connectWebSocket(): Promise<void> {
-        if (this._destroyed) return;
+        if (
+            this._destroyed ||
+            this._reconnectForbidden ||
+            this._accessRevoked ||
+            this._signedOut
+        ) {
+            return;
+        }
         const generation = ++this._connectGeneration;
         try {
             const { token, roomUrl } = await this._fetchRoomToken();
@@ -4688,10 +4740,18 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         const skipBootstrap = this._canSkipBootstrapOnReconnect;
         try {
-            await this.connectWithCredentials(bridge, token, roomUrl, {
-                bootstrapMode: skipBootstrap ? 'skip' : 'if-present',
-                checkpointLogId: skipBootstrap ? this._checkpointLogId : null
-            });
+            await this._connectWithCredentials(
+                bridge,
+                token,
+                roomUrl,
+                {
+                    bootstrapMode: skipBootstrap ? 'skip' : 'if-present',
+                    checkpointLogId: skipBootstrap
+                        ? this._checkpointLogId
+                        : null
+                },
+                generation
+            );
         } catch (error) {
             if (
                 this._destroyed ||

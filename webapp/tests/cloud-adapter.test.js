@@ -7056,4 +7056,66 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
             a2.disconnect();
         }
     });
+
+    it('browser online/offline handlers do not clobber terminal error or reconnect when forbidden/revoked/signed-out', () => {
+        for (const setup of [
+            (a) => a._failDocument(new Error('gap'), 'unsent-row-gap'),
+            (a) => a.markAccessRevoked('Access revoked'),
+            (a) => a.markSignedOut()
+        ]) {
+            const adapter = new CloudAdapter({ assetId: 'asset-1' });
+            adapter._bridge = { markDocumentBroken: jest.fn() };
+            const reconnectDirect = jest.spyOn(
+                adapter,
+                '_reconnectDirectConnection'
+            );
+            const connectWs = jest.spyOn(adapter, '_connectWebSocket');
+            setup(adapter);
+            expect(adapter.status).toBe('error');
+
+            adapter._handleBrowserOffline();
+            expect(adapter.status).toBe('error');
+
+            adapter._handleBrowserOnline();
+            expect(adapter.status).toBe('error');
+            expect(reconnectDirect).not.toHaveBeenCalled();
+            expect(connectWs).not.toHaveBeenCalled();
+            adapter.disconnect();
+        }
+    });
+
+    it('connectWithCredentials aborts without leaking listeners or opening socket if disconnect() runs during WAL restore', async () => {
+        const adapter = new CloudAdapter({ assetId: 'asset-1' });
+        let releaseRestore;
+        jest.spyOn(
+            adapter,
+            '_restorePersistentOutboxIntoBridge'
+        ).mockImplementation(
+            () =>
+                new Promise((resolve) => {
+                    releaseRestore = resolve;
+                })
+        );
+        const openWs = jest
+            .spyOn(adapter, '_openWebSocket')
+            .mockResolvedValue();
+        const addWinListener = jest.spyOn(window, 'addEventListener');
+        try {
+            const connectPromise = adapter.connectWithCredentials(
+                {},
+                'tok',
+                'wss://rooms.example/room/asset-1',
+                { bootstrapMode: 'skip' }
+            );
+            adapter.disconnect();
+            releaseRestore();
+            await connectPromise;
+            expect(openWs).not.toHaveBeenCalled();
+            expect(addWinListener).not.toHaveBeenCalled();
+        } finally {
+            addWinListener.mockRestore();
+            openWs.mockRestore();
+            adapter.disconnect();
+        }
+    });
 });

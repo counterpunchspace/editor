@@ -2788,4 +2788,92 @@ describe('CloudLiveSession', () => {
         expect(session._adapters.has('glyph:drain')).toBe(false);
         session.disconnect();
     });
+
+    test('onCoreTransportStatus reports core disconnects and reconnect completions while onConnectionStatus stays quiet after _readyOnce', async () => {
+        const uiStatuses = [];
+        const transportStatuses = [];
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip',
+            onConnectionStatus: (status) => uiStatuses.push(status),
+            onCoreTransportStatus: (status) => transportStatuses.push(status)
+        });
+        await session.syncLiveDocumentIds([]);
+        expect(session._readyOnce).toBe(true);
+        uiStatuses.length = 0;
+        transportStatuses.length = 0;
+
+        // Core drops (e.g. liveness timeout or offline) and reconnects.
+        session._onCoreAdapterStatus('disconnected', 'Browser is offline');
+        session._onCoreAdapterStatus('connecting', 'Reconnecting');
+        session._onCoreAdapterStatus('syncing');
+        expect(uiStatuses).toEqual([]);
+        expect(transportStatuses).toEqual([
+            'disconnected',
+            'connecting',
+            'syncing'
+        ]);
+
+        // Reconnect completes ready barrier.
+        session._onCoreAdapterStatus('connected');
+        await session._barrierPromise;
+        expect(uiStatuses).toEqual([]);
+        expect(transportStatuses).toEqual([
+            'disconnected',
+            'connecting',
+            'syncing',
+            'connected'
+        ]);
+        session.disconnect();
+    });
+
+    test('relayForwardedUpdate hands glyph edit to HTTP if its socket closes while WAL write is in flight', async () => {
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip'
+        });
+        session._wal._loaded = true;
+        await session.syncLiveDocumentIds(['glyph:relay-race']);
+        const adapter = session._adapters.get('glyph:relay-race');
+        // Force immediate close on switch (simulating unsynced/reconnecting socket).
+        adapter.isTransportSynced = () => false;
+
+        let releaseWalAppend;
+        const walAppendBlocked = new Promise((resolve) => {
+            releaseWalAppend = resolve;
+        });
+        const origAppend = session._wal.append.bind(session._wal);
+        jest.spyOn(session._wal, 'append').mockImplementation(async (rec) => {
+            await walAppendBlocked;
+            return origAppend(rec);
+        });
+        const queueHttpSpy = jest.spyOn(session, '_queueWalRowsForHttp');
+
+        const relayPromise = session.relayForwardedUpdate(
+            new Uint8Array([1, 2, 3]),
+            testEnvelope('tx-relay-race'),
+            'glyph:relay-race'
+        );
+
+        // Switch away while WAL append is still in flight.
+        await session.syncLiveDocumentIds([]);
+        expect(session._adapters.has('glyph:relay-race')).toBe(false);
+        queueHttpSpy.mockClear();
+
+        // Release WAL append; _writeOutgoingRow must hand the row to HTTP.
+        releaseWalAppend();
+        await relayPromise;
+        expect(queueHttpSpy).toHaveBeenCalledWith(
+            new Set(['glyph:relay-race'])
+        );
+        session.disconnect();
+    });
 });

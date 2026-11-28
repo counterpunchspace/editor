@@ -1578,6 +1578,14 @@ self.onmessage = async (event) => {
                 if (!initialized) {
                     await initializeWasm();
                 }
+                // Clear JS-side closure sentinels BEFORE mutating Rust state so
+                // a mid-way failure never leaves stale priming keys behind.
+                cachedBabelfontJson = null;
+                cachedBaseSubsetKey = null;
+                cachedClosureGlyphCount = null;
+                cachedPreviewBaseSubsetKey = null;
+                cachedPreviewClosureGlyphCount = null;
+                fontCacheEpoch += 1;
                 if (Array.isArray(documents) && documents.length) {
                     if (preserveLocalFont === true) {
                         reset_ydoc_set_preserving_font_cache();
@@ -1607,18 +1615,6 @@ self.onmessage = async (event) => {
                             : new Uint8Array(state);
                     init_ydoc_from_state(ensureCoreUpdateHasGlyphsMap(raw));
                 }
-                // init_ydoc_from_state seeds the Y.Doc AND populates all
-                // caches from it, so the worker is immediately compile-ready
-                // without a separate storeFontJson call.
-                // The JS-side fontCacheEpoch is managed by the init_ydoc_from_state
-                // Rust call (it increments FONT_CACHE_EPOCH), so reset our local
-                // copy to match — the next compile will re-prime closure state.
-                cachedBabelfontJson = null;
-                cachedBaseSubsetKey = null;
-                cachedClosureGlyphCount = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                fontCacheEpoch += 1;
                 self.postMessage({ id, type: 'seedYdoc', success: true });
             } catch (e: any) {
                 console.error('[Fontc Worker] seedYdoc error:', e);
@@ -1643,6 +1639,14 @@ self.onmessage = async (event) => {
                         'replaceYdocDocuments requires at least one shard'
                     );
                 }
+                // Clear JS-side closure sentinels BEFORE mutating Rust state so
+                // a mid-way failure never leaves stale priming keys behind.
+                cachedBabelfontJson = null;
+                cachedBaseSubsetKey = null;
+                cachedClosureGlyphCount = null;
+                cachedPreviewBaseSubsetKey = null;
+                cachedPreviewClosureGlyphCount = null;
+                fontCacheEpoch += 1;
                 const seededGlyphIds: string[] = [];
                 let hasNonGlyphShard = false;
                 for (const document of documents) {
@@ -1677,12 +1681,6 @@ self.onmessage = async (event) => {
                 } else {
                     rebuild_caches_from_ydoc_set();
                 }
-                cachedBabelfontJson = null;
-                cachedBaseSubsetKey = null;
-                cachedClosureGlyphCount = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                fontCacheEpoch += 1;
                 self.postMessage({
                     id,
                     type: 'replaceYdocDocuments',

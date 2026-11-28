@@ -423,26 +423,33 @@ function resolveMatchingDrawingTarget(
     );
 }
 
+type SourceDrawingContext = {
+    glyphName: string | null | undefined;
+    activeDrawingId: string | null | undefined;
+    sourceDrawing: DrawingLike | null;
+};
+
 function buildTargetsForGlyphNames(
     fontModel: FontModelLike,
     glyphNames: Iterable<string>,
     sourceGlyphNames: Set<string>,
-    activeDrawingId: string | null | undefined,
-    sourceDrawing: DrawingLike | null
+    sourceContexts: SourceDrawingContext[]
 ): WorkerReplayTarget[] {
     const targets: WorkerReplayTarget[] = [];
     for (const glyphName of glyphNames) {
         if (sourceGlyphNames.has(glyphName)) {
             continue;
         }
-        const target = resolveMatchingDrawingTarget(
-            fontModel,
-            glyphName,
-            activeDrawingId,
-            sourceDrawing
-        );
-        if (target) {
-            targets.push(target);
+        for (const context of sourceContexts) {
+            const target = resolveMatchingDrawingTarget(
+                fontModel,
+                glyphName,
+                context.activeDrawingId,
+                context.sourceDrawing
+            );
+            if (target) {
+                targets.push(target);
+            }
         }
     }
     return normalizeWorkerReplayTargets(targets);
@@ -456,25 +463,27 @@ function buildTargetsForGlyphNames(
 function collectAutomaticAlignedDependentGlyphNames(
     fontModel: FontModelLike,
     candidateGlyphNames: Iterable<string>,
-    activeDrawingId: string | null | undefined,
-    sourceDrawing: DrawingLike | null
+    sourceContexts: SourceDrawingContext[]
 ): Set<string> {
     const automaticGlyphNames = new Set<string>();
     for (const glyphName of candidateGlyphNames) {
-        const target = resolveMatchingDrawingTarget(
-            fontModel,
-            glyphName,
-            activeDrawingId,
-            sourceDrawing
-        );
-        if (!target) {
-            continue;
-        }
-        const drawing = fontModel
-            .findGlyph?.(glyphName)
-            ?.findDrawingById?.(target.layerId);
-        if (drawing?.isAutomaticAlignedDrawing?.()) {
-            automaticGlyphNames.add(glyphName);
+        for (const context of sourceContexts) {
+            const target = resolveMatchingDrawingTarget(
+                fontModel,
+                glyphName,
+                context.activeDrawingId,
+                context.sourceDrawing
+            );
+            if (!target) {
+                continue;
+            }
+            const drawing = fontModel
+                .findGlyph?.(glyphName)
+                ?.findDrawingById?.(target.layerId);
+            if (drawing?.isAutomaticAlignedDrawing?.()) {
+                automaticGlyphNames.add(glyphName);
+                break;
+            }
         }
     }
     return automaticGlyphNames;
@@ -673,6 +682,48 @@ export function computeDrawingRecompositionClosure(options: {
         ...visibleMetricsPrerequisites
     ]);
 
+    const sourceDrawingContexts: SourceDrawingContext[] = [];
+    const seenSourceContextKeys = new Set<string>();
+    const pushSourceContext = (
+        glyphName: string | null | undefined,
+        drawingId: string | null | undefined
+    ): void => {
+        if (!drawingId) {
+            return;
+        }
+        const key = `${glyphName ?? ''}@@${drawingId}`;
+        if (seenSourceContextKeys.has(key)) {
+            return;
+        }
+        seenSourceContextKeys.add(key);
+        const drawing =
+            glyphName && drawingId
+                ? (fontModel
+                      .findGlyph?.(glyphName)
+                      ?.findDrawingById?.(drawingId) ?? null)
+                : null;
+        sourceDrawingContexts.push({
+            glyphName,
+            activeDrawingId: drawingId,
+            sourceDrawing: drawing
+        });
+    };
+    for (const target of sourceTargets) {
+        pushSourceContext(target.glyphName, target.layerId);
+    }
+    if (sourceDrawingContexts.length === 0) {
+        sourceDrawingContexts.push({
+            glyphName: sourceGlyphName,
+            activeDrawingId,
+            sourceDrawing:
+                sourceGlyphName && activeDrawingId
+                    ? (fontModel
+                          .findGlyph?.(sourceGlyphName)
+                          ?.findDrawingById?.(activeDrawingId) ?? null)
+                    : null
+        });
+    }
+
     // ── Model recomposition: automatic composites ───────────────────────
     // rebuildAutomaticCompositesForGlyphs already gates on
     // isAutomaticAlignedDrawing() and returns only glyphs whose stored
@@ -681,7 +732,10 @@ export function computeDrawingRecompositionClosure(options: {
         touchesGeometry &&
         typeof fontModel.rebuildAutomaticCompositesForGlyphs === 'function'
     ) {
-        const preferredTarget = sourceTargets[0] ?? null;
+        const singleSourceContext =
+            sourceDrawingContexts.length === 1
+                ? sourceDrawingContexts[0]
+                : null;
         const affectedComposites: Set<string> = wrap(() => {
             if (
                 layoutInvalidationGlyphNames.size > 0 &&
@@ -697,11 +751,13 @@ export function computeDrawingRecompositionClosure(options: {
                 {
                     ...(allowedGlyphNames ? { allowedGlyphNames } : {}),
                     ...(preserveGlyphNames ? { preserveGlyphNames } : {}),
-                    ...(preferredTarget?.layerId
+                    ...(singleSourceContext?.activeDrawingId &&
+                    singleSourceContext.glyphName
                         ? {
-                              preferredDrawingId: preferredTarget.layerId,
+                              preferredDrawingId:
+                                  singleSourceContext.activeDrawingId,
                               preferredSourceGlyphName:
-                                  preferredTarget.glyphName
+                                  singleSourceContext.glyphName
                           }
                         : {})
                 }
@@ -737,13 +793,6 @@ export function computeDrawingRecompositionClosure(options: {
             recomposeGlyphNames.add(depGlyphName);
         }
     }
-
-    const sourceDrawing =
-        sourceGlyphName && activeDrawingId
-            ? (fontModel
-                  .findGlyph?.(sourceGlyphName)
-                  ?.findDrawingById?.(activeDrawingId) ?? null)
-            : null;
 
     // Persist transitive metrics-key dependents and automatic composites on
     // commit (`scope === 'all'`) even when the rebuild/metrics pass is a no-op
@@ -799,8 +848,7 @@ export function computeDrawingRecompositionClosure(options: {
         for (const glyphName of collectAutomaticAlignedDependentGlyphNames(
             fontModel,
             automaticCandidates,
-            activeDrawingId,
-            sourceDrawing
+            sourceDrawingContexts
         )) {
             if (allowedGlyphNames && !allowedGlyphNames.has(glyphName)) {
                 continue;
@@ -813,8 +861,7 @@ export function computeDrawingRecompositionClosure(options: {
         fontModel,
         recomposeGlyphNames,
         sourceGlyphNames,
-        activeDrawingId,
-        sourceDrawing
+        sourceDrawingContexts
     );
     const invalidateOnlyGlyphNames = new Set(
         [...invalidateGlyphNames].filter(
@@ -825,8 +872,7 @@ export function computeDrawingRecompositionClosure(options: {
         fontModel,
         invalidateOnlyGlyphNames,
         sourceGlyphNames,
-        activeDrawingId,
-        sourceDrawing
+        sourceDrawingContexts
     );
     const dependentTargets = normalizeWorkerReplayTargets([
         ...recomposeTargets,

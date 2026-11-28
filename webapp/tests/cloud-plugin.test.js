@@ -5533,4 +5533,53 @@ describe('CloudPlugin Phase B hardening', () => {
             fetchRoomTokenSpy.mockRestore();
         }
     });
+
+    test('_updateConnectionStatus and _updatePendingSyncCount include offlineLevel and applyRelayedConnectionState preserves it when omitted', () => {
+        const plugin = new CloudPlugin();
+        plugin._activeAssetId = 'asset-1';
+        plugin._offlineEditLimit._level = 'offline';
+        const broadcasted = [];
+        const prevRole = window.windowRole;
+        const prevSync = window.windowSync;
+        window.windowRole = {
+            isMainWindow: () => true,
+            isLinkedWindow: () => false
+        };
+        window.windowSync = {
+            broadcastCloudConnectionStatus: (state) => broadcasted.push(state)
+        };
+        try {
+            plugin._updateConnectionStatus('asset-1', 'disconnected');
+            plugin._updatePendingSyncCount('asset-1', 2);
+            expect(broadcasted).toHaveLength(2);
+            expect(broadcasted[0].offlineLevel).toBe('offline');
+            expect(broadcasted[1].offlineLevel).toBe('offline');
+
+            // Linked window receives offline level, then a message without offlineLevel.
+            window.windowRole = {
+                isMainWindow: () => false,
+                isLinkedWindow: () => true
+            };
+            plugin.applyRelayedConnectionState({
+                assetId: 'asset-1',
+                status: 'disconnected',
+                offlineLevel: 'offline'
+            });
+            expect(plugin.getOfflineLevel()).toBe('offline');
+            plugin.applyRelayedConnectionState({
+                assetId: 'other-asset',
+                status: 'connected'
+            });
+            expect(plugin.getOfflineLevel()).toBe('offline');
+            plugin.applyRelayedConnectionState({
+                assetId: 'asset-1',
+                status: 'connected',
+                offlineLevel: 'none'
+            });
+            expect(plugin.getOfflineLevel()).toBe('none');
+        } finally {
+            window.windowRole = prevRole;
+            window.windowSync = prevSync;
+        }
+    });
 });

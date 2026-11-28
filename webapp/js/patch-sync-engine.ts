@@ -67,6 +67,7 @@ import {
     historyReplayValue,
     isSnapshotRootPath,
     getPathSegments,
+    invalidateHistoryStateCache,
     isReplayableHistoryEntry,
     joinPathWithGlyphSeparator,
     normalizeWorkerReplayTargets,
@@ -10640,9 +10641,17 @@ export class PatchSyncEngine {
                 undoScope: scope,
                 path:
                     scope === 'layer' && target.glyphName && target.layerId
-                        ? `glyphs.${target.glyphName}.layers.${target.layerId}`
+                        ? joinPathWithGlyphSeparator([
+                              'glyphs',
+                              target.glyphName,
+                              'layers',
+                              target.layerId
+                          ])
                         : scope === 'glyph' && target.glyphName
-                          ? `glyphs.${target.glyphName}`
+                          ? joinPathWithGlyphSeparator([
+                                'glyphs',
+                                target.glyphName
+                            ])
                           : 'font',
                 oldValue: undefined,
                 newValue: historyAction,
@@ -15599,6 +15608,7 @@ export class PatchSyncEngine {
                 }
             }
         }
+        invalidateHistoryStateCache(this._changeLog);
         this._historyGlyphNames = null;
         this._notifyChangeLogListeners();
     }
@@ -16061,7 +16071,12 @@ export class PatchSyncEngine {
                 ...fields,
                 op: 'set' as ChangeOp,
                 // Colon form: a glyph name may contain dots (`a.ss01`).
-                path: `glyphs.${target.glyphName}:layers.${target.layerId}`,
+                path: joinPathWithGlyphSeparator([
+                    'glyphs',
+                    target.glyphName,
+                    'layers',
+                    target.layerId
+                ]),
                 oldValue: undefined,
                 newValue: undefined,
                 workerReplayTargets: [target]
@@ -16294,12 +16309,13 @@ export class PatchSyncEngine {
                 continue;
             }
             // On undo, any active edit applied/redone after `item` sits above
-            // it. On redo, only a *new* edit created after `item` was undone
-            // conflicts — an earlier item just redone in LIFO order does not.
+            // it. On redo, any active edit created after `item` (whether brand
+            // new or redone out of order) sits above it — an earlier item just
+            // redone in LIFO order does not.
             const isLater =
                 direction === 'undo'
                     ? other.transitionSeq > item.transitionSeq
-                    : other.createdSeq > item.transitionSeq;
+                    : other.createdSeq > item.createdSeq;
             if (!isLater) {
                 continue;
             }
@@ -17746,6 +17762,7 @@ export class PatchSyncEngine {
             return;
         }
         this._changeLog.splice(0, cut);
+        invalidateHistoryStateCache(this._changeLog);
         this._lastLocalUpdateLogIndex -= cut;
         this._lastBroadcastLogIndex -= cut;
         this._historyGlyphNames = null;
