@@ -185,6 +185,18 @@ export class RemoteCascadePreview {
         return [...this.toCheck];
     }
 
+    /**
+     * Immediately run any queued stored-composite repair checks without
+     * waiting for the debounce timer (no-op if destroyed, busy, or empty).
+     */
+    flushPendingChecks(): void {
+        if (this.destroyed || !this.toCheck.size || this.host.isBusyLocally()) {
+            return;
+        }
+        this.runPendingChecks();
+        this.armTimer();
+    }
+
     /** Drawings this window shows ahead of its documents. */
     get pendingTargets(): CascadeDrawingTarget[] {
         return [...this.pending.values()].map((entry) => entry.target);
@@ -476,18 +488,7 @@ export class RemoteCascadePreview {
             );
         }
         if (checkDue) {
-            const glyphNames = [...this.toCheck];
-            this.toCheck.clear();
-            this.checkDueAt = Number.POSITIVE_INFINITY;
-            this.firstUncheckedAt = Number.POSITIVE_INFINITY;
-            const repaired = this.host.repairComposites(
-                glyphNames,
-                this.pendingTargets
-            );
-            recordCollabTrace('cascade-repair', glyphNames, {
-                checked: glyphNames,
-                written: repaired.map((t) => `${t.glyphName}/${t.layerId}`)
-            });
+            this.runPendingChecks();
         }
         // Settling drops the worker's whole overlay (a write by updating
         // the worker, a revert by clearing it); stage what is still pending.
@@ -495,5 +496,20 @@ export class RemoteCascadePreview {
             this.queueRefresh();
         }
         this.armTimer();
+    }
+
+    private runPendingChecks(): void {
+        const glyphNames = [...this.toCheck];
+        this.toCheck.clear();
+        this.checkDueAt = Number.POSITIVE_INFINITY;
+        this.firstUncheckedAt = Number.POSITIVE_INFINITY;
+        const repaired = this.host.repairComposites(
+            glyphNames,
+            this.pendingTargets
+        );
+        recordCollabTrace('cascade-repair', glyphNames, {
+            checked: glyphNames,
+            written: repaired.map((t) => `${t.glyphName}/${t.layerId}`)
+        });
     }
 }

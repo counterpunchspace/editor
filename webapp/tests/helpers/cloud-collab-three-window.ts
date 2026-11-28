@@ -162,6 +162,18 @@ export async function saveCurrentFontToCloud(
 
 export function editorHrefWithTestMode(href: string): string {
     const url = new URL(href, LOCAL_EDITOR_ORIGIN);
+    // When parallel fuzzers share one local website (`EDITOR_APP_URL` pinned to
+    // the first runner's port), rewrite localhost invite redirects back to this
+    // runner's own editor origin so each run stays isolated on its own server.
+    const localEditor = new URL(LOCAL_EDITOR_ORIGIN);
+    if (
+        url.hostname === 'localhost' &&
+        localEditor.hostname === 'localhost' &&
+        url.host !== localEditor.host
+    ) {
+        url.protocol = localEditor.protocol;
+        url.host = localEditor.host;
+    }
     url.searchParams.set('test', 'true');
     url.searchParams.set('examples', 'core');
     return url.toString();
@@ -573,9 +585,17 @@ export async function overviewTileState(
                 return digests;
             };
             const tileLocation = overview?.currentLocation ?? {};
-            const atTile = await outlinesAt(tileLocation);
-            const atTileBinaryDigests = await binaryDigestsAt(tileLocation);
-            const atFixed = await outlinesAt(fixedLocation);
+            const sameLocation =
+                JSON.stringify(tileLocation) === JSON.stringify(fixedLocation);
+            const [atTile, atTileBinaryDigests, atFixedOrNull] =
+                await Promise.all([
+                    outlinesAt(tileLocation),
+                    binaryDigestsAt(tileLocation),
+                    sameLocation
+                        ? Promise.resolve(null)
+                        : outlinesAt(fixedLocation)
+                ]);
+            const atFixed = atFixedOrNull ?? atTile;
             const tiles = Array.from(
                 overview?.tiles?.values?.() ?? []
             ) as Array<{
@@ -1175,21 +1195,34 @@ async function readRoomStatuses(
     }
     const base = new URL(session.roomUrl);
     base.protocol = base.protocol === 'wss:' ? 'https:' : 'http:';
-    for (const documentId of documentIds) {
-        const url = new URL(base.toString());
-        // The debug route names the room raw: `<asset>:<shard>`, colons included.
-        url.pathname = `/room/${session.assetId}:${documentId}/status`;
-        url.search = '';
-        const response = await fetch(url, {
-            headers: { Authorization: `Bearer ${ROOM_STATUS_TOKEN}` }
-        });
-        const body: any = await response.json().catch(() => ({}));
-        if (!response.ok) {
-            throw new Error(
-                `room status ${documentId}: ${response.status} ${JSON.stringify(body).slice(0, 200)}`
-            );
+    const LOCAL_STATUS_BATCH = 16;
+    for (
+        let start = 0;
+        start < documentIds.length;
+        start += LOCAL_STATUS_BATCH
+    ) {
+        const batch = documentIds.slice(start, start + LOCAL_STATUS_BATCH);
+        const entries = await Promise.all(
+            batch.map(async (documentId) => {
+                const url = new URL(base.toString());
+                // The debug route names the room raw: `<asset>:<shard>`, colons included.
+                url.pathname = `/room/${session.assetId}:${documentId}/status`;
+                url.search = '';
+                const response = await fetch(url, {
+                    headers: { Authorization: `Bearer ${ROOM_STATUS_TOKEN}` }
+                });
+                const body: any = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                    throw new Error(
+                        `room status ${documentId}: ${response.status} ${JSON.stringify(body).slice(0, 200)}`
+                    );
+                }
+                return [documentId, body] as const;
+            })
+        );
+        for (const [documentId, body] of entries) {
+            out[documentId] = body;
         }
-        out[documentId] = body;
     }
     return out;
 }
@@ -1233,34 +1266,35 @@ export async function readRoomCounters(
  * glyph, so it lands in whatever is measured next.
  */
 export async function unsettledCollabWork(pages: Page[]): Promise<string[]> {
-    const out: string[] = [];
-    for (const [index, page] of pages.entries()) {
-        const work: string[] = await page.evaluate(() => {
-            const w = window as any;
-            const plugin = w.cloudPlugin;
-            const preview = w.remoteCascadePreview;
-            return [
-                ...[...(plugin?._glyphCatchUpInFlight ?? [])].map(
-                    (id: string) => `catch-up ${id}`
-                ),
-                ...[...(plugin?._glyphCatchUpAgain ?? [])].map(
-                    (id: string) => `catch-up again ${id}`
-                ),
-                ...[...(plugin?._glyphCatchUpRetryIds ?? [])].map(
-                    (id: string) => `catch-up retry ${id}`
-                ),
-                ...(preview?.pendingTargets ?? []).map(
-                    (target: { glyphName: string; layerId: string }) =>
-                        `preview ${target.glyphName}/${target.layerId}`
-                ),
-                ...(preview?.pendingChecks ?? []).map(
-                    (glyphName: string) => `check ${glyphName}`
-                )
-            ];
-        });
-        out.push(...work.map((item) => `window ${index}: ${item}`));
-    }
-    return out;
+    const perPage = await Promise.all(
+        pages.map(async (page, index) => {
+            const work: string[] = await page.evaluate(() => {
+                const w = window as any;
+                const plugin = w.cloudPlugin;
+                const preview = w.remoteCascadePreview;
+                return [
+                    ...[...(plugin?._glyphCatchUpInFlight ?? [])].map(
+                        (id: string) => `catch-up ${id}`
+                    ),
+                    ...[...(plugin?._glyphCatchUpAgain ?? [])].map(
+                        (id: string) => `catch-up again ${id}`
+                    ),
+                    ...[...(plugin?._glyphCatchUpRetryIds ?? [])].map(
+                        (id: string) => `catch-up retry ${id}`
+                    ),
+                    ...(preview?.pendingTargets ?? []).map(
+                        (target: { glyphName: string; layerId: string }) =>
+                            `preview ${target.glyphName}/${target.layerId}`
+                    ),
+                    ...(preview?.pendingChecks ?? []).map(
+                        (glyphName: string) => `check ${glyphName}`
+                    )
+                ];
+            });
+            return work.map((item) => `window ${index}: ${item}`);
+        })
+    );
+    return perPage.flat();
 }
 
 /** Wait until no window has catch-ups or cascades left from earlier edits. */
@@ -1276,6 +1310,23 @@ export async function waitForSettledCollabWork(
             message: `${label}: earlier catch-ups and cascades settle`
         })
         .toEqual([]);
+}
+
+/**
+ * Fingerprint of non-keepalive room traffic across `recorders` (binary frames,
+ * HTTP requests, and socket lifecycle events), used to check whether traffic
+ * stayed quiet between two points.
+ */
+export function roomTrafficQuietSignature(
+    recorders: CloudRoomTraffic[]
+): string {
+    return JSON.stringify(
+        recorders.map((traffic) => [
+            traffic.frames.filter((frame) => frame.binary).length,
+            traffic.requests.length,
+            traffic.sockets.length
+        ])
+    );
 }
 
 /**
@@ -1305,14 +1356,7 @@ export async function settledRoomTrafficStart(
     // Ignore text keepalive ping/pong frames when checking for quiet traffic;
     // summarizeRoomTraffic and expectGlyphEditOverWebSocket only count binary
     // frames, HTTP requests, and socket lifecycle events.
-    const quietTraffic = () =>
-        JSON.stringify(
-            recorders.map((traffic) => [
-                traffic.frames.filter((frame) => frame.binary).length,
-                traffic.requests.length,
-                traffic.sockets.length
-            ])
-        );
+    const quietTraffic = () => roomTrafficQuietSignature(recorders);
     let mark = markCloudRoomTraffic(...recorders);
     let prevTraffic = quietTraffic();
     let rooms = await readRoomCounters(page, documentIds);

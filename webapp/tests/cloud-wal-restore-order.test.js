@@ -630,4 +630,34 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
         expect(adapter.sendForwardedUpdate).not.toHaveBeenCalled();
         session.disconnect();
     });
+
+    test('late persistOutgoingUpdate after HTTP ack does not resurrect WAL row', async () => {
+        const doc = new Y.Doc();
+        const { session } = sessionFor(doc, []);
+        const appended = [];
+        session._wal.append = jest.fn(async (record) => {
+            appended.push(record);
+        });
+        session._wal.releaseStaged = jest.fn();
+        session._wal.holdStaged = jest.fn();
+        const msg = envelope('tx-late-persist');
+        const packet = session._queueHttpPacket(
+            GLYPH,
+            new Uint8Array([1, 2, 3]),
+            msg,
+            null
+        );
+        // Simulate `_publishHttpHead` already having durably published and
+        // acknowledged this transaction before `PatchSyncEngine`'s global
+        // `_cloudEmitPersistChain` calls `persistOutgoingUpdate`.
+        session._rememberAckedClientTx(GLYPH, packet.clientTransactionId);
+        const persisted = await session.persistOutgoingUpdate(
+            new Uint8Array([1, 2, 3]),
+            msg,
+            GLYPH
+        );
+        expect(persisted).toBe(true);
+        expect(appended).toHaveLength(0);
+        session.disconnect();
+    });
 });

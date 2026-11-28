@@ -5,6 +5,7 @@
  */
 import { expect, type Page } from '@playwright/test';
 import { rectLineNodes } from './babelfont-test-data';
+import { FUZZ_FRESH_COMPILED_CACHE_KEY } from './fuzz-binary-checks';
 
 export const FUZZ_STATIONS = [
     { id: 'M1', wght: 100 },
@@ -720,7 +721,20 @@ export async function loadCatalogGlyphs(page: Page): Promise<string[]> {
     }, FUZZ_TEXT);
 }
 
-export async function readFuzzSnapshot(page: Page): Promise<FuzzSnapshot> {
+export type FuzzConvergeState = {
+    snapshot: FuzzSnapshot;
+    broken: string[];
+    pendingTargets: string[];
+    pendingChecks: string[];
+};
+
+/**
+ * Snapshot + broken-document + cascade-preview state in a single `page.evaluate`,
+ * avoiding 4 serial CDP round-trips per window during `converge`.
+ */
+export async function readFuzzConvergeState(
+    page: Page
+): Promise<FuzzConvergeState> {
     return page.evaluate(
         ({ names, featureTag, newPrefix }) => {
             const w = window as any;
@@ -943,16 +957,34 @@ export async function readFuzzSnapshot(page: Page): Promise<FuzzSnapshot> {
                     vendor: font?.custom_ot_values?.os2_vendor_id ?? null
                 })
             };
+            const broken: string[] = (w.__collabBrokenDocuments?.() ?? []).map(
+                (entry: { documentId: string; error: string }) =>
+                    `${entry.documentId}: ${entry.error}`
+            );
+            const pendingTargets: string[] = (
+                w.remoteCascadePreview?.pendingTargets ?? []
+            ).map(
+                (target: { glyphName: string; layerId: string }) =>
+                    `${target.glyphName}/${target.layerId}`
+            );
+            const pendingChecks: string[] = [
+                ...(w.remoteCascadePreview?.pendingChecks ?? [])
+            ];
             return {
-                glyphs,
-                props,
-                kerning,
-                kerningRtl,
-                features,
-                featureSet,
-                groups,
-                catalog,
-                font: fontData
+                snapshot: {
+                    glyphs,
+                    props,
+                    kerning,
+                    kerningRtl,
+                    features,
+                    featureSet,
+                    groups,
+                    catalog,
+                    font: fontData
+                },
+                broken,
+                pendingTargets,
+                pendingChecks
             };
         },
         {
@@ -961,6 +993,10 @@ export async function readFuzzSnapshot(page: Page): Promise<FuzzSnapshot> {
             newPrefix: FUZZ_NEW_GLYPH_PREFIX
         }
     );
+}
+
+export async function readFuzzSnapshot(page: Page): Promise<FuzzSnapshot> {
+    return (await readFuzzConvergeState(page)).snapshot;
 }
 
 /**
@@ -2459,16 +2495,38 @@ export function fuzzEditOpenGlyph(edit: FuzzEdit): string {
 export async function readCompiledOutlines(page: Page): Promise<{
     editing: Array<{ path: string; advance: number }> | null;
     fresh: Array<{ path: string; advance: number }> | null;
+    freshHash?: string | null;
     error?: string;
 }> {
     return page.evaluate(
-        async ({ text, location }) => {
+        async ({ text, location, cacheKey }) => {
             const w = window as any;
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const editingBytes: Uint8Array | null = w.fontManager?.editingFont;
             if (!hb || !editingBytes) {
-                return { editing: null, fresh: null, error: 'not compiled' };
+                return {
+                    editing: null,
+                    fresh: null,
+                    freshHash: null,
+                    error: 'not compiled'
+                };
             }
+            const hashBytes = async (bytes: Uint8Array): Promise<string> => {
+                if (crypto?.subtle?.digest) {
+                    const copy = new Uint8Array(bytes.byteLength);
+                    copy.set(bytes);
+                    const digest = await crypto.subtle.digest('SHA-256', copy);
+                    return Array.from(new Uint8Array(digest))
+                        .map((b) => b.toString(16).padStart(2, '0'))
+                        .join('');
+                }
+                let hash = 2166136261;
+                for (let i = 0; i < bytes.length; i++) {
+                    hash ^= bytes[i];
+                    hash = Math.imul(hash, 16777619);
+                }
+                return `fnv32:${bytes.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+            };
             const shape = (bytes: Uint8Array) => {
                 const blob = hb.createBlob(bytes);
                 const face = hb.createFace(blob, 0);
@@ -2496,20 +2554,30 @@ export async function readCompiledOutlines(page: Page): Promise<{
                     'user',
                     'fuzz-fresh.ttf'
                 );
+                const freshBytes = new Uint8Array(compiled.result);
+                const freshHash = await hashBytes(freshBytes);
+                w[cacheKey] = { bytes: freshBytes, hash: freshHash };
                 return {
                     editing: shape(new Uint8Array(editingBytes)),
-                    fresh: shape(new Uint8Array(compiled.result))
+                    fresh: shape(freshBytes),
+                    freshHash
                 };
             } catch (error) {
+                w[cacheKey] = null;
                 return {
                     editing: null,
                     fresh: null,
+                    freshHash: null,
                     error:
                         error instanceof Error ? error.message : String(error)
                 };
             }
         },
-        { text: FUZZ_TEXT, location: FUZZ_COMPARE_LOCATION }
+        {
+            text: FUZZ_TEXT,
+            location: FUZZ_COMPARE_LOCATION,
+            cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY
+        }
     );
 }
 

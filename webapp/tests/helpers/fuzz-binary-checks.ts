@@ -49,6 +49,8 @@ export type ModelGlyphFacts = {
 
 export type RawFacts = {
     error?: string;
+    /** SHA-256 (or FNV fallback) hex hash of the compiled TTF bytes. */
+    binaryHash?: string;
     model: {
         axes: Array<{ tag: string; min: number; default: number; max: number }>;
         stations: Array<{
@@ -105,582 +107,661 @@ export function locationKey(location: Location): string {
 }
 
 /**
+ * Window property where `readCompiledOutlines` stashes its fresh compiled TTF
+ * bytes and hash so `collectBinaryFacts(page, { reuseFreshCompile: true })`
+ * can reuse them without a redundant full `fontc` compile.
+ */
+export const FUZZ_FRESH_COMPILED_CACHE_KEY = '__fuzzLastFreshCompiled';
+
+export type CollectBinaryFactsOptions = {
+    /**
+     * Reuse the fresh compiled TTF bytes stashed by `readCompiledOutlines`
+     * on `window[FUZZ_FRESH_COMPILED_CACHE_KEY]` instead of running a second
+     * `fullFontCompilation.seedWorkerDocumentSet` + `compileCached`.
+     */
+    reuseFreshCompile?: boolean;
+};
+
+/**
  * Everything the comparison needs, from one window. The binary is a full
  * compile of the window's current data, as the deferred catch-up compile
  * makes it: interactive and collaborators' edits first compile a minimal
  * font for the editing view (kerning only, outlines only…), and windows
  * that only receive an edit never run the catch-up pass.
  */
-export async function collectBinaryFacts(page: Page): Promise<RawFacts> {
-    return page.evaluate(async () => {
-        const w = window as any;
-        const hb = w.glyphCanvas?.textRunEditor?.hb;
-        const font = w.currentFontModel;
-        let bytes: Uint8Array | null = null;
-        let compileError: string | null = null;
-        try {
-            await w.fullFontCompilation.seedWorkerDocumentSet(
-                w.fontManager.buildWorkerSeedDocumentSet()
-            );
-            w.fullFontCompilation.setCompileFeatureOverlay('');
-            const compiled = await w.fullFontCompilation.compileCached(
-                'user',
-                'fuzz-binary-check.ttf'
-            );
-            bytes = new Uint8Array(compiled.result);
-        } catch (error) {
-            compileError =
-                error instanceof Error ? error.message : String(error);
-        }
-        const empty = {
-            model: {
-                axes: [],
-                stations: [],
-                firstGroups: {},
-                secondGroups: {},
-                glyphs: [],
-                features: [],
-                languageSystems: '',
-                documents: null,
-                designer: null,
-                version: [0, 0] as [number, number],
-                vendor: null,
-                instances: []
-            },
-            binary: {
-                glyphNames: [],
-                outlines: {},
-                unicodes: [],
-                cmap: {},
-                gsubFeatures: [],
-                gsubScripts: [],
-                substitutions: {},
-                variationSamples: {},
-                marks: {},
-                kerning: {},
-                names: {},
-                tables: {}
+export async function collectBinaryFacts(
+    page: Page,
+    options?: CollectBinaryFactsOptions
+): Promise<RawFacts> {
+    return page.evaluate(
+        async ({ reuseFreshCompile, cacheKey }) => {
+            const w = window as any;
+            const hb = w.glyphCanvas?.textRunEditor?.hb;
+            const font = w.currentFontModel;
+            let bytes: Uint8Array | null = null;
+            let binaryHash: string | undefined;
+            let compileError: string | null = null;
+            const cachedFresh = reuseFreshCompile ? w[cacheKey] : null;
+            if (cachedFresh?.bytes instanceof Uint8Array) {
+                bytes = cachedFresh.bytes;
+                if (typeof cachedFresh.hash === 'string') {
+                    binaryHash = cachedFresh.hash;
+                }
+            } else {
+                try {
+                    await w.fullFontCompilation.seedWorkerDocumentSet(
+                        w.fontManager.buildWorkerSeedDocumentSet()
+                    );
+                    w.fullFontCompilation.setCompileFeatureOverlay('');
+                    const compiled = await w.fullFontCompilation.compileCached(
+                        'user',
+                        'fuzz-binary-check.ttf'
+                    );
+                    bytes = new Uint8Array(compiled.result);
+                } catch (error) {
+                    compileError =
+                        error instanceof Error ? error.message : String(error);
+                }
             }
-        };
-        if (!hb || !bytes || !font) {
-            return {
-                ...empty,
-                error: compileError ?? 'no compiled font or model'
+            if (bytes && !binaryHash) {
+                if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
+                    const digest = await crypto.subtle.digest('SHA-256', bytes);
+                    binaryHash = Array.from(new Uint8Array(digest))
+                        .map((b) => b.toString(16).padStart(2, '0'))
+                        .join('');
+                } else {
+                    let h1 = 0x811c9dc5;
+                    let h2 = 0x01000193;
+                    for (let i = 0; i < bytes.length; i += 1) {
+                        h1 = Math.imul(h1 ^ bytes[i], 0x01000193);
+                        h2 = Math.imul(h2 ^ bytes[i], 0x85ebca6b);
+                    }
+                    binaryHash = `${bytes.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+                }
+            }
+            const empty = {
+                model: {
+                    axes: [],
+                    stations: [],
+                    firstGroups: {},
+                    secondGroups: {},
+                    glyphs: [],
+                    features: [],
+                    languageSystems: '',
+                    documents: null,
+                    designer: null,
+                    version: [0, 0] as [number, number],
+                    vendor: null,
+                    instances: []
+                },
+                binary: {
+                    glyphNames: [],
+                    outlines: {},
+                    unicodes: [],
+                    cmap: {},
+                    gsubFeatures: [],
+                    gsubScripts: [],
+                    substitutions: {},
+                    variationSamples: {},
+                    marks: {},
+                    kerning: {},
+                    names: {},
+                    tables: {}
+                }
             };
-        }
-        const plain = (value: unknown) =>
-            value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-        const key = (location: Record<string, number>) =>
-            Object.keys(location)
-                .sort()
-                .map((axis) => `${axis}=${location[axis]}`)
-                .join(',');
+            if (!hb || !bytes || !font) {
+                return {
+                    ...empty,
+                    error: compileError ?? 'no compiled font or model'
+                };
+            }
+            const plain = (value: unknown) =>
+                value === undefined
+                    ? undefined
+                    : JSON.parse(JSON.stringify(value));
+            const key = (location: Record<string, number>) =>
+                Object.keys(location)
+                    .sort()
+                    .map((axis) => `${axis}=${location[axis]}`)
+                    .join(',');
 
-        // ── Model ────────────────────────────────────────────────────
-        const axes = (font.axes ?? []).map((axis: any) => ({
-            tag: String(axis.tag),
-            min: Number(axis.min),
-            default: Number(axis.default),
-            max: Number(axis.max)
-        }));
-        const full = (location: Record<string, number> | undefined) => {
-            const result: Record<string, number> = {};
-            for (const axis of axes) {
-                result[axis.tag] = Number(location?.[axis.tag] ?? axis.default);
-            }
-            return result;
-        };
-        const stations = (font.stations ?? []).map((station: any) => ({
-            id: String(station.id),
-            location: full(plain(station.location)),
-            metrics: plain(station.metrics) ?? {},
-            // babelfont merges RTL pairs into the same set, RTL winning.
-            kerning: {
-                ...(plain(station.kerning) ?? {}),
-                ...(plain(station.kerning_rtl) ?? {})
-            },
-            rtlPairs: Object.keys(plain(station.kerning_rtl) ?? {})
-        }));
-        const drawingFacts = (drawing: any, location: any) => {
-            let paths: any[] | null = null;
-            try {
-                paths = plain(drawing.getAllPaths?.() ?? []);
-            } catch {
-                paths = null;
-            }
-            return {
-                location: full(plain(location)),
-                width: Number(drawing.width ?? 0),
-                paths,
-                anchors: (drawing.anchors ?? []).map((anchor: any) => ({
-                    name: String(anchor.name),
-                    x: Number(anchor.x),
-                    y: Number(anchor.y)
-                }))
+            // ── Model ────────────────────────────────────────────────────
+            const axes = (font.axes ?? []).map((axis: any) => ({
+                tag: String(axis.tag),
+                min: Number(axis.min),
+                default: Number(axis.default),
+                max: Number(axis.max)
+            }));
+            const full = (location: Record<string, number> | undefined) => {
+                const result: Record<string, number> = {};
+                for (const axis of axes) {
+                    result[axis.tag] = Number(
+                        location?.[axis.tag] ?? axis.default
+                    );
+                }
+                return result;
             };
-        };
-        const stationById = new Map(
-            stations.map((station: any) => [station.id, station])
-        );
-        const categoryName = (category: unknown) =>
-            typeof category === 'string'
-                ? category
-                : category && typeof category === 'object'
-                  ? `Custom:${(category as any).Custom ?? ''}`
-                  : 'Unknown';
-        const glyphs = (font.glyphs ?? [])
-            .filter((glyph: any) => glyph.exported !== false)
-            .map((glyph: any) => {
-                const stationDrawings: Record<string, any> = {};
-                const free: any[] = [];
-                let hasComponents = false;
-                for (const drawing of glyph.drawings ?? []) {
-                    if (drawing.is_background) {
-                        continue;
-                    }
-                    if (drawing.isVariationDrawing?.()) {
-                        continue;
-                    }
-                    const station = drawing.station;
-                    if ((drawing.components ?? []).length) {
-                        hasComponents = true;
-                    }
-                    if (station?.type === 'DefaultForMaster') {
-                        const at = stationById.get(station.master) as any;
-                        if (at) {
-                            stationDrawings[station.master] = drawingFacts(
-                                drawing,
-                                at.location
-                            );
+            const stations = (font.stations ?? []).map((station: any) => ({
+                id: String(station.id),
+                location: full(plain(station.location)),
+                metrics: plain(station.metrics) ?? {},
+                // babelfont merges RTL pairs into the same set, RTL winning.
+                kerning: {
+                    ...(plain(station.kerning) ?? {}),
+                    ...(plain(station.kerning_rtl) ?? {})
+                },
+                rtlPairs: Object.keys(plain(station.kerning_rtl) ?? {})
+            }));
+            const drawingFacts = (drawing: any, location: any) => {
+                let paths: any[] | null = null;
+                try {
+                    paths = plain(drawing.getAllPaths?.() ?? []);
+                } catch {
+                    paths = null;
+                }
+                return {
+                    location: full(plain(location)),
+                    width: Number(drawing.width ?? 0),
+                    paths,
+                    anchors: (drawing.anchors ?? []).map((anchor: any) => ({
+                        name: String(anchor.name),
+                        x: Number(anchor.x),
+                        y: Number(anchor.y)
+                    }))
+                };
+            };
+            const stationById = new Map(
+                stations.map((station: any) => [station.id, station])
+            );
+            const categoryName = (category: unknown) =>
+                typeof category === 'string'
+                    ? category
+                    : category && typeof category === 'object'
+                      ? `Custom:${(category as any).Custom ?? ''}`
+                      : 'Unknown';
+            const glyphs = (font.glyphs ?? [])
+                .filter((glyph: any) => glyph.exported !== false)
+                .map((glyph: any) => {
+                    const stationDrawings: Record<string, any> = {};
+                    const free: any[] = [];
+                    let hasComponents = false;
+                    for (const drawing of glyph.drawings ?? []) {
+                        if (drawing.is_background) {
+                            continue;
                         }
-                    }
-                }
-                // Free drawings from the stored layers: glyph.drawings lists
-                // only those tied to a station, not free-floating ones.
-                const layers: any[] =
-                    plain(glyph.toJSON?.() ?? glyph.data)?.layers ?? [];
-                for (const layer of layers) {
-                    const type = layer?.master?.type;
-                    const located =
-                        layer?.location && Object.keys(layer.location).length;
-                    if (
-                        layer?.is_background ||
-                        layer?.format_specific?.[
-                            'com.schriftgestalt.Glyphs.attr'
-                        ]?.axisRules ||
-                        !(
-                            type === 'FreeFloating' ||
-                            (type === 'AssociatedWithMaster' && located)
-                        )
-                    ) {
-                        continue;
-                    }
-                    const shapes: any[] = layer.shapes ?? [];
-                    if (shapes.some((shape) => shape?.reference)) {
-                        hasComponents = true;
-                    }
-                    free.push({
-                        location: full(layer.location),
-                        width: Number(layer.width ?? 0),
-                        paths: shapes.some((shape) => shape?.reference)
-                            ? null
-                            : shapes.map((shape) => ({
-                                  nodes: shape.nodes ?? [],
-                                  closed: shape.closed
-                              })),
-                        anchors: (layer.anchors ?? []).map((anchor: any) => ({
-                            name: String(anchor.name),
-                            x: Number(anchor.x),
-                            y: Number(anchor.y)
-                        }))
-                    });
-                }
-                const variations = (glyph.featureVariations ?? []).map(
-                    (variation: any) => {
-                        const byStation: Record<string, any> = {};
-                        for (const station of stations) {
-                            const drawing = variation.findDrawingByStationId(
-                                station.id
-                            );
-                            if (drawing) {
-                                byStation[station.id] = drawingFacts(
+                        if (drawing.isVariationDrawing?.()) {
+                            continue;
+                        }
+                        const station = drawing.station;
+                        if ((drawing.components ?? []).length) {
+                            hasComponents = true;
+                        }
+                        if (station?.type === 'DefaultForMaster') {
+                            const at = stationById.get(station.master) as any;
+                            if (at) {
+                                stationDrawings[station.master] = drawingFacts(
                                     drawing,
-                                    station.location
+                                    at.location
                                 );
                             }
                         }
-                        return {
-                            rules: (variation.axisRules ?? []).map(
-                                (rule: any, index: number) => ({
-                                    axis: axes[index]?.tag ?? '',
-                                    ...(rule?.min !== undefined
-                                        ? { min: Number(rule.min) }
-                                        : {}),
-                                    ...(rule?.max !== undefined
-                                        ? { max: Number(rule.max) }
-                                        : {})
-                                })
-                            ),
-                            stations: byStation
-                        };
                     }
-                );
-                return {
-                    name: String(glyph.name),
-                    productionName: glyph.production_name ?? null,
-                    category: categoryName(plain(glyph.category)),
-                    nonspacing:
-                        categoryName(plain(glyph.category)) === 'Mark' &&
-                        (typeof glyph.format_specific?.subcategory === 'string'
-                            ? glyph.format_specific.subcategory === 'Nonspacing'
-                            : [...(glyph.codepoints ?? [])].some(
-                                  (codepoint: unknown) =>
-                                      /\p{Mn}/u.test(
-                                          String.fromCodePoint(
-                                              Number(codepoint)
-                                          )
-                                      )
-                              )),
-                    codepoints: [...(glyph.codepoints ?? [])].map(Number),
-                    hasComponents,
-                    stations: stationDrawings,
-                    free,
-                    variations
-                };
-            });
-        const features = (font.features?.features ?? []).map((entry: any) => ({
-            tag: String(entry?.[0] ?? ''),
-            code: String(entry?.[1]?.code ?? '')
-        }));
-        const model = {
-            axes,
-            stations,
-            firstGroups: plain(font.first_kern_groups) ?? {},
-            secondGroups: plain(font.second_kern_groups) ?? {},
-            glyphs,
-            features,
-            languageSystems: String(
-                font.features?.prefixes?.languagesystems?.code ?? ''
-            ),
-            documents: (() => {
-                const json = w.patchSyncEngine?.getFontJsonSnapshot?.();
-                if (!json) return null;
-                const kerning: Record<string, Record<string, number>> = {};
-                for (const master of json.masters ?? []) {
-                    kerning[String(master.id)] = {
-                        ...(master.kerning ?? {}),
-                        ...(master.kerning_rtl ?? {})
-                    };
-                }
-                return {
-                    kerning,
-                    firstGroups: json.first_kern_groups ?? {},
-                    secondGroups: json.second_kern_groups ?? {}
-                };
-            })(),
-            designer: font.names?.designer?.dflt ?? null,
-            version: (plain(font.version) ?? [0, 0]) as [number, number],
-            vendor: font.custom_ot_values?.os2_vendor_id ?? null,
-            instances: (font.instances ?? []).map((instance: any) => ({
-                name: String(instance.name?.dflt ?? ''),
-                location: full(plain(instance.location))
-            }))
-        };
-
-        // ── Binary ───────────────────────────────────────────────────
-        const blob = hb.createBlob(new Uint8Array(bytes));
-        const face = hb.createFace(blob, 0);
-        const fonts: any[] = [];
-        const fontAt = (location: Record<string, number>) => {
-            const instance = hb.createFont(face);
-            instance.setVariations(location);
-            fonts.push(instance);
-            return instance;
-        };
-        const table = (tag: string): string | null => {
-            const data: Uint8Array | undefined = face.reference_table(tag);
-            if (!data?.length) {
-                return null;
-            }
-            let text = '';
-            for (const byte of data) {
-                text += String.fromCharCode(byte);
-            }
-            return btoa(text);
-        };
-        try {
-            const reference = fontAt(full({}));
-            const maxp = face.reference_table('maxp');
-            const numGlyphs = maxp?.length >= 6 ? (maxp[4] << 8) | maxp[5] : 0;
-            const glyphNames: string[] = [];
-            for (let gid = 0; gid < numGlyphs; gid += 1) {
-                glyphNames.push(String(reference.glyphName(gid) ?? ''));
-            }
-            const shapeAt = (
-                location: Record<string, number>,
-                text: string,
-                features?: string
-            ) => {
-                const instance = fontAt(location);
-                const buffer = hb.createBuffer();
-                buffer.addText(text);
-                buffer.guessSegmentProperties();
-                hb.shape(instance, buffer, features);
-                const result = buffer.json().map((glyph: any) => ({
-                    gid: Number(glyph.g),
-                    cluster: Number(glyph.cl),
-                    ax: Number(glyph.ax),
-                    dx: Number(glyph.dx),
-                    dy: Number(glyph.dy),
-                    advance: Number(instance.glyphHAdvance(glyph.g))
-                }));
-                buffer.destroy();
-                return result;
-            };
-
-            // Where outlines are read: every station, every free drawing.
-            const locations = new Map<string, Record<string, number>>();
-            for (const station of stations) {
-                locations.set(key(station.location), station.location);
-            }
-            for (const glyph of glyphs) {
-                for (const drawing of glyph.free) {
-                    locations.set(key(drawing.location), drawing.location);
-                }
-            }
-            const outlines: Record<string, Array<[string, number]>> = {};
-            for (const [locationKey, location] of locations) {
-                const instance = fontAt(location);
-                const row: Array<[string, number]> = [];
-                for (let gid = 0; gid < numGlyphs; gid += 1) {
-                    row.push([
-                        String(instance.glyphToPath(gid) ?? ''),
-                        Number(instance.glyphHAdvance(gid))
-                    ]);
-                }
-                outlines[locationKey] = row;
-            }
-
-            const unicodes = [...face.collectUnicodes()].map(Number);
-            const defaults = full({});
-            const cmap: Record<string, number> = {};
-            const allCodepoints = new Set<number>(unicodes);
-            for (const glyph of glyphs) {
-                for (const codepoint of glyph.codepoints) {
-                    allCodepoints.add(codepoint);
-                }
-            }
-            for (const codepoint of allCodepoints) {
-                const shaped = shapeAt(
-                    defaults,
-                    String.fromCodePoint(codepoint)
-                );
-                cmap[String(codepoint)] = shaped.length ? shaped[0].gid : -1;
-            }
-
-            const unique = (values: string[]) => [...new Set(values)].sort();
-            const gsubFeatures = unique(
-                face.getTableFeatureTags?.('GSUB') ?? []
-            );
-            const gsubScripts = unique(face.getTableScriptTags?.('GSUB') ?? []);
-            const codepointOf = new Map<string, number>();
-            for (const glyph of glyphs) {
-                if (glyph.codepoints.length) {
-                    codepointOf.set(glyph.name, glyph.codepoints[0]);
-                }
-            }
-            const substitutions: Record<string, number> = {};
-            for (const feature of features) {
-                for (const match of feature.code.matchAll(
-                    /^\s*sub\s+(\S+)\s+by\s+(\S+)\s*;/gm
-                )) {
-                    const codepoint = codepointOf.get(match[1]);
-                    if (codepoint === undefined) {
-                        continue;
-                    }
-                    const shaped = shapeAt(
-                        defaults,
-                        String.fromCodePoint(codepoint),
-                        feature.tag
-                    );
-                    substitutions[`${feature.tag}:${codepoint}`] = shaped.length
-                        ? shaped[0].gid
-                        : -1;
-                }
-            }
-
-            // Variations swap a glyph inside an axis range: sample each axis
-            // between its ends, off the range edges.
-            const variationSamples: Record<
-                string,
-                Array<[string, number]>
-            > = {};
-            for (const glyph of glyphs) {
-                const codepoint = glyph.codepoints[0];
-                if (codepoint === undefined) {
-                    continue;
-                }
-                const edges = new Set<number>();
-                for (const variation of glyph.variations) {
-                    for (const rule of variation.rules) {
-                        if (rule.min !== undefined) edges.add(rule.min);
-                        if (rule.max !== undefined) edges.add(rule.max);
-                    }
-                }
-                const samples: Array<[string, number]> = [];
-                for (const axis of axes) {
-                    const span = axis.max - axis.min;
-                    for (let step = 1; step < 16; step += 1) {
-                        const value = axis.min + (span * step) / 16;
-                        if (edges.has(value)) {
-                            continue;
-                        }
-                        const location = { ...defaults, [axis.tag]: value };
-                        const shaped = shapeAt(
-                            location,
-                            String.fromCodePoint(codepoint)
-                        );
-                        samples.push([
-                            key(location),
-                            shaped.length ? shaped[0].gid : -1
-                        ]);
-                    }
-                }
-                variationSamples[glyph.name] = samples;
-            }
-
-            // Arabic text shapes right to left; it is not mixed with Latin
-            // in a pair, and Latin marks are not put on it.
-            const isArabic = (codepoint: number) =>
-                codepoint >= 0x0600 && codepoint <= 0x06ff;
-
-            // Marks: base + mark pairs that stay two glyphs (no precomposed
-            // character in the font), on bases with outlines of their own.
-            const marksByName = glyphs.filter(
-                (glyph: any) =>
-                    glyph.category === 'Mark' && glyph.codepoints.length
-            );
-            const bases = glyphs.filter(
-                (glyph: any) =>
-                    glyph.category !== 'Mark' &&
-                    glyph.codepoints.length &&
-                    !glyph.hasComponents &&
-                    !isArabic(glyph.codepoints[0])
-            );
-            const marks: Record<string, [number, number, number, number]> = {};
-            for (const base of bases) {
-                for (const mark of marksByName) {
-                    const text =
-                        String.fromCodePoint(base.codepoints[0]) +
-                        String.fromCodePoint(mark.codepoints[0]);
-                    const composed = text.normalize('NFC');
-                    if (
-                        [...composed].length === 1 &&
-                        unicodes.includes(composed.codePointAt(0)!)
-                    ) {
-                        continue;
-                    }
-                    for (const station of stations) {
-                        const shaped = shapeAt(station.location, text);
-                        if (shaped.length !== 2) {
-                            continue;
-                        }
-                        marks[
-                            `${base.name}+${mark.name}@${key(station.location)}`
-                        ] = [
-                            shaped[0].gid,
-                            shaped[1].gid,
-                            shaped[1].dx,
-                            shaped[1].dy
-                        ];
-                    }
-                }
-            }
-
-            // Kerning: every pair of glyphs that have a codepoint, in
-            // logical order (an Arabic pair's first glyph is on the right),
-            // as the shaped advances minus the glyphs' own.
-            const kernGlyphs = glyphs.filter(
-                (glyph: any) =>
-                    glyph.category !== 'Mark' && glyph.codepoints.length
-            );
-            const kerning: Record<string, [number, number]> = {};
-            for (const station of stations) {
-                for (const left of kernGlyphs) {
-                    for (const right of kernGlyphs) {
+                    // Free drawings from the stored layers: glyph.drawings lists
+                    // only those tied to a station, not free-floating ones.
+                    const layers: any[] =
+                        plain(glyph.toJSON?.() ?? glyph.data)?.layers ?? [];
+                    for (const layer of layers) {
+                        const type = layer?.master?.type;
+                        const located =
+                            layer?.location &&
+                            Object.keys(layer.location).length;
                         if (
-                            isArabic(left.codepoints[0]) !==
-                            isArabic(right.codepoints[0])
+                            layer?.is_background ||
+                            layer?.format_specific?.[
+                                'com.schriftgestalt.Glyphs.attr'
+                            ]?.axisRules ||
+                            !(
+                                type === 'FreeFloating' ||
+                                (type === 'AssociatedWithMaster' && located)
+                            )
                         ) {
                             continue;
                         }
-                        const shaped = shapeAt(
-                            station.location,
-                            String.fromCodePoint(left.codepoints[0]) +
-                                String.fromCodePoint(right.codepoints[0])
-                        );
-                        if (shaped.length !== 2) {
-                            continue;
+                        const shapes: any[] = layer.shapes ?? [];
+                        if (shapes.some((shape) => shape?.reference)) {
+                            hasComponents = true;
                         }
-                        const first = shaped.find(
-                            (glyph: { cluster: number }) => glyph.cluster === 0
-                        );
-                        const kern = shaped.reduce(
-                            (
-                                sum: number,
-                                glyph: { ax: number; advance: number }
-                            ) => sum + glyph.ax - glyph.advance,
-                            0
-                        );
-                        kerning[
-                            `${left.name}:${right.name}@${key(station.location)}`
-                        ] = [first ? first.gid : -1, kern];
+                        free.push({
+                            location: full(layer.location),
+                            width: Number(layer.width ?? 0),
+                            paths: shapes.some((shape) => shape?.reference)
+                                ? null
+                                : shapes.map((shape) => ({
+                                      nodes: shape.nodes ?? [],
+                                      closed: shape.closed
+                                  })),
+                            anchors: (layer.anchors ?? []).map(
+                                (anchor: any) => ({
+                                    name: String(anchor.name),
+                                    x: Number(anchor.x),
+                                    y: Number(anchor.y)
+                                })
+                            )
+                        });
+                    }
+                    const variations = (glyph.featureVariations ?? []).map(
+                        (variation: any) => {
+                            const byStation: Record<string, any> = {};
+                            for (const station of stations) {
+                                const drawing =
+                                    variation.findDrawingByStationId(
+                                        station.id
+                                    );
+                                if (drawing) {
+                                    byStation[station.id] = drawingFacts(
+                                        drawing,
+                                        station.location
+                                    );
+                                }
+                            }
+                            return {
+                                rules: (variation.axisRules ?? []).map(
+                                    (rule: any, index: number) => ({
+                                        axis: axes[index]?.tag ?? '',
+                                        ...(rule?.min !== undefined
+                                            ? { min: Number(rule.min) }
+                                            : {}),
+                                        ...(rule?.max !== undefined
+                                            ? { max: Number(rule.max) }
+                                            : {})
+                                    })
+                                ),
+                                stations: byStation
+                            };
+                        }
+                    );
+                    return {
+                        name: String(glyph.name),
+                        productionName: glyph.production_name ?? null,
+                        category: categoryName(plain(glyph.category)),
+                        nonspacing:
+                            categoryName(plain(glyph.category)) === 'Mark' &&
+                            (typeof glyph.format_specific?.subcategory ===
+                            'string'
+                                ? glyph.format_specific.subcategory ===
+                                  'Nonspacing'
+                                : [...(glyph.codepoints ?? [])].some(
+                                      (codepoint: unknown) =>
+                                          /\p{Mn}/u.test(
+                                              String.fromCodePoint(
+                                                  Number(codepoint)
+                                              )
+                                          )
+                                  )),
+                        codepoints: [...(glyph.codepoints ?? [])].map(Number),
+                        hasComponents,
+                        stations: stationDrawings,
+                        free,
+                        variations
+                    };
+                });
+            const features = (font.features?.features ?? []).map(
+                (entry: any) => ({
+                    tag: String(entry?.[0] ?? ''),
+                    code: String(entry?.[1]?.code ?? '')
+                })
+            );
+            const model = {
+                axes,
+                stations,
+                firstGroups: plain(font.first_kern_groups) ?? {},
+                secondGroups: plain(font.second_kern_groups) ?? {},
+                glyphs,
+                features,
+                languageSystems: String(
+                    font.features?.prefixes?.languagesystems?.code ?? ''
+                ),
+                documents: (() => {
+                    const json = w.patchSyncEngine?.getFontJsonSnapshot?.();
+                    if (!json) return null;
+                    const kerning: Record<string, Record<string, number>> = {};
+                    for (const master of json.masters ?? []) {
+                        kerning[String(master.id)] = {
+                            ...(master.kerning ?? {}),
+                            ...(master.kerning_rtl ?? {})
+                        };
+                    }
+                    return {
+                        kerning,
+                        firstGroups: json.first_kern_groups ?? {},
+                        secondGroups: json.second_kern_groups ?? {}
+                    };
+                })(),
+                designer: font.names?.designer?.dflt ?? null,
+                version: (plain(font.version) ?? [0, 0]) as [number, number],
+                vendor: font.custom_ot_values?.os2_vendor_id ?? null,
+                instances: (font.instances ?? []).map((instance: any) => ({
+                    name: String(instance.name?.dflt ?? ''),
+                    location: full(plain(instance.location))
+                }))
+            };
+
+            // ── Binary ───────────────────────────────────────────────────
+            const blob = hb.createBlob(new Uint8Array(bytes));
+            const face = hb.createFace(blob, 0);
+            const fonts: any[] = [];
+            const fontCache = new Map<string, any>();
+            const fontAt = (location: Record<string, number>) => {
+                const locKey = key(location);
+                const cached = fontCache.get(locKey);
+                if (cached) {
+                    return cached;
+                }
+                const instance = hb.createFont(face);
+                instance.setVariations(location);
+                fontCache.set(locKey, instance);
+                fonts.push(instance);
+                return instance;
+            };
+            const table = (tag: string): string | null => {
+                const data: Uint8Array | undefined = face.reference_table(tag);
+                if (!data?.length) {
+                    return null;
+                }
+                let text = '';
+                for (const byte of data) {
+                    text += String.fromCharCode(byte);
+                }
+                return btoa(text);
+            };
+            try {
+                const reference = fontAt(full({}));
+                const maxp = face.reference_table('maxp');
+                const numGlyphs =
+                    maxp?.length >= 6 ? (maxp[4] << 8) | maxp[5] : 0;
+                const glyphNames: string[] = [];
+                for (let gid = 0; gid < numGlyphs; gid += 1) {
+                    glyphNames.push(String(reference.glyphName(gid) ?? ''));
+                }
+                const shapeAt = (
+                    location: Record<string, number>,
+                    text: string,
+                    features?: string
+                ) => {
+                    const instance = fontAt(location);
+                    const buffer = hb.createBuffer();
+                    buffer.addText(text);
+                    buffer.guessSegmentProperties();
+                    hb.shape(instance, buffer, features);
+                    const result = buffer.json().map((glyph: any) => ({
+                        gid: Number(glyph.g),
+                        cluster: Number(glyph.cl),
+                        ax: Number(glyph.ax),
+                        dx: Number(glyph.dx),
+                        dy: Number(glyph.dy),
+                        advance: Number(instance.glyphHAdvance(glyph.g))
+                    }));
+                    buffer.destroy();
+                    return result;
+                };
+
+                // Where outlines are read: every station, every free drawing.
+                const locations = new Map<string, Record<string, number>>();
+                for (const station of stations) {
+                    locations.set(key(station.location), station.location);
+                }
+                for (const glyph of glyphs) {
+                    for (const drawing of glyph.free) {
+                        locations.set(key(drawing.location), drawing.location);
                     }
                 }
-            }
+                const outlines: Record<string, Array<[string, number]>> = {};
+                for (const [locationKey, location] of locations) {
+                    const instance = fontAt(location);
+                    const row: Array<[string, number]> = [];
+                    for (let gid = 0; gid < numGlyphs; gid += 1) {
+                        row.push([
+                            String(instance.glyphToPath(gid) ?? ''),
+                            Number(instance.glyphHAdvance(gid))
+                        ]);
+                    }
+                    outlines[locationKey] = row;
+                }
 
-            const names: Record<string, string> = {};
-            for (const entry of face.listNames?.() ?? []) {
-                const text = face.getName(entry.nameId, entry.language);
-                if (text && names[String(entry.nameId)] === undefined) {
-                    names[String(entry.nameId)] = String(text);
+                const unicodes = [...face.collectUnicodes()].map(Number);
+                const defaults = full({});
+                const cmap: Record<string, number> = {};
+                const allCodepoints = new Set<number>(unicodes);
+                for (const glyph of glyphs) {
+                    for (const codepoint of glyph.codepoints) {
+                        allCodepoints.add(codepoint);
+                    }
                 }
-            }
-            const tables: Record<string, string | null> = {};
-            for (const tag of ['OS/2', 'MVAR', 'fvar', 'head', 'GDEF']) {
-                tables[tag] = table(tag);
-            }
-            return {
-                model,
-                binary: {
-                    glyphNames,
-                    outlines,
-                    unicodes,
-                    cmap,
-                    gsubFeatures,
-                    gsubScripts,
-                    substitutions,
-                    variationSamples,
-                    marks,
-                    kerning,
-                    names,
-                    tables
+                for (const codepoint of allCodepoints) {
+                    const shaped = shapeAt(
+                        defaults,
+                        String.fromCodePoint(codepoint)
+                    );
+                    cmap[String(codepoint)] = shaped.length
+                        ? shaped[0].gid
+                        : -1;
                 }
-            };
-        } catch (error) {
-            return {
-                ...empty,
-                model,
-                error: error instanceof Error ? error.message : String(error)
-            };
-        } finally {
-            for (const instance of fonts) {
-                instance.destroy();
+
+                const unique = (values: string[]) =>
+                    [...new Set(values)].sort();
+                const gsubFeatures = unique(
+                    face.getTableFeatureTags?.('GSUB') ?? []
+                );
+                const gsubScripts = unique(
+                    face.getTableScriptTags?.('GSUB') ?? []
+                );
+                const codepointOf = new Map<string, number>();
+                for (const glyph of glyphs) {
+                    if (glyph.codepoints.length) {
+                        codepointOf.set(glyph.name, glyph.codepoints[0]);
+                    }
+                }
+                const substitutions: Record<string, number> = {};
+                for (const feature of features) {
+                    for (const match of feature.code.matchAll(
+                        /^\s*sub\s+(\S+)\s+by\s+(\S+)\s*;/gm
+                    )) {
+                        const codepoint = codepointOf.get(match[1]);
+                        if (codepoint === undefined) {
+                            continue;
+                        }
+                        const shaped = shapeAt(
+                            defaults,
+                            String.fromCodePoint(codepoint),
+                            feature.tag
+                        );
+                        substitutions[`${feature.tag}:${codepoint}`] =
+                            shaped.length ? shaped[0].gid : -1;
+                    }
+                }
+
+                // Variations swap a glyph inside an axis range: sample each axis
+                // between its ends, off the range edges.
+                const variationSamples: Record<
+                    string,
+                    Array<[string, number]>
+                > = {};
+                for (const glyph of glyphs) {
+                    const codepoint = glyph.codepoints[0];
+                    if (codepoint === undefined) {
+                        continue;
+                    }
+                    const edges = new Set<number>();
+                    for (const variation of glyph.variations) {
+                        for (const rule of variation.rules) {
+                            if (rule.min !== undefined) edges.add(rule.min);
+                            if (rule.max !== undefined) edges.add(rule.max);
+                        }
+                    }
+                    const samples: Array<[string, number]> = [];
+                    for (const axis of axes) {
+                        const span = axis.max - axis.min;
+                        for (let step = 1; step < 16; step += 1) {
+                            const value = axis.min + (span * step) / 16;
+                            if (edges.has(value)) {
+                                continue;
+                            }
+                            const location = { ...defaults, [axis.tag]: value };
+                            const shaped = shapeAt(
+                                location,
+                                String.fromCodePoint(codepoint)
+                            );
+                            samples.push([
+                                key(location),
+                                shaped.length ? shaped[0].gid : -1
+                            ]);
+                        }
+                    }
+                    variationSamples[glyph.name] = samples;
+                }
+
+                // Arabic text shapes right to left; it is not mixed with Latin
+                // in a pair, and Latin marks are not put on it.
+                const isArabic = (codepoint: number) =>
+                    codepoint >= 0x0600 && codepoint <= 0x06ff;
+
+                // Marks: base + mark pairs that stay two glyphs (no precomposed
+                // character in the font), on bases with outlines of their own.
+                const marksByName = glyphs.filter(
+                    (glyph: any) =>
+                        glyph.category === 'Mark' && glyph.codepoints.length
+                );
+                const bases = glyphs.filter(
+                    (glyph: any) =>
+                        glyph.category !== 'Mark' &&
+                        glyph.codepoints.length &&
+                        !glyph.hasComponents &&
+                        !isArabic(glyph.codepoints[0])
+                );
+                const marks: Record<string, [number, number, number, number]> =
+                    {};
+                for (const base of bases) {
+                    for (const mark of marksByName) {
+                        const text =
+                            String.fromCodePoint(base.codepoints[0]) +
+                            String.fromCodePoint(mark.codepoints[0]);
+                        const composed = text.normalize('NFC');
+                        if (
+                            [...composed].length === 1 &&
+                            unicodes.includes(composed.codePointAt(0)!)
+                        ) {
+                            continue;
+                        }
+                        for (const station of stations) {
+                            const shaped = shapeAt(station.location, text);
+                            if (shaped.length !== 2) {
+                                continue;
+                            }
+                            marks[
+                                `${base.name}+${mark.name}@${key(station.location)}`
+                            ] = [
+                                shaped[0].gid,
+                                shaped[1].gid,
+                                shaped[1].dx,
+                                shaped[1].dy
+                            ];
+                        }
+                    }
+                }
+
+                // Kerning: every pair of glyphs that have a codepoint, in
+                // logical order (an Arabic pair's first glyph is on the right),
+                // as the shaped advances minus the glyphs' own.
+                const kernGlyphs = glyphs.filter(
+                    (glyph: any) =>
+                        glyph.category !== 'Mark' && glyph.codepoints.length
+                );
+                const kerning: Record<string, [number, number]> = {};
+                for (const station of stations) {
+                    for (const left of kernGlyphs) {
+                        for (const right of kernGlyphs) {
+                            if (
+                                isArabic(left.codepoints[0]) !==
+                                isArabic(right.codepoints[0])
+                            ) {
+                                continue;
+                            }
+                            const shaped = shapeAt(
+                                station.location,
+                                String.fromCodePoint(left.codepoints[0]) +
+                                    String.fromCodePoint(right.codepoints[0])
+                            );
+                            if (shaped.length !== 2) {
+                                continue;
+                            }
+                            const first = shaped.find(
+                                (glyph: { cluster: number }) =>
+                                    glyph.cluster === 0
+                            );
+                            const kern = shaped.reduce(
+                                (
+                                    sum: number,
+                                    glyph: { ax: number; advance: number }
+                                ) => sum + glyph.ax - glyph.advance,
+                                0
+                            );
+                            kerning[
+                                `${left.name}:${right.name}@${key(station.location)}`
+                            ] = [first ? first.gid : -1, kern];
+                        }
+                    }
+                }
+
+                const names: Record<string, string> = {};
+                for (const entry of face.listNames?.() ?? []) {
+                    const text = face.getName(entry.nameId, entry.language);
+                    if (text && names[String(entry.nameId)] === undefined) {
+                        names[String(entry.nameId)] = String(text);
+                    }
+                }
+                const tables: Record<string, string | null> = {};
+                for (const tag of ['OS/2', 'MVAR', 'fvar', 'head', 'GDEF']) {
+                    tables[tag] = table(tag);
+                }
+                return {
+                    binaryHash,
+                    model,
+                    binary: {
+                        glyphNames,
+                        outlines,
+                        unicodes,
+                        cmap,
+                        gsubFeatures,
+                        gsubScripts,
+                        substitutions,
+                        variationSamples,
+                        marks,
+                        kerning,
+                        names,
+                        tables
+                    }
+                };
+            } catch (error) {
+                return {
+                    ...empty,
+                    binaryHash,
+                    model,
+                    error:
+                        error instanceof Error ? error.message : String(error)
+                };
+            } finally {
+                for (const instance of fonts) {
+                    instance.destroy();
+                }
+                face.destroy();
+                blob.destroy();
             }
-            face.destroy();
-            blob.destroy();
+        },
+        {
+            reuseFreshCompile: options?.reuseFreshCompile === true,
+            cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY
         }
-    }) as Promise<RawFacts>;
+    ) as Promise<RawFacts>;
 }
 
 // ── Outline geometry ─────────────────────────────────────────────────

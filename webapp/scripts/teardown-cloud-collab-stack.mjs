@@ -4,11 +4,20 @@ import { fileURLToPath } from 'node:url';
 import {
     CLOUD_COLLAB_PERSIST_ROOT,
     CLOUD_COLLAB_PID_FILE,
-    stopCloudCollabPorts
+    hasOtherActiveRunners,
+    stopCloudCollabPorts,
+    unregisterActiveRunner
 } from './ensure-cloud-collab-stack.mjs';
 
 export async function teardownCloudCollabStack() {
+    unregisterActiveRunner();
     if (process.env.CLOUD_COLLAB_KEEP_STACK === '1') {
+        return [];
+    }
+    if (hasOtherActiveRunners()) {
+        console.log(
+            '[teardown-cloud-collab-stack] another runner is active; keeping shared stack alive'
+        );
         return [];
     }
     let spawned = [];

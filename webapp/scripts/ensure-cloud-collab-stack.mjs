@@ -11,11 +11,16 @@ const EDITOR_ORIGIN = new URL(
     process.env.CLOUD_E2E_EDITOR_URL || 'https://localhost:8000'
 ).origin;
 const EDITOR_PORT = Number(new URL(EDITOR_ORIGIN).port) || 8000;
+const FUZZ_LOCAL_ORIGINS = Array.from(
+    { length: 10 },
+    (_, i) => `https://localhost:${9100 + i}`
+);
 const EDITOR_ORIGINS = [
     ...new Set([
         EDITOR_ORIGIN,
         'https://localhost:8000',
-        'http://localhost:9000'
+        'http://localhost:9000',
+        ...FUZZ_LOCAL_ORIGINS
     ])
 ].join(',');
 
@@ -38,6 +43,101 @@ export const CLOUD_COLLAB_PID_FILE = path.join(
     CLOUD_COLLAB_PERSIST_ROOT,
     'pids.json'
 );
+const ACTIVE_RUNNERS_DIR = path.join(CLOUD_COLLAB_STACK_ROOT, 'active-runs');
+const CURRENT_STACK_FILE = path.join(
+    CLOUD_COLLAB_STACK_ROOT,
+    'current-stack.json'
+);
+const STACK_LOCK_DIR = path.join(CLOUD_COLLAB_STACK_ROOT, '.stack-lock');
+
+export function registerActiveRunner(pid = process.pid) {
+    fs.mkdirSync(ACTIVE_RUNNERS_DIR, { recursive: true });
+    fs.writeFileSync(
+        path.join(ACTIVE_RUNNERS_DIR, String(pid)),
+        String(Date.now())
+    );
+}
+
+export function unregisterActiveRunner(pid = process.pid) {
+    fs.rmSync(path.join(ACTIVE_RUNNERS_DIR, String(pid)), { force: true });
+}
+
+export function hasOtherActiveRunners(selfPid = process.pid) {
+    if (!fs.existsSync(ACTIVE_RUNNERS_DIR)) {
+        return false;
+    }
+    let others = false;
+    for (const entry of fs.readdirSync(ACTIVE_RUNNERS_DIR)) {
+        const pid = Number(entry);
+        if (!Number.isInteger(pid) || pid <= 0 || pid === selfPid) {
+            continue;
+        }
+        if (pidAlive(pid)) {
+            others = true;
+        } else {
+            fs.rmSync(path.join(ACTIVE_RUNNERS_DIR, entry), { force: true });
+        }
+    }
+    return others;
+}
+
+async function withStackLock(fn) {
+    fs.mkdirSync(CLOUD_COLLAB_STACK_ROOT, { recursive: true });
+    const ownerFile = path.join(STACK_LOCK_DIR, 'owner');
+    const deadline = Date.now() + 180000;
+    while (true) {
+        try {
+            fs.mkdirSync(STACK_LOCK_DIR);
+            fs.writeFileSync(ownerFile, String(process.pid));
+            break;
+        } catch (error) {
+            if (error?.code !== 'EEXIST') {
+                throw error;
+            }
+            // Clear stale lock if its owner process exited.
+            try {
+                const holder = Number(
+                    fs.readFileSync(ownerFile, 'utf8').trim()
+                );
+                if (holder > 0 && !pidAlive(holder)) {
+                    fs.rmSync(STACK_LOCK_DIR, { recursive: true, force: true });
+                    continue;
+                }
+            } catch {
+                // Owner file may not be written yet; retry shortly.
+            }
+            if (Date.now() >= deadline) {
+                throw new Error(
+                    'Timed out waiting for cloud-collab stack lock'
+                );
+            }
+            await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+    }
+    try {
+        return await fn();
+    } finally {
+        fs.rmSync(STACK_LOCK_DIR, { recursive: true, force: true });
+    }
+}
+
+function readSharedStackPersistRoot() {
+    if (!fs.existsSync(CURRENT_STACK_FILE)) {
+        return null;
+    }
+    try {
+        const data = JSON.parse(fs.readFileSync(CURRENT_STACK_FILE, 'utf8'));
+        return typeof data?.persistRoot === 'string' ? data.persistRoot : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeSharedStackPersistRoot(persistRoot) {
+    const tmp = `${CURRENT_STACK_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ persistRoot }, null, 2));
+    fs.renameSync(tmp, CURRENT_STACK_FILE);
+}
 
 export function resolveWebsiteRoot() {
     if (process.env.WEBSITE_ROOT) {
@@ -331,7 +431,9 @@ function ownedPidFileLive(persistRoot) {
             state.websiteControlUrl !== 'http://127.0.0.1:8786' ||
             // A stack started for another editor URL refuses this one's
             // requests (CORS, invite links).
-            state.editorOrigins !== EDITOR_ORIGINS
+            !String(state.editorOrigins || '')
+                .split(',')
+                .includes(EDITOR_ORIGIN)
         ) {
             return false;
         }
@@ -408,6 +510,11 @@ export function localCloudEnv() {
 }
 
 export async function ensureCloudCollabStack() {
+    registerActiveRunner();
+    return withStackLock(() => ensureCloudCollabStackLocked());
+}
+
+async function ensureCloudCollabStackLocked() {
     allowInsecureLocalTls();
     const persistRoot = CLOUD_COLLAB_PERSIST_ROOT;
     fs.mkdirSync(path.join(persistRoot, 'website'), { recursive: true });
@@ -434,13 +541,23 @@ export async function ensureCloudCollabStack() {
     const sessionHealthy = websiteHealthy
         ? await probeLocalCloudSessionHealthy()
         : false;
+    const sharedRoot = readSharedStackPersistRoot();
+    const trackedLive =
+        ownedPidFileLive(persistRoot) ||
+        (!!sharedRoot && ownedPidFileLive(sharedRoot));
     const canReuse =
         websiteHealthy &&
         sessionHealthy &&
         roomUp &&
         proxyUp &&
-        ownedPidFileLive(persistRoot) &&
+        trackedLive &&
         (await stackIdentityMatches());
+    if (canReuse && editorUp) {
+        console.log(
+            `[ensure-cloud-collab-stack] reusing live stack (8788/8787/8786) and editor on port ${EDITOR_PORT}`
+        );
+        return;
+    }
     if ((websiteUp || roomUp || proxyUp) && !canReuse) {
         await stopCloudCollabPorts();
         if (websiteHealthy && !sessionHealthy) {
@@ -794,6 +911,7 @@ export async function ensureCloudCollabStack() {
             2
         )
     );
+    writeSharedStackPersistRoot(persistRoot);
 
     if (!editorStillUp) {
         await waitForPort(EDITOR_PORT, 'editor');

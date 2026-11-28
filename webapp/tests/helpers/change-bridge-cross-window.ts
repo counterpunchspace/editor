@@ -539,7 +539,10 @@ export async function waitForRawDrawingAnchors(
 /**
  * Wait for the editing font to compile successfully (or at least attempt).
  */
-export async function waitForEditingCompile(page: Page): Promise<void> {
+export async function waitForEditingCompile(
+    page: Page,
+    options?: { settleMs?: number }
+): Promise<void> {
     try {
         await page.waitForFunction(
             () => {
@@ -561,7 +564,10 @@ export async function waitForEditingCompile(page: Page): Promise<void> {
         // fully idle `needsRecompile === false` state during the assertion window.
         // Callers still verify editingFont presence, compile counters, and error UI.
     }
-    await page.waitForTimeout(300);
+    const settleMs = options?.settleMs ?? 300;
+    if (settleMs > 0) {
+        await page.waitForTimeout(settleMs);
+    }
 }
 
 export async function getCompilationErrorText(

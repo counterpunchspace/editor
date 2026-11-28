@@ -333,6 +333,14 @@ export class CloudLiveSession {
      * awaits on the way.
      */
     private readonly _walWriteChains = new Map<string, Promise<void>>();
+    /**
+     * `${documentId}\0${clientTransactionId}` keys already durably acknowledged
+     * over HTTP in this session. Guards `_writeOutgoingRow` against
+     * resurrecting an already-acked row when `PatchSyncEngine`'s global
+     * `_cloudEmitPersistChain` reaches `persistOutgoingUpdate` after
+     * `_enqueueDependentPublish` has already published and acked it.
+     */
+    private readonly _ackedClientTxKeys = new Set<string>();
     /** Documents (or the reconnect barrier) currently failed, with detail. */
     private _erroredDocuments = new Map<string, string>();
     private _signedOut = false;
@@ -1056,6 +1064,20 @@ export class CloudLiveSession {
      * document's writes called before it, so its dependencies are written
      * first. The place is taken synchronously, when this is called.
      */
+    private _rememberAckedClientTx(
+        documentId: string,
+        clientTransactionId: string
+    ): void {
+        const key = `${documentId}\0${clientTransactionId}`;
+        this._ackedClientTxKeys.add(key);
+        if (this._ackedClientTxKeys.size > 2000) {
+            const oldest = this._ackedClientTxKeys.values().next().value;
+            if (oldest !== undefined) {
+                this._ackedClientTxKeys.delete(oldest);
+            }
+        }
+    }
+
     private _inWalOrder<T>(
         documentId: string,
         dependsOn: readonly string[] | undefined,
@@ -1283,6 +1305,14 @@ export class CloudLiveSession {
         );
         try {
             const resolvedDocumentId = documentId || FONT_CORE_DOCUMENT_ID;
+            if (
+                !options.staged &&
+                this._ackedClientTxKeys.has(
+                    `${resolvedDocumentId}\0${messageKey}`
+                )
+            ) {
+                return true;
+            }
             const candidates = this._wal.recordsFor(resolvedDocumentId);
             const existing = candidates.find(
                 (record) => record.clientTransactionId === messageKey
@@ -1841,24 +1871,20 @@ export class CloudLiveSession {
         ) {
             return null;
         }
-        const existing =
-            walRecord ??
-            (this._wal.isLoaded
-                ? (this._wal
-                      .recordsFor(documentId)
-                      .find(
-                          (record) =>
-                              record.clientTransactionId === clientTransactionId
-                      ) ?? null)
-                : null);
+        // When `walRecord` is null (live edit via `_enqueueDependentPublish`),
+        // keep `written: false` until `_writeHttpOutboxRow` runs inside
+        // `_inWalOrder(documentId, ...)` so `_pumpHttpPublishQueue` cannot
+        // publish and acknowledge a pre-existing staged row while
+        // `persistOutgoingUpdate`'s `_writeOutgoingRow` is still pending and
+        // would otherwise re-append the row after ack.
         const packet: HttpOutboxPacket = {
             clientTransactionId,
             update,
             collaborationMessage,
             seq: null,
             partSeqs: null,
-            walRecord: existing,
-            written: !!existing
+            walRecord,
+            written: !!walRecord
         };
         outbox.packets.push(packet);
         this._httpPublishingCount += 1;
@@ -2023,7 +2049,14 @@ export class CloudLiveSession {
             // (the room answers that as a duplicate).
             outbox.packets.shift();
             if (head.walRecord) {
-                await this._wal.acknowledge(head.walRecord).catch((error) => {
+                const recordToAck = head.walRecord;
+                this._rememberAckedClientTx(
+                    documentId,
+                    recordToAck.clientTransactionId
+                );
+                await this._inWalOrder(documentId, undefined, () =>
+                    this._wal.acknowledge(recordToAck)
+                ).catch((error) => {
                     console.warn(
                         `CloudLiveSession: ${documentId} row stays in the WAL after its ack:`,
                         error

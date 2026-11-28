@@ -28,7 +28,12 @@ const buildDir = path.join(workRoot, 'build');
 const certDir = path.join(workRoot, 'cert');
 
 function parseArgs(argv) {
-    const options = { build: true, port: 9100 };
+    const options = {
+        build: true,
+        buildOnly: false,
+        port: 9100,
+        portExplicit: false
+    };
     for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index];
         const value = () => {
@@ -41,11 +46,14 @@ function parseArgs(argv) {
         if (arg === '--seed') options.seed = value();
         else if (arg === '--stop-at') options.stopAt = value();
         else if (arg === '--steps') options.steps = value();
-        else if (arg === '--port') options.port = Number(value());
-        else if (arg === '--no-build') options.build = false;
+        else if (arg === '--port') {
+            options.port = Number(value());
+            options.portExplicit = true;
+        } else if (arg === '--no-build') options.build = false;
+        else if (arg === '--build-only') options.buildOnly = true;
         else throw new Error(`Unknown option ${arg}`);
     }
-    if (!options.seed) {
+    if (!options.buildOnly && !options.seed) {
         throw new Error('--seed is required (the number the nightly names)');
     }
     return options;
@@ -69,26 +77,40 @@ function ensureCert() {
     const key = path.join(certDir, 'key.pem');
     if (!fs.existsSync(cert) || !fs.existsSync(key)) {
         fs.mkdirSync(certDir, { recursive: true });
-        execFileSync(
-            'openssl',
-            [
-                'req',
-                '-x509',
-                '-newkey',
-                'rsa:2048',
-                '-sha256',
-                '-nodes',
-                '-days',
-                '30',
-                '-keyout',
-                key,
-                '-out',
-                cert,
-                '-subj',
-                '/CN=localhost'
-            ],
-            { stdio: 'ignore' }
-        );
+        const tmpSuffix = `${process.pid}-${Date.now()}`;
+        const tmpCert = `${cert}.${tmpSuffix}.tmp`;
+        const tmpKey = `${key}.${tmpSuffix}.tmp`;
+        try {
+            execFileSync(
+                'openssl',
+                [
+                    'req',
+                    '-x509',
+                    '-newkey',
+                    'rsa:2048',
+                    '-sha256',
+                    '-nodes',
+                    '-days',
+                    '30',
+                    '-keyout',
+                    tmpKey,
+                    '-out',
+                    tmpCert,
+                    '-subj',
+                    '/CN=localhost'
+                ],
+                { stdio: 'ignore' }
+            );
+            // Only install if no concurrent runner beat us to it; keep cert+key
+            // paired by renaming key then cert only when cert does not exist.
+            if (!fs.existsSync(cert) || !fs.existsSync(key)) {
+                fs.renameSync(tmpKey, key);
+                fs.renameSync(tmpCert, cert);
+            }
+        } finally {
+            fs.rmSync(tmpKey, { force: true });
+            fs.rmSync(tmpCert, { force: true });
+        }
     }
     return { cert: fs.readFileSync(cert), key: fs.readFileSync(key) };
 }
@@ -110,7 +132,26 @@ const CONTENT_TYPES = {
     '.webmanifest': 'application/manifest+json'
 };
 
-function serve(port) {
+function listenOnPort(server, port) {
+    return new Promise((resolve, reject) => {
+        const onError = (error) => {
+            server.off('listening', onListening);
+            reject(error);
+        };
+        const onListening = () => {
+            server.off('error', onError);
+            const address = server.address();
+            const boundPort =
+                address && typeof address === 'object' ? address.port : port;
+            resolve({ server, port: boundPort });
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port);
+    });
+}
+
+async function serve(port, portExplicit) {
     const root = path.resolve(buildDir);
     const server = https.createServer(ensureCert(), (request, response) => {
         const url = new URL(request.url, 'https://localhost');
@@ -136,21 +177,54 @@ function serve(port) {
         });
         fs.createReadStream(file).pipe(response);
     });
-    return new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(port, () => resolve(server));
-    });
+    if (portExplicit) {
+        return listenOnPort(server, port);
+    }
+    // Prefer the CORS-allowed fuzz port range 9100..9109 so parallel runs
+    // share the local website stack cleanly; fall back to an ephemeral port.
+    const candidates = [
+        port,
+        9101,
+        9102,
+        9103,
+        9104,
+        9105,
+        9106,
+        9107,
+        9108,
+        9109,
+        0
+    ];
+    for (const candidate of candidates) {
+        try {
+            return await listenOnPort(server, candidate);
+        } catch (error) {
+            if (error?.code !== 'EADDRINUSE' || candidate === 0) {
+                throw error;
+            }
+        }
+    }
+    throw new Error('Could not bind an HTTPS port for fuzz-replay');
 }
 
 async function main() {
     const options = parseArgs(process.argv.slice(2));
+    if (options.buildOnly) {
+        build();
+        console.log(`[fuzz-replay] build ready in ${buildDir}`);
+        return;
+    }
     if (options.build || !fs.existsSync(path.join(buildDir, 'index.html'))) {
         build();
     }
-    const server = await serve(options.port);
-    const editorUrl = `https://localhost:${options.port}`;
+    const { server, port } = await serve(options.port, options.portExplicit);
+    const editorUrl = `https://localhost:${port}`;
+    const outputDir = path.join(
+        'test-results',
+        `fuzz-seed-${options.seed}-${process.pid}`
+    );
     console.log(
-        `[fuzz-replay] seed ${options.seed} against ${editorUrl}${options.stopAt ? `, stop at ${options.stopAt}` : ''}`
+        `[fuzz-replay] seed ${options.seed} against ${editorUrl}${options.stopAt ? `, stop at ${options.stopAt}` : ''} (output: ${outputDir})`
     );
     const child = spawn(
         'npx',
@@ -158,7 +232,8 @@ async function main() {
             'playwright',
             'test',
             '--project=cloud-collab-fuzz',
-            '--reporter=list'
+            '--reporter=list',
+            `--output=${outputDir}`
         ],
         {
             cwd: webappRoot,

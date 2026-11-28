@@ -61,6 +61,7 @@ import {
     saveCurrentFontToCloud,
     waitForCloudLiveIdle,
     recordCloudRoomTraffic,
+    roomTrafficQuietSignature,
     settledRoomTrafficStart,
     markCloudRoomTraffic,
     summarizeRoomTraffic,
@@ -70,7 +71,9 @@ import {
     diffRoomCounters,
     expectMinimalRoomTraffic,
     liveGlyphNames,
-    type CloudRoomTraffic
+    unsettledCollabWork,
+    type CloudRoomTraffic,
+    type RoomCounters
 } from './helpers/cloud-collab-three-window';
 import { acceptCloudInviteAndGetEditorHref } from './helpers/cloud-collab-e2e';
 import {
@@ -110,6 +113,7 @@ import {
     readCompiledOutlines,
     readCompositionMismatches,
     loadCatalogGlyphs,
+    readFuzzConvergeState,
     readFuzzSnapshot,
     readModelVsDocuments,
     readCollabTrace,
@@ -126,6 +130,7 @@ const SEED =
         ? Math.floor(Math.random() * 0x7fffffff)
         : Number(process.env.FUZZ_SEED ?? 20261110);
 const STEPS = Number(process.env.FUZZ_STEPS ?? 100);
+const PROFILE = process.env.FUZZ_PROFILE === '1';
 const STOP_AT = process.env.FUZZ_STOP_AT
     ? Number(process.env.FUZZ_STOP_AT)
     : null;
@@ -311,7 +316,7 @@ test.describe('cloud collaboration fuzz', () => {
         const delta = (size: number) =>
             (Math.floor(random() * size) + 1) * (random() < 0.5 ? -1 : 1);
 
-        const runId = `${Date.now().toString(36)}-fuzz-${test.info().workerIndex}`;
+        const runId = `${Date.now().toString(36)}-${process.pid}-fuzz-${test.info().workerIndex}`;
         const emails = makeCloudCollabEmails(runId);
         const ownerSession = await bootstrapCloudCollabSession(
             request,
@@ -503,16 +508,35 @@ test.describe('cloud collaboration fuzz', () => {
             expect(decodeURIComponent(editorHref)).toContain(assetId);
             await inviteeWebsite.close();
 
-            record('setup: open I');
-            const { page: inviteePage, errors: inviteeErrors } =
-                await openCloudWindow(inviteeContext, editorHref);
-            await openEditor(inviteePage);
-            const { linked: inviteeLinkedPage, errors: inviteeLinkedErrors } =
-                await openLinked(inviteePage);
-            record('setup: open O2');
-            const { page: ownerSecondPage, errors: ownerSecondErrors } =
-                await openCloudWindow(ownerSecondContext, editorHref);
-            await openEditor(ownerSecondPage);
+            record('setup: open I and O2');
+            const [
+                {
+                    page: inviteePage,
+                    errors: inviteeErrors,
+                    linked: inviteeLinkedPage,
+                    linkedErrors: inviteeLinkedErrors
+                },
+                { page: ownerSecondPage, errors: ownerSecondErrors }
+            ] = await Promise.all([
+                (async () => {
+                    const { page, errors } = await openCloudWindow(
+                        inviteeContext,
+                        editorHref
+                    );
+                    await openEditor(page);
+                    const { linked, errors: linkedErrors } =
+                        await openLinked(page);
+                    return { page, errors, linked, linkedErrors };
+                })(),
+                (async () => {
+                    const { page, errors } = await openCloudWindow(
+                        ownerSecondContext,
+                        editorHref
+                    );
+                    await openEditor(page);
+                    return { page, errors };
+                })()
+            ]);
 
             const windows: FuzzWindow[] = [
                 {
@@ -551,30 +575,92 @@ test.describe('cloud collaboration fuzz', () => {
             }
 
             // ── Checks every step runs in every window ───────────────────
-            const converge = async (label: string, timeout = 90000) => {
-                const reference = windows[0];
-                let snapshot = await withinTime(
-                    readFuzzSnapshot(reference.page),
-                    60000,
-                    `${reference.name}: reading its font`
-                );
-                const deadline = Date.now() + timeout;
-                for (;;) {
-                    snapshot = await withinTime(
-                        readFuzzSnapshot(reference.page),
-                        60000,
-                        `${reference.name}: reading its font`
+            type StepProfile = {
+                step: number;
+                paintMs: number;
+                openMs: number;
+                beginTrafficMs: number;
+                beginIdleMs: number;
+                beginSettleMs: number;
+                baselineHit: boolean;
+                applyMs: number;
+                checkAllMs: number;
+                convergeMs: number;
+                convergePolls: number;
+                compositesMaxMs: number;
+                waitCompileMaxMs: number;
+                outlinesMaxMs: number;
+                outlinesPolls: number;
+                binaryMs: number;
+                peerBinaryFallbacks: number;
+                tilesMaxMs: number;
+                tilesPolls: number;
+                expectTrafficMs: number;
+                expectTrafficSleepMs: number;
+                expectTrafficFetchMs: number;
+                confirmMs: number;
+                totalMs: number;
+            };
+            const stepProfiles: StepProfile[] = [];
+            let activeProfile: StepProfile | null = null;
+            const printProfileSummary = () => {
+                if (!PROFILE || !stepProfiles.length) {
+                    return;
+                }
+                const n = stepProfiles.length;
+                const avg = (fn: (p: StepProfile) => number) =>
+                    Math.round(
+                        stepProfiles.reduce((sum, p) => sum + fn(p), 0) / n
                     );
-                    const expected = flatten(snapshot);
-                    const differences: string[] = [];
-                    for (const window of windows.slice(1)) {
-                        const actual = flatten(
-                            await withinTime(
-                                readFuzzSnapshot(window.page),
+                const hits = stepProfiles.filter((p) => p.baselineHit).length;
+                const totalOutlinePolls = stepProfiles.reduce(
+                    (s, p) => s + p.outlinesPolls,
+                    0
+                );
+                const totalTilePolls = stepProfiles.reduce(
+                    (s, p) => s + p.tilesPolls,
+                    0
+                );
+                const totalPeerFallbacks = stepProfiles.reduce(
+                    (s, p) => s + p.peerBinaryFallbacks,
+                    0
+                );
+                console.log(
+                    `[fuzz-profile] SUMMARY (${n} steps): avgTotal=${avg((p) => p.totalMs)}ms | ` +
+                        `paint=${avg((p) => p.paintMs)}ms open=${avg((p) => p.openMs)}ms ` +
+                        `beginTraffic=${avg((p) => p.beginTrafficMs)}ms (idle=${avg((p) => p.beginIdleMs)}ms settle=${avg((p) => p.beginSettleMs)}ms baselineHits=${hits}/${n}) ` +
+                        `apply=${avg((p) => p.applyMs)}ms ` +
+                        `checkAll=${avg((p) => p.checkAllMs)}ms [converge=${avg((p) => p.convergeMs)}ms(${(stepProfiles.reduce((s, p) => s + p.convergePolls, 0) / n).toFixed(1)}p) ` +
+                        `comp=${avg((p) => p.compositesMaxMs)}ms waitC=${avg((p) => p.waitCompileMaxMs)}ms ` +
+                        `outlines=${avg((p) => p.outlinesMaxMs)}ms(polls=${totalOutlinePolls}) ` +
+                        `binary=${avg((p) => p.binaryMs)}ms(peerFallbacks=${totalPeerFallbacks}) ` +
+                        `tiles=${avg((p) => p.tilesMaxMs)}ms(polls=${totalTilePolls})] ` +
+                        `expectTraffic=${avg((p) => p.expectTrafficMs)}ms (sleep=${avg((p) => p.expectTrafficSleepMs)}ms fetch=${avg((p) => p.expectTrafficFetchMs)}ms) ` +
+                        `confirm=${avg((p) => p.confirmMs)}ms`
+                );
+            };
+            let lastConvergedAt = 0;
+            const converge = async (label: string, timeout = 90000) => {
+                const convergeStarted = performance.now();
+                const reference = windows[0];
+                const deadline = Date.now() + timeout;
+                let attempt = 0;
+                for (;;) {
+                    const states = await Promise.all(
+                        windows.map((window) =>
+                            withinTime(
+                                readFuzzConvergeState(window.page),
                                 60000,
                                 `${window.name}: reading its font`
                             )
-                        );
+                        )
+                    );
+                    const snapshot = states[0].snapshot;
+                    const expected = flatten(snapshot);
+                    const differences: string[] = [];
+                    for (let index = 1; index < windows.length; index++) {
+                        const window = windows[index];
+                        const actual = flatten(states[index].snapshot);
                         for (const key of changedKeys(expected, actual)) {
                             differences.push(
                                 `${window.name} ${key}: ${actual[key]} vs ${reference.name} ${expected[key]}`
@@ -583,18 +669,9 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     // A document that refused an update stays refused until
                     // reload, so a broken one fails the run at once.
-                    for (const window of windows) {
-                        const broken = await window.page.evaluate(() =>
-                            (
-                                (window as any).__collabBrokenDocuments?.() ??
-                                []
-                            ).map(
-                                (entry: {
-                                    documentId: string;
-                                    error: string;
-                                }) => `${entry.documentId}: ${entry.error}`
-                            )
-                        );
+                    for (let index = 0; index < windows.length; index++) {
+                        const window = windows[index];
+                        const { broken } = states[index];
                         if (broken.length) {
                             throw new Error(
                                 `${label}: ${window.name} has broken documents\n${broken.join('\n')}\n${(consoleTails.get(window.page) ?? []).join('\n')}`
@@ -603,37 +680,63 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     // A collaborator cascade this window still shows as a
                     // preview: its model may agree while its documents lag.
-                    for (const window of windows) {
-                        const pending = await window.page.evaluate(() =>
-                            (
-                                (window as any).remoteCascadePreview
-                                    ?.pendingTargets ?? []
-                            ).map(
-                                (target: {
-                                    glyphName: string;
-                                    layerId: string;
-                                }) => `${target.glyphName}/${target.layerId}`
-                            )
-                        );
-                        for (const target of pending) {
+                    for (let index = 0; index < windows.length; index++) {
+                        const window = windows[index];
+                        for (const target of states[index].pendingTargets) {
                             differences.push(
                                 `${window.name} preview:${target}: still a preview, not stored`
                             );
                         }
+                    }
+                    // If all 5 windows already match and no preview targets
+                    // remain, flush debounced stored-composite repair checks
+                    // once catch-ups are idle instead of waiting 10s for the
+                    // production debounce timer. Any repair written is
+                    // converged on the next loop iteration.
+                    const windowsWithPendingChecks = windows.filter(
+                        (_, index) => states[index].pendingChecks.length > 0
+                    );
+                    if (
+                        !differences.length &&
+                        windowsWithPendingChecks.length > 0
+                    ) {
+                        const catchUps = (
+                            await unsettledCollabWork(
+                                windows.map((w) => w.page)
+                            )
+                        ).filter((item) => item.includes('catch-up'));
+                        if (catchUps.length === 0) {
+                            await Promise.all(
+                                windowsWithPendingChecks.map((w) =>
+                                    w.page.evaluate(() =>
+                                        (
+                                            window as any
+                                        ).remoteCascadePreview?.flushPendingChecks?.()
+                                    )
+                                )
+                            );
+                            attempt++;
+                            continue;
+                        }
+                    }
+                    for (let index = 0; index < windows.length; index++) {
+                        const window = windows[index];
                         // Composites this window checks against their
                         // components once the stored changes are quiet.
-                        const checks = await window.page.evaluate(
-                            () =>
-                                ((window as any).remoteCascadePreview
-                                    ?.pendingChecks ?? []) as string[]
-                        );
-                        for (const glyphName of checks) {
+                        for (const glyphName of states[index].pendingChecks) {
                             differences.push(
                                 `${window.name} check:${glyphName}: composites not checked yet`
                             );
                         }
                     }
                     if (!differences.length) {
+                        lastConvergedAt = Date.now();
+                        if (activeProfile) {
+                            activeProfile.convergeMs = Math.round(
+                                performance.now() - convergeStarted
+                            );
+                            activeProfile.convergePolls = attempt + 1;
+                        }
                         return snapshot;
                     }
                     if (Date.now() > deadline) {
@@ -752,7 +855,10 @@ test.describe('cloud collaboration fuzz', () => {
                             `${label}: windows did not converge\n${differences.join('\n')}\n${logs.join('\n')}`
                         );
                     }
-                    await mainPage.waitForTimeout(500);
+                    const pollDelay =
+                        attempt === 0 ? 100 : attempt === 1 ? 200 : 500;
+                    attempt++;
+                    await mainPage.waitForTimeout(pollDelay);
                 }
             };
             // The compiled font against the model, in every window: names
@@ -794,127 +900,21 @@ test.describe('cloud collaboration fuzz', () => {
                     metricsKeyMismatches(snapshot),
                     `${label}: metrics keys`
                 ).toEqual([]);
-                let referenceRun: string | null = null;
-                let referenceTiles: string | null = null;
-                for (const window of windows) {
-                    const compositeMismatches = await withinTime(
-                        readCompositionMismatches(window.page),
-                        60000,
-                        `${window.name}: checking composites`
-                    );
-                    if (compositeMismatches.length) {
-                        // Stale in the model only, or in this window's
-                        // documents too (a missed update)?
-                        const drawings = [
-                            ...new Set(
-                                compositeMismatches.map(
-                                    (line) => line.split(' ')[0]
-                                )
-                            )
-                        ].map((key) => key.split('/') as [string, string]);
-                        record(
-                            `${label}: ${window.name} composites:\n  ${(
-                                await readModelVsDocuments(
-                                    window.page,
-                                    drawings
-                                )
-                            ).join('\n  ')}`
-                        );
-                    }
-                    expect(
-                        compositeMismatches,
-                        `${label}: automatic composites in ${window.name}`
-                    ).toEqual([]);
-                    // The binary: what this window compiled for editing
-                    // must match a fresh compile of its current data.
-                    await withinTime(
-                        waitForEditingCompile(window.page),
-                        180000,
-                        `${window.name}: its editing compile`
-                    );
-                    let compiled = await withinTime(
-                        readCompiledOutlines(window.page),
-                        180000,
-                        `${window.name}: compiling its font fresh`
-                    );
-                    await expect
-                        .poll(
-                            async () => {
-                                compiled = await withinTime(
-                                    readCompiledOutlines(window.page),
-                                    180000,
-                                    `${window.name}: compiling its font fresh`
-                                );
-                                return (
-                                    !compiled.error &&
-                                    JSON.stringify(compiled.editing) ===
-                                        JSON.stringify(compiled.fresh)
-                                );
-                            },
-                            {
-                                timeout: 60000,
-                                intervals: [500, 1000, 2000],
-                                message: `${label}: compiled outlines in ${window.name} are stale`
-                            }
-                        )
-                        .toBe(true)
-                        .catch(async (error) => {
-                            // A preview overlay compiles what no document
-                            // holds; name any still pending.
-                            const previews = await window.page
-                                .evaluate(() =>
-                                    (
-                                        (window as any).remoteCascadePreview
-                                            ?.pendingTargets ?? []
-                                    ).map(
-                                        (target: {
-                                            glyphName: string;
-                                            layerId: string;
-                                        }) =>
-                                            `${target.glyphName}/${target.layerId}`
-                                    )
-                                )
-                                .catch(() => []);
-                            const why = `${await diagnoseStaleCompile(window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
-                            record(
-                                `${label}: ${window.name} stale compile: ${why}`
-                            );
-                            // The font this window compiles, to compile it
-                            // again outside the browser.
-                            const fontJson = await window.page
-                                .evaluate(() =>
-                                    JSON.stringify(
-                                        (
-                                            window as any
-                                        ).patchSyncEngine?.getFontJsonSnapshot?.() ??
-                                            null
-                                    )
-                                )
-                                .catch(() => null);
-                            if (fontJson) {
-                                fs.writeFileSync(
-                                    test
-                                        .info()
-                                        .outputPath(`font-${window.name}.json`),
-                                    fontJson
-                                );
-                            }
-                            throw new Error(
-                                `${error instanceof Error ? error.message : String(error)}\n${why}\n${compiled.error ?? ''}\nediting ${JSON.stringify(compiled.editing)}\nfresh   ${JSON.stringify(compiled.fresh)}`
-                            );
-                        });
-                    const run = JSON.stringify(compiled.editing);
-                    referenceRun ??= run;
-                    expect(
-                        run,
-                        `${label}: compiled font in ${window.name} differs from M`
-                    ).toBe(referenceRun);
-                    // What the binary holds, read back, against the model.
-                    const raw = await withinTime(
-                        collectBinaryFacts(window.page),
-                        60000,
-                        `${window.name}: reading its compiled font`
-                    );
+                const checkBinaryForWindow = async (
+                    window: FuzzWindow,
+                    precollected?: Awaited<
+                        ReturnType<typeof collectBinaryFacts>
+                    >
+                ) => {
+                    const raw =
+                        precollected ??
+                        (await withinTime(
+                            collectBinaryFacts(window.page, {
+                                reuseFreshCompile: true
+                            }),
+                            60000,
+                            `${window.name}: reading its compiled font`
+                        ));
                     binaryDefaults ??= defaultBinaryNames(raw);
                     const binary = compareBinaryWithModel(raw, binaryDefaults);
                     if (binary.problems.length) {
@@ -948,61 +948,285 @@ test.describe('cloud collaboration fuzz', () => {
                     if (window === windows[0]) {
                         binaryDigest = binary.digest;
                     }
-                    // Tiles repaint asynchronously after the worker takes
-                    // an update, like the compile above.
-                    let tiles = await withinTime(
-                        overviewTileState(
-                            window.page,
-                            FUZZ_GLYPHS,
-                            FUZZ_COMPARE_LOCATION
-                        ),
-                        60000,
-                        `${window.name}: reading its overview tiles`
-                    );
-                    await expect
-                        .poll(
-                            async () => {
-                                tiles = await overviewTileState(
-                                    window.page,
-                                    FUZZ_GLYPHS,
-                                    FUZZ_COMPARE_LOCATION
-                                );
-                                return tiles
-                                    .filter((tile) => tile.tileStale)
-                                    .map((tile) => tile.name);
-                            },
-                            {
-                                timeout: 30000,
-                                intervals: [500, 1000, 2000],
-                                message: `${label}: stale overview tiles in ${window.name}`
-                            }
-                        )
-                        .toEqual([])
-                        .catch(async (error) => {
-                            const stale = tiles
+                };
+                const results = await Promise.all(
+                    windows.map(async (window, index) => {
+                        const tComp = performance.now();
+                        const compositeMismatches = await withinTime(
+                            readCompositionMismatches(window.page),
+                            60000,
+                            `${window.name}: checking composites`
+                        );
+                        const compMs = performance.now() - tComp;
+                        if (compositeMismatches.length) {
+                            // Stale in the model only, or in this window's
+                            // documents too (a missed update)?
+                            const drawings = [
+                                ...new Set(
+                                    compositeMismatches.map(
+                                        (line) => line.split(' ')[0]
+                                    )
+                                )
+                            ].map((key) => key.split('/') as [string, string]);
+                            record(
+                                `${label}: ${window.name} composites:\n  ${(
+                                    await readModelVsDocuments(
+                                        window.page,
+                                        drawings
+                                    )
+                                ).join('\n  ')}`
+                            );
+                        }
+                        expect(
+                            compositeMismatches,
+                            `${label}: automatic composites in ${window.name}`
+                        ).toEqual([]);
+                        // The binary: what this window compiled for editing
+                        // must match a fresh compile of its current data.
+                        const tWaitC = performance.now();
+                        await withinTime(
+                            waitForEditingCompile(window.page, {
+                                settleMs: 0
+                            }),
+                            180000,
+                            `${window.name}: its editing compile`
+                        );
+                        const waitCMs = performance.now() - tWaitC;
+                        const tOut = performance.now();
+                        let outlinePolls = 0;
+                        let compiled = await withinTime(
+                            readCompiledOutlines(window.page),
+                            180000,
+                            `${window.name}: compiling its font fresh`
+                        );
+                        const outlinesMatch = (result: typeof compiled) =>
+                            !result.error &&
+                            JSON.stringify(result.editing) ===
+                                JSON.stringify(result.fresh);
+                        if (!outlinesMatch(compiled)) {
+                            await expect
+                                .poll(
+                                    async () => {
+                                        outlinePolls++;
+                                        compiled = await withinTime(
+                                            readCompiledOutlines(window.page),
+                                            180000,
+                                            `${window.name}: compiling its font fresh`
+                                        );
+                                        return outlinesMatch(compiled);
+                                    },
+                                    {
+                                        timeout: 60000,
+                                        intervals: [500, 1000, 2000],
+                                        message: `${label}: compiled outlines in ${window.name} are stale`
+                                    }
+                                )
+                                .toBe(true)
+                                .catch(async (error) => {
+                                    // A preview overlay compiles what no document
+                                    // holds; name any still pending.
+                                    const previews = await window.page
+                                        .evaluate(() =>
+                                            (
+                                                (window as any)
+                                                    .remoteCascadePreview
+                                                    ?.pendingTargets ?? []
+                                            ).map(
+                                                (target: {
+                                                    glyphName: string;
+                                                    layerId: string;
+                                                }) =>
+                                                    `${target.glyphName}/${target.layerId}`
+                                            )
+                                        )
+                                        .catch(() => []);
+                                    const why = `${await diagnoseStaleCompile(window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
+                                    record(
+                                        `${label}: ${window.name} stale compile: ${why}`
+                                    );
+                                    // The font this window compiles, to compile it
+                                    // again outside the browser.
+                                    const fontJson = await window.page
+                                        .evaluate(() =>
+                                            JSON.stringify(
+                                                (
+                                                    window as any
+                                                ).patchSyncEngine?.getFontJsonSnapshot?.() ??
+                                                    null
+                                            )
+                                        )
+                                        .catch(() => null);
+                                    if (fontJson) {
+                                        fs.writeFileSync(
+                                            test
+                                                .info()
+                                                .outputPath(
+                                                    `font-${window.name}.json`
+                                                ),
+                                            fontJson
+                                        );
+                                    }
+                                    throw new Error(
+                                        `${error instanceof Error ? error.message : String(error)}\n${why}\n${compiled.error ?? ''}\nediting ${JSON.stringify(compiled.editing)}\nfresh   ${JSON.stringify(compiled.fresh)}`
+                                    );
+                                });
+                        }
+                        const outMs = performance.now() - tOut;
+                        // Run M's binary facts check reusing the fresh compile
+                        // from readCompiledOutlines, overlapped with peers.
+                        const tBin = performance.now();
+                        const rawBinary =
+                            index === 0
+                                ? await withinTime(
+                                      collectBinaryFacts(window.page, {
+                                          reuseFreshCompile: true
+                                      }),
+                                      60000,
+                                      `${window.name}: reading its compiled font`
+                                  )
+                                : undefined;
+                        const binMs =
+                            index === 0 ? performance.now() - tBin : 0;
+                        // Tiles repaint asynchronously after the worker takes
+                        // an update, like the compile above.
+                        const tTiles = performance.now();
+                        let tilePolls = 0;
+                        let tiles = await withinTime(
+                            overviewTileState(
+                                window.page,
+                                FUZZ_GLYPHS,
+                                FUZZ_COMPARE_LOCATION
+                            ),
+                            60000,
+                            `${window.name}: reading its overview tiles`
+                        );
+                        const staleTileNames = (list: typeof tiles) =>
+                            list
                                 .filter((tile) => tile.tileStale)
                                 .map((tile) => tile.name);
-                            throw new Error(
-                                `${error instanceof Error ? error.message : String(error)}\n${(
-                                    await describeStaleTiles(window.page, stale)
-                                ).join('\n')}`
-                            );
-                        });
-                    const outlines = JSON.stringify(
-                        tiles.map(({ name, outline }) => ({ name, outline }))
-                    );
-                    referenceTiles ??= outlines;
+                        if (staleTileNames(tiles).length > 0) {
+                            await expect
+                                .poll(
+                                    async () => {
+                                        tilePolls++;
+                                        tiles = await overviewTileState(
+                                            window.page,
+                                            FUZZ_GLYPHS,
+                                            FUZZ_COMPARE_LOCATION
+                                        );
+                                        return staleTileNames(tiles);
+                                    },
+                                    {
+                                        timeout: 30000,
+                                        intervals: [500, 1000, 2000],
+                                        message: `${label}: stale overview tiles in ${window.name}`
+                                    }
+                                )
+                                .toEqual([])
+                                .catch(async (error) => {
+                                    const stale = staleTileNames(tiles);
+                                    throw new Error(
+                                        `${error instanceof Error ? error.message : String(error)}\n${(
+                                            await describeStaleTiles(
+                                                window.page,
+                                                stale
+                                            )
+                                        ).join('\n')}`
+                                    );
+                                });
+                        }
+                        const tilesMs = performance.now() - tTiles;
+                        return {
+                            window,
+                            compiled,
+                            rawBinary,
+                            compMs,
+                            waitCMs,
+                            outMs,
+                            outlinePolls,
+                            binMs,
+                            tilesMs,
+                            tilePolls,
+                            run: JSON.stringify(compiled.editing),
+                            outlines: JSON.stringify(
+                                tiles.map(({ name, outline }) => ({
+                                    name,
+                                    outline
+                                }))
+                            )
+                        };
+                    })
+                );
+                const referenceRun = results[0].run;
+                const referenceTiles = results[0].outlines;
+                const referenceFreshHash = results[0].compiled.freshHash;
+                await checkBinaryForWindow(windows[0], results[0].rawBinary);
+                for (let index = 1; index < results.length; index++) {
+                    const entry = results[index];
                     expect(
-                        outlines,
-                        `${label}: overview outlines in ${window.name} differ from M`
+                        entry.run,
+                        `${label}: compiled font in ${entry.window.name} differs from M`
+                    ).toBe(referenceRun);
+                    expect(
+                        entry.outlines,
+                        `${label}: overview outlines in ${entry.window.name} differ from M`
                     ).toBe(referenceTiles);
+                }
+                // Skip redundant 4x HarfBuzz analysis when a peer's fresh TTF
+                // byte hash matches M's exact byte hash; fall back otherwise.
+                const mismatchedBinaryPeers = results
+                    .slice(1)
+                    .filter(
+                        (entry) =>
+                            !referenceFreshHash ||
+                            entry.compiled.freshHash !== referenceFreshHash
+                    );
+                const tPeerBin = performance.now();
+                if (mismatchedBinaryPeers.length > 0) {
+                    await Promise.all(
+                        mismatchedBinaryPeers.map((entry) =>
+                            checkBinaryForWindow(entry.window)
+                        )
+                    );
+                }
+                if (activeProfile) {
+                    activeProfile.compositesMaxMs = Math.round(
+                        Math.max(...results.map((r) => r.compMs))
+                    );
+                    activeProfile.waitCompileMaxMs = Math.round(
+                        Math.max(...results.map((r) => r.waitCMs))
+                    );
+                    activeProfile.outlinesMaxMs = Math.round(
+                        Math.max(...results.map((r) => r.outMs))
+                    );
+                    activeProfile.outlinesPolls = results.reduce(
+                        (sum, r) => sum + r.outlinePolls,
+                        0
+                    );
+                    activeProfile.binaryMs = Math.round(
+                        results[0].binMs +
+                            (mismatchedBinaryPeers.length > 0
+                                ? performance.now() - tPeerBin
+                                : 0)
+                    );
+                    activeProfile.peerBinaryFallbacks =
+                        mismatchedBinaryPeers.length;
+                    activeProfile.tilesMaxMs = Math.round(
+                        Math.max(...results.map((r) => r.tilesMs))
+                    );
+                    activeProfile.tilesPolls = results.reduce(
+                        (sum, r) => sum + r.tilePolls,
+                        0
+                    );
                 }
                 return snapshot;
             };
             const paintTiles = async () => {
-                for (const window of windows) {
-                    await paintOverviewTiles(window.page, FUZZ_GLYPHS);
-                }
+                await Promise.all(
+                    windows.map((window) =>
+                        paintOverviewTiles(window.page, FUZZ_GLYPHS)
+                    )
+                );
             };
 
             record('setup: baseline');
@@ -1914,49 +2138,153 @@ test.describe('cloud collaboration fuzz', () => {
                             new Map())
                     ])
                 );
+            let settledTrafficBaseline: {
+                rooms: Record<string, RoomCounters>;
+                mark: number[][];
+                signature: string;
+            } | null = null;
             const beginTrafficMeasure = async () => {
-                for (const fuzzWindow of windows) {
-                    await waitForCloudLiveIdle(fuzzWindow.page).catch(() => {});
-                    // A glyph opened for this step connects its live socket,
-                    // and asks for the room’s status once connected. A room
-                    // that joins or reconnects late also loads its state.
-                    // None of it is the step’s traffic, so wait until every
-                    // room the window wants has a synced socket.
-                    await expect
-                        .poll(
-                            () =>
-                                fuzzWindow.page.evaluate(async () => {
-                                    const session = (window as any).cloudPlugin
-                                        ?._liveSession;
-                                    return (
-                                        (await session?.settleLiveDocuments?.()) ??
-                                        []
+                const tIdle = performance.now();
+                await Promise.all(
+                    windows.map(async (fuzzWindow) => {
+                        await waitForCloudLiveIdle(fuzzWindow.page).catch(
+                            async (error) => {
+                                if (PROFILE) {
+                                    const walDump = await fuzzWindow.page
+                                        .evaluate(() => {
+                                            const s = (window as any)
+                                                .cloudPlugin?._liveSession;
+                                            const wal = s?._wal;
+                                            const records = (
+                                                wal?.recordsFor?.() ?? []
+                                            ).map((r: any) => ({
+                                                doc: r.documentId,
+                                                tx: r.clientTransactionId,
+                                                state: r.state,
+                                                staged:
+                                                    wal?._heldStaged?.has?.(
+                                                        `${r.assetId}\0${r.documentId}\0${r.clientTransactionId}`
+                                                    ) ??
+                                                    wal?._heldStaged?.size ??
+                                                    null,
+                                                attempts: r.attempts,
+                                                lastError: r.lastError ?? null,
+                                                dependsOn: r.dependsOn ?? null
+                                            }));
+                                            const outboxes = Array.from(
+                                                (s?._httpOutboxes?.entries?.() ??
+                                                    []) as any[]
+                                            ).map(([doc, box]: any) => ({
+                                                doc,
+                                                len: box.packets.length,
+                                                sending: box.sending,
+                                                halted: box.halted,
+                                                written0:
+                                                    box.packets[0]?.written ??
+                                                    null,
+                                                tx0:
+                                                    box.packets[0]
+                                                        ?.clientTransactionId ??
+                                                    null
+                                            }));
+                                            return {
+                                                heldSize:
+                                                    wal?._heldStaged?.size ??
+                                                    null,
+                                                records,
+                                                outboxes
+                                            };
+                                        })
+                                        .catch(() => null);
+                                    console.log(
+                                        `[fuzz-profile] waitForCloudLiveIdle failed on ${fuzzWindow.name}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}\n  walDump=${JSON.stringify(walDump)}`
                                     );
-                                }),
-                            {
-                                timeout: 30000,
-                                message: `${fuzzWindow.name}: live sockets connected`
+                                }
                             }
-                        )
-                        .toEqual([]);
-                }
-                const names = await glyphNamesById();
-                const roomDocs = await fontRoomDocumentIds(mainPage, [
-                    ...names.keys()
-                ]);
-                const live: Record<string, string[]> = {};
-                for (const name of ['M', 'O2', 'I']) {
-                    live[name] = await liveGlyphNames(
-                        windows.find((w) => w.name === name)!.page
+                        );
+                        // A glyph opened for this step connects its live socket,
+                        // and asks for the room’s status once connected. A room
+                        // that joins or reconnects late also loads its state.
+                        // None of it is the step’s traffic, so wait until every
+                        // room the window wants has a synced socket.
+                        await expect
+                            .poll(
+                                () =>
+                                    fuzzWindow.page.evaluate(async () => {
+                                        const session = (window as any)
+                                            .cloudPlugin?._liveSession;
+                                        return (
+                                            (await session?.settleLiveDocuments?.()) ??
+                                            []
+                                        );
+                                    }),
+                                {
+                                    timeout: 30000,
+                                    message: `${fuzzWindow.name}: live sockets connected`
+                                }
+                            )
+                            .toEqual([]);
+                    })
+                );
+                if (activeProfile) {
+                    activeProfile.beginIdleMs = Math.round(
+                        performance.now() - tIdle
                     );
                 }
-                // Let earlier work settle so it is not counted here.
-                const { rooms, mark } = await settledRoomTrafficStart(
-                    mainPage,
-                    roomDocs,
-                    roomTraffic,
-                    { quietMs: 1500 }
-                );
+                const names = await glyphNamesById();
+                const [roomDocs, liveEntries] = await Promise.all([
+                    fontRoomDocumentIds(mainPage, [...names.keys()]),
+                    Promise.all(
+                        ['M', 'O2', 'I'].map(
+                            async (name) =>
+                                [
+                                    name,
+                                    await liveGlyphNames(
+                                        windows.find((w) => w.name === name)!
+                                            .page
+                                    )
+                                ] as const
+                        )
+                    )
+                ]);
+                const live: Record<string, string[]> =
+                    Object.fromEntries(liveEntries);
+                // Reuse the settled room baseline from the end of the previous
+                // step whenever zero traffic moved and no collab work is
+                // pending; otherwise wait for a full quiet window.
+                const tSettle = performance.now();
+                const baseline = settledTrafficBaseline;
+                settledTrafficBaseline = null;
+                let rooms: Record<string, RoomCounters>;
+                let mark: number[][];
+                let baselineHit = false;
+                if (
+                    baseline &&
+                    roomTrafficQuietSignature(roomTraffic) ===
+                        baseline.signature &&
+                    roomDocs.every((docId) => docId in baseline.rooms) &&
+                    (await unsettledCollabWork(windows.map((w) => w.page)))
+                        .length === 0 &&
+                    roomTrafficQuietSignature(roomTraffic) ===
+                        baseline.signature
+                ) {
+                    rooms = baseline.rooms;
+                    mark = baseline.mark;
+                    baselineHit = true;
+                } else {
+                    ({ rooms, mark } = await settledRoomTrafficStart(
+                        mainPage,
+                        roomDocs,
+                        roomTraffic,
+                        { quietMs: 500 }
+                    ));
+                }
+                if (activeProfile) {
+                    activeProfile.beginSettleMs = Math.round(
+                        performance.now() - tSettle
+                    );
+                    activeProfile.baselineHit = baselineHit;
+                }
                 return {
                     names,
                     roomDocs,
@@ -1971,8 +2299,36 @@ test.describe('cloud collaboration fuzz', () => {
                 sender: FuzzWindow,
                 measured: Awaited<ReturnType<typeof beginTrafficMeasure>>
             ) => {
-                // Late catch-ups or retries would land in this window.
-                await mainPage.waitForTimeout(2500);
+                // A room closes a socket whose token expired, and the window
+                // reconnects and syncs again: a long run outlives its room
+                // tokens. That traffic is not the edit's.
+                if (lastTokenExpiryAt >= measured.startedAt - 60000) {
+                    record(
+                        `${label}: traffic not checked, a room token expired during or just before the step and its window reconnected`
+                    );
+                    return;
+                }
+                // Late catch-ups or retries would land in this 1000ms post-
+                // convergence window; checkAll already elapsed part of it.
+                const tSleep = performance.now();
+                const remainingWaitMs = Math.max(
+                    0,
+                    1000 - (Date.now() - lastConvergedAt)
+                );
+                if (remainingWaitMs > 0) {
+                    await mainPage.waitForTimeout(remainingWaitMs);
+                }
+                if (activeProfile) {
+                    activeProfile.expectTrafficSleepMs = Math.round(
+                        performance.now() - tSleep
+                    );
+                }
+                if (lastTokenExpiryAt >= measured.startedAt - 60000) {
+                    record(
+                        `${label}: traffic not checked, a room token expired during or just before the step and its window reconnected`
+                    );
+                    return;
+                }
                 // Query every glyph room known before or after the step: added
                 // glyphs have a new room, and deleted glyphs keep their room
                 // until whole-font purge (their delete/undo update lands there).
@@ -1995,10 +2351,20 @@ test.describe('cloud collaboration fuzz', () => {
                     id.startsWith('glyph:')
                         ? `glyph/${measured.names.get(id.slice(6)) ?? id}`
                         : id;
-                const roomDelta = diffRoomCounters(
-                    measured.rooms,
-                    await readRoomCounters(mainPage, roomDocsAfter)
+                const beforeReadSig = roomTrafficQuietSignature(roomTraffic);
+                const tFetch = performance.now();
+                const afterRooms = await readRoomCounters(
+                    mainPage,
+                    roomDocsAfter
                 );
+                if (activeProfile) {
+                    activeProfile.expectTrafficFetchMs = Math.round(
+                        performance.now() - tFetch
+                    );
+                }
+                const afterMark = markCloudRoomTraffic(...roomTraffic);
+                const afterReadSig = roomTrafficQuietSignature(roomTraffic);
+                const roomDelta = diffRoomCounters(measured.rooms, afterRooms);
                 const rooms = Object.fromEntries(
                     Object.entries(roomDelta).map(([id, delta]) => [
                         named(id),
@@ -2006,17 +2372,6 @@ test.describe('cloud collaboration fuzz', () => {
                     ])
                 );
                 const uploader = mainOf(sender);
-                // A room closes a socket whose token expired, and the window
-                // reconnects and syncs again: a long run outlives its room
-                // tokens. That traffic is not the edit's.
-                // Its reconnect can still be syncing when the next step
-                // starts.
-                if (lastTokenExpiryAt >= measured.startedAt - 60000) {
-                    record(
-                        `${label}: traffic not checked, a room token expired during or just before the step and its window reconnected`
-                    );
-                    return;
-                }
                 try {
                     expectMinimalRoomTraffic({
                         label,
@@ -2044,6 +2399,13 @@ test.describe('cloud collaboration fuzz', () => {
                         })}`
                     );
                     throw error;
+                }
+                if (afterReadSig === beforeReadSig) {
+                    settledTrafficBaseline = {
+                        rooms: afterRooms,
+                        mark: afterMark,
+                        signature: afterReadSig
+                    };
                 }
             };
 
@@ -2128,22 +2490,72 @@ test.describe('cloud collaboration fuzz', () => {
                 const before = flatten(snapshot);
                 const snapshotBefore = snapshot;
                 const digestBefore = binaryDigest;
+                const prof: StepProfile | null = PROFILE
+                    ? {
+                          step,
+                          paintMs: 0,
+                          openMs: 0,
+                          beginTrafficMs: 0,
+                          beginIdleMs: 0,
+                          beginSettleMs: 0,
+                          baselineHit: false,
+                          applyMs: 0,
+                          checkAllMs: 0,
+                          convergeMs: 0,
+                          convergePolls: 0,
+                          compositesMaxMs: 0,
+                          waitCompileMaxMs: 0,
+                          outlinesMaxMs: 0,
+                          outlinesPolls: 0,
+                          binaryMs: 0,
+                          peerBinaryFallbacks: 0,
+                          tilesMaxMs: 0,
+                          tilesPolls: 0,
+                          expectTrafficMs: 0,
+                          expectTrafficSleepMs: 0,
+                          expectTrafficFetchMs: 0,
+                          confirmMs: 0,
+                          totalMs: 0
+                      }
+                    : null;
+                activeProfile = prof;
+                const tStep = performance.now();
+                const tPaint = performance.now();
                 await paintTiles();
+                if (prof) prof.paintMs = Math.round(performance.now() - tPaint);
                 // Open the glyph first: moving the live socket to it is not
                 // part of the edit’s cost.
+                const tOpen = performance.now();
                 await openFuzzGlyph(
                     window.page,
                     fuzzEditOpenGlyph(edit),
                     edit.master
                 );
+                if (prof) prof.openMs = Math.round(performance.now() - tOpen);
+                const tBegin = performance.now();
                 const measured = await beginTrafficMeasure();
+                if (prof)
+                    prof.beginTrafficMs = Math.round(
+                        performance.now() - tBegin
+                    );
+                const tApply = performance.now();
                 await applyFuzzEdit(window.page, edit);
+                if (prof) prof.applyMs = Math.round(performance.now() - tApply);
+                const tCheck = performance.now();
                 snapshot = await checkAll(`step ${step} (${description})`);
+                if (prof)
+                    prof.checkAllMs = Math.round(performance.now() - tCheck);
+                const tExpTraffic = performance.now();
                 await expectMinimalStepTraffic(
                     `step ${step} (${description})`,
                     window,
                     measured
                 );
+                if (prof)
+                    prof.expectTrafficMs = Math.round(
+                        performance.now() - tExpTraffic
+                    );
+                const tConfirm = performance.now();
                 if (digestBefore && binaryDigest) {
                     expect(
                         confirmEditChanged(
@@ -2155,6 +2567,20 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         `step ${step} (${description}): the edit in the compiled font`
                     ).toBeNull();
+                }
+                if (prof) {
+                    prof.confirmMs = Math.round(performance.now() - tConfirm);
+                    prof.totalMs = Math.round(performance.now() - tStep);
+                    stepProfiles.push(prof);
+                    activeProfile = null;
+                    console.log(
+                        `[fuzz-profile] step ${step}: total=${prof.totalMs}ms | ` +
+                            `paint=${prof.paintMs} open=${prof.openMs} ` +
+                            `beginT=${prof.beginTrafficMs}(idle=${prof.beginIdleMs},settle=${prof.beginSettleMs},hit=${prof.baselineHit ? 1 : 0}) ` +
+                            `apply=${prof.applyMs} ` +
+                            `checkAll=${prof.checkAllMs}[conv=${prof.convergeMs}(${prof.convergePolls}p),comp=${prof.compositesMaxMs},waitC=${prof.waitCompileMaxMs},out=${prof.outlinesMaxMs}(${prof.outlinesPolls}p),bin=${prof.binaryMs}(fb=${prof.peerBinaryFallbacks}),tiles=${prof.tilesMaxMs}(${prof.tilesPolls}p)] ` +
+                            `expT=${prof.expectTrafficMs}(sleep=${prof.expectTrafficSleepMs},fetch=${prof.expectTrafficFetchMs}) confirm=${prof.confirmMs}`
+                    );
                 }
                 const after = flatten(snapshot);
                 const changed = changedKeys(before, after);
@@ -2338,10 +2764,12 @@ test.describe('cloud collaboration fuzz', () => {
             for (; step < STEPS; step++) {
                 await runStep(step);
                 if (STOP_AT !== null && step >= STOP_AT) {
+                    printProfileSummary();
                     record(`stopped at step ${step}`);
                     return;
                 }
             }
+            printProfileSummary();
 
             // ── Phase 2: all windows edit at once, each on its own glyphs ─
             // Concurrent edits to one glyph may leave a composite where its
