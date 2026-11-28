@@ -272,4 +272,26 @@ describe('a linked-window edit refused while main is read-only', () => {
         expect(sync._stoppedDocuments.has('glyph:A')).toBe(true);
         sync.destroy?.();
     });
+
+    test('kept packets for a glyph unloaded while read-only move to heldUntilLoaded instead of stopping the document', async () => {
+        const main = mainBridge({ notifyReadOnly: true });
+        const { base, packets } = linkedEdits(2);
+        Y.applyUpdate(main.doc, base);
+        main.setReadOnly('You can only view this font.');
+        const sync = new WindowSync(main.bridge, 'ro-channel-unloaded');
+
+        deliver(sync, packets);
+        expect(sync.refusedWhileReadOnlyCount('glyph:A')).toBe(2);
+
+        // Simulate sparse eviction of glyph:A while main was read-only.
+        main.bridge.getDocumentInstance = () => null;
+        main.setReadOnly(null);
+        await Promise.resolve();
+
+        expect(main.bridge.markDocumentBroken).not.toHaveBeenCalled();
+        expect(sync._stoppedDocuments.has('glyph:A')).toBe(false);
+        expect(sync.refusedWhileReadOnlyCount('glyph:A')).toBe(0);
+        expect(sync._heldUntilLoaded.documentIds()).toEqual(['glyph:A']);
+        sync.destroy();
+    });
 });

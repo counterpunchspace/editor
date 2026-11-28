@@ -38,6 +38,7 @@ import {
     canonicalizeImportedFontJson,
     canonicalizeImportedGlyphs
 } from './font-import-canonicalization';
+import { catalogFromCoreJson } from './filesystem-plugins/cloud-glyph-catalog';
 import {
     designspaceUfoDirs,
     FolderSaveTracker,
@@ -6134,10 +6135,59 @@ class FontManager {
                       documentId: string;
                       bytes: Uint8Array;
                   }>;
+                  getFontJsonSnapshot?: () => Record<string, unknown> | null;
               })
             | undefined;
         const shards = bridge?.encodeDocumentSet?.();
-        return shards?.length ? shards : null;
+        if (!shards?.length) {
+            return null;
+        }
+        const fontJson = bridge?.getFontJsonSnapshot?.() ?? null;
+        if (!fontJson) {
+            return shards;
+        }
+        const catalog = catalogFromCoreJson(fontJson);
+        const glyphs = Array.isArray(fontJson.glyphs) ? fontJson.glyphs : null;
+        let liveGlyphIds: Set<string> | null = null;
+        if (glyphs && glyphs.length > 0) {
+            const ids = new Set<string>();
+            let allHaveIds = true;
+            for (const entry of glyphs) {
+                const id =
+                    entry &&
+                    typeof entry === 'object' &&
+                    typeof (entry as { id?: unknown }).id === 'string'
+                        ? (entry as { id: string }).id
+                        : '';
+                if (!id) {
+                    allHaveIds = false;
+                    break;
+                }
+                ids.add(id);
+            }
+            if (allHaveIds) {
+                liveGlyphIds = ids;
+            }
+        }
+        if (!catalog && !liveGlyphIds) {
+            return shards;
+        }
+        // Omit glyph shards that are already tombstoned in the catalog or
+        // absent from the live font snapshot (e.g. a remote glyph delete whose
+        // font-core/catalog update landed ahead of the glyph shard's catch-up).
+        return shards.filter((shard) => {
+            if (!shard.documentId.startsWith('glyph:')) {
+                return true;
+            }
+            const glyphId = shard.documentId.slice('glyph:'.length);
+            if (catalog?.glyphCatalog?.[glyphId]?.deleted === true) {
+                return false;
+            }
+            if (liveGlyphIds && !liveGlyphIds.has(glyphId)) {
+                return false;
+            }
+            return true;
+        });
     }
 
     /**

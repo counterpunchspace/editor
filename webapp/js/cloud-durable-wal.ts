@@ -193,6 +193,13 @@ export class CloudDurableWal {
      * reload no hold owns them and they replay like any unsent edit.
      */
     private _heldStaged = new Set<string>();
+    /**
+     * Bounded ring-set of keys already durably acknowledged in this WAL
+     * instance. Prevents a late `append()` (e.g. from `PatchSyncEngine`'s
+     * global `_cloudEmitPersistChain` after an HTTP/WS ack) from resurrecting
+     * an already-acknowledged row.
+     */
+    private _ackedKeys = new Set<string>();
     private _recoveryTimer: ReturnType<typeof setTimeout> | null = null;
     private _recoveryAttempts = 0;
     /**
@@ -219,6 +226,8 @@ export class CloudDurableWal {
                 for (const key of keys) {
                     if (typeof key === 'string' && this._records.delete(key)) {
                         this._unpersisted.delete(key);
+                        this._heldStaged.delete(key);
+                        this._rememberAcknowledged(key);
                         changed = true;
                     }
                 }
@@ -374,6 +383,25 @@ export class CloudDurableWal {
         >
     ): boolean {
         return this._heldStaged.has(recordKey(record));
+    }
+
+    isAcknowledged(
+        record: Pick<
+            CloudWalRecord,
+            'assetId' | 'documentId' | 'clientTransactionId'
+        >
+    ): boolean {
+        return this._ackedKeys.has(recordKey(record));
+    }
+
+    private _rememberAcknowledged(key: string): void {
+        this._ackedKeys.add(key);
+        if (this._ackedKeys.size > 2000) {
+            const oldest = this._ackedKeys.values().next().value;
+            if (oldest !== undefined) {
+                this._ackedKeys.delete(oldest);
+            }
+        }
     }
 
     /**
@@ -584,8 +612,17 @@ export class CloudDurableWal {
         });
     }
 
-    private _markPersisted(): void {
-        this._unpersisted.clear();
+    private _markPersisted(writtenKeys?: Iterable<string>): void {
+        if (writtenKeys) {
+            for (const key of writtenKeys) {
+                this._unpersisted.delete(key);
+            }
+        } else {
+            this._unpersisted.clear();
+        }
+        if (this._unpersisted.size > 0) {
+            return;
+        }
         this._recoveryAttempts = 0;
         if (this._recoveryTimer) {
             clearTimeout(this._recoveryTimer);
@@ -614,10 +651,12 @@ export class CloudDurableWal {
      * and returns the WAL to ready on success.
      */
     async recover(): Promise<boolean> {
+        let writtenKeys: string[] = [];
         try {
             const rows = this._unpersistedRows();
             if (rows.length) {
                 await this._putRowsWithRetry(rows);
+                writtenKeys = rows.map((row) => row.key);
             } else {
                 await this._probe();
             }
@@ -628,22 +667,27 @@ export class CloudDurableWal {
             this._emitChange();
             return false;
         }
-        this._markPersisted();
+        this._markPersisted(writtenKeys);
         this._emitChange();
         return true;
     }
 
     async append(record: CloudWalRecord): Promise<void> {
         const stored = persistableRecord(record);
+        if (this._ackedKeys.has(stored.key)) {
+            return;
+        }
+        const rowsToWrite = [
+            stored,
+            ...this._unpersistedRows().filter((row) => row.key !== stored.key)
+        ];
         try {
             // Rows refused earlier ride along, so one good write heals the log.
-            await this._putRowsWithRetry([
-                stored,
-                ...this._unpersistedRows().filter(
-                    (row) => row.key !== stored.key
-                )
-            ]);
+            await this._putRowsWithRetry(rowsToWrite);
         } catch (error) {
+            if (this._ackedKeys.has(stored.key)) {
+                return;
+            }
             this._records.set(stored.key, stored);
             this._unpersisted.add(stored.key);
             this._loadedAssetId = record.assetId;
@@ -652,9 +696,30 @@ export class CloudDurableWal {
             this._emitChange();
             throw new CloudWalPersistError(error);
         }
+        if (this._ackedKeys.has(stored.key)) {
+            // Acknowledged while the IndexedDB write was in flight: delete the
+            // just-written row so it is never replayed after a reload.
+            void this._ensureDb()
+                .then(
+                    (db) =>
+                        new Promise<void>((resolve) => {
+                            const tx = db.transaction(STORE, 'readwrite');
+                            tx.objectStore(STORE).delete(stored.key);
+                            tx.oncomplete = () => resolve();
+                            tx.onerror = () => resolve();
+                        })
+                )
+                .catch(() => {});
+            this._markPersisted(
+                rowsToWrite
+                    .map((row) => row.key)
+                    .filter((key) => key !== stored.key)
+            );
+            return;
+        }
         this._records.set(stored.key, stored);
         this._loadedAssetId = record.assetId;
-        this._markPersisted();
+        this._markPersisted(rowsToWrite.map((row) => row.key));
         this._emitChange();
     }
 
@@ -686,6 +751,9 @@ export class CloudDurableWal {
 
     async acknowledge(record: CloudWalRecord): Promise<void> {
         const key = recordKey(record);
+        const wasUnpersistedOnly = this._unpersisted.has(key);
+        this._rememberAcknowledged(key);
+        this._heldStaged.delete(key);
         try {
             const db = await this._ensureDb();
             await new Promise<void>((resolve, reject) => {
@@ -695,10 +763,12 @@ export class CloudDurableWal {
                 tx.onerror = () => reject(tx.error);
             });
         } catch (error) {
-            console.warn('CloudDurableWal: acknowledge failed', error);
             this._db = null;
             this._openPromise = null;
-            throw error;
+            if (!wasUnpersistedOnly) {
+                console.warn('CloudDurableWal: acknowledge failed', error);
+                throw error;
+            }
         }
         this._records.delete(key);
         this._unpersisted.delete(key);
@@ -714,25 +784,52 @@ export class CloudDurableWal {
         if (!clientTransactionIds.length) {
             return;
         }
-        const db = await this._ensureDb();
-        await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(STORE, 'readwrite');
-            const store = tx.objectStore(STORE);
-            for (const clientTransactionId of clientTransactionIds) {
-                store.delete(
-                    recordKey({ assetId, documentId, clientTransactionId })
-                );
-            }
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-        });
         const keys = clientTransactionIds.map((clientTransactionId) =>
             recordKey({ assetId, documentId, clientTransactionId })
         );
+        const allUnpersistedOnly = keys.every((key) =>
+            this._unpersisted.has(key)
+        );
+        for (const key of keys) {
+            this._rememberAcknowledged(key);
+            this._heldStaged.delete(key);
+        }
+        try {
+            const db = await this._ensureDb();
+            await new Promise<void>((resolve, reject) => {
+                const tx = db.transaction(STORE, 'readwrite');
+                const store = tx.objectStore(STORE);
+                for (const key of keys) {
+                    store.delete(key);
+                }
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        } catch (error) {
+            this._db = null;
+            this._openPromise = null;
+            // Drop any in-memory-only rows so they are never persisted by
+            // `recover()` after durable room acknowledgement.
+            let droppedAny = false;
+            for (const key of keys) {
+                if (this._unpersisted.has(key)) {
+                    this._records.delete(key);
+                    this._unpersisted.delete(key);
+                    droppedAny = true;
+                }
+            }
+            if (droppedAny) {
+                this._emitChange();
+            }
+            if (!allUnpersistedOnly) {
+                throw error;
+            }
+            this._announceDropped(keys);
+            return;
+        }
         for (const key of keys) {
             this._records.delete(key);
             this._unpersisted.delete(key);
-            this._heldStaged.delete(key);
         }
         this._announceDropped(keys);
         this._emitChange();

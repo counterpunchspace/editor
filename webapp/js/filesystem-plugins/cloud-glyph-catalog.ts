@@ -151,7 +151,9 @@ function stringIdsFromUnknown(value: unknown): string[] {
     return ids;
 }
 
-function collectGlyphComponentNames(glyph: Record<string, unknown>): string[] {
+export function collectGlyphComponentNames(
+    glyph: Record<string, unknown>
+): string[] {
     const refs: string[] = [];
     const visitShape = (shape: unknown) => {
         const shapeRecord = asRecord(shape);
@@ -419,7 +421,8 @@ export function applyCloudOwnedData(
 export function patchCloudOwnedGlyph(
     fontJson: Record<string, unknown>,
     glyphName: string,
-    addedGlyphId?: string
+    addedGlyphId?: string,
+    fallbackAddedGlyph?: Record<string, unknown>
 ): CloudOwnedFontData {
     const existing = catalogFromCoreJson(fontJson);
     if (!existing) {
@@ -428,15 +431,19 @@ export function patchCloudOwnedGlyph(
     const glyphCatalog = { ...existing.glyphCatalog };
     const codepointIndex = { ...existing.codepointIndex };
     const records = listGlyphRecords(fontJson);
-    // An added glyph by its own id: the body can still hold a glyph deleted
-    // elsewhere under the same name.
-    const glyph =
-        (addedGlyphId
-            ? records.find(
-                  (entry) => ensureImmutableGlyphId(entry) === addedGlyphId
-              )
-            : undefined) ??
-        records.find((entry) => String(entry.name || '') === glyphName);
+    // An added glyph is matched strictly by its own id: an in-flight catch-up
+    // for an earlier glyph deleted under the same name can temporarily replace
+    // the body record during an async catalog-defer window, so never fall back
+    // to a different id by name when `addedGlyphId` was given.
+    const glyph = addedGlyphId
+        ? (records.find(
+              (entry) => ensureImmutableGlyphId(entry) === addedGlyphId
+          ) ??
+          (fallbackAddedGlyph &&
+          ensureImmutableGlyphId(fallbackAddedGlyph) === addedGlyphId
+              ? fallbackAddedGlyph
+              : undefined))
+        : records.find((entry) => String(entry.name || '') === glyphName);
     if (!glyph) {
         // A catalog-dirty path for a glyph the body does not list yet is not
         // a delete. Deletes arrive as explicit glyph-root removes.

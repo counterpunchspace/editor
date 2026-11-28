@@ -222,15 +222,15 @@ export const cloudPluginCatchUpMethods = {
         if (!requestedIds.length) {
             return;
         }
-        const selected = requestedIds.map((glyphId) => {
-            const token = tokens.find((entry) => entry.glyphId === glyphId);
-            return {
-                glyphId,
-                revision: this._glyphCatchUpForceBody.has(glyphId)
-                    ? undefined
-                    : token?.revision
-            };
-        });
+        const tokenByGlyphId = new Map(
+            tokens.map((entry) => [entry.glyphId, entry.revision])
+        );
+        const selected = requestedIds.map((glyphId) => ({
+            glyphId,
+            revision: this._glyphCatchUpForceBody.has(glyphId)
+                ? undefined
+                : tokenByGlyphId.get(glyphId)
+        }));
         // Why each glyph is fetched or not, for the collaboration trace.
         const skipped: Record<string, string> = {};
         const skip = (target, reason: string): false => {
@@ -665,6 +665,10 @@ export const cloudPluginCatchUpMethods = {
         for (const glyphId of glyphIds) {
             if (glyphId) {
                 this._glyphCatchUpRetryIds.add(glyphId);
+                window.patchSyncEngine?.noteGlyphCatchUpPending?.(
+                    glyphDocumentId(glyphId),
+                    true
+                );
             }
         }
         if (this._glyphCatchUpRetryTimer !== null || !this._liveSession) {
@@ -674,6 +678,15 @@ export const cloudPluginCatchUpMethods = {
             this._glyphCatchUpRetryTimer = null;
             const ids = [...this._glyphCatchUpRetryIds];
             this._glyphCatchUpRetryIds.clear();
+            for (const glyphId of ids) {
+                const documentId = glyphDocumentId(glyphId);
+                if (!this._glyphCatchUpAgain.has(documentId)) {
+                    window.patchSyncEngine?.noteGlyphCatchUpPending?.(
+                        documentId,
+                        false
+                    );
+                }
+            }
             if (!this._liveSession || !ids.length) {
                 return;
             }

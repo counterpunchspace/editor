@@ -248,6 +248,56 @@ function withoutDerived(value: string | undefined): string | undefined {
     });
 }
 
+function isAutomaticComposite(value: string | undefined): boolean {
+    if (!value) {
+        return false;
+    }
+    const shapes = JSON.parse(value)?.shapes ?? [];
+    return (
+        shapes.length > 0 &&
+        shapes.every((shape: any) => shape.reference && shape.automatic)
+    );
+}
+
+/**
+ * A composite layer value without component placement and width, used when
+ * comparing a redo of turning automatic alignment off (whose undo recomposed
+ * against updated bases, so redo freezes the current placement rather than
+ * the obsolete one captured when alignment was first turned off).
+ */
+function withoutCompositePlacement(
+    value: string | undefined
+): string | undefined {
+    if (!value) {
+        return value;
+    }
+    const drawing = JSON.parse(value);
+    const shapes = drawing?.shapes ?? [];
+    if (!shapes.length || !shapes.every((shape: any) => shape.reference)) {
+        return value;
+    }
+    return JSON.stringify({
+        ...drawing,
+        width: null,
+        shapes: shapes.map((shape: any) => ({ ...shape, translation: null }))
+    });
+}
+
+function compositePlacementKey(value: string | undefined): string | null {
+    if (!value) {
+        return null;
+    }
+    const drawing = JSON.parse(value);
+    const shapes = drawing?.shapes ?? [];
+    if (!shapes.length || !shapes.every((shape: any) => shape.reference)) {
+        return null;
+    }
+    return JSON.stringify({
+        width: drawing.width ?? null,
+        translations: shapes.map((shape: any) => shape.translation ?? null)
+    });
+}
+
 /** Keys whose value changed, appeared or disappeared. */
 function changedKeys(
     before: Record<string, string>,
@@ -481,6 +531,13 @@ test.describe('cloud collaboration fuzz', () => {
                 await waitForFontLoaded(page);
                 await waitForOpenSessionReady(page, assetId);
                 await waitForBridgeReady(page);
+                await page.waitForFunction(
+                    () =>
+                        (window as any).cloudPlugin?.connectionStatus ===
+                        'connected',
+                    undefined,
+                    { timeout: 60000 }
+                );
                 await installEditingFontCompileTracker(page);
                 await waitForEditingCompile(page);
                 return { page, errors };
@@ -2131,13 +2188,19 @@ test.describe('cloud collaboration fuzz', () => {
                         fuzzWindow.name
                     ])
                 );
-            const glyphNamesById = async () =>
-                new Map<string, string>(
+            const knownGlyphNamesById = new Map<string, string>();
+            const glyphNamesById = async () => {
+                const live = new Map<string, string>(
                     await mainPage.evaluate(() => [
                         ...((window as any).changeBridge?._glyphNameById ??
                             new Map())
                     ])
                 );
+                for (const [id, name] of live) {
+                    knownGlyphNamesById.set(id, name);
+                }
+                return new Map(knownGlyphNamesById);
+            };
             let settledTrafficBaseline: {
                 rooms: Record<string, RoomCounters>;
                 mark: number[][];
@@ -2644,11 +2707,36 @@ test.describe('cloud collaboration fuzz', () => {
                                   ownChanged.every((key) =>
                                       item.changed.includes(key)
                                   ) &&
-                                  item.changed.every(
-                                      (key) =>
+                                  item.changed.every((key) => {
+                                      if (
                                           withoutDerived(after[key]) ===
                                           withoutDerived(goal[key])
-                                  )
+                                      ) {
+                                          return true;
+                                      }
+                                      // Redoing an automatic-alignment-off edit
+                                      // flips `automatic` back to false without
+                                      // reverting derived width/translations
+                                      // that its undo recomposed against
+                                      // updated base glyphs.
+                                      return (
+                                          edit.kind === 'redo' &&
+                                          isAutomaticComposite(
+                                              item.before[key]
+                                          ) &&
+                                          !isAutomaticComposite(
+                                              item.after[key]
+                                          ) &&
+                                          withoutCompositePlacement(
+                                              after[key]
+                                          ) ===
+                                              withoutCompositePlacement(
+                                                  goal[key]
+                                              ) &&
+                                          compositePlacementKey(after[key]) ===
+                                              compositePlacementKey(before[key])
+                                      );
+                                  })
                               );
                           })
                         : undefined;
@@ -3338,6 +3426,7 @@ test.describe('cloud collaboration fuzz', () => {
             const freshContext = await newContext(ownerSession);
             const { page: freshPage, errors: freshErrors } =
                 await openCloudWindow(freshContext, editorHref);
+            trafficNames.set(freshPage, 'fresh');
             await openEditor(freshPage);
             await loadCatalogGlyphs(freshPage);
             await expect

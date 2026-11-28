@@ -765,6 +765,51 @@ function historyPathsOverlap(left: string, right: string): boolean {
     }
     return true;
 }
+
+const INDEXED_COLLABORATOR_COLLECTION_KEYS = new Set([
+    'shapes',
+    'nodes',
+    'anchors',
+    'guides',
+    'codepoints',
+    'axes',
+    'masters',
+    'instances',
+    'features',
+    'custom_ot_values',
+    'include_paths',
+    'values',
+    'map',
+    'glyphOrder'
+]);
+
+/**
+ * Adding or removing an element of an indexed array shifts every later index
+ * in that collection. Record the collection path itself so an earlier local
+ * history item indexed into the same array is not replayed onto a shifted slot.
+ */
+function collaboratorTouchPathForEntry(entry: {
+    op?: string;
+    path?: string;
+}): string {
+    const path = String(entry.path || '');
+    if (!path || (entry.op !== 'add' && entry.op !== 'remove')) {
+        return path;
+    }
+    const segments = historyPathSegments(path);
+    if (segments.length < 2) {
+        return path;
+    }
+    const last = segments[segments.length - 1];
+    const collection = segments[segments.length - 2];
+    if (
+        /^\d+$/.test(last) &&
+        INDEXED_COLLABORATOR_COLLECTION_KEYS.has(collection)
+    ) {
+        return joinPathWithGlyphSeparator(segments.slice(0, -1));
+    }
+    return path;
+}
 /**
  * The glyph whose set of drawings this change path adds, removes or
  * replaces whole (a station drawing, free drawing or variation drawing, or
@@ -4169,7 +4214,7 @@ export class PatchSyncEngine {
             // change could not be described.
             this._noteCollaboratorTouches(
                 described
-                    ? described.map((entry) => String(entry.path || ''))
+                    ? described.map(collaboratorTouchPathForEntry)
                     : [joinPathWithGlyphSeparator(['glyphs', touchedGlyphName])]
             );
         }
@@ -5646,7 +5691,8 @@ export class PatchSyncEngine {
 
     private _setRoutedYPath(
         path: Array<string | number>,
-        value: unknown
+        value: unknown,
+        options?: { insert?: boolean }
     ): void {
         if (
             path[0] === 'glyphs' &&
@@ -5665,7 +5711,7 @@ export class PatchSyncEngine {
             return;
         }
         const routed = this._routedYPath(path, { forWrite: true });
-        setYPath(routed.map, routed.path, value);
+        setYPath(routed.map, routed.path, value, options);
     }
 
     private _deleteRoutedYPath(path: Array<string | number>): void {
@@ -7348,9 +7394,21 @@ export class PatchSyncEngine {
      * finished applying to Yjs. UI edits return before that async path.
      */
     async waitForPendingCloudCommits(): Promise<void> {
-        await this._cloudWalCommitChain;
-        await Promise.all([...this._cloudDeliveryGates.values()]);
-        await this._cloudEmitPersistChain;
+        for (let pass = 0; pass < 16; pass += 1) {
+            const walChain = this._cloudWalCommitChain;
+            const persistChain = this._cloudEmitPersistChain;
+            const gates = [...this._cloudDeliveryGates.values()];
+            await walChain;
+            await Promise.all(gates);
+            await persistChain;
+            if (
+                this._cloudWalCommitChain === walChain &&
+                this._cloudEmitPersistChain === persistChain &&
+                this._cloudDeliveryGates.size === 0
+            ) {
+                return;
+            }
+        }
     }
 
     /** Register a callback for committed local and remote changes. */
@@ -7874,6 +7932,8 @@ export class PatchSyncEngine {
         this._glyphCatchUpsPending.clear();
         this._fontJson = null;
         this._changeLog = [];
+        this._collaboratorTouches = [];
+        this._collaboratorDrawingSetTouches = [];
         this._collaborationLog = [];
         this._onRemoteChange = null;
         this._localUpdateListeners.clear();
@@ -10929,9 +10989,7 @@ export class PatchSyncEngine {
             }
             if (options?.fromCollaborator) {
                 this._noteCollaboratorTouches(
-                    effectiveRemoteEntries.map((entry) =>
-                        String(entry.path || '')
-                    )
+                    effectiveRemoteEntries.map(collaboratorTouchPathForEntry)
                 );
             }
             this._reconcileGlyphDocsAfterRemoteEntries(effectiveRemoteEntries);
@@ -12587,6 +12645,8 @@ export class PatchSyncEngine {
     /** Reset state (for tests). */
     reset(): void {
         this._changeLog = [];
+        this._collaboratorTouches = [];
+        this._collaboratorDrawingSetTouches = [];
         this._collaborationLog = [];
         this._lastBroadcastLogIndex = 0;
         this._lastLocalUpdateLogIndex = 0;
@@ -13240,6 +13300,8 @@ export class PatchSyncEngine {
     /** Explicit history wipe: drops every undo and redo target. Rebaseline must not call this implicitly. */
     truncateUndoHistory(): void {
         this._changeLog = [];
+        this._collaboratorTouches = [];
+        this._collaboratorDrawingSetTouches = [];
         this._historyGlyphNames = null;
         this._lastLocalUpdateLogIndex = 0;
         this._lastBroadcastLogIndex = 0;
@@ -14559,7 +14621,11 @@ export class PatchSyncEngine {
             return;
         }
 
-        this._setRoutedYPath(applyPath, applyValue);
+        this._setRoutedYPath(
+            applyPath,
+            applyValue,
+            operation.op === 'add' ? { insert: true } : undefined
+        );
     }
 
     private _deriveBufferedScope(operations: TransactionBufferedOperation[]): {
@@ -15571,7 +15637,11 @@ export class PatchSyncEngine {
                 if (entry.op === 'set' && replayValue === undefined) {
                     this._deleteRoutedYPath(path);
                 } else {
-                    this._setRoutedYPath(path, replayValue);
+                    this._setRoutedYPath(
+                        path,
+                        replayValue,
+                        entry.op === 'remove' ? { insert: true } : undefined
+                    );
                 }
             }
             return;
@@ -15581,7 +15651,11 @@ export class PatchSyncEngine {
             this._deleteRoutedYPath(path);
             return;
         }
-        this._setRoutedYPath(path, replayValue);
+        this._setRoutedYPath(
+            path,
+            replayValue,
+            entry.op === 'add' ? { insert: true } : undefined
+        );
     }
 
     private _getResettleFontModel(): FontModelLike | null {
@@ -15960,10 +16034,10 @@ export class PatchSyncEngine {
             this._collaboratorTouches[this._collaboratorTouches.length - 1]
                 .seq > this._changeLog.length
         ) {
-            // The change log was reset; its indexes no longer line up.
-            this._collaboratorTouches = [];
-            this._collaboratorDrawingSetTouches = [];
-            return false;
+            console.warn(
+                'Collaborator touch sequence exceeded change-log length; refusing undo/redo overlap check fail-closed'
+            );
+            return true;
         }
         const paths = item.entries
             .map((entry) => String(entry.path || ''))

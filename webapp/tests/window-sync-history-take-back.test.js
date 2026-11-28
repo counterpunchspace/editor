@@ -170,4 +170,36 @@ describe('history entries taken back across windows', () => {
         expect(takeBackHistoryEntry).toHaveBeenCalledWith(TAKE_BACK);
         expect(sync._pendingHistoryTakeBacks).toEqual([]);
     });
+
+    test('a take-back stays pending while refused read-only packets wait and runs once they replay', () => {
+        let replayed = false;
+        const takeBackHistoryEntry = jest.fn(() => replayed);
+        const sync = makeSync(
+            makeBridge('main', {
+                takeBackHistoryEntry,
+                isReadOnly: () => !replayed
+            })
+        );
+        sync._refusedWhileReadOnly.set('glyph:a', [
+            {
+                update: new Uint8Array([1]),
+                changeEntries: null,
+                collaborationMessage: null
+            }
+        ]);
+
+        sync._handleMessage(takeBackMessage(TAKE_BACK));
+        expect(takeBackHistoryEntry).toHaveBeenCalledTimes(1);
+        expect(sync._pendingHistoryTakeBacks).toEqual([TAKE_BACK]);
+        expect(traced('history-take-back-unmatched')).toHaveLength(0);
+
+        replayed = true;
+        sync._replayRefusedLinkedPackets = () => {
+            sync._refusedWhileReadOnly.delete('glyph:a');
+        };
+        sync._replayAllRefusedLinkedPackets();
+        expect(takeBackHistoryEntry).toHaveBeenCalledTimes(2);
+        expect(sync._pendingHistoryTakeBacks).toEqual([]);
+        expect(traced('history-entry-taken-back')).toHaveLength(1);
+    });
 });

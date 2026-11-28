@@ -2540,7 +2540,7 @@ function deleteNormalizedShapePath(
     drawingMap: Y.Map<unknown>,
     rest: (string | number)[]
 ): boolean {
-    if (rest[0] !== 'shapes' || rest.length !== 2) {
+    if (rest[0] !== 'shapes') {
         return false;
     }
     if (!geometryHasNormalizedStorage(drawingMap)) {
@@ -2558,15 +2558,38 @@ function deleteNormalizedShapePath(
     ) {
         return false;
     }
-    shapes.splice(shapeIndex, 1);
-    writeDrawingGeometry(drawingMap, shapes, toYType);
-    return true;
+    if (rest.length === 2) {
+        shapes.splice(shapeIndex, 1);
+        writeDrawingGeometry(drawingMap, shapes, toYType);
+        return true;
+    }
+    if (rest.length === 4 && rest[2] === 'nodes') {
+        const shape = shapes[shapeIndex] as Record<string, unknown>;
+        if (!Array.isArray(shape.nodes)) {
+            return false;
+        }
+        const nodes = shape.nodes as Record<string, unknown>[];
+        const nodeIndex = Number(rest[3]);
+        if (
+            !Number.isInteger(nodeIndex) ||
+            nodeIndex < 0 ||
+            nodeIndex >= nodes.length
+        ) {
+            return false;
+        }
+        nodes.splice(nodeIndex, 1);
+        shape.nodes = nodes;
+        writeDrawingGeometry(drawingMap, shapes, toYType);
+        return true;
+    }
+    return false;
 }
 
 function writeNormalizedShapePath(
     drawingMap: Y.Map<unknown>,
     rest: (string | number)[],
-    value: unknown
+    value: unknown,
+    options?: { insert?: boolean }
 ): boolean {
     if (rest[0] !== 'shapes') {
         if (rest[0] === DRAWING_NODE_POSITIONS_KEY && rest.length === 2) {
@@ -2630,7 +2653,11 @@ function writeNormalizedShapePath(
         );
     }
     if (rest.length === 2) {
-        shapes[shapeIndex] = value as Record<string, unknown>;
+        if (options?.insert) {
+            shapes.splice(shapeIndex, 0, value as Record<string, unknown>);
+        } else {
+            shapes[shapeIndex] = value as Record<string, unknown>;
+        }
         writeDrawingGeometry(drawingMap, shapes, toYType);
         return true;
     }
@@ -2660,7 +2687,11 @@ function writeNormalizedShapePath(
             );
         }
         if (rest.length === 4) {
-            nodes[nodeIndex] = value as Record<string, unknown>;
+            if (options?.insert) {
+                nodes.splice(nodeIndex, 0, value as Record<string, unknown>);
+            } else {
+                nodes[nodeIndex] = value as Record<string, unknown>;
+            }
             shape.nodes = nodes;
             writeDrawingGeometry(drawingMap, shapes, toYType);
             return true;
@@ -2733,7 +2764,8 @@ function setDeepValue(
 export function setYPath(
     root: Y.Map<unknown>,
     path: (string | number)[],
-    value: unknown
+    value: unknown,
+    options?: { insert?: boolean }
 ): void {
     if (path.length === 0) return;
     path = coerceNumericPath(path);
@@ -2757,7 +2789,12 @@ export function setYPath(
     }
     if (
         located &&
-        writeNormalizedShapePath(located.drawingMap, located.rest, value)
+        writeNormalizedShapePath(
+            located.drawingMap,
+            located.rest,
+            value,
+            options
+        )
     ) {
         return;
     }

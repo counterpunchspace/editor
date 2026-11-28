@@ -6,6 +6,7 @@
  */
 const { Font } = require('../js/babelfont-model');
 const fontManager = require('../js/font-manager').default;
+const { fontInterpolation } = require('../js/font-interpolation');
 const { drawingFingerprint } = require('../js/collab-trace');
 const {
     getCollabIntegrityEvents
@@ -514,6 +515,69 @@ describe('arrow-key edit across a glyph model rebuild', () => {
 
         expect(translationOf(engine.docs.get('q/M1'))).toEqual([0, 0]);
         expect(lostEdits(eventsBefore)).toEqual([]);
+    });
+
+    test('an in-flight fetchDrawingData resolving after an arrow key does not overwrite the pending edit', async () => {
+        jest.useFakeTimers();
+        const engine = setUp({ withRebuildHook: true });
+        const eventsBefore = getCollabIntegrityEvents().length;
+        const staleSnapshot = clone(modelDrawing().toJSON());
+
+        let resolveInterpolation;
+        const interpSpy = jest
+            .spyOn(fontInterpolation, 'interpolateGlyph')
+            .mockImplementation(
+                () =>
+                    new Promise((resolve) => {
+                        resolveInterpolation = resolve;
+                    })
+            );
+
+        try {
+            // Start fetchDrawingData before the keystroke; it snapshots the
+            // pre-edit drawing and suspends on fontInterpolation.interpolateGlyph.
+            const inFlightFetch = canvas.outlineEditor.fetchDrawingData(
+                true,
+                'q'
+            );
+            expect(typeof resolveInterpolation).toBe('function');
+
+            // User nudges the component while fetchDrawingData is in flight.
+            await canvas.outlineEditor.onKeyDown(arrowRight());
+            expect(
+                translationOf(
+                    canvas.outlineEditor.getCurrentDrawingDataFromStack()
+                )
+            ).toEqual([1, 0]);
+
+            // The stale in-flight fetch now resolves BEFORE debounced commit.
+            resolveInterpolation(staleSnapshot);
+            await inFlightFetch;
+
+            // The uncommitted arrow-key edit must still be intact in the editor.
+            expect(
+                translationOf(
+                    canvas.outlineEditor.getCurrentDrawingDataFromStack()
+                )
+            ).toEqual([1, 0]);
+
+            await commitAfterDebounce();
+
+            const doc = engine.docs.get('q/M1');
+            expect(translationOf(doc)).toEqual([1, 0]);
+            expect(engine.packets).toEqual([
+                { document: 'glyph:q', path: 'q/M1' }
+            ]);
+            expect(drawingFingerprint(modelDrawing())).toBe(
+                drawingFingerprint(doc)
+            );
+            expect(lostEdits(eventsBefore)).toEqual([]);
+            expect(
+                canvas.outlineEditor.requestEditedDrawingReload
+            ).toHaveBeenCalled();
+        } finally {
+            interpSpy.mockRestore();
+        }
     });
 });
 

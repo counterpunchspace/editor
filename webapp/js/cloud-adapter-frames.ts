@@ -211,6 +211,11 @@ export function decodeLiveUpdatePayload(payload: Uint8Array): {
     clientTransactionId: string | null;
     collaborationMessages: CollaborationMessageEnvelope[] | undefined;
 } {
+    if (payload.byteLength < 8) {
+        throw new CollabFrameError(
+            `live update header truncated (${payload.byteLength} bytes)`
+        );
+    }
     const view = new DataView(
         payload.buffer,
         payload.byteOffset,
@@ -218,10 +223,15 @@ export function decodeLiveUpdatePayload(payload: Uint8Array): {
     );
     const seq = view.getInt32(0, false);
     const clientIdLen = view.getUint32(4, false);
-    const clientId = new TextDecoder().decode(
-        payload.subarray(8, 8 + clientIdLen)
-    );
     const updateLenOff = 8 + clientIdLen;
+    if (updateLenOff + 4 > payload.byteLength) {
+        throw new CollabFrameError(
+            `live update clientId claims ${clientIdLen} bytes, ${payload.byteLength - 8} arrived`
+        );
+    }
+    const clientId = new TextDecoder().decode(
+        payload.subarray(8, updateLenOff)
+    );
     const updateLen = view.getUint32(updateLenOff, false);
     const updateStart = updateLenOff + 4;
     if (updateStart + updateLen + 4 > payload.byteLength) {

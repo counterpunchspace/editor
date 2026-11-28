@@ -359,6 +359,8 @@ export class CloudAdapter implements FileSystemAdapter {
     private _syncedSockets = new WeakSet<WebSocket>();
     private _checkpointLogId: number | null = null;
     private _appliedLogId: number | null = null;
+    /** Monotonic counter invalidating superseded async `_connectWebSocket` attempts. */
+    private _connectGeneration = 0;
     /** Log id each state `hydrateDocumentSet` returned holds, by document. */
     private _hydratedLogIds = new Map<string, number>();
     /** Last glyph revision feed sequence seen (font-core only). */
@@ -916,6 +918,7 @@ export class CloudAdapter implements FileSystemAdapter {
 
     disconnect(): void {
         this._destroyed = true;
+        this._connectGeneration += 1;
         this._stopLiveness();
         this._clearReconnectTimer();
         this._clearAuthenticationTimeout();
@@ -1136,6 +1139,7 @@ export class CloudAdapter implements FileSystemAdapter {
         }
 
         const detail = 'Browser is offline';
+        this._connectGeneration += 1;
         this._clearReconnectTimer();
         this._stopLiveness();
         this._clearAuthenticationTimeout();
@@ -1751,7 +1755,9 @@ export class CloudAdapter implements FileSystemAdapter {
                 'CloudAdapter: failed to prune cloud outbox entries:',
                 error
             );
-            return;
+            // The room already durably acknowledged these transactions; still
+            // retire them from in-memory queues so waiters do not hang and
+            // reconnects do not re-send them.
         }
         const durableTransactionIds = new Set(clientTransactionIds);
         this._pendingOutboundPackets = this._pendingOutboundPackets.filter(
@@ -1772,8 +1778,12 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private async _connectWebSocket(): Promise<void> {
         if (this._destroyed) return;
+        const generation = ++this._connectGeneration;
         try {
             const { token, roomUrl } = await this._fetchRoomToken();
+            if (this._destroyed || generation !== this._connectGeneration) {
+                return;
+            }
             const normalizedWsUrl = normalizeCloudShardWebSocketUrl(
                 roomUrl,
                 this._websiteBaseUrl,
@@ -1805,6 +1815,9 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._checkpointLogId = null;
                     this._appliedLogId = null;
                 }
+                if (this._destroyed || generation !== this._connectGeneration) {
+                    return;
+                }
             } else {
                 console.log(
                     'CloudAdapter: skipping R2 bootstrap on reconnect; bridge already hydrated'
@@ -1813,6 +1826,9 @@ export class CloudAdapter implements FileSystemAdapter {
 
             await this._openWebSocket(token, normalizedWsUrl);
         } catch (err) {
+            if (this._destroyed || generation !== this._connectGeneration) {
+                return;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             console.error('CloudAdapter: connection failed:', msg);
             this._lastReconnectReason = 'connect-failed';
@@ -2241,6 +2257,8 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._reconnectAttempt = 0;
                 }
                 this._clearAuthenticationTimeout();
+                this._clearInitialSyncTimeout();
+                this._clearOutboundAckTimeout();
                 this._stopLiveness();
                 this._clientId = null;
                 this._glyphRevisionRequestInFlight = false;

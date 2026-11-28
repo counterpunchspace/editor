@@ -6630,3 +6630,62 @@ describe('FontManager refused undo or redo notice', () => {
         );
     });
 });
+
+describe('FontManager.buildWorkerSeedDocumentSet', () => {
+    let originalBridge;
+
+    beforeEach(() => {
+        originalBridge = window.patchSyncEngine;
+    });
+
+    afterEach(() => {
+        window.patchSyncEngine = originalBridge;
+    });
+
+    test('omits glyph shards tombstoned in the catalog or absent from the live snapshot', () => {
+        const shards = [
+            { documentId: 'font-core', bytes: new Uint8Array([1]) },
+            { documentId: 'font-deps', bytes: new Uint8Array([2]) },
+            { documentId: 'glyph:id-live', bytes: new Uint8Array([3]) },
+            { documentId: 'glyph:id-tombstoned', bytes: new Uint8Array([4]) },
+            { documentId: 'glyph:id-dropped', bytes: new Uint8Array([5]) }
+        ];
+        window.patchSyncEngine = {
+            encodeDocumentSet: () => shards,
+            getFontJsonSnapshot: () => ({
+                glyphs: [{ id: 'id-live', name: 'a' }],
+                glyphCatalog: {
+                    'id-live': {
+                        glyphId: 'id-live',
+                        name: 'a',
+                        deleted: false
+                    },
+                    'id-tombstoned': {
+                        glyphId: 'id-tombstoned',
+                        name: 'fuzz.g615323',
+                        deleted: true
+                    }
+                }
+            })
+        };
+
+        const result = fontManager.buildWorkerSeedDocumentSet();
+        expect(result.map((s) => s.documentId)).toEqual([
+            'font-core',
+            'font-deps',
+            'glyph:id-live'
+        ]);
+    });
+
+    test('returns all shards unchanged when getFontJsonSnapshot is unavailable', () => {
+        const shards = [
+            { documentId: 'font-core', bytes: new Uint8Array([1]) },
+            { documentId: 'glyph:id-a', bytes: new Uint8Array([2]) }
+        ];
+        window.patchSyncEngine = {
+            encodeDocumentSet: () => shards
+        };
+
+        expect(fontManager.buildWorkerSeedDocumentSet()).toEqual(shards);
+    });
+});

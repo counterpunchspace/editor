@@ -441,4 +441,61 @@ describe('confirmEditChanged', () => {
             )
         ).toBe('a background drawing changed the compiled font');
     });
+
+    it('accepts no binary kerning change when an explicit pair matches its inherited group kern', () => {
+        const groups = { first: { L: ['q'] }, second: {} };
+        const beforeSnap = {
+            ...snapshot,
+            groups,
+            kerning: { M1: { '@L:m': -40 } }
+        };
+        const afterSnap = {
+            ...snapshot,
+            groups,
+            kerning: { M1: { '@L:m': -40, 'q:m': -40 } }
+        };
+        const kernDigest = {
+            ...digest({ q: '1', m: '1' }),
+            glyphSet: 'q m',
+            kerning: 'same'
+        };
+
+        // Setting explicit q:m = -40 when @L:m = -40 leaves resolved kerning at -40.
+        expect(
+            confirmEditChanged(
+                { kind: 'kern', master: 'M1', pair: 'q:m', value: -40 },
+                kernDigest,
+                kernDigest,
+                beforeSnap,
+                afterSnap
+            )
+        ).toBeNull();
+
+        // Deleting explicit q:m = -40 when @L:m = -40 also leaves resolved kerning at -40.
+        expect(
+            confirmEditChanged(
+                { kind: 'kern-delete', master: 'M1', pair: 'q:m' },
+                kernDigest,
+                kernDigest,
+                afterSnap,
+                beforeSnap
+            )
+        ).toBeNull();
+
+        // Setting explicit q:m = -60 when @L:m = -40 changes resolved kerning, so binary must change.
+        const changedSnap = {
+            ...snapshot,
+            groups,
+            kerning: { M1: { '@L:m': -40, 'q:m': -60 } }
+        };
+        expect(
+            confirmEditChanged(
+                { kind: 'kern', master: 'M1', pair: 'q:m', value: -60 },
+                kernDigest,
+                kernDigest,
+                beforeSnap,
+                changedSnap
+            )
+        ).toBe('the compiled font did not change: kerning q:m');
+    });
 });

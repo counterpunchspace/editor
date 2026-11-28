@@ -281,6 +281,29 @@ describe('cloud glyph catalog', () => {
         expect(owned.glyphCatalog[staleId]).toBeDefined();
     });
 
+    it('uses the fallback added glyph record instead of falling back to a stale glyph by name', () => {
+        applyCloudOwnedData(font);
+        const staleId = font.glyphs[0].id;
+        // Simulate a racing catch-up clobbering the body back to the old id
+        // before deferred catalog projection runs.
+        const fallback = {
+            id: 'id-readded',
+            name: 'A',
+            codepoints: [],
+            exported: true,
+            layers: []
+        };
+        const owned = patchCloudOwnedGlyph(font, 'A', 'id-readded', fallback);
+        expect(owned.glyphCatalog['id-readded']).toEqual(
+            expect.objectContaining({
+                glyphId: 'id-readded',
+                name: 'A',
+                deleted: false
+            })
+        );
+        expect(owned.glyphCatalog[staleId]).toBeDefined();
+    });
+
     it('ignores outline and format-specific edits for catalog rebuilds', () => {
         expect(
             catalogNeedsUpdate([

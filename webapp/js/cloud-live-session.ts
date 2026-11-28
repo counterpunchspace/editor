@@ -315,6 +315,13 @@ export function catchUpBatchOutcome(
 
 export class CloudLiveSession {
     private readonly _adapters = new Map<string, CloudAdapter>();
+    /**
+     * Adapters currently inside `connectWithCredentials(...)` before being
+     * promoted to `_adapters`. Tracked so `_bindDependentPublishHook` and
+     * `_sendForwarded` never double-send a local edit over HTTP while the
+     * adapter's own `onLocalUpdate` listener is already registered.
+     */
+    private readonly _connectingAdapters = new Map<string, CloudAdapter>();
     private readonly _options: CloudLiveSessionOptions;
     private _desiredDocumentIds = new Set<string>([FONT_CORE_DOCUMENT_ID]);
     private _reportedConnected = false;
@@ -930,7 +937,9 @@ export class CloudLiveSession {
         documentId?: string
     ): Promise<boolean> | null {
         const resolvedId = documentId || FONT_CORE_DOCUMENT_ID;
-        const adapter = this._adapters.get(resolvedId);
+        const adapter =
+            this._adapters.get(resolvedId) ??
+            this._connectingAdapters.get(resolvedId);
         // A glyph that still has HTTP rows keeps sending over HTTP until
         // they are out, so no edit overtakes an earlier one.
         if (adapter && !this._hasHttpBacklog(resolvedId)) {
@@ -977,7 +986,8 @@ export class CloudLiveSession {
         const socketDocumentId =
             resolvedId.startsWith('glyph:') &&
             !(
-                this._adapters.has(resolvedId) &&
+                (this._adapters.has(resolvedId) ||
+                    this._connectingAdapters.has(resolvedId)) &&
                 !this._hasHttpBacklog(resolvedId)
             )
                 ? null
@@ -1307,9 +1317,14 @@ export class CloudLiveSession {
             const resolvedDocumentId = documentId || FONT_CORE_DOCUMENT_ID;
             if (
                 !options.staged &&
-                this._ackedClientTxKeys.has(
+                (this._ackedClientTxKeys.has(
                     `${resolvedDocumentId}\0${messageKey}`
-                )
+                ) ||
+                    this._wal.isAcknowledged?.({
+                        assetId: this._options.assetId,
+                        documentId: resolvedDocumentId,
+                        clientTransactionId: messageKey
+                    }))
             ) {
                 return true;
             }
@@ -1586,7 +1601,10 @@ export class CloudLiveSession {
             // rows: then this edit queues behind them, so the room gets the
             // glyph's edits over one channel, in order (the socket leaves
             // it to this outbox, see `routesOutboundOverHttp`).
-            if (this._adapters.has(documentId)) {
+            if (
+                this._adapters.has(documentId) ||
+                this._connectingAdapters.has(documentId)
+            ) {
                 if (!this._hasHttpBacklog(documentId)) {
                     return;
                 }
@@ -2213,6 +2231,13 @@ export class CloudLiveSession {
         error: Error
     ): void {
         outbox.halted = error;
+        if (outbox.packets.length) {
+            this._httpPublishingCount = Math.max(
+                0,
+                this._httpPublishingCount - outbox.packets.length
+            );
+            this._emitTransferActivity();
+        }
         console.error(
             `CloudLiveSession: ${documentId} stopped at a refused publish:`,
             error
@@ -2400,6 +2425,8 @@ export class CloudLiveSession {
         if (isCore && checkpointLogId !== undefined) {
             connectOptions.checkpointLogId = checkpointLogId;
         }
+        this._connectingAdapters.set(documentId, adapter);
+        let connectTimer: ReturnType<typeof setTimeout> | null = null;
         try {
             await adapter.connectWithCredentials(
                 bridge,
@@ -2408,12 +2435,12 @@ export class CloudLiveSession {
                 connectOptions
             );
             if (connectedPromise) {
-                const timeout = new Promise<never>((_, rej) =>
-                    this._scheduleTimer(
+                const timeout = new Promise<never>((_, rej) => {
+                    connectTimer = this._scheduleTimer(
                         () => rej(new Error('cloud sync timed out')),
                         connectedTimeoutMs ?? 30_000
-                    )
-                );
+                    );
+                });
                 await Promise.race([connectedPromise, timeout]);
             }
             if (this._desiredDocumentIds.has(documentId)) {
@@ -2441,6 +2468,13 @@ export class CloudLiveSession {
                 this._scheduleConnectRetry(documentId);
             }
         } finally {
+            if (connectTimer !== null) {
+                clearTimeout(connectTimer);
+                this._timers.delete(connectTimer);
+            }
+            if (this._connectingAdapters.get(documentId) === adapter) {
+                this._connectingAdapters.delete(documentId);
+            }
             if (retries) {
                 this._connectInFlight.delete(documentId);
             }
@@ -2659,7 +2693,7 @@ export class CloudLiveSession {
         documentIds?: Set<string>;
     }): Promise<void> {
         await this._ensureWalLoaded();
-        if (this._wal.health !== 'ready') {
+        if (!this._wal.isLoaded && this._wal.pendingCount === 0) {
             return;
         }
         if (this._isReadOnly()) {

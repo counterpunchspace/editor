@@ -693,9 +693,21 @@ export function formatCollabTrace(
  * overview would, so its model can be compared whole. Returns their names.
  */
 export async function loadCatalogGlyphs(page: Page): Promise<string[]> {
+    // Wait until the live session's ready barrier has finished syncing the
+    // layout rooms (including catalog:*): `/pack` can hold an older catalog
+    // checkpoint whose live tail arrives over WebSocket during attach.
+    await page.waitForFunction(
+        () => {
+            const plugin = (window as any).cloudPlugin;
+            return !plugin || plugin.connectionStatus === 'connected';
+        },
+        undefined,
+        { timeout: 60000 }
+    );
     return page.evaluate(async (text) => {
         const w = window as any;
         const bridge = w.patchSyncEngine;
+        bridge?.refreshOwnedCatalogFromYDoc?.();
         const fontJson = bridge?._fontJson;
         const catalog =
             fontJson?.glyphCatalog ??

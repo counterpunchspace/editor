@@ -4600,6 +4600,109 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
         }
     });
 
+    test('projects and re-materializes a re-added glyph when a racing catch-up clobbers the body during defer', () => {
+        const plugin = new CloudPlugin();
+        const fontJson = {
+            glyphs: [
+                {
+                    id: 'id-readded',
+                    name: 'fuzz.renamed',
+                    codepoints: [],
+                    exported: true,
+                    layers: [{ id: 'M1', width: 500 }]
+                }
+            ],
+            glyphCatalog: {
+                'id-old': {
+                    glyphId: 'id-old',
+                    name: 'fuzz.renamed',
+                    codepoints: [],
+                    exported: true,
+                    deleted: false,
+                    generation: 0
+                }
+            },
+            codepointIndex: {}
+        };
+        plugin._currentFontJson = () => fontJson;
+        const projected = [];
+        const materialized = [];
+        const deferredOwners = new Set();
+        const originalEngine = window.patchSyncEngine;
+        const engine = {
+            deferCatalogProjection: true,
+            noteDeferredCatalogOwner: (owner) => deferredOwners.add(owner),
+            syncCloudOwnedProjection: (owned) => projected.push(owned),
+            hasResidentGlyphDocument: (docId) => docId === 'glyph:id-readded',
+            materializeResidentCatalogGlyph: (docId) => materialized.push(docId)
+        };
+        window.patchSyncEngine = engine;
+        try {
+            plugin._syncCatalogFromCommittedChange(
+                [
+                    {
+                        op: 'add',
+                        path: ['glyphs', 'fuzz.renamed'],
+                        newValue: {
+                            id: 'id-readded',
+                            name: 'fuzz.renamed',
+                            codepoints: [],
+                            exported: true,
+                            layers: [{ id: 'M1', width: 500 }]
+                        }
+                    }
+                ],
+                {
+                    origin: 'local',
+                    update: new Uint8Array(),
+                    documentId: 'glyph:id-readded',
+                    uiBatch: { id: 'batch-1', index: 0, count: 2 }
+                }
+            );
+            plugin._syncCatalogFromCommittedChange(
+                [
+                    {
+                        op: 'set',
+                        path: ['glyphOrder'],
+                        newValue: ['fuzz.renamed']
+                    }
+                ],
+                {
+                    origin: 'local',
+                    update: new Uint8Array(),
+                    documentId: 'font-core',
+                    uiBatch: { id: 'batch-1', index: 1, count: 2 }
+                }
+            );
+            // Before the deferred catalog flush runs, an in-flight catch-up for
+            // the old glyph id overwrites the body entry for `fuzz.renamed`.
+            fontJson.glyphs = [
+                {
+                    id: 'id-old',
+                    name: 'fuzz.renamed',
+                    codepoints: [],
+                    exported: true,
+                    layers: [{ id: 'M1', width: 376 }]
+                }
+            ];
+
+            engine.deferCatalogProjection = false;
+            for (const owner of deferredOwners) {
+                owner.flushDeferredCatalogProjection();
+            }
+            expect(projected).toHaveLength(1);
+            expect(projected[0].glyphCatalog['id-readded']?.name).toBe(
+                'fuzz.renamed'
+            );
+            expect(projected[0].glyphCatalog['id-readded']?.deleted).toBe(
+                false
+            );
+            expect(materialized).toEqual(['glyph:id-readded']);
+        } finally {
+            window.patchSyncEngine = originalEngine;
+        }
+    });
+
     test('a glyph rename updates the catalog under the new name', () => {
         const plugin = new CloudPlugin();
         const fontJson = {
@@ -5058,5 +5161,102 @@ describe('outbox rows while a reconnect leaves no session', () => {
             'glyph:a',
             ['dep']
         );
+    });
+});
+
+describe('CloudPlugin Phase B hardening', () => {
+    const previousEngine = window.patchSyncEngine;
+    const previousFontManager = window.fontManager;
+
+    afterEach(() => {
+        jest.useRealTimers();
+        window.patchSyncEngine = previousEngine;
+        window.fontManager = previousFontManager;
+    });
+
+    test('shields retry and again catch-up glyphs from eviction and tracks pending state', () => {
+        jest.useFakeTimers();
+        const noteGlyphCatchUpPending = jest.fn();
+        window.patchSyncEngine = { noteGlyphCatchUpPending };
+        const plugin = new CloudPlugin();
+        plugin._liveSession = { id: 'live' };
+        plugin._enqueueGlyphCatchUp = jest.fn();
+
+        plugin._glyphCatchUpInFlight.add('glyph:id-inflight');
+        plugin._glyphCatchUpAgain.add('glyph:id-again');
+        plugin._scheduleGlyphCatchUpRetry(['id-retry']);
+
+        expect(noteGlyphCatchUpPending).toHaveBeenCalledWith(
+            'glyph:id-retry',
+            true
+        );
+        expect(plugin._glyphIdsWithCatchUpInFlight()).toEqual(
+            expect.arrayContaining(['id-inflight', 'id-again', 'id-retry'])
+        );
+
+        jest.advanceTimersByTime(1500);
+        expect(noteGlyphCatchUpPending).toHaveBeenCalledWith(
+            'glyph:id-retry',
+            false
+        );
+        expect(plugin._enqueueGlyphCatchUp).toHaveBeenCalledWith(['id-retry'], {
+            includeUnloaded: true
+        });
+    });
+
+    test('clears pending catalog projection state when detaching a live session', () => {
+        const clearGlyphCatchUps = jest.fn();
+        window.patchSyncEngine = { clearGlyphCatchUps };
+        const plugin = new CloudPlugin();
+        plugin._pendingCatalogProjection = {
+            catalogDirty: true,
+            deletedGlyphIds: ['id-a'],
+            catalogGlyphs: ['B'],
+            addedGlyphIds: {},
+            depsGlyphs: new Set(['B'])
+        };
+        plugin._isSyncingCatalog = true;
+
+        plugin._stopTrackingActiveAssetSize();
+
+        expect(plugin._pendingCatalogProjection).toBeNull();
+        expect(plugin._isSyncingCatalog).toBe(false);
+        expect(clearGlyphCatchUps).toHaveBeenCalled();
+    });
+
+    test('flushes a coalesced delete and non-add edit of a second glyph together', () => {
+        const {
+            applyCloudOwnedData
+        } = require('../js/filesystem-plugins/cloud-glyph-catalog');
+        const fontJson = {
+            glyphs: [
+                { id: 'id-a', name: 'A', codepoints: [65] },
+                { id: 'id-b', name: 'B', codepoints: [66] }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        // Simulate deleting A and updating B's codepoints in the same deferred batch.
+        fontJson.glyphs = [{ id: 'id-b', name: 'B', codepoints: [66, 98] }];
+
+        const syncCloudOwnedProjection = jest.fn();
+        window.patchSyncEngine = { syncCloudOwnedProjection };
+        const plugin = new CloudPlugin();
+        plugin._currentFontJson = () => fontJson;
+        plugin._refreshAssetLimitsAfterCatalogChange = jest.fn();
+        plugin._pendingCatalogProjection = {
+            catalogDirty: true,
+            deletedGlyphIds: ['id-a'],
+            catalogGlyphs: ['A', 'B'],
+            addedGlyphIds: {},
+            depsGlyphs: new Set()
+        };
+
+        plugin._flushCatalogProjection();
+
+        expect(syncCloudOwnedProjection).toHaveBeenCalledTimes(1);
+        const synced = syncCloudOwnedProjection.mock.calls[0][0];
+        expect(synced.glyphCatalog['id-a'].deleted).toBe(true);
+        expect(synced.glyphCatalog['id-b'].deleted).not.toBe(true);
+        expect(synced.glyphCatalog['id-b'].codepoints).toEqual([66, 98]);
     });
 });

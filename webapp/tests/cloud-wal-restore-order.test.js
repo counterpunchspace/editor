@@ -660,4 +660,20 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
         expect(appended).toHaveLength(0);
         session.disconnect();
     });
+
+    test('local glyph edit while socket is connecting does not double-send over HTTP', async () => {
+        const doc = new Y.Doc();
+        const { session, bridge } = sessionFor(doc, []);
+        session._bindDependentPublishHook();
+        // Adapter is currently inside connectWithCredentials (registered in
+        // _connectingAdapters, not yet promoted to _adapters).
+        session._connectingAdapters.set(GLYPH, {
+            sendForwardedUpdate: jest.fn()
+        });
+        const local = bridge.onLocalUpdate.mock.calls[0][0];
+        local(new Uint8Array([7]), envelope('tx-connecting'), [], GLYPH);
+        await Promise.all([...session._httpEnqueueInFlight]);
+        expect(session._httpOutboxes.has(GLYPH)).toBe(false);
+        session.disconnect();
+    });
 });

@@ -371,3 +371,56 @@ test('rejects byte-less appends', async () => {
         })
     ).rejects.toThrow(/update bytes/i);
 });
+
+test('acknowledgeMany prevents late append from resurrecting an acked row', async () => {
+    global.indexedDB = createIndexedDbMock();
+    const wal = new CloudDurableWal();
+    await wal.load('asset-1');
+    const rec = sampleRecord('ws-acked-tx');
+    wal.holdStaged(rec);
+    await wal.acknowledgeMany(rec.assetId, rec.documentId, [
+        rec.clientTransactionId
+    ]);
+    expect(wal.isAcknowledged(rec)).toBe(true);
+    expect(wal.isHeldStaged(rec)).toBe(false);
+    await wal.append(rec);
+    expect(wal.pendingCount).toBe(0);
+    expect(wal.recordsFor(rec.documentId)).toHaveLength(0);
+    wal.close();
+});
+
+test('acknowledge drops in-memory-only unpersisted row even when IDB is unavailable', async () => {
+    global.indexedDB = undefined;
+    const wal = new CloudDurableWal();
+    const rec = sampleRecord('mem-only-tx');
+    await expect(wal.append(rec)).rejects.toThrow();
+    expect(wal.pendingCount).toBe(1);
+    expect(wal.health).toBe('unavailable');
+    wal.holdStaged(rec);
+    await expect(wal.acknowledge(rec)).resolves.toBeUndefined();
+    expect(wal.pendingCount).toBe(0);
+    expect(wal.isHeldStaged(rec)).toBe(false);
+    wal.close();
+});
+
+test('_markPersisted only clears keys actually written and preserves concurrent failures', async () => {
+    global.indexedDB = createIndexedDbMock();
+    const wal = new CloudDurableWal();
+    await wal.load('asset-1');
+    const rec1 = sampleRecord('tx-1');
+    const rec2 = sampleRecord('tx-2');
+    // Seed both into _unpersisted; mark only tx-1 as persisted.
+    wal._records.set(`asset-1:font-core:tx-1`, rec1);
+    wal._records.set(`asset-1:font-core:tx-2`, rec2);
+    wal._unpersisted.add(`asset-1:font-core:tx-1`);
+    wal._unpersisted.add(`asset-1:font-core:tx-2`);
+    wal._health = 'unavailable';
+    wal._markPersisted([`asset-1:font-core:tx-1`]);
+    expect(wal._unpersisted.has(`asset-1:font-core:tx-1`)).toBe(false);
+    expect(wal._unpersisted.has(`asset-1:font-core:tx-2`)).toBe(true);
+    expect(wal.health).toBe('unavailable');
+    wal._markPersisted([`asset-1:font-core:tx-2`]);
+    expect(wal._unpersisted.size).toBe(0);
+    expect(wal.health).toBe('ready');
+    wal.close();
+});

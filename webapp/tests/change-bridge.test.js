@@ -13900,4 +13900,267 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
 
         bridge.destroy();
     });
+
+    test('undoing removeShape(0) on a multi-contour normalized drawing splices contour 0 back without overwriting contour 1', () => {
+        const fontJson = makeMinimalFont();
+        const contour0 = {
+            nodes: [
+                { x: 100, y: 0, nodetype: 'line', smooth: false },
+                { x: 300, y: 700, nodetype: 'line', smooth: false },
+                { x: 500, y: 0, nodetype: 'line', smooth: false }
+            ],
+            closed: true,
+            format_specific: {}
+        };
+        const contour1 = {
+            nodes: [
+                { x: 200, y: 100, nodetype: 'line', smooth: false },
+                { x: 250, y: 300, nodetype: 'line', smooth: false },
+                { x: 350, y: 100, nodetype: 'line', smooth: false }
+            ],
+            closed: true,
+            format_specific: {}
+        };
+        fontJson.glyphs[0].layers[0].shapes = [
+            cloneValue(contour0),
+            cloneValue(contour1)
+        ];
+
+        const bridge = new ChangeBridge('remove-shape-undo-splice');
+        const prevBridge = window.changeBridge;
+        const prevEngine = window.patchSyncEngine;
+        window.changeBridge = bridge;
+        window.patchSyncEngine = bridge;
+        try {
+            bridge.initFromJson(fontJson);
+            const font = Font.fromData(fontJson);
+            const drawing = font.findGlyph('A').findDrawingById('layer-1');
+
+            drawing.removeShape(0);
+            expect(fontJson.glyphs[0].layers[0].shapes).toHaveLength(1);
+            expect(fontJson.glyphs[0].layers[0].shapes[0].nodes[0].x).toBe(200);
+            expect(
+                fromYType(
+                    bridge.getYValue(['glyphs', 'A', 'layers', 'layer-1'])
+                ).shapes
+            ).toHaveLength(1);
+
+            expect(bridge.undo()).not.toBeNull();
+            const afterUndoModel = fontJson.glyphs[0].layers[0].shapes;
+            const afterUndoYDoc = fromYType(
+                bridge.getYValue(['glyphs', 'A', 'layers', 'layer-1'])
+            ).shapes;
+            expect(afterUndoModel).toHaveLength(2);
+            expect(afterUndoModel[0].nodes.map((n) => n.x)).toEqual([
+                100, 300, 500
+            ]);
+            expect(afterUndoModel[1].nodes.map((n) => n.x)).toEqual([
+                200, 250, 350
+            ]);
+            expect(afterUndoYDoc).toHaveLength(2);
+            expect(afterUndoYDoc[0].nodes.map((n) => n.x)).toEqual([
+                100, 300, 500
+            ]);
+            expect(afterUndoYDoc[1].nodes.map((n) => n.x)).toEqual([
+                200, 250, 350
+            ]);
+
+            expect(bridge.redo()).not.toBeNull();
+            const afterRedoYDoc = fromYType(
+                bridge.getYValue(['glyphs', 'A', 'layers', 'layer-1'])
+            ).shapes;
+            expect(fontJson.glyphs[0].layers[0].shapes).toHaveLength(1);
+            expect(afterRedoYDoc).toHaveLength(1);
+            expect(afterRedoYDoc[0].nodes.map((n) => n.x)).toEqual([
+                200, 250, 350
+            ]);
+        } finally {
+            window.changeBridge = prevBridge;
+            window.patchSyncEngine = prevEngine;
+            bridge.destroy();
+        }
+    });
+
+    test('setYPath({ insert: true }) and deleteYPath splice normalized path nodes without overwriting neighbors', () => {
+        const ydoc = new Y.Doc();
+        const fontMap = ydoc.getMap('font');
+        ydoc.transact(() => jsonToYDoc(makeMinimalFont(), fontMap));
+        const insertedNode = {
+            x: 200,
+            y: 350,
+            nodetype: 'line',
+            smooth: false
+        };
+
+        ydoc.transact(() =>
+            setYPath(
+                fontMap,
+                ['glyphs', 'A', 'layers', 'layer-1', 'shapes', 0, 'nodes', 1],
+                insertedNode,
+                { insert: true }
+            )
+        );
+        const afterInsert = fromYType(
+            getYPath(fontMap, ['glyphs', 'A', 'layers', 'layer-1'])
+        ).shapes[0].nodes;
+        expect(afterInsert.map((n) => n.x)).toEqual([100, 200, 300, 500]);
+
+        ydoc.transact(() =>
+            deleteYPath(fontMap, [
+                'glyphs',
+                'A',
+                'layers',
+                'layer-1',
+                'shapes',
+                0,
+                'nodes',
+                1
+            ])
+        );
+        const afterDelete = fromYType(
+            getYPath(fontMap, ['glyphs', 'A', 'layers', 'layer-1'])
+        ).shapes[0].nodes;
+        expect(afterDelete.map((n) => n.x)).toEqual([100, 300, 500]);
+    });
+
+    test('waitForPendingCloudCommits loops until chained WAL and emit-persist promises settle', async () => {
+        const bridge = new ChangeBridge('cloud-commits-drain');
+        bridge.initFromJson(makeMinimalFont());
+        const order = [];
+        let releaseSecond;
+        const secondPromise = new Promise((resolve) => {
+            releaseSecond = () => {
+                order.push('emit-persist-done');
+                resolve();
+            };
+        });
+        bridge._cloudWalCommitChain = Promise.resolve().then(() => {
+            order.push('wal-done');
+            bridge._cloudEmitPersistChain = secondPromise;
+        });
+
+        let drained = false;
+        const waitPromise = bridge.waitForPendingCloudCommits().then(() => {
+            drained = true;
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(order).toEqual(['wal-done']);
+        expect(drained).toBe(false);
+
+        releaseSecond();
+        await waitPromise;
+        expect(order).toEqual(['wal-done', 'emit-persist-done']);
+        expect(drained).toBe(true);
+
+        bridge.destroy();
+    });
+
+    test('_historyItemOverlapsLaterCollaboratorEdit fails closed if collaborator touch seq exceeds change log length', () => {
+        const bridge = new ChangeBridge('collab-touch-fail-closed');
+        bridge.initFromJson(makeMinimalFont());
+        bridge._collaboratorTouches.push({
+            seq: 99,
+            glyphName: 'A',
+            drawingId: 'layer-1'
+        });
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const overlaps = bridge._historyItemOverlapsLaterCollaboratorEdit({
+            entries: [
+                {
+                    seq: 1,
+                    glyphName: 'A',
+                    drawingId: 'layer-1',
+                    path: 'glyphs.A.layers.layer-1.width'
+                }
+            ]
+        });
+        expect(overlaps).toBe(true);
+        expect(warn).toHaveBeenCalled();
+        warn.mockRestore();
+
+        bridge.destroy();
+    });
+
+    test('a collaborator removing shapes.0 blocks undo of an earlier shapes.1 edit without blocking width undo', () => {
+        const fontJsonA = makeMinimalFont();
+        const extraContour = {
+            nodes: [
+                { x: 200, y: 100, nodetype: 'line', smooth: false },
+                { x: 250, y: 300, nodetype: 'line', smooth: false },
+                { x: 350, y: 100, nodetype: 'line', smooth: false }
+            ],
+            closed: true,
+            format_specific: {}
+        };
+        fontJsonA.glyphs[0].layers[0].shapes.push(cloneValue(extraContour));
+        const fontJsonB = cloneValue(fontJsonA);
+
+        const bridgeA = new ChangeBridge('collab-shape-shift-A');
+        const bridgeB = new ChangeBridge('collab-shape-shift-B');
+        const prevBridge = window.changeBridge;
+        const prevEngine = window.patchSyncEngine;
+        try {
+            bridgeA.initFromJson(fontJsonA);
+            bridgeB.initFromJson(fontJsonB);
+            bridgeB.applyDocumentSetState(bridgeA.encodeDocumentSet());
+
+            const relay = (from, to, fromCollaborator) => {
+                from.onLocalUpdate((update, msg, entries, documentId) => {
+                    to.applyRemoteUpdate(
+                        update,
+                        entries,
+                        msg ? [msg] : undefined,
+                        documentId,
+                        { captureInUndo: false, fromCollaborator }
+                    );
+                });
+            };
+            relay(bridgeA, bridgeB, true);
+            relay(bridgeB, bridgeA, true);
+
+            // A removes shapes[2] (index 2).
+            window.changeBridge = bridgeA;
+            window.patchSyncEngine = bridgeA;
+            const fontA = Font.fromData(fontJsonA);
+            const drawingA = fontA.findGlyph('A').findDrawingById('layer-1');
+            drawingA.removeShape(2);
+            expect(fontJsonA.glyphs[0].layers[0].shapes).toHaveLength(2);
+
+            // Collaborator B removes shapes[0], shifting every later shape index left.
+            window.changeBridge = bridgeB;
+            window.patchSyncEngine = bridgeB;
+            const fontB = Font.fromData(fontJsonB);
+            const drawingB = fontB.findGlyph('A').findDrawingById('layer-1');
+            drawingB.removeShape(0);
+            expect(fontJsonA.glyphs[0].layers[0].shapes).toHaveLength(1);
+
+            // A's undo of shapes.2 must be skipped (not applied to a shifted slot).
+            window.changeBridge = bridgeA;
+            window.patchSyncEngine = bridgeA;
+            const warn = jest
+                .spyOn(console, 'warn')
+                .mockImplementation(() => {});
+            const blocked = bridgeA.undo('A', 'layer-1');
+            warn.mockRestore();
+
+            expect(blocked).toBeNull();
+            expect(fontJsonA.glyphs[0].layers[0].shapes).toHaveLength(1);
+
+            // A's unrelated width edit on the same drawing still undoes cleanly
+            // after a collaborator removes shapes[0] (touch widened to `shapes`,
+            // not the whole drawing).
+            drawingA.width = 650;
+            expect(fontJsonA.glyphs[0].layers[0].width).toBe(650);
+            const undoneWidth = bridgeA.undo('A', 'layer-1');
+            expect(undoneWidth).not.toBeNull();
+            expect(fontJsonA.glyphs[0].layers[0].width).toBe(600);
+            expect(fontJsonA.glyphs[0].layers[0].shapes).toHaveLength(1);
+        } finally {
+            window.changeBridge = prevBridge;
+            window.patchSyncEngine = prevEngine;
+            bridgeA.destroy();
+            bridgeB.destroy();
+        }
+    });
 });

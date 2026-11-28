@@ -4990,6 +4990,10 @@ export class OutlineEditor {
 
     /** After an arrow key moved something: what the editor now shows. */
     private notePreviewEditApplied(): void {
+        // Supersede any in-flight fetchDrawingData() started before this
+        // keystroke so its stale pre-edit snapshot cannot overwrite
+        // this.drawingData when its async interpolation call resolves.
+        this._drawingDataFetchGeneration++;
         const guard = this._previewEditGuard;
         if (!guard || !this.isPreviewEditTargetCurrent(guard)) {
             return;
@@ -21132,14 +21136,18 @@ export class OutlineEditor {
                 return;
             }
 
-            // A later slider sample may have landed on a stored drawing while this
-            // request was in flight. Keep the object-model paint, not this result.
+            // A later slider sample or arrow-key edit may have taken ownership
+            // while this request was in flight. Never overwrite an uncommitted
+            // keyboard preview or exact stored drawing with an interpolated frame.
             if (
-                this.glyphCanvas.axesManager?.isSliderActive &&
-                this.findMatchingDrawingForActiveEdit()
+                this.hasPendingKeyboardPreviewCommit() ||
+                this._keyboardPreviewCommitInFlight ||
+                this._keyboardPreviewCommitWriting ||
+                (this.glyphCanvas.axesManager?.isSliderActive &&
+                    this.findMatchingDrawingForActiveEdit())
             ) {
                 console.log(
-                    '[OutlineEditor] 🚫 Skipping applyInterpolatedDrawing - current location is an exact drawing'
+                    '[OutlineEditor] 🚫 Skipping applyInterpolatedDrawing - active exact drawing or pending keyboard preview'
                 );
                 return;
             }
@@ -22424,7 +22432,15 @@ export class OutlineEditor {
                       glyphName,
                       userspaceLocation
                   );
-            if (!isCurrentFetch()) {
+            const hasPendingKeyboardEdit =
+                this.hasPendingKeyboardPreviewCommit() ||
+                Boolean(this._keyboardPreviewCommitInFlight) ||
+                this._keyboardPreviewCommitWriting;
+            if (hasPendingKeyboardEdit) {
+                this._refreshAfterPreviewCommit = true;
+                return;
+            }
+            if (!isCurrentFetch() || this.draggingSomething) {
                 return;
             }
 
@@ -22446,7 +22462,7 @@ export class OutlineEditor {
                 error instanceof Error &&
                 error.message.includes('Interpolation cancelled')
             ) {
-                if (retryCount < 1) {
+                if (retryCount < 1 && isCurrentFetch()) {
                     await this.fetchDrawingData(
                         skipRender,
                         rootGlyphName,

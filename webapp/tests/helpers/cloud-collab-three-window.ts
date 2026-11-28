@@ -824,10 +824,11 @@ export interface CloudRoomTraffic {
         method: string;
         body: string;
         page: Page | null;
-        /** Filled in once the response has finished. */
+        /** Filled in once the response has finished (`-1` on `requestfailed`). */
         requestBytes?: number;
         responseBytes?: number;
         status?: number;
+        failureText?: string;
     }[];
     /** Socket opens and closes, in order. */
     sockets: { url: string; event: 'open' | 'close' }[];
@@ -922,6 +923,7 @@ export function recordCloudRoomTraffic(
         const record = pendingSizes.get(request);
         if (record) {
             record.status = -1;
+            record.failureText = request.failure()?.errorText;
             pendingSizes.delete(request);
         }
     });
@@ -1080,12 +1082,25 @@ export function summarizeRoomTraffic(
         for (const request of traffic.requests.slice(mark[index][1])) {
             const name = label(request.page);
             const key = `${request.method} ${roomRoute(request.url, glyphNameById)}`;
+            const after = new URL(request.url).searchParams.get('afterLogId');
+            const detailStatus =
+                request.status === -1 && request.failureText
+                    ? `-1 ${request.failureText}`
+                    : `${request.status ?? '?'}`;
+            (summary.detail[name] ??= []).push(
+                `${key}${after !== null ? ` after=${after}` : ''} → ${detailStatus} (${request.method === 'POST' ? `${request.body.length}B up` : `${request.responseBytes ?? '?'}B down`})`
+            );
+            // Local Wrangler’s ProxyWorker intermittently drops CORS OPTIONS
+            // preflights with `Network connection lost`, aborting the browser
+            // request before it ever reaches the room (`requestfailed`,
+            // status -1). Keep it in `detail` for diagnostics, but only count
+            // requests that actually received an HTTP response (or are in
+            // flight) toward duplicate-traffic assertions.
+            if (request.status === -1) {
+                continue;
+            }
             const bucket = (summary.requests[name] ??= {});
             bucket[key] = (bucket[key] ?? 0) + 1;
-            const after = new URL(request.url).searchParams.get('afterLogId');
-            (summary.detail[name] ??= []).push(
-                `${key}${after !== null ? ` after=${after}` : ''} → ${request.status ?? '?'} (${request.method === 'POST' ? `${request.body.length}B up` : `${request.responseBytes ?? '?'}B down`})`
-            );
             bytesFor(name).httpUp += request.requestBytes ?? 0;
             bytesFor(name).httpDown += request.responseBytes ?? 0;
         }

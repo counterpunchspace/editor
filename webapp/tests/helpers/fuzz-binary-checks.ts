@@ -2088,6 +2088,44 @@ export function confirmEditChanged(
             }
             const [left, right] = edit.pair.split(':');
             if (!inSet(left) || !inSet(right)) return null;
+            // A glyph-to-glyph exception set to (or deleted from) the same
+            // value it already inherits from its kerning groups leaves the
+            // compiled GPOS kerning for that pair unchanged.
+            const groupsOf = (
+                groups: Record<string, string[]> | undefined,
+                glyph: string
+            ) =>
+                Object.entries(groups ?? {})
+                    .filter(([, members]) => members.includes(glyph))
+                    .map(([name]) => `@${name}`);
+            const resolvedKern = (snapshot: FuzzSnapshot) => {
+                const ltrPairs = snapshot.kerning[edit.master] ?? {};
+                const rtlPairs = snapshot.kerningRtl[edit.master] ?? {};
+                const lookup = (pair: string) =>
+                    rtlPairs[pair] ?? ltrPairs[pair];
+                const leftGroups = groupsOf(snapshot.groups?.first, left);
+                const rightGroups = groupsOf(snapshot.groups?.second, right);
+                const candidates = [
+                    `${left}:${right}`,
+                    ...rightGroups.map((rg) => `${left}:${rg}`),
+                    ...leftGroups.map((lg) => `${lg}:${right}`),
+                    ...leftGroups.flatMap((lg) =>
+                        rightGroups.map((rg) => `${lg}:${rg}`)
+                    )
+                ];
+                for (const candidate of candidates) {
+                    const value = lookup(candidate);
+                    if (value !== undefined) return value;
+                }
+                return 0;
+            };
+            if (
+                !changed(
+                    resolvedKern(snapshotBefore),
+                    resolvedKern(snapshotAfter)
+                )
+            )
+                return null;
             return need(
                 changed(before.kerning, after.kerning),
                 `kerning ${edit.pair}`

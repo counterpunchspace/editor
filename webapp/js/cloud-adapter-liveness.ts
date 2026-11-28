@@ -4,11 +4,11 @@
  * Installed onto CloudAdapter.prototype from cloud-adapter.ts.
  */
 import {
-    CLIENT_RECONNECT_CLOSE_CODE,
     CLOUD_KEEPALIVE_PING,
     CLOUD_LIVENESS_STALE_MS,
     CLOUD_PING_INTERVAL_MS
 } from './cloud-adapter-support';
+import { reconnectAfterTimeout } from './cloud-adapter-timeouts';
 
 export const cloudAdapterLivenessMethods = {
     _startLiveness(): void {
@@ -63,25 +63,16 @@ export const cloudAdapterLivenessMethods = {
             return;
         }
         this._livenessTimeoutCount += 1;
-        this._lastReconnectReason = 'liveness-timeout';
         console.warn(
             `CloudAdapter: liveness timeout after ${inboundAgeMs}ms without inbound traffic`
         );
-        const ws = this._ws;
-        this._ws = null;
-        this._clientId = null;
-        this._markVisibleRebaselineNeeded();
-        this._resetBootstrapStateForReconnect();
-        // Its close event is ignored (the socket is detached first), so the
-        // unacknowledged packets go back into the queue here, in order.
-        this._abandonSocketState();
-        this._setStatus('connecting', 'Cloud connection timed out');
-        this._requestSocketClose(
-            ws,
-            CLIENT_RECONNECT_CLOSE_CODE,
-            'liveness-timeout'
-        );
-        this._scheduleReconnect();
+        reconnectAfterTimeout(this, {
+            reason: 'liveness-timeout',
+            detail: 'Cloud connection timed out',
+            clearAuth: true,
+            clearInitialSync: true,
+            clearOutboundAck: true
+        });
     },
 
     _clearReconnectTimer(): void {

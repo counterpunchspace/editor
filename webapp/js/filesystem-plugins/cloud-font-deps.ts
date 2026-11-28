@@ -8,6 +8,7 @@ import * as Y from 'yjs';
 import {
     asRecord,
     catalogFromCoreJson,
+    collectGlyphComponentNames,
     ensureImmutableGlyphId,
     listGlyphRecords,
     liveCatalogGlyphIds
@@ -39,47 +40,6 @@ function mergeEdgeKind(
         return right;
     }
     return 'both';
-}
-
-function collectShapeReferences(glyph: Record<string, unknown>): string[] {
-    const refs: string[] = [];
-    const visitShape = (shape: unknown) => {
-        const shapeRecord = asRecord(shape);
-        if (!shapeRecord) {
-            return;
-        }
-        const nested = asRecord(shapeRecord.Component);
-        const data = asRecord(shapeRecord.data);
-        const reference =
-            (typeof shapeRecord.reference === 'string' &&
-                shapeRecord.reference) ||
-            (typeof nested?.reference === 'string' && nested.reference) ||
-            (typeof data?.reference === 'string' && data.reference) ||
-            '';
-        if (reference) {
-            refs.push(reference);
-        }
-        const nestedShapes = Array.isArray(shapeRecord.shapes)
-            ? shapeRecord.shapes
-            : [];
-        for (const child of nestedShapes) {
-            visitShape(child);
-        }
-    };
-    const drawings = Array.isArray(glyph.layers) ? glyph.layers : [];
-    for (const drawing of drawings) {
-        const drawingRecord = asRecord(drawing);
-        if (!drawingRecord) {
-            continue;
-        }
-        const shapes = Array.isArray(drawingRecord.shapes)
-            ? drawingRecord.shapes
-            : [];
-        for (const shape of shapes) {
-            visitShape(shape);
-        }
-    }
-    return refs;
 }
 
 function pushFormatSpecificMetricKeys(
@@ -231,7 +191,7 @@ export function buildFontDepsIndex(
     for (const glyph of glyphs) {
         const glyphId = ensureImmutableGlyphId(glyph);
         const targets: Record<string, FontDepEdgeKind> = {};
-        for (const name of collectShapeReferences(glyph)) {
+        for (const name of collectGlyphComponentNames(glyph)) {
             const id = idByName.get(name);
             if (id && id !== glyphId) {
                 targets[id] = mergeEdgeKind(targets[id], 'component');
@@ -277,7 +237,7 @@ export function buildFontDepsForGlyphWithIndex(
 ): Record<string, FontDepEdgeKind> {
     const sourceId = ensureImmutableGlyphId(glyph);
     const targets: Record<string, FontDepEdgeKind> = {};
-    for (const name of collectShapeReferences(glyph)) {
+    for (const name of collectGlyphComponentNames(glyph)) {
         const id = idByName.get(name);
         if (id && id !== sourceId) {
             targets[id] = mergeEdgeKind(targets[id], 'component');
@@ -396,7 +356,7 @@ export function closeForwardComponentIds(options: {
         if (!glyph) {
             continue;
         }
-        for (const name of collectShapeReferences(glyph)) {
+        for (const name of collectGlyphComponentNames(glyph)) {
             const targetId = idByName.get(name);
             if (!targetId || closed.has(targetId)) {
                 continue;

@@ -704,9 +704,13 @@ export class WindowSync {
                 recordCollabTrace('history-entry-taken-back', [], {
                     ...takeBack
                 });
-            } else if (this._heldUntilLoaded.documentIds().length) {
+            } else if (
+                this._heldUntilLoaded.documentIds().length ||
+                this._refusedWhileReadOnly.size > 0
+            ) {
                 // The entry may come with a packet still held until its
-                // document loads: try again after those apply.
+                // document loads or until read-only lifts: try again after
+                // those apply.
                 this._pendingHistoryTakeBacks.push(takeBack);
             } else {
                 // This window never got the entry (it opened after it, or
@@ -2147,7 +2151,18 @@ export class WindowSync {
             const packet = kept[0];
             const update = toUint8Array(packet.update);
             const doc = documentInstanceOf(this._bridge, documentId);
-            if (doc && unsentRowIsIntegrated(doc, update)) {
+            if (!doc) {
+                // Document was unloaded while read-only: move remaining kept
+                // packets to `_heldUntilLoaded` so they apply once hydrated
+                // instead of throwing DocumentStateNotLoadedError.
+                for (const remaining of kept) {
+                    this._heldUntilLoaded.hold(documentId, remaining);
+                }
+                kept.length = 0;
+                this._refusedWhileReadOnly.delete(documentId);
+                return;
+            }
+            if (unsentRowIsIntegrated(doc, update)) {
                 skipped += 1;
             } else {
                 this._bridge.applyRemoteUpdate(
@@ -2195,6 +2210,7 @@ export class WindowSync {
                 this._stopDocument(documentId, error);
             }
         }
+        this._applyHistoryTakeBacks();
     }
 
     /** Linked packets main refused while read-only and still holds, per document (tests, diagnostics). */

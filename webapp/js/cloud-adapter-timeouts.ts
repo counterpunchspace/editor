@@ -29,7 +29,7 @@ function isInitialSyncStillPending(adapter): boolean {
     );
 }
 
-function reconnectAfterTimeout(
+export function reconnectAfterTimeout(
     adapter,
     options: {
         reason: string;
