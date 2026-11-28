@@ -4031,11 +4031,33 @@ export class PatchSyncEngine {
                     layoutTopLevelKey(documentId)
                 );
             } else if (documentId.startsWith('glyph:')) {
+                const glyphId = documentId.slice('glyph:'.length);
                 this._rebuildGlyphNameIndexFromDocs();
-                const glyphName = this._glyphNameById.get(
-                    documentId.slice('glyph:'.length)
-                );
-                if (glyphName) {
+                const glyphName = this._glyphNameById.get(glyphId);
+                const glyphMap = doc.getMap('glyph');
+                if (glyphMap.size === 0) {
+                    // An emptied shard is a remote deletion arriving before
+                    // font-core's glyphOrder or the catalog tombstone: drop
+                    // any matching entry from `_fontJson.glyphs` by id/name.
+                    const fontRecord = this._fontJson as Record<
+                        string,
+                        unknown
+                    >;
+                    if (Array.isArray(fontRecord.glyphs)) {
+                        const glyphs = fontRecord.glyphs as Unsafe[];
+                        const idx = glyphs.findIndex(
+                            (g) =>
+                                g?.id === glyphId ||
+                                (glyphName && g?.name === glyphName)
+                        );
+                        if (idx >= 0) {
+                            glyphs.splice(idx, 1);
+                            this._noteGlyphModelRebuilt(
+                                glyphName ? [glyphName] : []
+                            );
+                        }
+                    }
+                } else if (glyphName) {
                     this._patchGlyphFromYDoc(glyphName, {
                         ignoreExisting: true
                     });
@@ -5595,6 +5617,12 @@ export class PatchSyncEngine {
                 continue;
             }
             if (!this._hasHeldGlyphDoc(entry.glyphId)) {
+                continue;
+            }
+            const liveDoc = this._glyphDocs.get(entry.glyphId);
+            if (liveDoc && liveDoc.getMap('glyph').size === 0) {
+                // A deleted shard has an empty glyph map; never alias it back
+                // to a stale catalog name before the tombstone arrives.
                 continue;
             }
             const indexedName = this._glyphNameById.get(entry.glyphId);
@@ -12098,6 +12126,10 @@ export class PatchSyncEngine {
         );
 
         if (!glyphSnapshot) {
+            const glyphId = this._glyphIdByName.get(glyphName) ?? null;
+            if (glyphIndex < 0 && glyphId) {
+                glyphIndex = glyphs.findIndex((glyph) => glyph?.id === glyphId);
+            }
             if (glyphIndex >= 0) {
                 glyphs.splice(glyphIndex, 1);
             }
@@ -15026,8 +15058,13 @@ export class PatchSyncEngine {
             : this._reflowDependentsAfterReplay(item);
         const recomposed =
             this._recomposeStaleAutomaticDrawingsAfterReplay(item);
-        return recomposed.length
-            ? normalizeWorkerReplayTargets([...settled, ...recomposed])
+        const metricsRecomputed = this._recomputeMetricsKeysAfterReplay(item);
+        return recomposed.length || metricsRecomputed.length
+            ? normalizeWorkerReplayTargets([
+                  ...settled,
+                  ...recomposed,
+                  ...metricsRecomputed
+              ])
             : settled;
     }
 
@@ -15110,6 +15147,80 @@ export class PatchSyncEngine {
             recomposed.push(target);
         }
         return recomposed;
+    }
+
+    /**
+     * When undo or redo changes a glyph- or drawing-level metrics key
+     * (`metric_left`, `metric_right`, `Glyphs.metricLeft`, `Glyphs.metricRight`),
+     * the referenced glyph may have changed while the key was absent or pointed
+     * elsewhere. Recompute metrics keys on the affected glyphs and write any
+     * updated drawings back into Y.Doc within the same replay packet.
+     */
+    private _recomputeMetricsKeysAfterReplay(
+        item: HistoryStackItem
+    ): WorkerReplayTarget[] {
+        const fontModel = this._getResettleFontModel() as Unsafe;
+        if (
+            !fontModel ||
+            typeof fontModel.recomputeMetricsKeys !== 'function'
+        ) {
+            return [];
+        }
+        const metricsKeyGlyphNames = new Set<string>();
+        for (const entry of item.entries) {
+            const segments = getPathSegments(entry.path);
+            const fsIndex = segments.indexOf('format_specific');
+            if (fsIndex < 0 || fsIndex + 1 >= segments.length) {
+                continue;
+            }
+            const key = segments.slice(fsIndex + 1).join('.');
+            if (
+                key === 'metric_left' ||
+                key === 'metric_right' ||
+                key === 'com.schriftgestalt.Glyphs.metricLeft' ||
+                key === 'com.schriftgestalt.Glyphs.metricRight'
+            ) {
+                const glyphName = deriveGlyphNameFromPath(entry.path);
+                if (glyphName) {
+                    metricsKeyGlyphNames.add(glyphName);
+                }
+            }
+        }
+        if (!metricsKeyGlyphNames.size) {
+            return [];
+        }
+        for (const glyphName of metricsKeyGlyphNames) {
+            this._patchGlyphFromYDoc(glyphName);
+        }
+        fontModel.invalidateReverseComponentIndex?.();
+        const recomputedGlyphNames: Set<string> = this.runWithoutRecording(
+            () =>
+                fontModel.recomputeMetricsKeys(metricsKeyGlyphNames) ??
+                new Set<string>()
+        );
+        const touchedGlyphNames = new Set<string>([
+            ...metricsKeyGlyphNames,
+            ...recomputedGlyphNames
+        ]);
+        const written: WorkerReplayTarget[] = [];
+        for (const glyphName of touchedGlyphNames) {
+            const glyph = fontModel.findGlyph?.(glyphName);
+            const drawings = glyph?.drawings ?? [];
+            for (const drawing of drawings) {
+                const drawingId = drawing?.id;
+                if (!drawingId) {
+                    continue;
+                }
+                if (
+                    this._applySettledDrawingFromFontJson(glyphName, drawingId)
+                ) {
+                    const target = { glyphName, layerId: drawingId };
+                    written.push(target);
+                    this._historyReplayDependentTargets.push(target);
+                }
+            }
+        }
+        return written;
     }
 
     /**

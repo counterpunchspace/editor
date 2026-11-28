@@ -499,6 +499,60 @@ describe('linked window resident snapshot', () => {
         sync.destroy();
     });
 
+    test('main window does not retry hydration for a deleted glyph (no 11.5s stall)', async () => {
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => true,
+            isLinkedWindow: () => false
+        };
+        const ensureSparseHydration = jest.fn(async () => []);
+        window.cloudPlugin = { ensureSparseHydration };
+        window.patchSyncEngine = {
+            glyphDocumentIdForName: () => null,
+            hasResidentGlyphDocument: () => false
+        };
+        const bridge = {
+            windowId: 'main',
+            onLocalUpdate: () => {},
+            getFontJsonSnapshot: () => ({
+                glyphOrder: ['a'],
+                glyphs: [{ name: 'a', id: 'id-a' }],
+                glyphCatalog: {
+                    'id-a': { glyphId: 'id-a', name: 'a' },
+                    'id-del': {
+                        glyphId: 'id-del',
+                        name: 'fuzz.g251436',
+                        deleted: true
+                    }
+                }
+            })
+        };
+        const sync = new WindowSync(bridge, 'test-deleted-glyph-hydration');
+        const sent = [];
+        sync._send = (message) => sent.push(message);
+        sync._handleMessage({
+            type: 'hydration-request',
+            requestId: 'req-del',
+            glyphNames: ['fuzz.g251436'],
+            purpose: 'ui',
+            windowId: 'linked',
+            sessionId: 'test'
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(ensureSparseHydration).toHaveBeenCalledTimes(1);
+        expect(sent).toContainEqual(
+            expect.objectContaining({
+                type: 'hydration-result',
+                requestId: 'req-del',
+                glyphNames: []
+            })
+        );
+        sync.destroy();
+    });
+
     test('linked window asks for a working glyph that has no shard', async () => {
         jest.useFakeTimers();
         window.windowRole = {

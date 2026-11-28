@@ -498,4 +498,43 @@ describe('confirmEditChanged', () => {
             )
         ).toBe('the compiled font did not change: kerning q:m');
     });
+
+    it('detects vertex moves that preserve bounding box and signed area', () => {
+        // Seed 3005 step 168: moving a quad vertex parallel to the opposite
+        // diagonal (and Seed 3004 step 230: nudging a right-triangle vertex
+        // parallel to the opposite leg) preserves bbox and signed area.
+        const digestForPath = (path) => {
+            const raw = rawFacts();
+            raw.binary.outlines[locationKey({ wght: 900 })] = [
+                ['', 500],
+                ['', 500],
+                ['', 500],
+                [path, 0]
+            ];
+            return compareBinaryWithModel(raw, defaults).digest;
+        };
+
+        const beforeDigest = digestForPath('M-40,560L-25,690L80,720L80,560Z');
+        const afterDigest = digestForPath('M-40,560L-37,674L80,720L80,560Z');
+        expect(beforeDigest.glyphs.dotaccentcomb).not.toBe(
+            afterDigest.glyphs.dotaccentcomb
+        );
+        expect(
+            confirmEditChanged(
+                {
+                    kind: 'outline',
+                    glyph: 'dotaccentcomb',
+                    master: 'M2',
+                    shape: 0,
+                    node: 3,
+                    dx: -12,
+                    dy: -16
+                },
+                beforeDigest,
+                afterDigest,
+                snapshot,
+                snapshot
+            )
+        ).toBeNull();
+    });
 });

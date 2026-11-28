@@ -1799,13 +1799,25 @@ test.describe('cloud collaboration fuzz', () => {
                 value: Math.floor(random() * 1_000_000)
             });
             const featureClassEdit = (): FuzzEdit => {
-                const members = ['a', 'o', 'l', P, Q].filter(
+                const picked = ['a', 'o', 'l', P, Q].filter(
                     () => random() < 0.5
                 );
+                let members = picked.length ? picked : ['a'];
+                const current = String(
+                    (snapshot.featureSet as any)?.classes?.fuzz ?? ''
+                );
+                if (members.join(' ') === current) {
+                    members = members.includes('l')
+                        ? members.filter((glyph) => glyph !== 'l')
+                        : [...members, 'l'];
+                    if (!members.length) {
+                        members = ['l'];
+                    }
+                }
                 return {
                     kind: 'feature-class',
                     master: FUZZ_STATIONS[0].id,
-                    members: members.length ? members : ['a']
+                    members
                 };
             };
             const stationMetricEdit = (): FuzzEdit => {
@@ -3467,7 +3479,25 @@ test.describe('cloud collaboration fuzz', () => {
             const words = new Set(message.split(/[^\w.]+/));
             const focus = FUZZ_GLYPHS.filter((name) => words.has(name));
             for (const [page, name] of trafficNames) {
-                const entries = await readCollabTrace(page);
+                let entries: Awaited<
+                    ReturnType<typeof readCollabTrace>
+                > | null = null;
+                try {
+                    entries = await Promise.race([
+                        readCollabTrace(page),
+                        new Promise<null>((resolve) =>
+                            setTimeout(() => resolve(null), 10_000)
+                        )
+                    ]);
+                } catch {
+                    entries = null;
+                }
+                if (entries === null) {
+                    console.log(
+                        `[fuzz] trace of ${name} timed out after 10s (renderer wedged)`
+                    );
+                    continue;
+                }
                 console.log(
                     `[fuzz] trace of ${name}${focus.length ? ` for ${focus.join(', ')}` : ''} (${entries.length} events):\n  ${formatCollabTrace(entries, focus).join('\n  ')}`
                 );

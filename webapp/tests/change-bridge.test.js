@@ -14294,4 +14294,174 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             bridge.destroy();
         }
     });
+
+    test('undoing a cleared metrics key recomputes the glyph sidebearing against the updated reference glyph (Seed 3001 step 203)', () => {
+        const fontJson = {
+            axes: [],
+            masters: [{ id: 'M1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'o',
+                    codepoints: [111],
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 500, nodetype: 'Line' },
+                                        { x: 50, y: 500, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    name: 'p',
+                    codepoints: [112],
+                    category: 'Base',
+                    format_specific: { metric_right: '=o' },
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 450,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 400, y: 0, nodetype: 'Line' },
+                                        { x: 400, y: 500, nodetype: 'Line' },
+                                        { x: 50, y: 500, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        };
+        const bridge = new ChangeBridge('win-mk-undo');
+        const prevBridge = window.changeBridge;
+        const prevEngine = window.patchSyncEngine;
+        const prevFontManager = window.fontManager;
+        try {
+            bridge.initFromJson(fontJson);
+            const fontModel = Font.fromData(fontJson);
+            window.changeBridge = bridge;
+            window.patchSyncEngine = bridge;
+            window.fontManager = { currentFont: { fontModel } };
+
+            // Clear p's right metrics key (=o -> null)
+            delete fontJson.glyphs[1].format_specific.metric_right;
+            bridge.recordRemove(
+                ['glyphs', 'p', 'format_specific', 'metric_right'],
+                '=o'
+            );
+
+            // Change o's width while p has no right metrics key (o RSB: 50 -> 80)
+            const oDrawing = fontModel.findGlyph('o').findDrawingById('M1');
+            oDrawing.width = 530;
+            expect(fontJson.glyphs[1].layers[0].width).toBe(450);
+
+            // Undo clearing p's right metrics key -> restores =o and must recompute p's width to 480 (RSB 80)
+            const undone = bridge.undo('p');
+            expect(undone).not.toBeNull();
+            expect(fontJson.glyphs[1].format_specific.metric_right).toBe('=o');
+            expect(fontJson.glyphs[1].layers[0].width).toBe(480);
+            expect(
+                bridge.getYValue(['glyphs', 'p', 'layers', 'M1', 'width'])
+            ).toBe(480);
+        } finally {
+            window.changeBridge = prevBridge;
+            window.patchSyncEngine = prevEngine;
+            window.fontManager = prevFontManager;
+            bridge.destroy();
+        }
+    });
+
+    test('empty deleted glyph shard catch-up before tombstone removes renamed glyph and does not re-alias stale catalog name', () => {
+        const glyphId = 'af35f8bb-8d3d-4fe6-aa87-5fc57b72cdea';
+        const fontJson = {
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'M1', name: { dflt: 'Regular' }, location: {} }],
+            glyphOrder: ['a', 'fuzz.g251436'],
+            format_specific: {
+                'com.counterpunch.cloud': {
+                    glyphCatalog: {
+                        'id-a': { glyphId: 'id-a', name: 'a' },
+                        [glyphId]: { glyphId, name: 'fuzz.g523039' }
+                    },
+                    codepointIndex: {}
+                }
+            },
+            glyphs: [
+                {
+                    id: 'id-a',
+                    name: 'a',
+                    codepoints: [97],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                },
+                {
+                    id: glyphId,
+                    name: 'fuzz.g251436',
+                    codepoints: [],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                }
+            ]
+        };
+        const bridge = new ChangeBridge('win-del-catchup');
+        try {
+            bridge.initFromJson(fontJson);
+            const docId = `glyph:${glyphId}`;
+            // Build an emptied shard update (as a remote delete produces).
+            const remoteDoc = new Y.Doc();
+            Y.applyUpdate(remoteDoc, bridge.encodeDocumentState(docId));
+            remoteDoc.transact(() => {
+                const glyphMap = remoteDoc.getMap('glyph');
+                for (const key of [...glyphMap.keys()]) {
+                    glyphMap.delete(key);
+                }
+            });
+            const deletedUpdate = Y.encodeStateAsUpdate(remoteDoc);
+
+            // Apply catch-up before font-core glyphOrder or catalog tombstone arrives.
+            bridge.applyDocumentCatchUp(docId, deletedUpdate);
+
+            expect(bridge.glyphNameForId(glyphId)).not.toBe('fuzz.g523039');
+            expect(
+                fontJson.glyphs.some(
+                    (g) => g.id === glyphId || g.name === 'fuzz.g251436'
+                )
+            ).toBe(false);
+            expect(bridge.catalogGlyphIsInModel(docId)).toBe(false);
+        } finally {
+            bridge.destroy();
+        }
+    });
 });

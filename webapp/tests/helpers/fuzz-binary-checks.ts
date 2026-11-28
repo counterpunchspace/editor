@@ -1341,6 +1341,15 @@ export type BinaryDigest = {
     variations: Record<string, string>;
 };
 
+function hashSvgPath(path: string): string {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < path.length; i++) {
+        hash ^= path.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
 export function compareBinaryWithModel(
     raw: RawFacts,
     defaults: Record<string, string>
@@ -1423,7 +1432,9 @@ export function compareBinaryWithModel(
             if (!row) return;
             const [path, advance] = row[gid] ?? ['', 0];
             const actual = svgContours(path);
-            parts.push(`${label}:${advance}:${contourSignature(actual)}`);
+            parts.push(
+                `${label}:${advance}:${contourSignature(actual)}#${hashSvgPath(path)}`
+            );
             const width = glyph.nonspacing ? 0 : drawing.width;
             if (
                 Math.abs(advance - width) > advanceTolerance(drawing.location)
@@ -1514,7 +1525,7 @@ export function compareBinaryWithModel(
                     }
                 }
                 parts.push(
-                    `${stationId}:${advance}:${contourSignature(svgContours(path))}`
+                    `${stationId}:${advance}:${contourSignature(svgContours(path))}#${hashSvgPath(path)}`
                 );
             }
         }

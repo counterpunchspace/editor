@@ -1465,6 +1465,63 @@ export class WindowSync {
                         lastError = err;
                         names = [];
                     }
+                    const snapshot = this._bridge.getFontJsonSnapshot?.() as
+                        | {
+                              glyphOrder?: unknown;
+                              glyphs?: Array<{ name?: unknown }>;
+                              glyphCatalog?: Record<
+                                  string,
+                                  { name?: unknown; deleted?: unknown }
+                              >;
+                              format_specific?: Record<string, unknown>;
+                          }
+                        | null
+                        | undefined;
+                    const cloudOwned = snapshot?.format_specific?.[
+                        'com.counterpunch.cloud'
+                    ] as
+                        | {
+                              glyphCatalog?: Record<
+                                  string,
+                                  { name?: unknown; deleted?: unknown }
+                              >;
+                          }
+                        | undefined;
+                    const catalog =
+                        snapshot?.glyphCatalog ?? cloudOwned?.glyphCatalog;
+                    const hasFontInventory = Boolean(
+                        Array.isArray(snapshot?.glyphOrder) ||
+                        Array.isArray(snapshot?.glyphs) ||
+                        (catalog && typeof catalog === 'object')
+                    );
+                    const glyphExistsInFont = (name: string): boolean => {
+                        if (!hasFontInventory) {
+                            return true;
+                        }
+                        if (
+                            Array.isArray(snapshot?.glyphOrder) &&
+                            snapshot.glyphOrder.includes(name)
+                        ) {
+                            return true;
+                        }
+                        if (
+                            Array.isArray(snapshot?.glyphs) &&
+                            snapshot.glyphs.some((g) => g?.name === name)
+                        ) {
+                            return true;
+                        }
+                        if (catalog && typeof catalog === 'object') {
+                            for (const entry of Object.values(catalog)) {
+                                if (
+                                    entry?.name === name &&
+                                    entry.deleted !== true
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    };
                     const unresolved = requested.filter((name) => {
                         if (names.includes(name)) {
                             return false;
@@ -1473,12 +1530,21 @@ export class WindowSync {
                             window.patchSyncEngine?.glyphDocumentIdForName?.(
                                 name
                             );
-                        return (
-                            !documentId ||
+                        if (
+                            documentId &&
                             window.patchSyncEngine?.hasResidentGlyphDocument?.(
                                 documentId
-                            ) !== true
-                        );
+                            ) === true
+                        ) {
+                            return false;
+                        }
+                        // A glyph that no longer exists in main's font (e.g.
+                        // just deleted by a collaborator) will never materialize
+                        // on retry; do not stall linked-window compiles for 11.5s.
+                        if (!lastError && !glyphExistsInFont(name)) {
+                            return false;
+                        }
+                        return true;
                     });
                     if (!unresolved.length || attempt === 7) {
                         if (unresolved.length && lastError) {
