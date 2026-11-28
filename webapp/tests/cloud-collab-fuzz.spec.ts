@@ -1608,6 +1608,11 @@ test.describe('cloud collaboration fuzz', () => {
                     };
                 }
                 if (kind === 'component-transform') {
+                    const currentScale =
+                        shapesOf(Q, master)[shape]?.transform?.scale?.[0] ?? 1;
+                    const scaleChoices = [0.9, 1, 1.1].filter(
+                        (s) => Math.abs(s - currentScale) > 1e-6
+                    );
                     return {
                         kind,
                         glyph: Q,
@@ -1615,7 +1620,9 @@ test.describe('cloud collaboration fuzz', () => {
                         shape,
                         dx: delta(30),
                         dy: delta(30),
-                        scale: pick([0.9, 1, 1.1])
+                        scale: pick(
+                            scaleChoices.length ? scaleChoices : [0.9, 1.1]
+                        )
                     };
                 }
                 return { kind, glyph: Q, master, shape };

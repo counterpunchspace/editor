@@ -1556,6 +1556,9 @@ function historyItemMatchesCanvasSurface(
         );
     }
     if (item.undoSurfaceAffinity === 'canvas') {
+        if (item.undoScope === 'glyph' && item.glyphNameSet.size > 0) {
+            return !!glyphName && item.glyphNameSet.has(glyphName);
+        }
         return true;
     }
     if (glyphName && drawingId) {

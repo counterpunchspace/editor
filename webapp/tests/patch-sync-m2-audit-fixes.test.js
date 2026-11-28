@@ -573,4 +573,71 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
         user1.destroy();
         collab.destroy();
     });
+
+    test('Seed 4001/4002: canvas-affinity glyph-property edits stay scoped to their own glyph on undo & redo', () => {
+        const fontJson = makeTwoStationFont();
+        const engine = new PatchSyncEngine('canvas-glyph-prop-scope');
+        engine.initFromJson(fontJson);
+
+        const editorView = document.createElement('div');
+        editorView.id = 'view-editor';
+        editorView.classList.add('focused');
+        document.body.appendChild(editorView);
+
+        try {
+            // Edit glyph-level properties on B while #view-editor (canvas) is focused.
+            engine.beginTransaction('Set glyph property', null, {
+                compileChangeSource: 'font-info',
+                compileEditType: null
+            });
+            engine.recordChange(['glyphs', 'B'], 'exported', true, false);
+            engine.endTransaction();
+
+            engine.beginTransaction('Set glyph property', null, {
+                compileChangeSource: 'font-info',
+                compileEditType: null
+            });
+            engine.recordChange(
+                ['glyphs', 'B'],
+                'production_name',
+                undefined,
+                'B.prod'
+            );
+            engine.endTransaction();
+
+            // Confirm the entries actually received canvas surface affinity.
+            expect(
+                engine
+                    .getChangeLog()
+                    .every((entry) => entry.undoSurfaceAffinity === 'canvas')
+            ).toBe(true);
+
+            // Undoing from glyph A (canvas surface) must NOT undo B's glyph properties.
+            expect(engine.undo('A', 'm1', null, 'canvas')).toBeNull();
+            expect(fontJson.glyphs[1].exported).toBe(false);
+            expect(fontJson.glyphs[1].production_name).toBe('B.prod');
+
+            // Undoing from glyph B MUST undo B's glyph properties in LIFO order.
+            expect(engine.undo('B', 'm1', null, 'canvas')).not.toBeNull();
+            expect(fontJson.glyphs[1].production_name).toBeUndefined();
+            expect(fontJson.glyphs[1].exported).toBe(false);
+
+            expect(engine.undo('B', 'm1', null, 'canvas')).not.toBeNull();
+            expect(fontJson.glyphs[1].exported).toBe(true);
+
+            // Redoing from glyph A (canvas surface) must NOT redo B's glyph properties.
+            expect(engine.redo('A', 'm1', null, 'canvas')).toBeNull();
+            expect(fontJson.glyphs[1].exported).toBe(true);
+            expect(fontJson.glyphs[1].production_name).toBeUndefined();
+
+            // Redoing from glyph B MUST redo B's glyph properties.
+            expect(engine.redo('B', 'm1', null, 'canvas')).not.toBeNull();
+            expect(fontJson.glyphs[1].exported).toBe(false);
+            expect(engine.redo('B', 'm1', null, 'canvas')).not.toBeNull();
+            expect(fontJson.glyphs[1].production_name).toBe('B.prod');
+        } finally {
+            editorView.remove();
+            engine.destroy();
+        }
+    });
 });
