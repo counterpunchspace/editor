@@ -954,10 +954,11 @@ self.onmessage = async (event) => {
                     needsPrimeClosure &&
                     _usePreviewDrawingOverlay &&
                     isOutlineIncrementalCompile &&
+                    cachedBaseSubsetKey === effectiveSubsetKey &&
+                    cachedClosureGlyphCount !== null &&
                     adopt_preview_layout_closure_from_last()
                 ) {
-                    cachedPreviewBaseSubsetKey =
-                        cachedBaseSubsetKey ?? effectiveSubsetKey;
+                    cachedPreviewBaseSubsetKey = cachedBaseSubsetKey;
                     cachedPreviewClosureGlyphCount = cachedClosureGlyphCount;
                     needsPrimeClosure = false;
                     timelineMark(
@@ -1645,10 +1646,14 @@ self.onmessage = async (event) => {
                 const seededGlyphIds: string[] = [];
                 let hasNonGlyphShard = false;
                 for (const document of documents) {
-                    const bytes =
+                    const raw =
                         document.state instanceof Uint8Array
                             ? document.state
                             : new Uint8Array(document.state);
+                    const bytes =
+                        document.documentId === 'font-core'
+                            ? ensureCoreUpdateHasGlyphsMap(raw)
+                            : raw;
                     seed_ydoc_document(document.documentId, bytes);
                     if (
                         typeof document.documentId === 'string' &&

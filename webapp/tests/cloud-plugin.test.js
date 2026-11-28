@@ -5259,4 +5259,71 @@ describe('CloudPlugin Phase B hardening', () => {
         expect(synced.glyphCatalog['id-b'].deleted).not.toBe(true);
         expect(synced.glyphCatalog['id-b'].codepoints).toEqual([66, 98]);
     });
+
+    test('add then delete of the same glyph in one deferred batch keeps it tombstoned', () => {
+        const {
+            applyCloudOwnedData
+        } = require('../js/filesystem-plugins/cloud-glyph-catalog');
+        const fontJson = {
+            glyphs: [{ id: 'id-a', name: 'A', codepoints: [65] }]
+        };
+        applyCloudOwnedData(fontJson);
+
+        const syncCloudOwnedProjection = jest.fn();
+        window.patchSyncEngine = {
+            syncCloudOwnedProjection,
+            deferCatalogProjection: true,
+            noteDeferredCatalogOwner: jest.fn()
+        };
+        const plugin = new CloudPlugin();
+        plugin._currentFontJson = () => fontJson;
+        plugin._refreshAssetLimitsAfterCatalogChange = jest.fn();
+
+        // 1. Add glyph B while deferred.
+        const addedB = { id: 'id-b', name: 'B', codepoints: [66] };
+        plugin._enqueueCatalogProjection({
+            catalogDirty: true,
+            deletedGlyphIds: [],
+            catalogGlyphs: ['B'],
+            addedGlyphIds: { B: 'id-b' },
+            addedGlyphRecords: { 'id-b': addedB },
+            depsGlyphs: new Set()
+        });
+        // 2. Delete glyph B in the same deferred batch.
+        plugin._enqueueCatalogProjection({
+            catalogDirty: true,
+            deletedGlyphIds: ['id-b'],
+            catalogGlyphs: ['B'],
+            addedGlyphIds: {},
+            addedGlyphRecords: {},
+            depsGlyphs: new Set()
+        });
+
+        window.patchSyncEngine.deferCatalogProjection = false;
+        plugin.flushDeferredCatalogProjection();
+
+        expect(syncCloudOwnedProjection).toHaveBeenCalledTimes(1);
+        const synced = syncCloudOwnedProjection.mock.calls[0][0];
+        expect(synced.glyphCatalog['id-b']?.deleted).not.toBe(false);
+    });
+
+    test('_liveGlyphCount returns full live catalog count in sparse sessions', () => {
+        const fontJson = {
+            glyphs: [{ id: 'g1', name: 'A' }],
+            glyphCatalog: {
+                g1: { glyphId: 'g1', name: 'A', deleted: false },
+                g2: { glyphId: 'g2', name: 'B', deleted: false },
+                g3: { glyphId: 'g3', name: 'C', deleted: true }
+            }
+        };
+        window.currentFontModel = { glyphs: [{ name: 'A' }] };
+        window.patchSyncEngine = {
+            hasSparseWorkingSet: () => true,
+            refreshOwnedCatalogFromYDoc: jest.fn()
+        };
+        const plugin = new CloudPlugin();
+        plugin._currentFontJson = () => fontJson;
+
+        expect(plugin._liveGlyphCount()).toBe(2);
+    });
 });

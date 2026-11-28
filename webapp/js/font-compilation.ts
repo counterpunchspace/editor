@@ -614,6 +614,7 @@ export class FontCompilation {
     pendingStoreFontJsonPayload: string | null;
     lastEditingSubsetKey: string | null;
     workerCacheDocumentReady: boolean;
+    private inFlightDocumentMutationCount: number;
     /**
      * The worker holds the bridge's documents (it was seeded from them), so
      * the bridge's Yjs updates apply on top. Unlike `workerCacheDocumentReady`
@@ -648,6 +649,7 @@ export class FontCompilation {
         this.pendingStoreFontJsonPayload = null;
         this.lastEditingSubsetKey = null;
         this.workerCacheDocumentReady = false;
+        this.inFlightDocumentMutationCount = 0;
         this.workerDocumentsSeeded = false;
         this.pendingWorkerDocumentSync = Promise.resolve();
         this.pendingWorkerDocumentSyncCount = 0;
@@ -915,7 +917,6 @@ export class FontCompilation {
                     `Failed to seed worker Yjs document: ${seedResult.error}`
                 );
             }
-            this.workerCacheDocumentReady = true;
         })();
         this.trackWorkerDocumentSync(seedWork);
         await seedWork;
@@ -968,7 +969,6 @@ export class FontCompilation {
                 `Failed to replace worker Yjs documents: ${result.error}`
             );
         }
-        this.workerCacheDocumentReady = true;
     }
 
     /**
@@ -1676,16 +1676,17 @@ export class FontCompilation {
             }
         }
 
-        if (
+        const isDocumentMutation =
             messageType === 'storeFontJson' ||
             messageType === 'seedYdoc' ||
             messageType === 'replaceYdocDocuments' ||
-            messageType === 'applyYjsUpdate'
-        ) {
+            messageType === 'applyYjsUpdate';
+        if (isDocumentMutation) {
             // These messages mutate the Rust worker's document/cache state and
             // may clear the primed layout closure. Close the ready gate before
             // posting so any compile requested in the same turn waits for the
             // tracked document sync instead of racing stale JS readiness.
+            this.inFlightDocumentMutationCount += 1;
             this.workerCacheDocumentReady = false;
         }
 
@@ -1717,13 +1718,14 @@ export class FontCompilation {
                     this.noteWorkerDocumentsLoaded(messageType, data);
                     this.lastStoredFontJson = null;
                 }
-                if (
-                    messageType === 'storeFontJson' ||
-                    messageType === 'seedYdoc' ||
-                    messageType === 'replaceYdocDocuments' ||
-                    messageType === 'applyYjsUpdate'
-                ) {
-                    this.workerCacheDocumentReady = true;
+                if (isDocumentMutation) {
+                    this.inFlightDocumentMutationCount = Math.max(
+                        0,
+                        this.inFlightDocumentMutationCount - 1
+                    );
+                    if (this.inFlightDocumentMutationCount === 0) {
+                        this.workerCacheDocumentReady = true;
+                    }
                 } else if (messageType === 'clearCache') {
                     this.workerCacheDocumentReady = false;
                     this.lastStoredFontJson = null;
@@ -1732,6 +1734,13 @@ export class FontCompilation {
             };
 
             const wrappedReject = (reason?: any) => {
+                if (isDocumentMutation) {
+                    this.inFlightDocumentMutationCount = Math.max(
+                        0,
+                        this.inFlightDocumentMutationCount - 1
+                    );
+                    this.workerCacheDocumentReady = false;
+                }
                 if (messageType === 'storeFontJson') {
                     this.pendingStoreFontJsonPromise = null;
                     this.pendingStoreFontJsonPayload = null;
@@ -1816,6 +1825,13 @@ export class FontCompilation {
                 }
             } catch (error) {
                 this.pendingCompilations.delete(id);
+                if (isDocumentMutation) {
+                    this.inFlightDocumentMutationCount = Math.max(
+                        0,
+                        this.inFlightDocumentMutationCount - 1
+                    );
+                    this.workerCacheDocumentReady = false;
+                }
                 timelineMark(
                     `fontCompilation.workerMessage.${messageType}.failed`,
                     {
@@ -1829,11 +1845,7 @@ export class FontCompilation {
             }
         });
 
-        if (
-            messageType === 'storeFontJson' ||
-            messageType === 'seedYdoc' ||
-            messageType === 'applyYjsUpdate'
-        ) {
+        if (isDocumentMutation) {
             this.trackWorkerDocumentSync(requestPromise);
         }
 

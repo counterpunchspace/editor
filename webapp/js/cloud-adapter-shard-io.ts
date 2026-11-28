@@ -317,15 +317,6 @@ export const cloudAdapterShardIoMethods = {
         });
         return { coreCheckpointLogId, attestations };
     },
-    _isTransientPackHydrateError(error: unknown): boolean {
-        if (error instanceof Error && error.name === 'AbortError') {
-            return true;
-        }
-        const message = error instanceof Error ? error.message : String(error);
-        return /503|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|incomplete|aborted|shard pack hydrate failed: 5\d\d/i.test(
-            message
-        );
-    },
     async _seedPack(
         token: string,
         roomUrl: string,
@@ -342,8 +333,9 @@ export const cloudAdapterShardIoMethods = {
         const bytesById = new Map(
             shards.map((shard) => [shard.documentId, shard.bytes.byteLength])
         );
-        const completedBefore = cursor.completed;
-        const bytesBefore = cursor.bytesCompleted;
+        // Track only this pack's own landed shard ids so retries never clobber
+        // concurrent packs' increments on the shared `cursor`.
+        const countedShards = new Set<string>();
         const idempotencyKey =
             globalThis.crypto?.randomUUID?.() ||
             `seed-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -355,21 +347,6 @@ export const cloudAdapterShardIoMethods = {
         }> = [];
         for (let attempt = 0; attempt < 4; attempt += 1) {
             throwIfAborted(options?.signal);
-            cursor.completed =
-                completedBefore +
-                allRows.filter((row) => row.attestation).length;
-            cursor.bytesCompleted =
-                bytesBefore +
-                allRows.reduce(
-                    (sum, row) =>
-                        sum +
-                        (row.attestation
-                            ? bytesById.get(row.attestation.shardId) ||
-                              row.attestation.checkpointByteLength ||
-                              0
-                            : 0),
-                    0
-                );
             try {
                 this._noteTransferActivity('sending');
                 const remainingFrames: Uint8Array[] = [];
@@ -473,14 +450,23 @@ export const cloudAdapterShardIoMethods = {
                                         await options?.onShardLanded?.(
                                             row.attestation
                                         );
-                                        cursor.completed += 1;
-                                        cursor.bytesCompleted +=
-                                            bytesById.get(
+                                        if (
+                                            !countedShards.has(
                                                 row.attestation.shardId
-                                            ) ||
-                                            row.attestation
-                                                .checkpointByteLength ||
-                                            0;
+                                            )
+                                        ) {
+                                            countedShards.add(
+                                                row.attestation.shardId
+                                            );
+                                            cursor.completed += 1;
+                                            cursor.bytesCompleted +=
+                                                bytesById.get(
+                                                    row.attestation.shardId
+                                                ) ||
+                                                row.attestation
+                                                    .checkpointByteLength ||
+                                                0;
+                                        }
                                         await options?.onProgress?.({
                                             ...cursor,
                                             shardId: row.attestation.shardId

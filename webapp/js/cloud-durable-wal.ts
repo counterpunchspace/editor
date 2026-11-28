@@ -186,6 +186,8 @@ export class CloudDurableWal {
     private _loaded = false;
     /** Keys of rows held only in memory because IndexedDB refused them. */
     private _unpersisted = new Set<string>();
+    /** Keys already acknowledged by the room whose IndexedDB delete failed. */
+    private _pendingDeletes = new Set<string>();
     /**
      * Rows an edit hold in this page staged. The hold sends them merged
      * under the same id, so a resend must not send them early: the room
@@ -653,6 +655,13 @@ export class CloudDurableWal {
     async recover(): Promise<boolean> {
         let writtenKeys: string[] = [];
         try {
+            if (this._pendingDeletes.size) {
+                const toDelete = [...this._pendingDeletes];
+                await this._deleteKeysWithRetry(toDelete);
+                for (const key of toDelete) {
+                    this._pendingDeletes.delete(key);
+                }
+            }
             const rows = this._unpersistedRows();
             if (rows.length) {
                 await this._putRowsWithRetry(rows);
@@ -749,31 +758,61 @@ export class CloudDurableWal {
         }
     }
 
+    private async _deleteKeys(keys: string[]): Promise<void> {
+        const db = await this._ensureDb();
+        await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(STORE, 'readwrite');
+            const store = tx.objectStore(STORE);
+            for (const key of keys) {
+                store.delete(key);
+            }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+        });
+    }
+
+    private async _deleteKeysWithRetry(keys: string[]): Promise<void> {
+        for (let attempt = 1; ; attempt += 1) {
+            try {
+                await this._deleteKeys(keys);
+                return;
+            } catch (error) {
+                this._resetDb();
+                if (attempt >= 2) {
+                    throw error;
+                }
+            }
+        }
+    }
+
     async acknowledge(record: CloudWalRecord): Promise<void> {
         const key = recordKey(record);
         const wasUnpersistedOnly = this._unpersisted.has(key);
         this._rememberAcknowledged(key);
         this._heldStaged.delete(key);
-        try {
-            const db = await this._ensureDb();
-            await new Promise<void>((resolve, reject) => {
-                const tx = db.transaction(STORE, 'readwrite');
-                tx.objectStore(STORE).delete(key);
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-            });
-        } catch (error) {
-            this._db = null;
-            this._openPromise = null;
-            if (!wasUnpersistedOnly) {
-                console.warn('CloudDurableWal: acknowledge failed', error);
-                throw error;
+        let deleteError: unknown = null;
+        if (!wasUnpersistedOnly) {
+            try {
+                await this._deleteKeysWithRetry([key]);
+                this._pendingDeletes.delete(key);
+            } catch (error) {
+                deleteError = error;
+                this._pendingDeletes.add(key);
+                this._scheduleRecovery();
             }
         }
+        // The room already durably acknowledged this row: retire it from
+        // in-memory state immediately so pendingSyncCount and dependsOn never
+        // deadlock on a transient IndexedDB failure.
         this._records.delete(key);
         this._unpersisted.delete(key);
         this._announceDropped([key]);
         this._emitChange();
+        if (deleteError) {
+            console.warn('CloudDurableWal: acknowledge failed', deleteError);
+            throw deleteError;
+        }
     }
 
     async acknowledgeMany(
@@ -787,45 +826,25 @@ export class CloudDurableWal {
         const keys = clientTransactionIds.map((clientTransactionId) =>
             recordKey({ assetId, documentId, clientTransactionId })
         );
-        const allUnpersistedOnly = keys.every((key) =>
-            this._unpersisted.has(key)
-        );
+        const persistedKeys = keys.filter((key) => !this._unpersisted.has(key));
         for (const key of keys) {
             this._rememberAcknowledged(key);
             this._heldStaged.delete(key);
         }
-        try {
-            const db = await this._ensureDb();
-            await new Promise<void>((resolve, reject) => {
-                const tx = db.transaction(STORE, 'readwrite');
-                const store = tx.objectStore(STORE);
-                for (const key of keys) {
-                    store.delete(key);
+        let deleteError: unknown = null;
+        if (persistedKeys.length) {
+            try {
+                await this._deleteKeysWithRetry(persistedKeys);
+                for (const key of persistedKeys) {
+                    this._pendingDeletes.delete(key);
                 }
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-            });
-        } catch (error) {
-            this._db = null;
-            this._openPromise = null;
-            // Drop any in-memory-only rows so they are never persisted by
-            // `recover()` after durable room acknowledgement.
-            let droppedAny = false;
-            for (const key of keys) {
-                if (this._unpersisted.has(key)) {
-                    this._records.delete(key);
-                    this._unpersisted.delete(key);
-                    droppedAny = true;
+            } catch (error) {
+                deleteError = error;
+                for (const key of persistedKeys) {
+                    this._pendingDeletes.add(key);
                 }
+                this._scheduleRecovery();
             }
-            if (droppedAny) {
-                this._emitChange();
-            }
-            if (!allUnpersistedOnly) {
-                throw error;
-            }
-            this._announceDropped(keys);
-            return;
         }
         for (const key of keys) {
             this._records.delete(key);
@@ -833,6 +852,9 @@ export class CloudDurableWal {
         }
         this._announceDropped(keys);
         this._emitChange();
+        if (deleteError) {
+            throw deleteError;
+        }
     }
 
     close(): void {

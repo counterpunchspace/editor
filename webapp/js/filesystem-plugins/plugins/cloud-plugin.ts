@@ -2313,6 +2313,18 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _liveGlyphCount(): number {
+        const bridge = window.patchSyncEngine;
+        if (bridge?.hasSparseWorkingSet?.()) {
+            bridge.refreshOwnedCatalogFromYDoc?.();
+            const owned = catalogFromCoreJson(
+                this._currentFontJson() ||
+                    getCloudFontJsonFromBridge(bridge) ||
+                    {}
+            );
+            if (owned) {
+                return liveCatalogGlyphIds(owned.glyphCatalog).length;
+            }
+        }
         const model = window.currentFontModel;
         if (model && Array.isArray(model.glyphs)) {
             return model.glyphs.length;
@@ -2652,6 +2664,13 @@ export class CloudPlugin extends FilesystemPlugin {
         );
         try {
             return await hydrate;
+        } catch (error) {
+            // Drop any remaining queued entries that shared this failed batch
+            // so they do not silently run on a later unrelated hydration call.
+            if (this._overviewHydrateInFlight === hydrate) {
+                this._overviewHydrateQueued = [];
+            }
+            throw error;
         } finally {
             if (this._overviewHydrateInFlight === hydrate) {
                 this._overviewHydrateInFlight = null;
@@ -2803,6 +2822,8 @@ export class CloudPlugin extends FilesystemPlugin {
                             );
                         }
                     },
+                    isDeletedGlyphDocument: (documentId) =>
+                        bridge.isDeletedGlyphDocument?.(documentId) === true,
                     depsMap: () => bridge.depsDoc.getMap('deps'),
                     isCurrent,
                     glyphRevision: (glyphId) => {
@@ -3144,6 +3165,26 @@ export class CloudPlugin extends FilesystemPlugin {
         if (this._pendingCatalogProjection) {
             const pending = this._pendingCatalogProjection;
             pending.catalogDirty = pending.catalogDirty || update.catalogDirty;
+            const newlyDeleted = new Set(update.deletedGlyphIds);
+            const newlyAddedIds = new Set(Object.values(update.addedGlyphIds));
+            // Latest operation wins per glyphId: deleting a glyph added earlier
+            // in the same deferred batch must not resurrect it via fallback, and
+            // re-adding/undoing a delete must clear its pending tombstone.
+            if (newlyDeleted.size) {
+                for (const [name, id] of Object.entries(
+                    pending.addedGlyphIds
+                )) {
+                    if (newlyDeleted.has(id)) {
+                        delete pending.addedGlyphIds[name];
+                        delete pending.addedGlyphRecords[id];
+                    }
+                }
+            }
+            if (newlyAddedIds.size) {
+                pending.deletedGlyphIds = pending.deletedGlyphIds.filter(
+                    (id) => !newlyAddedIds.has(id)
+                );
+            }
             pending.deletedGlyphIds = [
                 ...new Set([
                     ...pending.deletedGlyphIds,
@@ -3190,8 +3231,12 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _flushCatalogProjection(): void {
-        const fontJson = this._currentFontJson();
-        while (this._pendingCatalogProjection && fontJson) {
+        while (this._pendingCatalogProjection) {
+            const fontJson = this._currentFontJson();
+            if (!fontJson) {
+                this._pendingCatalogProjection = null;
+                break;
+            }
             const pending = this._pendingCatalogProjection;
             this._pendingCatalogProjection = null;
             this._isSyncingCatalog = true;
@@ -3662,16 +3707,17 @@ export class CloudPlugin extends FilesystemPlugin {
             return null;
         }
         const bridge = window.patchSyncEngine;
+        bridge?.refreshOwnedCatalogFromYDoc?.();
+        const owned = catalogFromCoreJson(
+            this._currentFontJson() ||
+                (bridge ? getCloudFontJsonFromBridge(bridge) : null) ||
+                {}
+        );
+        if (owned) {
+            return new Set(liveCatalogGlyphIds(owned.glyphCatalog));
+        }
         if (bridge?.hasSparseWorkingSet?.()) {
-            bridge.refreshOwnedCatalogFromYDoc?.();
-            const owned = catalogFromCoreJson(
-                this._currentFontJson() ||
-                    getCloudFontJsonFromBridge(bridge) ||
-                    {}
-            );
-            return owned
-                ? new Set(liveCatalogGlyphIds(owned.glyphCatalog))
-                : null;
+            return null;
         }
         const ids = listGlyphRecords(this._currentFontJson() || {}).map(
             (glyph) => (typeof glyph.id === 'string' ? glyph.id : '')
@@ -3830,6 +3876,14 @@ export class CloudPlugin extends FilesystemPlugin {
         this._assetLimits = null;
         this._stopTrackingActiveAssetSize();
         this._stopEditingSubsetSync();
+        this._roomLayoutUnsubscribe?.();
+        this._roomLayoutUnsubscribe = null;
+        if (this._retiredRoomsTimer) {
+            clearTimeout(this._retiredRoomsTimer);
+            this._retiredRoomsTimer = null;
+        }
+        this._writeClosureHydrations.clear();
+        this._writeClosureAttemptAt.clear();
         const pending =
             this._liveSession?.pendingSyncCount ??
             (this._activeAssetId

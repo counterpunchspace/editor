@@ -150,6 +150,8 @@ export type SparseHydrationSession = {
     glyphRevision: (glyphId: string) => unknown;
     /** False after the active asset or bridge has been replaced. */
     isCurrent?: () => boolean;
+    /** True when the glyph's catalog entry became a tombstone mid-hydrate. */
+    isDeletedGlyphDocument?: (documentId: string) => boolean;
     /** In-memory working-set remember. Must not write font-deps. */
     persistWorkingIds?: (workingIds: string[]) => void;
     afterFetchedGlyphs?: (glyphIds: string[]) => void;
@@ -314,7 +316,9 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
         }
         if (options.requireFetchedGlyphs) {
             const missingPublished = documentIds.filter(
-                (documentId) => !fetched.get(documentId)?.byteLength
+                (documentId) =>
+                    !fetched.get(documentId)?.byteLength &&
+                    session.isDeletedGlyphDocument?.(documentId) !== true
             );
             if (missingPublished.length) {
                 throw new Error(
@@ -323,7 +327,19 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
             }
         }
         const appliedThisPass: string[] = [];
-        for (const [documentId, bytes] of fetched) {
+        const skippedDeletedThisPass: string[] = [];
+        for (const documentId of documentIds) {
+            if (session.isDeletedGlyphDocument?.(documentId) === true) {
+                const glyphId = documentId.slice('glyph:'.length);
+                loadedIds.add(glyphId);
+                skippedDeletedThisPass.push(glyphId);
+                const bytes = fetched.get(documentId);
+                if (bytes?.byteLength) {
+                    session.applyGlyphUpdate(documentId, bytes);
+                }
+                continue;
+            }
+            const bytes = fetched.get(documentId);
             if (!bytes?.byteLength) {
                 continue;
             }
@@ -333,7 +349,7 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
             loadedIds.add(glyphId);
             appliedThisPass.push(glyphId);
         }
-        if (!appliedThisPass.length) {
+        if (!appliedThisPass.length && !skippedDeletedThisPass.length) {
             throw new Error(
                 `Sparse glyph hydration made no progress: ${documentIds.join(', ')}`
             );
@@ -351,19 +367,30 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
         throw new Error('Sparse hydration session changed');
     }
 
+    const filterLive = (ids: string[]) =>
+        ids.filter(
+            (id) =>
+                session.isDeletedGlyphDocument?.(glyphDocumentId(id)) !== true
+        );
+    const liveWorkingIds = filterLive(plan.workingIds);
+    const liveHiddenIds = filterLive(plan.hiddenIds);
+
     if (appliedIds.length) {
         session.afterFetchedGlyphs?.(appliedIds);
     }
-    session.persistWorkingIds?.(plan.workingIds);
+    session.persistWorkingIds?.(liveWorkingIds);
 
     return {
-        loadedIds: [...loadedIds],
+        loadedIds: filterLive([...loadedIds]),
         workingIds: previewOnly
-            ? [...new Set([...requiredIds, ...previousWorkingIds])].filter(
-                  (id) => liveCatalogIds.includes(id) || catalogIds.includes(id)
+            ? filterLive(
+                  [...new Set([...requiredIds, ...previousWorkingIds])].filter(
+                      (id) =>
+                          liveCatalogIds.includes(id) || catalogIds.includes(id)
+                  )
               )
-            : plan.workingIds,
-        hiddenIds: previewOnly ? [] : plan.hiddenIds,
+            : liveWorkingIds,
+        hiddenIds: previewOnly ? [] : liveHiddenIds,
         fetchPasses,
         glyphBytes,
         previewOnly

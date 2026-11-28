@@ -1071,20 +1071,27 @@ type NonGlyphChangeHint =
     | `top-level:${string}`;
 
 function pathTouchesStationKerning(path: string): boolean {
-    return /(^|\.)masters\.[^.]+\.kerning(_rtl)?(\.|$)/.test(path);
+    const segments = getPathSegments(path);
+    for (let i = 0; i + 2 < segments.length; i += 1) {
+        if (
+            segments[i] === 'masters' &&
+            (segments[i + 2] === 'kerning' || segments[i + 2] === 'kerning_rtl')
+        ) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function pathTouchesRtlKerningFormatSpecific(path: string): boolean {
-    if (
-        path === 'format_specific.com.schriftgestalt.Glyphs.kerningRTL' ||
-        path.startsWith('format_specific.com.schriftgestalt.Glyphs.kerningRTL.')
-    ) {
-        return true;
+    const segments = getPathSegments(path);
+    if (segments[0] !== 'format_specific' || segments.length < 2) {
+        return false;
     }
-    const key = getPathSegments(path)[1] || '';
+    const rest = segments.slice(1).join('.');
     return (
-        key === 'com.schriftgestalt.Glyphs.kerningRTL' ||
-        key.startsWith('com.schriftgestalt.Glyphs.kerningRTL.')
+        rest === 'com.schriftgestalt.Glyphs.kerningRTL' ||
+        rest.startsWith('com.schriftgestalt.Glyphs.kerningRTL.')
     );
 }
 
@@ -1195,13 +1202,17 @@ function collectNonGlyphChangeHints(
 }
 
 function isSidebearingKeyMetadataPath(path: string): boolean {
+    const segments = getPathSegments(path);
+    const fsIndex = segments.indexOf('format_specific');
+    if (fsIndex < 0 || fsIndex + 1 >= segments.length) {
+        return false;
+    }
+    const key = segments.slice(fsIndex + 1).join('.');
     return (
-        path.endsWith('.format_specific.metric_left') ||
-        path.endsWith('.format_specific.metric_right') ||
-        path.endsWith(
-            '.format_specific.com.schriftgestalt.Glyphs.metricLeft'
-        ) ||
-        path.endsWith('.format_specific.com.schriftgestalt.Glyphs.metricRight')
+        key === 'metric_left' ||
+        key === 'metric_right' ||
+        key === 'com.schriftgestalt.Glyphs.metricLeft' ||
+        key === 'com.schriftgestalt.Glyphs.metricRight'
     );
 }
 

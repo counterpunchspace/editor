@@ -1092,7 +1092,7 @@ describe('CloudAdapter outbound updates', () => {
         );
 
         expect(adapter._canSkipBootstrapOnReconnect).toBe(false);
-        expect(adapter._checkpointLogId).toBe(50);
+        expect(adapter._checkpointLogId).toBeNull();
         expect(adapter._appliedLogId).toBeNull();
     });
 
@@ -3566,7 +3566,11 @@ describe('CloudAdapter durability failures', () => {
         adapter._status = 'connected';
         adapter._hasSynced = true;
         const originalFetch = global.fetch;
-        global.fetch = jest.fn().mockRejectedValue(new Error('no checkpoint'));
+        global.fetch = jest.fn().mockResolvedValue({
+            ok: false,
+            status: 404,
+            headers: new Headers()
+        });
 
         try {
             adapter._subscribeBrowserNetworkEvents();
@@ -6951,5 +6955,105 @@ describe('deltas for a document this window has not loaded', () => {
         adapter._flushPendingInboundUpdates();
         expect(applied).toEqual([6]);
         expect(adapter._appliedLogId).toBe(6);
+    });
+});
+
+describe('CloudAdapter reconnect & rebind hardening', () => {
+    it('does not open WebSocket with stale checkpointLogId when R2 bootstrap fails after rebaseline-required', async () => {
+        const adapter = new CloudAdapter({ assetId: 'asset-123' });
+        const openWebSocket = jest
+            .spyOn(adapter, '_openWebSocket')
+            .mockResolvedValue();
+        const scheduleReconnect = jest
+            .spyOn(adapter, '_scheduleReconnect')
+            .mockImplementation(() => {});
+        adapter._bridge = {
+            onLocalUpdate: jest.fn(),
+            offLocalUpdate: jest.fn()
+        };
+        adapter._directConnection = {
+            token: 'room-token',
+            roomUrl: 'wss://rooms.example.com/room/asset-123'
+        };
+        adapter._ws = { readyState: 1, close: jest.fn() };
+        adapter._canSkipBootstrapOnReconnect = true;
+        adapter._checkpointLogId = 40;
+        adapter._appliedLogId = 44;
+
+        adapter._handleMessage(
+            JSON.stringify({
+                type: 'rebaseline-required',
+                currentCheckpointLogId: 50
+            })
+        );
+        expect(adapter._checkpointLogId).toBeNull();
+        expect(adapter._appliedLogId).toBeNull();
+
+        const originalFetch = global.fetch;
+        global.fetch = jest.fn().mockResolvedValue({
+            ok: false,
+            status: 503,
+            headers: new Headers()
+        });
+        try {
+            await adapter._reconnectDirectConnection();
+            expect(openWebSocket).not.toHaveBeenCalled();
+            expect(scheduleReconnect).toHaveBeenCalledTimes(1);
+            expect(adapter._checkpointLogId).toBeNull();
+        } finally {
+            global.fetch = originalFetch;
+            openWebSocket.mockRestore();
+            scheduleReconnect.mockRestore();
+            adapter.disconnect();
+        }
+    });
+
+    it('stops pending reconnects when _failDocument runs without an open socket', () => {
+        const adapter = new CloudAdapter({ assetId: 'asset-123' });
+        adapter._bridge = { markDocumentBroken: jest.fn() };
+        adapter._ws = null;
+        adapter._reconnectTimer = setTimeout(() => {}, 60_000);
+
+        adapter._failDocument(new Error('gap'), 'unsent-row-gap');
+
+        expect(adapter._reconnectForbidden).toBe(true);
+        expect(adapter._reconnectTimer).toBeNull();
+        adapter.disconnect();
+    });
+
+    it('honors __skipCloudBridgeRebindMerge across multiple shard adapters', async () => {
+        const oldBridge = {
+            encodeDocumentState: jest.fn(() => new Uint8Array([1, 2, 3]))
+        };
+        const newBridge = {
+            applyYDocUpdateSilent: jest.fn(),
+            onLocalUpdate: jest.fn(),
+            offLocalUpdate: jest.fn()
+        };
+        const a1 = new CloudAdapter({
+            assetId: 'asset-1',
+            documentId: 'font-core'
+        });
+        const a2 = new CloudAdapter({
+            assetId: 'asset-1',
+            documentId: 'font-deps'
+        });
+        a1._bridge = oldBridge;
+        a2._bridge = oldBridge;
+        const prevBridge = window.patchSyncEngine;
+        window.patchSyncEngine = newBridge;
+        window.__skipCloudBridgeRebindMerge = true;
+        try {
+            expect(a1.rebindToCurrentBridge()).toBe(true);
+            expect(a2.rebindToCurrentBridge()).toBe(true);
+            expect(newBridge.applyYDocUpdateSilent).not.toHaveBeenCalled();
+            await Promise.resolve();
+            expect(window.__skipCloudBridgeRebindMerge).toBeUndefined();
+        } finally {
+            window.patchSyncEngine = prevBridge;
+            delete window.__skipCloudBridgeRebindMerge;
+            a1.disconnect();
+            a2.disconnect();
+        }
     });
 });

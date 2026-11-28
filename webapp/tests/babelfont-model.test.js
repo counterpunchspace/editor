@@ -8252,4 +8252,36 @@ describe('automatic composite recomposition on removeShape and component.referen
         expect(pDrawing.width).toBe(168);
         expect(pDrawing.rsb).toBe(48);
     });
+
+    test('setting rsb/lsb on an empty drawing with undefined shapes mutates data.width directly (P0 #4)', () => {
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'M1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'space',
+                    codepoints: [32],
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 250
+                            // shapes intentionally omitted (Rust skip_serializing_if)
+                        }
+                    ]
+                }
+            ]
+        });
+        const drawing = font.findGlyph('space').findDrawingById('M1');
+        expect(drawing.data.shapes).toBeUndefined();
+
+        drawing.rsb = 320;
+        expect(drawing.width).toBe(570);
+        expect(drawing.data.width).toBe(570);
+
+        drawing.lsb = 100;
+        expect(drawing.data.width).toBe(drawing.width);
+    });
 });

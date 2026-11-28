@@ -4209,14 +4209,16 @@ export class PatchSyncEngine {
                   describedBefore
               )
             : null;
-        if (touchedGlyphName) {
-            // Guard exactly what changed; the whole glyph only when the
-            // change could not be described.
+        if (described?.length) {
+            // Guard exactly what changed (glyph, core, or layout rooms).
             this._noteCollaboratorTouches(
-                described
-                    ? described.map(collaboratorTouchPathForEntry)
-                    : [joinPathWithGlyphSeparator(['glyphs', touchedGlyphName])]
+                described.map(collaboratorTouchPathForEntry)
             );
+        } else if (touchedGlyphName) {
+            // Whole-glyph fallback only when the change could not be described.
+            this._noteCollaboratorTouches([
+                joinPathWithGlyphSeparator(['glyphs', touchedGlyphName])
+            ]);
         }
         if (
             expectedRevision &&
@@ -7561,9 +7563,37 @@ export class PatchSyncEngine {
         }
     }
 
+    /** Drop cached component & metrics-key dependency graphs on the active Font model. */
+    private _invalidateFontModelCaches(): void {
+        const globalObj = globalThis as {
+            fontManager?: {
+                currentFont?: {
+                    fontModel?: {
+                        invalidateReverseComponentIndex?: () => void;
+                    };
+                };
+            };
+            currentFontModel?: {
+                invalidateReverseComponentIndex?: () => void;
+            };
+        };
+        const fontModel =
+            globalObj.fontManager?.currentFont?.fontModel ??
+            globalObj.currentFontModel;
+        fontModel?.invalidateReverseComponentIndex?.();
+    }
+
     /** Hand a finished scope's glyphs to its parent, or report them. */
     private _closeGlyphModelRebuildScope(scope: GlyphModelRebuildScope): void {
-        if (scope.silent || (!scope.all && !scope.glyphs.size)) {
+        if (scope.silent) {
+            if (this._glyphModelRebuildScopes.length === 0) {
+                // Silent scopes (sparse hydration, read-back) still mutate
+                // `_fontJson` in place and must invalidate derived model caches.
+                this._invalidateFontModelCaches();
+            }
+            return;
+        }
+        if (!scope.all && !scope.glyphs.size) {
             return;
         }
         const parent =
@@ -10119,7 +10149,7 @@ export class PatchSyncEngine {
 
             const yGlyphJson = this._readNormalizedGlyphSnapshotFromYDoc(
                 glyphName,
-                glyphJson
+                { existingGlyph: glyphJson }
             );
             if (!yGlyphJson) {
                 continue;
@@ -10579,19 +10609,33 @@ export class PatchSyncEngine {
                 loggedEntryIndex,
                 dependentTargets
             );
-            const drawingSyncTargets = writtenTargets.length
-                ? writtenTargets
-                : this._historyReplayDrawingSyncTargets(
-                      historyItem,
-                      scope,
-                      workerReplayTargets
-                  );
+            const combinedReplayTargets = writtenTargets.length
+                ? normalizeWorkerReplayTargets([
+                      ...(workerReplayTargets ?? []),
+                      ...writtenTargets
+                  ])
+                : workerReplayTargets;
+            const drawingSyncTargets = this._historyReplayDrawingSyncTargets(
+                historyItem,
+                scope,
+                combinedReplayTargets
+            );
             if (drawingSyncTargets) {
                 this._syncJsonFromYDoc(drawingSyncTargets);
-            } else if (metadataEntries?.length) {
-                this._syncRemoteJsonFromYDoc(metadataEntries);
             } else {
-                this._syncRemoteJsonFromYDoc([entry]);
+                if (metadataEntries?.length) {
+                    this._syncRemoteJsonFromYDoc(metadataEntries);
+                } else {
+                    this._syncRemoteJsonFromYDoc([entry]);
+                }
+                if (dependentTargets.length) {
+                    const patchableDependents = dependentTargets.filter(
+                        (target) => this._canPatchDrawingFromYDoc(target)
+                    );
+                    if (patchableDependents.length) {
+                        this._syncJsonFromYDoc(patchableDependents);
+                    }
+                }
             }
 
             this._onAfterSync?.();
@@ -12449,27 +12493,35 @@ export class PatchSyncEngine {
             }
         );
 
+        const uniqueDocumentIds = [
+            ...new Set(
+                normalizedOperations.map((operation) =>
+                    this.documentIdForPath(operation.path)
+                )
+            )
+        ];
+        const packetsToApply =
+            packets.length > 0
+                ? packets
+                : [
+                      {
+                          documentId: uniqueDocumentIds[0],
+                          update
+                      }
+                  ];
+        for (const packet of packetsToApply) {
+            assertDocumentWritable(
+                this._requireDocForId(packet.documentId),
+                packet.documentId,
+                this._brokenScope
+            );
+        }
+
         this._appendChangeLogEntries(changeLogEntries);
         const localUpdateLogIndexBeforeCommit = this._lastLocalUpdateLogIndex;
 
         this._pushApplyKind(ApplyKind.ManualEmit);
         try {
-            const uniqueDocumentIds = [
-                ...new Set(
-                    normalizedOperations.map((operation) =>
-                        this.documentIdForPath(operation.path)
-                    )
-                )
-            ];
-            const packetsToApply =
-                packets.length > 0
-                    ? packets
-                    : [
-                          {
-                              documentId: uniqueDocumentIds[0],
-                              update
-                          }
-                      ];
             // The worker's bytes never go out themselves: applying them here
             // queues exactly what they changed in this window's documents,
             // and that is what is sent, with the revision stamp added below.
@@ -13616,150 +13668,6 @@ export class PatchSyncEngine {
         );
     }
 
-    private _shouldPersistCloudWalBeforeApply(
-        _cloudWalApplyToken?: string | null
-    ): boolean {
-        // Byte-less prepared WAL rows are gone; durability is one post-apply
-        // WAL row with update bytes.
-        return false;
-    }
-
-    private async _commitOperationsAfterCloudWal(
-        operations: TransactionBufferedOperation[],
-        label: string | null,
-        transactionId: number | null,
-        historyItemId?: string | null,
-        historyTarget?: TransactionHistoryTarget | null,
-        promptGroupId?: string | null,
-        historySummary?: string | null,
-        skipTransactionFinalizer = false
-    ): Promise<void> {
-        const documentIds = [
-            ...new Set(
-                operations.map((operation) =>
-                    this.documentIdForPath(
-                        this._toYDocPath(operation.applyPath ?? operation.path)
-                    )
-                )
-            )
-        ];
-        const walToken =
-            typeof crypto !== 'undefined' &&
-            typeof crypto.randomUUID === 'function'
-                ? crypto.randomUUID()
-                : `wal:${Date.now()}:${Math.random().toString(16).slice(2)}`;
-        const documentUpdates = documentIds.map((documentId) => {
-            const doc = this._docForId(documentId);
-            return {
-                documentId,
-                baseStateVectorBase64: doc
-                    ? bytesToBase64(Y.encodeStateVector(doc))
-                    : ''
-            };
-        });
-        const glyphIds = this._glyphIdsTouchedByOperations(operations);
-        // The prepared row is written before the commit has entries: its
-        // envelope names the transaction, the entries come with its packets.
-        const envelope: CollaborationMessageEnvelope = {
-            schemaVersion: 1 as const,
-            transactionId: walToken,
-            localSequence: this._nextCollaborationMessageSequence,
-            roomSequence: null,
-            baseRevision: null,
-            changes: [],
-            metadata: {
-                editType: 'font' as const,
-                changedGlyphNames: [],
-                changedLayerIds: [],
-                workerReplayTargets: [],
-                historyItemId: historyItemId || walToken,
-                historyAction: 'change' as const,
-                undoScope: 'font' as const
-            },
-            source: 'change-bridge',
-            label,
-            summary: historySummary || '',
-            windowId: this.windowId,
-            timestamp: Date.now()
-        };
-        envelope.transactionId = walToken;
-        const persistedPrepared =
-            (await window.cloudPlugin?.persistPreparedCloudTransaction?.({
-                transactionId: walToken,
-                documentId: documentIds[0] || FONT_CORE_DOCUMENT_ID,
-                operations: operations.map((operation) => ({
-                    op: operation.op,
-                    path: operation.path,
-                    oldValue: operation.oldValue,
-                    newValue: operation.newValue,
-                    applyPath: operation.applyPath,
-                    applyNewValue: operation.applyNewValue,
-                    applyOldValue: operation.applyOldValue,
-                    applyMode: operation.applyMode
-                })),
-                documentUpdates,
-                collaborationMessage: envelope,
-                revisionObligations: glyphIds.length
-                    ? [
-                          {
-                              kind: 'glyph-revision-publication' as const,
-                              glyphIds,
-                              published: false
-                          }
-                      ]
-                    : [],
-                state: 'prepared'
-            })) ??
-            (await window.cloudPlugin?.persistCloudMutationIntent?.(
-                documentIds,
-                new TextEncoder().encode(
-                    JSON.stringify({
-                        documentIds,
-                        operationCount: operations.length,
-                        paths: operations.map((operation) => operation.path),
-                        operations
-                    })
-                )
-            ));
-        this._lastCloudCommitDebug = {
-            documentIds,
-            operationCount: operations.length,
-            persisted: persistedPrepared
-        };
-        pushCollabIntegrityEvent('wal-before-apply', {
-            documentIds,
-            operationCount: operations.length,
-            persisted: persistedPrepared
-        });
-        if (persistedPrepared === false) {
-            console.warn(
-                'PatchSyncEngine: cloud write-ahead persist failed; local apply skipped'
-            );
-            return;
-        }
-        this._cloudWalApplyTokens.add(walToken);
-        try {
-            this._commitOperations(
-                operations,
-                label,
-                transactionId,
-                historyItemId,
-                historyTarget,
-                promptGroupId,
-                historySummary,
-                skipTransactionFinalizer,
-                walToken
-            );
-            await this._cloudEmitPersistChain;
-            this._lastCloudCommitDebug = {
-                ...this._lastCloudCommitDebug,
-                applied: true
-            };
-        } finally {
-            this._cloudWalApplyTokens.delete(walToken);
-        }
-    }
-
     private _normalizeBufferedOperation(
         operation: TransactionBufferedOperation
     ): TransactionBufferedOperation {
@@ -13952,32 +13860,6 @@ export class PatchSyncEngine {
             return null;
         }
 
-        if (this._shouldPersistCloudWalBeforeApply(cloudWalApplyToken)) {
-            this._cloudWalCommitChain = this._cloudWalCommitChain
-                .then(() =>
-                    this._commitOperationsAfterCloudWal(
-                        effectiveOperations,
-                        label,
-                        transactionId,
-                        historyItemId,
-                        historyTarget,
-                        promptGroupId,
-                        historySummary,
-                        skipTransactionFinalizer
-                    )
-                )
-                .then(
-                    () => undefined,
-                    (error) => {
-                        console.warn(
-                            'PatchSyncEngine: cloud WAL commit failed:',
-                            error
-                        );
-                    }
-                );
-            return null;
-        }
-
         const scopeInfo = this._deriveBufferedScope(effectiveOperations);
 
         const nextHistoryItemId =
@@ -14068,9 +13950,18 @@ export class PatchSyncEngine {
             }
         }
 
-        // A write into a glyph without a document throws here, before the
-        // change log records a commit no document received.
+        // A write into a glyph without a document or into a broken document
+        // throws here, before the change log records an uncommitted edit.
         this._ensureDocumentsForOperations(routedOperations);
+        const docsTouched =
+            this._documentIdsTouchedByOperations(routedOperations);
+        for (const documentId of docsTouched) {
+            assertDocumentWritable(
+                this._requireDocForId(documentId),
+                documentId,
+                this._brokenScope
+            );
+        }
         this._appendChangeLogEntries(changeLogEntries);
 
         const glyphNameRemaps = routedOperations.flatMap((operation) => {
@@ -14097,16 +13988,6 @@ export class PatchSyncEngine {
                 }
             ];
         });
-
-        const docsTouched =
-            this._documentIdsTouchedByOperations(routedOperations);
-        for (const documentId of docsTouched) {
-            assertDocumentWritable(
-                this._requireDocForId(documentId),
-                documentId,
-                this._brokenScope
-            );
-        }
 
         const revisionTokensForCommit = this._isApplyingRemote
             ? []
@@ -14386,16 +14267,30 @@ export class PatchSyncEngine {
     private _reduceToNetChangingOperations(
         operations: TransactionBufferedOperation[]
     ): TransactionBufferedOperation[] {
-        const byApplyPath = new Map<
-            string,
-            {
-                first: TransactionBufferedOperation;
-                last: TransactionBufferedOperation;
-                originalValue: unknown;
-                finalValue: unknown;
+        const pathsOverlap = (
+            a: (string | number)[],
+            b: (string | number)[]
+        ): boolean => {
+            const minLen = Math.min(a.length, b.length);
+            for (let i = 0; i < minLen; i += 1) {
+                if (String(a[i]) !== String(b[i])) {
+                    return false;
+                }
             }
-        >();
+            return true;
+        };
 
+        type Slot = {
+            pathKey: string;
+            applyPath: (string | number)[];
+            first: TransactionBufferedOperation;
+            last: TransactionBufferedOperation;
+            originalValue: unknown;
+            finalValue: unknown;
+            coalesceable: boolean;
+        };
+
+        const slots: Slot[] = [];
         for (const operation of operations) {
             const applyPath = this._toYDocPath(
                 operation.applyPath ?? operation.path
@@ -14409,27 +14304,61 @@ export class PatchSyncEngine {
                               ? operation.newValue
                               : operation.applyNewValue
                       );
-            const existing = byApplyPath.get(pathKey);
-            if (!existing) {
-                byApplyPath.set(pathKey, {
+            const originalValue = cloneHistoryValue(
+                operation.applyOldValue === undefined
+                    ? operation.oldValue
+                    : operation.applyOldValue
+            );
+
+            // Never coalesce add/remove across operations (e.g. removing two
+            // elements at index 0 in one transaction must stay two removes).
+            if (operation.op === 'add' || operation.op === 'remove') {
+                slots.push({
+                    pathKey,
+                    applyPath,
                     first: operation,
                     last: operation,
+                    originalValue,
                     finalValue,
-                    originalValue: cloneHistoryValue(
-                        operation.applyOldValue === undefined
-                            ? operation.oldValue
-                            : operation.applyOldValue
-                    )
+                    coalesceable: false
                 });
                 continue;
             }
-            existing.last = operation;
-            existing.finalValue = finalValue;
+
+            // Coalesce `set` only with a prior `set` on the exact same path
+            // when no intervening op touches an ancestor/descendant path.
+            let mergeIndex = -1;
+            for (let i = slots.length - 1; i >= 0; i -= 1) {
+                if (slots[i].pathKey === pathKey && slots[i].coalesceable) {
+                    mergeIndex = i;
+                    break;
+                }
+                if (pathsOverlap(slots[i].applyPath, applyPath)) {
+                    break;
+                }
+            }
+            if (mergeIndex >= 0) {
+                slots[mergeIndex].last = operation;
+                slots[mergeIndex].finalValue = finalValue;
+            } else {
+                slots.push({
+                    pathKey,
+                    applyPath,
+                    first: operation,
+                    last: operation,
+                    originalValue,
+                    finalValue,
+                    coalesceable: true
+                });
+            }
         }
 
         const collapsed: TransactionBufferedOperation[] = [];
-        for (const entry of byApplyPath.values()) {
-            if (this._isDeepEqual(entry.originalValue, entry.finalValue)) {
+        for (const entry of slots) {
+            if (
+                entry.coalesceable &&
+                this._isDeepEqual(entry.originalValue, entry.finalValue)
+            ) {
                 continue;
             }
             const last = entry.last;
@@ -14535,8 +14464,22 @@ export class PatchSyncEngine {
     private _assertGeometryCompleteAfterConvergedState(
         documentId?: string
     ): void {
+        let glyphNamesToCheck: Iterable<string>;
+        if (documentId !== undefined) {
+            if (!documentId.startsWith('glyph:')) {
+                return;
+            }
+            const glyphId = documentId.slice('glyph:'.length);
+            const glyphName = this._glyphNameById.get(glyphId);
+            if (!glyphName) {
+                return;
+            }
+            glyphNamesToCheck = [glyphName];
+        } else {
+            glyphNamesToCheck = new Set(this._glyphNameById.values());
+        }
         const targetDoc = documentId ? this._docForId(documentId) : undefined;
-        for (const glyphName of new Set(this._glyphNameById.values())) {
+        for (const glyphName of glyphNamesToCheck) {
             const glyphMap = this._glyphMapForName(glyphName);
             if (!(glyphMap instanceof Y.Map)) {
                 continue;
@@ -15448,7 +15391,18 @@ export class PatchSyncEngine {
             if (this._lastBroadcastLogIndex > index) {
                 this._lastBroadcastLogIndex -= 1;
             }
+            for (const touch of this._collaboratorTouches) {
+                if (touch.seq > index) {
+                    touch.seq -= 1;
+                }
+            }
+            for (const touch of this._collaboratorDrawingSetTouches) {
+                if (touch.seq > index) {
+                    touch.seq -= 1;
+                }
+            }
         }
+        this._historyGlyphNames = null;
         this._notifyChangeLogListeners();
     }
 
@@ -15831,9 +15785,21 @@ export class PatchSyncEngine {
         // baselined glyph gets a revision stamp, which would go unsent).
         const documentId = this.documentIdForPath(['glyphs', glyphName]);
         const doc = this._docForId(documentId);
+        if (doc) {
+            assertDocumentWritable(doc, documentId, this._brokenScope);
+        }
         const before = doc ? Y.encodeStateVector(doc) : null;
         const baselined = this._noteHistoryReplayDocument(documentId);
-        this._applyDrawingDelta(glyphName, drawingId, delta);
+        if (doc) {
+            this._transactOrMarkBroken(
+                doc,
+                documentId,
+                () => this._applyDrawingDelta(glyphName, drawingId, delta),
+                HISTORY_REPLAY_ORIGIN
+            );
+        } else {
+            this._applyDrawingDelta(glyphName, drawingId, delta);
+        }
         if (
             doc &&
             before &&

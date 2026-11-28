@@ -14163,4 +14163,135 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             bridgeB.destroy();
         }
     });
+
+    test('undo of removing Y.Array index 0 inserts back instead of overwriting index 1 (P0 #1)', () => {
+        const fontJson = {
+            axes: [
+                {
+                    name: 'Weight',
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                },
+                { name: 'Width', tag: 'wdth', min: 75, default: 100, max: 125 }
+            ],
+            masters: [{ id: 'm1', name: 'Regular', location: {} }],
+            glyphs: []
+        };
+        const bridge = new ChangeBridge('win-axes');
+        try {
+            bridge.initFromJson(fontJson);
+            const removed = fontJson.axes.splice(0, 1)[0];
+            bridge.recordRemove(['axes', 0], removed);
+            expect(yDocToJson(bridge.yDoc.getMap('font')).axes).toHaveLength(1);
+            expect(yDocToJson(bridge.yDoc.getMap('font')).axes[0].tag).toBe(
+                'wdth'
+            );
+
+            const undone = bridge.undo();
+            expect(undone).not.toBeNull();
+            const axesAfter = yDocToJson(bridge.yDoc.getMap('font')).axes;
+            expect(axesAfter).toHaveLength(2);
+            expect(axesAfter[0].tag).toBe('wght');
+            expect(axesAfter[1].tag).toBe('wdth');
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('font-core catch-up records collaborator touches so author-only undo blocks overwriting them (P0 #2)', () => {
+        const makeFont = () => ({
+            axes: [],
+            masters: [
+                {
+                    id: 'm1',
+                    name: 'Regular',
+                    location: {},
+                    metrics: { xHeight: 500 }
+                }
+            ],
+            glyphs: []
+        });
+        const bridgeA = new ChangeBridge('win-a');
+        const bridgeB = new ChangeBridge('win-b');
+        try {
+            const jsonA = makeFont();
+            bridgeA.initFromJson(jsonA);
+            bridgeB.setFontJson(makeFont());
+            bridgeB.applyDocumentSetState(bridgeA.encodeDocumentSet());
+
+            // A edits xHeight locally and B receives it before making a later edit
+            jsonA.masters[0].metrics.xHeight = 520;
+            bridgeA.recordChange(
+                ['masters', 0, 'metrics'],
+                'xHeight',
+                500,
+                520
+            );
+            bridgeB.applyDocumentCatchUp(
+                'font-core',
+                bridgeA.encodeDocumentState('font-core')
+            );
+
+            // B edits the same metric and A receives it via font-core catch-up
+            bridgeB.recordChange(
+                ['masters', 0, 'metrics'],
+                'xHeight',
+                520,
+                540
+            );
+            bridgeA.applyDocumentCatchUp(
+                'font-core',
+                bridgeB.encodeDocumentState('font-core')
+            );
+
+            const warn = jest
+                .spyOn(console, 'warn')
+                .mockImplementation(() => {});
+            const undone = bridgeA.undo();
+            warn.mockRestore();
+            expect(undone).toBeNull();
+        } finally {
+            bridgeA.destroy();
+            bridgeB.destroy();
+        }
+    });
+
+    test('removing two Y.Array elements at index 0 in one transaction removes both (P0 #5)', () => {
+        const fontJson = {
+            axes: [
+                {
+                    name: 'Weight',
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                },
+                { name: 'Width', tag: 'wdth', min: 75, default: 100, max: 125 },
+                { name: 'Optical', tag: 'opsz', min: 8, default: 14, max: 72 }
+            ],
+            masters: [{ id: 'm1', name: 'Regular', location: {} }],
+            glyphs: []
+        };
+        const bridge = new ChangeBridge('win-tx');
+        try {
+            bridge.initFromJson(fontJson);
+            bridge.beginTransaction('Remove two axes', null, {
+                compileChangeSource: 'font-info',
+                compileEditType: null
+            });
+            const first = fontJson.axes.splice(0, 1)[0];
+            bridge.recordRemove(['axes', 0], first);
+            const second = fontJson.axes.splice(0, 1)[0];
+            bridge.recordRemove(['axes', 0], second);
+            bridge.endTransaction();
+
+            const axesAfter = yDocToJson(bridge.yDoc.getMap('font')).axes;
+            expect(axesAfter).toHaveLength(1);
+            expect(axesAfter[0].tag).toBe('opsz');
+        } finally {
+            bridge.destroy();
+        }
+    });
 });

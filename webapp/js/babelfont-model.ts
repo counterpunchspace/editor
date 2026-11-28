@@ -5286,7 +5286,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         // Create wrapper objects if needed
         if (
             !this._nodeWrappers ||
-            this._nodeWrappers.length !== nodeArray.length
+            this._nodeWrappers.length !== nodeArray.length ||
+            (this._nodeWrappers.length > 0 &&
+                !this._nodeWrappers[0].isBoundToArray(nodeArray))
         ) {
             this._nodeWrappers = nodeArray.map(
                 (_: Babelfont.Node, i: number) => new Node(nodeArray, i, this)
@@ -6261,6 +6263,7 @@ export class Component extends ArrayElementBase<ComponentData, Shape> {
             font.invalidateReverseComponentIndex();
         }
         if (drawing instanceof Drawing && drawing.isAutomaticAlignedDrawing()) {
+            drawing.invalidateLayoutCache();
             drawing.rebuildAutomaticComposition();
             if (glyph instanceof Glyph && glyph.name) {
                 font?.recomputeMetricsKeys(new Set([glyph.name]));
@@ -6905,6 +6908,16 @@ export class Shape extends ArrayElementBase {
 }
 
 /**
+ * Automatic composition layout cache keyed by raw `Babelfont.Layer` object so
+ * invalidation works across fresh `Drawing` wrapper instances without allocating
+ * wrappers during `Font.invalidateLayoutCachesForGlyphs`.
+ */
+const drawingLayoutCache = new WeakMap<
+    object,
+    AutomaticCompositionLayout | null
+>();
+
+/**
  * A glyph’s drawing at a station, or a free drawing at a location of its own
  */
 export class Drawing extends ArrayElementBase {
@@ -6912,8 +6925,6 @@ export class Drawing extends ArrayElementBase {
     private _anchorWrappers: Anchor[] | null = null;
     private _guideWrappers: Guide[] | null = null;
     private _virtualBackgroundOwner: Drawing | null = null;
-    private _cachedLayout: AutomaticCompositionLayout | null | undefined =
-        undefined;
 
     /**
      * Resting / Yjs / editor representation of this drawing.
@@ -7019,7 +7030,9 @@ export class Drawing extends ArrayElementBase {
         this._shapeWrappers = null;
         this._anchorWrappers = null;
         this._guideWrappers = null;
-        this._cachedLayout = undefined;
+        if (this.data && typeof this.data === 'object') {
+            drawingLayoutCache.delete(this.data as object);
+        }
     }
 
     /**
@@ -7028,7 +7041,9 @@ export class Drawing extends ArrayElementBase {
      * anchor/composition state has changed (not shapes/guides).
      */
     invalidateLayoutCache(): void {
-        this._cachedLayout = undefined;
+        if (this.data && typeof this.data === 'object') {
+            drawingLayoutCache.delete(this.data as object);
+        }
     }
 
     getAutomaticCompositionSourceCacheKey(): object {
@@ -7443,7 +7458,7 @@ export class Drawing extends ArrayElementBase {
                 return;
             }
 
-            const drawingData = this.toJSON();
+            const drawingData = this.data;
             const oldShapes = cloneForHistory(drawingData.shapes || []);
             const oldAnchors = cloneForHistory(drawingData.anchors || []);
             const oldWidth = drawingData.width;
@@ -7509,15 +7524,15 @@ export class Drawing extends ArrayElementBase {
         }
 
         const bbox = this.getBoundingBox(false);
-        const oldWidth = this.toJSON().width;
+        const oldWidth = this.data.width;
         if (!bbox) {
-            this.toJSON().width = roundMetricValue(value);
+            this.data.width = roundMetricValue(value);
         } else {
-            this.toJSON().width = roundMetricValue(
+            this.data.width = roundMetricValue(
                 roundMetricValue(bbox.maxX) + value
             );
         }
-        recordAndMarkDirty(this, 'width', oldWidth, this.toJSON().width);
+        recordAndMarkDirty(this, 'width', oldWidth, this.data.width);
     }
 
     /**
@@ -8419,13 +8434,17 @@ export class Drawing extends ArrayElementBase {
         options?: { allowManualComponents?: boolean }
     ): AutomaticCompositionLayout | null {
         const allowManualComponents = options?.allowManualComponents === true;
-        if (!allowManualComponents) {
-            if (this._cachedLayout !== undefined) {
-                return this._cachedLayout;
+        const cacheKey =
+            this.data && typeof this.data === 'object'
+                ? (this.data as object)
+                : null;
+        if (!allowManualComponents && cacheKey) {
+            if (drawingLayoutCache.has(cacheKey)) {
+                return drawingLayoutCache.get(cacheKey) ?? null;
             }
 
             if (!this.isAutomaticAlignedDrawing()) {
-                this._cachedLayout = null;
+                drawingLayoutCache.set(cacheKey, null);
                 return null;
             }
         }
@@ -8436,8 +8455,8 @@ export class Drawing extends ArrayElementBase {
             components.length === 0 ||
             (allowManualComponents && components.length !== shapes.length)
         ) {
-            if (!allowManualComponents) {
-                this._cachedLayout = null;
+            if (!allowManualComponents && cacheKey) {
+                drawingLayoutCache.set(cacheKey, null);
             }
             return null;
         }
@@ -8446,8 +8465,8 @@ export class Drawing extends ArrayElementBase {
             this.getAutomaticCompositionInputsFromComponents(),
             sourceDataCache
         );
-        if (!allowManualComponents) {
-            this._cachedLayout = layout;
+        if (!allowManualComponents && cacheKey) {
+            drawingLayoutCache.set(cacheKey, layout);
         }
         return layout;
     }
@@ -9538,7 +9557,9 @@ export class Drawing extends ArrayElementBase {
         if (!this.data.guides) return undefined;
         if (
             !this._guideWrappers ||
-            this._guideWrappers.length !== this.data.guides.length
+            this._guideWrappers.length !== this.data.guides.length ||
+            (this._guideWrappers.length > 0 &&
+                !this._guideWrappers[0].isBoundToArray(this.data.guides))
         ) {
             this._guideWrappers = this.data.guides.map(
                 (_: Unsafe, i: number) => new Guide(this.data.guides, i, this)
@@ -9582,7 +9603,9 @@ export class Drawing extends ArrayElementBase {
         if (!shapes) return undefined;
         if (
             !this._shapeWrappers ||
-            this._shapeWrappers.length !== shapes.length
+            this._shapeWrappers.length !== shapes.length ||
+            (this._shapeWrappers.length > 0 &&
+                !this._shapeWrappers[0].isBoundToArray(shapes))
         ) {
             this._shapeWrappers = shapes.map(
                 (_: Unsafe, i: number) => new Shape(shapes, i, this)
@@ -9624,7 +9647,9 @@ export class Drawing extends ArrayElementBase {
         if (!this.data.anchors) return undefined;
         if (
             !this._anchorWrappers ||
-            this._anchorWrappers.length !== this.data.anchors.length
+            this._anchorWrappers.length !== this.data.anchors.length ||
+            (this._anchorWrappers.length > 0 &&
+                !this._anchorWrappers[0].isBoundToArray(this.data.anchors))
         ) {
             this._anchorWrappers = this.data.anchors.map(
                 (_: Unsafe, i: number) => new Anchor(this.data.anchors, i, this)
@@ -10413,6 +10438,7 @@ export class Drawing extends ArrayElementBase {
             }
             if (!options?.skipAutomaticRebuild) {
                 if (this.isAutomaticAlignedDrawing()) {
+                    this.invalidateLayoutCache();
                     this.rebuildAutomaticComposition();
                     const glyphName = this.getGlyphName();
                     if (glyphName) {
@@ -11322,13 +11348,27 @@ export class Drawing extends ArrayElementBase {
         }
 
         const font = this.getFont();
-        const designspaceLocation = this.getEffectiveDesignspaceLocation();
-        if (!font || !designspaceLocation) {
+        if (!font) {
             return undefined;
         }
 
         const targetGlyph = font.findGlyph(glyphName);
         if (!targetGlyph || !targetGlyph.drawings) {
+            return undefined;
+        }
+
+        const designspaceLocation = this.getEffectiveDesignspaceLocation();
+        if (!designspaceLocation) {
+            // Axeless single-station fonts have no designspace coordinates;
+            // match DefaultForMaster drawings by station id.
+            const stationId = this.getStationId();
+            if (stationId && this.station?.type === 'DefaultForMaster') {
+                return targetGlyph.drawings.find(
+                    (drawing) =>
+                        drawing.station?.type === 'DefaultForMaster' &&
+                        drawing.getStationId() === stationId
+                );
+            }
             return undefined;
         }
 
@@ -13178,7 +13218,9 @@ export class Station extends ArrayElementBase {
         if (!this.data.guides) return undefined;
         if (
             !this._guideWrappers ||
-            this._guideWrappers.length !== this.data.guides.length
+            this._guideWrappers.length !== this.data.guides.length ||
+            (this._guideWrappers.length > 0 &&
+                !this._guideWrappers[0].isBoundToArray(this.data.guides))
         ) {
             this._guideWrappers = this.data.guides.map(
                 (_: Unsafe, i: number) => new Guide(this.data.guides, i, this)
@@ -13887,7 +13929,8 @@ export class Font extends ModelBase {
             changedGlyphNames && changedGlyphNames.size > 0
                 ? new Set(changedGlyphNames)
                 : new Set(this.glyphs.map((glyph) => glyph.name));
-        const visitedGlyphNames = new Set<string>();
+        const visitCounts = new Map<string, number>();
+        const maxVisitsPerGlyph = 8;
         const preferredDrawingId = options?.preferredDrawingId ?? null;
         const preferredSourceGlyphName =
             options?.preferredSourceGlyphName ??
@@ -13908,10 +13951,14 @@ export class Font extends ModelBase {
         while (queue.size > 0) {
             const nextGlyphName = queue.values().next().value as string;
             queue.delete(nextGlyphName);
-            if (!nextGlyphName || visitedGlyphNames.has(nextGlyphName)) {
+            if (!nextGlyphName) {
                 continue;
             }
-            visitedGlyphNames.add(nextGlyphName);
+            const nextVisits = (visitCounts.get(nextGlyphName) ?? 0) + 1;
+            if (nextVisits > maxVisitsPerGlyph) {
+                continue;
+            }
+            visitCounts.set(nextGlyphName, nextVisits);
 
             const candidateGlyphNames = new Set<string>([
                 nextGlyphName,
@@ -13983,7 +14030,10 @@ export class Font extends ModelBase {
                         continue;
                     }
 
-                    if (!visitedGlyphNames.has(dependentGlyphName)) {
+                    if (
+                        (visitCounts.get(dependentGlyphName) ?? 0) <
+                        maxVisitsPerGlyph
+                    ) {
                         queue.add(dependentGlyphName);
                     }
                 }
@@ -13996,46 +14046,6 @@ export class Font extends ModelBase {
             { glyphCount: rebuiltGlyphNames.size }
         );
         return rebuiltGlyphNames;
-    }
-
-    private rawFontDeclaresMetricsKeys(): boolean {
-        for (const glyphData of this._data.glyphs || []) {
-            const glyphFormatSpecific = glyphData?.format_specific as
-                Record<string, unknown> | undefined;
-            if (
-                normalizeMetricsKeyValue(
-                    glyphFormatSpecific?.[GLYPHS_GLYPH_METRIC_LEFT_KEY] as
-                        string | undefined
-                ) ||
-                normalizeMetricsKeyValue(
-                    glyphFormatSpecific?.[GLYPHS_GLYPH_METRIC_RIGHT_KEY] as
-                        string | undefined
-                )
-            ) {
-                return true;
-            }
-
-            for (const drawingData of glyphData?.layers || []) {
-                const drawingFormatSpecific = drawingData?.format_specific as
-                    Record<string, unknown> | undefined;
-                if (
-                    normalizeMetricsKeyValue(
-                        drawingFormatSpecific?.[
-                            GLYPHS_LAYER_METRIC_LEFT_KEY
-                        ] as string | undefined
-                    ) ||
-                    normalizeMetricsKeyValue(
-                        drawingFormatSpecific?.[
-                            GLYPHS_LAYER_METRIC_RIGHT_KEY
-                        ] as string | undefined
-                    )
-                ) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
     }
 
     /**
@@ -14073,23 +14083,10 @@ export class Font extends ModelBase {
         // Without this the whole font is re-walked and every key re-parsed on
         // each recomputeMetricsKeys() — once per pointer tick during a drag.
         const cached = this._metricsKeyDependencyEntries;
-        const cacheIsStaleEmpty =
-            Array.isArray(cached) &&
-            cached.length === 0 &&
-            this.rawFontDeclaresMetricsKeys();
-        if (cached === null || cacheIsStaleEmpty) {
+        if (cached === null) {
             const built = this._buildMetricsKeyDependencyEntries();
             this._metricsKeyDependencyLookup = null;
-            // Never permanently cache an empty graph while the font still
-            // declares metrics keys. That happens when the filtered drawing view
-            // is not ready yet; caching [] disables =| / keyed cascades until
-            // a later key write invalidates the cache (e.g. property-panel
-            // LSB set), which matches "handle drag only works after panel".
-            if (built.length > 0 || !this.rawFontDeclaresMetricsKeys()) {
-                this._metricsKeyDependencyEntries = built;
-            } else {
-                this._metricsKeyDependencyEntries = null;
-            }
+            this._metricsKeyDependencyEntries = built;
             const allowedGlyphNames = options?.allowedGlyphNames;
             if (!allowedGlyphNames) {
                 return built;
@@ -14543,6 +14540,20 @@ export class Font extends ModelBase {
                     }
                 }
             }
+            const glyph = this.findGlyph(glyphName);
+            for (const drawing of glyph?.drawings || []) {
+                if (!drawing.isAutomaticAlignedDrawing()) {
+                    continue;
+                }
+                for (const component of drawing.components || []) {
+                    const refName = component.reference;
+                    if (refName && !visited.has(refName)) {
+                        visited.add(refName);
+                        prerequisites.add(refName);
+                        pending.push(refName);
+                    }
+                }
+            }
         }
 
         return prerequisites;
@@ -14676,6 +14687,28 @@ export class Font extends ModelBase {
                       })) {
                     recomputedGlyphNames.add(glyphName);
                     enqueueGlyphName(glyphName);
+                }
+            } else {
+                // Caller already rebuilt automatic composites for initialGlyphNames;
+                // enqueue those composites so keyed glyphs referencing them still
+                // recompute (e.g. a -> adieresis -> x (=adieresis)).
+                for (const dependentGlyphName of this.collectComponentDependentGlyphs(
+                    initialGlyphNames
+                )) {
+                    if (
+                        allowedGlyphNames &&
+                        !allowedGlyphNames.has(dependentGlyphName)
+                    ) {
+                        continue;
+                    }
+                    const depGlyph = this.findGlyph(dependentGlyphName);
+                    if (
+                        depGlyph?.drawings?.some((d) =>
+                            d.isAutomaticAlignedDrawing()
+                        )
+                    ) {
+                        enqueueGlyphName(dependentGlyphName);
+                    }
                 }
             }
 
@@ -15588,10 +15621,11 @@ export class Font extends ModelBase {
     invalidateLayoutCachesForGlyphs(glyphNames: Iterable<string>): void {
         for (const glyphName of glyphNames) {
             const glyph = this.findGlyph(glyphName);
-            if (!glyph?.drawings) continue;
-            for (const drawing of glyph.drawings) {
-                if (drawing instanceof Drawing) {
-                    drawing.invalidateLayoutCache();
+            const rawLayers = glyph?.toJSON()?.layers;
+            if (!Array.isArray(rawLayers)) continue;
+            for (const rawLayer of rawLayers) {
+                if (rawLayer && typeof rawLayer === 'object') {
+                    drawingLayoutCache.delete(rawLayer as object);
                 }
             }
         }

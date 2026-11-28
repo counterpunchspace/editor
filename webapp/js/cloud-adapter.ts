@@ -306,8 +306,8 @@ const RECONNECT_TRANSIENT_CODES: ReadonlySet<string> = new Set([
     'spool_busy'
 ]);
 
-/** How often a glyph-revision packet held for its glyph rows checks again. */
-const MAX_DEPENDENCY_HOLD_MS = 10_000;
+/** Bridges for which `window.__skipCloudBridgeRebindMerge` was set. */
+const skipRebindMergeBridges = new WeakSet<object>();
 
 export class CloudAdapter implements FileSystemAdapter {
     private _assetId: string;
@@ -630,9 +630,6 @@ export class CloudAdapter implements FileSystemAdapter {
      * flush leaves it queued; this runs again once the row is durable so the
      * core socket actually sends it.
      */
-    /** When each held glyph-revision packet started waiting for its rows. */
-    private readonly _dependencyHoldSince = new Map<string, number>();
-
     noteOutboundWalReady(): void {
         if (
             this._destroyed ||
@@ -1022,20 +1019,19 @@ export class CloudAdapter implements FileSystemAdapter {
             ?.babelfontData as
             Record<string, ReturnType<typeof JSON.parse>> | undefined;
 
-        const skipMerge = Boolean(
-            (
-                window as Window & {
-                    __skipCloudBridgeRebindMerge?: boolean;
-                }
-            ).__skipCloudBridgeRebindMerge
-        );
-        if (skipMerge) {
-            delete (
-                window as Window & {
-                    __skipCloudBridgeRebindMerge?: boolean;
-                }
-            ).__skipCloudBridgeRebindMerge;
+        const win = window as Window & {
+            __skipCloudBridgeRebindMerge?: boolean;
+        };
+        if (win.__skipCloudBridgeRebindMerge) {
+            // Multiple shard adapters listen to the same `fontModelReady`
+            // event: associate the skip with this bridge so every adapter
+            // sees it, then clear the window flag on a microtask.
+            skipRebindMergeBridges.add(newBridge);
+            queueMicrotask(() => {
+                delete win.__skipCloudBridgeRebindMerge;
+            });
         }
+        const skipMerge = skipRebindMergeBridges.has(newBridge);
 
         // Bridge was replaced by initializeBridge() — re-seed the new bridge's
         // Y.Doc with the accumulated CRDT state from the old bridge so future
@@ -1614,6 +1610,8 @@ export class CloudAdapter implements FileSystemAdapter {
             error: error.message
         });
         this._bridge?.markDocumentBroken?.(this._documentId, error);
+        this._reconnectForbidden = true;
+        this._clearReconnectTimer();
         this._inboundHaltedUntilReconnect = true;
         this._pendingInboundUpdates = [];
         this._terminalCloseDetail = error.message;
@@ -2559,9 +2557,10 @@ export class CloudAdapter implements FileSystemAdapter {
                 break;
 
             case 'rebaseline-required': {
-                this._checkpointLogId = Number(
-                    msg.currentCheckpointLogId ?? this._checkpointLogId
-                );
+                // This window does not hold the newer checkpoint yet: clear
+                // both cursors until `_bootstrapFromR2` downloads and applies
+                // it, so a failed bootstrap can never claim the room's log id.
+                this._checkpointLogId = null;
                 this._appliedLogId = null;
                 // The server compacted past the local checkpoint. A routine
                 // reconnect cannot safely reuse the previous bootstrap.
@@ -2655,10 +2654,22 @@ export class CloudAdapter implements FileSystemAdapter {
                                 token,
                                 roomUrl
                             );
+                            if (
+                                this._destroyed ||
+                                this._ws !== authenticatedSocket
+                            ) {
+                                return;
+                            }
                             this._checkpointLogId = seedLogId;
                             this._armInitialSyncTimeout();
                             this._sendInitialSyncRequest(authenticatedSocket);
                         } catch (err) {
+                            if (
+                                this._destroyed ||
+                                this._ws !== authenticatedSocket
+                            ) {
+                                return;
+                            }
                             const seedErr =
                                 err instanceof Error
                                     ? err.message
@@ -2668,13 +2679,11 @@ export class CloudAdapter implements FileSystemAdapter {
                             );
                             this._terminalCloseDetail = seedErr;
                             this._setStatus('error', seedErr);
-                            if (this._ws === authenticatedSocket) {
-                                this._requestSocketClose(
-                                    this._ws,
-                                    CLIENT_RECONNECT_CLOSE_CODE,
-                                    'http-seed-failed'
-                                );
-                            }
+                            this._requestSocketClose(
+                                this._ws,
+                                CLIENT_RECONNECT_CLOSE_CODE,
+                                'http-seed-failed'
+                            );
                         }
                     })();
                 } else {
@@ -3718,23 +3727,10 @@ export class CloudAdapter implements FileSystemAdapter {
             );
         });
         if (firstBlocked >= 0) {
-            const blockedId = ready[firstBlocked].clientTransactionId!;
-            if (!this._dependencyHoldSince.has(blockedId)) {
-                this._dependencyHoldSince.set(blockedId, Date.now());
-            }
             this._ensureDurabilitySubscription();
-            setTimeout(
-                () => this.noteOutboundWalReady(),
-                MAX_DEPENDENCY_HOLD_MS
-            );
         }
         const packets =
             firstBlocked >= 0 ? ready.slice(0, firstBlocked) : ready;
-        for (const packet of packets) {
-            if (packet.clientTransactionId) {
-                this._dependencyHoldSince.delete(packet.clientTransactionId);
-            }
-        }
         // `packets` is a prefix: the rest of the queue stays as it is.
         this._pendingOutboundPackets = this._pendingOutboundPackets.slice(
             packets.length
@@ -4627,9 +4623,14 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private async _reconnectDirectConnection(): Promise<void> {
-        if (this._reconnectForbidden || this._accessRevoked) {
+        if (
+            this._destroyed ||
+            this._reconnectForbidden ||
+            this._accessRevoked
+        ) {
             return;
         }
+        const generation = ++this._connectGeneration;
         this._requeueUnackedOutboxPackets();
         let token = this._directConnection?.token;
         let roomUrl = this._directConnection?.roomUrl;
@@ -4643,12 +4644,18 @@ export class CloudAdapter implements FileSystemAdapter {
                 const next = await this._refreshCredentials({
                     force: forceRefresh
                 });
+                if (this._destroyed || generation !== this._connectGeneration) {
+                    return;
+                }
                 if (next?.token && next?.roomUrl) {
                     token = next.token;
                     roomUrl = next.roomUrl;
                     this._directConnection = { token, roomUrl };
                 }
             } catch (error) {
+                if (this._destroyed || generation !== this._connectGeneration) {
+                    return;
+                }
                 if (isSignedOutCloudCredentialError(error)) {
                     this.markSignedOut();
                     return;
@@ -4663,7 +4670,13 @@ export class CloudAdapter implements FileSystemAdapter {
                 );
             }
         }
-        if (this._reconnectForbidden || this._accessRevoked) {
+        if (
+            this._destroyed ||
+            generation !== this._connectGeneration ||
+            this._reconnectForbidden ||
+            this._accessRevoked ||
+            this._isBrowserOffline()
+        ) {
             return;
         }
         if (!token || !roomUrl) {
@@ -4676,18 +4689,25 @@ export class CloudAdapter implements FileSystemAdapter {
         const skipBootstrap = this._canSkipBootstrapOnReconnect;
         try {
             await this.connectWithCredentials(bridge, token, roomUrl, {
-                bootstrapMode: skipBootstrap ? 'skip' : 'required',
-                checkpointLogId: this._checkpointLogId
+                bootstrapMode: skipBootstrap ? 'skip' : 'if-present',
+                checkpointLogId: skipBootstrap ? this._checkpointLogId : null
             });
         } catch (error) {
-            console.log(
-                `CloudAdapter: reconnect via credentials skipped (${
-                    error instanceof Error ? error.message : String(error)
-                })`
-            );
-            if (!this._destroyed && !this._accessRevoked) {
-                await this._openWebSocket(token, roomUrl);
+            if (
+                this._destroyed ||
+                generation !== this._connectGeneration ||
+                this._reconnectForbidden ||
+                this._accessRevoked
+            ) {
+                return;
             }
+            const msg = error instanceof Error ? error.message : String(error);
+            console.warn(
+                `CloudAdapter: reconnect bootstrap failed (${msg}); scheduling retry`
+            );
+            this._lastReconnectReason = 'reconnect-bootstrap-failed';
+            this._setStatus('connecting', msg);
+            this._scheduleReconnect();
         }
     }
 
@@ -4794,8 +4814,6 @@ export class CloudAdapter implements FileSystemAdapter {
 Object.assign(CloudAdapter.prototype, {
     _ensureSaveGrant: cloudAdapterShardIoMethods._ensureSaveGrant,
     _runPackSlots: cloudAdapterShardIoMethods._runPackSlots,
-    _isTransientPackHydrateError:
-        cloudAdapterShardIoMethods._isTransientPackHydrateError,
     _seedPack: cloudAdapterShardIoMethods._seedPack,
     _collectPackSeedFrame: cloudAdapterShardIoMethods._collectPackSeedFrame,
     _seedOneShard: cloudAdapterShardIoMethods._seedOneShard,

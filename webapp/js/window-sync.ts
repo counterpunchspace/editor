@@ -490,6 +490,8 @@ export class WindowSync {
      */
     private readonly _heldUntilLoaded =
         new HeldDocumentDeltas<YjsUpdatePacket>();
+    /** Packets already handed to main's cloud relay (prevents double-relay after read-only -> held transition). */
+    private readonly _relayedToCloud = new WeakSet<YjsUpdatePacket>();
     private _awaitingFullState = false;
     private _hasAppliedFullState = false;
     private _fullStateBootstrapResolve: (() => void) | null = null;
@@ -1437,9 +1439,11 @@ export class WindowSync {
                     this._relayFontCoreCatalog();
                 }
                 let names: string[] = [];
+                let lastError: unknown = null;
                 for (let attempt = 0; attempt < 8; attempt += 1) {
                     window.patchSyncEngine?.refreshOwnedCatalogFromYDoc?.();
                     try {
+                        lastError = null;
                         names =
                             (typeof window.fontManager
                                 ?.ensureSparseHydration === 'function'
@@ -1457,7 +1461,8 @@ export class WindowSync {
                                           purpose: msg.purpose
                                       }
                                   )) ?? [];
-                    } catch {
+                    } catch (err) {
+                        lastError = err;
                         names = [];
                     }
                     const unresolved = requested.filter((name) => {
@@ -1476,6 +1481,9 @@ export class WindowSync {
                         );
                     });
                     if (!unresolved.length || attempt === 7) {
+                        if (unresolved.length && lastError) {
+                            throw lastError;
+                        }
                         break;
                     }
                     const delay = Math.min(2000, 500 * 2 ** attempt);
@@ -1927,6 +1935,35 @@ export class WindowSync {
         console.log(
             `holding a packet for ${documentId} until it is loaded (${this._heldUntilLoaded.count(documentId)} waiting)`
         );
+        if (
+            window.windowRole?.isMainWindow?.() === true &&
+            documentId.startsWith('glyph:') &&
+            packet.fromCollaborator !== true
+        ) {
+            const glyphName = this._glyphNameForId(
+                documentId.slice('glyph:'.length)
+            );
+            if (glyphName && !this._missingGlyphHydrationNames.has(glyphName)) {
+                this._missingGlyphHydrationNames.add(glyphName);
+                const hydrator =
+                    typeof window.fontManager?.ensureSparseHydration ===
+                    'function'
+                        ? (input: { glyphNames: string[]; purpose: 'ui' }) =>
+                              window.fontManager.ensureSparseHydration(input)
+                        : (input: { glyphNames: string[]; purpose: 'ui' }) =>
+                              window.cloudPlugin?.ensureSparseHydration?.(
+                                  input
+                              ) ?? Promise.resolve([]);
+                void hydrator({ glyphNames: [glyphName], purpose: 'ui' })
+                    .then(
+                        () => undefined,
+                        () => undefined
+                    )
+                    .finally(() => {
+                        this._missingGlyphHydrationNames.delete(glyphName);
+                    });
+            }
+        }
         return [];
     }
 
@@ -2084,6 +2121,10 @@ export class WindowSync {
         packet: YjsUpdatePacket,
         update: Uint8Array
     ): void {
+        if (this._relayedToCloud.has(packet)) {
+            return;
+        }
+        this._relayedToCloud.add(packet);
         // The room gets the wire form, not the full replay values meant for
         // linked windows.
         const wireEnvelope = isCollaborationMessageEnvelope(

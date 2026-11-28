@@ -3285,7 +3285,7 @@ export function setYPath(
                 `Cannot write ${path.join('.')}: index ${String(lastSeg)} is outside the list.`
             );
         }
-        if (idx === current.length) {
+        if (options?.insert || idx === current.length) {
             current.insert(idx, [yValue]);
         } else {
             const existing = current.get(idx);

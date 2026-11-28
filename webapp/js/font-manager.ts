@@ -1247,6 +1247,7 @@ class FontManager {
         stagedAt: number;
     } | null = null;
     forceFullEditingCacheRefresh: boolean;
+    private lastEditingCompileSkippedNotReady: boolean;
     workerDrawingFingerprintCache: Map<string, string>;
     lastWorkerDocumentEpoch: number;
     lastWorkerFilterEpoch: number;
@@ -1348,6 +1349,7 @@ class FontManager {
         this.pendingCommittedKeyboardDriftCheckAfterDrag = false;
         this.workerCacheUpdatePromise = null;
         this.forceFullEditingCacheRefresh = false;
+        this.lastEditingCompileSkippedNotReady = false;
         this.workerDrawingFingerprintCache = new Map();
         this.lastWorkerDocumentEpoch = 0;
         this.lastWorkerFilterEpoch = 0;
@@ -4459,13 +4461,21 @@ class FontManager {
             throw new Error('Font compilation system not initialized');
         }
 
+        this.lastEditingCompileSkippedNotReady = false;
+
         const generation = ++this.editingCompileEnqueueGen;
         if (this.editingCompileInFlight) {
             if (
                 typeof this.currentFont.requestRecompileWithoutDataChange ===
                 'function'
             ) {
-                this.currentFont.requestRecompileWithoutDataChange();
+                const preservedContext =
+                    this.getEditingCompileContextForRequest(
+                        String(this.currentFont.compileRequestVersion)
+                    );
+                this.currentFont.requestRecompileWithoutDataChange({
+                    compileContext: preservedContext
+                });
             } else {
                 this.currentFont.compileRequestVersion =
                     Number(this.currentFont.compileRequestVersion || 0) + 1;
@@ -4507,6 +4517,8 @@ class FontManager {
         if (!fontCompilation || !fontCompilation.isInitialized) {
             throw new Error('Font compilation system not initialized');
         }
+
+        this.lastEditingCompileSkippedNotReady = false;
 
         // Store current text and features for future use
         const resolvedText = this.resolveEditingTextForCompile(text);
@@ -5076,6 +5088,8 @@ class FontManager {
                     'Editing compile requires a ready worker Yjs document'
                 )
             ) {
+                this.lastEditingCompileSkippedNotReady = true;
+                window.glyphCanvas?.releaseDeferredPaintAfterFailedCompile?.();
                 return this.editingFont;
             }
             console.error('❌ Failed to compile editing font:', error);
@@ -5371,6 +5385,13 @@ class FontManager {
             this.selectedFeatures,
             subsetGlyphs.length > 0 ? subsetGlyphs : undefined
         );
+
+        if (this.lastEditingCompileSkippedNotReady) {
+            // Worker was not ready for this compile; keep needsRecompile set
+            // so the auto-compile loop retries once the worker becomes ready
+            // instead of leaving a stale font on screen.
+            return false;
+        }
 
         // After compilation, check if data changed during the compilation
         if (

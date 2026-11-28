@@ -2503,4 +2503,114 @@ describe('CloudLiveSession', () => {
         expect(statuses.slice(afterReady)).toEqual([]);
         session.disconnect();
     });
+
+    test('catchUpDocuments refreshes expired token on HTTP 401 and retries', async () => {
+        const applyDocumentCatchUp = jest.fn().mockReturnValue(true);
+        const refreshCredentials = jest.fn(async () => ({
+            token: 'fresh-token',
+            roomUrl: 'wss://rooms.example/room/asset-1'
+        }));
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'expired-token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: { applyDocumentCatchUp },
+            bootstrapMode: 'skip',
+            refreshCredentials
+        });
+        await session.syncLiveDocumentIds([]);
+        const seenAuth = [];
+        global.fetch = jest.fn(async (_url, opts) => {
+            seenAuth.push(opts?.headers?.Authorization);
+            if (opts?.headers?.Authorization === 'Bearer expired-token') {
+                return {
+                    ok: false,
+                    status: 401,
+                    headers: new Headers({}),
+                    json: async () => ({})
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'application/json' }),
+                json: async () => ({
+                    update: Buffer.from([1, 2, 3]).toString('base64')
+                })
+            };
+        });
+        const succeeded = await session.catchUpDocuments(['glyph:aaa'], {
+            matchCoreRevision: false
+        });
+        expect(refreshCredentials).toHaveBeenCalledTimes(1);
+        expect(seenAuth).toEqual([
+            'Bearer expired-token',
+            'Bearer fresh-token'
+        ]);
+        expect(succeeded).toEqual(['glyph:aaa']);
+        session.disconnect();
+    });
+
+    test('glyph WAL write finishing after active-glyph socket closed queues HTTP publish instead of stranding', async () => {
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip'
+        });
+        await session.syncLiveDocumentIds(['glyph:aaa']);
+        let releaseAppend;
+        let markAppendStarted;
+        const appendStarted = new Promise((resolve) => {
+            markAppendStarted = resolve;
+        });
+        const originalAppend = session._wal.append.bind(session._wal);
+        jest.spyOn(session._wal, 'append').mockImplementation(
+            async (record) => {
+                markAppendStarted();
+                await new Promise((resolve) => {
+                    releaseAppend = resolve;
+                });
+                return originalAppend(record);
+            }
+        );
+        global.fetch = jest.fn(async (_url, opts) => durableLiveAck(opts));
+
+        const writePromise = session.persistOutgoingUpdate(
+            new Uint8Array([7, 8]),
+            testEnvelope('tx-strand'),
+            'glyph:aaa'
+        );
+        await appendStarted;
+        // Force socket close while WAL write is still in flight.
+        session._adapters.get('glyph:aaa').disconnect();
+        session._adapters.delete('glyph:aaa');
+
+        releaseAppend();
+        await writePromise.catch(() => {});
+        await session.flushPendingHttpPublishes();
+
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+        expect(session.pendingSyncCount).toBe(0);
+        session.disconnect();
+    });
+
+    test('disconnect settles _waitForLiveTransportSynced without hanging', async () => {
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip'
+        });
+        await session.syncLiveDocumentIds([]);
+        session._adapters.delete('font-deps');
+        const waiting = session.waitForLiveRoomsSynced(30_000);
+        session.disconnect();
+        await expect(waiting).rejects.toThrow('cloud session disconnected');
+    });
 });

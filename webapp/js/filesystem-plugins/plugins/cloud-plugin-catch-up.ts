@@ -332,7 +332,9 @@ export const cloudPluginCatchUpMethods = {
         // write even when a concurrent writer's stamp won.
         let reachedTail = new Set<string>();
         let failure: unknown = null;
-        void this._liveSession
+        const session = this._liveSession;
+        const assetId = this._activeAssetId;
+        void session
             .catchUpDocuments(targets, { includeLiveDocuments: true })
             .then((succeeded) => {
                 reachedTail = new Set(succeeded ?? []);
@@ -345,6 +347,13 @@ export const cloudPluginCatchUpMethods = {
                 );
             })
             .then(() => {
+                if (
+                    this._liveSession !== session ||
+                    this._activeAssetSizeBridge !== bridge ||
+                    this._activeAssetId !== assetId
+                ) {
+                    return;
+                }
                 let settleTargets = targets;
                 if (failure) {
                     const outcome = catchUpBatchOutcome(failure);

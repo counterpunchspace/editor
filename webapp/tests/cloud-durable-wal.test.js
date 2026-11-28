@@ -424,3 +424,35 @@ test('_markPersisted only clears keys actually written and preserves concurrent 
     expect(wal.health).toBe('ready');
     wal.close();
 });
+
+test('acknowledge retires in-memory row and unblocks dependsOn even when IDB delete fails', async () => {
+    const idb = createIndexedDbMock();
+    global.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    await wal.load('asset-1');
+    const glyphRec = {
+        ...sampleRecord('glyph-tx'),
+        documentId: 'glyph:a'
+    };
+    const coreRec = {
+        ...sampleRecord('core-tx'),
+        documentId: 'font-core',
+        dependsOn: ['glyph-tx']
+    };
+    await wal.append(glyphRec);
+    await wal.append(coreRec);
+    expect(wal.hasPendingDependencies('font-core', 'core-tx')).toBe(true);
+
+    // Fail both IDB delete attempts; in-memory state must still retire glyph-tx.
+    idb.control.failPuts = 2;
+    await expect(wal.acknowledge(glyphRec)).rejects.toThrow();
+    expect(wal.pendingCountFor('glyph:a')).toBe(0);
+    expect(wal.hasPendingDependencies('font-core', 'core-tx')).toBe(false);
+    expect(wal._pendingDeletes.size).toBe(1);
+
+    // Recovery deletes the leftover IDB row.
+    await expect(wal.recover()).resolves.toBe(true);
+    expect(wal._pendingDeletes.size).toBe(0);
+    expect(idb.records.has('asset-1:glyph:a:glyph-tx')).toBe(false);
+    wal.close();
+});

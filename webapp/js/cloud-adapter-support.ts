@@ -1103,9 +1103,11 @@ export async function catchUpCloudDocument(options: {
                 }
             });
             if (response.status === 401 || response.status === 403) {
-                throw new Error(
+                const error = new Error(
                     `Live glyph catch-up failed (${response.status}) for ${options.documentId}`
-                );
+                ) as Error & { status?: number };
+                error.status = response.status;
+                throw error;
             }
             if (response.status === 404) {
                 lastError = new Error(

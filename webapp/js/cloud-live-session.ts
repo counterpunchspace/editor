@@ -460,6 +460,32 @@ export class CloudLiveSession {
         return timer;
     }
 
+    /** Abortable sleep that resolves `false` immediately on `disconnect()`. */
+    private _sleep(delayMs: number): Promise<boolean> {
+        if (this._disconnected || this._lifetimeAbort.signal.aborted) {
+            return Promise.resolve(false);
+        }
+        return new Promise<boolean>((resolve) => {
+            const signal = this._lifetimeAbort.signal;
+            const onAbort = () => {
+                if (timer !== null) {
+                    clearTimeout(timer);
+                    this._timers.delete(timer);
+                }
+                resolve(false);
+            };
+            const timer = this._scheduleTimer(() => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(true);
+            }, delayMs);
+            if (timer === null) {
+                resolve(false);
+                return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+        });
+    }
+
     private get _abortSignal(): AbortSignal {
         return this._lifetimeAbort.signal;
     }
@@ -807,51 +833,74 @@ export class CloudLiveSession {
         this._options.bridge.beginDeferredAfterSync?.();
         try {
             const { assetId, websiteBaseUrl, bridge } = this._options;
-            const token = this._token;
-            const roomUrl = this._roomUrl;
             const succeeded: string[] = [];
             const failures: Error[] = [];
             const failed: CatchUpBatchFailure[] = [];
+            const isAuthError = (error: unknown): boolean => {
+                const status = (error as { status?: number } | null)?.status;
+                if (status === 401 || status === 403) {
+                    return true;
+                }
+                return (
+                    error instanceof Error &&
+                    /Live glyph catch-up failed \(40[13]\)/.test(error.message)
+                );
+            };
+            const runCatchUp = async (
+                target: GlyphCatchUpTarget
+            ): Promise<boolean> =>
+                catchUpCloudDocument({
+                    bridge,
+                    token: this._token,
+                    roomUrl: this._roomUrl,
+                    websiteBaseUrl,
+                    assetId,
+                    documentId: target.documentId,
+                    expectedRevision: target.expectedRevision,
+                    resolveExpectedRevision:
+                        options?.matchCoreRevision === false
+                            ? undefined
+                            : () => {
+                                  const glyphId = target.documentId.startsWith(
+                                      'glyph:'
+                                  )
+                                      ? target.documentId.slice('glyph:'.length)
+                                      : '';
+                                  if (
+                                      !glyphId ||
+                                      typeof bridge.listGlyphRevisionTokens !==
+                                          'function'
+                                  ) {
+                                      return target.expectedRevision;
+                                  }
+                                  return bridge
+                                      .listGlyphRevisionTokens()
+                                      .find(
+                                          (entry) => entry.glyphId === glyphId
+                                      )?.revision;
+                              }
+                });
             await mapPool(
                 pending,
                 CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
                 async (target) => {
                     try {
-                        const ok = await catchUpCloudDocument({
-                            bridge,
-                            token,
-                            roomUrl,
-                            websiteBaseUrl,
-                            assetId,
-                            documentId: target.documentId,
-                            expectedRevision: target.expectedRevision,
-                            resolveExpectedRevision:
-                                options?.matchCoreRevision === false
-                                    ? undefined
-                                    : () => {
-                                          const glyphId =
-                                              target.documentId.startsWith(
-                                                  'glyph:'
-                                              )
-                                                  ? target.documentId.slice(
-                                                        'glyph:'.length
-                                                    )
-                                                  : '';
-                                          if (
-                                              !glyphId ||
-                                              typeof bridge.listGlyphRevisionTokens !==
-                                                  'function'
-                                          ) {
-                                              return target.expectedRevision;
-                                          }
-                                          return bridge
-                                              .listGlyphRevisionTokens()
-                                              .find(
-                                                  (entry) =>
-                                                      entry.glyphId === glyphId
-                                              )?.revision;
-                                      }
-                        });
+                        let ok: boolean;
+                        try {
+                            ok = await runCatchUp(target);
+                        } catch (error) {
+                            if (
+                                !this._disconnected &&
+                                isAuthError(error) &&
+                                (await this._refreshCredentialsOnce({
+                                    force: true
+                                }).catch(() => false))
+                            ) {
+                                ok = await runCatchUp(target);
+                            } else {
+                                throw error;
+                            }
+                        }
                         if (ok) {
                             succeeded.push(target.documentId);
                         }
@@ -1129,13 +1178,17 @@ export class CloudLiveSession {
             adapter.disconnect();
         }
         this._adapters.clear();
+        for (const adapter of this._connectingAdapters.values()) {
+            adapter.disconnect?.();
+        }
+        this._connectingAdapters.clear();
         this._connectAttempts.clear();
         this._connectInFlight.clear();
         this._connectRetryTimers.clear();
         this._layoutJoinCatchUp = Promise.resolve();
         // They stay in the WAL; the next session replays them.
         this._walRowsAwaitingState.clear();
-        this._desiredDocumentIds = new Set([FONT_CORE_DOCUMENT_ID]);
+        this._desiredDocumentIds.clear();
         this._reportedConnected = false;
         this._readyOnce = false;
         this._degradedRetries = 0;
@@ -1270,16 +1323,18 @@ export class CloudLiveSession {
         documentId?: string,
         dependsOn?: string[]
     ): Promise<boolean> {
-        return this._inWalOrder(
-            documentId || FONT_CORE_DOCUMENT_ID,
-            dependsOn,
-            () =>
-                this._writeOutgoingRow(
-                    update,
-                    collaborationMessage,
-                    documentId,
-                    dependsOn
-                )
+        const resolvedId = documentId || FONT_CORE_DOCUMENT_ID;
+        const hadSocket =
+            this._adapters.has(resolvedId) ||
+            this._connectingAdapters.has(resolvedId);
+        return this._inWalOrder(resolvedId, dependsOn, () =>
+            this._writeOutgoingRow(
+                update,
+                collaborationMessage,
+                documentId,
+                dependsOn,
+                { handToHttpIfSocketClosed: hadSocket }
+            )
         );
     }
 
@@ -1289,7 +1344,7 @@ export class CloudLiveSession {
         collaborationMessage?: CollaborationMessageEnvelope | null,
         documentId?: string,
         dependsOn?: string[],
-        options: { staged?: boolean } = {}
+        options: { staged?: boolean; handToHttpIfSocketClosed?: boolean } = {}
     ): Promise<boolean> {
         if (!update?.length) {
             return false;
@@ -1367,9 +1422,19 @@ export class CloudLiveSession {
             }
             if (!options.staged) {
                 // A staged row waits for its burst; nothing is sent yet.
-                this._adapters
-                    .get(resolvedDocumentId)
-                    ?.noteOutboundWalReady?.();
+                const adapter = this._adapters.get(resolvedDocumentId);
+                if (adapter) {
+                    adapter.noteOutboundWalReady?.();
+                } else if (
+                    options.handToHttpIfSocketClosed &&
+                    !this._disconnected &&
+                    resolvedDocumentId.startsWith('glyph:') &&
+                    !this._connectingAdapters.has(resolvedDocumentId)
+                ) {
+                    // The glyph's socket closed while this WAL write was in
+                    // flight: hand its unsent rows to HTTP so none strand.
+                    this._queueWalRowsForHttp(new Set([resolvedDocumentId]));
+                }
             }
             pushCollabIntegrityEvent('persist-outgoing', {
                 documentId: documentId || FONT_CORE_DOCUMENT_ID,
@@ -1389,17 +1454,27 @@ export class CloudLiveSession {
             if (error instanceof CloudWalPersistError) {
                 // The WAL kept the row in memory and retries the write, so
                 // the packet stays sendable; the caller still reports it.
+                const resolvedDocumentId = documentId || FONT_CORE_DOCUMENT_ID;
                 if (!options.staged) {
                     this._wal.releaseStaged({
                         assetId: this._options.assetId,
-                        documentId: documentId || FONT_CORE_DOCUMENT_ID,
+                        documentId: resolvedDocumentId,
                         clientTransactionId: messageKey
                     });
                 }
                 this._emitPendingSyncCount();
-                this._adapters
-                    .get(documentId || FONT_CORE_DOCUMENT_ID)
-                    ?.noteOutboundWalReady?.();
+                const adapter = this._adapters.get(resolvedDocumentId);
+                if (adapter) {
+                    adapter.noteOutboundWalReady?.();
+                } else if (
+                    options.handToHttpIfSocketClosed &&
+                    !options.staged &&
+                    !this._disconnected &&
+                    resolvedDocumentId.startsWith('glyph:') &&
+                    !this._connectingAdapters.has(resolvedDocumentId)
+                ) {
+                    this._queueWalRowsForHttp(new Set([resolvedDocumentId]));
+                }
                 throw error;
             }
             throw error;
@@ -1924,6 +1999,33 @@ export class CloudLiveSession {
             // Written even when the session closed meanwhile; the next
             // session sends it.
             await this._ensureWalLoaded();
+            if (
+                this._ackedClientTxKeys.has(
+                    `${documentId}\0${packet.clientTransactionId}`
+                ) ||
+                this._wal.isAcknowledged?.({
+                    assetId: this._options.assetId,
+                    documentId,
+                    clientTransactionId: packet.clientTransactionId
+                })
+            ) {
+                const outbox = this._httpOutboxes.get(documentId);
+                if (outbox) {
+                    const index = outbox.packets.indexOf(packet);
+                    if (index >= 0) {
+                        outbox.packets.splice(index, 1);
+                        this._httpPublishingCount = Math.max(
+                            0,
+                            this._httpPublishingCount - 1
+                        );
+                        if (!outbox.packets.length && !outbox.halted) {
+                            this._httpOutboxes.delete(documentId);
+                        }
+                        this._emitTransferActivity();
+                    }
+                }
+                return true;
+            }
             const existing = this._wal
                 .recordsFor(documentId)
                 .find(
@@ -2435,15 +2537,33 @@ export class CloudLiveSession {
                 connectOptions
             );
             if (connectedPromise) {
+                const signal = this._lifetimeAbort.signal;
+                let onAbort: (() => void) | null = null;
                 const timeout = new Promise<never>((_, rej) => {
+                    if (this._disconnected || signal.aborted) {
+                        rej(new Error('cloud session disconnected'));
+                        return;
+                    }
+                    onAbort = () =>
+                        rej(new Error('cloud session disconnected'));
+                    signal.addEventListener('abort', onAbort, { once: true });
                     connectTimer = this._scheduleTimer(
                         () => rej(new Error('cloud sync timed out')),
                         connectedTimeoutMs ?? 30_000
                     );
                 });
-                await Promise.race([connectedPromise, timeout]);
+                try {
+                    await Promise.race([connectedPromise, timeout]);
+                } finally {
+                    if (onAbort) {
+                        signal.removeEventListener('abort', onAbort);
+                    }
+                }
             }
-            if (this._desiredDocumentIds.has(documentId)) {
+            if (
+                !this._disconnected &&
+                this._desiredDocumentIds.has(documentId)
+            ) {
                 this._adapters.set(documentId, adapter);
                 this._connectAttempts.delete(documentId);
                 this._emitPendingSyncCount();
@@ -2768,12 +2888,16 @@ export class CloudLiveSession {
         if (this._glyphSocketDrains.has(documentId)) {
             return true;
         }
+        const hasUnackedSocketEdits =
+            this._wal.pendingCountFor(documentId) > 0 ||
+            (adapter.unacknowledgedOutboundPackets?.().length ?? 0) > 0 ||
+            this._walWriteChains.has(documentId);
         if (
             this._disconnected ||
             this._isReadOnly() ||
             !this._wal.isLoaded ||
             this._hasHttpBacklog(documentId) ||
-            this._wal.pendingCountFor(documentId) === 0 ||
+            !hasUnackedSocketEdits ||
             adapter.isTransportSynced?.() !== true
         ) {
             return false;
@@ -2793,7 +2917,12 @@ export class CloudLiveSession {
             this._closeDrainedGlyphSocket(documentId, adapter, outcome);
         };
         drain.unsubscribe = this._wal.onChange(() => {
-            if (!settled && this._wal.pendingCountFor(documentId) === 0) {
+            if (
+                !settled &&
+                this._wal.pendingCountFor(documentId) === 0 &&
+                (adapter.unacknowledgedOutboundPackets?.().length ?? 0) === 0 &&
+                !this._walWriteChains.has(documentId)
+            ) {
                 // Not inside the WAL change (an ack the socket is handling).
                 this._scheduleTimer(() => settle('acknowledged'), 0);
             }
@@ -3084,13 +3213,39 @@ export class CloudLiveSession {
         documentIds: string[]
     ): Promise<void> {
         for (const documentId of documentIds) {
-            const state = await fetchCloudDocumentStateWithLogId({
-                token: this._token,
-                roomUrl: this._roomUrl,
-                websiteBaseUrl: this._options.websiteBaseUrl,
-                assetId: this._options.assetId,
-                documentId
-            });
+            if (this._disconnected) {
+                return;
+            }
+            let state;
+            try {
+                state = await fetchCloudDocumentStateWithLogId({
+                    token: this._token,
+                    roomUrl: this._roomUrl,
+                    websiteBaseUrl: this._options.websiteBaseUrl,
+                    assetId: this._options.assetId,
+                    documentId
+                });
+            } catch (error) {
+                const status =
+                    error instanceof CloudRoomHttpError ? error.status : null;
+                if (
+                    !this._disconnected &&
+                    (status === 401 || status === 403) &&
+                    (await this._refreshCredentialsOnce({ force: true }).catch(
+                        () => false
+                    ))
+                ) {
+                    state = await fetchCloudDocumentStateWithLogId({
+                        token: this._token,
+                        roomUrl: this._roomUrl,
+                        websiteBaseUrl: this._options.websiteBaseUrl,
+                        assetId: this._options.assetId,
+                        documentId
+                    });
+                } else {
+                    throw error;
+                }
+            }
             if (state) {
                 const applied = this._options.bridge.applyDocumentCatchUp?.(
                     documentId,
@@ -3128,6 +3283,9 @@ export class CloudLiveSession {
                 continue;
             }
             for (;;) {
+                if (this._disconnected) {
+                    throw new Error('cloud session disconnected');
+                }
                 const url = normalizeCloudShardHttpUrl(
                     this._roomUrl,
                     this._options.websiteBaseUrl,
@@ -3136,7 +3294,8 @@ export class CloudLiveSession {
                 );
                 const response = await fetch(url, {
                     cache: 'no-store',
-                    headers: { Authorization: `Bearer ${this._token}` }
+                    headers: { Authorization: `Bearer ${this._token}` },
+                    signal: this._abortSignal
                 }).catch(() => null);
                 if (response?.ok) {
                     const bytes = new Uint8Array(await response.arrayBuffer());
@@ -3149,9 +3308,9 @@ export class CloudLiveSession {
                         `layout room ${documentId} was not stored in time`
                     );
                 }
-                await new Promise<void>((resolve) => {
-                    this._scheduleTimer(() => resolve(), 500);
-                });
+                if (!(await this._sleep(500))) {
+                    throw new Error('cloud session disconnected');
+                }
             }
         }
     }
@@ -3168,7 +3327,7 @@ export class CloudLiveSession {
         timeoutMs = 30_000
     ): Promise<void> {
         const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
+        while (!this._disconnected && Date.now() < deadline) {
             const pending = [
                 FONT_CORE_DOCUMENT_ID,
                 FONT_DEPS_DOCUMENT_ID,
@@ -3193,9 +3352,12 @@ export class CloudLiveSession {
             if (remaining <= 0) {
                 break;
             }
-            await new Promise<void>((resolve) => {
-                this._scheduleTimer(() => resolve(), Math.min(50, remaining));
-            });
+            if (!(await this._sleep(Math.min(50, remaining)))) {
+                throw new Error('cloud session disconnected');
+            }
+        }
+        if (this._disconnected) {
+            throw new Error('cloud session disconnected');
         }
         console.warn(
             'CloudLiveSession: live shard sync timed out; continuing with HTTP catch-up'

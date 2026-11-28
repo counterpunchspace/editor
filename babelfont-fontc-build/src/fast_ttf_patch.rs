@@ -695,7 +695,9 @@ fn splice_hvar(
     let (varstore, varidx_map) = builder.build();
     let varidx_map: DeltaSetIndexMap = var_idxes
         .into_iter()
-        .map(|idx| varidx_map.get(idx).unwrap())
+        .map(|idx| varidx_map.get(idx))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
         .collect();
     let hvar = Hvar::new(varstore, Some(varidx_map), None, None);
     write_fonts::dump_table(&hvar).ok()
