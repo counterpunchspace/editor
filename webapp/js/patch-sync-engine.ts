@@ -6090,12 +6090,22 @@ export class PatchSyncEngine {
             : documentIds[0];
         const renames = this._collectGlyphRenamesFromEntries(entries);
         for (const entry of entries) {
-            const documentId = this._documentIdForHistoryEntry(entry, renames);
-            const own = byDocument.get(documentId);
-            if (own) {
-                own.push(entry);
+            const targetDocIds = this._documentIdsForHistoryEntry(
+                entry,
+                renames
+            );
+            let matchedAny = false;
+            for (const targetDocId of targetDocIds) {
+                const own = byDocument.get(targetDocId);
+                if (own) {
+                    own.push(entry);
+                    matchedAny = true;
+                }
+            }
+            if (matchedAny) {
                 continue;
             }
+            const documentId = targetDocIds[0] ?? FONT_CORE_DOCUMENT_ID;
             // A glyph document that sent no packet did not change: its
             // drawing entries describe no packet, least of all another
             // document's.
@@ -14152,7 +14162,10 @@ export class PatchSyncEngine {
                                 );
                                 return (
                                     this.documentIdForPath(applyPath) ===
-                                    documentId
+                                        documentId ||
+                                    this._extraLayoutDocumentIds(
+                                        applyPath
+                                    ).includes(documentId)
                                 );
                             }
                         );

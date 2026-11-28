@@ -2717,16 +2717,30 @@ export class CloudPlugin extends FilesystemPlugin {
                 : activeEditorGlyphNames().filter(
                       (name) => !!name && name !== 'undefined'
                   );
-        const { seedIds, layoutIds } = resolveHydrationSeeds({
-            fontJson,
-            text: input.text,
-            glyphNames: [...(input.glyphNames || []), ...editorGlyphNames]
-        });
+        const isDeletedOrEmptied = (documentId: string): boolean =>
+            bridge.isDeletedGlyphDocument?.(documentId) === true ||
+            bridge.isEmptyGlyphDocument?.(documentId) === true;
+        const { seedIds: rawSeedIds, layoutIds: rawLayoutIds } =
+            resolveHydrationSeeds({
+                fontJson,
+                text: input.text,
+                glyphNames: [...(input.glyphNames || []), ...editorGlyphNames]
+            });
+        const seedIds = rawSeedIds.filter(
+            (glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId))
+        );
+        const layoutIds = rawLayoutIds.filter(
+            (glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId))
+        );
         if (!seedIds.length) {
             return [];
         }
         const catalog = Object.values(owned.glyphCatalog).filter(
-            (entry) => entry.glyphId && entry.deleted !== true && entry.name
+            (entry) =>
+                entry.glyphId &&
+                entry.deleted !== true &&
+                entry.name &&
+                !isDeletedOrEmptied(glyphDocumentId(entry.glyphId))
         );
         const catalogEntries = catalog.map((entry) => ({
             glyphId: entry.glyphId,
@@ -2735,7 +2749,9 @@ export class CloudPlugin extends FilesystemPlugin {
                 ? { componentIds: entry.componentIds }
                 : {})
         }));
-        const catalogIds = liveCatalogGlyphIds(owned.glyphCatalog);
+        const catalogIds = liveCatalogGlyphIds(owned.glyphCatalog).filter(
+            (glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId))
+        );
         const idToName = new Map(
             catalog.map((entry) => [entry.glyphId, entry.name])
         );
@@ -2784,9 +2800,9 @@ export class CloudPlugin extends FilesystemPlugin {
                         ),
                     applyGlyphUpdate: (documentId, bytes) => {
                         // Deleted while this hydrate ran (its catalog entry
-                        // became a tombstone): its document is not made
-                        // again from what the room still holds.
-                        if (bridge.isDeletedGlyphDocument?.(documentId)) {
+                        // became a tombstone or its resident shard was emptied):
+                        // its document is not made again from what the room still holds.
+                        if (isDeletedOrEmptied(documentId)) {
                             deletedDuringHydrate.add(documentId);
                             recordCollabTrace(
                                 'hydrate-skip',
@@ -2824,7 +2840,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         }
                     },
                     isDeletedGlyphDocument: (documentId) =>
-                        bridge.isDeletedGlyphDocument?.(documentId) === true,
+                        isDeletedOrEmptied(documentId),
                     depsMap: () => bridge.depsDoc.getMap('deps'),
                     isCurrent,
                     glyphRevision: (glyphId) => {
@@ -2872,7 +2888,10 @@ export class CloudPlugin extends FilesystemPlugin {
                         ? resolveHydrationSeeds({
                               fontJson,
                               glyphNames: input.glyphNames
-                          }).seedIds
+                          }).seedIds.filter(
+                              (glyphId) =>
+                                  !isDeletedOrEmptied(glyphDocumentId(glyphId))
+                          )
                         : undefined,
                 fetchGlyphs: async (documentIds) => {
                     credentials ||= this._fetchRoomToken(assetId);

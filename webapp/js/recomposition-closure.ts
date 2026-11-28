@@ -222,7 +222,9 @@ export function deriveEditKindsFromOperations(
             path.length >= 5 &&
             path[0] === 'glyphs' &&
             path[2] === 'layers' &&
-            path[4] === 'anchors'
+            (path[4] === 'anchors' ||
+                path[4] === 'anchorsById' ||
+                path[4] === 'anchorOrder')
         ) {
             kinds.add('anchor');
             continue;
@@ -231,7 +233,7 @@ export function deriveEditKindsFromOperations(
             path.length >= 5 &&
             path[0] === 'glyphs' &&
             path[2] === 'layers' &&
-            path[4] === 'nodes'
+            (path[4] === 'nodes' || path[4] === 'nodePositionsById')
         ) {
             kinds.add('outline');
             continue;
@@ -240,7 +242,9 @@ export function deriveEditKindsFromOperations(
             path.length >= 5 &&
             path[0] === 'glyphs' &&
             path[2] === 'layers' &&
-            path[4] === 'shapes'
+            (path[4] === 'shapes' ||
+                path[4] === 'shapeDataById' ||
+                path[4] === 'shapeOrder')
         ) {
             // Shape ops may be path geometry or component transforms.
             kinds.add('outline');

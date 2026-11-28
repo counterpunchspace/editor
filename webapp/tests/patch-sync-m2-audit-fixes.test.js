@@ -99,10 +99,12 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
         const engine = new PatchSyncEngine('layout2-station-undo');
         engine.initFromJson(fontJson);
         engine.adoptRoomLayout({
+            version: 2,
             catalogBuckets: 2,
             kerningBuckets: 2
         });
         engine.publishAdoptedRoomLayout();
+        expect(engine.roomLayout).not.toBeNull();
 
         const removedStation = JSON.parse(JSON.stringify(fontJson.masters[0]));
         fontJson.masters.splice(0, 1);
@@ -638,6 +640,117 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
         } finally {
             editorView.remove();
             engine.destroy();
+        }
+    });
+
+    test('Seed 4002: Room Layout 2 whole-kerning edit hashing to kerning:1 relays real history entry to linked window', () => {
+        const {
+            kerningRoomFor
+        } = require('../js/filesystem-plugins/cloud-room-layout');
+        const { withFullReplayValues } = require('../js/collaboration-message');
+        const layout = { version: 2, catalogBuckets: 3, kerningBuckets: 3 };
+        // Pick a pair that hashes to a non-zero kerning bucket (kerning:1 or kerning:2).
+        const candidates = ['A:B', 'A:V', 'B:A', '@L:a', 'V:A', 'T:o', 'o:v'];
+        const nonZeroPair = candidates.find(
+            (pair) => kerningRoomFor(layout, pair) !== 'kerning:0'
+        );
+        expect(nonZeroPair).toBeDefined();
+        const targetBucket = kerningRoomFor(layout, nonZeroPair);
+
+        const mainJson = makeTwoStationFont();
+        mainJson.masters[1].kerning = { [nonZeroPair]: -50 };
+        const linkedJson = JSON.parse(JSON.stringify(mainJson));
+
+        const mainEngine = new PatchSyncEngine('main-kern-bucket');
+        const linkedEngine = new PatchSyncEngine('linked-kern-bucket');
+        mainEngine.initFromJson(mainJson);
+        mainEngine.adoptRoomLayout(layout);
+        mainEngine.publishAdoptedRoomLayout();
+        linkedEngine.setFontJson(linkedJson);
+        linkedEngine.applyDocumentSetState(mainEngine.encodeDocumentSet());
+
+        const relayed = [];
+        mainEngine.onLocalUpdate((update, message, entries, documentId) => {
+            relayed.push({ update, message, entries, documentId });
+        });
+
+        const editorView = document.createElement('div');
+        editorView.id = 'view-editor';
+        editorView.classList.add('focused');
+        document.body.appendChild(editorView);
+
+        try {
+            // Linked window makes a drawing edit on A/m2, then undoes it.
+            linkedEngine.beginTransaction('Edit A width', null, {
+                compileChangeSource: 'test-sync',
+                compileEditType: null
+            });
+            linkedEngine.recordChange(
+                ['glyphs', 'A', 'layers', 'm2'],
+                'width',
+                550,
+                580
+            );
+            linkedEngine.endTransaction();
+            expect(linkedEngine.undo('A', 'm2', null, 'canvas')).not.toBeNull();
+
+            // Main window deletes the kerning pair via whole-map masters.1.kerning write.
+            relayed.length = 0;
+            const prevKerning = { ...mainJson.masters[1].kerning };
+            mainJson.masters[1].kerning = {};
+            mainEngine.beginTransaction('Delete kerning pair', null, {
+                compileChangeSource: 'keyboard-kerning-value',
+                compileEditType: 'kerning-value'
+            });
+            mainEngine.recordChange(['masters', 1], 'kerning', prevKerning, {});
+            mainEngine.endTransaction();
+
+            const kernPacket = relayed.find(
+                (packet) => packet.documentId === targetBucket
+            );
+            expect(kernPacket).toBeDefined();
+            expect(kernPacket.message.metadata.undoSurfaceAffinity).toBe(
+                'canvas'
+            );
+            expect(kernPacket.message.changes[0].path).toBe(
+                'masters.1.kerning'
+            );
+
+            for (const packet of relayed.splice(0)) {
+                linkedEngine.applyRemoteUpdate(
+                    packet.update,
+                    undefined,
+                    packet.message
+                        ? [withFullReplayValues(packet.message, packet.entries)]
+                        : undefined,
+                    packet.documentId,
+                    { captureInUndo: true, fromCollaborator: false }
+                );
+            }
+
+            // Main undoes the kerning delete; relay undo to linked window.
+            expect(mainEngine.undo('B', 'm2', null, 'canvas')).not.toBeNull();
+            for (const packet of relayed.splice(0)) {
+                linkedEngine.applyRemoteUpdate(
+                    packet.update,
+                    undefined,
+                    packet.message
+                        ? [withFullReplayValues(packet.message, packet.entries)]
+                        : undefined,
+                    packet.documentId,
+                    { captureInUndo: true, fromCollaborator: false }
+                );
+            }
+
+            // Linked window redoes on A/m2 — must redo the kerning delete (NOT the discarded A/m2 width edit).
+            const redone = linkedEngine.redo('A', 'm2', null, 'canvas');
+            expect(redone).not.toBeNull();
+            expect(linkedJson.masters[1].kerning).toEqual({});
+            expect(linkedJson.glyphs[0].layers[1].width).toBe(550);
+        } finally {
+            editorView.remove();
+            mainEngine.destroy();
+            linkedEngine.destroy();
         }
     });
 });
