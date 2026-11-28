@@ -109,6 +109,7 @@ import {
     loadFuzzFont,
     openFuzzGlyph,
     metricsKeyMismatches,
+    parseMetricsKey,
     readChangeLogTail,
     readCompiledOutlines,
     readCompositionMismatches,
@@ -296,6 +297,70 @@ function compositePlacementKey(value: string | undefined): string | null {
         width: drawing.width ?? null,
         translations: shapes.map((shape: any) => shape.translation ?? null)
     });
+}
+
+function onlyMetricsKeyGeometryChanged(
+    beforeValue: string | undefined,
+    afterValue: string | undefined,
+    allowHorizontalShift: boolean
+): boolean {
+    if (!beforeValue || !afterValue) {
+        return false;
+    }
+    const prev = JSON.parse(beforeValue);
+    const next = JSON.parse(afterValue);
+    if (!allowHorizontalShift) {
+        return (
+            JSON.stringify({ ...prev, width: null }) ===
+            JSON.stringify({ ...next, width: null })
+        );
+    }
+    const round = (value: number) => Math.round(value * 100) / 100;
+    let dx: number | null = null;
+    for (let i = 0; i < (prev?.shapes?.length ?? 0) && dx === null; i++) {
+        const prevShape = prev.shapes[i];
+        const nextShape = next?.shapes?.[i];
+        if (prevShape?.nodes?.length && nextShape?.nodes?.length) {
+            dx = nextShape.nodes[0][0] - prevShape.nodes[0][0];
+        } else if (prevShape?.translation && nextShape?.translation) {
+            dx = nextShape.translation[0] - prevShape.translation[0];
+        }
+    }
+    if (dx === null && prev?.anchors?.length && next?.anchors?.length) {
+        dx = next.anchors[0][1] - prev.anchors[0][1];
+    }
+    const shift = dx ?? 0;
+    const shiftedPrev = {
+        ...prev,
+        width: null,
+        shapes: (prev?.shapes ?? []).map((shape: any) =>
+            shape?.reference
+                ? {
+                      ...shape,
+                      translation: shape.translation
+                          ? [
+                                round(shape.translation[0] + shift),
+                                shape.translation[1]
+                            ]
+                          : shape.translation
+                  }
+                : {
+                      ...shape,
+                      nodes: (shape?.nodes ?? []).map((node: any[]) => [
+                          round(node[0] + shift),
+                          ...node.slice(1)
+                      ])
+                  }
+        ),
+        anchors: (prev?.anchors ?? []).map((anchor: any[]) => [
+            anchor[0],
+            round(anchor[1] + shift),
+            anchor[2]
+        ])
+    };
+    return (
+        JSON.stringify(shiftedPrev) === JSON.stringify({ ...next, width: null })
+    );
 }
 
 /** Keys whose value changed, appeared or disappeared. */
@@ -1851,6 +1916,17 @@ test.describe('cloud collaboration fuzz', () => {
                 const op = !instances.length
                     ? 'add'
                     : pick(['add', 'edit', 'edit', 'remove'] as const);
+                const chosen = op === 'add' ? null : pick(instances);
+                const currentWght = chosen?.location?.wght;
+                const wghtChoices = [100, 200, 300, 400, 500, 600, 700, 800];
+                const wght =
+                    op === 'edit'
+                        ? pick(
+                              wghtChoices.filter(
+                                  (value) => value !== currentWght
+                              )
+                          )
+                        : pick(wghtChoices);
                 return {
                     kind: 'instance',
                     master: FUZZ_STATIONS[0].id,
@@ -1858,8 +1934,8 @@ test.describe('cloud collaboration fuzz', () => {
                     id:
                         op === 'add'
                             ? `fuzz-${Math.floor(random() * 1_000_000)}`
-                            : pick(instances).id,
-                    wght: 100 + Math.floor(random() * 8) * 100
+                            : chosen.id,
+                    wght
                 };
             };
             const fontInfoEdit = (): FuzzEdit => ({
@@ -2774,11 +2850,86 @@ test.describe('cloud collaboration fuzz', () => {
                             );
                         }
                     }
+                    // Similarly, restoring a source glyph's drawing recomputes
+                    // any glyph whose left/right metrics key references it
+                    // (even if the key was added later by a collaborator).
+                    // Only exclude the dependent drawing when its change is
+                    // strictly width (for rightMetricsKey) or width + constant
+                    // horizontal shift (for leftMetricsKey); exact values are
+                    // already verified by `metricsKeyMismatches`.
+                    const changedLayers = new Set(
+                        changed.filter((key) => key.includes('/'))
+                    );
+                    const metricsKeyDependentSides = new Map<
+                        string,
+                        { left: boolean; right: boolean }
+                    >();
+                    let dependentChanged = true;
+                    while (dependentChanged) {
+                        dependentChanged = false;
+                        for (const [glyph, glyphProps] of Object.entries(
+                            snapshot.props
+                        )) {
+                            const leftKey = parseMetricsKey(
+                                (glyphProps as any)?.leftMetricsKey
+                            );
+                            const rightKey = parseMetricsKey(
+                                (glyphProps as any)?.rightMetricsKey
+                            );
+                            if (!leftKey && !rightKey) {
+                                continue;
+                            }
+                            const prefix = `${glyph}/`;
+                            for (const key of changedLayers) {
+                                if (!key.startsWith(prefix)) {
+                                    continue;
+                                }
+                                const layer = key.slice(prefix.length);
+                                const leftHit =
+                                    !!leftKey &&
+                                    changedLayers.has(`${leftKey[0]}/${layer}`);
+                                const rightHit =
+                                    !!rightKey &&
+                                    changedLayers.has(
+                                        `${rightKey[0]}/${layer}`
+                                    );
+                                if (!leftHit && !rightHit) {
+                                    continue;
+                                }
+                                const prev = metricsKeyDependentSides.get(
+                                    key
+                                ) ?? { left: false, right: false };
+                                const next = {
+                                    left: prev.left || leftHit,
+                                    right: prev.right || rightHit
+                                };
+                                if (
+                                    !metricsKeyDependentSides.has(key) ||
+                                    next.left !== prev.left ||
+                                    next.right !== prev.right
+                                ) {
+                                    metricsKeyDependentSides.set(key, next);
+                                    dependentChanged = true;
+                                }
+                            }
+                        }
+                    }
                     const ownChanged = changed.filter((key) => {
                         const slash = key.indexOf('/');
                         if (
                             slash > 0 &&
                             metricsKeyChangedGlyphs.has(key.slice(0, slash))
+                        ) {
+                            return false;
+                        }
+                        const depSides = metricsKeyDependentSides.get(key);
+                        if (
+                            depSides &&
+                            onlyMetricsKeyGeometryChanged(
+                                before[key],
+                                after[key],
+                                depSides.left
+                            )
                         ) {
                             return false;
                         }

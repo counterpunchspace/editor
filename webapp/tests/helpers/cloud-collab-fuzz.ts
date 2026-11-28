@@ -2653,7 +2653,7 @@ export async function readCompositionMismatches(page: Page): Promise<string[]> {
  * A glyph-level metrics key the check can evaluate (`=name`, `=name+10`,
  * `=name-5`), as [source glyph, offset]; null for anything else.
  */
-function parseMetricsKey(value: unknown): [string, number] | null {
+export function parseMetricsKey(value: unknown): [string, number] | null {
     const match =
         /^=?\s*([A-Za-z0-9._-]+?)\s*(?:([+-])\s*(\d+(?:\.\d+)?))?$/.exec(
             String(value ?? '')
