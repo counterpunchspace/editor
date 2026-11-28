@@ -963,4 +963,87 @@ describe('linked window collaborator relay', () => {
         expect(applyRemoteUpdate.mock.calls[1][4]).toBeUndefined();
         sync.destroy();
     });
+
+    test('linked window requests hydration when an undo delta arrives for an unloaded glyph before catalog resurrection', async () => {
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => false,
+            isLinkedWindow: () => true
+        };
+        const ensureSparseHydration = jest.fn(async () => ['fuzz.g842533']);
+        const prevCloudPlugin = window.cloudPlugin;
+        const prevFontManager = window.fontManager;
+        window.cloudPlugin = { ensureSparseHydration };
+        window.fontManager = undefined;
+
+        const glyphId = '1bf2d229-468f-4584-bf86-c6350bc434af';
+        const glyphDocId = `glyph:${glyphId}`;
+        // Build a genuine non-complete Yjs delta (clock > 0).
+        const doc = new Y.Doc();
+        doc.transact(() => {
+            doc.getMap('glyph').set('name', 'fuzz.g842533');
+        });
+        const svBefore = Y.encodeStateVector(doc);
+        doc.transact(() => {
+            doc.getMap('glyph').set('width', 500);
+        });
+        const undoDelta = Y.encodeStateAsUpdate(doc, svBefore);
+
+        let catalogResurrected = false;
+        const applyRemoteUpdate = jest.fn((_update, _entries, _msgs, docId) => {
+            if (docId === 'catalog:0') {
+                catalogResurrected = true;
+            }
+            return true;
+        });
+        const bridge = {
+            windowId: 'linked',
+            onLocalUpdate: () => {},
+            getDocumentInstance: (id) => (id === glyphDocId ? null : {}),
+            hasResidentGlyphDocument: () => false,
+            getFontJsonSnapshot: () => ({
+                glyphCatalog: {
+                    [glyphId]: {
+                        glyphId,
+                        name: 'fuzz.g842533',
+                        deleted: !catalogResurrected
+                    }
+                }
+            }),
+            applyRemoteUpdate
+        };
+
+        const sync = new WindowSync(bridge, 'test-linked-held-undo-delta');
+        try {
+            sync._applyInboundYjsMessages(
+                [
+                    {
+                        updates: [
+                            {
+                                update: undoDelta,
+                                documentId: glyphDocId
+                            },
+                            {
+                                update: new Uint8Array([1]),
+                                documentId: 'catalog:0'
+                            }
+                        ]
+                    }
+                ],
+                { updateBytes: 0, collaborationMessageCount: 0 }
+            );
+            expect(sync.heldUntilLoadedCount(glyphDocId)).toBe(1);
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(ensureSparseHydration).toHaveBeenCalledWith({
+                glyphNames: ['fuzz.g842533'],
+                purpose: 'ui'
+            });
+        } finally {
+            sync.destroy();
+            window.cloudPlugin = prevCloudPlugin;
+            window.fontManager = prevFontManager;
+        }
+    });
 });

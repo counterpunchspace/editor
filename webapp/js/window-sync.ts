@@ -2001,36 +2001,54 @@ export class WindowSync {
         console.log(
             `holding a packet for ${documentId} until it is loaded (${this._heldUntilLoaded.count(documentId)} waiting)`
         );
+        const isMain = window.windowRole?.isMainWindow?.() === true;
+        const isLinked = window.windowRole?.isLinkedWindow?.() === true;
         if (
-            window.windowRole?.isMainWindow?.() === true &&
             documentId.startsWith('glyph:') &&
-            packet.fromCollaborator !== true
+            ((isMain && packet.fromCollaborator !== true) || isLinked)
         ) {
-            const glyphName = this._glyphNameForId(
-                documentId.slice('glyph:'.length)
-            );
-            if (glyphName && !this._missingGlyphHydrationNames.has(glyphName)) {
-                this._missingGlyphHydrationNames.add(glyphName);
-                const hydrator =
-                    typeof window.fontManager?.ensureSparseHydration ===
-                    'function'
-                        ? (input: { glyphNames: string[]; purpose: 'ui' }) =>
-                              window.fontManager.ensureSparseHydration(input)
-                        : (input: { glyphNames: string[]; purpose: 'ui' }) =>
-                              window.cloudPlugin?.ensureSparseHydration?.(
-                                  input
-                              ) ?? Promise.resolve([]);
-                void hydrator({ glyphNames: [glyphName], purpose: 'ui' })
-                    .then(
-                        () => undefined,
-                        () => undefined
-                    )
-                    .finally(() => {
-                        this._missingGlyphHydrationNames.delete(glyphName);
-                    });
-            }
+            // Defer until the current inbound batch finishes so sibling
+            // `font-core` / `catalog` packets (e.g. an undo restoring a
+            // deleted glyph) apply before resolving the glyph's name.
+            queueMicrotask(() => {
+                this._requestHydrationForHeldGlyph(documentId);
+            });
         }
         return [];
+    }
+
+    /** Ask to hydrate an unloaded glyph shard that has held deltas waiting. */
+    private _requestHydrationForHeldGlyph(documentId: string): void {
+        if (
+            this._destroyed ||
+            !documentId.startsWith('glyph:') ||
+            !this._heldUntilLoaded.has(documentId) ||
+            documentIsLoaded(this._bridge, documentId)
+        ) {
+            return;
+        }
+        const glyphName = this._glyphNameForId(
+            documentId.slice('glyph:'.length)
+        );
+        if (!glyphName || this._missingGlyphHydrationNames.has(glyphName)) {
+            return;
+        }
+        this._missingGlyphHydrationNames.add(glyphName);
+        const hydrator =
+            typeof window.fontManager?.ensureSparseHydration === 'function'
+                ? (input: { glyphNames: string[]; purpose: 'ui' }) =>
+                      window.fontManager.ensureSparseHydration(input)
+                : (input: { glyphNames: string[]; purpose: 'ui' }) =>
+                      window.cloudPlugin?.ensureSparseHydration?.(input) ??
+                      Promise.resolve([]);
+        void hydrator({ glyphNames: [glyphName], purpose: 'ui' })
+            .then(
+                () => undefined,
+                () => undefined
+            )
+            .finally(() => {
+                this._missingGlyphHydrationNames.delete(glyphName);
+            });
     }
 
     private _hasLoadedHeldDeltas(): boolean {
@@ -2148,6 +2166,15 @@ export class WindowSync {
                         }
                     }
                     this._stopDocument(packetDocumentId, error);
+                }
+            }
+        }
+        // If a catalog or core packet in this batch restored a glyph whose
+        // delta was already held from an earlier message, hydrate it now.
+        if (window.windowRole?.isLinkedWindow?.() === true) {
+            for (const documentId of this._heldUntilLoaded.documentIds()) {
+                if (documentId.startsWith('glyph:')) {
+                    this._requestHydrationForHeldGlyph(documentId);
                 }
             }
         }

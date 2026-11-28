@@ -2125,11 +2125,16 @@ test.describe('cloud collaboration fuzz', () => {
                 page.evaluate(() => {
                     const log: any[] =
                         (window as any).patchSyncEngine?._changeLog ?? [];
-                    const own = log.filter(
-                        (entry) =>
-                            entry.historyAction === 'change' &&
-                            entry.transactionLabel !== 'Glyph revision'
-                    );
+                    const isUserHistoryEntry = (entry: any) =>
+                        entry.historyAction === 'change' &&
+                        entry.transactionLabel !== 'Glyph revision' &&
+                        entry.transactionLabel !== 'Update cloud catalog' &&
+                        entry.path !== 'fontDeps' &&
+                        !String(entry.path || '').startsWith(
+                            'glyphRevisions.'
+                        ) &&
+                        !String(entry.path || '').startsWith('glyphCatalog.');
+                    const own = log.filter(isUserHistoryEntry);
                     const last = own.at(-1);
                     if (!last) {
                         return false;
@@ -2156,11 +2161,18 @@ test.describe('cloud collaboration fuzz', () => {
                     (glyph) => {
                         const log: any[] =
                             (window as any).patchSyncEngine?._changeLog ?? [];
-                        const own = log.filter(
-                            (entry) =>
-                                entry.historyAction === 'change' &&
-                                entry.transactionLabel !== 'Glyph revision'
-                        );
+                        const isUserHistoryEntry = (entry: any) =>
+                            entry.historyAction === 'change' &&
+                            entry.transactionLabel !== 'Glyph revision' &&
+                            entry.transactionLabel !== 'Update cloud catalog' &&
+                            entry.path !== 'fontDeps' &&
+                            !String(entry.path || '').startsWith(
+                                'glyphRevisions.'
+                            ) &&
+                            !String(entry.path || '').startsWith(
+                                'glyphCatalog.'
+                            );
+                        const own = log.filter(isUserHistoryEntry);
                         const last = own.at(-1);
                         if (!last || !glyph) {
                             return null;
@@ -2702,12 +2714,45 @@ test.describe('cloud collaboration fuzz', () => {
                     // the glyph it restores, even ones its edit did not
                     // touch: keys that changed only in what alignment
                     // derives are not the edit itself (the composite check
-                    // covers them).
-                    const ownChanged = changed.filter(
-                        (key) =>
+                    // covers them). Similarly, restoring a metrics key in
+                    // `props:<glyph>` recomputes that glyph's drawings against
+                    // the current reference glyph (already checked by
+                    // `metricsKeyMismatches`).
+                    const metricsKeyChangedGlyphs = new Set<string>();
+                    for (const key of changed) {
+                        if (!key.startsWith('props:')) {
+                            continue;
+                        }
+                        const prevProps = before[key]
+                            ? JSON.parse(before[key])
+                            : null;
+                        const nextProps = after[key]
+                            ? JSON.parse(after[key])
+                            : null;
+                        if (
+                            prevProps?.leftMetricsKey !==
+                                nextProps?.leftMetricsKey ||
+                            prevProps?.rightMetricsKey !==
+                                nextProps?.rightMetricsKey
+                        ) {
+                            metricsKeyChangedGlyphs.add(
+                                key.slice('props:'.length)
+                            );
+                        }
+                    }
+                    const ownChanged = changed.filter((key) => {
+                        const slash = key.indexOf('/');
+                        if (
+                            slash > 0 &&
+                            metricsKeyChangedGlyphs.has(key.slice(0, slash))
+                        ) {
+                            return false;
+                        }
+                        return (
                             withoutDerived(before[key]) !==
                             withoutDerived(after[key])
-                    );
+                        );
+                    });
                     // Which own item, if any, this change reverts or restores.
                     const matched = ownChanged.length
                         ? ownItems.find((item) => {
