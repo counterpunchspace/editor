@@ -1674,7 +1674,7 @@ test.describe('cloud collaboration fuzz', () => {
                 }
                 if (kind === 'component-transform') {
                     const currentScale =
-                        shapesOf(Q, master)[shape]?.transform?.scale?.[0] ?? 1;
+                        shapesOf(Q, master)[shape]?.scale?.[0] ?? 1;
                     const scaleChoices = [0.9, 1, 1.1].filter(
                         (s) => Math.abs(s - currentScale) > 1e-6
                     );

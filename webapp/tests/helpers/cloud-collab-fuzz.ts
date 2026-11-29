@@ -865,6 +865,7 @@ export async function readFuzzConvergeState(
                 first: sortedGroups(font?.first_kern_groups),
                 second: sortedGroups(font?.second_kern_groups)
             };
+            const bridge = w.patchSyncEngine;
             for (const name of allNames) {
                 const glyph = font?.findGlyph?.(name);
                 catalog[name] = [...(glyph?.codepoints ?? [])].sort(
@@ -875,6 +876,18 @@ export async function readFuzzConvergeState(
                     props[name] = null;
                     continue;
                 }
+                const docId = bridge?.glyphDocumentIdForName?.(name);
+                // On a glyph rename, `catalog:0` can update the model ahead of
+                // the resident `glyph:<id>` shard's HTTP catch-up. Include the
+                // resident shard's stored Y.Doc name so `converge()` waits for
+                // the shard catch-up before compiling the worker document set.
+                const shardName =
+                    docId && bridge?.hasResidentGlyphDocument?.(docId) === true
+                        ? (bridge
+                              .getDocumentInstance?.(docId)
+                              ?.getMap?.('glyph')
+                              ?.get?.('name') ?? null)
+                        : name;
                 const layers: any[] =
                     (glyph.toJSON?.() ?? glyph.data)?.layers ?? [];
                 glyphs[name] = Object.fromEntries(
@@ -897,6 +910,7 @@ export async function readFuzzConvergeState(
                     })
                 );
                 props[name] = {
+                    shardName,
                     category: glyph.category ?? null,
                     production_name: glyph.production_name ?? null,
                     exported: glyph.exported !== false,
