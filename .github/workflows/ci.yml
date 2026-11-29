@@ -331,6 +331,8 @@ jobs:
             - name: Build website
               run: npm run build
               working-directory: _cloud_e2e/website
+              env:
+                  EDITOR_DOCS_DIR: ${{ github.workspace }}/documentation
 
             - name: Resolve collab root
               id: collab

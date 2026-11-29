@@ -334,6 +334,8 @@ jobs:
             - name: Build website
               run: npm run build
               working-directory: _cutover/website
+              env:
+                  EDITOR_DOCS_DIR: ${{ github.workspace }}/documentation
 
             - name: Install editor webapp dependencies
               run: npm install --prefix webapp
@@ -584,6 +586,8 @@ jobs:
             - name: Build website
               run: npm run build
               working-directory: _cutover/website
+              env:
+                  EDITOR_DOCS_DIR: ${{ github.workspace }}/documentation
 
             - name: Bundle website functions
               run: npx wrangler pages functions build --outdir "$RUNNER_TEMP/functions"
