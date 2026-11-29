@@ -16369,7 +16369,22 @@ export class PatchSyncEngine {
         item: HistoryStackItem,
         direction: 'undo' | 'redo'
     ): boolean {
+        const resettleDerivedDrawings =
+            shouldResettleDerivedDrawingsOnHistoryReplay(
+                item,
+                !!this._getResettleFontModel()
+            );
         const paths = item.entries
+            .filter(
+                (entry) =>
+                    !(
+                        resettleDerivedDrawings &&
+                        isDerivedDrawingChangePath(
+                            entry.path,
+                            item.originatingGlyphName
+                        )
+                    )
+            )
             .map((entry) => String(entry.path || ''))
             .filter(Boolean);
         if (!paths.length) {

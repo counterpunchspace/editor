@@ -205,7 +205,7 @@ describe('history replay recomposes dependent composites', () => {
         );
         expect(
             packets.find((packet) => packet.documentId === adieresisRoom).paths
-        ).toContain('glyphs.adieresis.alt:layers.M1');
+        ).toContain('glyphs.adieresis.alt:layers.M1:');
 
         packets.length = 0;
         expect(engine.redo('a', 'M1')).not.toBeNull();

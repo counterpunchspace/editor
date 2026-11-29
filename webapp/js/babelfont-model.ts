@@ -7451,6 +7451,7 @@ export class Drawing extends ArrayElementBase {
     }
 
     setDirectSidebearing(side: SidebearingSide, value: number): void {
+        assertModelMutationAllowed();
         assertFiniteDrawingMetric(side, value);
         if (side === 'left') {
             const currentLsb = this.getDirectSidebearing('left');
@@ -14081,7 +14082,7 @@ export class Font extends ModelBase {
         // Without this the whole font is re-walked and every key re-parsed on
         // each recomputeMetricsKeys() — once per pointer tick during a drag.
         const cached = this._metricsKeyDependencyEntries;
-        if (cached === null) {
+        if (cached === null || cached.length === 0) {
             const built = this._buildMetricsKeyDependencyEntries();
             this._metricsKeyDependencyLookup = null;
             this._metricsKeyDependencyEntries = built;

@@ -611,13 +611,6 @@ fn patch_filtered_font_cache_for_visual_commit(
         let Some(layer_json) = layer_json.as_ref() else {
             return Ok(false);
         };
-        let incoming_layer: babelfont::Layer =
-            serde_json::from_value(layer_json.clone()).map_err(|error| {
-                JsValue::from_str(&format!(
-                    "apply_yjs_update: failed to deserialize layer cache update for {}:{}: {}",
-                    target.glyph_name, target.layer_id, error
-                ))
-            })?;
         let Some(existing_layer) = base_arc
             .glyphs
             .get(target.glyph_name.as_str())
@@ -629,6 +622,13 @@ fn patch_filtered_font_cache_for_visual_commit(
         else {
             return Ok(false);
         };
+        let mut incoming_layer = existing_layer.clone();
+        apply_sparse_layer_json_to_cached_layer(
+            &mut incoming_layer,
+            &target.glyph_name,
+            &target.layer_id,
+            layer_json,
+        )?;
         if !layer_shape_topology_matches(existing_layer, &incoming_layer) {
             return Ok(false);
         }
@@ -3493,13 +3493,6 @@ fn try_build_filtered_preview_from_cache(
         {
             return Ok(None);
         }
-        let incoming_layer: babelfont::Layer =
-            serde_json::from_value(layer_json.clone()).map_err(|error| {
-                JsValue::from_str(&format!(
-                    "apply_preview_layer_overlay: failed to deserialize layer {}:{}: {}",
-                    target.glyph_name, target.layer_id, error
-                ))
-            })?;
         let Some(existing_layer) = base_filtered_arc
             .glyphs
             .get(target.glyph_name.as_str())
@@ -3511,6 +3504,18 @@ fn try_build_filtered_preview_from_cache(
         else {
             return Ok(None);
         };
+        // Sparse preview overlays (e.g. OutlineEditor working drawingData)
+        // may omit unchanged fields such as `master` or `location`; apply
+        // them onto a clone of `existing_layer` (matching
+        // `replace_layer_in_font_cache`) so `DefaultForMaster` is never
+        // clobbered into `FreeFloating` (`NoDefaultLocation`).
+        let mut incoming_layer = existing_layer.clone();
+        apply_sparse_layer_json_to_cached_layer(
+            &mut incoming_layer,
+            &target.glyph_name,
+            &target.layer_id,
+            layer_json,
+        )?;
         if !layer_shape_topology_matches(existing_layer, &incoming_layer) {
             return Ok(None);
         }
@@ -18849,6 +18854,76 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&res).expect("valid json");
         assert_eq!(parsed["skipped"], "ydoc_not_initialized");
         assert!(GLYPH_DOCS.lock().unwrap().is_empty());
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn try_build_filtered_preview_preserves_master_for_sparse_overlay_without_master_field() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let font: babelfont::Font = serde_json::from_value(font_json).unwrap();
+        let subset_key = "A";
+        let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let opts = CompilationOptions {
+            skip_features: true,
+            skip_kerning: true,
+            dont_use_production_names: true,
+            drop_incompatible_paths: true,
+            produce_varc_table: false,
+            ..Default::default()
+        };
+        *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
+            subset_key: subset_key.to_string(),
+            filter_epoch: current_filter_epoch,
+            cache_epoch: current_base_epoch,
+            options_fingerprint: options_filter_fingerprint(&opts),
+            font: Arc::new(font),
+        });
+
+        let target = LayerTarget {
+            glyph_name: "A".to_string(),
+            layer_id: "layer-1".to_string(),
+        };
+        // Sparse overlay omitting `master` (mirrors OutlineEditor working drawingData).
+        let sparse_layer = serde_json::json!({
+            "id": "layer-1",
+            "width": 612,
+            "shapes": []
+        });
+        let mut skip_layers = HashSet::new();
+        skip_layers.insert(target.clone());
+
+        let patched = try_build_filtered_preview_from_cache(
+            subset_key,
+            current_filter_epoch,
+            current_base_epoch,
+            &opts,
+            &["A".to_string()],
+            &[(target, sparse_layer)],
+            &skip_layers,
+        )
+        .expect("sparse preview overlay should patch cleanly")
+        .expect("filtered cache hit should return patched font");
+
+        let layer = patched
+            .glyphs
+            .get("A")
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id.as_deref() == Some("layer-1"))
+            .unwrap();
+        assert_eq!(layer.width, 612.0);
+        assert_eq!(
+            layer.master,
+            babelfont::LayerType::DefaultForMaster("master-regular".to_string()),
+            "sparse preview overlay without master field must preserve DefaultForMaster"
+        );
 
         clear_font_cache();
         reset_ydoc_set();
