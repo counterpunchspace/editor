@@ -278,7 +278,14 @@ test.describe('GitHub plugin live sandbox smoke', () => {
             expect(pulls[0].draft).toBe(true);
             expect(pulls[0].base.ref).toBe(baseBranch);
 
-            const headSha: string = pulls[0].head.sha;
+            // Read the branch ref directly (strongly consistent right after
+            // PATCH /git/refs; GitHub's PR summary head.sha lags briefly).
+            const prBranchRef = await ghApi(
+                token,
+                'GET',
+                `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(prBranch)}`
+            );
+            const headSha: string = prBranchRef.object.sha;
             const rawRes = await fetch(
                 `https://raw.githubusercontent.com/${owner}/${repo}/${headSha}/TestFont.ufo/glyphs/A_.glif`
             );
