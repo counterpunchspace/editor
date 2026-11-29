@@ -129,6 +129,16 @@ test.describe('GitHub plugin live sandbox smoke', () => {
                 { sha: seedCommit.sha, force: false }
             );
 
+            // Log browser errors for easy CI diagnosis if anything fails.
+            page.on('console', (msg) => {
+                if (msg.type() === 'error' || msg.type() === 'warning') {
+                    console.log(`[browser ${msg.type()}] ${msg.text()}`);
+                }
+            });
+            page.on('pageerror', (err) => {
+                console.log(`[browser pageerror] ${err.message}`);
+            });
+
             // Prevent real popup tab when Draft PR opens.
             await page.addInitScript(() => {
                 window.open = () => null;
@@ -144,20 +154,48 @@ test.describe('GitHub plugin live sandbox smoke', () => {
                 `${editorOrigin}/?test=true&examples=core&file=${encodeURIComponent(githubUrl)}`
             );
 
-            await page.waitForFunction(
-                () => {
-                    const font = (window as any).fontManager?.currentFont;
-                    return (
-                        font &&
-                        font.sourcePlugin?.getId?.() === 'github' &&
-                        font.name === 'TestFont'
-                    );
-                },
-                undefined,
-                { timeout: 60000 }
-            );
+            const waitForFontOpen = () =>
+                page.waitForFunction(
+                    () => {
+                        const font = (window as any).fontManager?.currentFont;
+                        return (
+                            font &&
+                            font.sourcePlugin?.getId?.() === 'github' &&
+                            font.name === 'TestFont'
+                        );
+                    },
+                    undefined,
+                    { timeout: 60000 }
+                );
 
-            // 3. Edit glyph A -> Save -> inline token sign-in -> new branch + Draft PR.
+            // On shared CI runner IPs, anonymous api.github.com calls may hit
+            // GitHub's 60 req/hr limit; if the rate-limit dialog appears, sign
+            // in right there and verify the automatic retry opens the font.
+            let signedInDuringOpen = false;
+            const rateLimitTokenBtn = page.locator(
+                '.github-setup-dialog [data-token]'
+            );
+            const openOutcome = await Promise.race([
+                waitForFontOpen().then(() => 'opened' as const),
+                rateLimitTokenBtn
+                    .waitFor({ state: 'visible', timeout: 60000 })
+                    .then(() => 'rate-limited' as const)
+            ]);
+            if (openOutcome === 'rate-limited') {
+                console.log(
+                    '[live-smoke] Shared runner hit anonymous rate limit; signing in via rate-limit dialog and verifying retry.'
+                );
+                await rateLimitTokenBtn.click();
+                await page.locator('input[data-token]').fill(token);
+                await page
+                    .locator('.github-setup-dialog [data-submit]')
+                    .last()
+                    .click();
+                signedInDuringOpen = true;
+                await waitForFontOpen();
+            }
+
+            // 3. Edit glyph A -> Save -> inline token sign-in (if not already signed in) -> new branch + Draft PR.
             await page.evaluate(() => {
                 const fm = (window as any).fontManager;
                 const model = (window as any).currentFontModel;
@@ -172,12 +210,14 @@ test.describe('GitHub plugin live sandbox smoke', () => {
                 void (window as any).saveButton?.handleSave?.();
             });
 
-            await page.locator('.github-setup-dialog [data-token]').click();
-            await page.locator('input[data-token]').fill(token);
-            await page
-                .locator('.github-setup-dialog [data-submit]')
-                .last()
-                .click();
+            if (!signedInDuringOpen) {
+                await page.locator('.github-setup-dialog [data-token]').click();
+                await page.locator('input[data-token]').fill(token);
+                await page
+                    .locator('.github-setup-dialog [data-submit]')
+                    .last()
+                    .click();
+            }
 
             const newBranchRadio = page.locator(
                 'input[name="gh-save-mode"][value="new-branch"]'

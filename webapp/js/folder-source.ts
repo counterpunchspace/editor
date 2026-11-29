@@ -290,7 +290,11 @@ async function collectFolderSourceFilePaths(
         const items = await adapter.scanDirectory(directory);
         const subdirectories: Array<{ path: string; relPrefix: string }> = [];
         for (const [name, item] of Object.entries(items)) {
-            const relativePath = relPrefix ? `${relPrefix}/${name}` : name;
+            const baseName =
+                item.path.replace(/\/+$/, '').split('/').pop() || name;
+            const relativePath = relPrefix
+                ? `${relPrefix}/${baseName}`
+                : baseName;
             if (item.is_dir) {
                 if (isFolderSourceDirectory(format, relativePath)) {
                     subdirectories.push({

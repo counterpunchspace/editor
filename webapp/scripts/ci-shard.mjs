@@ -136,7 +136,8 @@ const GROUPS = {
             'tests/basic-interaction.spec.ts',
             'tests/text-mode-typing-kerning.spec.ts',
             'tests/compilation-lane-benchmark.spec.ts',
-            'tests/perf-pipeline-benchmark.spec.ts'
+            'tests/perf-pipeline-benchmark.spec.ts',
+            'tests/github-plugin-flow.spec.ts'
         ],
         'path-editing': [
             'tests/open-close-path.spec.ts',
