@@ -255,7 +255,21 @@ export default defineConfig({
                   {
                       name: 'cloud-collab-fuzz',
                       testMatch: ['**/cloud-collab-fuzz.spec.ts'],
-                      timeout: 3600000,
+                      timeout: (() => {
+                          const steps = Number.parseInt(
+                              process.env.FUZZ_STEPS ?? '',
+                              10
+                          );
+                          return Math.max(
+                              3_600_000,
+                              ((Number.isFinite(steps) && steps > 0
+                                  ? steps
+                                  : 0) *
+                                  10 +
+                                  1200) *
+                                  1000
+                          );
+                      })(),
                       retries: 0,
                       use: {
                           ...devices['Desktop Chrome'],

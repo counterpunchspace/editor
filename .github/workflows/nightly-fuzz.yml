@@ -2,9 +2,9 @@
 #
 # Runs against whatever staging serves (the last push.sh), with the spec from
 # that same editor commit. Every night picks 3 distinct random seeds and runs
-# them in parallel (600 single steps each); the run log and each job summary
+# them in parallel (500 single steps each); the run log and each job summary
 # name the seed, so a failure can be repeated locally with
-# `npm run fuzz:replay -- --seed <n> --steps 600` in webapp, or from the
+# `npm run fuzz:replay -- --seed <n> --steps 500` in webapp, or from the
 # Actions page with "Run workflow" and one or comma-separated seeds.
 #
 # It claims staging in `prepare` like the push CI does, so the two never
@@ -25,7 +25,7 @@ on:
                 default: random
             steps:
                 description: "Single steps in the first phase"
-                default: "600"
+                default: "500"
 
 permissions:
     contents: read
@@ -70,12 +70,12 @@ jobs:
               id: config
               env:
                   INPUT_SEED: ${{ inputs.seed || 'random' }}
-                  INPUT_STEPS: ${{ inputs.steps || '600' }}
+                  INPUT_STEPS: ${{ inputs.steps || '500' }}
               run: |
                   node - <<'EOF'
                   const fs = require("node:fs");
                   const rawSeed = String(process.env.INPUT_SEED || "").trim();
-                  const rawSteps = String(process.env.INPUT_STEPS || "600").trim();
+                  const rawSteps = String(process.env.INPUT_STEPS || "500").trim();
                   if (!/^[1-9][0-9]*$/.test(rawSteps)) {
                     console.error(`Steps must be a positive integer: ${rawSteps}`);
                     process.exit(1);

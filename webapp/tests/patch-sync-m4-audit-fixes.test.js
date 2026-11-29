@@ -415,4 +415,80 @@ describe('Mega-Round 4 sync & model audit fixes', () => {
         });
         doc.destroy();
     });
+
+    test('Seed 518127380 step 95: multi-drawing glyph edit touching M2 discards an earlier undone redo branch on M2', () => {
+        const font = makeTestFont();
+        font.masters.push({
+            name: { dflt: 'Bold' },
+            id: 'm2',
+            location: {},
+            metrics: {},
+            kerning: {}
+        });
+        font.glyphs[0].layers.push(
+            {
+                id: 'm2',
+                width: 620,
+                master: { type: 'DefaultForMaster', master: 'm2' },
+                shapes: [],
+                anchors: [{ id: 'a1-m2', name: 'top', x: 250, y: 720 }]
+            },
+            {
+                id: 'bg-m2',
+                width: 620,
+                is_background: true,
+                master: { type: 'AssociatedWithMaster', master: 'm2' },
+                shapes: []
+            }
+        );
+
+        const engine = new PatchSyncEngine('m4-seed-518127380-step95');
+        engine.initFromJson(font);
+
+        // Step 82: background edit initiated from canvas A/m2.
+        engine.beginTransaction('Add background contour', null, {
+            compileChangeSource: 'model-edit',
+            compileEditType: null
+        });
+        engine.recordChange(
+            ['glyphs', 'A', 'layers', 'bg-m2'],
+            'width',
+            620,
+            640
+        );
+        // Tag originating drawing as A/m2, matching canvas context on M2.
+        engine._txBufferedOperations.forEach((op) => {
+            op.originatingGlyphName = 'A';
+            op.originatingLayerId = 'm2';
+        });
+        engine.endTransaction();
+
+        // Step 84: undo on A/m2.
+        expect(engine.undo('A', 'm2', null, 'canvas')).not.toBeNull();
+        expect(engine.readStoredDrawing('A', 'bg-m2').width).toBe(620);
+
+        // Step 92: anchor rename initiated on A/m1 that also touches A/m2.
+        engine.beginTransaction('Rename anchor', null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: 'anchor'
+        });
+        engine.recordChange(
+            ['glyphs', 'A', 'layers', 'm1', 'anchors', 0],
+            'name',
+            'top',
+            'ogonek'
+        );
+        engine.recordChange(
+            ['glyphs', 'A', 'layers', 'm2', 'anchors', 0],
+            'name',
+            'top',
+            'ogonek'
+        );
+        engine.endTransaction();
+
+        // Step 95: redo on A/m2 is legitimately discarded because step 92
+        // landed a newer edit on A/m2.
+        expect(engine.redo('A', 'm2', null, 'canvas')).toBeNull();
+        engine.destroy();
+    });
 });

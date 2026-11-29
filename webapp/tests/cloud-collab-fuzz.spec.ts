@@ -404,7 +404,7 @@ test.describe('cloud collaboration fuzz', () => {
         browser,
         request
     }) => {
-        test.setTimeout(3600000);
+        test.setTimeout(Math.max(3_600_000, (STEPS * 10 + 1200) * 1000));
         console.log(
             `[fuzz] seed ${SEED}, ${STEPS} steps${STOP_AT ? `, stop at ${STOP_AT}` : ''}`
         );
@@ -2216,12 +2216,18 @@ test.describe('cloud collaboration fuzz', () => {
             // Redo follows one stack per surface (glyph and master; font-wide
             // edits belong to every surface): an undone edit stays redoable
             // until a newer edit of that history lands on the same surface.
+            // Matches `historyItemTouchesCanvasDrawing` in `change-log.ts`:
+            // multi-drawing edits of the same glyph (e.g. anchor rename or
+            // structural edits initiated on M1 that also write M2) belong to
+            // every drawing of that glyph they touched.
             const onSurface = (
                 item: HistoryItem,
                 glyph: string,
                 station: FuzzStationId
             ) =>
-                (item.historyGlyph === glyph && item.master === station) ||
+                (item.historyGlyph === glyph &&
+                    (item.master === station ||
+                        item.changed.includes(`${glyph}/${station}`))) ||
                 item.historyGlyph === null ||
                 item.fontWide === true;
             const redoableFrom = (
