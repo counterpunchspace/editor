@@ -428,6 +428,7 @@ export class GitHubClient {
         const response = await withRequestSlot(() =>
             fetch(`${API_BASE}${path}`, {
                 method,
+                cache: 'no-store',
                 headers,
                 body:
                     options.body === undefined
