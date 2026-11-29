@@ -1,13 +1,16 @@
 # Nightly five-window cloud fuzz on staging (tests/cloud-collab-fuzz.spec.ts).
 #
 # Runs against whatever staging serves (the last push.sh), with the spec from
-# that same editor commit. Every night picks a new seed; the run log and the
-# job summary name it, so a failure can be repeated with FUZZ_SEED=<n>, or
-# from the Actions page with "Run workflow" and that seed.
+# that same editor commit. Every night picks 3 distinct random seeds and runs
+# them in parallel (600 single steps each); the run log and each job summary
+# name the seed, so a failure can be repeated locally with
+# `npm run fuzz:replay -- --seed <n> --steps 600` in webapp, or from the
+# Actions page with "Run workflow" and one or comma-separated seeds.
 #
-# It claims staging like the push CI does, so the two never overlap, and
-# finishes with the same leak check: both accounts, the font, every glyph and
-# every room must be gone, with no rows or stored objects left.
+# It claims staging in `prepare` like the push CI does, so the two never
+# overlap, runs the parallel fuzz jobs, and finishes in `finish` with the same
+# leak check: both accounts, the font, every glyph and every room must be gone,
+# with no rows or stored objects left.
 
 name: Nightly fuzz
 
@@ -18,11 +21,11 @@ on:
     workflow_dispatch:
         inputs:
             seed:
-                description: "Seed (a number, or random)"
+                description: "Seed (a number, comma-separated numbers, or random for 3 seeds)"
                 default: random
             steps:
                 description: "Single steps in the first phase"
-                default: "100"
+                default: "600"
 
 permissions:
     contents: read
@@ -33,10 +36,14 @@ concurrency:
     cancel-in-progress: false
 
 jobs:
-    fuzz:
-        name: cloud · fuzz
+    prepare:
+        name: cloud · fuzz prepare
         runs-on: ubuntu-latest
-        timeout-minutes: 180
+        timeout-minutes: 120
+        outputs:
+            commit: ${{ steps.staging.outputs.commit }}
+            seeds: ${{ steps.config.outputs.seeds }}
+            steps: ${{ steps.config.outputs.steps }}
         steps:
             - name: Read the editor commit staging serves
               id: staging
@@ -59,35 +66,72 @@ jobs:
               with:
                   node-version: "24"
 
-            - name: Install editor webapp dependencies
-              run: npm install --prefix webapp
-
-            - name: Install Playwright Chromium
-              run: npx --prefix webapp playwright install --with-deps chromium
-
-            - name: Pick the seed
-              id: seed
+            - name: Pick the seeds and step count
+              id: config
               env:
                   INPUT_SEED: ${{ inputs.seed || 'random' }}
+                  INPUT_STEPS: ${{ inputs.steps || '600' }}
               run: |
-                  seed="$INPUT_SEED"
-                  if [ "$seed" = "random" ] || [ -z "$seed" ]; then
-                    seed="$(node -e 'console.log(Math.floor(Math.random() * 2 ** 31))')"
-                  fi
-                  if ! [[ "$seed" =~ ^[0-9]+$ ]]; then
-                    echo "Seed must be a number or random: $seed"
-                    exit 1
-                  fi
-                  echo "Seed $seed"
-                  echo "seed=$seed" >> "$GITHUB_OUTPUT"
+                  node - <<'EOF'
+                  const fs = require("node:fs");
+                  const rawSeed = String(process.env.INPUT_SEED || "").trim();
+                  const rawSteps = String(process.env.INPUT_STEPS || "600").trim();
+                  if (!/^[1-9][0-9]*$/.test(rawSteps)) {
+                    console.error(`Steps must be a positive integer: ${rawSteps}`);
+                    process.exit(1);
+                  }
+                  let seeds;
+                  if (!rawSeed || rawSeed === "random") {
+                    const picked = new Set();
+                    while (picked.size < 3) {
+                      picked.add(Math.floor(Math.random() * (2 ** 31 - 1)) + 1);
+                    }
+                    seeds = [...picked];
+                  } else {
+                    const parts = rawSeed.split(",").map((s) => s.trim()).filter(Boolean);
+                    if (parts.length === 0 || !parts.every((p) => /^[0-9]+$/.test(p))) {
+                      console.error(`Seed must be a number, comma-separated numbers, or random: ${rawSeed}`);
+                      process.exit(1);
+                    }
+                    seeds = parts.map((p) => Number(p));
+                  }
+                  const json = JSON.stringify(seeds);
+                  console.log(`Seeds: ${json}, steps: ${rawSteps}`);
+                  fs.appendFileSync(process.env.GITHUB_OUTPUT, `seeds=${json}\nsteps=${rawSteps}\n`);
+                  EOF
 
             - name: Claim staging, wiping it first if the last run did not finish clean
-              id: claim
               env:
                   CLOUD_COLLAB_WEBSITE_URL: https://staging.counterpunch.space
                   E2E_OPERATOR_TOKEN: ${{ secrets.E2E_OPERATOR_TOKEN }}
                   GITHUB_TOKEN: ${{ github.token }}
               run: node scripts/staging-state.mjs begin
+
+    fuzz:
+        name: cloud · fuzz (${{ matrix.seed }})
+        needs: prepare
+        runs-on: ubuntu-latest
+        timeout-minutes: 180
+        strategy:
+            fail-fast: false
+            matrix:
+                seed: ${{ fromJson(needs.prepare.outputs.seeds) }}
+        steps:
+            - name: Checkout the staging editor commit
+              uses: actions/checkout@v4
+              with:
+                  ref: ${{ needs.prepare.outputs.commit }}
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: "24"
+
+            - name: Install editor webapp dependencies
+              run: npm install --prefix webapp
+
+            - name: Install Playwright Chromium
+              run: npx --prefix webapp playwright install --with-deps chromium
 
             - name: Run the fuzz on staging
               id: fuzz
@@ -100,8 +144,8 @@ jobs:
                   CLOUD_COLLAB_WEBSITE_URL: https://staging.counterpunch.space
                   CLOUD_COLLAB_ROOM_URL: https://staging.rooms.counterpunch.space
                   E2E_OPERATOR_TOKEN: ${{ secrets.E2E_OPERATOR_TOKEN }}
-                  FUZZ_SEED: ${{ steps.seed.outputs.seed }}
-                  FUZZ_STEPS: ${{ inputs.steps || '100' }}
+                  FUZZ_SEED: ${{ matrix.seed }}
+                  FUZZ_STEPS: ${{ needs.prepare.outputs.steps }}
               run: npx playwright test --project=cloud-collab-fuzz --reporter=list
 
             # Tells a failure that repeats from a flaky one. The run stays
@@ -119,24 +163,16 @@ jobs:
                   CLOUD_COLLAB_WEBSITE_URL: https://staging.counterpunch.space
                   CLOUD_COLLAB_ROOM_URL: https://staging.rooms.counterpunch.space
                   E2E_OPERATOR_TOKEN: ${{ secrets.E2E_OPERATOR_TOKEN }}
-                  FUZZ_SEED: ${{ steps.seed.outputs.seed }}
-                  FUZZ_STEPS: ${{ inputs.steps || '100' }}
+                  FUZZ_SEED: ${{ matrix.seed }}
+                  FUZZ_STEPS: ${{ needs.prepare.outputs.steps }}
               run: npx playwright test --project=cloud-collab-fuzz --reporter=list --output=test-results/repeat
-
-            # Runs after a failure or a cancel too, but only if this run holds
-            # staging: otherwise it would delete another run's data.
-            - name: Remove this run's test data and fail if any room, row or object is left
-              if: always() && steps.claim.outcome == 'success'
-              env:
-                  CLOUD_COLLAB_WEBSITE_URL: https://staging.counterpunch.space
-                  E2E_OPERATOR_TOKEN: ${{ secrets.E2E_OPERATOR_TOKEN }}
-              run: node scripts/staging-state.mjs finish
 
             - name: Summary
               if: always()
               env:
-                  SEED: ${{ steps.seed.outputs.seed }}
-                  STAGING_COMMIT: ${{ steps.staging.outputs.commit }}
+                  SEED: ${{ matrix.seed }}
+                  STEPS: ${{ needs.prepare.outputs.steps }}
+                  STAGING_COMMIT: ${{ needs.prepare.outputs.commit }}
                   OUTCOME: ${{ job.status }}
                   REPEAT: ${{ steps.repeat.outcome }}
               run: |
@@ -145,6 +181,7 @@ jobs:
                     echo "### Nightly fuzz: $OUTCOME"
                     echo ""
                     echo "- Seed: \`$SEED\`"
+                    echo "- Steps: \`$STEPS\`"
                     echo "- Editor commit: \`$STAGING_COMMIT\`"
                     if [ -n "$now" ] && [ "$now" != "$STAGING_COMMIT" ]; then
                       echo "- Staging was redeployed during the run (now \`$now\`), so a failure may come from the switch."
@@ -156,13 +193,38 @@ jobs:
                     fi
                     echo ""
                     echo "Each window's collaboration trace is in the Playwright results artifact (\`collab-trace-<window>.json\`)."
-                    echo "Repeat locally with \`npm run fuzz:replay -- --seed $SEED\` in webapp, or here with Run workflow and seed $SEED."
+                    echo "Repeat locally with \`npm run fuzz:replay -- --seed $SEED --steps $STEPS\` in webapp, or here with Run workflow and seed $SEED."
                   } >> "$GITHUB_STEP_SUMMARY"
 
             - name: Upload Playwright results
               if: always()
               uses: actions/upload-artifact@v4
               with:
-                  name: nightly-fuzz-${{ steps.seed.outputs.seed }}
+                  name: nightly-fuzz-${{ matrix.seed }}
                   path: webapp/test-results
                   if-no-files-found: ignore
+
+    # Runs after a failure or a cancel too, but only if `prepare` claimed
+    # staging: otherwise it would delete another run's data.
+    finish:
+        name: cloud · fuzz finish
+        needs: [prepare, fuzz]
+        if: always() && needs.prepare.result == 'success'
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - name: Checkout the staging editor commit
+              uses: actions/checkout@v4
+              with:
+                  ref: ${{ needs.prepare.outputs.commit }}
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: "24"
+
+            - name: Remove this run's test data and fail if any room, row or object is left
+              env:
+                  CLOUD_COLLAB_WEBSITE_URL: https://staging.counterpunch.space
+                  E2E_OPERATOR_TOKEN: ${{ secrets.E2E_OPERATOR_TOKEN }}
+              run: node scripts/staging-state.mjs finish
