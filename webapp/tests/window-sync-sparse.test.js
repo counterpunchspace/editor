@@ -1116,4 +1116,89 @@ describe('linked window collaborator relay', () => {
             sync.destroy();
         }
     });
+
+    test('linked window with tombstoned glyph in _heldUntilLoaded does not loop hydration-request on font-core catch-up', async () => {
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => false,
+            isLinkedWindow: () => true
+        };
+        const ensureSparseHydration = jest.fn(async () => []);
+        const prevFontManager = window.fontManager;
+        const prevCloudPlugin = window.cloudPlugin;
+        window.fontManager = { ensureSparseHydration };
+        window.cloudPlugin = { ensureSparseHydration };
+        const glyphDocId = 'glyph:deleted-id';
+        const bridge = {
+            windowId: 'linked',
+            onLocalUpdate: () => {},
+            getDocumentInstance: (id) => (id === glyphDocId ? null : {}),
+            hasResidentGlyphDocument: (id) => id !== glyphDocId,
+            isDeletedGlyphDocument: (id) => id === glyphDocId,
+            getFontJsonSnapshot: () => ({
+                glyphCatalog: {
+                    'deleted-id': {
+                        glyphId: 'deleted-id',
+                        name: 'fuzz.g896765',
+                        deleted: true
+                    }
+                }
+            }),
+            applyDocumentCatchUp: jest.fn(() => true),
+            applyRemoteUpdate: jest.fn(() => true)
+        };
+        const sync = new WindowSync(bridge, 'test-no-tombstone-hydration-loop');
+        try {
+            sync._heldUntilLoaded.hold(glyphDocId, {
+                documentId: glyphDocId,
+                update: new Uint8Array([1, 2, 3])
+            });
+            // Receiving a font-core window-sync.catch-up must not request hydration.
+            sync._handleMessage({
+                type: 'yjs-update',
+                windowId: 'main',
+                sessionId: 'test',
+                updates: [
+                    {
+                        documentId: 'font-core',
+                        update: wholeDocState('1'),
+                        collaborationMessage: {
+                            schemaVersion: 1,
+                            transactionId: 'catch-up:font-core',
+                            localSequence: 1,
+                            roomSequence: null,
+                            baseRevision: null,
+                            changes: [],
+                            metadata: {
+                                editType: 'font',
+                                changedGlyphNames: [],
+                                changedLayerIds: [],
+                                workerReplayTargets: [],
+                                historyItemId: 'catch-up:font-core',
+                                historyAction: 'edit',
+                                undoScope: 'font'
+                            },
+                            source: 'window-sync.catch-up',
+                            label: null,
+                            summary: 'catch-up',
+                            windowId: 'main',
+                            timestamp: Date.now()
+                        }
+                    }
+                ]
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(ensureSparseHydration).not.toHaveBeenCalled();
+
+            // Even a direct _requestHydrationForHeldGlyph must skip the tombstoned glyph.
+            sync._requestHydrationForHeldGlyph(glyphDocId);
+            await Promise.resolve();
+            expect(ensureSparseHydration).not.toHaveBeenCalled();
+        } finally {
+            sync.destroy();
+            window.fontManager = prevFontManager;
+            window.cloudPlugin = prevCloudPlugin;
+        }
+    });
 });

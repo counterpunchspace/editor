@@ -1365,14 +1365,18 @@ export class WindowSync {
                   glyphs?: Array<{ id?: string; name?: string }>;
                   glyphCatalog?: Record<
                       string,
-                      { glyphId?: string; name?: string }
+                      { glyphId?: string; name?: string; deleted?: unknown }
                   >;
               }
             | undefined;
         const catalog = fontJson?.glyphCatalog;
         if (catalog && typeof catalog === 'object') {
             for (const entry of Object.values(catalog)) {
-                if (entry?.glyphId === glyphId && entry.name) {
+                if (
+                    entry?.glyphId === glyphId &&
+                    entry.deleted !== true &&
+                    entry.name
+                ) {
                     return entry.name;
                 }
             }
@@ -1388,14 +1392,18 @@ export class WindowSync {
                   glyphs?: Array<{ id?: string; name?: string }>;
                   glyphCatalog?: Record<
                       string,
-                      { glyphId?: string; name?: string }
+                      { glyphId?: string; name?: string; deleted?: unknown }
                   >;
               }
             | undefined;
         const catalog = fontJson?.glyphCatalog;
         if (catalog && typeof catalog === 'object') {
             for (const entry of Object.values(catalog)) {
-                if (entry?.name === glyphName && entry.glyphId) {
+                if (
+                    entry?.name === glyphName &&
+                    entry.deleted !== true &&
+                    entry.glyphId
+                ) {
                     return entry.glyphId;
                 }
             }
@@ -1445,9 +1453,6 @@ export class WindowSync {
         const serve = this._hydrationServeChain.then(async () => {
             try {
                 const requested = msg.glyphNames || [];
-                if (requested.length) {
-                    this._relayFontCoreCatalog();
-                }
                 let names: string[] = [];
                 let lastError: unknown = null;
                 for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -1565,7 +1570,21 @@ export class WindowSync {
                     const delay = Math.min(2000, 500 * 2 ** attempt);
                     await new Promise((resolve) => setTimeout(resolve, delay));
                 }
-                this._relayResidentGlyphs(requested.length ? requested : names);
+                const toRelay = requested.length ? requested : names;
+                // Only relay font-core when main actually resolved/hydrated at
+                // least one requested glyph; relaying font-core for deleted or
+                // absent glyphs triggers redundant full model rebuilds on
+                // linked windows.
+                if (
+                    requested.length &&
+                    (names.length > 0 ||
+                        toRelay.some((name) =>
+                            Boolean(this._glyphIdForName(name))
+                        ))
+                ) {
+                    this._relayFontCoreCatalog();
+                }
+                this._relayResidentGlyphs(toRelay);
                 this._send({
                     type: 'hydration-result',
                     requestId: msg.requestId,
@@ -2035,7 +2054,8 @@ export class WindowSync {
             this._destroyed ||
             !documentId.startsWith('glyph:') ||
             !this._heldUntilLoaded.has(documentId) ||
-            documentIsLoaded(this._bridge, documentId)
+            documentIsLoaded(this._bridge, documentId) ||
+            this._bridge.isDeletedGlyphDocument?.(documentId) === true
         ) {
             return;
         }
@@ -2098,6 +2118,7 @@ export class WindowSync {
             }
         }
         const incoming = [...ready, ...messages.flatMap((msg) => msg.updates)];
+        let sawCatalogOrCoreUpdate = false;
         for (const arrived of incoming) {
             for (const packet of this._packetsReadyToApply(arrived)) {
                 const packetDocumentId =
@@ -2121,6 +2142,13 @@ export class WindowSync {
                 const isCatchUp =
                     packet.collaborationMessage?.source ===
                     'window-sync.catch-up';
+                if (
+                    !isCatchUp &&
+                    (packetDocumentId === FONT_CORE_DOCUMENT_ID ||
+                        packetDocumentId.startsWith('catalog:'))
+                ) {
+                    sawCatalogOrCoreUpdate = true;
+                }
                 const fromLinkedWindow =
                     !isCatchUp &&
                     packet.fromCollaborator !== true &&
@@ -2181,9 +2209,14 @@ export class WindowSync {
                 }
             }
         }
-        // If a catalog or core packet in this batch restored a glyph whose
-        // delta was already held from an earlier message, hydrate it now.
-        if (window.windowRole?.isLinkedWindow?.() === true) {
+        // If a non-catch-up catalog or core packet in this batch restored a
+        // glyph whose delta was already held from an earlier message, hydrate
+        // it now. Never re-trigger on `window-sync.catch-up` (which main sends
+        // while serving a hydration request) or deleted/missing glyphs loop.
+        if (
+            sawCatalogOrCoreUpdate &&
+            window.windowRole?.isLinkedWindow?.() === true
+        ) {
             for (const documentId of this._heldUntilLoaded.documentIds()) {
                 if (documentId.startsWith('glyph:')) {
                     this._requestHydrationForHeldGlyph(documentId);
