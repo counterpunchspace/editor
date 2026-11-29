@@ -79,7 +79,8 @@ import {
     resolveHistoryTargetItem,
     resolveUndoSurfaceAffinity,
     resetLogCounter,
-    isDerivedDrawingChangePath
+    isDerivedDrawingChangePath,
+    isSidebearingKeyMetadataPath
 } from './change-log';
 import type { Babelfont } from './babelfont';
 import { Logger } from './logger';
@@ -758,19 +759,53 @@ const DRAWING_ALL_GEOMETRY_AREAS = new Set([
     'geometryTopology'
 ]);
 
+function keyedCollectionPathsOverlap(
+    leftArea: string,
+    rightArea: string,
+    leftSub: string | undefined,
+    rightSub: string | undefined,
+    listKey: string,
+    byIdKey: string,
+    orderKey: string
+): boolean {
+    const isMember = (area: string) =>
+        area === listKey || area === byIdKey || area === orderKey;
+    if (!isMember(leftArea) || !isMember(rightArea)) {
+        return false;
+    }
+    if (leftArea === orderKey || rightArea === orderKey) {
+        return true;
+    }
+    if (leftArea !== rightArea) {
+        // Cross-representation: list path vs *ById path.
+        return true;
+    }
+    if (
+        leftArea === listKey &&
+        leftSub !== undefined &&
+        rightSub !== undefined
+    ) {
+        return /^\d+$/.test(leftSub) !== /^\d+$/.test(rightSub);
+    }
+    return false;
+}
+
 /**
  * Two change paths touch the same data when one contains the other,
  * compared segment by segment: a glyph name is one segment even with dots,
  * so `adieresis` does not contain `adieresis.ss01`.
  *
- * Also detects cross-representation overlaps on the same `(glyph, drawing)`:
+ * Also detects cross-representation overlaps on the same `(glyph, drawing)`
+ * or `features` container:
  * - `geometryTopology` overlaps any geometry key (`shapes`, `nodePositionsById`,
  *   `shapeDataById`, `geometryTopology`).
  * - `shapes` overlaps `nodePositionsById` / `shapeDataById` (while keeping
  *   same-representation disjoint paths like `nodePositionsById.<idA>` vs
  *   `nodePositionsById.<idB>` or `shapes.0` vs `shapes.1` disjoint).
- * - Under `anchors` / `guides`, a numeric index segment overlaps a string id
- *   segment (while keeping two distinct ids or two distinct indices disjoint).
+ * - Under `anchors`/`guides` or `features.features`: `*Order` overlaps any
+ *   key in that collection, cross-representation (`anchors` vs `anchorsById`,
+ *   etc.) overlaps, and a numeric index overlaps a string id (while keeping
+ *   same-representation distinct ids or distinct indices disjoint).
  */
 function historyPathsOverlap(left: string, right: string): boolean {
     if (left === right) {
@@ -825,17 +860,45 @@ function historyPathsOverlap(left: string, right: string): boolean {
         }
 
         if (
-            (leftArea === 'anchors' || leftArea === 'guides') &&
-            leftArea === rightArea &&
-            leftSegments.length >= 6 &&
-            rightSegments.length >= 6
+            keyedCollectionPathsOverlap(
+                leftArea,
+                rightArea,
+                leftSegments[5],
+                rightSegments[5],
+                'anchors',
+                'anchorsById',
+                'anchorOrder'
+            ) ||
+            keyedCollectionPathsOverlap(
+                leftArea,
+                rightArea,
+                leftSegments[5],
+                rightSegments[5],
+                'guides',
+                'guidesById',
+                'guideOrder'
+            )
         ) {
-            const leftIsNumeric = /^\d+$/.test(leftSegments[5]);
-            const rightIsNumeric = /^\d+$/.test(rightSegments[5]);
-            if (leftIsNumeric !== rightIsNumeric) {
-                return true;
-            }
+            return true;
         }
+    }
+
+    if (
+        leftSegments.length >= 2 &&
+        rightSegments.length >= 2 &&
+        leftSegments[0] === 'features' &&
+        rightSegments[0] === 'features' &&
+        keyedCollectionPathsOverlap(
+            leftSegments[1],
+            rightSegments[1],
+            leftSegments[2],
+            rightSegments[2],
+            'features',
+            'featuresById',
+            'featureOrder'
+        )
+    ) {
+        return true;
     }
 
     return false;
@@ -15280,18 +15343,7 @@ export class PatchSyncEngine {
         }
         const metricsKeyGlyphNames = new Set<string>();
         for (const entry of item.entries) {
-            const segments = getPathSegments(entry.path);
-            const fsIndex = segments.indexOf('format_specific');
-            if (fsIndex < 0 || fsIndex + 1 >= segments.length) {
-                continue;
-            }
-            const key = segments.slice(fsIndex + 1).join('.');
-            if (
-                key === 'metric_left' ||
-                key === 'metric_right' ||
-                key === 'com.schriftgestalt.Glyphs.metricLeft' ||
-                key === 'com.schriftgestalt.Glyphs.metricRight'
-            ) {
+            if (isSidebearingKeyMetadataPath(entry.path)) {
                 const glyphName = deriveGlyphNameFromPath(entry.path);
                 if (glyphName) {
                     metricsKeyGlyphNames.add(glyphName);
@@ -16944,6 +16996,11 @@ export class PatchSyncEngine {
             if (
                 key !== 'glyphs' &&
                 key !== 'glyphOrder' &&
+                key !== GLYPH_REVISIONS_KEY &&
+                key !== CORE_GLYPH_CATALOG_KEY &&
+                key !== CORE_CODEPOINT_INDEX_KEY &&
+                key !== LAYOUT_MAP_KEY &&
+                key !== FONT_DEPS_ENTRY_PATH &&
                 !nextKeys.has(key)
             ) {
                 this.fontMap.delete(key);

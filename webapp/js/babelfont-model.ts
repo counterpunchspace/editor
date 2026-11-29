@@ -4821,14 +4821,7 @@ function getPreciseLiveMutableValue<T>(
                 const propPath = currentPath.concat(String(key));
                 const oldValue = cloneForHistory(Reflect.get(target, key));
                 const success = Reflect.deleteProperty(target, key);
-                const bridge = getPatchSyncEngine();
-                if (
-                    bridge &&
-                    typeof (bridge as any).recordRemove === 'function'
-                ) {
-                    (bridge as any).recordRemove(propPath, oldValue);
-                }
-                markFontDirty();
+                recordRemoveAndMarkDirty(propPath, oldValue);
                 return success;
             }
         });

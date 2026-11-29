@@ -490,7 +490,11 @@ export class CloudDurableWal {
                     db.createObjectStore(STORE, { keyPath: 'key' });
                 }
             };
-            request.onsuccess = () =>
+            request.onsuccess = () => {
+                if (settled) {
+                    request.result.close();
+                    return;
+                }
                 settle(() => {
                     this._db = request.result;
                     this._db.onclose = () => {
@@ -506,6 +510,7 @@ export class CloudDurableWal {
                     };
                     resolve(this._db);
                 });
+            };
             request.onerror = () => settle(() => reject(request.error));
             request.onblocked = () =>
                 settle(() => reject(new Error('IndexedDB is blocked')));
@@ -562,6 +567,11 @@ export class CloudDurableWal {
             for (const [key, record] of existingForAsset) {
                 if (!this._records.has(key) || this._unpersisted.has(key)) {
                     this._records.set(key, record);
+                }
+            }
+            for (const key of [...this._unpersisted]) {
+                if (!this._records.has(key)) {
+                    this._unpersisted.delete(key);
                 }
             }
             this._loadedAssetId = assetId;
@@ -757,7 +767,7 @@ export class CloudDurableWal {
 
     private async _probe(): Promise<void> {
         const probe = persistableRecord({
-            assetId: this._loadedAssetId || 'probe',
+            assetId: '__wal_probe__',
             documentId: 'wal-probe',
             clientTransactionId: `probe:${Date.now()}`,
             updateBytes: new Uint8Array([1]),

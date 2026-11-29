@@ -72,6 +72,10 @@ import {
     deriveDrawingId,
     deriveDrawingIdFromPath,
     getPathSegments,
+    isKerningGroupPath,
+    isSidebearingKeyMetadataPath,
+    isStationKerningPath,
+    joinPathWithGlyphSeparator,
     normalizeWorkerReplayTargets,
     type ChangeLogEntry,
     type HistoryStackItem,
@@ -1070,19 +1074,6 @@ type NonGlyphChangeHint =
     | 'cache-neutral'
     | `top-level:${string}`;
 
-function pathTouchesStationKerning(path: string): boolean {
-    const segments = getPathSegments(path);
-    for (let i = 0; i + 2 < segments.length; i += 1) {
-        if (
-            segments[i] === 'masters' &&
-            (segments[i + 2] === 'kerning' || segments[i + 2] === 'kerning_rtl')
-        ) {
-            return true;
-        }
-    }
-    return false;
-}
-
 function pathTouchesRtlKerningFormatSpecific(path: string): boolean {
     const segments = getPathSegments(path);
     if (segments[0] !== 'format_specific' || segments.length < 2) {
@@ -1092,15 +1083,6 @@ function pathTouchesRtlKerningFormatSpecific(path: string): boolean {
     return (
         rest === 'com.schriftgestalt.Glyphs.kerningRTL' ||
         rest.startsWith('com.schriftgestalt.Glyphs.kerningRTL.')
-    );
-}
-
-function pathTouchesKerningGroups(path: string): boolean {
-    return (
-        path === 'first_kern_groups' ||
-        path === 'second_kern_groups' ||
-        path.startsWith('first_kern_groups.') ||
-        path.startsWith('second_kern_groups.')
     );
 }
 
@@ -1136,11 +1118,11 @@ function packetMixesKerningAndGlyphEdits(entries: ChangeLogEntry[]): boolean {
 }
 
 function kerningHintFromPath(path: string): CommittedCompileEditType {
-    if (pathTouchesKerningGroups(path)) {
+    if (isKerningGroupPath(path)) {
         return 'kerning-groups';
     }
     if (
-        pathTouchesStationKerning(path) ||
+        isStationKerningPath(path) ||
         pathTouchesRtlKerningFormatSpecific(path)
     ) {
         return 'kerning-value';
@@ -1199,21 +1181,6 @@ function collectNonGlyphChangeHints(
     }
 
     return [...hints];
-}
-
-function isSidebearingKeyMetadataPath(path: string): boolean {
-    const segments = getPathSegments(path);
-    const fsIndex = segments.indexOf('format_specific');
-    if (fsIndex < 0 || fsIndex + 1 >= segments.length) {
-        return false;
-    }
-    const key = segments.slice(fsIndex + 1).join('.');
-    return (
-        key === 'metric_left' ||
-        key === 'metric_right' ||
-        key === 'com.schriftgestalt.Glyphs.metricLeft' ||
-        key === 'com.schriftgestalt.Glyphs.metricRight'
-    );
 }
 
 function isSidebearingKeyCommittedEntry(entry: ChangeLogEntry): boolean {
@@ -2542,7 +2509,12 @@ function getFallbackUndoRedoCommittedEntries(
     const fallbackDrawingPath =
         fallbackTouchedPath ??
         (fallbackDrawingTarget
-            ? `glyphs.${fallbackDrawingTarget.glyphName}.layers.${fallbackDrawingTarget.layerId}`
+            ? joinPathWithGlyphSeparator([
+                  'glyphs',
+                  fallbackDrawingTarget.glyphName,
+                  'layers',
+                  fallbackDrawingTarget.layerId
+              ])
             : undefined);
 
     return sourceEntries.map((entry) => {
@@ -2612,10 +2584,7 @@ function applyLocalUndoRedoVisualSync(
         null;
     const isSidebearingUndoRedo =
         isDirectSidebearingUndoRedo(historyItem) ||
-        hasSidebearingVisualAnchor(entries) ||
-        flattenCommittedSemanticEntries(entries).some(
-            isIdleSidebearingLockEntry
-        );
+        hasSidebearingVisualAnchor(entries);
     if (!isSidebearingUndoRedo) {
         window.glyphCanvas?.outlineEditor?.clearPendingSidebearingBboxCenterAnchor?.();
     }
@@ -2832,6 +2801,28 @@ export async function refreshGlyphOverviewFromGlyphNames(
  * Refresh the glyph overview from committed change metadata so both
  * sender and receiver windows invalidate the same set of tiles.
  */
+function collectChangedGlyphNamesFromEntries(
+    entries: ChangeLogEntry[]
+): Set<string> {
+    const changedGlyphNames = new Set<string>();
+    for (const entry of entries) {
+        for (const target of normalizeWorkerReplayTargets(
+            entry.workerReplayTargets
+        )) {
+            if (target.glyphName) {
+                changedGlyphNames.add(target.glyphName);
+            }
+        }
+    }
+    const entryPaths = entries
+        .map((e) => e.path)
+        .filter((p): p is string => !!p);
+    for (const glyphName of deriveGlyphNamesFromPaths(entryPaths)) {
+        changedGlyphNames.add(glyphName);
+    }
+    return changedGlyphNames;
+}
+
 /**
  * Tell Auto QA which glyphs a committed packet changed, so it observes only
  * those again. A packet that adds, removes or renames glyphs, or changes the
@@ -2852,23 +2843,7 @@ function markAutoQaGlyphsFromCommittedEntries(entries: ChangeLogEntry[]): void {
         markQaGlyphsChanged('all');
         return;
     }
-    const changedGlyphNames = new Set<string>();
-    for (const entry of entries) {
-        for (const target of normalizeWorkerReplayTargets(
-            entry.workerReplayTargets
-        )) {
-            if (target.glyphName) {
-                changedGlyphNames.add(target.glyphName);
-            }
-        }
-    }
-    const entryPaths = entries
-        .map((e) => e.path)
-        .filter((p): p is string => !!p);
-    for (const glyphName of deriveGlyphNamesFromPaths(entryPaths)) {
-        changedGlyphNames.add(glyphName);
-    }
-    markQaGlyphsChanged(changedGlyphNames);
+    markQaGlyphsChanged(collectChangedGlyphNamesFromEntries(entries));
 }
 
 async function refreshGlyphOverviewFromCommittedEntries(
@@ -2899,22 +2874,7 @@ async function refreshGlyphOverviewFromCommittedEntries(
         }
     }
 
-    const changedGlyphNames = new Set<string>();
-    for (const entry of entries) {
-        for (const target of normalizeWorkerReplayTargets(
-            entry.workerReplayTargets
-        )) {
-            if (target.glyphName) {
-                changedGlyphNames.add(target.glyphName);
-            }
-        }
-    }
-    const entryPaths = entries
-        .map((e) => e.path)
-        .filter((p): p is string => !!p);
-    for (const glyphName of deriveGlyphNamesFromPaths(entryPaths)) {
-        changedGlyphNames.add(glyphName);
-    }
+    const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
 
     await refreshGlyphOverviewFromGlyphNames(changedGlyphNames, {
         // Kerning and kern groups change no glyph tile.
@@ -2928,20 +2888,33 @@ function isKerningOnlyEntry(entry: ChangeLogEntry): boolean {
     if (semantic?.length) {
         return semantic.every(isKerningOnlyEntry);
     }
-    const path = getPathSegments(entry.path);
-    if (path[0] === 'masters') {
-        return path[2] === 'kerning' || path[2] === 'kerning_rtl';
-    }
-    return path[0] === 'first_kern_groups' || path[0] === 'second_kern_groups';
+    return isStationKerningPath(entry.path) || isKerningGroupPath(entry.path);
 }
 
 /** Detect whether a committed entry changed the component graph of its glyph. */
 function changesComponentReferences(entry: ChangeLogEntry): boolean {
-    if (/(^|\.)shapes(\.|$).*\.(reference|Component)(\.|$)/.test(entry.path)) {
+    const segments = getPathSegments(entry.path);
+    const shapeContainerIndex = segments.findIndex(
+        (segment) => segment === 'shapes' || segment === DRAWING_SHAPE_DATA_KEY
+    );
+    if (shapeContainerIndex < 0) {
+        return false;
+    }
+    const tail = segments.slice(shapeContainerIndex + 1);
+    // e.g. shapes.<idx>.reference, shapes.<idx>.Component.reference,
+    // or shapeDataById.<id>.reference
+    if (
+        tail.length >= 2 &&
+        tail
+            .slice(1)
+            .some(
+                (segment) => segment === 'reference' || segment === 'Component'
+            )
+    ) {
         return true;
     }
 
-    if (!/(^|[.:])shapes[.:][^.:]+$/.test(entry.path)) {
+    if (tail.length !== 1) {
         return false;
     }
 
@@ -3418,6 +3391,9 @@ let linkedPeerOpenDetail: {
  * Tear down any existing PatchSyncEngine / WindowSync before loading a new font.
  */
 function destroyExisting(): void {
+    resetCommittedUiRefreshCoalescer();
+    pendingCatchUpRefresh = null;
+    pendingLocalUndoRedoContext = null;
     if (window.windowSync) {
         window.windowSync.destroy();
         window.windowSync = undefined;

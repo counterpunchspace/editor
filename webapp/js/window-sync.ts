@@ -556,11 +556,14 @@ export class WindowSync {
     private _mainLockRelease: (() => void) | null = null;
     private _mainLockWatch: AbortController | null = null;
     private _mainPingTimer: ReturnType<typeof setInterval> | null = null;
+    private _mainClaimProbeTimer: ReturnType<typeof setTimeout> | null = null;
     private _mainPingAnswered = true;
     private _mainPingMisses = 0;
     private _mainMissingLatched = false;
     private _mainDetached = false;
     private _destroyed = false;
+    private _localUpdateUnsubscribe: () => void = () => {};
+    private _glyphRevisionFeedUnsubscribe: () => void = () => {};
     private _documentLoadedUnsubscribe: () => void = () => {};
     private _readOnlyChangedUnsubscribe: () => void = () => {};
 
@@ -585,26 +588,34 @@ export class WindowSync {
             // Wire bridge's local updates to broadcast. The broadcast itself is
             // microtask-batched so a single user transaction that emits several
             // Yjs updates produces one channel message and one receiver refresh.
-            bridge.onLocalUpdate(
-                (_update, collaborationMessage, entries, documentId, meta) => {
-                    // Linked windows share this history: they need the full
-                    // replay values the cloud envelope leaves out.
-                    this._queueOutboundBroadcast(
-                        _update,
-                        isCollaborationMessageEnvelope(collaborationMessage)
-                            ? withFullReplayValues(
-                                  collaborationMessage,
-                                  entries
-                              )
-                            : collaborationMessage,
-                        documentId,
-                        meta?.burstKey
-                    );
-                }
-            );
-            bridge.onGlyphRevisionFeed?.((glyphIds) => {
-                this._sendGlyphRevisions(glyphIds);
-            });
+            const onLocalUpdate: Parameters<
+                PatchSyncEngine['onLocalUpdate']
+            >[0] = (
+                _update,
+                collaborationMessage,
+                entries,
+                documentId,
+                meta
+            ) => {
+                // Linked windows share this history: they need the full
+                // replay values the cloud envelope leaves out.
+                this._queueOutboundBroadcast(
+                    _update,
+                    isCollaborationMessageEnvelope(collaborationMessage)
+                        ? withFullReplayValues(collaborationMessage, entries)
+                        : collaborationMessage,
+                    documentId,
+                    meta?.burstKey
+                );
+            };
+            bridge.onLocalUpdate(onLocalUpdate);
+            this._localUpdateUnsubscribe = () => {
+                bridge.offLocalUpdate?.(onLocalUpdate);
+            };
+            this._glyphRevisionFeedUnsubscribe =
+                bridge.onGlyphRevisionFeed?.((glyphIds) => {
+                    this._sendGlyphRevisions(glyphIds);
+                }) ?? (() => {});
             // Packets held until their document loads apply as soon as it
             // does, not only when the next packet arrives.
             this._documentLoadedUnsubscribe = subscribeDocumentLoaded(
@@ -798,7 +809,14 @@ export class WindowSync {
         }
         this._mainPingAnswered = false;
         this._sendMainPing();
-        setTimeout(() => {
+        if (this._mainClaimProbeTimer !== null) {
+            clearTimeout(this._mainClaimProbeTimer);
+        }
+        this._mainClaimProbeTimer = setTimeout(() => {
+            this._mainClaimProbeTimer = null;
+            if (this._destroyed) {
+                return;
+            }
             if (this._mainPingAnswered) {
                 this._noteMainAlive();
                 return;
@@ -1206,6 +1224,9 @@ export class WindowSync {
             ) {
                 if (index > 0) {
                     await yieldToEventLoop();
+                    if (this._destroyed) {
+                        return;
+                    }
                 }
                 const documents = this._encodeDocuments(
                     liveIds.slice(index, index + LINKED_WINDOW_GLYPH_BATCH)
@@ -1345,21 +1366,7 @@ export class WindowSync {
             for (const name of requested) {
                 this._missingGlyphHydrationNames.add(name);
             }
-            const hydrator =
-                typeof window.fontManager?.ensureSparseHydration === 'function'
-                    ? (input: {
-                          text?: string;
-                          glyphNames?: string[];
-                          purpose?: 'ui' | 'compile';
-                      }) => window.fontManager.ensureSparseHydration(input)
-                    : (input: {
-                          text?: string;
-                          glyphNames?: string[];
-                          purpose?: 'ui' | 'compile';
-                      }) =>
-                          window.cloudPlugin?.ensureSparseHydration?.(input) ??
-                          Promise.resolve([]);
-            void hydrator({
+            void this._ensureSparseHydration({
                 glyphNames: requested,
                 purpose: 'ui'
             })
@@ -1373,6 +1380,18 @@ export class WindowSync {
                     }
                 });
         }, MISSING_GLYPH_HYDRATION_DELAY_MS);
+    }
+
+    private _ensureSparseHydration(
+        input: LinkedWindowHydrationRequest
+    ): Promise<string[]> {
+        if (typeof window.fontManager?.ensureSparseHydration === 'function') {
+            return window.fontManager.ensureSparseHydration(input);
+        }
+        return (
+            window.cloudPlugin?.ensureSparseHydration?.(input) ??
+            Promise.resolve([])
+        );
     }
 
     private _glyphNameForId(glyphId: string): string | null {
@@ -1472,26 +1491,18 @@ export class WindowSync {
                 let names: string[] = [];
                 let lastError: unknown = null;
                 for (let attempt = 0; attempt < 8; attempt += 1) {
+                    if (this._destroyed) {
+                        return;
+                    }
                     window.patchSyncEngine?.refreshOwnedCatalogFromYDoc?.();
                     try {
                         lastError = null;
                         names =
-                            (typeof window.fontManager
-                                ?.ensureSparseHydration === 'function'
-                                ? await window.fontManager.ensureSparseHydration(
-                                      {
-                                          text: msg.text,
-                                          glyphNames: msg.glyphNames,
-                                          purpose: msg.purpose
-                                      }
-                                  )
-                                : await window.cloudPlugin?.ensureSparseHydration?.(
-                                      {
-                                          text: msg.text,
-                                          glyphNames: msg.glyphNames,
-                                          purpose: msg.purpose
-                                      }
-                                  )) ?? [];
+                            (await this._ensureSparseHydration({
+                                text: msg.text,
+                                glyphNames: msg.glyphNames,
+                                purpose: msg.purpose
+                            })) ?? [];
                     } catch (err) {
                         lastError = err;
                         names = [];
@@ -1585,6 +1596,9 @@ export class WindowSync {
                     }
                     const delay = Math.min(2000, 500 * 2 ** attempt);
                     await new Promise((resolve) => setTimeout(resolve, delay));
+                    if (this._destroyed) {
+                        return;
+                    }
                 }
                 const toRelay = requested.length ? requested : names;
                 // Only relay font-core when main actually resolved/hydrated at
@@ -1770,6 +1784,8 @@ export class WindowSync {
             return;
         }
         this._destroyed = true;
+        this._localUpdateUnsubscribe();
+        this._glyphRevisionFeedUnsubscribe();
         this._documentLoadedUnsubscribe();
         this._readOnlyChangedUnsubscribe();
         window.removeEventListener?.(
@@ -1787,6 +1803,10 @@ export class WindowSync {
         if (this._mainPingTimer !== null) {
             clearInterval(this._mainPingTimer);
             this._mainPingTimer = null;
+        }
+        if (this._mainClaimProbeTimer !== null) {
+            clearTimeout(this._mainClaimProbeTimer);
+            this._mainClaimProbeTimer = null;
         }
         this._stopWatchingMainLock();
         const destroyed = new Error('WindowSync destroyed');
@@ -2083,14 +2103,10 @@ export class WindowSync {
             return;
         }
         this._missingGlyphHydrationNames.add(glyphName);
-        const hydrator =
-            typeof window.fontManager?.ensureSparseHydration === 'function'
-                ? (input: { glyphNames: string[]; purpose: 'ui' }) =>
-                      window.fontManager.ensureSparseHydration(input)
-                : (input: { glyphNames: string[]; purpose: 'ui' }) =>
-                      window.cloudPlugin?.ensureSparseHydration?.(input) ??
-                      Promise.resolve([]);
-        void hydrator({ glyphNames: [glyphName], purpose: 'ui' })
+        void this._ensureSparseHydration({
+            glyphNames: [glyphName],
+            purpose: 'ui'
+        })
             .then(
                 () => undefined,
                 () => undefined

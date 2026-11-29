@@ -123,6 +123,88 @@ function applyCompileFeatureOverlay(data: { featureOverlay?: unknown }): void {
     set_compile_feature_overlay(text);
 }
 
+function stagePreviewKerningOverlayInWorker(kerningOverlay: unknown): string {
+    const resultJson = set_preview_kerning_overlay(
+        JSON.stringify(Array.isArray(kerningOverlay) ? kerningOverlay : [])
+    );
+    parseRustResultJson<{ count?: number } | null>(
+        resultJson,
+        'set_preview_kerning_overlay'
+    );
+    return resultJson;
+}
+
+function stagePreviewDrawingOverlayInWorker(overlay: {
+    layerUpdates?: unknown;
+    changedGlyphs?: unknown;
+    nonGlyphChangeHints?: unknown;
+    layerTargets?: unknown;
+    invalidateLayoutClosure?: unknown;
+}): { resultJson: string; skipped?: string } {
+    const updateMetadataJson = JSON.stringify({
+        changedGlyphs: Array.isArray(overlay.changedGlyphs)
+            ? overlay.changedGlyphs
+            : [],
+        nonGlyphChangeHints: Array.isArray(overlay.nonGlyphChangeHints)
+            ? overlay.nonGlyphChangeHints
+            : [],
+        layerTargets: Array.isArray(overlay.layerTargets)
+            ? overlay.layerTargets
+            : []
+    });
+    const resultJson = apply_preview_layer_overlay(
+        JSON.stringify(
+            Array.isArray(overlay.layerUpdates) ? overlay.layerUpdates : []
+        ),
+        updateMetadataJson
+    );
+    const parsedResult = parseRustResultJson<{
+        skipped?: string;
+    } | null>(resultJson, 'apply_preview_layer_overlay');
+    const wasSkipped = parsedResult?.skipped != null;
+    if (!wasSkipped && overlay.invalidateLayoutClosure !== false) {
+        cachedPreviewBaseSubsetKey = null;
+        cachedPreviewClosureGlyphCount = null;
+    }
+    return {
+        resultJson,
+        skipped: wasSkipped ? parsedResult!.skipped : undefined
+    };
+}
+
+function handleRustYjsBatchMessage(
+    messageType: string,
+    id: unknown,
+    runBatch: () => RustYjsBatchResult
+): void {
+    const spanId = timelineSpanStart(`font.worker.${messageType}`);
+    try {
+        timelineMark(`font.worker.${messageType}.started`);
+        const result = runBatch();
+        requireRustBatchResult(result);
+        self.postMessage({
+            id,
+            type: messageType,
+            success: true,
+            update: result.update,
+            updates: result.updates,
+            metadataJson: result.metadataJson
+        });
+        timelineMark(`font.worker.${messageType}.success`);
+    } catch (e: unknown) {
+        timelineMark(`font.worker.${messageType}.failed`);
+        console.error(`[Fontc Worker] ${messageType} error:`, e);
+        self.postMessage({
+            id,
+            type: messageType,
+            success: false,
+            error: String(e)
+        });
+    } finally {
+        timelineSpanEnd(spanId);
+    }
+}
+
 type TimelineTraceContext = {
     process?: string;
     traceId?: string;
@@ -817,13 +899,7 @@ self.onmessage = async (event) => {
                       ? data.overlayLayers.kerningUpdates
                       : null;
                 if (isFusedPreview && kerningOverlay) {
-                    const kerningResultJson = set_preview_kerning_overlay(
-                        JSON.stringify(kerningOverlay)
-                    );
-                    parseRustResultJson<{ count?: number } | null>(
-                        kerningResultJson,
-                        'set_preview_kerning_overlay'
-                    );
+                    stagePreviewKerningOverlayInWorker(kerningOverlay);
                 }
 
                 if (
@@ -832,39 +908,7 @@ self.onmessage = async (event) => {
                     Array.isArray(data.overlayLayers.layerUpdates) &&
                     data.overlayLayers.layerUpdates.length > 0
                 ) {
-                    const overlay = data.overlayLayers;
-                    const updateMetadataJson = JSON.stringify({
-                        changedGlyphs: Array.isArray(overlay.changedGlyphs)
-                            ? overlay.changedGlyphs
-                            : [],
-                        nonGlyphChangeHints: Array.isArray(
-                            overlay.nonGlyphChangeHints
-                        )
-                            ? overlay.nonGlyphChangeHints
-                            : [],
-                        layerTargets: Array.isArray(overlay.layerTargets)
-                            ? overlay.layerTargets
-                            : []
-                    });
-                    const overlayResultJson = apply_preview_layer_overlay(
-                        JSON.stringify(
-                            Array.isArray(overlay.layerUpdates)
-                                ? overlay.layerUpdates
-                                : []
-                        ),
-                        updateMetadataJson
-                    );
-                    const parsedOverlay = parseRustResultJson<{
-                        skipped?: string;
-                    } | null>(overlayResultJson, 'apply_preview_layer_overlay');
-                    const wasSkipped = parsedOverlay?.skipped != null;
-                    if (
-                        !wasSkipped &&
-                        overlay.invalidateLayoutClosure !== false
-                    ) {
-                        cachedPreviewBaseSubsetKey = null;
-                        cachedPreviewClosureGlyphCount = null;
-                    }
+                    stagePreviewDrawingOverlayInWorker(data.overlayLayers);
                 }
 
                 timelineMark(
@@ -928,11 +972,6 @@ self.onmessage = async (event) => {
                     );
                     timelineSpanEnd(validateFeaturesSpanId);
                 }
-
-                const ensureFontCachedSpanId = timelineSpanStart(
-                    'font.worker.compileEditingCached.ensureFontCached'
-                );
-                timelineSpanEnd(ensureFontCachedSpanId);
 
                 const primeClosureSpanId = timelineSpanStart(
                     'font.worker.compileEditingCached.primeLayoutClosure'
@@ -1100,6 +1139,8 @@ self.onmessage = async (event) => {
                     // both so subsequent committed compileEditingCached calls
                     // at the same FONT_CACHE_EPOCH never inherit the failed
                     // overlay.
+                    cachedPreviewBaseSubsetKey = null;
+                    cachedPreviewClosureGlyphCount = null;
                     try {
                         clear_preview_layer_overlay();
                     } catch {
@@ -1502,7 +1543,7 @@ self.onmessage = async (event) => {
                     await initializeWasm();
                 }
 
-                if (cachedBabelfontJson === babelfontJson) {
+                if (!data.forceStore && cachedBabelfontJson === babelfontJson) {
                     self.postMessage({
                         id,
                         type: 'storeFontJson',
@@ -1820,39 +1861,21 @@ self.onmessage = async (event) => {
                     await initializeWasm();
                 }
                 const startTime = performance.now();
-                const updateMetadataJson = JSON.stringify({
-                    changedGlyphs: Array.isArray(changedGlyphs)
-                        ? changedGlyphs
-                        : [],
-                    nonGlyphChangeHints: Array.isArray(nonGlyphChangeHints)
-                        ? nonGlyphChangeHints
-                        : [],
-                    layerTargets: Array.isArray(drawingTargets)
-                        ? drawingTargets
-                        : []
-                });
-                const resultJson = apply_preview_layer_overlay(
-                    JSON.stringify(
-                        Array.isArray(drawingUpdates) ? drawingUpdates : []
-                    ),
-                    updateMetadataJson
-                );
-                const parsedResult = parseRustResultJson<{
-                    skipped?: string;
-                    changedGlyphs?: unknown;
-                } | null>(resultJson, 'apply_preview_layer_overlay');
-                const wasSkipped = parsedResult?.skipped != null;
-                if (!wasSkipped && invalidateLayoutClosure !== false) {
-                    cachedPreviewBaseSubsetKey = null;
-                    cachedPreviewClosureGlyphCount = null;
-                }
+                const { resultJson, skipped } =
+                    stagePreviewDrawingOverlayInWorker({
+                        layerUpdates: drawingUpdates,
+                        changedGlyphs,
+                        layerTargets: drawingTargets,
+                        nonGlyphChangeHints,
+                        invalidateLayoutClosure
+                    });
                 self.postMessage({
                     id,
                     type: 'applyPreviewDrawingOverlay',
                     success: true,
                     result: resultJson,
                     time_taken: performance.now() - startTime,
-                    skipped: wasSkipped ? parsedResult!.skipped : undefined
+                    skipped
                 });
             } catch (e: any) {
                 console.error(
@@ -1876,15 +1899,8 @@ self.onmessage = async (event) => {
                     await initializeWasm();
                 }
                 const startTime = performance.now();
-                const resultJson = set_preview_kerning_overlay(
-                    JSON.stringify(
-                        Array.isArray(kerningOverlay) ? kerningOverlay : []
-                    )
-                );
-                parseRustResultJson<{ count?: number } | null>(
-                    resultJson,
-                    'set_preview_kerning_overlay'
-                );
+                const resultJson =
+                    stagePreviewKerningOverlayInWorker(kerningOverlay);
                 self.postMessage({
                     id,
                     type: 'applyPreviewKerningOverlay',
@@ -2018,198 +2034,85 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'reinterpolateDrawingYjs') {
-            const reinterpolateSpanId = timelineSpanStart(
-                'font.worker.reinterpolateDrawingYjs'
-            );
             const { id, glyphName, layerId: drawingId } = data;
-
-            try {
-                timelineMark('font.worker.reinterpolateDrawingYjs.started');
-                const result = reinterpolate_layer_yjs(
-                    glyphName,
-                    drawingId
-                ) as RustYjsBatchResult;
-                requireRustBatchResult(result);
-                self.postMessage({
-                    id,
-                    type: 'reinterpolateDrawingYjs',
-                    success: true,
-                    update: result.update,
-                    updates: result.updates,
-                    metadataJson: result.metadataJson
-                });
-                timelineMark('font.worker.reinterpolateDrawingYjs.success');
-            } catch (e: any) {
-                timelineMark('font.worker.reinterpolateDrawingYjs.failed');
-                console.error(
-                    '[Fontc Worker] reinterpolateDrawingYjs error:',
-                    e
-                );
-                self.postMessage({
-                    id,
-                    type: 'reinterpolateDrawingYjs',
-                    success: false,
-                    error: e.toString()
-                });
-            } finally {
-                timelineSpanEnd(reinterpolateSpanId);
-            }
+            handleRustYjsBatchMessage(
+                'reinterpolateDrawingYjs',
+                id,
+                () =>
+                    reinterpolate_layer_yjs(
+                        glyphName,
+                        drawingId
+                    ) as RustYjsBatchResult
+            );
             return;
         }
 
         if (data.type === 'reinterpolateStationDrawingsYjs') {
-            const reinterpolateSpanId = timelineSpanStart(
-                'font.worker.reinterpolateStationDrawingsYjs'
-            );
             const { id, masterId: stationId } = data;
-
-            try {
-                timelineMark(
-                    'font.worker.reinterpolateStationDrawingsYjs.started'
-                );
-                const result = reinterpolate_master_layers_yjs(
-                    stationId
-                ) as RustYjsBatchResult;
-                requireRustBatchResult(result);
-                self.postMessage({
-                    id,
-                    type: 'reinterpolateStationDrawingsYjs',
-                    success: true,
-                    update: result.update,
-                    updates: result.updates,
-                    metadataJson: result.metadataJson
-                });
-                timelineMark(
-                    'font.worker.reinterpolateStationDrawingsYjs.success'
-                );
-            } catch (e: any) {
-                timelineMark(
-                    'font.worker.reinterpolateStationDrawingsYjs.failed'
-                );
-                console.error(
-                    '[Fontc Worker] reinterpolateStationDrawingsYjs error:',
-                    e
-                );
-                self.postMessage({
-                    id,
-                    type: 'reinterpolateStationDrawingsYjs',
-                    success: false,
-                    error: e.toString()
-                });
-            } finally {
-                timelineSpanEnd(reinterpolateSpanId);
-            }
+            handleRustYjsBatchMessage(
+                'reinterpolateStationDrawingsYjs',
+                id,
+                () =>
+                    reinterpolate_master_layers_yjs(
+                        stationId
+                    ) as RustYjsBatchResult
+            );
             return;
         }
 
         if (data.type === 'addStationWithInterpolatedDrawingsYjs') {
-            const addStationSpanId = timelineSpanStart(
-                'font.worker.addStationWithInterpolatedDrawingsYjs'
-            );
             const { id, master: station, interpolationLocations, axes } = data;
-
-            try {
-                timelineMark(
-                    'font.worker.addStationWithInterpolatedDrawingsYjs.started'
-                );
-                const payload = JSON.stringify({
-                    master: station,
-                    ...(Array.isArray(axes) && axes.length ? { axes } : {}),
-                    ...(Array.isArray(interpolationLocations) &&
-                    interpolationLocations.length
-                        ? {
-                              interpolationLocations:
-                                  interpolationLocations.map((location) => ({
-                                      glyphName: location.glyphName,
-                                      designLocation: Object.entries(
-                                          JSON.parse(
-                                              JSON.stringify(
-                                                  location.designLocation ?? {}
+            handleRustYjsBatchMessage(
+                'addStationWithInterpolatedDrawingsYjs',
+                id,
+                () => {
+                    const payload = JSON.stringify({
+                        master: station,
+                        ...(Array.isArray(axes) && axes.length ? { axes } : {}),
+                        ...(Array.isArray(interpolationLocations) &&
+                        interpolationLocations.length
+                            ? {
+                                  interpolationLocations:
+                                      interpolationLocations.map(
+                                          (location) => ({
+                                              glyphName: location.glyphName,
+                                              designLocation: Object.entries(
+                                                  JSON.parse(
+                                                      JSON.stringify(
+                                                          location.designLocation ??
+                                                              {}
+                                                      )
+                                                  ) as Record<string, number>
                                               )
-                                          ) as Record<string, number>
+                                          })
                                       )
-                                  }))
-                          }
-                        : {})
-                });
-                const result = add_master_with_interpolated_layers_yjs(
-                    payload
-                ) as RustYjsBatchResult;
-                requireRustBatchResult(result);
-                self.postMessage({
-                    id,
-                    type: 'addStationWithInterpolatedDrawingsYjs',
-                    success: true,
-                    update: result.update,
-                    updates: result.updates,
-                    metadataJson: result.metadataJson
-                });
-                timelineMark(
-                    'font.worker.addStationWithInterpolatedDrawingsYjs.success'
-                );
-            } catch (e: any) {
-                timelineMark(
-                    'font.worker.addStationWithInterpolatedDrawingsYjs.failed'
-                );
-                console.error(
-                    '[Fontc Worker] addStationWithInterpolatedDrawingsYjs error:',
-                    e
-                );
-                self.postMessage({
-                    id,
-                    type: 'addStationWithInterpolatedDrawingsYjs',
-                    success: false,
-                    error: e.toString()
-                });
-            } finally {
-                timelineSpanEnd(addStationSpanId);
-            }
+                              }
+                            : {})
+                    });
+                    return add_master_with_interpolated_layers_yjs(
+                        payload
+                    ) as RustYjsBatchResult;
+                }
+            );
             return;
         }
 
         if (data.type === 'addAxisWithStationCopiesYjs') {
-            const spanId = timelineSpanStart(
-                'font.worker.addAxisWithStationCopiesYjs'
-            );
             const { id, plan } = data;
-            try {
-                const result = add_axis_with_master_copies_yjs(
-                    JSON.stringify(plan)
-                ) as RustYjsBatchResult;
-                requireRustBatchResult(result);
-                self.postMessage({
-                    id,
-                    type: 'addAxisWithStationCopiesYjs',
-                    success: true,
-                    update: result.update,
-                    updates: result.updates,
-                    metadataJson: result.metadataJson
-                });
-            } catch (e) {
-                console.error(
-                    '[Fontc Worker] addAxisWithStationCopiesYjs error:',
-                    e
-                );
-                self.postMessage({
-                    id,
-                    type: 'addAxisWithStationCopiesYjs',
-                    success: false,
-                    error: String(e)
-                });
-            } finally {
-                timelineSpanEnd(spanId);
-            }
+            handleRustYjsBatchMessage(
+                'addAxisWithStationCopiesYjs',
+                id,
+                () =>
+                    add_axis_with_master_copies_yjs(
+                        JSON.stringify(plan)
+                    ) as RustYjsBatchResult
+            );
             return;
         }
 
         if (data.type === 'refineDrawingSnapshotsYjs') {
-            const refineSpanId = timelineSpanStart(
-                'font.worker.refineDrawingSnapshotsYjs'
-            );
             const { id, baseUpdate, overrides, baseUpdates } = data;
-
-            try {
-                timelineMark('font.worker.refineDrawingSnapshotsYjs.started');
+            handleRustYjsBatchMessage('refineDrawingSnapshotsYjs', id, () => {
                 if (!(baseUpdate instanceof Uint8Array)) {
                     throw new Error(
                         'refineDrawingSnapshotsYjs needs the base batch’s Yjs update.'
@@ -2222,72 +2125,25 @@ self.onmessage = async (event) => {
                 }
                 // Per-document base packets are passed as they came: a list
                 // of {documentId, update} or undefined. Rust refuses others.
-                const result = refine_layer_snapshots_yjs(
+                return refine_layer_snapshots_yjs(
                     baseUpdate,
                     JSON.stringify(overrides),
                     baseUpdates
                 ) as RustYjsBatchResult;
-                requireRustBatchResult(result);
-                self.postMessage({
-                    id,
-                    type: 'refineDrawingSnapshotsYjs',
-                    success: true,
-                    update: result.update,
-                    updates: result.updates,
-                    metadataJson: result.metadataJson
-                });
-                timelineMark('font.worker.refineDrawingSnapshotsYjs.success');
-            } catch (e: any) {
-                timelineMark('font.worker.refineDrawingSnapshotsYjs.failed');
-                console.error(
-                    '[Fontc Worker] refineDrawingSnapshotsYjs error:',
-                    e
-                );
-                self.postMessage({
-                    id,
-                    type: 'refineDrawingSnapshotsYjs',
-                    success: false,
-                    error: e.toString()
-                });
-            } finally {
-                timelineSpanEnd(refineSpanId);
-            }
+            });
             return;
         }
 
         if (data.type === 'removeStationsYjs') {
-            const removeStationsSpanId = timelineSpanStart(
-                'font.worker.removeStationsYjs'
-            );
             const { id, masterIds: stationIds } = data;
-
-            try {
-                timelineMark('font.worker.removeStationsYjs.started');
-                const result = remove_masters_yjs(
-                    JSON.stringify(stationIds ?? [])
-                ) as RustYjsBatchResult;
-                requireRustBatchResult(result);
-                self.postMessage({
-                    id,
-                    type: 'removeStationsYjs',
-                    success: true,
-                    update: result.update,
-                    updates: result.updates,
-                    metadataJson: result.metadataJson
-                });
-                timelineMark('font.worker.removeStationsYjs.success');
-            } catch (e: any) {
-                timelineMark('font.worker.removeStationsYjs.failed');
-                console.error('[Fontc Worker] removeStationsYjs error:', e);
-                self.postMessage({
-                    id,
-                    type: 'removeStationsYjs',
-                    success: false,
-                    error: e.toString()
-                });
-            } finally {
-                timelineSpanEnd(removeStationsSpanId);
-            }
+            handleRustYjsBatchMessage(
+                'removeStationsYjs',
+                id,
+                () =>
+                    remove_masters_yjs(
+                        JSON.stringify(stationIds ?? [])
+                    ) as RustYjsBatchResult
+            );
             return;
         }
 
@@ -2846,6 +2702,13 @@ self.onmessage = async (event) => {
         }
 
         console.error('[Fontc Worker] Unknown message type:', data);
+        if (data?.id !== undefined) {
+            self.postMessage({
+                id: data.id,
+                type: 'error',
+                error: `Unknown worker message type: ${String(data?.type ?? 'undefined')}`
+            });
+        }
     } finally {
         timelineSpanEnd(messageSpanId);
     }

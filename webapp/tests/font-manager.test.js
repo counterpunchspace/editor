@@ -7090,4 +7090,38 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
             fontCompilation.isInitialized = prevInit;
         }
     });
+
+    test('forwardWorkerYjsUpdate propagates rejection through workerCacheUpdatePromise when chained behind a prior update', async () => {
+        let resolveFirst;
+        const firstPromise = new Promise((resolve) => {
+            resolveFirst = resolve;
+        });
+        fontManager.workerCacheUpdatePromise = firstPromise;
+
+        const internalSpy = jest
+            .spyOn(fontManager, 'forwardWorkerYjsUpdateInternal')
+            .mockRejectedValueOnce(
+                new Error('ClockGapError: document glyph:a')
+            );
+
+        try {
+            const forwardPromise = fontManager.forwardWorkerYjsUpdate(
+                new Uint8Array([1, 2, 3]),
+                ['a'],
+                { documentId: 'glyph:a' }
+            );
+            const tracked = fontManager.workerCacheUpdatePromise;
+            resolveFirst();
+
+            await expect(forwardPromise).rejects.toThrow(
+                'ClockGapError: document glyph:a'
+            );
+            await expect(tracked).rejects.toThrow(
+                'ClockGapError: document glyph:a'
+            );
+        } finally {
+            internalSpy.mockRestore();
+            fontManager.workerCacheUpdatePromise = null;
+        }
+    });
 });

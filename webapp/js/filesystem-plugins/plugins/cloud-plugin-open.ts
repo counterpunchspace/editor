@@ -257,160 +257,176 @@ export const cloudPluginOpenMethods = {
                         return;
                     }
                     const documentSet = new CloudDocumentSet();
-                    documentSet.applyRemoteUpdate(
-                        FONT_CORE_DOCUMENT_ID,
-                        coreBytes
-                    );
-                    const depsBytes = coreAndDeps.get(FONT_DEPS_DOCUMENT_ID);
-                    if (depsBytes?.byteLength) {
+                    try {
                         documentSet.applyRemoteUpdate(
-                            FONT_DEPS_DOCUMENT_ID,
-                            depsBytes
+                            FONT_CORE_DOCUMENT_ID,
+                            coreBytes
                         );
-                    }
-                    // Room layout 2 keeps features, the catalog and kerning
-                    // in their own rooms; the font is not whole without them.
-                    const layoutDocumentIds = documentSet.layoutDocumentIds();
-                    let layoutBytes = new Map<string, Uint8Array>();
-                    if (layoutDocumentIds.length) {
-                        session.update({
-                            total: 2 + layoutDocumentIds.length,
-                            message: 'Loading font…'
-                        });
-                        layoutBytes = noteHydratedLogIds(
-                            await hydrator.hydrateDocumentSet(
-                                token,
-                                roomUrl,
-                                layoutDocumentIds,
-                                shardIoOptionsFromSession(session, {
-                                    progressOffset: session.completed,
-                                    progressTotal: session.total
-                                })
-                            )
+                        const depsBytes = coreAndDeps.get(
+                            FONT_DEPS_DOCUMENT_ID
                         );
-                        for (const documentId of layoutDocumentIds) {
-                            if (layoutBytes.get(documentId)?.byteLength) {
-                                continue;
-                            }
-                            const state =
-                                await fetchCloudDocumentStateWithLogId({
-                                    token,
-                                    roomUrl,
-                                    websiteBaseUrl: this._websiteBaseUrl,
-                                    assetId,
-                                    documentId
-                                });
-                            if (state) {
-                                console.warn(
-                                    `Cloud: the pack left out layout room ${documentId}; loaded it from its state`
-                                );
-                                layoutBytes.set(documentId, state.bytes);
-                                loadedLogIds.set(documentId, state.logId);
-                            }
-                        }
-                        for (const [documentId, bytes] of layoutBytes) {
-                            documentSet.applyRemoteUpdate(documentId, bytes);
-                        }
-                    }
-                    const coreJson = documentSet.assembleFontJson();
-                    const catalogIds = glyphIdsFromCoreJson(coreJson);
-                    const urlText = readUrlState().text || '';
-                    const useSparse =
-                        usedSparseHydration ||
-                        shouldAutoSparseHydrate(catalogIds.length);
-                    usedSparseHydration = useSparse;
-                    let glyphBytes = new Map<string, Uint8Array>();
-                    const fetchGlyphs = async (documentIds: string[]) =>
-                        noteHydratedLogIds(
-                            await hydrator.hydrateDocumentSet(
-                                token,
-                                roomUrl,
-                                documentIds,
-                                shardIoOptionsFromSession(session, {
-                                    progressOffset: session.completed,
-                                    progressTotal: session.total
-                                })
-                            )
-                        );
-                    if (options?.deferGlyphHydration) {
-                        // Linked windows take glyph residency from the main
-                        // window snapshot. Core still carries the catalog.
-                        usedSparseHydration = false;
-                    } else if (!useSparse) {
-                        session.update({
-                            total: 2 + catalogIds.length,
-                            message: 'Loading font…'
-                        });
-                        const documentIds = catalogIds.map(glyphDocumentId);
-                        glyphBytes = await fetchGlyphs(documentIds);
-                        const missingPublished = documentIds.filter(
-                            (documentId) =>
-                                !glyphBytes.get(documentId)?.byteLength
-                        );
-                        if (missingPublished.length) {
-                            throw new Error(
-                                `Published glyph shards not found: ${missingPublished.join(', ')}`
+                        if (depsBytes?.byteLength) {
+                            documentSet.applyRemoteUpdate(
+                                FONT_DEPS_DOCUMENT_ID,
+                                depsBytes
                             );
                         }
-                        for (const [documentId, bytes] of glyphBytes) {
-                            documentSet.applyRemoteUpdate(documentId, bytes);
+                        // Room layout 2 keeps features, the catalog and kerning
+                        // in their own rooms; the font is not whole without them.
+                        const layoutDocumentIds =
+                            documentSet.layoutDocumentIds();
+                        let layoutBytes = new Map<string, Uint8Array>();
+                        if (layoutDocumentIds.length) {
+                            session.update({
+                                total: 2 + layoutDocumentIds.length,
+                                message: 'Loading font…'
+                            });
+                            layoutBytes = noteHydratedLogIds(
+                                await hydrator.hydrateDocumentSet(
+                                    token,
+                                    roomUrl,
+                                    layoutDocumentIds,
+                                    shardIoOptionsFromSession(session, {
+                                        progressOffset: session.completed,
+                                        progressTotal: session.total
+                                    })
+                                )
+                            );
+                            for (const documentId of layoutDocumentIds) {
+                                if (layoutBytes.get(documentId)?.byteLength) {
+                                    continue;
+                                }
+                                const state =
+                                    await fetchCloudDocumentStateWithLogId({
+                                        token,
+                                        roomUrl,
+                                        websiteBaseUrl: this._websiteBaseUrl,
+                                        assetId,
+                                        documentId
+                                    });
+                                if (state) {
+                                    console.warn(
+                                        `Cloud: the pack left out layout room ${documentId}; loaded it from its state`
+                                    );
+                                    layoutBytes.set(documentId, state.bytes);
+                                    loadedLogIds.set(documentId, state.logId);
+                                }
+                            }
+                            for (const [documentId, bytes] of layoutBytes) {
+                                documentSet.applyRemoteUpdate(
+                                    documentId,
+                                    bytes
+                                );
+                            }
                         }
-                    } else {
-                        const { seedIds, layoutIds } = resolveHydrationSeeds({
-                            fontJson: coreJson,
-                            text: urlText || 'Hamburgevons'
-                        });
-                        session.update({
-                            total: 2 + seedIds.length,
-                            message: 'Loading font…'
-                        });
-                        if (seedIds.length) {
-                            const hydrateResult =
-                                await hydrateSparseGlyphsToFixedPoint({
-                                    documentSet,
-                                    catalogIds,
-                                    seedIds,
-                                    layoutIds,
-                                    previousWorkingIds: [],
-                                    catalog:
-                                        catalogEntriesFromCoreJson(coreJson),
-                                    requireFetchedGlyphs: true,
-                                    fetchGlyphs
+                        const coreJson = documentSet.assembleFontJson();
+                        const catalogIds = glyphIdsFromCoreJson(coreJson);
+                        const urlText = readUrlState().text || '';
+                        const useSparse =
+                            usedSparseHydration ||
+                            shouldAutoSparseHydrate(catalogIds.length);
+                        usedSparseHydration = useSparse;
+                        let glyphBytes = new Map<string, Uint8Array>();
+                        const fetchGlyphs = async (documentIds: string[]) =>
+                            noteHydratedLogIds(
+                                await hydrator.hydrateDocumentSet(
+                                    token,
+                                    roomUrl,
+                                    documentIds,
+                                    shardIoOptionsFromSession(session, {
+                                        progressOffset: session.completed,
+                                        progressTotal: session.total
+                                    })
+                                )
+                            );
+                        if (options?.deferGlyphHydration) {
+                            // Linked windows take glyph residency from the main
+                            // window snapshot. Core still carries the catalog.
+                            usedSparseHydration = false;
+                        } else if (!useSparse) {
+                            session.update({
+                                total: 2 + catalogIds.length,
+                                message: 'Loading font…'
+                            });
+                            const documentIds = catalogIds.map(glyphDocumentId);
+                            glyphBytes = await fetchGlyphs(documentIds);
+                            const missingPublished = documentIds.filter(
+                                (documentId) =>
+                                    !glyphBytes.get(documentId)?.byteLength
+                            );
+                            if (missingPublished.length) {
+                                throw new Error(
+                                    `Published glyph shards not found: ${missingPublished.join(', ')}`
+                                );
+                            }
+                            for (const [documentId, bytes] of glyphBytes) {
+                                documentSet.applyRemoteUpdate(
+                                    documentId,
+                                    bytes
+                                );
+                            }
+                        } else {
+                            const { seedIds, layoutIds } =
+                                resolveHydrationSeeds({
+                                    fontJson: coreJson,
+                                    text: urlText || 'Hamburgevons'
                                 });
-                            glyphBytes = hydrateResult.glyphBytes;
-                            sparseWorkingGlyphIds = hydrateResult.workingIds;
-                            this._sparsePreviewOnly =
-                                hydrateResult.previewOnly === true;
+                            session.update({
+                                total: 2 + seedIds.length,
+                                message: 'Loading font…'
+                            });
+                            if (seedIds.length) {
+                                const hydrateResult =
+                                    await hydrateSparseGlyphsToFixedPoint({
+                                        documentSet,
+                                        catalogIds,
+                                        seedIds,
+                                        layoutIds,
+                                        previousWorkingIds: [],
+                                        catalog:
+                                            catalogEntriesFromCoreJson(
+                                                coreJson
+                                            ),
+                                        requireFetchedGlyphs: true,
+                                        fetchGlyphs
+                                    });
+                                glyphBytes = hydrateResult.glyphBytes;
+                                sparseWorkingGlyphIds =
+                                    hydrateResult.workingIds;
+                                this._sparsePreviewOnly =
+                                    hydrateResult.previewOnly === true;
+                            }
                         }
+                        hydratedFontJson = documentSet.assembleFontJson();
+                        hydratedShards = [
+                            {
+                                documentId: FONT_CORE_DOCUMENT_ID,
+                                bytes: coreBytes
+                            },
+                            ...(depsBytes?.byteLength
+                                ? [
+                                      {
+                                          documentId: FONT_DEPS_DOCUMENT_ID,
+                                          bytes: depsBytes
+                                      }
+                                  ]
+                                : []),
+                            ...[...layoutBytes.entries()]
+                                .filter(([, bytes]) => bytes?.byteLength)
+                                .map(([documentId, bytes]) => ({
+                                    documentId,
+                                    bytes
+                                })),
+                            ...[...glyphBytes.entries()].map(
+                                ([documentId, bytes]) => ({
+                                    documentId,
+                                    bytes
+                                })
+                            )
+                        ];
+                    } finally {
+                        documentSet.destroy();
                     }
-                    hydratedFontJson = documentSet.assembleFontJson();
-                    hydratedShards = [
-                        {
-                            documentId: FONT_CORE_DOCUMENT_ID,
-                            bytes: coreBytes
-                        },
-                        ...(depsBytes?.byteLength
-                            ? [
-                                  {
-                                      documentId: FONT_DEPS_DOCUMENT_ID,
-                                      bytes: depsBytes
-                                  }
-                              ]
-                            : []),
-                        ...[...layoutBytes.entries()]
-                            .filter(([, bytes]) => bytes?.byteLength)
-                            .map(([documentId, bytes]) => ({
-                                documentId,
-                                bytes
-                            })),
-                        ...[...glyphBytes.entries()].map(
-                            ([documentId, bytes]) => ({
-                                documentId,
-                                bytes
-                            })
-                        )
-                    ];
-                    documentSet.destroy();
                 }
             });
         } catch (error) {
@@ -437,11 +453,7 @@ export const cloudPluginOpenMethods = {
             })
         );
         if (openedShards.length > 0 && hydratedFontJson) {
-            try {
-                validateCloudExportForFontOpen(hydratedFontJson);
-            } catch (error) {
-                throw error;
-            }
+            validateCloudExportForFontOpen(hydratedFontJson);
 
             const babelfontJson = JSON.stringify(hydratedFontJson);
             (

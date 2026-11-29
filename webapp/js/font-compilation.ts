@@ -249,6 +249,21 @@ const COMPILATION_TARGETS: Record<string, CompilationOptions> = {
     }
 };
 
+function resolveCompilationOptions(
+    target: string | CompilationOptions
+): CompilationOptions {
+    if (typeof target === 'string') {
+        const preset = COMPILATION_TARGETS[target];
+        if (!preset) {
+            throw new Error(
+                `Unknown compilation target: ${target}. Available: ${Object.keys(COMPILATION_TARGETS).join(', ')}`
+            );
+        }
+        return { ...preset };
+    }
+    return { ...target };
+}
+
 const DEFAULT_DEBUG_FONT_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_DEBUG_FONT_CACHE_BYTES = 32 * 1024 * 1024;
 
@@ -1766,6 +1781,8 @@ export class FontCompilation {
                     }
                 } else if (messageType === 'clearCache') {
                     this.workerCacheDocumentReady = false;
+                    this.workerDocumentsSeeded = false;
+                    this.workerLoadedDocumentIds = new Set();
                     this.documentMutationPoisoned = false;
                     this.lastStoredFontJson = null;
                 }
@@ -2019,18 +2036,11 @@ export class FontCompilation {
             'fontCompilation.compileFromJson.resolveOptions'
         );
         let options: CompilationOptions;
-        if (typeof target === 'string') {
-            options = { ...COMPILATION_TARGETS[target] };
-            if (!options) {
-                timelineSpanEnd(resolveOptionsSpanId);
-                throw new Error(
-                    `Unknown compilation target: ${target}. Available: ${Object.keys(COMPILATION_TARGETS).join(', ')}`
-                );
-            }
-        } else {
-            options = target;
+        try {
+            options = resolveCompilationOptions(target);
+        } finally {
+            timelineSpanEnd(resolveOptionsSpanId);
         }
-        timelineSpanEnd(resolveOptionsSpanId);
 
         // Add subset glyphs if provided
         const subsetOptionsSpanId = timelineSpanStart(
@@ -2162,9 +2172,7 @@ export class FontCompilation {
             }
 
             const options: CompilationOptions =
-                typeof target === 'string'
-                    ? { ...COMPILATION_TARGETS[target] }
-                    : { ...target };
+                resolveCompilationOptions(target);
             if (extraOptions?.applyPreviewOverlay) {
                 options.apply_preview_overlay = true;
             }
@@ -2225,13 +2233,7 @@ export class FontCompilation {
             }
         );
 
-        const options: CompilationOptions =
-            typeof target === 'string'
-                ? { ...COMPILATION_TARGETS[target] }
-                : target;
-        if (!options) {
-            throw new Error(`Unknown compilation target: ${target}`);
-        }
+        const options: CompilationOptions = resolveCompilationOptions(target);
 
         const result = await this.sendMessage({
             type: 'compileBinaryFont',
@@ -2553,9 +2555,7 @@ export class FontCompilation {
             }
 
             const options: CompilationOptions =
-                typeof target === 'string'
-                    ? { ...COMPILATION_TARGETS[target] }
-                    : target;
+                resolveCompilationOptions(target);
             const normalizedSubsetGlyphs = Array.from(
                 new Set((subsetGlyphs || []).filter((glyph) => !!glyph))
             ).sort();
@@ -2613,31 +2613,37 @@ async function getReadyFontCompilationWorker(): Promise<Worker> {
     return fontCompilation.worker;
 }
 
-async function requestOpenFontConversion({
-    filename,
-    contents,
-    packageEntries,
-    projectEntries,
-    timeoutMs = 30000
-}: OpenFontWorkerRequest): Promise<string> {
+async function requestWorkerFontOpen<T>(
+    messageType: 'openFont' | 'openFontSparse',
+    timeoutLabel: string,
+    {
+        filename,
+        contents,
+        packageEntries,
+        projectEntries,
+        timeoutMs
+    }: OpenFontWorkerRequest & { timeoutMs: number },
+    parseResponse: (data: Record<string, unknown>) => T
+): Promise<T> {
     const worker = await getReadyFontCompilationWorker();
 
-    return await new Promise<string>((resolve, reject) => {
+    return await new Promise<T>((resolve, reject) => {
         const id = Math.random().toString(36);
         let settled = false;
 
         const cleanup = () => {
             clearTimeout(timeout);
             worker.removeEventListener('message', handleMessage);
+            worker.removeEventListener('error', handleError);
         };
 
-        const resolveOnce = (babelfontJson: string) => {
+        const resolveOnce = (value: T) => {
             if (settled) {
                 return;
             }
             settled = true;
             cleanup();
-            resolve(babelfontJson);
+            resolve(value);
         };
 
         const rejectOnce = (error: unknown) => {
@@ -2650,37 +2656,51 @@ async function requestOpenFontConversion({
         };
 
         const handleMessage = (e: MessageEvent) => {
-            if (e.data.id !== id || e.data.type !== 'openFont') {
+            if (e.data.id !== id || e.data.type !== messageType) {
                 return;
             }
 
             if (e.data.error) {
-                rejectOnce(new Error(e.data.error));
+                rejectOnce(new Error(String(e.data.error)));
                 return;
             }
 
-            resolveOnce(e.data.babelfontJson);
+            resolveOnce(parseResponse(e.data as Record<string, unknown>));
+        };
+
+        const handleError = (e: ErrorEvent) => {
+            rejectOnce(
+                new Error(
+                    `${timeoutLabel} worker error: ${e.message || 'unknown error'}`
+                )
+            );
         };
 
         const timeout = setTimeout(() => {
             rejectOnce(
                 new Error(
-                    `Font conversion timeout after ${Math.round(timeoutMs / 1000)} seconds`
+                    `${timeoutLabel} timeout after ${Math.round(timeoutMs / 1000)} seconds`
                 )
             );
         }, timeoutMs);
 
         worker.addEventListener('message', handleMessage);
+        worker.addEventListener('error', handleError);
 
         try {
             const transferList: Transferable[] = [];
+            const seenBuffers = new Set<Transferable>();
             const adoptBytes = (
                 value: Uint8Array | string | undefined
             ): Uint8Array | string | undefined => {
                 if (!(value instanceof Uint8Array)) {
                     return value;
                 }
-                const buffer = takeTransferableArrayBuffer(value);
+                let buffer = takeTransferableArrayBuffer(value);
+                if (seenBuffers.has(buffer)) {
+                    buffer = value.slice().buffer;
+                }
+                seenBuffers.add(buffer);
                 transferList.push(buffer);
                 return new Uint8Array(buffer);
             };
@@ -2697,7 +2717,7 @@ async function requestOpenFontConversion({
                 return next;
             };
             const message = {
-                type: 'openFont',
+                type: messageType,
                 id,
                 filename,
                 contents: adoptBytes(contents),
@@ -2713,6 +2733,21 @@ async function requestOpenFontConversion({
             rejectOnce(error);
         }
     });
+}
+
+async function requestOpenFontConversion({
+    filename,
+    contents,
+    packageEntries,
+    projectEntries,
+    timeoutMs = 30000
+}: OpenFontWorkerRequest): Promise<string> {
+    return await requestWorkerFontOpen(
+        'openFont',
+        'Font conversion',
+        { filename, contents, packageEntries, projectEntries, timeoutMs },
+        (data) => data.babelfontJson as string
+    );
 }
 
 export type SparseGlyphCatalogEntry = {
@@ -2739,108 +2774,21 @@ async function requestOpenFontSparse({
     projectEntries,
     timeoutMs = 60000
 }: OpenFontWorkerRequest): Promise<OpenFontSparseResult> {
-    const worker = await getReadyFontCompilationWorker();
-
-    return await new Promise<OpenFontSparseResult>((resolve, reject) => {
-        const id = Math.random().toString(36);
-        let settled = false;
-
-        const cleanup = () => {
-            clearTimeout(timeout);
-            worker.removeEventListener('message', handleMessage);
-        };
-
-        const resolveOnce = (result: OpenFontSparseResult) => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            cleanup();
-            resolve(result);
-        };
-
-        const rejectOnce = (error: unknown) => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            cleanup();
-            reject(error instanceof Error ? error : new Error(String(error)));
-        };
-
-        const handleMessage = (e: MessageEvent) => {
-            if (e.data.id !== id || e.data.type !== 'openFontSparse') {
-                return;
-            }
-
-            if (e.data.error) {
-                rejectOnce(new Error(e.data.error));
-                return;
-            }
-
-            resolveOnce({
-                filename: String(e.data.filename || filename),
-                coreFontJson: String(e.data.coreFontJson || '{}'),
-                glyphOrder: Array.isArray(e.data.glyphOrder)
-                    ? (e.data.glyphOrder as string[])
-                    : [],
-                glyphCatalog: Array.isArray(e.data.glyphCatalog)
-                    ? (e.data.glyphCatalog as SparseGlyphCatalogEntry[])
-                    : []
-            });
-        };
-
-        const timeout = setTimeout(() => {
-            rejectOnce(
-                new Error(
-                    `Sparse font open timeout after ${Math.round(timeoutMs / 1000)} seconds`
-                )
-            );
-        }, timeoutMs);
-
-        worker.addEventListener('message', handleMessage);
-
-        try {
-            const transferList: Transferable[] = [];
-            const adoptBytes = (
-                value: Uint8Array | string | undefined
-            ): Uint8Array | string | undefined => {
-                if (!(value instanceof Uint8Array)) {
-                    return value;
-                }
-                const buffer = takeTransferableArrayBuffer(value);
-                transferList.push(buffer);
-                return new Uint8Array(buffer);
-            };
-            const adoptEntryMap = (
-                entries?: Record<string, Uint8Array>
-            ): Record<string, Uint8Array> | undefined => {
-                if (!entries) {
-                    return entries;
-                }
-                const next: Record<string, Uint8Array> = {};
-                for (const [key, value] of Object.entries(entries)) {
-                    next[key] = adoptBytes(value) as Uint8Array;
-                }
-                return next;
-            };
-            const message = {
-                type: 'openFontSparse',
-                id,
-                filename,
-                contents: adoptBytes(contents),
-                packageEntries: adoptEntryMap(packageEntries),
-                projectEntries: adoptEntryMap(projectEntries)
-            };
-            if (transferList.length > 0) {
-                worker.postMessage(message, transferList);
-            } else {
-                worker.postMessage(message);
-            }
-        } catch (error) {
-            rejectOnce(error);
-        }
-    });
+    return await requestWorkerFontOpen(
+        'openFontSparse',
+        'Sparse font open',
+        { filename, contents, packageEntries, projectEntries, timeoutMs },
+        (data) => ({
+            filename: String(data.filename || filename),
+            coreFontJson: String(data.coreFontJson || '{}'),
+            glyphOrder: Array.isArray(data.glyphOrder)
+                ? (data.glyphOrder as string[])
+                : [],
+            glyphCatalog: Array.isArray(data.glyphCatalog)
+                ? (data.glyphCatalog as SparseGlyphCatalogEntry[])
+                : []
+        })
+    );
 }
 
 // Start worker WASM as soon as this module evaluates so conversion does not
@@ -2848,23 +2796,9 @@ async function requestOpenFontSparse({
 // (no Worker) so import-time init does not spam "Worker is not defined".
 if (typeof document !== 'undefined' && typeof Worker !== 'undefined') {
     timelineMark('fontCompilation.autoInit');
-    void (async () => {
-        if ('serviceWorker' in navigator) {
-            const registrations =
-                await navigator.serviceWorker.getRegistrations();
-            if (
-                registrations.length > 0 ||
-                navigator.serviceWorker.controller
-            ) {
-                await navigator.serviceWorker.ready;
-                if (!navigator.serviceWorker.controller) {
-                    await new Promise((resolve) => setTimeout(resolve, 500));
-                }
-            }
-        }
-        await initFontCompilation();
+    void initFontCompilation().then(() => {
         timelineMark('fontCompilation.domInitComplete');
-    })();
+    });
 }
 
 // Expose for manual initialization if needed

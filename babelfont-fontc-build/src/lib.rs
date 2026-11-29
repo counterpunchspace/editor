@@ -5529,18 +5529,22 @@ pub(crate) fn has_any_glyph_shards() -> bool {
     !GLYPH_DOCS.lock().unwrap().is_empty() || !DORMANT_GLYPH_STATES.lock().unwrap().is_empty()
 }
 
-pub(crate) fn decode_glyph_doc_from_bytes(
-    glyph_id: &str,
-    bytes: &[u8],
-) -> Result<yrs::Doc, JsValue> {
+fn decode_glyph_doc_from_bytes_str(glyph_id: &str, bytes: &[u8]) -> Result<yrs::Doc, String> {
     let document_id = format!("glyph:{}", glyph_id);
     let doc = yrs::Doc::new();
     {
         let mut txn = doc.transact_mut();
         update_integrity::apply_update_with_integrity(&mut txn, bytes, &document_id)
-            .map_err(|error| JsValue::from_str(&format!("decode_glyph_doc: {}", error)))?;
+            .map_err(|error| format!("decode_glyph_doc: {}", error))?;
     }
     Ok(doc)
+}
+
+pub(crate) fn decode_glyph_doc_from_bytes(
+    glyph_id: &str,
+    bytes: &[u8],
+) -> Result<yrs::Doc, JsValue> {
+    decode_glyph_doc_from_bytes_str(glyph_id, bytes).map_err(|error| JsValue::from_str(&error))
 }
 
 fn touch_glyph_doc_lru(glyph_id: &str) {
@@ -5575,20 +5579,25 @@ fn evict_idle_live_glyph_docs(keep_glyph_id: &str) {
     }
 }
 
-fn wake_glyph_doc_into_live(glyph_id: &str) -> Result<bool, JsValue> {
+fn wake_glyph_doc_into_live_str(glyph_id: &str) -> Result<bool, String> {
     if GLYPH_DOCS.lock().unwrap().contains_key(glyph_id) {
         touch_glyph_doc_lru(glyph_id);
         return Ok(true);
     }
-    let maybe_bytes = DORMANT_GLYPH_STATES.lock().unwrap().remove(glyph_id);
+    let maybe_bytes = DORMANT_GLYPH_STATES.lock().unwrap().get(glyph_id).cloned();
     let Some(bytes) = maybe_bytes else {
         return Ok(false);
     };
-    let doc = decode_glyph_doc_from_bytes(glyph_id, &bytes)?;
+    let doc = decode_glyph_doc_from_bytes_str(glyph_id, &bytes)?;
+    DORMANT_GLYPH_STATES.lock().unwrap().remove(glyph_id);
     GLYPH_DOCS.lock().unwrap().insert(glyph_id.to_string(), doc);
     touch_glyph_doc_lru(glyph_id);
     evict_idle_live_glyph_docs(glyph_id);
     Ok(true)
+}
+
+fn wake_glyph_doc_into_live(glyph_id: &str) -> Result<bool, JsValue> {
+    wake_glyph_doc_into_live_str(glyph_id).map_err(|error| JsValue::from_str(&error))
 }
 
 fn with_glyph_doc_readonly<F, R>(glyph_id: &str, f: F) -> Result<Option<R>, String>
@@ -8095,7 +8104,10 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             *SUBSET_GLYPH_INDEX_CACHE.lock().unwrap() = None;
                             *SUBSET_FONT_CACHE.lock().unwrap() = None;
                             *FILTERED_FONT_CACHE.lock().unwrap() = None;
+                            invalidate_last_compiled_ttf();
+                            glyph_outlines::clear_outline_cache();
                             FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+                            FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
                             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                         } else if has_any_glyph_shards() {
                             // Sharded cloud font: `Y_DOC` (`&txn`) is `font-core` only
@@ -8129,7 +8141,11 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             *SUBSET_GLYPH_INDEX_CACHE.lock().unwrap() = None;
                             *SUBSET_FONT_CACHE.lock().unwrap() = None;
                             *FILTERED_FONT_CACHE.lock().unwrap() = None;
+                            invalidate_last_compiled_ttf();
+                            glyph_outlines::clear_outline_cache();
                             FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+                            FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                            FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
                             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                         }
                     }
@@ -9685,6 +9701,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
     };
 
     let mut preview_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
+    let mut gpos_mutated_by_preview = !kerning_overlay_entries.is_empty();
     let preview_snapshot: Option<(
         u64,
         Vec<(LayerTarget, serde_json::Value)>,
@@ -9775,6 +9792,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                     &prepared_subset_key,
                     &overlay_layers,
                 );
+            gpos_mutated_by_preview = anchors_changed_by_overlay;
             // Overlay layers are already physical; bake remaining logical autos.
             let mut compile_font = subset_font;
             bake_automatic_sidebearing_offsets_in_font(&mut compile_font, &skip_layers);
@@ -9848,15 +9866,19 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
     // Populate LAST_COMPILED_TTF_CACHE on preview miss (e.g. after sparse
     // glyph hydration invalidated the previous cache) so nudges #2..#N all
     // hit the fast binary TTF patch path. Never overwrite an existing full
-    // committed cache for the same (subset_key, base_epoch).
-    if let Some(dirty_glyphs) = preview_dirty_glyphs_for_cache {
-        store_preview_compiled_ttf_if_needed(
-            &prepared_subset_key,
-            current_base_epoch,
-            &compilation_options,
-            &compiled,
-            dirty_glyphs,
-        );
+    // committed cache for the same (subset_key, base_epoch), and never store
+    // a preview TTF whose GPOS was mutated by anchor or kerning overrides
+    // (overlay_dirty_glyphs tracks glyf glyphs only, not GPOS).
+    if !gpos_mutated_by_preview {
+        if let Some(dirty_glyphs) = preview_dirty_glyphs_for_cache {
+            store_preview_compiled_ttf_if_needed(
+                &prepared_subset_key,
+                current_base_epoch,
+                &compilation_options,
+                &compiled,
+                dirty_glyphs,
+            );
+        }
     }
     Ok(compiled)
 }
@@ -18923,6 +18945,92 @@ mod tests {
             layer.master,
             babelfont::LayerType::DefaultForMaster("master-regular".to_string()),
             "sparse preview overlay without master field must preserve DefaultForMaster"
+        );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn wake_glyph_doc_into_live_preserves_dormant_bytes_on_decode_error() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let corrupt_bytes = vec![0xFFu8, 0xFF, 0xFF, 0xFF];
+        DORMANT_GLYPH_STATES
+            .lock()
+            .unwrap()
+            .insert("g-corrupt".to_string(), corrupt_bytes.clone());
+
+        let result = wake_glyph_doc_into_live_str("g-corrupt");
+        assert!(result.is_err(), "corrupt dormant bytes must fail decode");
+        assert_eq!(
+            DORMANT_GLYPH_STATES.lock().unwrap().get("g-corrupt"),
+            Some(&corrupt_bytes),
+            "dormant shard bytes must stay intact when decode fails"
+        );
+        assert!(!GLYPH_DOCS.lock().unwrap().contains_key("g-corrupt"));
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn apply_yjs_update_local_sparse_fallback_invalidates_ttf_and_filter_epoch_preserving_font_cache(
+    ) {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let font: babelfont::Font = serde_json::from_value(font_json).unwrap();
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let glyphs_map = font_map.insert(&mut txn, "glyphs", yrs::MapPrelim::<yrs::Any>::new());
+            let _ = glyphs_map;
+        }
+        *Y_DOC.lock().unwrap() = Some(core_doc);
+        *CANONICAL_JSON_CACHE.lock().unwrap() = None;
+        *FONT_CACHE.lock().unwrap() = Some(Arc::new(font));
+        let built_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        FONT_CACHE_BUILT_AT_EPOCH.store(built_epoch, Ordering::Relaxed);
+        LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
+        *LAST_COMPILED_TTF_CACHE.lock().unwrap() = Some(CompiledTtfCacheEntry {
+            subset_key: "A".to_string(),
+            base_font_cache_epoch: built_epoch,
+            options_compile_fp: 0,
+            glyph_order: vec![SmolStr::from("A")],
+            ttf_bytes: vec![1, 2, 3, 4],
+            overlay_dirty_glyphs: Vec::new(),
+            patchable: true,
+        });
+        let filter_epoch_before = FILTER_EPOCH.load(Ordering::Relaxed);
+
+        let meta = serde_json::json!({
+            "changedGlyphs": ["A"],
+            "layerTargets": [],
+            "invalidateLayoutClosure": false
+        })
+        .to_string();
+        apply_yjs_update(&[0u8, 0u8], &meta).expect("local sparse fallback should succeed");
+
+        assert!(
+            FONT_CACHE.lock().unwrap().is_some(),
+            "LOCAL_SPARSE_BACKED_FONT fallback must keep FONT_CACHE intact"
+        );
+        assert_eq!(
+            FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
+            built_epoch,
+            "LOCAL_SPARSE_BACKED_FONT fallback must not reset FONT_CACHE_BUILT_AT_EPOCH"
+        );
+        assert!(
+            LAST_COMPILED_TTF_CACHE.lock().unwrap().is_none(),
+            "LOCAL_SPARSE_BACKED_FONT fallback must invalidate LAST_COMPILED_TTF_CACHE"
+        );
+        assert!(
+            FILTER_EPOCH.load(Ordering::Relaxed) > filter_epoch_before,
+            "LOCAL_SPARSE_BACKED_FONT fallback must advance FILTER_EPOCH"
         );
 
         clear_font_cache();

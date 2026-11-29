@@ -955,6 +955,11 @@ export class CloudAdapter implements FileSystemAdapter {
         this._clearAuthenticationTimeout();
         this._clearInitialSyncTimeout();
         this._resetLiveAckTracking();
+        this._clearTransientHold();
+        if (this._partedOutbound?.retryTimer) {
+            clearTimeout(this._partedOutbound.retryTimer);
+        }
+        this._partedOutbound = null;
         this._unsubscribeFontModelReady();
         this._unsubscribeBrowserNetworkEvents();
         this._localUpdateUnsubscribe?.();
@@ -964,6 +969,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._bridge = null;
         this._directConnection = null;
         this._pendingOutboundPackets = [];
+        this._inFlightPackets = [];
         this._outboundFlushScheduled = false;
         this._outboundPendingTransactionIds.clear();
         // They stay in the write-ahead log for the next connect.
@@ -996,6 +1002,11 @@ export class CloudAdapter implements FileSystemAdapter {
      */
     keepUnsentEditsWhileReadOnly(): number {
         this._unsentKeptWhileReadOnly = true;
+        this._clearTransientHold();
+        if (this._partedOutbound?.retryTimer) {
+            clearTimeout(this._partedOutbound.retryTimer);
+        }
+        this._partedOutbound = null;
         this._pendingOutboundPackets = [];
         this._inFlightPackets = [];
         this._outboundFlushScheduled = false;
@@ -3964,6 +3975,9 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _sendNextOutboundPart(): void {
+        if (this._unsentKeptWhileReadOnly || this._outboundHalt) {
+            return;
+        }
         const state = this._activePartedOutbound();
         if (!state || state.inFlightSeq !== null) {
             return;
@@ -4713,7 +4727,9 @@ export class CloudAdapter implements FileSystemAdapter {
                     return;
                 }
                 if (isForbiddenCloudCredentialError(error)) {
-                    this.markAccessRevoked('Access revoked');
+                    this.markAccessRevoked(
+                        subscriptionLapsedDetail(error) ?? 'Access revoked'
+                    );
                     return;
                 }
                 console.warn(

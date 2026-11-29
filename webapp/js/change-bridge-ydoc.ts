@@ -3360,18 +3360,73 @@ export function setYPath(
     }
 }
 
+/**
+ * Navigate to the raw Y.Map or Y.Array at `parentPath` without converting
+ * membership dicts/arrays (`first_kern_groups`, `codepoints`, `features`)
+ * into plain JS copies like `getYPath` does.
+ */
+function resolveRawYParent(
+    root: Y.Map<unknown>,
+    parentPath: (string | number)[]
+): Y.Map<unknown> | Y.Array<unknown> | null {
+    let current: unknown = root;
+    let i = 0;
+    while (i < parentPath.length) {
+        const seg = parentPath[i];
+        if (current instanceof Y.Map) {
+            const segStr = String(seg);
+            if (
+                typeof seg === 'string' &&
+                INDEXED_MAP_KEYS[segStr] &&
+                getIndexedByIdMap(current, segStr)
+            ) {
+                const nextSeg = parentPath[i + 1];
+                if (typeof nextSeg === 'number') {
+                    current = navigateIndexedMap(current, segStr, nextSeg);
+                    i += 2;
+                    if (!current) {
+                        return null;
+                    }
+                    continue;
+                }
+                if (typeof nextSeg === 'string') {
+                    current = getIndexedByIdMap(current, segStr)!.get(nextSeg);
+                    i += 2;
+                    if (current === undefined) {
+                        return null;
+                    }
+                    continue;
+                }
+                return null;
+            }
+            const featureField = featureTupleField(current, seg);
+            current = featureField
+                ? current.get(featureField)
+                : current.get(segStr);
+        } else if (current instanceof Y.Array) {
+            const idx = Number(seg);
+            if (!Number.isInteger(idx) || idx < 0 || idx >= current.length) {
+                return null;
+            }
+            current = current.get(idx);
+        } else {
+            return null;
+        }
+        if (current === undefined) {
+            return null;
+        }
+        i += 1;
+    }
+    return current instanceof Y.Map || current instanceof Y.Array
+        ? current
+        : null;
+}
+
 function resolveRawYMapParent(
     root: Y.Map<unknown>,
     parentPath: (string | number)[]
 ): Y.Map<unknown> | null {
-    if (parentPath.length === 0) {
-        return root;
-    }
-    if (parentPath.length === 1 && parentPath[0] === 'features') {
-        const features = root.get('features');
-        return features instanceof Y.Map ? features : null;
-    }
-    const parent = getYPath(root, parentPath);
+    const parent = resolveRawYParent(root, parentPath);
     return parent instanceof Y.Map ? parent : null;
 }
 
@@ -3531,9 +3586,8 @@ export function deleteYPath(
         const lastSegStr = String(path[path.length - 1]);
         if (INDEXED_MAP_KEYS[lastSegStr]) {
             const parentPath = path.slice(0, -1);
-            const parent =
-                parentPath.length > 0 ? getYPath(root, parentPath) : root;
-            if (parent instanceof Y.Map) {
+            const parent = resolveRawYMapParent(root, parentPath);
+            if (parent) {
                 const mapping = INDEXED_MAP_KEYS[lastSegStr]!;
                 const byId = parent.get(mapping.byId);
                 const order = parent.get(mapping.order);
@@ -3558,10 +3612,23 @@ export function deleteYPath(
         }
     }
 
-    const parent = path.length > 1 ? getYPath(root, path.slice(0, -1)) : root;
+    const parent = resolveRawYParent(root, path.slice(0, -1));
     const lastSeg = path[path.length - 1];
 
     if (parent instanceof Y.Map) {
+        if (
+            typeof lastSeg === 'number' &&
+            ((path.length >= 2 && path[path.length - 2] === 'codepoints') ||
+                (path.length >= 3 &&
+                    MEMBERSHIP_DICT_KEYS.has(String(path[path.length - 3]))))
+        ) {
+            const isCodepoints = path[path.length - 2] === 'codepoints';
+            const items = membershipMapToArray(parent, isCodepoints);
+            if (lastSeg >= 0 && lastSeg < items.length) {
+                parent.delete(String(items[lastSeg]));
+            }
+            return;
+        }
         parent.delete(String(lastSeg));
     } else if (parent instanceof Y.Array) {
         const idx = Number(lastSeg);

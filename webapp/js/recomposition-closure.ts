@@ -408,21 +408,6 @@ export function resolveDependentDrawingTarget(
     return { glyphName, layerId: matchedDrawing.id };
 }
 
-/** @deprecated Use {@link resolveDependentDrawingTarget}. */
-function resolveMatchingDrawingTarget(
-    fontModel: FontModelLike,
-    glyphName: string,
-    activeDrawingId: string | null | undefined,
-    sourceDrawing: DrawingLike | null
-): WorkerReplayTarget | null {
-    return resolveDependentDrawingTarget(
-        fontModel,
-        glyphName,
-        activeDrawingId,
-        sourceDrawing
-    );
-}
-
 type SourceDrawingContext = {
     glyphName: string | null | undefined;
     activeDrawingId: string | null | undefined;
@@ -441,7 +426,7 @@ function buildTargetsForGlyphNames(
             continue;
         }
         for (const context of sourceContexts) {
-            const target = resolveMatchingDrawingTarget(
+            const target = resolveDependentDrawingTarget(
                 fontModel,
                 glyphName,
                 context.activeDrawingId,
@@ -468,7 +453,7 @@ function collectAutomaticAlignedDependentGlyphNames(
     const automaticGlyphNames = new Set<string>();
     for (const glyphName of candidateGlyphNames) {
         for (const context of sourceContexts) {
-            const target = resolveMatchingDrawingTarget(
+            const target = resolveDependentDrawingTarget(
                 fontModel,
                 glyphName,
                 context.activeDrawingId,
@@ -803,15 +788,13 @@ export function computeDrawingRecompositionClosure(options: {
     // actually mutated on that frame, keeping preview overlays lean.
     if (
         scope === 'all' &&
-        (editKinds.has('sidebearing') ||
-            editKinds.has('outline') ||
-            editKinds.has('component')) &&
+        needsMetricsPropagation &&
         typeof fontModel.collectMetricsKeyDependentGlyphs === 'function'
     ) {
         for (const glyphName of fontModel.collectMetricsKeyDependentGlyphs(
             sourceGlyphNames
         )) {
-            if (allowedGlyphNames && !allowedGlyphNames.has(glyphName)) {
+            if (preserveGlyphNames?.has(glyphName)) {
                 continue;
             }
             recomposeGlyphNames.add(glyphName);
@@ -819,10 +802,7 @@ export function computeDrawingRecompositionClosure(options: {
     }
     const shouldPersistAutomaticDependents =
         scope === 'all' &&
-        (editKinds.has('sidebearing') ||
-            editKinds.has('outline') ||
-            editKinds.has('component') ||
-            editKinds.has('anchor') ||
+        (touchesGeometry ||
             [...recomposeGlyphNames].some(
                 (glyphName) => !sourceGlyphNames.has(glyphName)
             ));
@@ -850,7 +830,7 @@ export function computeDrawingRecompositionClosure(options: {
             automaticCandidates,
             sourceDrawingContexts
         )) {
-            if (allowedGlyphNames && !allowedGlyphNames.has(glyphName)) {
+            if (preserveGlyphNames?.has(glyphName)) {
                 continue;
             }
             recomposeGlyphNames.add(glyphName);

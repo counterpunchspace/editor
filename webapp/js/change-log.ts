@@ -102,6 +102,57 @@ function isAutomationEditSource(
 }
 
 /**
+ * True when a path targets a station's kerning or RTL kerning map.
+ * Uses `getPathSegments` so station IDs containing dots survive.
+ */
+export function isStationKerningPath(path: string): boolean {
+    if (!path) {
+        return false;
+    }
+    const segments = getPathSegments(path);
+    for (let i = 0; i + 2 < segments.length; i += 1) {
+        if (
+            segments[i] === 'masters' &&
+            (segments[i + 2] === 'kerning' || segments[i + 2] === 'kerning_rtl')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** True when a path targets `first_kern_groups` or `second_kern_groups`. */
+export function isKerningGroupPath(path: string): boolean {
+    if (!path) {
+        return false;
+    }
+    const root = getPathSegments(path)[0];
+    return root === 'first_kern_groups' || root === 'second_kern_groups';
+}
+
+/**
+ * True when a path targets glyph- or drawing-level sidebearing metrics-key
+ * metadata (`metric_left`, `metric_right`, `Glyphs.metricLeft`, `Glyphs.metricRight`).
+ */
+export function isSidebearingKeyMetadataPath(path: string): boolean {
+    if (!path) {
+        return false;
+    }
+    const segments = getPathSegments(path);
+    const fsIndex = segments.indexOf('format_specific');
+    if (fsIndex < 0 || fsIndex + 1 >= segments.length) {
+        return false;
+    }
+    const key = segments.slice(fsIndex + 1).join('.');
+    return (
+        key === 'metric_left' ||
+        key === 'metric_right' ||
+        key === 'com.schriftgestalt.Glyphs.metricLeft' ||
+        key === 'com.schriftgestalt.Glyphs.metricRight'
+    );
+}
+
+/**
  * Font-root paths that the Editing View commonly writes (kerning / kern groups).
  * Used as a headless fallback when no focused undo surface is available.
  */
@@ -109,16 +160,7 @@ export function isEditorOwnedFontPath(path: string): boolean {
     if (!path) {
         return false;
     }
-    if (path === 'first_kern_groups' || path.startsWith('first_kern_groups.')) {
-        return true;
-    }
-    if (
-        path === 'second_kern_groups' ||
-        path.startsWith('second_kern_groups.')
-    ) {
-        return true;
-    }
-    return /^masters\.[^.]+\.kerning(_rtl)?(\.|$)/.test(path);
+    return isKerningGroupPath(path) || isStationKerningPath(path);
 }
 
 /**
@@ -794,9 +836,12 @@ function splitGlyphPath(path: string): string[] | null {
     const afterGlyph = rest.slice(colonIdx + 1);
     if (!afterGlyph) return ['glyphs', glyphName];
 
-    // Split drawing-id boundary: layers.{layerId}:rest
+    // Split drawing-id boundary: layers.{layerId}:rest.
+    // Only treat ':' as a drawing boundary when the segment begins with
+    // `layers.`; glyph-level properties (e.g. `format_specific.foo:bar`) may
+    // contain colons and must decode as a glyph-level tail.
     const secondColonIdx = afterGlyph.indexOf(':');
-    if (secondColonIdx < 0) {
+    if (secondColonIdx < 0 || !afterGlyph.startsWith('layers.')) {
         // No drawing separator — remainder is a glyph-level field path.
         return ['glyphs', glyphName, ...decodePathTail(afterGlyph)];
     }
@@ -1560,9 +1605,6 @@ function historyItemMatchesCanvasSurface(
             return !!glyphName && item.glyphNameSet.has(glyphName);
         }
         return true;
-    }
-    if (glyphName && drawingId) {
-        return historyItemTouchesCanvasDrawing(item, glyphName, drawingId);
     }
     return false;
 }

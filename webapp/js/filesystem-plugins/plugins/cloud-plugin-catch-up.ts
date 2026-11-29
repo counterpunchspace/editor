@@ -7,6 +7,8 @@ import {
     CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT,
     FONT_CORE_DOCUMENT_ID,
     FONT_DEPS_DOCUMENT_ID,
+    GLYPH_SYNC_MAP_KEY,
+    GLYPH_SYNC_REVISION_KEY,
     glyphDocumentId,
     glyphIdFromDocumentId,
     glyphIdsFromCatalogEntries,
@@ -47,8 +49,8 @@ export const cloudPluginCatchUpMethods = {
                     if (token?.revision) {
                         const docRevision = bridge
                             .getDocumentInstance?.(context.documentId)
-                            ?.getMap?.('__sync__')
-                            ?.get?.('revision');
+                            ?.getMap?.(GLYPH_SYNC_MAP_KEY)
+                            ?.get?.(GLYPH_SYNC_REVISION_KEY);
                         if (
                             bridge.glyphHasCatchUpRevision?.(
                                 context.documentId,

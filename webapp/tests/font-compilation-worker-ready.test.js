@@ -1045,5 +1045,122 @@ describe('FontCompilation worker document readiness', () => {
             expect(fc.workerHoldsDocument('glyph:g1')).toBe(false);
             expect(fc.workerHoldsDocument('font-core')).toBe(false);
         });
+
+        test('clearCache resets workerDocumentsSeeded and workerLoadedDocumentIds', async () => {
+            const fc = new FontCompilation({ connectInterpolation: false });
+            const posted = [];
+            fc.worker = {
+                postMessage: (message) => {
+                    posted.push(message);
+                }
+            };
+            fc.isInitialized = true;
+            fc.workerDocumentsSeeded = true;
+            fc.workerLoadedDocumentIds = new Set(['font-core', 'glyph:g1']);
+            fc.setWorkerCacheDocumentReady(true);
+
+            const pending = fc.sendMessage({ type: 'clearCache' });
+            fc.handleWorkerMessage({
+                data: { id: posted[0].id, type: 'clearCache', success: true }
+            });
+            await pending;
+
+            expect(fc.hasWorkerCacheDocument()).toBe(false);
+            expect(fc.hasSeededWorkerDocuments()).toBe(false);
+            expect(fc.workerHoldsDocument('font-core')).toBe(false);
+            expect(fc.workerHoldsDocument('glyph:g1')).toBe(false);
+        });
+
+        test('unknown compilation target throws instead of silently compiling with empty options', async () => {
+            const { fontCompilation } = createReadyFontCompilation();
+
+            await expect(
+                fontCompilation.compileFromJson(
+                    '{"glyphs":[]}',
+                    'font.babelfont',
+                    'nonexistent-target'
+                )
+            ).rejects.toThrow('Unknown compilation target: nonexistent-target');
+
+            await expect(
+                fontCompilation.compileCached('nonexistent-target')
+            ).rejects.toThrow('Unknown compilation target: nonexistent-target');
+
+            await expect(
+                fontCompilation.compileCommittedDebugFont(
+                    ['a'],
+                    'debug.ttf',
+                    'nonexistent-target'
+                )
+            ).rejects.toThrow('Unknown compilation target: nonexistent-target');
+        });
+
+        test('requestOpenFontConversion deduplicates shared ArrayBuffer transfers and rejects on worker error', async () => {
+            const {
+                fontCompilation: singletonFc,
+                requestOpenFontConversion
+            } = require('../js/font-compilation');
+            const listeners = new Map();
+            const postedTransfers = [];
+            const originalWorker = singletonFc.worker;
+            const originalInit = singletonFc.isInitialized;
+            singletonFc.isInitialized = true;
+            singletonFc.worker = {
+                addEventListener: (event, fn) => {
+                    if (!listeners.has(event)) listeners.set(event, new Set());
+                    listeners.get(event).add(fn);
+                },
+                removeEventListener: (event, fn) => {
+                    listeners.get(event)?.delete(fn);
+                },
+                postMessage: (message, transfer) => {
+                    postedTransfers.push(transfer || []);
+                    queueMicrotask(() => {
+                        for (const fn of listeners.get('message') || []) {
+                            fn({
+                                data: {
+                                    id: message.id,
+                                    type: 'openFont',
+                                    babelfontJson: '{"ok":true}'
+                                }
+                            });
+                        }
+                    });
+                }
+            };
+
+            try {
+                // Two views sharing one underlying ArrayBuffer must not
+                // produce duplicate buffers in the transfer list.
+                const shared = new ArrayBuffer(16);
+                const viewA = new Uint8Array(shared, 0, 8);
+                const viewB = new Uint8Array(shared, 8, 8);
+                const json = await requestOpenFontConversion({
+                    filename: 'test.glyphspackage',
+                    packageEntries: { 'a.glyph': viewA, 'b.glyph': viewB }
+                });
+                expect(json).toBe('{"ok":true}');
+                expect(postedTransfers[0].length).toBe(2);
+                expect(new Set(postedTransfers[0]).size).toBe(2);
+
+                // Worker error event rejects immediately instead of hanging.
+                singletonFc.worker.postMessage = () => {
+                    queueMicrotask(() => {
+                        for (const fn of listeners.get('error') || []) {
+                            fn({ message: 'OOM crash' });
+                        }
+                    });
+                };
+                await expect(
+                    requestOpenFontConversion({
+                        filename: 'crash.glyphs',
+                        contents: '()'
+                    })
+                ).rejects.toThrow('Font conversion worker error: OOM crash');
+            } finally {
+                singletonFc.worker = originalWorker;
+                singletonFc.isInitialized = originalInit;
+            }
+        });
     });
 });

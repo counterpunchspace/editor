@@ -342,7 +342,6 @@ export class CloudLiveSession {
     private _barrierPromise: Promise<void> | null = null;
     private _httpReceivingCount = 0;
     private _coreAdapterStatus: CloudConnectionStatus | null = null;
-    private _httpPublishingCount = 0;
     /**
      * One write chain per document for every device outbox write: this
      * window's own rows, staged burst rows, their drops and linked-window
@@ -527,7 +526,15 @@ export class CloudLiveSession {
 
     get transferActivity(): CloudTransferActivity {
         let receiving = this._httpReceivingCount > 0;
-        let sending = this._httpPublishingCount > 0;
+        let sending = this._httpPublishActive > 0;
+        if (!sending) {
+            for (const outbox of this._httpOutboxes.values()) {
+                if (!outbox.halted && outbox.packets.length > 0) {
+                    sending = true;
+                    break;
+                }
+            }
+        }
         for (const adapter of this._adapters.values()) {
             const activity = adapter.transferActivity;
             if (activity === 'sending') {
@@ -712,7 +719,6 @@ export class CloudLiveSession {
                 kept += count;
             }
             this._httpOutboxes.clear();
-            this._httpPublishingCount = 0;
             this._emitPendingSyncCount();
             this._emitTransferActivity();
             if (kept > 0) {
@@ -851,16 +857,6 @@ export class CloudLiveSession {
             const succeeded: string[] = [];
             const failures: Error[] = [];
             const failed: CatchUpBatchFailure[] = [];
-            const isAuthError = (error: unknown): boolean => {
-                const status = (error as { status?: number } | null)?.status;
-                if (status === 401 || status === 403) {
-                    return true;
-                }
-                return (
-                    error instanceof Error &&
-                    /Live glyph catch-up failed \(40[13]\)/.test(error.message)
-                );
-            };
             const runCatchUp = async (
                 target: GlyphCatchUpTarget
             ): Promise<boolean> =>
@@ -900,22 +896,9 @@ export class CloudLiveSession {
                 CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
                 async (target) => {
                     try {
-                        let ok: boolean;
-                        try {
-                            ok = await runCatchUp(target);
-                        } catch (error) {
-                            if (
-                                !this._disconnected &&
-                                isAuthError(error) &&
-                                (await this._refreshCredentialsOnce({
-                                    force: true
-                                }).catch(() => false))
-                            ) {
-                                ok = await runCatchUp(target);
-                            } else {
-                                throw error;
-                            }
-                        }
+                        const ok = await this._withAuthRetry(() =>
+                            runCatchUp(target)
+                        );
                         if (ok) {
                             succeeded.push(target.documentId);
                         }
@@ -1210,7 +1193,6 @@ export class CloudLiveSession {
         this._degradedRetries = 0;
         this._barrierPromise = null;
         this._httpReceivingCount = 0;
-        this._httpPublishingCount = 0;
         // Their rows stay in the WAL and go out with the next session.
         this._httpOutboxes.clear();
         this._httpPublishActive = 0;
@@ -1242,7 +1224,12 @@ export class CloudLiveSession {
      * retry still counts as pending.
      */
     async flushPendingHttpPublishes(): Promise<void> {
-        while (!this._disconnected) {
+        while (
+            !this._disconnected &&
+            !this._signedOut &&
+            !this._accessRevoked &&
+            !this._writeAccessLost
+        ) {
             const inFlight = [
                 ...this._httpEnqueueInFlight,
                 ...this._httpPublishInFlight
@@ -1259,7 +1246,9 @@ export class CloudLiveSession {
             if (!waiting) {
                 return;
             }
-            await new Promise<void>((resolve) => setTimeout(resolve, 25));
+            if (!(await this._sleep(25))) {
+                return;
+            }
         }
     }
 
@@ -2006,7 +1995,6 @@ export class CloudLiveSession {
             written: !!walRecord
         };
         outbox.packets.push(packet);
-        this._httpPublishingCount += 1;
         this._emitTransferActivity();
         return packet;
     }
@@ -2040,10 +2028,6 @@ export class CloudLiveSession {
                     const index = outbox.packets.indexOf(packet);
                     if (index >= 0) {
                         outbox.packets.splice(index, 1);
-                        this._httpPublishingCount = Math.max(
-                            0,
-                            this._httpPublishingCount - 1
-                        );
                         if (!outbox.packets.length && !outbox.halted) {
                             this._httpOutboxes.delete(documentId);
                         }
@@ -2212,10 +2196,6 @@ export class CloudLiveSession {
             }
             outbox.attempts = 0;
             outbox.refreshed = false;
-            this._httpPublishingCount = Math.max(
-                0,
-                this._httpPublishingCount - 1
-            );
             this._emitPendingSyncCount();
         } catch (error) {
             if (this._disconnected) {
@@ -2364,13 +2344,7 @@ export class CloudLiveSession {
         error: Error
     ): void {
         outbox.halted = error;
-        if (outbox.packets.length) {
-            this._httpPublishingCount = Math.max(
-                0,
-                this._httpPublishingCount - outbox.packets.length
-            );
-            this._emitTransferActivity();
-        }
+        this._emitTransferActivity();
         console.error(
             `CloudLiveSession: ${documentId} stopped at a refused publish:`,
             error
@@ -3283,6 +3257,34 @@ export class CloudLiveSession {
         ]).then(() => undefined);
     }
 
+    /** Retry an HTTP catch-up once after forcing a room-token refresh on 401/403. */
+    private async _withAuthRetry<T>(run: () => Promise<T>): Promise<T> {
+        try {
+            return await run();
+        } catch (error) {
+            const status = (error as { status?: number } | null)?.status;
+            const isAuthError =
+                status === 401 ||
+                status === 403 ||
+                (error instanceof Error &&
+                    /Live glyph catch-up failed \(40[13]\)/.test(
+                        error.message
+                    ));
+            if (
+                !this._disconnected &&
+                !this._signedOut &&
+                !this._accessRevoked &&
+                isAuthError &&
+                (await this._refreshCredentialsOnce({ force: true }).catch(
+                    () => false
+                ))
+            ) {
+                return await run();
+            }
+            throw error;
+        }
+    }
+
     private async _catchUpDocumentsOverHttp(
         documentIds: string[]
     ): Promise<void> {
@@ -3290,36 +3292,15 @@ export class CloudLiveSession {
             if (this._disconnected) {
                 return;
             }
-            let state;
-            try {
-                state = await fetchCloudDocumentStateWithLogId({
+            const state = await this._withAuthRetry(() =>
+                fetchCloudDocumentStateWithLogId({
                     token: this._token,
                     roomUrl: this._roomUrl,
                     websiteBaseUrl: this._options.websiteBaseUrl,
                     assetId: this._options.assetId,
                     documentId
-                });
-            } catch (error) {
-                const status =
-                    error instanceof CloudRoomHttpError ? error.status : null;
-                if (
-                    !this._disconnected &&
-                    (status === 401 || status === 403) &&
-                    (await this._refreshCredentialsOnce({ force: true }).catch(
-                        () => false
-                    ))
-                ) {
-                    state = await fetchCloudDocumentStateWithLogId({
-                        token: this._token,
-                        roomUrl: this._roomUrl,
-                        websiteBaseUrl: this._options.websiteBaseUrl,
-                        assetId: this._options.assetId,
-                        documentId
-                    });
-                } else {
-                    throw error;
-                }
-            }
+                })
+            );
             if (state) {
                 const applied = this._options.bridge.applyDocumentCatchUp?.(
                     documentId,
@@ -3495,14 +3476,16 @@ export class CloudLiveSession {
                     matchCoreRevision: false
                 });
             }
-            await catchUpCloudDocument({
-                bridge: this._options.bridge,
-                token: this._token,
-                roomUrl: this._roomUrl,
-                websiteBaseUrl: this._options.websiteBaseUrl,
-                assetId: this._options.assetId,
-                documentId: FONT_DEPS_DOCUMENT_ID
-            });
+            await this._withAuthRetry(() =>
+                catchUpCloudDocument({
+                    bridge: this._options.bridge,
+                    token: this._token,
+                    roomUrl: this._roomUrl,
+                    websiteBaseUrl: this._options.websiteBaseUrl,
+                    assetId: this._options.assetId,
+                    documentId: FONT_DEPS_DOCUMENT_ID
+                })
+            );
             // A layout room's /state is its checkpoint alone, which a synced
             // socket already has (bootstrap or replay from its cursor);
             // only a room without a synced socket is loaded over HTTP.

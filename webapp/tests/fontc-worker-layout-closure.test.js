@@ -204,7 +204,105 @@ describe('fontc-worker layout closure retry predicates', () => {
                     })
                 ])
             );
+
+            // A subsequent preview compile for the same subset key must
+            // re-prime the preview closure because the failure cleared JS
+            // preview sentinels alongside Rust's preview overlay.
+            wasmMock.prime_preview_layout_closure_cache.mockClear();
+            wasmMock.compile_preview_cached_font_from_last_layout_closure.mockReturnValueOnce(
+                new Uint8Array([0, 1, 0, 0])
+            );
+            await global.self.onmessage({
+                data: {
+                    type: 'previewOverlayAndCompile',
+                    id: 3,
+                    overlayLayers: {
+                        layerUpdates: [
+                            {
+                                glyphName: 'o',
+                                layerId: 'M1',
+                                layerData: { id: 'M1', width: 510 }
+                            }
+                        ],
+                        changedGlyphs: ['o'],
+                        layerTargets: [{ glyphName: 'o', layerId: 'M1' }],
+                        invalidateLayoutClosure: false
+                    },
+                    compileRequest: {
+                        babelfontJson: '__incremental_drawing__',
+                        options: {},
+                        subsetGlyphs: ['o', 'a'],
+                        subsetKey: 'a\u001fo',
+                        layoutClosureKey: 'a\u001fo\u001e',
+                        fontRevisionKey: '134',
+                        _compileSource: 'keyboard-outline'
+                    }
+                }
+            });
+            expect(
+                wasmMock.prime_preview_layout_closure_cache
+            ).toHaveBeenCalledTimes(1);
         } finally {
+            global.self.postMessage = originalPostMessage;
+        }
+    });
+
+    test('storeFontJson honors forceStore and unknown message types with id reply with error', async () => {
+        const wasmMock = require('../wasm-dist/babelfont_fontc_web.js');
+        const originalPostMessage = global.self.postMessage;
+        const posted = [];
+        global.self.postMessage = jest.fn((msg) => posted.push(msg));
+        const errorSpy = jest
+            .spyOn(console, 'error')
+            .mockImplementation(() => undefined);
+
+        try {
+            await global.self.onmessage({ data: { type: 'init', id: 10 } });
+            wasmMock.store_font.mockClear();
+            posted.length = 0;
+
+            await global.self.onmessage({
+                data: {
+                    type: 'storeFontJson',
+                    id: 11,
+                    babelfontJson: '{"glyphs":[]}'
+                }
+            });
+            await global.self.onmessage({
+                data: {
+                    type: 'storeFontJson',
+                    id: 12,
+                    babelfontJson: '{"glyphs":[]}'
+                }
+            });
+            expect(wasmMock.store_font).toHaveBeenCalledTimes(1);
+            expect(posted[1]).toEqual(
+                expect.objectContaining({ id: 12, skipped: 'cached' })
+            );
+
+            await global.self.onmessage({
+                data: {
+                    type: 'storeFontJson',
+                    id: 13,
+                    babelfontJson: '{"glyphs":[]}',
+                    forceStore: true
+                }
+            });
+            expect(wasmMock.store_font).toHaveBeenCalledTimes(2);
+            expect(posted[2].skipped).toBeUndefined();
+
+            await global.self.onmessage({
+                data: { type: 'noSuchMessageType', id: 14 }
+            });
+            expect(posted[3]).toEqual(
+                expect.objectContaining({
+                    id: 14,
+                    type: 'error',
+                    error: expect.stringContaining('noSuchMessageType')
+                })
+            );
+        } finally {
+            errorSpy.mockRestore();
             global.self.postMessage = originalPostMessage;
         }
     });

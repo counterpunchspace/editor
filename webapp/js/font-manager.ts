@@ -7045,10 +7045,10 @@ class FontManager {
             options
         );
         const cacheUpdatePromise = previousWorkerCacheUpdatePromise
-            ? Promise.allSettled([
-                  previousWorkerCacheUpdatePromise,
-                  forwardedUpdatePromise
-              ]).then(() => undefined)
+            ? previousWorkerCacheUpdatePromise
+                  .catch(() => undefined)
+                  .then(() => forwardedUpdatePromise)
+                  .then(() => undefined)
             : forwardedUpdatePromise.then(() => undefined);
         this.workerCacheUpdatePromise = cacheUpdatePromise;
         // The failure reaches the caller through the promise returned

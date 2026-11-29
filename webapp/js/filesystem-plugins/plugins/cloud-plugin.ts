@@ -1046,22 +1046,8 @@ export class CloudPlugin extends FilesystemPlugin {
             new CustomEvent(OFFLINE_LEVEL_EVENT, { detail: { assetId, level } })
         );
         if (!assetId) return;
-        if (window.windowRole?.isMainWindow()) {
-            window.windowSync?.broadcastCloudConnectionStatus?.(
-                this.getRelayConnectionState()
-            );
-        }
         // Editing may have paused or resumed: let the UI check again.
-        window.dispatchEvent(
-            new CustomEvent('cloudConnectionStatusChanged', {
-                detail: {
-                    assetId,
-                    status: this.getAssetConnectionStatus(assetId),
-                    pendingSyncCount: this.getAssetPendingSyncCount(assetId),
-                    transferActivity: this.getAssetTransferActivity(assetId)
-                }
-            })
-        );
+        this._emitConnectionStatus(assetId);
     }
 
     private _reloadAfterOfflinePause(): void {
@@ -1506,12 +1492,31 @@ export class CloudPlugin extends FilesystemPlugin {
             this.handleDeletedAsset(assetId, detail);
         }
 
+        this._emitConnectionStatus(assetId, {
+            notifyBootstrapReady: status === 'connected'
+        });
+    }
+
+    private _updatePendingSyncCount(assetId: string, count: number): void {
+        this._pendingSyncCountByAssetId.set(assetId, Math.max(0, count));
+        this._emitConnectionStatus(assetId);
+    }
+
+    private _emitConnectionStatus(
+        assetId: string,
+        options?: { notifyBootstrapReady?: boolean }
+    ): void {
+        const status = this.getAssetConnectionStatus(assetId);
+        const detail = this.getAssetConnectionDetail(assetId);
+        const pendingSyncCount = this.getAssetPendingSyncCount(assetId);
+        const transferActivity = this.getAssetTransferActivity(assetId);
+
         if (window.windowRole?.isMainWindow()) {
             window.windowSync?.broadcastCloudConnectionStatus?.({
                 assetId,
                 status,
-                pendingSyncCount: this.getAssetPendingSyncCount(assetId),
-                transferActivity: this.getAssetTransferActivity(assetId),
+                pendingSyncCount,
+                transferActivity,
                 ...(assetId === this._activeAssetId
                     ? {
                           canMutate: this._sessionAllowsMutation(),
@@ -1524,7 +1529,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     : {}),
                 ...(detail ? { detail } : {})
             });
-            if (status === 'connected') {
+            if (options?.notifyBootstrapReady) {
                 window.windowSync?.notifyCloudBootstrapReady?.();
             }
         }
@@ -1535,47 +1540,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     assetId,
                     status,
                     detail,
-                    pendingSyncCount: this.getAssetPendingSyncCount(assetId),
-                    transferActivity: this.getAssetTransferActivity(assetId)
-                }
-            })
-        );
-    }
-
-    private _updatePendingSyncCount(assetId: string, count: number): void {
-        this._pendingSyncCountByAssetId.set(assetId, Math.max(0, count));
-
-        const status = this.getAssetConnectionStatus(assetId);
-        const detail = this.getAssetConnectionDetail(assetId);
-
-        if (window.windowRole?.isMainWindow()) {
-            window.windowSync?.broadcastCloudConnectionStatus?.({
-                assetId,
-                status,
-                pendingSyncCount: this.getAssetPendingSyncCount(assetId),
-                transferActivity: this.getAssetTransferActivity(assetId),
-                ...(assetId === this._activeAssetId
-                    ? {
-                          canMutate: this._sessionAllowsMutation(),
-                          offlineLevel: this._offlineEditLimit.level,
-                          readOnlyReason: this._engineReadOnlyReason()
-                      }
-                    : {}),
-                ...(this._assetNoticeByAssetId.has(assetId)
-                    ? { notice: this._assetNoticeByAssetId.get(assetId) }
-                    : {}),
-                ...(detail ? { detail } : {})
-            });
-        }
-
-        window.dispatchEvent(
-            new CustomEvent('cloudConnectionStatusChanged', {
-                detail: {
-                    assetId,
-                    status,
-                    detail,
-                    pendingSyncCount: this.getAssetPendingSyncCount(assetId),
-                    transferActivity: this.getAssetTransferActivity(assetId)
+                    pendingSyncCount,
+                    transferActivity
                 }
             })
         );
@@ -4144,7 +4110,6 @@ export class CloudPlugin extends FilesystemPlugin {
         this._cloudAdapter = session.coreAdapter;
         this._startTrackingActiveAssetSize(options.assetId, options.bridge);
         this._startEditingSubsetSync(options.bridge);
-        this._editingSubsetListener?.();
         if (options.bridge.hasSparseWorkingSet?.()) {
             const text = readUrlState().text || '';
             if (text) {
