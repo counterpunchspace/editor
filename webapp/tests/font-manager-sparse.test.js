@@ -189,4 +189,87 @@ describe('FontManager sparse hydration', () => {
             purpose: 'ui'
         });
     });
+
+    test('needsEditingCompileForText is false when an unexported glyph is absent from editingFontNameToGid', () => {
+        const previousCanvas = window.glyphCanvas;
+        window.glyphCanvas = {
+            textRunEditor: {
+                editingFontNameToGid: new Map([
+                    ['.notdef', 0],
+                    ['q', 1]
+                ])
+            }
+        };
+        try {
+            const needs = fontManager.needsEditingCompileForText.call(
+                {
+                    currentFont: {
+                        fontModel: {
+                            findGlyph(name) {
+                                if (name === 'p') {
+                                    return { name: 'p', exported: false };
+                                }
+                                if (name === 'q') {
+                                    return { name: 'q', exported: true };
+                                }
+                                return { name: '.notdef', exported: true };
+                            }
+                        }
+                    },
+                    deriveSubsetGlyphsFromText() {
+                        return ['p', '.notdef', 'q'];
+                    },
+                    constrainSubsetToHydratedGlyphs(names) {
+                        return names;
+                    },
+                    getEditingSubsetSnapshot() {
+                        return ['p', '.notdef', 'q'];
+                    }
+                },
+                'pq'
+            );
+            expect(needs).toBe(false);
+        } finally {
+            window.glyphCanvas = previousCanvas;
+        }
+    });
+
+    test('ensureSparseHydrationForCompile reuses coverage across recompileEditingFont and compileEditingFont subset calls', async () => {
+        const plugin = {
+            activeAssetId: 'asset-1',
+            ensureSparseHydration: jest.fn(async () => ['a', 'p', 'q'])
+        };
+        window.cloudPlugin = plugin;
+        const host = {
+            currentFont: { changeVersion: 7 },
+            coveredSparseHydrationKey: null,
+            coveredSparseHydrationState: null,
+            pendingSparseHydrationForCompile: null,
+            isHydrationSparse() {
+                return true;
+            },
+            resolveEditingTextForCompile() {
+                return 'apq';
+            },
+            getLiveVisibleGlyphNames() {
+                return ['a', 'p', 'q'];
+            }
+        };
+
+        // Simulates recompileEditingFont() calling ensureSparseHydrationForCompile()
+        // without explicitGlyphNames, immediately followed by compileEditingFont()
+        // passing the same subset explicitly (and in different order).
+        await fontManager.ensureSparseHydrationForCompile.call(host);
+        await fontManager.ensureSparseHydrationForCompile.call(host, 'apq', [
+            'q',
+            'a',
+            'p'
+        ]);
+        await fontManager.ensureSparseHydrationForCompile.call(host, 'apq', [
+            'a',
+            'p'
+        ]);
+
+        expect(plugin.ensureSparseHydration).toHaveBeenCalledTimes(1);
+    });
 });

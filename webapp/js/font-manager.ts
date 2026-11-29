@@ -1228,6 +1228,11 @@ class FontManager {
     editingSubsetSnapshotGlyphs: string[];
     editingSubsetSnapshotKey: string;
     coveredSparseHydrationKey: string | null = null;
+    private coveredSparseHydrationState: {
+        version: number;
+        text: string;
+        glyphs: Set<string>;
+    } | null = null;
     private pendingSparseHydrationForCompile: {
         key: string;
         promise: Promise<void>;
@@ -1346,6 +1351,7 @@ class FontManager {
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
         this.coveredSparseHydrationKey = null;
+        this.coveredSparseHydrationState = null;
         this.localSparseHydrator = null;
         this.isExternalReloading = false;
         this.pendingDebugEditingFontSaveAfterDrag = false;
@@ -2460,6 +2466,7 @@ class FontManager {
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
         this.coveredSparseHydrationKey = null;
+        this.coveredSparseHydrationState = null;
         this.localSparseHydrator = null;
         this.clearEditingCompileContext();
         this.lastCompilationMode = 'full';
@@ -3060,6 +3067,7 @@ class FontManager {
             this.editingSubsetSnapshotGlyphs = [];
             this.editingSubsetSnapshotKey = '';
             this.coveredSparseHydrationKey = null;
+            this.coveredSparseHydrationState = null;
             this.localSparseHydrator = null;
             this.setEditingCompileContext('external-reload', null);
 
@@ -3149,6 +3157,7 @@ class FontManager {
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
         this.coveredSparseHydrationKey = null;
+        this.coveredSparseHydrationState = null;
         this.localSparseHydrator = null;
 
         // Reset initialFontLoaded flag in glyphCanvas when new font is loaded
@@ -3203,6 +3212,7 @@ class FontManager {
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
         this.coveredSparseHydrationKey = null;
+        this.coveredSparseHydrationState = null;
         this.localSparseHydrator = null;
         this.pendingBabelfontJsonSyncAfterDrag = true;
         if (window.glyphCanvas) {
@@ -3275,6 +3285,7 @@ class FontManager {
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
         this.coveredSparseHydrationKey = null;
+        this.coveredSparseHydrationState = null;
 
         if (window.glyphCanvas) {
             window.glyphCanvas.initialFontLoaded = false;
@@ -3876,8 +3887,28 @@ class FontManager {
         const compiledNameMap =
             window.glyphCanvas?.textRunEditor?.editingFontNameToGid;
         if (compiledNameMap instanceof Map && compiledNameMap.size > 0) {
+            const fontModel = this.currentFont?.fontModel;
             for (const name of constrained) {
                 if (name && name !== '.notdef' && !compiledNameMap.has(name)) {
+                    // Editing compiles drop unexported glyphs (RetainGlyphs),
+                    // so they never appear in `editingFontNameToGid`; treating
+                    // them as missing triggers an infinite sparse-compile loop.
+                    const glyph = fontModel?.findGlyph?.(name) as
+                        | {
+                              exported?: boolean;
+                              production_name?: string | null;
+                          }
+                        | null
+                        | undefined;
+                    if (glyph?.exported === false) {
+                        continue;
+                    }
+                    if (
+                        typeof glyph?.production_name === 'string' &&
+                        compiledNameMap.has(glyph.production_name)
+                    ) {
+                        continue;
+                    }
                     return true;
                 }
             }
@@ -4087,8 +4118,27 @@ class FontManager {
         const explicitList = Array.isArray(explicitGlyphNames)
             ? explicitGlyphNames.filter(Boolean)
             : [];
-        const coverageKey = `${this.currentFont?.changeVersion ?? 0}\0${text}\0${currentGlyphName || ''}\0${explicitList.join(',')}`;
+        const requestGlyphNames = [
+            ...new Set([
+                ...explicitList,
+                ...(currentGlyphName ? [currentGlyphName] : []),
+                ...this.getLiveVisibleGlyphNames()
+            ])
+        ];
+        const sortedGlyphNames = [...requestGlyphNames].sort();
+        const changeVersion = this.currentFont?.changeVersion ?? 0;
+        const coverageKey = `${changeVersion}\0${text}\0${sortedGlyphNames.join(',')}`;
         if (this.coveredSparseHydrationKey === coverageKey) {
+            return;
+        }
+        if (
+            this.coveredSparseHydrationState &&
+            this.coveredSparseHydrationState.version === changeVersion &&
+            this.coveredSparseHydrationState.text === text &&
+            sortedGlyphNames.every((name) =>
+                this.coveredSparseHydrationState!.glyphs.has(name)
+            )
+        ) {
             return;
         }
         if (this.pendingSparseHydrationForCompile?.key === coverageKey) {
@@ -4097,11 +4147,7 @@ class FontManager {
         }
         const request = {
             text,
-            glyphNames: [
-                ...explicitList,
-                ...(currentGlyphName ? [currentGlyphName] : []),
-                ...this.getLiveVisibleGlyphNames()
-            ],
+            glyphNames: requestGlyphNames,
             // Local sparse fonts only need forward prerequisites to compile and
             // render the active text; composites hydrate on demand in <3 ms when
             // edited. Cloud sparse rooms keep `ui` to match sparse open.
@@ -4116,6 +4162,21 @@ class FontManager {
                 await plugin.ensureSparseHydration(request);
             }
             this.coveredSparseHydrationKey = coverageKey;
+            if (
+                this.coveredSparseHydrationState &&
+                this.coveredSparseHydrationState.version === changeVersion &&
+                this.coveredSparseHydrationState.text === text
+            ) {
+                for (const name of sortedGlyphNames) {
+                    this.coveredSparseHydrationState.glyphs.add(name);
+                }
+            } else {
+                this.coveredSparseHydrationState = {
+                    version: changeVersion,
+                    text,
+                    glyphs: new Set(sortedGlyphNames)
+                };
+            }
         })();
         this.pendingSparseHydrationForCompile = {
             key: coverageKey,
