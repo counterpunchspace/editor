@@ -1,0 +1,61 @@
+# Nightly live smoke test for the GitHub filesystem plugin
+# (tests/github-live-smoke.spec.ts).
+#
+# Opens a minimal UFO anonymously via raw.githubusercontent.com under real
+# COEP, signs in with a repo-scoped fine-grained PAT on save, commits inline
+# to a temporary branch + Draft PR, pushes a second commit, verifies fresh
+# raw read-back, and cleans up the PR and temporary branches.
+#
+# Repository secrets / variables required in counterpunchspace/editor:
+#   Secret:   FILEPLUGIN_GITHUB_SANDBOX_TOKEN  (fine-grained PAT scoped ONLY to the sandbox repo)
+#   Variable: FILEPLUGIN_GITHUB_SANDBOX_REPO   (optional; defaults to counterpunchspace/github-plugin-sandbox)
+
+name: Nightly GitHub plugin smoke
+
+on:
+    schedule:
+        - cron: "17 4 * * *"
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: nightly-github-smoke
+    cancel-in-progress: false
+
+jobs:
+    smoke:
+        name: github · live sandbox smoke
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        steps:
+            - name: Checkout editor
+              uses: actions/checkout@v4
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: "24"
+                  cache: "npm"
+                  cache-dependency-path: webapp/package-lock.json
+
+            - name: Install dependencies
+              working-directory: webapp
+              run: npm ci
+
+            - name: Install Chromium
+              working-directory: webapp
+              run: npx playwright install --with-deps chromium
+
+            - name: Build production bundle
+              working-directory: webapp
+              run: npm run build
+
+            - name: Run live GitHub sandbox smoke test
+              working-directory: webapp
+              env:
+                  GITHUB_LIVE_SMOKE: "1"
+                  FILEPLUGIN_GITHUB_SANDBOX_TOKEN: ${{ secrets.FILEPLUGIN_GITHUB_SANDBOX_TOKEN }}
+                  FILEPLUGIN_GITHUB_SANDBOX_REPO: ${{ vars.FILEPLUGIN_GITHUB_SANDBOX_REPO || 'counterpunchspace/github-plugin-sandbox' }}
+              run: npx playwright test tests/github-live-smoke.spec.ts --reporter=list

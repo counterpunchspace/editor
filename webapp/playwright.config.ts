@@ -185,7 +185,10 @@ export default defineConfig({
                 '**/cloud-collab*.spec.ts',
                 '**/plugin-marketplace.spec.ts',
                 '**/sign-in-live.spec.ts',
-                '**/ai-filter-cost.spec.ts'
+                '**/ai-filter-cost.spec.ts',
+                ...(process.env.GITHUB_LIVE_SMOKE === '1'
+                    ? []
+                    : ['**/github-live-smoke.spec.ts'])
             ],
             use: {
                 ...devices['Desktop Chrome'],

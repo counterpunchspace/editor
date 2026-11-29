@@ -900,3 +900,254 @@ describe('resolving direct https://github.com/… URLs for ?file=', () => {
         expect(path).toBe('/o/r@commit:a1b2c3d/sources/Bold.ufo');
     });
 });
+
+describe('commit and read edge cases (binary blobs, >5 MiB chunking, raw fallback, 401 retry, fork PR push)', () => {
+    test('uses createBlob for binary files while keeping text files inline in the same commit', async () => {
+        const calls = routeFetch({
+            [`GET ${API}/git/ref/heads/main`]: () =>
+                json({ object: { sha: 'h1' } }),
+            [`GET ${API}/git/commits/h1`]: () => json({ tree: { sha: 't1' } }),
+            [`POST ${API}/git/blobs`]: () => json({ sha: 'bin-blob-sha' }),
+            [`POST ${API}/git/trees`]: () => json({ sha: 't2' }),
+            [`POST ${API}/git/commits`]: () => json({ sha: 'c2' }),
+            [`PATCH ${API}/git/refs/heads/main`]: () => json({})
+        });
+        const adapter = new GitHubAdapter({
+            credential: { token: 'tok', login: 'tester', avatarUrl: '' },
+            repositories: [],
+            load: async () => {}
+        });
+
+        await adapter.writeFile('/o/r/sources/Font.glyphs', 'plain text');
+        await adapter.writeFile(
+            '/o/r/sources/preview.bin',
+            new Uint8Array([0x00, 0x01, 0xff, 0x00])
+        );
+        await adapter.commit({ owner: 'o', repo: 'r' }, 'Mixed commit', {
+            target: { owner: 'o', repo: 'r', branch: 'main' }
+        });
+
+        expect(calls.filter((c) => c.url.includes('/git/blobs'))).toHaveLength(
+            1
+        );
+        const treeCall = calls.find((c) => c.url === `${API}/git/trees`);
+        expect(treeCall.body.tree).toEqual(
+            expect.arrayContaining([
+                {
+                    path: 'sources/Font.glyphs',
+                    mode: '100644',
+                    type: 'blob',
+                    content: 'plain text'
+                },
+                {
+                    path: 'sources/preview.bin',
+                    mode: '100644',
+                    type: 'blob',
+                    sha: 'bin-blob-sha'
+                }
+            ])
+        );
+    });
+
+    test('chains multiple createTree calls when inline payload exceeds 5 MiB', async () => {
+        let treeStep = 0;
+        const calls = routeFetch({
+            [`GET ${API}/git/ref/heads/main`]: () =>
+                json({ object: { sha: 'h1' } }),
+            [`GET ${API}/git/commits/h1`]: () =>
+                json({ tree: { sha: 'tree-base' } }),
+            [`POST ${API}/git/trees`]: () => {
+                treeStep += 1;
+                return json({ sha: `tree-chunk-${treeStep}` });
+            },
+            [`POST ${API}/git/commits`]: () => json({ sha: 'c2' }),
+            [`PATCH ${API}/git/refs/heads/main`]: () => json({})
+        });
+        const adapter = new GitHubAdapter({
+            credential: { token: 'tok', login: 'tester', avatarUrl: '' },
+            repositories: [],
+            load: async () => {}
+        });
+
+        const threeMb = 'a'.repeat(3 * 1024 * 1024);
+        await adapter.writeFile('/o/r/part1.glif', threeMb);
+        await adapter.writeFile('/o/r/part2.glif', threeMb);
+        await adapter.commit({ owner: 'o', repo: 'r' }, 'Big commit', {
+            target: { owner: 'o', repo: 'r', branch: 'main' }
+        });
+
+        const treeCalls = calls.filter((c) => c.url === `${API}/git/trees`);
+        expect(treeCalls).toHaveLength(2);
+        expect(treeCalls[0].body.base_tree).toBe('tree-base');
+        expect(treeCalls[1].body.base_tree).toBe('tree-chunk-1');
+        const commitCall = calls.find((c) => c.url === `${API}/git/commits`);
+        expect(commitCall.body.tree).toBe('tree-chunk-2');
+    });
+
+    test('falls back to /contents API when raw.githubusercontent.com fails and remembers it', async () => {
+        const calls = routeFetch({
+            [`GET ${API}`]: () =>
+                json({
+                    full_name: 'o/r',
+                    default_branch: 'main',
+                    private: false
+                }),
+            [`GET ${API}/git/trees/main?recursive=1`]: () =>
+                json({
+                    truncated: false,
+                    tree: [
+                        { path: 'a.glif', type: 'blob', sha: 'sa', size: 1 },
+                        { path: 'b.glif', type: 'blob', sha: 'sb', size: 1 }
+                    ]
+                }),
+            [`GET ${RAW}/refs/heads/main/a.glif`]: () => raw('nope', 404),
+            [`GET ${API}/contents/a.glif?ref=main`]: () => raw('from-api-a'),
+            [`GET ${API}/contents/b.glif?ref=main`]: () => raw('from-api-b')
+        });
+        const adapter = new GitHubAdapter({
+            credential: null,
+            repositories: [],
+            load: async () => {}
+        });
+
+        expect(
+            Buffer.from(await adapter.readFile('/o/r/a.glif')).toString()
+        ).toBe('from-api-a');
+        // Second file skips raw.githubusercontent.com completely.
+        expect(
+            Buffer.from(await adapter.readFile('/o/r/b.glif')).toString()
+        ).toBe('from-api-b');
+        expect(
+            calls.filter((c) =>
+                c.url.startsWith('https://raw.githubusercontent.com/')
+            )
+        ).toHaveLength(1);
+    });
+
+    test('re-prompts sign-in on 401 expired token and retries commit cleanly', async () => {
+        await saveGitHubCredential({
+            token: 'old',
+            login: 'tester',
+            avatarUrl: ''
+        });
+        let attempts = 0;
+        routeFetch({
+            [`GET ${API}`]: () => {
+                attempts += 1;
+                if (attempts === 1) {
+                    return json({ message: 'Bad credentials' }, 401);
+                }
+                return json({
+                    full_name: 'o/r',
+                    default_branch: 'main',
+                    private: false,
+                    permissions: { push: true }
+                });
+            },
+            [`GET ${API}/branches?per_page=100`]: () =>
+                json([
+                    { name: 'main', commit: { sha: 'h1' }, protected: false }
+                ]),
+            [`GET ${API}/git/ref/heads/main`]: () =>
+                json({ object: { sha: 'h1' } }),
+            [`GET ${API}/git/commits/h1`]: () => json({ tree: { sha: 't1' } }),
+            [`POST ${API}/git/trees`]: () => json({ sha: 't2' }),
+            [`POST ${API}/git/commits`]: () => json({ sha: 'c2' }),
+            [`PATCH ${API}/git/refs/heads/main`]: () => json({})
+        });
+
+        const signIn = jest.fn(async () => {
+            const fresh = { token: 'new-tok', login: 'tester', avatarUrl: '' };
+            await saveGitHubCredential(fresh);
+            return fresh;
+        });
+        const chooseSavePlan = jest.fn(async () => ({
+            mode: 'commit-branch',
+            targetOwner: 'o',
+            targetRepo: 'r',
+            branch: 'main',
+            baseBranch: 'main',
+            openPullRequest: false
+        }));
+
+        const plugin = new GitHubPlugin({
+            prompts: { signIn, chooseSavePlan }
+        });
+        await plugin.getAdapter().writeFile('/o/r/Font.glyphs', 'edited');
+        await plugin.afterSave(SUMMARY);
+
+        expect(signIn).toHaveBeenCalledTimes(1);
+        expect(signIn.mock.calls[0][0].reason).toMatch(
+            /expired or was revoked/i
+        );
+        expect(plugin.getGitHubAdapter().hasPendingChanges()).toBe(false);
+    });
+
+    test('commits directly to an open fork PR head branch when user can push to the fork', async () => {
+        await saveGitHubCredential({
+            token: 'tok',
+            login: 'contrib',
+            avatarUrl: ''
+        });
+        const prRef = encodeGitHubRef({ kind: 'pr', number: 42 });
+        const FORK_API = 'https://api.github.com/repos/contrib/r';
+        const calls = routeFetch({
+            [`GET ${API}`]: () =>
+                json({
+                    full_name: 'o/r',
+                    default_branch: 'main',
+                    private: false,
+                    permissions: { push: false }
+                }),
+            [`GET ${API}/pulls/42`]: () =>
+                json({
+                    number: 42,
+                    title: 'Fix kerning',
+                    html_url: 'https://github.com/o/r/pull/42',
+                    state: 'open',
+                    draft: false,
+                    maintainer_can_modify: true,
+                    head: {
+                        ref: 'fix-kerning',
+                        sha: 'fork-h1',
+                        repo: { name: 'r', owner: { login: 'contrib' } }
+                    },
+                    base: { ref: 'main' }
+                }),
+            [`GET ${API}/branches?per_page=100`]: () => json([]),
+            [`GET ${FORK_API}/git/ref/heads/fix-kerning`]: () =>
+                json({ object: { sha: 'fork-h1' } }),
+            [`GET ${FORK_API}/git/commits/fork-h1`]: () =>
+                json({ tree: { sha: 'fork-t1' } }),
+            [`POST ${FORK_API}/git/trees`]: () => json({ sha: 'fork-t2' }),
+            [`POST ${FORK_API}/git/commits`]: () => json({ sha: 'fork-c2' }),
+            [`PATCH ${FORK_API}/git/refs/heads/fix-kerning`]: () => json({})
+        });
+
+        const chooseSavePlan = jest.fn(async (ctx) => {
+            expect(ctx.canPushPrHead).toBe(true);
+            return {
+                mode: 'commit-branch',
+                targetOwner: 'contrib',
+                targetRepo: 'r',
+                branch: 'fix-kerning',
+                baseBranch: 'main',
+                openPullRequest: false
+            };
+        });
+
+        const plugin = new GitHubPlugin({
+            prompts: { signIn: jest.fn(), chooseSavePlan }
+        });
+        await plugin
+            .getAdapter()
+            .writeFile(`/o/r@${prRef}/Font.glyphs`, 'updated');
+        await plugin.afterSave(SUMMARY);
+
+        expect(
+            calls.some(
+                (c) => c.url === `${FORK_API}/git/refs/heads/fix-kerning`
+            )
+        ).toBe(true);
+    });
+});
