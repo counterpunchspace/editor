@@ -74,6 +74,10 @@ export const cloudPluginOpenMethods = {
             }
         };
         const schedule = (): void => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
             if (cancelled || Date.now() > deadline) {
                 cleanup();
                 return;
@@ -86,7 +90,7 @@ export const cloudPluginOpenMethods = {
             timer = setTimeout(() => void run(), delay);
         };
         const run = async (): Promise<void> => {
-            if (cancelled) {
+            if (cancelled || this._openRetryInFlight) {
                 return;
             }
             if (timer) {

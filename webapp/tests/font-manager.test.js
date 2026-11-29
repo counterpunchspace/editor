@@ -6766,3 +6766,328 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
         }
     });
 });
+
+describe('Mega-Round 4 compile pipeline fixes', () => {
+    const compileFilterHost = require('../js/compile-filter-host');
+    const { fullFontCompilation } = require('../js/font-compilation');
+
+    afterEach(() => {
+        fontManager.clearPendingFusedPreviewOverlay();
+        fontCompilation.setCompileFeatureOverlay('');
+        fullFontCompilation.setCompileFeatureOverlay('');
+        jest.restoreAllMocks();
+        jest.useRealTimers();
+    });
+
+    test('merges compile-filter drawingUpdates underneath fusedPreviewOverlay without separate preview RPCs', async () => {
+        const filterDrawing = { id: 'M1', width: 500, anchors: [] };
+        const filterOtherDrawing = { id: 'M1', width: 620, anchors: [] };
+        const dragDrawing = {
+            id: 'M1',
+            width: 555,
+            anchors: [{ name: 'top', x: 200, y: 700 }]
+        };
+
+        jest.spyOn(
+            compileFilterHost,
+            'prepareCompileFilters'
+        ).mockResolvedValue({
+            drawingUpdates: [
+                { glyphName: 'a', layerId: 'M1', layerData: filterDrawing },
+                { glyphName: 'b', layerId: 'M1', layerData: filterOtherDrawing }
+            ],
+            features: 'pos a b -15;'
+        });
+
+        const fakeFont = {
+            path: '/user/Test.babelfont',
+            changeVersion: 1,
+            compileRequestVersion: 42,
+            fontModel: {
+                glyphs: [{ name: 'a', drawings: [{ id: 'M1' }] }]
+            },
+            babelfontData: { glyphs: [], masters: [], axes: [] },
+            requestRecompileWithoutDataChange: jest.fn()
+        };
+        jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue(fakeFont);
+        jest.spyOn(
+            fontManager,
+            'ensureSparseHydrationForCompile'
+        ).mockResolvedValue(undefined);
+        jest.spyOn(
+            fontManager,
+            'constrainSubsetToHydratedGlyphs'
+        ).mockImplementation((glyphs) => glyphs);
+        jest.spyOn(
+            fontManager,
+            'notifyActiveEditorGlyphRoom'
+        ).mockImplementation(() => undefined);
+        jest.spyOn(
+            fontManager,
+            'saveEditingFontToFileSystem'
+        ).mockImplementation(() => undefined);
+
+        const prevInit = fontCompilation.isInitialized;
+        fontCompilation.isInitialized = true;
+        const sendPreviewSpy = jest.spyOn(
+            fontManager,
+            'sendWorkerPreviewDrawingOverlay'
+        );
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({ success: true });
+        const compileSpy = jest
+            .spyOn(fontCompilation, 'compileEditingFromJsonCached')
+            .mockResolvedValue({
+                result: new Uint8Array([0, 1, 0, 0]),
+                filename: 'editing-font.ttf',
+                time_taken: 2,
+                fontRevisionKey: '42'
+            });
+
+        fontManager.recordEditingCompileRequestContext('42', {
+            changeSource: 'mouse-drag-anchor',
+            editType: 'anchor',
+            dataFreshnessMode: 'live-drag-worker-preview'
+        });
+        fontManager.pendingFusedPreviewOverlay = {
+            layerUpdates: [
+                { glyphName: 'a', layerId: 'M1', layerData: dragDrawing }
+            ],
+            changedGlyphs: ['a'],
+            nonGlyphChangeHints: [],
+            layerTargets: [{ glyphName: 'a', layerId: 'M1' }],
+            invalidateLayoutClosure: false
+        };
+
+        try {
+            await fontManager.compileEditingFont('ab', [], ['a', 'b']);
+
+            expect(sendPreviewSpy).not.toHaveBeenCalled();
+            expect(sendMessageSpy).not.toHaveBeenCalledWith({
+                type: 'clearPreviewDrawingOverlay'
+            });
+            expect(compileSpy).toHaveBeenCalledTimes(1);
+            const [, , requestMeta] = compileSpy.mock.calls[0];
+            expect(requestMeta.previewOverlay.layerUpdates).toEqual([
+                { glyphName: 'a', layerId: 'M1', layerData: dragDrawing },
+                { glyphName: 'b', layerId: 'M1', layerData: filterOtherDrawing }
+            ]);
+            expect(requestMeta.previewOverlay.changedGlyphs).toEqual(
+                expect.arrayContaining(['a', 'b'])
+            );
+        } finally {
+            fontCompilation.isInitialized = prevInit;
+        }
+    });
+
+    test('stages and clears compile-filter drawingUpdates when fusedPreviewOverlay is absent', async () => {
+        const filterDrawing = { id: 'M1', width: 500, anchors: [] };
+        jest.spyOn(
+            compileFilterHost,
+            'prepareCompileFilters'
+        ).mockResolvedValue({
+            drawingUpdates: [
+                { glyphName: 'a', layerId: 'M1', layerData: filterDrawing }
+            ],
+            features: ''
+        });
+
+        const fakeFont = {
+            path: '/user/Test.babelfont',
+            changeVersion: 2,
+            compileRequestVersion: 43,
+            fontModel: {
+                glyphs: [{ name: 'a', drawings: [{ id: 'M1' }] }]
+            },
+            babelfontData: { glyphs: [], masters: [], axes: [] },
+            requestRecompileWithoutDataChange: jest.fn()
+        };
+        jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue(fakeFont);
+        jest.spyOn(
+            fontManager,
+            'ensureSparseHydrationForCompile'
+        ).mockResolvedValue(undefined);
+        jest.spyOn(
+            fontManager,
+            'constrainSubsetToHydratedGlyphs'
+        ).mockImplementation((glyphs) => glyphs);
+        jest.spyOn(
+            fontManager,
+            'notifyActiveEditorGlyphRoom'
+        ).mockImplementation(() => undefined);
+        jest.spyOn(
+            fontManager,
+            'saveEditingFontToFileSystem'
+        ).mockImplementation(() => undefined);
+
+        const prevInit = fontCompilation.isInitialized;
+        fontCompilation.isInitialized = true;
+        const sendPreviewSpy = jest
+            .spyOn(fontManager, 'sendWorkerPreviewDrawingOverlay')
+            .mockResolvedValue(true);
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({ success: true });
+        jest.spyOn(
+            fontCompilation,
+            'compileEditingFromJsonCached'
+        ).mockResolvedValue({
+            result: new Uint8Array([0, 1, 0, 0]),
+            filename: 'editing-font.ttf',
+            time_taken: 2,
+            fontRevisionKey: '43'
+        });
+
+        fontManager.recordEditingCompileRequestContext('43', {
+            changeSource: 'change-bridge-local',
+            editType: null,
+            dataFreshnessMode: 'authoritative-worker-yjs'
+        });
+
+        try {
+            await fontManager.compileEditingFont('a', [], ['a']);
+
+            expect(sendPreviewSpy).toHaveBeenCalledTimes(1);
+            expect(sendMessageSpy).toHaveBeenCalledWith({
+                type: 'clearPreviewDrawingOverlay'
+            });
+        } finally {
+            fontCompilation.isInitialized = prevInit;
+        }
+    });
+
+    test('ensureFullEditingCompile returns immediately without currentFont', async () => {
+        const prevMode = fontManager.lastCompilationMode;
+        fontManager.lastCompilationMode = 'outline-only';
+        jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue(null);
+        try {
+            await expect(
+                fontManager.ensureFullEditingCompile(50)
+            ).resolves.toBeUndefined();
+        } finally {
+            fontManager.lastCompilationMode = prevMode;
+        }
+    });
+
+    test('ensureFullEditingCompile ignores non-full and stale-revision events and resolves on matching full compile', async () => {
+        const prevMode = fontManager.lastCompilationMode;
+        const prevAuto = window.autoCompileManager;
+        fontManager.lastCompilationMode = 'outline-only';
+
+        const fakeFont = {
+            compileRequestVersion: 10,
+            requestRecompileWithoutDataChange: jest.fn(() => {
+                fakeFont.compileRequestVersion += 1;
+            })
+        };
+        jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue(fakeFont);
+        window.autoCompileManager = {
+            checkAndSchedule: jest.fn()
+        };
+
+        try {
+            let resolved = false;
+            const promise = fontManager
+                .ensureFullEditingCompile(1000)
+                .then(() => {
+                    resolved = true;
+                });
+
+            // Stale / non-full events must not resolve the wait.
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontRevisionKey: '11',
+                        compilationMode: 'outline-only'
+                    }
+                })
+            );
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontRevisionKey: '10',
+                        compilationMode: 'full'
+                    }
+                })
+            );
+            await Promise.resolve();
+            expect(resolved).toBe(false);
+
+            // Matching full compile resolves it.
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontRevisionKey: '11',
+                        compilationMode: 'full'
+                    }
+                })
+            );
+            await promise;
+            expect(resolved).toBe(true);
+        } finally {
+            fontManager.lastCompilationMode = prevMode;
+            window.autoCompileManager = prevAuto;
+        }
+    });
+
+    test('ensureFullEditingCompile bounds wait with timeout and cleans up listener', async () => {
+        jest.useFakeTimers();
+        const prevMode = fontManager.lastCompilationMode;
+        const prevAuto = window.autoCompileManager;
+        fontManager.lastCompilationMode = 'kerning-only';
+
+        const fakeFont = {
+            compileRequestVersion: 20,
+            requestRecompileWithoutDataChange: jest.fn(() => {
+                fakeFont.compileRequestVersion += 1;
+            })
+        };
+        jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue(fakeFont);
+        window.autoCompileManager = {
+            checkAndSchedule: jest.fn()
+        };
+        const removeSpy = jest.spyOn(window, 'removeEventListener');
+
+        try {
+            let resolved = false;
+            const promise = fontManager
+                .ensureFullEditingCompile(250)
+                .then(() => {
+                    resolved = true;
+                });
+            jest.advanceTimersByTime(249);
+            await Promise.resolve();
+            expect(resolved).toBe(false);
+
+            jest.advanceTimersByTime(1);
+            await promise;
+            expect(resolved).toBe(true);
+            expect(removeSpy).toHaveBeenCalledWith(
+                'editingFontCompiled',
+                expect.any(Function)
+            );
+        } finally {
+            fontManager.lastCompilationMode = prevMode;
+            window.autoCompileManager = prevAuto;
+        }
+    });
+
+    test('handleNewFont clears compileFeatureOverlay on both compilation workers', async () => {
+        fontCompilation.setCompileFeatureOverlay('pos A B -10;');
+        fullFontCompilation.setCompileFeatureOverlay('pos A B -10;');
+
+        jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue(null);
+        jest.spyOn(fontManager, 'loadFont').mockResolvedValue(undefined);
+        const prevInit = fontCompilation.isInitialized;
+        fontCompilation.isInitialized = false;
+
+        try {
+            await fontManager.handleNewFont();
+            expect(fontCompilation.compileFeatureOverlay).toBe('');
+            expect(fullFontCompilation.compileFeatureOverlay).toBe('');
+        } finally {
+            fontCompilation.isInitialized = prevInit;
+        }
+    });
+});

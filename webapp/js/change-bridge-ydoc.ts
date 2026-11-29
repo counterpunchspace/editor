@@ -146,28 +146,6 @@ function kernGroupsFromY(value: unknown): Record<string, string[]> {
     return result;
 }
 
-function looksLikeKernGroupsMap(value: Y.Map<unknown>): boolean {
-    let sawMembership = false;
-    let allMembership = true;
-    yMapForEach(value, (groupValue) => {
-        if (!isYMap(groupValue)) {
-            allMembership = false;
-            return;
-        }
-        let childHasEntry = false;
-        yMapForEach(groupValue, (item) => {
-            childHasEntry = true;
-            if (item !== true) {
-                allMembership = false;
-            }
-        });
-        if (childHasEntry) {
-            sawMembership = true;
-        }
-    });
-    return sawMembership && allMembership;
-}
-
 function featureEntryRecord(
     item: unknown,
     byIdMap: Y.Map<unknown>,
@@ -1164,7 +1142,10 @@ export function fromYType(value: unknown): unknown {
             return fromYGlyphMap(value);
         }
 
-        if (looksLikeKernGroupsMap(value)) {
+        if (
+            typeof value._item?.parentSub === 'string' &&
+            MEMBERSHIP_DICT_KEYS.has(value._item.parentSub)
+        ) {
             return kernGroupsFromY(value);
         }
 
@@ -2577,7 +2558,61 @@ function deleteNormalizedShapePath(
         writeDrawingGeometry(drawingMap, shapes, toYType);
         return true;
     }
+    if (rest.length >= 3) {
+        const shape = {
+            ...(shapes[shapeIndex] as Record<string, unknown>)
+        };
+        if (deleteDeepValue(shape, rest.slice(2))) {
+            shapes[shapeIndex] = shape;
+            writeDrawingGeometry(drawingMap, shapes, toYType);
+        }
+        return true;
+    }
     return false;
+}
+
+function deleteDeepValue(
+    root: Record<string, unknown>,
+    path: (string | number)[]
+): boolean {
+    if (path.length === 0) {
+        return false;
+    }
+    let cursor: unknown = root;
+    for (let i = 0; i < path.length - 1; i++) {
+        if (
+            cursor === null ||
+            cursor === undefined ||
+            typeof cursor !== 'object'
+        ) {
+            return false;
+        }
+        const key = isNumericPathSegment(path[i])
+            ? pathSegmentIndex(path[i])
+            : String(path[i]);
+        cursor = (cursor as Record<string | number, unknown>)[key];
+    }
+    if (cursor === null || cursor === undefined || typeof cursor !== 'object') {
+        return false;
+    }
+    const last = path[path.length - 1];
+    if (Array.isArray(cursor)) {
+        if (!isNumericPathSegment(last)) {
+            return false;
+        }
+        const idx = pathSegmentIndex(last);
+        if (idx < 0 || idx >= cursor.length) {
+            return false;
+        }
+        cursor.splice(idx, 1);
+        return true;
+    }
+    const lastKey = String(last);
+    if (!Object.prototype.hasOwnProperty.call(cursor, lastKey)) {
+        return false;
+    }
+    delete (cursor as Record<string, unknown>)[lastKey];
+    return true;
 }
 
 function writeNormalizedShapePath(
@@ -3325,6 +3360,21 @@ export function setYPath(
     }
 }
 
+function resolveRawYMapParent(
+    root: Y.Map<unknown>,
+    parentPath: (string | number)[]
+): Y.Map<unknown> | null {
+    if (parentPath.length === 0) {
+        return root;
+    }
+    if (parentPath.length === 1 && parentPath[0] === 'features') {
+        const features = root.get('features');
+        return features instanceof Y.Map ? features : null;
+    }
+    const parent = getYPath(root, parentPath);
+    return parent instanceof Y.Map ? parent : null;
+}
+
 /**
  * Delete a key/index at a deep path in a Y.Doc tree.
  * Indexed-map aware: when the path ends with `[arrayKey, index]`
@@ -3367,29 +3417,33 @@ export function deleteYPath(
         return;
     }
 
-    // Check if the last two segments are [indexedMapKey, index]
+    // Check if the last two segments are [indexedMapKey, index | id]
     if (path.length >= 2) {
         const secondLastSeg = path[path.length - 2];
         const lastSeg = path[path.length - 1];
         if (
             typeof secondLastSeg === 'string' &&
             INDEXED_MAP_KEYS[secondLastSeg] &&
-            typeof lastSeg === 'number'
+            (typeof lastSeg === 'number' || typeof lastSeg === 'string')
         ) {
-            // Indexed-map deletion: find parent, get id at index, delete from *ById + *Order
+            // Indexed-map deletion: find parent, resolve id, delete from *ById + *Order
             const parentPath = path.slice(0, -2);
-            const parent =
-                parentPath.length > 0 ? getYPath(root, parentPath) : root;
-            if (parent instanceof Y.Map) {
+            const parent = resolveRawYMapParent(root, parentPath);
+            if (parent) {
                 const mapping = INDEXED_MAP_KEYS[secondLastSeg]!;
                 const byId = parent.get(mapping.byId);
                 const order = parent.get(mapping.order);
                 if (byId instanceof Y.Map && order instanceof Y.Array) {
                     // The index means what readers list there.
                     tidyKeyedPairOrder(byId, order, secondLastSeg);
-                    const idx = lastSeg;
-                    if (idx < 0 || idx >= order.length) return;
-                    const id = order.get(idx);
+                    let id: unknown;
+                    if (typeof lastSeg === 'number') {
+                        const idx = lastSeg;
+                        if (idx < 0 || idx >= order.length) return;
+                        id = order.get(idx);
+                    } else {
+                        id = lastSeg;
+                    }
                     if (typeof id !== 'string') {
                         throw new MissingDrawingError(
                             `The ${secondLastSeg} are damaged in the document: ${mapping.order} holds a value that is not an id.`
@@ -3427,9 +3481,8 @@ export function deleteYPath(
         if (pair) {
             const [arrayKey, mapping] = pair;
             const parentPath = path.slice(0, -2);
-            const parent =
-                parentPath.length > 0 ? getYPath(root, parentPath) : root;
-            if (!(parent instanceof Y.Map)) {
+            const parent = resolveRawYMapParent(root, parentPath);
+            if (!parent) {
                 return;
             }
             const byId = parent.get(mapping.byId);

@@ -2876,4 +2876,77 @@ describe('CloudLiveSession', () => {
         );
         session.disconnect();
     });
+
+    test('disconnecting during ready barrier does not report degraded connected status', async () => {
+        const statuses = [];
+        const transportStatuses = [];
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip',
+            onConnectionStatus: (status, detail) =>
+                statuses.push({ status, detail }),
+            onCoreTransportStatus: (status) => transportStatuses.push(status)
+        });
+        let rejectSync;
+        jest.spyOn(session, '_waitForLiveTransportSynced').mockImplementation(
+            () =>
+                new Promise((_, reject) => {
+                    rejectSync = reject;
+                })
+        );
+
+        const barrier = session._runSessionReadyBarrier();
+        statuses.length = 0;
+        transportStatuses.length = 0;
+
+        session.disconnect();
+        rejectSync(new Error('cloud session disconnected'));
+        await barrier;
+
+        expect(statuses).toEqual([]);
+        expect(transportStatuses).toEqual([]);
+        expect(session._reportedConnected).toBe(false);
+    });
+
+    test('_handSocketEditsToHttp hands over unacknowledged packets from _connectingAdapters', async () => {
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge: {},
+            bootstrapMode: 'skip'
+        });
+        session._wal._loaded = true;
+        const backlogEnv = testEnvelope('tx-backlog');
+        const connectingEnv = testEnvelope('tx-connecting');
+        session._queueHttpPacket(
+            'glyph:connecting',
+            new Uint8Array([1]),
+            backlogEnv,
+            null
+        );
+        session._connectingAdapters.set('glyph:connecting', {
+            unacknowledgedOutboundPackets: () => [
+                {
+                    update: new Uint8Array([2, 3]),
+                    collaborationMessage: connectingEnv,
+                    clientTransactionId: 'tx-connecting'
+                }
+            ]
+        });
+
+        const handedOver = session._handSocketEditsToHttp('glyph:connecting');
+        expect(handedOver).toBe(1);
+        expect(
+            session._httpOutboxes
+                .get('glyph:connecting')
+                .packets.map((p) => p.collaborationMessage)
+        ).toEqual([backlogEnv, connectingEnv]);
+        session.disconnect();
+    });
 });

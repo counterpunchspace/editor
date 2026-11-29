@@ -12070,6 +12070,7 @@ describe('syncGlyphFromJson', () => {
             null
         );
 
+        const anchorId = bridge.readStoredDrawing('A', 'layer-1').anchors[0].id;
         const logItem = bridge.getCollaborationLog().at(-1);
 
         expect(logItem).toBeTruthy();
@@ -12083,7 +12084,7 @@ describe('syncGlyphFromJson', () => {
                     newValue: 712
                 }),
                 expect.objectContaining({
-                    path: 'glyphs.A:layers.layer-1:anchors.0.x',
+                    path: `glyphs.A:layers.layer-1:anchors.${anchorId}.x`,
                     objectType: 'anchor',
                     op: 'set',
                     oldValue: 300,
@@ -12559,13 +12560,15 @@ describe('syncGlyphFromJson', () => {
             null
         );
 
+        const anchorId = senderBridge.readStoredDrawing('A', 'layer-1')
+            .anchors[0].id;
         const changeEntries = senderBridge
             .getNewChangeLogEntries()
             .filter((entry) => entry.historyAction === 'change');
 
         expect(changeEntries.map((entry) => entry.path)).toEqual([
-            'glyphs.A:layers.layer-1:anchors.0.x',
-            'glyphs.A:layers.layer-1:anchors.0.y',
+            `glyphs.A:layers.layer-1:anchors.${anchorId}.x`,
+            `glyphs.A:layers.layer-1:anchors.${anchorId}.y`,
             'glyphs.B:layers.layer-2:width'
         ]);
 
@@ -12606,13 +12609,14 @@ describe('syncGlyphFromJson', () => {
             null
         );
 
+        const anchorId = bridge.readStoredDrawing('A', 'layer-1').anchors[0].id;
         const changeEntries = bridge
             .getNewChangeLogEntries()
             .filter((entry) => entry.historyAction === 'change');
 
         expect(changeEntries.map((entry) => entry.path)).toEqual([
             'glyphs.A:layers.layer-1:width',
-            'glyphs.A:layers.layer-1:anchors.0.x'
+            `glyphs.A:layers.layer-1:anchors.${anchorId}.x`
         ]);
     });
 

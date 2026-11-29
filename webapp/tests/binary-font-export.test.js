@@ -441,5 +441,39 @@ describe('binary font export', () => {
         expect(fullFontCompilation.sendMessage).toHaveBeenCalledWith({
             type: 'clearPreviewDrawingOverlay'
         });
+        expect(
+            fullFontCompilation.setCompileFeatureOverlay
+        ).toHaveBeenNthCalledWith(1, 'pos A B -20;');
+        expect(
+            fullFontCompilation.setCompileFeatureOverlay
+        ).toHaveBeenLastCalledWith('');
+    });
+
+    test('resets fullFontCompilation feature overlay in finally even when compileCached throws', async () => {
+        jest.doMock('../js/compile-filter-host', () => ({
+            prepareCompileFilters: jest.fn().mockResolvedValue({
+                drawingUpdates: [],
+                features: 'pos A B -20;'
+            })
+        }));
+        compileCachedMock.mockRejectedValueOnce(new Error('compile boom'));
+
+        const { fullFontCompilation } = require('../js/font-compilation');
+        const { exportBinaryFont } = require('../js/binary-font-export.ts');
+
+        const exportPromise = exportBinaryFont();
+        await flushAsyncWork();
+        finishPicker();
+        await exportPromise;
+
+        expect(
+            fullFontCompilation.setCompileFeatureOverlay
+        ).toHaveBeenNthCalledWith(1, 'pos A B -20;');
+        expect(
+            fullFontCompilation.setCompileFeatureOverlay
+        ).toHaveBeenLastCalledWith('');
+        expect(alertSpy).toHaveBeenCalledWith(
+            expect.stringContaining('compile boom')
+        );
     });
 });

@@ -513,3 +513,89 @@ test('load does not resurrect acknowledged rows and preserves concurrent appends
     ]);
     wal.close();
 });
+
+test('append deletes ride-along unpersisted row from IDB if acknowledged while write is in flight', async () => {
+    const idb = createIndexedDbMock();
+    global.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    await wal.load('asset-1');
+
+    const recA = sampleRecord('tx-a');
+    const recB = sampleRecord('tx-b');
+
+    // Fail all 3 attempts for recA so it stays in _unpersisted.
+    idb.control.failPuts = 3;
+    await expect(wal.append(recA)).rejects.toThrow();
+    expect(wal._unpersisted.has('asset-1:font-core:tx-a')).toBe(true);
+    expect(idb.records.has('asset-1:font-core:tx-a')).toBe(false);
+
+    // Intercept _putRowsWithRetry during append(recB) so recA is acknowledged
+    // while [recB, recA] are being written to IDB.
+    const realPut = wal._putRowsWithRetry.bind(wal);
+    let releasePut;
+    const putBlocked = new Promise((resolve) => {
+        releasePut = resolve;
+    });
+    jest.spyOn(wal, '_putRowsWithRetry').mockImplementationOnce(
+        async (rows) => {
+            await realPut(rows);
+            await putBlocked;
+        }
+    );
+
+    const appendB = wal.append(recB);
+    await new Promise((r) => setTimeout(r, 10));
+    await wal.acknowledge(recA);
+    releasePut();
+    await appendB;
+
+    expect(idb.records.has('asset-1:font-core:tx-a')).toBe(false);
+    expect(idb.records.has('asset-1:font-core:tx-b')).toBe(true);
+
+    const walReloaded = new CloudDurableWal();
+    const reloaded = await walReloaded.load('asset-1');
+    expect(reloaded.map((r) => r.clientTransactionId)).toEqual(['tx-b']);
+    wal.close();
+    walReloaded.close();
+});
+
+test('recover deletes unpersisted row from IDB if acknowledged mid-write and queues _pendingDeletes on delete failure', async () => {
+    const idb = createIndexedDbMock();
+    global.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    await wal.load('asset-1');
+
+    const recA = sampleRecord('tx-recover-a');
+    idb.control.failPuts = 3;
+    await expect(wal.append(recA)).rejects.toThrow();
+    expect(wal._unpersisted.has('asset-1:font-core:tx-recover-a')).toBe(true);
+
+    const realPut = wal._putRowsWithRetry.bind(wal);
+    let releasePut;
+    const putBlocked = new Promise((resolve) => {
+        releasePut = resolve;
+    });
+    jest.spyOn(wal, '_putRowsWithRetry').mockImplementationOnce(
+        async (rows) => {
+            await realPut(rows);
+            await putBlocked;
+        }
+    );
+
+    const recoverPromise = wal.recover();
+    await new Promise((r) => setTimeout(r, 10));
+    await wal.acknowledge(recA);
+    // Fail the post-ack cleanup delete so it must fall back to _pendingDeletes.
+    idb.control.failPuts = 2;
+    releasePut();
+    await expect(recoverPromise).resolves.toBe(true);
+
+    expect(wal._pendingDeletes.has('asset-1:font-core:tx-recover-a')).toBe(
+        true
+    );
+    // Subsequent recover flushes _pendingDeletes and removes the stranded row.
+    await expect(wal.recover()).resolves.toBe(true);
+    expect(wal._pendingDeletes.size).toBe(0);
+    expect(idb.records.has('asset-1:font-core:tx-recover-a')).toBe(false);
+    wal.close();
+});

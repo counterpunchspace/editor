@@ -5582,4 +5582,120 @@ describe('CloudPlugin Phase B hardening', () => {
             window.windowSync = prevSync;
         }
     });
+
+    test('_attachLiveSession ignores status callbacks from a disconnected or superseded session', async () => {
+        const plugin = new CloudPlugin();
+        const prevRole = window.windowRole;
+        const prevSync = window.windowSync;
+        const broadcasted = [];
+        window.windowRole = {
+            isMainWindow: () => true,
+            isLinkedWindow: () => false
+        };
+        window.windowSync = {
+            broadcastCloudConnectionStatus: (state) => broadcasted.push(state),
+            notifyCloudBootstrapPending: jest.fn(),
+            notifyCloudBootstrapReady: jest.fn()
+        };
+        const bridge = {
+            onLocalUpdate: jest.fn(),
+            offLocalUpdate: jest.fn(),
+            setReadOnly: jest.fn(),
+            onCommittedChange: jest.fn(),
+            offCommittedChange: jest.fn(),
+            onCoreHydrated: jest.fn(),
+            offCoreHydrated: jest.fn(),
+            onGlyphRevisionFeed: jest.fn(() => () => {}),
+            onRoomLayoutChange: jest.fn(() => () => {}),
+            getEstimatedLiveEncodedBytes: () => 0,
+            listLiveCatalogGlyphIds: () => [],
+            hasResidentGlyphDocument: () => true
+        };
+        const { CloudLiveSession } = require('../js/cloud-live-session');
+        const syncSpy = jest
+            .spyOn(CloudLiveSession.prototype, 'syncLiveDocumentIds')
+            .mockResolvedValue(undefined);
+        const genSpy = jest
+            .spyOn(CloudLiveSession.prototype, 'applyConfirmedGeneration')
+            .mockResolvedValue(undefined);
+        const upgradeSpy = jest
+            .spyOn(plugin, '_upgradeRoomLayoutOnOpen')
+            .mockResolvedValue(undefined);
+        try {
+            await plugin._attachLiveSession({
+                assetId: 'asset-stale',
+                token: 'tok',
+                roomUrl: 'wss://rooms.example/room/asset-stale',
+                bridge
+            });
+            const session = plugin._liveSession;
+            expect(session).toBeTruthy();
+            plugin._disconnectCurrent();
+            expect(plugin.getAssetConnectionStatus('asset-stale')).toBe(
+                'disconnected'
+            );
+            broadcasted.length = 0;
+
+            session._options.onConnectionStatus('connected', 'Degraded: late');
+            session._options.onPendingSyncCountChange(3);
+            session._options.onTransferActivityChange('sending');
+            session._options.onReadOnly();
+            session._options.onWriteAccessLost(2);
+
+            expect(plugin.getAssetConnectionStatus('asset-stale')).toBe(
+                'disconnected'
+            );
+            expect(broadcasted).toEqual([]);
+        } finally {
+            syncSpy.mockRestore();
+            genSpy.mockRestore();
+            upgradeSpy.mockRestore();
+            window.windowRole = prevRole;
+            window.windowSync = prevSync;
+        }
+    });
+
+    test('_scheduleOpenRetry ignores re-entrant online events while a retry is in flight', async () => {
+        jest.useFakeTimers();
+        const plugin = new CloudPlugin();
+        const deferreds = [];
+        const openSpy = jest
+            .spyOn(plugin, 'openAsset')
+            .mockImplementation(() => {
+                let resolve;
+                let reject;
+                const promise = new Promise((res, rej) => {
+                    resolve = res;
+                    reject = rej;
+                });
+                deferreds.push({ promise, resolve, reject });
+                return promise;
+            });
+        try {
+            plugin._scheduleOpenRetry('asset-retry');
+            // First scheduled retry fires after 1000ms.
+            jest.advanceTimersByTime(1000);
+            expect(openSpy).toHaveBeenCalledTimes(1);
+            expect(plugin._openRetryInFlight).toBe(true);
+
+            // Browser fires online while retry is in flight: must be ignored.
+            window.dispatchEvent(new Event('online'));
+            expect(openSpy).toHaveBeenCalledTimes(1);
+
+            // First retry fails with a network error -> schedules single next retry at 2000ms.
+            deferreds[0].reject(new TypeError('Failed to fetch'));
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(plugin._openRetryInFlight).toBe(false);
+
+            jest.advanceTimersByTime(2000);
+            expect(openSpy).toHaveBeenCalledTimes(2);
+            deferreds[1].resolve();
+            await Promise.resolve();
+        } finally {
+            plugin._cancelOpenRetry();
+            openSpy.mockRestore();
+            jest.useRealTimers();
+        }
+    });
 });

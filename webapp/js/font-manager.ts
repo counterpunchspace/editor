@@ -3500,6 +3500,8 @@ class FontManager {
             }
 
             console.log('[FontManager] handleNewFont: clearing caches');
+            fontCompilation.setCompileFeatureOverlay('');
+            fullFontCompilation.setCompileFeatureOverlay('');
             // A compile worker that has not finished initializing holds no cache.
             if (fontCompilation.worker && fontCompilation.isInitialized) {
                 try {
@@ -4948,9 +4950,74 @@ class FontManager {
                           features: ''
                       }
                     : await prepareCompileFilters(subsetForCompile ?? null);
-                const stagedCompileFilterOverlay =
+                if (!optionOverrides?.skip_features) {
+                    fontCompilation.setCompileFeatureOverlay(
+                        compileFilters.features || ''
+                    );
+                }
+
+                if (dataFreshnessModeAtRequest === 'authoritative-worker-yjs') {
+                    this.pendingFusedPreviewOverlay = null;
+                }
+                let fusedPreviewOverlay =
+                    dataFreshnessModeAtRequest === 'live-drag-worker-preview'
+                        ? this.pendingFusedPreviewOverlay
+                        : null;
+                if (fusedPreviewOverlay) {
+                    this.pendingFusedPreviewOverlay = null;
+                }
+
+                const hasFilterDrawingUpdates =
                     compileFilters.drawingUpdates.length > 0;
-                if (stagedCompileFilterOverlay) {
+                const stagedCompileFilterOverlay =
+                    hasFilterDrawingUpdates && !fusedPreviewOverlay;
+                if (hasFilterDrawingUpdates && fusedPreviewOverlay) {
+                    // Merge compile-filter drawing updates underneath the live
+                    // drag overlay so Rust's single PREVIEW_OVERLAY slot holds
+                    // both (live drag wins per glyphName/layerId) without a
+                    // separate apply/clear round-trip clobbering the drag.
+                    const mergedByKey = new Map<
+                        string,
+                        {
+                            glyphName: string;
+                            layerId: string;
+                            layerData: Babelfont.Layer;
+                        }
+                    >();
+                    for (const update of compileFilters.drawingUpdates) {
+                        mergedByKey.set(
+                            `${update.glyphName}\0${update.layerId}`,
+                            {
+                                glyphName: update.glyphName,
+                                layerId: update.layerId,
+                                layerData: update.layerData as Babelfont.Layer
+                            }
+                        );
+                    }
+                    for (const update of fusedPreviewOverlay.layerUpdates) {
+                        mergedByKey.set(
+                            `${update.glyphName}\0${update.layerId}`,
+                            update
+                        );
+                    }
+                    const mergedUpdates = Array.from(mergedByKey.values());
+                    fusedPreviewOverlay = {
+                        ...fusedPreviewOverlay,
+                        layerUpdates: mergedUpdates,
+                        changedGlyphs: Array.from(
+                            new Set([
+                                ...fusedPreviewOverlay.changedGlyphs,
+                                ...mergedUpdates.map((u) => u.glyphName)
+                            ])
+                        ),
+                        layerTargets: normalizeWorkerReplayTargets(
+                            mergedUpdates.map((u) => ({
+                                glyphName: u.glyphName,
+                                layerId: u.layerId
+                            }))
+                        )
+                    };
+                } else if (stagedCompileFilterOverlay) {
                     await this.sendWorkerPreviewDrawingOverlay(
                         compileFilters.drawingUpdates as Array<{
                             glyphName: string;
@@ -4962,22 +5029,6 @@ class FontManager {
                         ),
                         true
                     );
-                }
-                if (!optionOverrides?.skip_features) {
-                    fontCompilation.setCompileFeatureOverlay(
-                        compileFilters.features || ''
-                    );
-                }
-
-                if (dataFreshnessModeAtRequest === 'authoritative-worker-yjs') {
-                    this.pendingFusedPreviewOverlay = null;
-                }
-                const fusedPreviewOverlay =
-                    dataFreshnessModeAtRequest === 'live-drag-worker-preview'
-                        ? this.pendingFusedPreviewOverlay
-                        : null;
-                if (fusedPreviewOverlay) {
-                    this.pendingFusedPreviewOverlay = null;
                 }
 
                 try {
@@ -5554,9 +5605,9 @@ class FontManager {
      * on correct HarfBuzz positioning.
      * Returns a promise that resolves when the full compile is ready.
      */
-    async ensureFullEditingCompile(): Promise<void> {
-        if (this.lastCompilationMode === 'full') {
-            return; // Already have a full compile
+    async ensureFullEditingCompile(timeoutMs: number = 4000): Promise<void> {
+        if (this.lastCompilationMode === 'full' || !this.currentFont) {
+            return; // Already have a full compile, or no font is loaded
         }
         console.log(
             '[FontManager] Forcing full compile before axis/drawing change'
@@ -5570,18 +5621,52 @@ class FontManager {
             compileContext.changeSource,
             compileContext.editType
         );
-        this.currentFont?.requestRecompileWithoutDataChange({
+        this.currentFont.requestRecompileWithoutDataChange({
             compileContext
         });
-        window.autoCompileManager.checkAndSchedule();
-        // Wait for the compile to finish
-        await new Promise<void>((resolve) => {
-            const handler = () => {
+        const targetRevision = Number(this.currentFont.compileRequestVersion);
+        // Attach the listener before scheduling so a synchronous/microtask
+        // compile completion cannot be missed.
+        const waitForFullCompile = new Promise<void>((resolve) => {
+            let settled = false;
+            let timeoutId: number | null = null;
+
+            const finish = () => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                if (timeoutId !== null) {
+                    window.clearTimeout(timeoutId);
+                    timeoutId = null;
+                }
                 window.removeEventListener('editingFontCompiled', handler);
                 resolve();
             };
+
+            const handler = (event: Event) => {
+                const detail = (event as CustomEvent).detail;
+                const fontRevision = Number(detail?.fontRevisionKey);
+                if (
+                    detail?.compilationMode === 'full' &&
+                    (!Number.isFinite(targetRevision) ||
+                        (Number.isFinite(fontRevision) &&
+                            fontRevision >= targetRevision))
+                ) {
+                    finish();
+                }
+            };
+
             window.addEventListener('editingFontCompiled', handler);
+            timeoutId = window.setTimeout(() => {
+                console.warn(
+                    `[FontManager] Timed out waiting for full editing compile (target revision ${targetRevision})`
+                );
+                finish();
+            }, timeoutMs);
         });
+        window.autoCompileManager?.checkAndSchedule?.();
+        await waitForFullCompile;
     }
 
     /**
@@ -8675,11 +8760,13 @@ window.addEventListener('fontLoaded', async (event: Event) => {
         window.addEventListener('canvasInitialReady', canvasReadyListener);
 
         fontCompilation.setWorkerCacheDocumentReady(false);
+        fontCompilation.setCompileFeatureOverlay('');
         fontCompilation.lastStoredFontJson = null;
         fontCompilation.pendingStoreFontJsonPayload = null;
         fontCompilation.pendingStoreFontJsonPromise = null;
         fontCompilation.lastEditingSubsetKey = null;
         fullFontCompilation.setWorkerCacheDocumentReady(false);
+        fullFontCompilation.setCompileFeatureOverlay('');
         fullFontCompilation.lastStoredFontJson = null;
         fullFontCompilation.pendingStoreFontJsonPayload = null;
         fullFontCompilation.pendingStoreFontJsonPromise = null;

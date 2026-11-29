@@ -281,6 +281,7 @@ async function compileFullFont(): Promise<{
             timeTakenMs: compiled.time_taken
         };
     } finally {
+        fullFontCompilation.setCompileFeatureOverlay('');
         if (hasFilterDrawingUpdates) {
             await fullFontCompilation
                 .sendMessage({ type: 'clearPreviewDrawingOverlay' })

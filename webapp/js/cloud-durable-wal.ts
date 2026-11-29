@@ -658,6 +658,26 @@ export class CloudDurableWal {
         }, delay);
     }
 
+    private async _cleanupAckedWrittenKeys(
+        writtenKeys: string[]
+    ): Promise<void> {
+        const acked = writtenKeys.filter((key) => this._ackedKeys.has(key));
+        if (!acked.length) {
+            return;
+        }
+        try {
+            await this._deleteKeysWithRetry(acked);
+            for (const key of acked) {
+                this._pendingDeletes.delete(key);
+            }
+        } catch {
+            for (const key of acked) {
+                this._pendingDeletes.add(key);
+            }
+            this._scheduleRecovery();
+        }
+    }
+
     /**
      * Writes rows IndexedDB refused earlier (or a probe when none are left)
      * and returns the WAL to ready on success.
@@ -685,6 +705,9 @@ export class CloudDurableWal {
             this._scheduleRecovery();
             this._emitChange();
             return false;
+        }
+        if (writtenKeys.length) {
+            await this._cleanupAckedWrittenKeys(writtenKeys);
         }
         this._markPersisted(writtenKeys);
         this._emitChange();
@@ -715,30 +738,20 @@ export class CloudDurableWal {
             this._emitChange();
             throw new CloudWalPersistError(error);
         }
+        const writtenKeys = rowsToWrite.map((row) => row.key);
+        // Any row acknowledged while the IndexedDB write was in flight (this
+        // row or an earlier unpersisted row riding along) must be deleted from
+        // IndexedDB so it is never replayed after a reload.
+        await this._cleanupAckedWrittenKeys(writtenKeys);
         if (this._ackedKeys.has(stored.key)) {
-            // Acknowledged while the IndexedDB write was in flight: delete the
-            // just-written row so it is never replayed after a reload.
-            void this._ensureDb()
-                .then(
-                    (db) =>
-                        new Promise<void>((resolve) => {
-                            const tx = db.transaction(STORE, 'readwrite');
-                            tx.objectStore(STORE).delete(stored.key);
-                            tx.oncomplete = () => resolve();
-                            tx.onerror = () => resolve();
-                        })
-                )
-                .catch(() => {});
             this._markPersisted(
-                rowsToWrite
-                    .map((row) => row.key)
-                    .filter((key) => key !== stored.key)
+                writtenKeys.filter((key) => key !== stored.key)
             );
             return;
         }
         this._records.set(stored.key, stored);
         this._loadedAssetId = record.assetId;
-        this._markPersisted(rowsToWrite.map((row) => row.key));
+        this._markPersisted(writtenKeys);
         this._emitChange();
     }
 

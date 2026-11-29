@@ -1777,7 +1777,9 @@ export class CloudLiveSession {
      * its copies; the room takes the second one as a duplicate.
      */
     private _handSocketEditsToHttp(documentId: string): number {
-        const adapter = this._adapters.get(documentId);
+        const adapter =
+            this._adapters.get(documentId) ??
+            this._connectingAdapters.get(documentId);
         const outbox = this._httpOutboxes.get(documentId);
         if (!adapter || !outbox) {
             return 0;
@@ -2771,6 +2773,9 @@ export class CloudLiveSession {
                 }
             }
             await this.flushPendingHttpPublishes();
+            if (this._disconnected) {
+                return;
+            }
             const needsRebaseline = this.coreAdapter?.needsVisibleRebaseline;
             this._reportedConnected = true;
             this._readyOnce = true;
@@ -2792,6 +2797,9 @@ export class CloudLiveSession {
                     this.coreAdapter?.clearVisibleRebaselineNeeded?.();
                     this._clearNonCoreRebaselineFlags();
                 } catch (error) {
+                    if (this._disconnected) {
+                        return;
+                    }
                     console.warn(
                         'CloudLiveSession: visible reconnect rebaseline failed:',
                         error
@@ -2803,6 +2811,9 @@ export class CloudLiveSession {
                 }
             }
         } catch (error) {
+            if (this._disconnected) {
+                return;
+            }
             const detail =
                 error instanceof Error ? error.message : String(error);
             if (

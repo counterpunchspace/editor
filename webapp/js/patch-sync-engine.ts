@@ -745,10 +745,32 @@ function historyPathSegments(path: string): string[] {
         .filter((segment) => segment !== '');
 }
 
+const DRAWING_GEOMETRY_STORAGE_AREAS = new Set([
+    'nodePositionsById',
+    'shapeDataById',
+    'geometryTopology'
+]);
+
+const DRAWING_ALL_GEOMETRY_AREAS = new Set([
+    'shapes',
+    'nodePositionsById',
+    'shapeDataById',
+    'geometryTopology'
+]);
+
 /**
  * Two change paths touch the same data when one contains the other,
  * compared segment by segment: a glyph name is one segment even with dots,
  * so `adieresis` does not contain `adieresis.ss01`.
+ *
+ * Also detects cross-representation overlaps on the same `(glyph, drawing)`:
+ * - `geometryTopology` overlaps any geometry key (`shapes`, `nodePositionsById`,
+ *   `shapeDataById`, `geometryTopology`).
+ * - `shapes` overlaps `nodePositionsById` / `shapeDataById` (while keeping
+ *   same-representation disjoint paths like `nodePositionsById.<idA>` vs
+ *   `nodePositionsById.<idB>` or `shapes.0` vs `shapes.1` disjoint).
+ * - Under `anchors` / `guides`, a numeric index segment overlaps a string id
+ *   segment (while keeping two distinct ids or two distinct indices disjoint).
  */
 function historyPathsOverlap(left: string, right: string): boolean {
     if (left === right) {
@@ -760,12 +782,63 @@ function historyPathsOverlap(left: string, right: string): boolean {
         return false;
     }
     const shared = Math.min(leftSegments.length, rightSegments.length);
+    let prefixMatches = true;
     for (let index = 0; index < shared; index += 1) {
         if (leftSegments[index] !== rightSegments[index]) {
-            return false;
+            prefixMatches = false;
+            break;
         }
     }
-    return true;
+    if (prefixMatches) {
+        return true;
+    }
+
+    if (
+        leftSegments.length >= 5 &&
+        rightSegments.length >= 5 &&
+        leftSegments[0] === 'glyphs' &&
+        rightSegments[0] === 'glyphs' &&
+        leftSegments[1] === rightSegments[1] &&
+        leftSegments[2] === 'layers' &&
+        rightSegments[2] === 'layers' &&
+        leftSegments[3] === rightSegments[3]
+    ) {
+        const leftArea = leftSegments[4];
+        const rightArea = rightSegments[4];
+
+        if (
+            (leftArea === 'geometryTopology' &&
+                DRAWING_ALL_GEOMETRY_AREAS.has(rightArea)) ||
+            (rightArea === 'geometryTopology' &&
+                DRAWING_ALL_GEOMETRY_AREAS.has(leftArea))
+        ) {
+            return true;
+        }
+
+        if (
+            (leftArea === 'shapes' &&
+                DRAWING_GEOMETRY_STORAGE_AREAS.has(rightArea)) ||
+            (rightArea === 'shapes' &&
+                DRAWING_GEOMETRY_STORAGE_AREAS.has(leftArea))
+        ) {
+            return true;
+        }
+
+        if (
+            (leftArea === 'anchors' || leftArea === 'guides') &&
+            leftArea === rightArea &&
+            leftSegments.length >= 6 &&
+            rightSegments.length >= 6
+        ) {
+            const leftIsNumeric = /^\d+$/.test(leftSegments[5]);
+            const rightIsNumeric = /^\d+$/.test(rightSegments[5]);
+            if (leftIsNumeric !== rightIsNumeric) {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 const INDEXED_COLLABORATOR_COLLECTION_KEYS = new Set([
@@ -9585,12 +9658,11 @@ export class PatchSyncEngine {
             ];
         }
 
-        nextIds.forEach((id, nextIndex) => {
+        nextIds.forEach((id) => {
             const nextItem = nextById.get(id);
-            const previousIndex = previousIds.indexOf(id);
             operations.push(
                 ...this._buildGranularValueSyncOperations(
-                    [...path, previousIndex],
+                    [...path, id],
                     previousById.get(id),
                     nextItem,
                     metadata

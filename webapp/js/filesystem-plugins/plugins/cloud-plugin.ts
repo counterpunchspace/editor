@@ -4012,6 +4012,12 @@ export class CloudPlugin extends FilesystemPlugin {
                 : {}),
             connectedTimeoutMs: options.connectedTimeoutMs,
             onConnectionStatus: (status, detail) => {
+                if (
+                    this._liveSession !== session &&
+                    this._attachingSession !== session
+                ) {
+                    return;
+                }
                 console.log(
                     `[${options.assetId}] ${status}${detail ? ` (${detail})` : ''}`
                 );
@@ -4034,9 +4040,21 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             },
             onPendingSyncCountChange: (count) => {
+                if (
+                    this._liveSession !== session &&
+                    this._attachingSession !== session
+                ) {
+                    return;
+                }
                 this._updatePendingSyncCount(options.assetId, count);
             },
             onTransferActivityChange: (activity) => {
+                if (
+                    this._liveSession !== session &&
+                    this._attachingSession !== session
+                ) {
+                    return;
+                }
                 this._updateTransferActivity(options.assetId, activity);
             },
             refreshCredentials: async () => {
@@ -4051,9 +4069,21 @@ export class CloudPlugin extends FilesystemPlugin {
             // a socket per text glyph kept dozens of rooms awake per viewer.
             keepRequestedGlyphSockets: false,
             onReadOnly: () => {
+                if (
+                    this._liveSession !== session &&
+                    this._attachingSession !== session
+                ) {
+                    return;
+                }
                 this._noteSessionReadOnly(options.assetId);
             },
             onWriteAccessLost: (kept) => {
+                if (
+                    this._liveSession !== session &&
+                    this._attachingSession !== session
+                ) {
+                    return;
+                }
                 this._cacheAssetRole(options.assetId, 'viewer');
                 this.setAssetNotice(options.assetId, {
                     kind: WRITE_ACCESS_LOST_NOTICE,

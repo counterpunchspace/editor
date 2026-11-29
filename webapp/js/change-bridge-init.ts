@@ -3228,6 +3228,7 @@ export function runBridgeUndoRedo(
     }
     bridgeUndoRedoInFlight = true;
     return enqueueBridgeSync(async () => {
+        let activeUndoRedoContext: LocalUndoRedoVisualContext | null = null;
         try {
             await window.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
 
@@ -3333,6 +3334,7 @@ export function runBridgeUndoRedo(
                 previousWidth
             };
             const committedGenerationBefore = committedChangeRefreshGeneration;
+            activeUndoRedoContext = localUndoRedoContext;
             pendingLocalUndoRedoContext = localUndoRedoContext;
 
             const appliedChange =
@@ -3386,6 +3388,12 @@ export function runBridgeUndoRedo(
                 localUndoRedoContext
             });
         } finally {
+            if (
+                activeUndoRedoContext &&
+                pendingLocalUndoRedoContext === activeUndoRedoContext
+            ) {
+                pendingLocalUndoRedoContext = null;
+            }
             bridgeUndoRedoInFlight = false;
         }
     });
