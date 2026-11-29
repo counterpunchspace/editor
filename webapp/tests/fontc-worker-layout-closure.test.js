@@ -134,4 +134,78 @@ describe('fontc-worker layout closure retry predicates', () => {
             'dumpDrawingState received 3 targets; max 2'
         );
     });
+
+    test('failed previewOverlayAndCompile clears preview layer and kerning overlays', async () => {
+        const wasmMock = require('../wasm-dist/babelfont_fontc_web.js');
+        const originalPostMessage = global.self.postMessage;
+        const posted = [];
+        global.self.postMessage = jest.fn((msg) => posted.push(msg));
+
+        wasmMock.apply_preview_layer_overlay.mockClear();
+        wasmMock.clear_preview_layer_overlay.mockClear();
+        wasmMock.clear_preview_kerning_overlay.mockClear();
+        wasmMock.prime_preview_layout_closure_cache.mockReturnValue(2);
+        wasmMock.compile_preview_cached_font_from_last_layout_closure.mockImplementationOnce(
+            () => {
+                throw new Error(
+                    'BadGlyph { name: o, kind: Anchor(BadAnchor { name: "ogonek", kind: NoDefault }) }'
+                );
+            }
+        );
+
+        try {
+            await global.self.onmessage({
+                data: { type: 'init', id: 1 }
+            });
+            posted.length = 0;
+
+            await global.self.onmessage({
+                data: {
+                    type: 'previewOverlayAndCompile',
+                    id: 2,
+                    overlayLayers: {
+                        layerUpdates: [
+                            {
+                                glyphName: 'o',
+                                layerId: 'M1',
+                                layerData: { id: 'M1', width: 500 }
+                            }
+                        ],
+                        changedGlyphs: ['o'],
+                        layerTargets: [{ glyphName: 'o', layerId: 'M1' }]
+                    },
+                    compileRequest: {
+                        babelfontJson: '__incremental_drawing__',
+                        options: {},
+                        subsetGlyphs: ['o', 'a'],
+                        subsetKey: 'a\u001fo',
+                        layoutClosureKey: 'a\u001fo\u001e',
+                        fontRevisionKey: '133',
+                        _compileSource: 'keyboard-outline'
+                    }
+                }
+            });
+
+            expect(wasmMock.apply_preview_layer_overlay).toHaveBeenCalledTimes(
+                1
+            );
+            expect(wasmMock.clear_preview_layer_overlay).toHaveBeenCalledTimes(
+                1
+            );
+            expect(
+                wasmMock.clear_preview_kerning_overlay
+            ).toHaveBeenCalledTimes(1);
+            expect(posted).toEqual(
+                expect.arrayContaining([
+                    expect.objectContaining({
+                        type: 'error',
+                        id: 2,
+                        error: expect.stringContaining('NoDefault')
+                    })
+                ])
+            );
+        } finally {
+            global.self.postMessage = originalPostMessage;
+        }
+    });
 });

@@ -3708,6 +3708,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // entries (the engine describes one without entries of its own as its
     // whole document), so none is held back.
     bridge.setWorkerDocumentReplaceCallback((documentId, state) => {
+        // Keep JS-side fused preview staging in lockstep with Rust's
+        // replaceYdocDocuments rebuild, which clears PREVIEW_OVERLAY.
+        window.fontManager?.clearPendingFusedPreviewOverlay?.();
         // Read the document when the replace runs, not now: updates forwarded
         // in between must not be overwritten by this older snapshot.
         const readCurrent = () => bridge.encodeDocumentState(documentId);

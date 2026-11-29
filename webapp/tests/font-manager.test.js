@@ -6689,3 +6689,80 @@ describe('FontManager.buildWorkerSeedDocumentSet', () => {
         expect(fontManager.buildWorkerSeedDocumentSet()).toEqual(shards);
     });
 });
+
+describe('pendingFusedPreviewOverlay lifecycle', () => {
+    const staleOverlay = () => ({
+        layerUpdates: [
+            {
+                glyphName: 'o',
+                layerId: 'M1',
+                layerData: { id: 'M1', width: 500, anchors: [] }
+            }
+        ],
+        changedGlyphs: ['o'],
+        nonGlyphChangeHints: [],
+        layerTargets: [{ glyphName: 'o', layerId: 'M1' }],
+        invalidateLayoutClosure: false
+    });
+
+    afterEach(() => {
+        fontManager.clearPendingFusedPreviewOverlay();
+        jest.restoreAllMocks();
+    });
+
+    test('clearPendingFusedPreviewOverlay drops staged overlay without touching worker', () => {
+        fontManager.pendingFusedPreviewOverlay = staleOverlay();
+        fontManager.clearPendingFusedPreviewOverlay();
+        expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+    });
+
+    test('forwardWorkerYjsUpdate clears stale pendingFusedPreviewOverlay', async () => {
+        fontManager.pendingFusedPreviewOverlay = staleOverlay();
+        const sendSpy = jest
+            .spyOn(fontManager, 'sendWorkerYjsUpdate')
+            .mockResolvedValue(true);
+
+        await fontManager.forwardWorkerYjsUpdate(
+            new Uint8Array([1, 2, 3]),
+            [],
+            {
+                documentId: 'glyph:o'
+            }
+        );
+
+        expect(sendSpy).toHaveBeenCalled();
+        expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+    });
+
+    test('reseedWorkerFromBridge clears stale pendingFusedPreviewOverlay', async () => {
+        fontManager.pendingFusedPreviewOverlay = staleOverlay();
+        const recoverSpy = jest
+            .spyOn(fontManager, 'recoverWorkerCacheFromAuthoritativeState')
+            .mockResolvedValue(true);
+
+        await fontManager.reseedWorkerFromBridge('test-reseed');
+
+        expect(recoverSpy).toHaveBeenCalled();
+        expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+    });
+
+    test('stageRemoteCascadePreview clears stale pendingFusedPreviewOverlay before staging', async () => {
+        fontManager.pendingFusedPreviewOverlay = staleOverlay();
+        const prevInit = fontCompilation.isInitialized;
+        jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue({});
+        fontCompilation.isInitialized = true;
+        jest.spyOn(
+            fontManager,
+            'collectChangedDrawingUpdatesFromTargets'
+        ).mockReturnValue([]);
+
+        try {
+            await fontManager.stageRemoteCascadePreview([
+                { glyphName: 'adieresis.ss01', layerId: 'M1' }
+            ]);
+            expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+        } finally {
+            fontCompilation.isInitialized = prevInit;
+        }
+    });
+});

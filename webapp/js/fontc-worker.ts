@@ -1094,6 +1094,23 @@ self.onmessage = async (event) => {
                     )
                 );
             } catch (error: unknown) {
+                if (isFusedPreview) {
+                    // A failed fused preview already mutated PREVIEW_OVERLAY /
+                    // PREVIEW_KERNING_OVERLAY before compilation threw; drop
+                    // both so subsequent committed compileEditingCached calls
+                    // at the same FONT_CACHE_EPOCH never inherit the failed
+                    // overlay.
+                    try {
+                        clear_preview_layer_overlay();
+                    } catch {
+                        // Preserve the primary compile error.
+                    }
+                    try {
+                        clear_preview_kerning_overlay();
+                    } catch {
+                        // Preserve the primary compile error.
+                    }
+                }
                 timelineMark(
                     'font.worker.compileEditingCached.failed',
                     withProcess(

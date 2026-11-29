@@ -1744,13 +1744,24 @@ test.describe('cloud collaboration fuzz', () => {
                         ? (['category', 'production_name', 'exported'] as const)
                         : (['category', 'production_name'] as const)
                 );
+                // Non-builtin categories such as "Component" normalize to
+                // `{ Custom: "Component" }` on the model, so unwrap Custom
+                // before filtering to avoid picking a no-op repeat.
+                const currentCategory =
+                    typeof props.category === 'string'
+                        ? props.category
+                        : props.category &&
+                            typeof props.category === 'object' &&
+                            typeof props.category.Custom === 'string'
+                          ? props.category.Custom
+                          : null;
                 const value =
                     property === 'exported'
                         ? !props.exported
                         : property === 'category'
                           ? pick(
                                 ['Base', 'Ligature', 'Component'].filter(
-                                    (category) => category !== props.category
+                                    (category) => category !== currentCategory
                                 )
                             )
                           : props.production_name

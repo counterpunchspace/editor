@@ -4887,6 +4887,9 @@ class FontManager {
                     );
                 }
 
+                if (dataFreshnessModeAtRequest === 'authoritative-worker-yjs') {
+                    this.pendingFusedPreviewOverlay = null;
+                }
                 const fusedPreviewOverlay =
                     dataFreshnessModeAtRequest === 'live-drag-worker-preview'
                         ? this.pendingFusedPreviewOverlay
@@ -6511,6 +6514,7 @@ class FontManager {
      * after any incremental packets already queued.
      */
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
+        this.pendingFusedPreviewOverlay = null;
         const queuedReseed = this.workerYjsSendQueue
             .catch(() => undefined)
             .then(async () => {
@@ -6520,6 +6524,7 @@ class FontManager {
                 await fontCompilation
                     ?.awaitWorkerDocumentSync()
                     .catch(() => undefined);
+                this.pendingFusedPreviewOverlay = null;
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
                     quiet: true
                 });
@@ -6858,6 +6863,10 @@ class FontManager {
             documentId?: string;
         }
     ): Promise<boolean> {
+        // Keep JS-side fused preview staging in lockstep with Rust's
+        // apply_yjs_update, which clears PREVIEW_OVERLAY on every committed
+        // document mutation.
+        this.pendingFusedPreviewOverlay = null;
         const previousWorkerCacheUpdatePromise = this.workerCacheUpdatePromise;
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
             update,
@@ -8094,6 +8103,10 @@ class FontManager {
         if (!this.currentFont || !fontCompilation?.isInitialized) {
             return false;
         }
+        // A remote cascade preview uses applyPreviewDrawingOverlay directly
+        // and triggers a live-drag-worker-preview compile; never let it sweep
+        // up a stale local fused preview overlay.
+        this.pendingFusedPreviewOverlay = null;
         for (let attempt = 0; attempt < 5; attempt += 1) {
             const pending = this.workerCacheUpdatePromise;
             if (!pending) {
@@ -8179,6 +8192,15 @@ class FontManager {
             kerningUpdates: mergedKerningUpdates
         };
         return true;
+    }
+
+    /**
+     * Drop any staged JS-side fused preview overlay without touching the
+     * worker (used when authoritative document replaces/reseeds already clear
+     * Rust's PREVIEW_OVERLAY).
+     */
+    clearPendingFusedPreviewOverlay(): void {
+        this.pendingFusedPreviewOverlay = null;
     }
 
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {

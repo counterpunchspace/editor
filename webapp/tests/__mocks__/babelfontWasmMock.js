@@ -404,5 +404,17 @@ for (const exportName of [
 initBabelfontWasm.boolean_op_paths = jest.fn(() => '[]');
 initBabelfontWasm.save_font_as_glyphs = jest.fn(() => 'glyphs = ();\n');
 initBabelfontWasm.adopt_preview_layout_closure_from_last = jest.fn(() => false);
+initBabelfontWasm.apply_preview_layer_overlay = jest.fn(() =>
+    JSON.stringify({ changedGlyphs: [], changedLayerIds: [] })
+);
+initBabelfontWasm.clear_preview_layer_overlay = jest.fn();
+initBabelfontWasm.clear_preview_kerning_overlay = jest.fn();
+initBabelfontWasm.set_preview_kerning_overlay = jest.fn(() =>
+    JSON.stringify({ count: 0 })
+);
+initBabelfontWasm.set_compile_feature_overlay = jest.fn();
+initBabelfontWasm.prime_preview_layout_closure_cache = jest.fn(() => 0);
+initBabelfontWasm.compile_preview_cached_font_from_last_layout_closure =
+    jest.fn(() => new Uint8Array([0, 1, 0, 0]));
 
 module.exports = initBabelfontWasm;
