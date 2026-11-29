@@ -2475,6 +2475,10 @@ class FontManager {
         this.clearEditingCompileContext();
         this.lastCompilationMode = 'full';
         this.lastFullCompiledDataVersion = -1;
+        this.lastAppliedLivePreviewRevision = -1;
+        this.lastAppliedEditingRevision = -1;
+        this.pendingFusedPreviewOverlay = null;
+        this._stagedLinkedPreview = null;
         this.pendingDebugEditingFontSaveAfterDrag = false;
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.pendingCommittedKeyboardDriftCheckAfterDrag = false;
@@ -3154,16 +3158,6 @@ class FontManager {
         this.currentFontId = newid;
         window.currentFontModel = newFont.fontModel;
 
-        this.editingFont = null;
-        this.glyphOrderCache = null; // Clear cache for new font
-        this.closureCache = null;
-        this.editingSubsetSnapshotGlyphs = [];
-        this.editingSubsetSnapshotKey = '';
-        this.stickyTypingSubsetGlyphs.clear();
-        this.coveredSparseHydrationKey = null;
-        this.coveredSparseHydrationState = null;
-        this.localSparseHydrator = null;
-
         // Reset initialFontLoaded flag in glyphCanvas when new font is loaded
         if (window.glyphCanvas) {
             window.glyphCanvas.initialFontLoaded = false;
@@ -3209,15 +3203,6 @@ class FontManager {
         this.openedFonts.set(newid, newFont);
         this.currentFontId = newid;
         window.currentFontModel = newFont.fontModel;
-        this.editingFont = null;
-        this.glyphOrderCache = null;
-        this.closureCache = null;
-        this.editingSubsetSnapshotGlyphs = [];
-        this.editingSubsetSnapshotKey = '';
-        this.stickyTypingSubsetGlyphs.clear();
-        this.coveredSparseHydrationKey = null;
-        this.coveredSparseHydrationState = null;
-        this.localSparseHydrator = null;
         this.pendingBabelfontJsonSyncAfterDrag = true;
         if (window.glyphCanvas) {
             window.glyphCanvas.initialFontLoaded = false;
@@ -3281,15 +3266,6 @@ class FontManager {
         this.localSparseHydrator = bootstrap.isSparse
             ? new LocalSparseHydrator(bootstrap)
             : null;
-
-        this.editingFont = null;
-        this.glyphOrderCache = null;
-        this.closureCache = null;
-        this.editingSubsetSnapshotGlyphs = [];
-        this.editingSubsetSnapshotKey = '';
-        this.stickyTypingSubsetGlyphs.clear();
-        this.coveredSparseHydrationKey = null;
-        this.coveredSparseHydrationState = null;
 
         if (window.glyphCanvas) {
             window.glyphCanvas.initialFontLoaded = false;

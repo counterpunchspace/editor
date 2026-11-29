@@ -7616,19 +7616,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     );
                                 }
 
-                                if !glyph_renames.is_empty()
-                                    && !rename_glyph_json_entries(
-                                        canonical,
-                                        glyph_index,
-                                        &glyph_renames,
-                                        &renamed_glyph_snapshots,
-                                    )
-                                {
-                                    return Err(JsValue::from_str(
-                                    "apply_yjs_update: glyph rename could not update canonical cache",
-                                ));
-                                }
-
                                 for (target, layer_json) in &changed_layer_snapshots {
                                     replace_layer_json_entry(
                                         canonical,
@@ -7753,10 +7740,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     })
                                 }
                             };
-                            if invalidate_layout_closure
-                                || !glyph_renames.is_empty()
-                                || subset_lacks_layer_station
-                            {
+                            if invalidate_layout_closure || subset_lacks_layer_station {
                                 clear_active_subset_caches_for_closure_invalidation();
                             } else {
                                 let mut subset_lock = SUBSET_JSON_CACHE.lock().unwrap();
@@ -7906,17 +7890,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
 
                             if let Some(ref mut font_cache_arc) = *FONT_CACHE.lock().unwrap() {
                                 let font_cache = Arc::make_mut(font_cache_arc);
-                                if !glyph_renames.is_empty()
-                                    && !rename_glyphs_in_font_cache(
-                                        font_cache,
-                                        &glyph_renames,
-                                        &renamed_glyph_snapshots,
-                                    )?
-                                {
-                                    return Err(JsValue::from_str(
-                            "apply_yjs_update: glyph rename could not update native font cache",
-                        ));
-                                }
                                 if refresh_masters {
                                     replace_masters_in_font_cache(
                                         font_cache,
@@ -7983,8 +7956,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                 || refresh_axes
                                 || subset_cache_refresh.is_some()
                                 || filtered_cache_directly_touched
-                                || invalidate_layout_closure
-                                || !glyph_renames.is_empty();
+                                || invalidate_layout_closure;
 
                             if let Some((subset_key, subset_epoch, subset_glyphs)) =
                                 subset_cache_refresh.as_ref()
@@ -8052,7 +8024,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
 
                             if filtered_cache_source_changed
                                 && !invalidate_layout_closure
-                                && glyph_renames.is_empty()
                                 && !refresh_feature_caches
                                 && !refresh_masters
                                 && !refresh_axes
@@ -8074,10 +8045,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     *FILTERED_FONT_CACHE.lock().unwrap() = None;
                                     FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
                                 }
-                            } else if filtered_cache_source_changed
-                                && !invalidate_layout_closure
-                                && glyph_renames.is_empty()
-                            {
+                            } else if filtered_cache_source_changed && !invalidate_layout_closure {
                                 *FILTERED_FONT_CACHE.lock().unwrap() = None;
                                 FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
                             }
@@ -8088,10 +8056,8 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             if refresh_axes {
                                 glyph_outlines::clear_outline_cache();
                             } else {
-                                for glyph_name in changed_glyphs
-                                    .iter()
-                                    .chain(layer_target_glyphs.iter())
-                                    .chain(renamed_glyph_names.iter())
+                                for glyph_name in
+                                    changed_glyphs.iter().chain(layer_target_glyphs.iter())
                                 {
                                     glyph_outlines::clear_outline_cache_for_glyph(glyph_name);
                                 }

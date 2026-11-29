@@ -691,15 +691,14 @@ export async function captureCloudSaveSeedState(
         preferredBridge && liveBridge === preferredBridge
             ? preferredBridge
             : liveBridge || (await waitForCloudSaveBridge());
-    assertCloudBridgeStateCanBeSaved(bridge);
     const snapshot = getCloudFontJsonFromBridge(bridge);
     if (!snapshot) {
         throw new Error('No active font data to save to cloud');
     }
+    validateCloudExportForFontOpen(snapshot, 'save');
     const fontJson = canonicalizeCloudExportFontJson(
         cloneCloudFontJson(snapshot)
     );
-    validateCloudExportForFontOpen(fontJson, 'save');
     const shards = cloneEncodedShards(
         bridge.encodeDocumentSetForSeed?.() ??
             bridge.encodeDocumentSet?.() ??
@@ -739,47 +738,6 @@ export async function waitForCloudSaveReady(): Promise<PatchSyncEngine> {
     const bridge = await waitForCloudSaveBridge();
     assertCloudBridgeStateCanBeSaved(bridge);
     return bridge;
-}
-
-/**
- * Wait for the initial synced document to contain font data.
- * Some cloud rooms connect before their persisted snapshot has been applied.
- */
-export async function waitForCloudFontJson(
-    bridge: Pick<PatchSyncEngine, 'getFontJsonSnapshot' | 'yDoc'>,
-    timeoutMs = 8000
-): Promise<Record<string, unknown> | null> {
-    const immediateFontJson = getCloudFontJsonFromBridge(bridge);
-    if (immediateFontJson) {
-        return immediateFontJson;
-    }
-
-    return await new Promise((resolve) => {
-        let settled = false;
-
-        const finish = (fontJson: Record<string, unknown> | null) => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            window.clearTimeout(timeoutId);
-            bridge.yDoc.off('update', onUpdate);
-            resolve(fontJson);
-        };
-
-        const onUpdate = () => {
-            const nextFontJson = getCloudFontJsonFromBridge(bridge);
-            if (nextFontJson) {
-                finish(nextFontJson);
-            }
-        };
-
-        const timeoutId = window.setTimeout(() => {
-            finish(getCloudFontJsonFromBridge(bridge));
-        }, timeoutMs);
-
-        bridge.yDoc.on('update', onUpdate);
-    });
 }
 
 export interface CloudAsset {

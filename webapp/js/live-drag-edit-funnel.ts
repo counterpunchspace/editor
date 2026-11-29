@@ -266,6 +266,8 @@ export class LiveDragEditFunnel {
     }
 
     private clearOrphanedPreviewOverlay(request: LiveDragEditRequest): void {
+        // 'outline' is intentionally excluded: outline drag settlement owns its
+        // own preview lifecycle and clears the overlay in lockstep on commit/reseed.
         if (request.kind !== 'sidebearing' && request.kind !== 'anchor') {
             return;
         }

@@ -1566,6 +1566,16 @@ export class FontCompilation {
         }
     }
 
+    /** Clear JS-side tracking of worker documents and any queued shard replaces. */
+    resetWorkerDocumentTracking(): void {
+        this.workerCacheDocumentReady = false;
+        this.workerDocumentsSeeded = false;
+        this.workerLoadedDocumentIds = new Set();
+        this.lastStoredFontJson = null;
+        this.pendingWorkerDocumentReplaces.clear();
+        this.pendingWorkerDocumentReaders.clear();
+    }
+
     handleWorkerError(e: ErrorEvent) {
         console.error('[FontCompilation]', 'Worker error:', e);
         if (window.term) {
@@ -1574,9 +1584,7 @@ export class FontCompilation {
         const workerError = new Error(
             `Font compilation worker error: ${e.message || 'unknown error'}`
         );
-        this.workerCacheDocumentReady = false;
-        this.workerDocumentsSeeded = false;
-        this.workerLoadedDocumentIds = new Set();
+        this.resetWorkerDocumentTracking();
         this.inFlightDocumentMutationCount = 0;
         this.documentMutationPoisoned = true;
         this.pendingStoreFontJsonPromise = null;
@@ -1726,6 +1734,12 @@ export class FontCompilation {
             // tracked document sync instead of racing stale JS readiness.
             this.inFlightDocumentMutationCount += 1;
             this.workerCacheDocumentReady = false;
+            if (messageType === 'seedYdoc') {
+                // A full seed replaces the worker's document set; discard any
+                // older queued shard replaces so they cannot flush on top of it.
+                this.pendingWorkerDocumentReplaces.clear();
+                this.pendingWorkerDocumentReaders.clear();
+            }
         }
 
         const spanId = timelineSpanStart(
@@ -1734,6 +1748,7 @@ export class FontCompilation {
             traceContext
         );
 
+        let postMessageThrew = false;
         const requestPromise = new Promise((resolve, reject) => {
             const id = requestId;
 
@@ -1780,11 +1795,8 @@ export class FontCompilation {
                         this.workerCacheDocumentReady = true;
                     }
                 } else if (messageType === 'clearCache') {
-                    this.workerCacheDocumentReady = false;
-                    this.workerDocumentsSeeded = false;
-                    this.workerLoadedDocumentIds = new Set();
+                    this.resetWorkerDocumentTracking();
                     this.documentMutationPoisoned = false;
-                    this.lastStoredFontJson = null;
                 }
                 resolve(value);
             };
@@ -1879,15 +1891,8 @@ export class FontCompilation {
                     this.worker!.postMessage(message);
                 }
             } catch (error) {
+                postMessageThrew = true;
                 this.pendingCompilations.delete(id);
-                if (isDocumentMutation) {
-                    this.inFlightDocumentMutationCount = Math.max(
-                        0,
-                        this.inFlightDocumentMutationCount - 1
-                    );
-                    this.documentMutationPoisoned = true;
-                    this.workerCacheDocumentReady = false;
-                }
                 timelineMark(
                     `fontCompilation.workerMessage.${messageType}.failed`,
                     {
@@ -1897,7 +1902,7 @@ export class FontCompilation {
                     }
                 );
                 timelineSpanEnd(spanId);
-                reject(error);
+                wrappedReject(error);
             }
         });
 
@@ -1905,7 +1910,7 @@ export class FontCompilation {
             this.trackWorkerDocumentSync(requestPromise);
         }
 
-        if (messageType === 'storeFontJson') {
+        if (messageType === 'storeFontJson' && !postMessageThrew) {
             const payload =
                 typeof data.babelfontJson === 'string'
                     ? data.babelfontJson
@@ -2686,6 +2691,10 @@ async function requestWorkerFontOpen<T>(
 
         worker.addEventListener('message', handleMessage);
         worker.addEventListener('error', handleError);
+
+        // openFont / openFontSparse call clear_font_cache() in Rust, so drop
+        // JS-side worker document readiness and queued shard replaces up front.
+        fontCompilation.resetWorkerDocumentTracking();
 
         try {
             const transferList: Transferable[] = [];

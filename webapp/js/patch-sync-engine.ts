@@ -950,12 +950,13 @@ function collaboratorTouchPathForEntry(entry: {
 }
 
 /**
- * Expand a collaborator change entry into all paths that guard local undo:
- * in addition to `collaboratorTouchPathForEntry`, a rename (`glyphs.<old>:name`
- * or `glyphRenames`) guards the glyph root under both its old and new names so
- * pre-rename local edits cannot bypass the overlap check.
+ * Expand a change entry into all paths that guard undo/redo against later
+ * conflicting edits: in addition to `collaboratorTouchPathForEntry` (which
+ * widens indexed-array add/remove to the parent collection), a rename
+ * (`glyphs.<old>:name` or `glyphRenames`) guards the glyph root under both
+ * its old and new names so pre-rename edits cannot bypass the overlap check.
  */
-function collaboratorTouchPathsForEntry(entry: {
+function conflictTouchPathsForEntry(entry: {
     op?: string;
     path?: string;
     glyphRenames?: GlyphRename[];
@@ -4232,9 +4233,7 @@ export class PatchSyncEngine {
                         }
                     }
                 } else if (glyphName) {
-                    this._patchGlyphFromYDoc(glyphName, {
-                        ignoreExisting: true
-                    });
+                    this._patchGlyphFromYDoc(glyphName);
                     repairedGlyphName = glyphName;
                 }
             }
@@ -4408,7 +4407,7 @@ export class PatchSyncEngine {
         if (described?.length) {
             // Guard exactly what changed (glyph, core, or layout rooms).
             this._noteCollaboratorTouches(
-                described.flatMap(collaboratorTouchPathsForEntry)
+                described.flatMap(conflictTouchPathsForEntry)
             );
         } else if (touchedGlyphName) {
             // Whole-glyph fallback only when the change could not be described.
@@ -4710,7 +4709,7 @@ export class PatchSyncEngine {
         if (!name || name === glyphId) {
             return;
         }
-        this._patchGlyphFromYDoc(name, { ignoreExisting: true });
+        this._patchGlyphFromYDoc(name);
     }
 
     /** Glyph name from the core catalog, also for glyphs that are not resident. */
@@ -6970,9 +6969,7 @@ export class PatchSyncEngine {
                 hydratedNames,
                 () => {
                     for (const { glyphName } of items) {
-                        this._patchGlyphFromYDoc(glyphName, {
-                            ignoreExisting: true
-                        });
+                        this._patchGlyphFromYDoc(glyphName);
                     }
                 },
                 { silent: true }
@@ -9245,12 +9242,10 @@ export class PatchSyncEngine {
 
         const wasInTransaction = this._txDepth > 0;
         const commitResult = this._queueOrCommitOperations(operations, label);
-        // Only reload drawings that this packet actually wrote into Yjs.
-        // workerReplayTargets are intentionally wider (invalidate-only
-        // dependents for compile/cache). Reloading those from Yjs would
-        // clobber live-already-recomposed model state with stale document
-        // data when those dependents were not part of the mutation set.
-        if (!wasInTransaction && operations.length) {
+        // When the commit was reduced away or refused, read the written
+        // drawings back from Yjs so the model matches the documents. Successful
+        // commits already read back inside `_commitOperationsInner`.
+        if (!wasInTransaction && !commitResult && operations.length) {
             const writtenDrawingTargets = normalizeWorkerReplayTargets(
                 operations.map((operation) => {
                     const applyPath = operation.applyPath ?? operation.path;
@@ -9261,9 +9256,6 @@ export class PatchSyncEngine {
                 })
             );
             if (writtenDrawingTargets.length) {
-                // A commit that wrote nothing (reduced away, or refused)
-                // puts the model back to the documents: reported. One that
-                // wrote reads back its own write: silent.
                 this._withGlyphModelRebuild(
                     'null-commit-read-back',
                     writtenDrawingTargets.map((target) => target.glyphName),
@@ -9271,7 +9263,7 @@ export class PatchSyncEngine {
                         this._syncPatchedDrawingTargetsFromYDoc(
                             writtenDrawingTargets
                         ),
-                    { silent: Boolean(commitResult), runBeforeListeners: false }
+                    { silent: false, runBeforeListeners: false }
                 );
             }
         }
@@ -11163,7 +11155,7 @@ export class PatchSyncEngine {
                 );
             }
             if (!describedEntries.length && !wholeDocumentMessages.length) {
-                if (this._isRemoteUpdateNoopOnAnyDoc(update)) {
+                if (this._isRemoteUpdateNoopOnAnyDoc(update, documentId)) {
                     return false;
                 }
                 throw new MetadataFreeRemoteUpdateError();
@@ -11276,9 +11268,7 @@ export class PatchSyncEngine {
             this._renameWholeDocumentGlyphEntries(wholeDocumentGlyphEntries);
             if (options?.fromCollaborator) {
                 this._noteCollaboratorTouches(
-                    effectiveRemoteEntries.flatMap(
-                        collaboratorTouchPathsForEntry
-                    )
+                    effectiveRemoteEntries.flatMap(conflictTouchPathsForEntry)
                 );
             }
             if (effectiveRemoteEntries.length) {
@@ -11610,10 +11600,21 @@ export class PatchSyncEngine {
         }
     }
 
-    private _isRemoteUpdateNoopOnAnyDoc(update: Uint8Array): boolean {
+    private _isRemoteUpdateNoopOnAnyDoc(
+        update: Uint8Array,
+        documentId?: string
+    ): boolean {
+        if (documentId) {
+            const targetDoc = this._docForId(documentId);
+            if (targetDoc && this._isRemoteUpdateNoop(update, targetDoc)) {
+                return true;
+            }
+        }
         const docs: Y.Doc[] = [
             this.yDoc,
             this.depsDoc,
+            ...this._layoutDocs.values(),
+            ...this._retiredLayoutDocs.values(),
             ...this._glyphDocs.values()
         ];
         if (docs.some((doc) => this._isRemoteUpdateNoop(update, doc))) {
@@ -12307,21 +12308,15 @@ export class PatchSyncEngine {
         return glyphSnapshot;
     }
 
-    private _patchGlyphFromYDoc(
-        glyphName: string,
-        options?: { ignoreExisting?: boolean }
-    ): boolean {
-        const patched = this._patchGlyphFromYDocInner(glyphName, options);
+    private _patchGlyphFromYDoc(glyphName: string): boolean {
+        const patched = this._patchGlyphFromYDocInner(glyphName);
         if (patched) {
             this._noteGlyphModelRebuilt([glyphName]);
         }
         return patched;
     }
 
-    private _patchGlyphFromYDocInner(
-        glyphName: string,
-        options?: { ignoreExisting?: boolean }
-    ): boolean {
+    private _patchGlyphFromYDocInner(glyphName: string): boolean {
         if (!this._fontJson) {
             return false;
         }
@@ -15228,16 +15223,19 @@ export class PatchSyncEngine {
     ): WorkerReplayTarget[] {
         const { resettleDerivedDrawings } = prepared;
         this._replayHistoryEntries(prepared, direction, committed);
+        // Recompose stale automatic origin drawings first so dependent
+        // composites and metrics-key followers settle against the updated
+        // origin outline/width rather than the pre-recompose snapshot.
+        const recomposed =
+            this._recomposeStaleAutomaticDrawingsAfterReplay(item);
         const settled = resettleDerivedDrawings
             ? this._resettleDerivedDrawingsAfterOriginReplay(item)
             : this._reflowDependentsAfterReplay(item);
-        const recomposed =
-            this._recomposeStaleAutomaticDrawingsAfterReplay(item);
         const metricsRecomputed = this._recomputeMetricsKeysAfterReplay(item);
         return recomposed.length || metricsRecomputed.length
             ? normalizeWorkerReplayTargets([
-                  ...settled,
                   ...recomposed,
+                  ...settled,
                   ...metricsRecomputed
               ])
             : settled;
@@ -16095,7 +16093,13 @@ export class PatchSyncEngine {
         >;
         const delta: Record<string, unknown> = { id: drawingId };
         let hasChanges = false;
+        const isSkippedKey = (key: string) =>
+            (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
+            YMAP_INFRASTRUCTURE_KEYS.has(key);
         for (const [key, value] of Object.entries(drawingJson)) {
+            if (isSkippedKey(key)) {
+                continue;
+            }
             if (JSON.stringify(value) === JSON.stringify(yDrawingJson?.[key])) {
                 continue;
             }
@@ -16103,7 +16107,7 @@ export class PatchSyncEngine {
             hasChanges = true;
         }
         for (const key of Object.keys(yDrawingJson || {})) {
-            if (key === 'id' || key in drawingJson) {
+            if (key === 'id' || isSkippedKey(key) || key in drawingJson) {
                 continue;
             }
             if (key === 'shapes' || key === 'anchors' || key === 'guides') {
@@ -16458,9 +16462,9 @@ export class PatchSyncEngine {
             if (!isLater) {
                 continue;
             }
-            const otherPaths = other.entries
-                .map((entry) => String(entry.path || ''))
-                .filter(Boolean);
+            const otherPaths = other.entries.flatMap(
+                conflictTouchPathsForEntry
+            );
             if (
                 otherPaths.some((otherPath) =>
                     paths.some((path) => historyPathsOverlap(path, otherPath))
@@ -17787,6 +17791,9 @@ export class PatchSyncEngine {
         // Apply each delta key to the Y.Map.
         for (const [key, value] of Object.entries(workingRecord)) {
             if (value === null || value === undefined) {
+                if (YMAP_INFRASTRUCTURE_KEYS.has(key)) {
+                    continue;
+                }
                 if (key === 'shapes') {
                     writeDrawingGeometry(drawingMap, [], toYType);
                     continue;
@@ -17805,13 +17812,7 @@ export class PatchSyncEngine {
                     writeDrawingFormatSpecific(drawingMap, null);
                     continue;
                 }
-                if (INDEXED_MAP_KEYS[key]) {
-                    const mapping = INDEXED_MAP_KEYS[key]!;
-                    drawingMap.delete(mapping.byId);
-                    drawingMap.delete(mapping.order);
-                } else {
-                    drawingMap.delete(key);
-                }
+                drawingMap.delete(key);
             } else {
                 // Anchors/guides are stored as indexed maps. Shapes use
                 // atomic topology plus packed node positions.

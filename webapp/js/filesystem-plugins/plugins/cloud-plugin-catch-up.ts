@@ -332,10 +332,7 @@ export const cloudPluginCatchUpMethods = {
                 }
                 if (this._glyphCatchUpInFlight.has(target.documentId)) {
                     this._glyphCatchUpAgain.add(target.documentId);
-                    window.patchSyncEngine?.noteGlyphCatchUpPending?.(
-                        target.documentId,
-                        true
-                    );
+                    bridge.noteGlyphCatchUpPending?.(target.documentId, true);
                     return skip(target, 'in flight, again after');
                 }
                 if (
@@ -372,10 +369,7 @@ export const cloudPluginCatchUpMethods = {
         }
         for (const target of targets) {
             this._glyphCatchUpInFlight.add(target.documentId);
-            window.patchSyncEngine?.noteGlyphCatchUpInFlight?.(
-                target.documentId,
-                true
-            );
+            bridge.noteGlyphCatchUpInFlight?.(target.documentId, true);
         }
         // Documents brought to the room's tail: they hold the expected
         // write even when a concurrent writer's stamp won.
@@ -434,12 +428,12 @@ export const cloudPluginCatchUpMethods = {
                         );
                         for (const entry of stopped) {
                             this._glyphCatchUpInFlight.delete(entry.documentId);
-                            window.patchSyncEngine?.noteGlyphCatchUpInFlight?.(
+                            bridge.noteGlyphCatchUpInFlight?.(
                                 entry.documentId,
                                 false
                             );
                             this._glyphCatchUpAgain.delete(entry.documentId);
-                            window.patchSyncEngine?.noteGlyphCatchUpPending?.(
+                            bridge.noteGlyphCatchUpPending?.(
                                 entry.documentId,
                                 false
                             );
@@ -501,10 +495,7 @@ export const cloudPluginCatchUpMethods = {
         // revision stamps) while the rest of the batch settles.
         for (const target of targets) {
             this._glyphCatchUpInFlight.delete(target.documentId);
-            window.patchSyncEngine?.noteGlyphCatchUpInFlight?.(
-                target.documentId,
-                false
-            );
+            bridge.noteGlyphCatchUpInFlight?.(target.documentId, false);
         }
         for (const target of targets) {
             try {
@@ -699,10 +690,7 @@ export const cloudPluginCatchUpMethods = {
                 continue;
             }
             this._glyphCatchUpAgain.delete(documentId);
-            window.patchSyncEngine?.noteGlyphCatchUpPending?.(
-                documentId,
-                false
-            );
+            bridge.noteGlyphCatchUpPending?.(documentId, false);
             const glyphId = glyphIdFromDocumentId(documentId) ?? '';
             if (glyphId && !retryIds.includes(glyphId)) {
                 retryIds.push(glyphId);
@@ -720,10 +708,11 @@ export const cloudPluginCatchUpMethods = {
     },
 
     _scheduleGlyphCatchUpRetry(glyphIds: string[]): void {
+        const bridge = this._activeAssetSizeBridge ?? window.patchSyncEngine;
         for (const glyphId of glyphIds) {
             if (glyphId) {
                 this._glyphCatchUpRetryIds.add(glyphId);
-                window.patchSyncEngine?.noteGlyphCatchUpPending?.(
+                bridge?.noteGlyphCatchUpPending?.(
                     glyphDocumentId(glyphId),
                     true
                 );
@@ -736,13 +725,12 @@ export const cloudPluginCatchUpMethods = {
             this._glyphCatchUpRetryTimer = null;
             const ids = [...this._glyphCatchUpRetryIds];
             this._glyphCatchUpRetryIds.clear();
+            const activeBridge =
+                this._activeAssetSizeBridge ?? window.patchSyncEngine;
             for (const glyphId of ids) {
                 const documentId = glyphDocumentId(glyphId);
                 if (!this._glyphCatchUpAgain.has(documentId)) {
-                    window.patchSyncEngine?.noteGlyphCatchUpPending?.(
-                        documentId,
-                        false
-                    );
+                    activeBridge?.noteGlyphCatchUpPending?.(documentId, false);
                 }
             }
             if (!this._liveSession || !ids.length) {

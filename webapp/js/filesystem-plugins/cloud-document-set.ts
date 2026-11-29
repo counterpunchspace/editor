@@ -252,6 +252,9 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     });
     const previousWorkingIds = residency.keepExtraIds;
     const previewOnly = residency.previewOnly;
+    const previewAllowedIds = previewOnly
+        ? new Set([...requiredIds, ...previousWorkingIds])
+        : null;
     const planFromLiveEdges = () => {
         if (session.isCurrent?.() === false) {
             throw new Error('Sparse hydration session changed');
@@ -306,10 +309,8 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
         pass <= Math.max(liveCatalogIds.length, catalogIds.length, 1);
         pass++
     ) {
-        const missing = previewOnly
-            ? plan.missingIds.filter((id) =>
-                  new Set([...requiredIds, ...previousWorkingIds]).has(id)
-              )
+        const missing = previewAllowedIds
+            ? plan.missingIds.filter((id) => previewAllowedIds.has(id))
             : plan.missingIds;
         if (!missing.length) {
             break;

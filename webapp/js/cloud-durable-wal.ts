@@ -581,14 +581,20 @@ export class CloudDurableWal {
             return records;
         } catch (error) {
             this._health = 'unavailable';
-            this._db = null;
-            this._openPromise = null;
+            this._resetDb();
             throw error;
         }
     }
 
     private _resetDb(): void {
-        this._db = null;
+        if (this._db) {
+            try {
+                this._db.close();
+            } catch {
+                /* already closing */
+            }
+            this._db = null;
+        }
         this._openPromise = null;
     }
 
@@ -642,7 +648,7 @@ export class CloudDurableWal {
         } else {
             this._unpersisted.clear();
         }
-        if (this._unpersisted.size > 0) {
+        if (this._unpersisted.size > 0 || this._pendingDeletes.size > 0) {
             return;
         }
         this._recoveryAttempts = 0;
@@ -776,13 +782,7 @@ export class CloudDurableWal {
             attempts: 0
         });
         await this._putRowsWithRetry([probe]);
-        const db = await this._ensureDb();
-        await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(STORE, 'readwrite');
-            tx.objectStore(STORE).delete(probe.key);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-        });
+        await this._deleteKeys([probe.key]);
     }
 
     async verifyWritable(): Promise<void> {
@@ -820,29 +820,11 @@ export class CloudDurableWal {
     }
 
     async acknowledge(record: CloudWalRecord): Promise<void> {
-        const key = recordKey(record);
-        const wasUnpersistedOnly = this._unpersisted.has(key);
-        this._rememberAcknowledged(key);
-        this._heldStaged.delete(key);
-        let deleteError: unknown = null;
-        if (!wasUnpersistedOnly) {
-            try {
-                await this._deleteKeysWithRetry([key]);
-                this._pendingDeletes.delete(key);
-            } catch (error) {
-                deleteError = error;
-                this._pendingDeletes.add(key);
-                this._scheduleRecovery();
-            }
-        }
-        // The room already durably acknowledged this row: retire it from
-        // in-memory state immediately so pendingSyncCount and dependsOn never
-        // deadlock on a transient IndexedDB failure.
-        this._records.delete(key);
-        this._unpersisted.delete(key);
-        this._announceDropped([key]);
-        this._emitChange();
-        if (deleteError) {
+        try {
+            await this.acknowledgeMany(record.assetId, record.documentId, [
+                record.clientTransactionId
+            ]);
+        } catch (deleteError) {
             console.warn('CloudDurableWal: acknowledge failed', deleteError);
             throw deleteError;
         }

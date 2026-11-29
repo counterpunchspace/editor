@@ -20,10 +20,10 @@ import {
     type CommittedChangeOrigin,
     type CommittedUiBatch
 } from './patch-sync-engine';
-import { fromYDrawing } from './change-bridge-ydoc';
+import { fromYDrawing, YMAP_INFRASTRUCTURE_KEYS } from './change-bridge-ydoc';
+import { RESTING_DRAWING_RUNTIME_KEYS } from './resting-drawing-json';
 import {
     decodePackedXY,
-    DRAWING_GEOMETRY_TOPOLOGY_KEY,
     DRAWING_NODE_POSITIONS_KEY,
     DRAWING_SHAPE_DATA_KEY
 } from './drawing-geometry-ydoc';
@@ -641,16 +641,13 @@ function applyDirectDrawingOperationToSnapshot(
             ? operation.newValue
             : operation.applyNewValue;
 
-    // The snapshot is resting drawing JSON, but point and shape writes address
-    // the stored geometry by id. Copying those storage paths into it would
-    // make the cascade delta delete them from the drawing, so apply them to the
-    // node or shape they name instead.
+    // The snapshot is resting drawing JSON, but point, shape, and indexed-map
+    // writes address stored Y.Doc infrastructure keys. Copying any of those
+    // storage keys into it would make the cascade delta emit `null` and delete
+    // them from the drawing, so translate geometry writes and skip other
+    // infrastructure keys.
     const storageKey = String(propertyPath[0]);
-    if (
-        storageKey === DRAWING_NODE_POSITIONS_KEY ||
-        storageKey === DRAWING_SHAPE_DATA_KEY ||
-        storageKey === DRAWING_GEOMETRY_TOPOLOGY_KEY
-    ) {
+    if (YMAP_INFRASTRUCTURE_KEYS.has(storageKey)) {
         const shapes = Array.isArray(nextSnapshot.shapes)
             ? (nextSnapshot.shapes as Unsafe[])
             : [];
@@ -778,11 +775,12 @@ function buildCascadeDrawingOperations(
         );
         const delta: Record<string, unknown> = { id: drawingId };
         let hasChanges = false;
-        const isRuntimeGeometryFlag = (key: string) =>
-            key === '_geometryCoherent' || key === '_geometryPreviewStale';
+        const isSkippedDrawingDiffKey = (key: string) =>
+            (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
+            YMAP_INFRASTRUCTURE_KEYS.has(key);
 
         for (const [key, value] of Object.entries(drawingJson)) {
-            if (isRuntimeGeometryFlag(key)) {
+            if (isSkippedDrawingDiffKey(key)) {
                 continue;
             }
             if (
@@ -799,7 +797,7 @@ function buildCascadeDrawingOperations(
         for (const key of Object.keys(baseDrawingSnapshot || {})) {
             if (
                 key === 'id' ||
-                isRuntimeGeometryFlag(key) ||
+                isSkippedDrawingDiffKey(key) ||
                 key in (drawingJson as Record<string, unknown>)
             ) {
                 continue;

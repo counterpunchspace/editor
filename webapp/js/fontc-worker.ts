@@ -117,6 +117,21 @@ let fontCacheEpoch = 0;
 const PERF_TRACE_CONTEXT_GLOBAL_KEY = '__cpPerfTraceContext';
 const MAX_DUMP_DRAWING_TARGETS = 256;
 
+function resetWorkerClosureSentinels(
+    epochAction: 'bump' | 'zero' | 'keep'
+): void {
+    cachedBabelfontJson = null;
+    cachedBaseSubsetKey = null;
+    cachedClosureGlyphCount = null;
+    cachedPreviewBaseSubsetKey = null;
+    cachedPreviewClosureGlyphCount = null;
+    if (epochAction === 'bump') {
+        fontCacheEpoch += 1;
+    } else if (epochAction === 'zero') {
+        fontCacheEpoch = 0;
+    }
+}
+
 function applyCompileFeatureOverlay(data: { featureOverlay?: unknown }): void {
     const text =
         typeof data.featureOverlay === 'string' ? data.featureOverlay : '';
@@ -1556,13 +1571,13 @@ self.onmessage = async (event) => {
                     return;
                 }
 
+                // Clear JS-side closure sentinels BEFORE mutating Rust state so
+                // a mid-way failure never leaves stale priming keys behind.
+                resetWorkerClosureSentinels('bump');
+
                 // Store in cache (both in WASM and in worker)
                 store_font(babelfontJson);
                 cachedBabelfontJson = babelfontJson;
-                cachedBaseSubsetKey = null;
-                cachedClosureGlyphCount = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
 
                 self.postMessage({
                     id,
@@ -1638,12 +1653,7 @@ self.onmessage = async (event) => {
                 }
                 // Clear JS-side closure sentinels BEFORE mutating Rust state so
                 // a mid-way failure never leaves stale priming keys behind.
-                cachedBabelfontJson = null;
-                cachedBaseSubsetKey = null;
-                cachedClosureGlyphCount = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                fontCacheEpoch += 1;
+                resetWorkerClosureSentinels('bump');
                 if (Array.isArray(documents) && documents.length) {
                     if (preserveLocalFont === true) {
                         reset_ydoc_set_preserving_font_cache();
@@ -1699,12 +1709,7 @@ self.onmessage = async (event) => {
                 }
                 // Clear JS-side closure sentinels BEFORE mutating Rust state so
                 // a mid-way failure never leaves stale priming keys behind.
-                cachedBabelfontJson = null;
-                cachedBaseSubsetKey = null;
-                cachedClosureGlyphCount = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                fontCacheEpoch += 1;
+                resetWorkerClosureSentinels('bump');
                 const seededGlyphIds: string[] = [];
                 let hasNonGlyphShard = false;
                 for (const document of documents) {
@@ -1836,6 +1841,9 @@ self.onmessage = async (event) => {
                     skipped: wasSkipped ? parsedResult!.skipped : undefined
                 });
             } catch (e: any) {
+                // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
+                // dropping closure and preview caches; mirror that reset here.
+                resetWorkerClosureSentinels('bump');
                 console.error('[Fontc Worker] applyYjsUpdate error:', e);
                 self.postMessage({
                     id,
@@ -1977,15 +1985,28 @@ self.onmessage = async (event) => {
         // Protocol 2: Direct messages (from font-compilation.js)
         // Auto-initialize if not already done
         if (!initialized) {
+            if (!data?.type) {
+                try {
+                    await initializeWasm();
+                    self.postMessage({ ready: true });
+                } catch (error: any) {
+                    self.postMessage({
+                        error: `Failed to initialize babelfont-fontc WASM: ${error.message}`
+                    });
+                }
+                return; // Legacy {} init trigger; not a compilation request
+            }
             try {
                 await initializeWasm();
-                self.postMessage({ ready: true });
-            } catch (error: any) {
+            } catch (error: unknown) {
+                const normalizedError = normalizeWorkerError(error);
                 self.postMessage({
-                    error: `Failed to initialize babelfont-fontc WASM: ${error.message}`
+                    id: data?.id,
+                    type: data?.type || 'error',
+                    error: `Failed to initialize babelfont-fontc WASM: ${normalizedError.message}`
                 });
+                return;
             }
-            return; // Don't process as compilation request
         }
 
         // Handle interpolation request (check BEFORE compilation)
@@ -2158,12 +2179,7 @@ self.onmessage = async (event) => {
                 if (initialized) {
                     clear_font_cache();
                 }
-                cachedBabelfontJson = null;
-                cachedBaseSubsetKey = null;
-                cachedClosureGlyphCount = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                fontCacheEpoch = 0;
+                resetWorkerClosureSentinels('zero');
                 self.postMessage({
                     id,
                     type: 'clearCache',
@@ -2207,12 +2223,7 @@ self.onmessage = async (event) => {
                 // cached subset/layout-closure state from the previous font so
                 // the first editing compile cannot reuse stale priming keys.
                 clear_font_cache();
-                cachedBabelfontJson = null;
-                cachedBaseSubsetKey = null;
-                cachedClosureGlyphCount = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                fontCacheEpoch += 1;
+                resetWorkerClosureSentinels('bump');
 
                 let payload: string | Uint8Array;
 
@@ -2283,16 +2294,8 @@ self.onmessage = async (event) => {
             }
 
             try {
-                if (!initialized) {
-                    await initializeWasm();
-                }
                 timelineMark('font.worker.openFontSparse.started');
-                cachedBabelfontJson = null;
-                cachedBaseSubsetKey = null;
-                cachedClosureGlyphCount = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                fontCacheEpoch += 1;
+                resetWorkerClosureSentinels('bump');
 
                 const payload =
                     entryMap && typeof entryMap === 'object'

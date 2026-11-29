@@ -14,6 +14,7 @@ import fontManager from './font-manager';
     let isStartupBlocked = false;
     let triggerQueued = false;
     let failedCompileRequestVersion: number | null = null;
+    let failedCompileFont: unknown = null;
 
     function getCurrentCompileRequestVersion() {
         return fontManager.currentFont?.compileRequestVersion ?? null;
@@ -22,6 +23,7 @@ import fontManager from './font-manager';
     function isCurrentRequestFailureLatched() {
         return (
             failedCompileRequestVersion !== null &&
+            failedCompileFont === fontManager.currentFont &&
             failedCompileRequestVersion === getCurrentCompileRequestVersion()
         );
     }
@@ -144,27 +146,32 @@ import fontManager from './font-manager';
                     // the manager ready. Requiring an existing result here
                     // turns a transient startup failure into a permanent one.
                     if (fontManager?.currentFont) {
+                        const startedFont: unknown = fontManager.currentFont;
                         const startedVersion =
                             getCurrentCompileRequestVersion();
                         try {
                             needsRecompile =
                                 await fontManager.recompileEditingFont();
                             failedCompileRequestVersion = null;
+                            failedCompileFont = null;
                         } catch (err) {
                             console.error('Compilation error:', err);
                             if (
+                                fontManager.currentFont === startedFont &&
                                 getCurrentCompileRequestVersion() ===
-                                startedVersion
+                                    startedVersion
                             ) {
                                 failedCompileRequestVersion = startedVersion;
+                                failedCompileFont = startedFont;
                                 if (fontManager.currentFont) {
                                     fontManager.currentFont.needsRecompile = false;
                                 }
                                 needsRecompile = false;
                             } else {
-                                // A newer compile request arrived while this
-                                // one failed; do not latch failure on it.
+                                // A newer compile request or font switch arrived
+                                // while this one failed; do not latch failure on it.
                                 failedCompileRequestVersion = null;
+                                failedCompileFont = null;
                                 needsRecompile = true;
                             }
                         }

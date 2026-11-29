@@ -1222,6 +1222,9 @@ export class CloudAdapter implements FileSystemAdapter {
         const detail = 'Browser is online; reconnecting';
         this._lastReconnectReason = 'browser-online';
         this._clearReconnectTimer();
+        this._stopLiveness();
+        this._clearAuthenticationTimeout();
+        this._clearInitialSyncTimeout();
         this._markVisibleRebaselineNeeded();
         this._resetBootstrapStateForReconnect();
         this._abandonSocketState();
@@ -3411,19 +3414,8 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
 
-        const fontManager = window.fontManager as
-            | (typeof window.fontManager & {
-                  buildWorkerSeedYjsState?: () => Uint8Array | null;
-                  recordFullFontCrossing?: () => void;
-                  acknowledgeWorkerBridgeReseed?: () => void;
-              })
-            | undefined;
-        const documentSet = this._bridge.encodeDocumentSet?.() ?? [];
-        const seedState = documentSet.length
-            ? null
-            : (this._bridge.encodeBridgeState?.() ??
-              fontManager?.buildWorkerSeedYjsState?.());
-        if (!documentSet.length && !seedState?.length) {
+        const seed = this._encodeWorkerBridgeSeed();
+        if (!seed) {
             console.warn(
                 `CloudAdapter: skipping worker reseed after ${reason}: missing bridge Yjs state`
             );
@@ -3431,34 +3423,7 @@ export class CloudAdapter implements FileSystemAdapter {
         }
 
         const syncGeneration = this._syncGeneration;
-        fontManager?.recordFullFontCrossing?.();
-
-        const syncPromise = (async () => {
-            if (
-                documentSet.length &&
-                typeof fontCompilation.seedWorkerDocumentSet === 'function'
-            ) {
-                await fontCompilation.seedWorkerDocumentSet(documentSet);
-            } else if (
-                typeof fontCompilation.seedWorkerYDocFromState === 'function'
-            ) {
-                await fontCompilation.seedWorkerYDocFromState(
-                    seedState as Uint8Array
-                );
-            } else {
-                await fontCompilation.sendMessage({
-                    type: 'seedYdoc',
-                    state: seedState
-                });
-            }
-            if (
-                typeof fontManager?.acknowledgeWorkerBridgeReseed === 'function'
-            ) {
-                fontManager.acknowledgeWorkerBridgeReseed();
-            } else {
-                fontCompilation.setWorkerCacheDocumentReady?.(true);
-            }
-        })().catch((error) => {
+        const syncPromise = this._sendWorkerBridgeSeed(seed).catch((error) => {
             fontCompilation.setWorkerCacheDocumentReady?.(false);
             console.warn(
                 `CloudAdapter: failed to reseed Rust worker after ${reason}`,
@@ -4799,6 +4764,7 @@ export class CloudAdapter implements FileSystemAdapter {
         const delayMs = cloudReconnectDelayMs(this._reconnectAttempt, idle);
         this._reconnectAttempt += 1;
         this._reconnectTimer = setTimeout(() => {
+            this._reconnectTimer = null;
             if (this._destroyed) {
                 return;
             }

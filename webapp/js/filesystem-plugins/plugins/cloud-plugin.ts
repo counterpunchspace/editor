@@ -82,7 +82,6 @@ import { missingRequiredCloudCapabilities } from '../cloud-collab-capabilities';
 import { readFontDepsIndex, resolveHydrationSeeds } from '../cloud-font-deps';
 import {
     CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT,
-    CloudDocumentSet,
     FONT_CORE_DOCUMENT_ID,
     FONT_DEPS_DOCUMENT_ID,
     glyphDocumentId,
@@ -176,7 +175,6 @@ export {
     captureCloudSaveSeedState,
     recaptureCloudSaveSeedIfBridgeChanged,
     waitForCloudSaveReady,
-    waitForCloudFontJson,
     EMPTY_CLOUD_LIVE_SHARD_STATS
 } from './cloud-plugin-support';
 
@@ -306,7 +304,6 @@ export class CloudPlugin extends FilesystemPlugin {
         reconciled: boolean;
         forbidden: boolean;
     } | null = null;
-    private _documentSet: CloudDocumentSet | null = null;
     private _catalogListener: CommittedChangeListener | null = null;
     private _glyphCatchUpListener: CommittedChangeListener | null = null;
     private _residentClosureListener: CommittedChangeListener | null = null;
@@ -1167,26 +1164,6 @@ export class CloudPlugin extends FilesystemPlugin {
         return true;
     }
 
-    async persistPreparedCloudTransaction(record: {
-        transactionId: string;
-        documentId?: string;
-        operations: unknown[];
-        documentUpdates?: unknown;
-        collaborationMessage: CollaborationMessageEnvelope;
-        revisionObligations?: unknown;
-        generationId?: string | null;
-        state?: string;
-    }): Promise<boolean> {
-        if (!this._liveSession) {
-            return false;
-        }
-        return this._liveSession.persistPreparedTransaction(
-            record as Parameters<
-                CloudLiveSession['persistPreparedTransaction']
-            >[0]
-        );
-    }
-
     /**
      * Where an outbox row goes, decided synchronously when the engine
      * hands it over, so rows reach the session's per-document write chain
@@ -1512,23 +1489,9 @@ export class CloudPlugin extends FilesystemPlugin {
         const transferActivity = this.getAssetTransferActivity(assetId);
 
         if (window.windowRole?.isMainWindow()) {
-            window.windowSync?.broadcastCloudConnectionStatus?.({
-                assetId,
-                status,
-                pendingSyncCount,
-                transferActivity,
-                ...(assetId === this._activeAssetId
-                    ? {
-                          canMutate: this._sessionAllowsMutation(),
-                          offlineLevel: this._offlineEditLimit.level,
-                          readOnlyReason: this._engineReadOnlyReason()
-                      }
-                    : {}),
-                ...(this._assetNoticeByAssetId.has(assetId)
-                    ? { notice: this._assetNoticeByAssetId.get(assetId) }
-                    : {}),
-                ...(detail ? { detail } : {})
-            });
+            window.windowSync?.broadcastCloudConnectionStatus?.(
+                this._buildRelayConnectionState(assetId)
+            );
             if (options?.notifyBootstrapReady) {
                 window.windowSync?.notifyCloudBootstrapReady?.();
             }
@@ -1602,8 +1565,9 @@ export class CloudPlugin extends FilesystemPlugin {
             window.clearTimeout(this._activeAssetSizeRecomputeTimer);
             this._activeAssetSizeRecomputeTimer = null;
         }
-        if (this._activeAssetSizeBridge && this._activeAssetSizeListener) {
-            const bridge = this._activeAssetSizeBridge as PatchSyncEngine & {
+        const previousBridge = this._activeAssetSizeBridge;
+        if (previousBridge && this._activeAssetSizeListener) {
+            const bridge = previousBridge as PatchSyncEngine & {
                 offCommittedChange?: (cb: CommittedChangeListener) => void;
             };
             bridge.offCommittedChange?.(this._activeAssetSizeListener);
@@ -1617,9 +1581,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 bridge.offCommittedChange?.(this._residentClosureListener);
             }
             if (this._coreHydratedListener) {
-                this._activeAssetSizeBridge.offCoreHydrated?.(
-                    this._coreHydratedListener
-                );
+                previousBridge.offCoreHydrated?.(this._coreHydratedListener);
             }
             this._glyphRevisionFeedUnsubscribe?.();
             this._glyphRevisionFeedUnsubscribe = null;
@@ -1645,7 +1607,7 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         this._glyphCatchUpInFlight.clear();
         this._glyphCatchUpAgain.clear();
-        window.patchSyncEngine?.clearGlyphCatchUps?.();
+        (previousBridge ?? window.patchSyncEngine)?.clearGlyphCatchUps?.();
         this._glyphCatchUpAttempts.clear();
         this._glyphCatchUpRetryIds.clear();
         this._glyphCatchUpForceBody.clear();
@@ -1845,6 +1807,47 @@ export class CloudPlugin extends FilesystemPlugin {
         }
     }
 
+    private _buildRelayConnectionState(assetId: string | null): {
+        assetId: string | null;
+        status: CloudConnectionStatus;
+        detail?: string;
+        pendingSyncCount?: number;
+        transferActivity?: CloudTransferActivity;
+        canMutate?: boolean;
+        notice?: CloudAssetNotice;
+        offlineLevel?: OfflineLevel;
+        readOnlyReason?: string | null;
+    } {
+        const status = assetId
+            ? this.getAssetConnectionStatus(assetId)
+            : this.connectionStatus;
+        const detail = assetId
+            ? this.getAssetConnectionDetail(assetId)
+            : undefined;
+        const notice = assetId
+            ? this._assetNoticeByAssetId.get(assetId)
+            : undefined;
+        return {
+            assetId,
+            status,
+            ...(assetId
+                ? {
+                      pendingSyncCount: this.getAssetPendingSyncCount(assetId),
+                      transferActivity: this.getAssetTransferActivity(assetId)
+                  }
+                : {}),
+            ...(assetId && assetId === this._activeAssetId
+                ? {
+                      canMutate: this._sessionAllowsMutation(),
+                      offlineLevel: this._offlineEditLimit.level,
+                      readOnlyReason: this._engineReadOnlyReason()
+                  }
+                : {}),
+            ...(notice ? { notice } : {}),
+            ...(detail ? { detail } : {})
+        };
+    }
+
     getRelayConnectionState(): {
         assetId: string | null;
         status: CloudConnectionStatus;
@@ -1856,31 +1859,7 @@ export class CloudPlugin extends FilesystemPlugin {
         offlineLevel?: OfflineLevel;
         readOnlyReason?: string | null;
     } {
-        const detail = this._activeAssetId
-            ? this.getAssetConnectionDetail(this._activeAssetId)
-            : undefined;
-        const notice = this._activeAssetId
-            ? this._assetNoticeByAssetId.get(this._activeAssetId)
-            : undefined;
-        return {
-            assetId: this._activeAssetId,
-            status: this.connectionStatus,
-            ...(this._activeAssetId
-                ? {
-                      pendingSyncCount: this.getAssetPendingSyncCount(
-                          this._activeAssetId
-                      ),
-                      transferActivity: this.getAssetTransferActivity(
-                          this._activeAssetId
-                      ),
-                      canMutate: this._sessionAllowsMutation(),
-                      offlineLevel: this._offlineEditLimit.level,
-                      readOnlyReason: this._engineReadOnlyReason()
-                  }
-                : {}),
-            ...(notice ? { notice } : {}),
-            ...(detail ? { detail } : {})
-        };
+        return this._buildRelayConnectionState(this._activeAssetId);
     }
 
     applyRelayedConnectionState(state: {
@@ -2131,10 +2110,6 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     canSave(): boolean {
-        const gate = this._documentSet?.evaluateSizes();
-        if (gate && !gate.canSave) {
-            return false;
-        }
         return true;
     }
 
@@ -4114,6 +4089,9 @@ export class CloudPlugin extends FilesystemPlugin {
             const text = readUrlState().text || '';
             if (text) {
                 await this.ensureSparseHydration({ text });
+                if (this._liveSession !== session) {
+                    return;
+                }
             }
         }
         await this._upgradeRoomLayoutOnOpen(
@@ -4121,6 +4099,9 @@ export class CloudPlugin extends FilesystemPlugin {
             session,
             options.assetId
         );
+        if (this._liveSession !== session) {
+            return;
+        }
         // A peer that upgrades the font to room layout 2 points core at the
         // new rooms; join them.
         this._roomLayoutUnsubscribe?.();

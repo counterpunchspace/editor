@@ -42,8 +42,7 @@ import {
     CloudWalPersistError,
     walUpdateBytes,
     type CloudWalHealth,
-    type CloudWalRecord,
-    type CloudWalRevisionObligation
+    type CloudWalRecord
 } from './cloud-durable-wal';
 import {
     FONT_CORE_DOCUMENT_ID,
@@ -1228,7 +1227,7 @@ export class CloudLiveSession {
             !this._disconnected &&
             !this._signedOut &&
             !this._accessRevoked &&
-            !this._writeAccessLost
+            !this._isReadOnly()
         ) {
             const inFlight = [
                 ...this._httpEnqueueInFlight,
@@ -1261,22 +1260,6 @@ export class CloudLiveSession {
         void tracked.then(() => {
             this._httpEnqueueInFlight.delete(tracked);
         });
-    }
-
-    async persistPreparedTransaction(_record: {
-        transactionId: string;
-        documentId?: string;
-        operations: unknown[];
-        collaborationMessage: CollaborationMessageEnvelope;
-        revisionObligations?: CloudWalRevisionObligation[];
-        generationId?: string | null;
-        state?: string;
-        dependsOn?: string[];
-        updateBytes?: Uint8Array;
-    }): Promise<boolean> {
-        // Prepared (byte-less) WAL rows are gone; bytes are written via
-        // persistOutgoingUpdate after local apply.
-        return true;
     }
 
     /**
@@ -1966,7 +1949,7 @@ export class CloudLiveSession {
         collaborationMessage: CollaborationMessageEnvelope,
         walRecord: CloudWalRecord | null
     ): HttpOutboxPacket | null {
-        if (this._writeAccessLost) {
+        if (this._isReadOnly()) {
             throw new CloudReadOnlyError(documentId);
         }
         const clientTransactionId =
@@ -2097,7 +2080,7 @@ export class CloudLiveSession {
             }
             if (
                 this._disconnected ||
-                this._writeAccessLost ||
+                this._isReadOnly() ||
                 this._signedOut ||
                 this._accessRevoked ||
                 outbox.sending ||

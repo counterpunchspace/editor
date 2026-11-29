@@ -1,0 +1,424 @@
+/**
+ * Mega-Round 6 compile-pipeline audit regression tests:
+ *  - Item 1: FontManager.resetStateForNewFont resets live preview revision high-water marks & staged overlays
+ *  - Item 2: auto-compile-manager failure latch is scoped to font identity, not bare compileRequestVersion
+ *  - Item 4: FontCompilation clears pendingWorkerDocumentReplaces on seedYdoc/clearCache/worker error and resets tracking on requestOpenFont*
+ *  - Item 5: fontc-worker clears JS closure sentinels and bumps epoch on applyYjsUpdate error and before store_font
+ *  - Item 6: FontCompilation.sendMessage sync postMessage throw delegates to wrappedReject and does not poison pendingStoreFontJsonPromise
+ *  - Item 7: fontc-worker Protocol 2 auto-init guard does not swallow typed messages without replying to data.id
+ */
+
+describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
+    describe('Item 2: auto-compile-manager font-scoped failure latch', () => {
+        let originalRequestAnimationFrame;
+        let originalCancelAnimationFrame;
+        let originalConsoleError;
+
+        beforeEach(() => {
+            jest.resetModules();
+            jest.useFakeTimers();
+            originalRequestAnimationFrame = global.requestAnimationFrame;
+            originalCancelAnimationFrame = global.cancelAnimationFrame;
+            originalConsoleError = console.error;
+            global.requestAnimationFrame = jest.fn(() => 1);
+            global.cancelAnimationFrame = jest.fn();
+            console.error = jest.fn();
+            delete window.autoCompileManager;
+        });
+
+        afterEach(() => {
+            jest.useRealTimers();
+            global.requestAnimationFrame = originalRequestAnimationFrame;
+            global.cancelAnimationFrame = originalCancelAnimationFrame;
+            console.error = originalConsoleError;
+            delete window.autoCompileManager;
+            jest.dontMock('../js/font-manager');
+        });
+
+        test('does not latch failure from font A onto newly opened font B with the same compileRequestVersion', async () => {
+            const fontA = { needsRecompile: true, compileRequestVersion: 1 };
+            const fontB = { needsRecompile: true, compileRequestVersion: 1 };
+            const fmMock = {
+                currentFont: fontA,
+                isReady: jest.fn(() => true),
+                recompileEditingFont: jest
+                    .fn()
+                    .mockRejectedValueOnce(new Error('font A failed'))
+                    .mockImplementationOnce(async () => {
+                        fontB.needsRecompile = false;
+                        return false;
+                    })
+            };
+
+            jest.doMock('../js/font-manager', () => ({
+                __esModule: true,
+                default: fmMock
+            }));
+
+            require('../js/auto-compile-manager');
+
+            await window.autoCompileManager.forceTrigger();
+            expect(fmMock.recompileEditingFont).toHaveBeenCalledTimes(1);
+            expect(fontA.needsRecompile).toBe(false);
+
+            // Switch to font B at the same compileRequestVersion === 1.
+            fmMock.currentFont = fontB;
+            await window.autoCompileManager.forceTrigger();
+            expect(fmMock.recompileEditingFont).toHaveBeenCalledTimes(2);
+            expect(fontB.needsRecompile).toBe(false);
+        });
+    });
+
+    describe('Items 4 & 6: FontCompilation document tracking & sync postMessage throw', () => {
+        const {
+            FontCompilation,
+            fontCompilation,
+            requestOpenFontConversion
+        } = require('../js/font-compilation');
+
+        function createReadyCompiler() {
+            const compiler = new FontCompilation({
+                connectInterpolation: false
+            });
+            const posted = [];
+            compiler.worker = {
+                postMessage: jest.fn((msg) => posted.push(msg))
+            };
+            compiler.isInitialized = true;
+            compiler.workerCacheDocumentReady = true;
+            compiler.workerDocumentsSeeded = true;
+            compiler.workerLoadedDocumentIds = new Set([
+                'font-core',
+                'glyph:a'
+            ]);
+            return { compiler, posted };
+        }
+
+        test('seedYdoc, clearCache, and handleWorkerError clear queued pendingWorkerDocumentReplaces', () => {
+            const { compiler } = createReadyCompiler();
+            compiler.pendingWorkerDocumentReplaces.set(
+                'glyph:a',
+                new Uint8Array([1, 2, 3])
+            );
+            compiler.pendingWorkerDocumentReaders.set(
+                'glyph:a',
+                () => new Uint8Array([1, 2, 3])
+            );
+
+            const seedPromise = compiler.sendMessage({
+                type: 'seedYdoc',
+                state: new Uint8Array([1, 2, 3, 4])
+            });
+            expect(compiler.pendingWorkerDocumentReplaces.size).toBe(0);
+            expect(compiler.pendingWorkerDocumentReaders.size).toBe(0);
+            const seedId = compiler.worker.postMessage.mock.calls.at(-1)[0].id;
+            compiler.handleWorkerMessage({
+                data: { id: seedId, type: 'seedYdoc', success: true }
+            });
+            return seedPromise.then(() => {
+                compiler.pendingWorkerDocumentReplaces.set(
+                    'glyph:b',
+                    new Uint8Array([4, 5, 6])
+                );
+                compiler.pendingWorkerDocumentReaders.set(
+                    'glyph:b',
+                    () => new Uint8Array([4, 5, 6])
+                );
+                const clearPromise = compiler.sendMessage({
+                    type: 'clearCache'
+                });
+                const clearId =
+                    compiler.worker.postMessage.mock.calls.at(-1)[0].id;
+                compiler.handleWorkerMessage({
+                    data: { id: clearId, type: 'clearCache', success: true }
+                });
+                return clearPromise.then(() => {
+                    expect(compiler.pendingWorkerDocumentReplaces.size).toBe(0);
+                    expect(compiler.pendingWorkerDocumentReaders.size).toBe(0);
+                    expect(compiler.workerCacheDocumentReady).toBe(false);
+                    expect(compiler.workerDocumentsSeeded).toBe(false);
+                    expect(compiler.workerLoadedDocumentIds.size).toBe(0);
+
+                    compiler.pendingWorkerDocumentReplaces.set(
+                        'glyph:c',
+                        new Uint8Array([7, 8, 9])
+                    );
+                    compiler.pendingWorkerDocumentReaders.set(
+                        'glyph:c',
+                        () => new Uint8Array([7, 8, 9])
+                    );
+                    const errSpy = jest
+                        .spyOn(console, 'error')
+                        .mockImplementation(() => undefined);
+                    try {
+                        compiler.handleWorkerError({ message: 'crash' });
+                    } finally {
+                        errSpy.mockRestore();
+                    }
+                    expect(compiler.pendingWorkerDocumentReplaces.size).toBe(0);
+                    expect(compiler.pendingWorkerDocumentReaders.size).toBe(0);
+                });
+            });
+        });
+
+        test('requestOpenFontConversion resets fontCompilation worker document tracking before posting', async () => {
+            const origWorker = fontCompilation.worker;
+            const origInit = fontCompilation.isInitialized;
+            const origReady = fontCompilation.workerCacheDocumentReady;
+            const origSeeded = fontCompilation.workerDocumentsSeeded;
+            const origLoaded = fontCompilation.workerLoadedDocumentIds;
+            const listeners = new Map();
+            const fakeWorker = {
+                addEventListener: jest.fn((event, fn) => {
+                    if (!listeners.has(event)) listeners.set(event, new Set());
+                    listeners.get(event).add(fn);
+                }),
+                removeEventListener: jest.fn((event, fn) => {
+                    listeners.get(event)?.delete(fn);
+                }),
+                postMessage: jest.fn((msg) => {
+                    // Readiness must already be cleared before the worker runs openFont.
+                    expect(fontCompilation.workerCacheDocumentReady).toBe(
+                        false
+                    );
+                    expect(fontCompilation.workerDocumentsSeeded).toBe(false);
+                    expect(fontCompilation.workerLoadedDocumentIds.size).toBe(
+                        0
+                    );
+                    expect(
+                        fontCompilation.pendingWorkerDocumentReplaces.size
+                    ).toBe(0);
+                    for (const fn of listeners.get('message') || []) {
+                        fn({
+                            data: {
+                                id: msg.id,
+                                type: 'openFont',
+                                babelfontJson: '{"glyphs":[]}'
+                            }
+                        });
+                    }
+                })
+            };
+
+            fontCompilation.worker = fakeWorker;
+            fontCompilation.isInitialized = true;
+            fontCompilation.workerCacheDocumentReady = true;
+            fontCompilation.workerDocumentsSeeded = true;
+            fontCompilation.workerLoadedDocumentIds = new Set([
+                'font-core',
+                'glyph:old'
+            ]);
+            fontCompilation.pendingWorkerDocumentReplaces.set(
+                'glyph:old',
+                new Uint8Array([1, 2])
+            );
+
+            try {
+                const json = await requestOpenFontConversion({
+                    filename: 'test.babelfont',
+                    contents: '{"glyphs":[]}'
+                });
+                expect(json).toBe('{"glyphs":[]}');
+                expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            } finally {
+                fontCompilation.worker = origWorker;
+                fontCompilation.isInitialized = origInit;
+                fontCompilation.workerCacheDocumentReady = origReady;
+                fontCompilation.workerDocumentsSeeded = origSeeded;
+                fontCompilation.workerLoadedDocumentIds = origLoaded;
+                fontCompilation.pendingWorkerDocumentReplaces.clear();
+            }
+        });
+
+        test('sync postMessage throw resets workerDocumentsSeeded and does not poison pendingStoreFontJsonPromise', async () => {
+            const { compiler } = createReadyCompiler();
+            const cloneErr = new Error('DataCloneError');
+            compiler.worker.postMessage
+                .mockImplementationOnce(() => {
+                    throw cloneErr;
+                })
+                .mockImplementationOnce((msg) => {
+                    Promise.resolve().then(() => {
+                        compiler.handleWorkerMessage({
+                            data: {
+                                id: msg.id,
+                                type: 'storeFontJson',
+                                success: true
+                            }
+                        });
+                    });
+                });
+
+            await expect(
+                compiler.sendMessage({
+                    type: 'storeFontJson',
+                    babelfontJson: '{"glyphs":[]}'
+                })
+            ).rejects.toThrow('DataCloneError');
+
+            expect(compiler.pendingStoreFontJsonPromise).toBeNull();
+            expect(compiler.pendingStoreFontJsonPayload).toBeNull();
+
+            // Retry with the exact same payload must post again rather than joining the failed promise.
+            const retryRes = await compiler.sendMessage({
+                type: 'storeFontJson',
+                babelfontJson: '{"glyphs":[]}'
+            });
+            expect(retryRes).toEqual(
+                expect.objectContaining({ success: true })
+            );
+
+            // Sync throw on seedYdoc must also clear workerDocumentsSeeded / workerLoadedDocumentIds.
+            compiler.workerDocumentsSeeded = true;
+            compiler.workerLoadedDocumentIds = new Set(['font-core']);
+            compiler.worker.postMessage.mockImplementationOnce(() => {
+                throw cloneErr;
+            });
+            await expect(
+                compiler.sendMessage({
+                    type: 'seedYdoc',
+                    state: new Uint8Array([1, 2, 3, 4])
+                })
+            ).rejects.toThrow('DataCloneError');
+            expect(compiler.workerDocumentsSeeded).toBe(false);
+            expect(compiler.workerLoadedDocumentIds.size).toBe(0);
+        });
+    });
+
+    describe('Items 5 & 7: fontc-worker sentinel reset on error & Protocol 2 typed messages', () => {
+        beforeEach(() => {
+            jest.resetModules();
+            jest.doMock('../wasm-dist/babelfont_fontc_web.js', () =>
+                require('./__mocks__/babelfontWasmMock')
+            );
+        });
+
+        afterEach(() => {
+            jest.dontMock('../wasm-dist/babelfont_fontc_web.js');
+        });
+
+        test('applyYjsUpdate error clears JS closure sentinels so next compile re-primes', async () => {
+            const primeSpy = jest.fn(() => 2);
+            const compileSpy = jest.fn(() => new Uint8Array([0, 1, 0, 0]));
+            const applyYjsSpy = jest.fn(() => {
+                throw new Error('rejected update');
+            });
+            const baseMock = require('./__mocks__/babelfontWasmMock');
+            jest.doMock('../wasm-dist/babelfont_fontc_web.js', () => ({
+                __esModule: true,
+                ...baseMock,
+                default: baseMock.default || jest.fn(async () => undefined),
+                prime_layout_closure_cache: primeSpy,
+                compile_cached_font_from_last_layout_closure: compileSpy,
+                apply_yjs_update: applyYjsSpy
+            }));
+            const originalPostMessage = global.self.postMessage;
+            const posted = [];
+            global.self.postMessage = jest.fn((msg) => posted.push(msg));
+            const errorSpy = jest
+                .spyOn(console, 'error')
+                .mockImplementation(() => undefined);
+
+            try {
+                require('../js/fontc-worker');
+                await global.self.onmessage({ data: { type: 'init', id: 1 } });
+
+                // Prime closure on compile #1
+                await global.self.onmessage({
+                    data: {
+                        type: 'compileEditingCached',
+                        id: 2,
+                        babelfontJson: '__incremental_drawing__',
+                        options: {},
+                        subsetGlyphs: ['a', 'b'],
+                        subsetKey: 'a\u001fb',
+                        layoutClosureKey: 'a\u001fb\u001e',
+                        fontRevisionKey: '1'
+                    }
+                });
+                expect(primeSpy).toHaveBeenCalledTimes(1);
+
+                // apply_yjs_update throws (Rust calls reset_ydoc_set)
+                await global.self.onmessage({
+                    data: {
+                        type: 'applyYjsUpdate',
+                        id: 3,
+                        update: new Uint8Array([1, 2]),
+                        changedGlyphs: ['a'],
+                        invalidateLayoutClosure: false
+                    }
+                });
+
+                // Subsequent compile for the same subsetKey MUST re-prime because
+                // JS sentinels were cleared and epoch bumped on the error.
+                await global.self.onmessage({
+                    data: {
+                        type: 'compileEditingCached',
+                        id: 4,
+                        babelfontJson: '__incremental_drawing__',
+                        options: {},
+                        subsetGlyphs: ['a', 'b'],
+                        subsetKey: 'a\u001fb',
+                        layoutClosureKey: 'a\u001fb\u001e',
+                        fontRevisionKey: '2'
+                    }
+                });
+                expect(primeSpy).toHaveBeenCalledTimes(2);
+            } finally {
+                errorSpy.mockRestore();
+                global.self.postMessage = originalPostMessage;
+            }
+        });
+
+        test('typed message arriving before init auto-initializes and replies with its id', async () => {
+            const originalPostMessage = global.self.postMessage;
+            const posted = [];
+            global.self.postMessage = jest.fn((msg) => posted.push(msg));
+
+            try {
+                require('../js/fontc-worker');
+                // Do NOT send init first — send clearCache directly with an id.
+                await global.self.onmessage({
+                    data: { type: 'clearCache', id: 42 }
+                });
+                expect(posted).toEqual(
+                    expect.arrayContaining([
+                        expect.objectContaining({
+                            id: 42,
+                            type: 'clearCache',
+                            success: true
+                        })
+                    ])
+                );
+            } finally {
+                global.self.postMessage = originalPostMessage;
+            }
+        });
+    });
+
+    describe('Item 1: FontManager.resetStateForNewFont resets preview revisions and staged overlays', () => {
+        test('resets lastAppliedLivePreviewRevision, lastAppliedEditingRevision, pendingFusedPreviewOverlay, and _stagedLinkedPreview', () => {
+            const fontManager = require('../js/font-manager').default;
+            fontManager.lastAppliedLivePreviewRevision = 420;
+            fontManager.lastAppliedEditingRevision = 425;
+            fontManager.pendingFusedPreviewOverlay = {
+                layerUpdates: [],
+                changedGlyphs: ['a'],
+                nonGlyphChangeHints: [],
+                layerTargets: [],
+                invalidateLayoutClosure: false
+            };
+            fontManager._stagedLinkedPreview = {
+                updates: [],
+                stagedAt: 12345
+            };
+
+            fontManager.resetStateForNewFont();
+
+            expect(fontManager.lastAppliedLivePreviewRevision).toBe(-1);
+            expect(fontManager.lastAppliedEditingRevision).toBe(-1);
+            expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+            expect(fontManager._stagedLinkedPreview).toBeNull();
+        });
+    });
+});

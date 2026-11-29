@@ -559,7 +559,8 @@ export function applyDrawingDelta(
             if (
                 (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
                     key
-                )
+                ) ||
+                YMAP_INFRASTRUCTURE_KEYS.has(key)
             ) {
                 continue;
             }
@@ -1868,55 +1869,52 @@ function replaceYArrayOrder(
 }
 
 /**
- * Apply a minimal diff to a `Y.Array<string>` order array.
- *
- * Computes the longest common subsequence (LCS) between the current
- * and next order, then applies only the necessary delete+insert
- * operations. This keeps Yjs deltas small for reorder operations
- * (set start point, reverse direction) where only the id sequence
- * changes — zero node-data writes.
- *
- * For a 20-node contour rotation, the delta is ~N id references
- * instead of a whole-glyph snapshot.
+ * Shared LCS-based diff on a `Y.Array`. Compares elements by `getKey`,
+ * keeping matching entries in place and inserting new ones via `toInserted`.
  */
-function diffYArrayOrder(
-    orderArr: Y.Array<unknown>,
-    nextOrder: string[]
+function diffYArrayWith<T>(
+    arr: Y.Array<unknown>,
+    nextValues: T[],
+    getCurrentKey: (value: unknown) => string,
+    getNextKey: (value: T) => string,
+    toInserted: (value: T) => unknown
 ): void {
-    const currentOrder = orderArr.toArray() as string[];
+    const current = arr.toArray();
+    const currentKeys = current.map(getCurrentKey);
+    const nextKeys = nextValues.map(getNextKey);
 
     // Fast path: identical
     if (
-        currentOrder.length === nextOrder.length &&
-        currentOrder.every((id, idx) => id === nextOrder[idx])
+        currentKeys.length === nextKeys.length &&
+        currentKeys.every((key, idx) => key === nextKeys[idx])
     ) {
         return;
     }
 
     // Fast path: empty current → just insert
-    if (currentOrder.length === 0) {
-        if (nextOrder.length > 0) {
-            orderArr.insert(0, nextOrder);
+    if (current.length === 0) {
+        if (nextValues.length > 0) {
+            arr.insert(0, nextValues.map(toInserted));
         }
         return;
     }
 
     // Fast path: empty next → just delete all
-    if (nextOrder.length === 0) {
-        orderArr.delete(0, currentOrder.length);
+    if (nextValues.length === 0) {
+        arr.delete(0, current.length);
         return;
     }
 
     // Compute LCS DP table
-    const m = currentOrder.length;
-    const n = nextOrder.length;
+    const m = currentKeys.length;
+    const n = nextKeys.length;
     const dp: Uint16Array[] = Array.from(
         { length: m + 1 },
         () => new Uint16Array(n + 1)
     );
     for (let i = 1; i <= m; i++) {
         for (let j = 1; j <= n; j++) {
-            if (currentOrder[i - 1] === nextOrder[j - 1]) {
+            if (currentKeys[i - 1] === nextKeys[j - 1]) {
                 dp[i][j] = dp[i - 1][j - 1] + 1;
             } else {
                 dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
@@ -1926,17 +1924,17 @@ function diffYArrayOrder(
 
     // Backtrack: collect edit operations in forward order
     type EditOp =
-        { type: 'keep' } | { type: 'delete' } | { type: 'insert'; id: string };
+        { type: 'keep' } | { type: 'delete' } | { type: 'insert'; value: T };
     const ops: EditOp[] = [];
     let i = m;
     let j = n;
     while (i > 0 || j > 0) {
-        if (i > 0 && j > 0 && currentOrder[i - 1] === nextOrder[j - 1]) {
+        if (i > 0 && j > 0 && currentKeys[i - 1] === nextKeys[j - 1]) {
             ops.push({ type: 'keep' });
             i--;
             j--;
         } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-            ops.push({ type: 'insert', id: nextOrder[j - 1] });
+            ops.push({ type: 'insert', value: nextValues[j - 1] });
             j--;
         } else {
             ops.push({ type: 'delete' });
@@ -1954,12 +1952,37 @@ function diffYArrayOrder(
         if (op.type === 'keep') {
             cursor++;
         } else if (op.type === 'delete') {
-            orderArr.delete(cursor, 1);
+            arr.delete(cursor, 1);
         } else {
-            orderArr.insert(cursor, [op.id]);
+            arr.insert(cursor, [toInserted(op.value)]);
             cursor++;
         }
     }
+}
+
+/**
+ * Apply a minimal diff to a `Y.Array<string>` order array.
+ *
+ * Computes the longest common subsequence (LCS) between the current
+ * and next order, then applies only the necessary delete+insert
+ * operations. This keeps Yjs deltas small for reorder operations
+ * (set start point, reverse direction) where only the id sequence
+ * changes — zero node-data writes.
+ *
+ * For a 20-node contour rotation, the delta is ~N id references
+ * instead of a whole-glyph snapshot.
+ */
+function diffYArrayOrder(
+    orderArr: Y.Array<unknown>,
+    nextOrder: string[]
+): void {
+    diffYArrayWith(
+        orderArr,
+        nextOrder,
+        (value) => String(value),
+        (id) => id,
+        (id) => id
+    );
 }
 
 /**
@@ -1974,91 +1997,10 @@ function diffYArrayOrder(
  * when the array length changes.
  */
 export function diffYArray(arr: Y.Array<unknown>, nextValues: unknown[]): void {
-    const current = arr.toArray();
-
-    // Fast path: identical
-    if (
-        current.length === nextValues.length &&
-        current.every(
-            (v, i) => JSON.stringify(v) === JSON.stringify(nextValues[i])
-        )
-    ) {
-        return;
-    }
-
-    // Fast path: empty current
-    if (current.length === 0) {
-        if (nextValues.length > 0) {
-            arr.insert(
-                0,
-                nextValues.map((v) => toYType(v))
-            );
-        }
-        return;
-    }
-
-    // Fast path: empty next
-    if (nextValues.length === 0) {
-        arr.delete(0, current.length);
-        return;
-    }
-
-    // Compute LCS using JSON-string comparison
-    const serialize = (v: unknown) => JSON.stringify(v);
-    const currentSer = current.map(serialize);
-    const nextSer = nextValues.map(serialize);
-
-    const m = currentSer.length;
-    const n = nextSer.length;
-    const dp: Uint16Array[] = Array.from(
-        { length: m + 1 },
-        () => new Uint16Array(n + 1)
+    const serialize = (value: unknown) => JSON.stringify(value);
+    diffYArrayWith(arr, nextValues, serialize, serialize, (value) =>
+        toYType(value)
     );
-    for (let i = 1; i <= m; i++) {
-        for (let j = 1; j <= n; j++) {
-            if (currentSer[i - 1] === nextSer[j - 1]) {
-                dp[i][j] = dp[i - 1][j - 1] + 1;
-            } else {
-                dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
-            }
-        }
-    }
-
-    // Backtrack to collect edit operations
-    type EditOp =
-        | { type: 'keep' }
-        | { type: 'delete' }
-        | { type: 'insert'; value: unknown };
-    const ops: EditOp[] = [];
-    let i = m;
-    let j = n;
-    while (i > 0 || j > 0) {
-        if (i > 0 && j > 0 && currentSer[i - 1] === nextSer[j - 1]) {
-            ops.push({ type: 'keep' });
-            i--;
-            j--;
-        } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-            ops.push({ type: 'insert', value: nextValues[j - 1] });
-            j--;
-        } else {
-            ops.push({ type: 'delete' });
-            i--;
-        }
-    }
-    ops.reverse();
-
-    // Apply operations using a cursor
-    let cursor = 0;
-    for (const op of ops) {
-        if (op.type === 'keep') {
-            cursor++;
-        } else if (op.type === 'delete') {
-            arr.delete(cursor, 1);
-        } else {
-            arr.insert(cursor, [toYType(op.value)]);
-            cursor++;
-        }
-    }
 }
 
 /**
@@ -3431,6 +3373,46 @@ function resolveRawYMapParent(
 }
 
 /**
+ * Delete a single entry from both halves of a keyed pair (`*ById` + `*Order`),
+ * tidying stale/duplicate order entries first so numeric indices match what
+ * readers see and every occurrence of the deleted id is removed from the order.
+ */
+function deleteKeyedPairEntry(
+    byId: Y.Map<unknown>,
+    order: Y.Array<unknown>,
+    arrayKey: string,
+    mapping: { byId: string; order: string },
+    target: { kind: 'index'; index: number } | { kind: 'id'; id: string }
+): void {
+    tidyKeyedPairOrder(byId, order, arrayKey);
+    let id: unknown;
+    if (target.kind === 'index') {
+        const idx = target.index;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= order.length) {
+            return;
+        }
+        id = order.get(idx);
+    } else {
+        id = target.id;
+    }
+    if (typeof id !== 'string') {
+        throw new MissingDrawingError(
+            `The ${arrayKey} are damaged in the document: ${mapping.order} holds a value that is not an id.`
+        );
+    }
+    // Every place the order lists the id goes with the entry (two
+    // collaborators moving it at once list it twice); one left behind
+    // would name a missing entry.
+    const ids = order.toArray();
+    for (let index = ids.length - 1; index >= 0; index -= 1) {
+        if (ids[index] === id) {
+            order.delete(index, 1);
+        }
+    }
+    byId.delete(id);
+}
+
+/**
  * Delete a key/index at a deep path in a Y.Doc tree.
  * Indexed-map aware: when the path ends with `[arrayKey, index]`
  * (e.g. `['shapes', 0]`), deletes from `*ById` + `*Order`.
@@ -3489,31 +3471,15 @@ export function deleteYPath(
                 const byId = parent.get(mapping.byId);
                 const order = parent.get(mapping.order);
                 if (byId instanceof Y.Map && order instanceof Y.Array) {
-                    // The index means what readers list there.
-                    tidyKeyedPairOrder(byId, order, secondLastSeg);
-                    let id: unknown;
-                    if (typeof lastSeg === 'number') {
-                        const idx = lastSeg;
-                        if (idx < 0 || idx >= order.length) return;
-                        id = order.get(idx);
-                    } else {
-                        id = lastSeg;
-                    }
-                    if (typeof id !== 'string') {
-                        throw new MissingDrawingError(
-                            `The ${secondLastSeg} are damaged in the document: ${mapping.order} holds a value that is not an id.`
-                        );
-                    }
-                    // Every place the order lists the id goes with the
-                    // entry (two collaborators moving it at once list it
-                    // twice); one left behind would name a missing entry.
-                    const ids = order.toArray();
-                    for (let index = ids.length - 1; index >= 0; index -= 1) {
-                        if (ids[index] === id) {
-                            order.delete(index, 1);
-                        }
-                    }
-                    byId.delete(id);
+                    deleteKeyedPairEntry(
+                        byId,
+                        order,
+                        secondLastSeg,
+                        mapping,
+                        typeof lastSeg === 'number'
+                            ? { kind: 'index', index: lastSeg }
+                            : { kind: 'id', id: lastSeg }
+                    );
                     return;
                 }
                 // Indexed-map structure doesn't exist (e.g. Master.guides
@@ -3549,29 +3515,15 @@ export function deleteYPath(
                     } is missing or not a ${isYMap(byId) ? 'list' : 'map'}.`
                 );
             }
-            tidyKeyedPairOrder(byId, order, arrayKey);
-            let id: unknown;
-            if (pairKey === mapping.order) {
-                const idx = Number(lastSeg);
-                if (!Number.isInteger(idx) || idx < 0 || idx >= order.length) {
-                    return;
-                }
-                id = order.get(idx);
-            } else {
-                id = String(lastSeg);
-            }
-            if (typeof id !== 'string') {
-                throw new MissingDrawingError(
-                    `The ${arrayKey} are damaged in the document: ${mapping.order} holds a value that is not an id.`
-                );
-            }
-            const ids = order.toArray();
-            for (let index = ids.length - 1; index >= 0; index -= 1) {
-                if (ids[index] === id) {
-                    order.delete(index, 1);
-                }
-            }
-            byId.delete(id);
+            deleteKeyedPairEntry(
+                byId,
+                order,
+                arrayKey,
+                mapping,
+                pairKey === mapping.order
+                    ? { kind: 'index', index: Number(lastSeg) }
+                    : { kind: 'id', id: String(lastSeg) }
+            );
             return;
         }
     }

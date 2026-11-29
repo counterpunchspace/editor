@@ -2508,7 +2508,16 @@ export class WindowSync {
                 this._inboundGlyphCount = 0;
                 this._inboundSeedDocuments = [];
                 this._rememberSnapshotDocuments(msg.documents);
-                this._applySnapshotDocuments(msg.documents);
+                try {
+                    this._applySnapshotDocuments(msg.documents);
+                } catch (error) {
+                    this._failFullStateTransfer(
+                        error instanceof Error
+                            ? error
+                            : new Error(String(error))
+                    );
+                    return;
+                }
                 this._applySparseResidency(msg.residency, { unload: false });
                 if (msg.cloudRelayState) {
                     window.cloudPlugin?.applyRelayedConnectionState?.(
@@ -2523,7 +2532,16 @@ export class WindowSync {
                     return;
                 }
                 this._rememberSnapshotDocuments(msg.documents);
-                this._applySnapshotDocuments(msg.documents);
+                try {
+                    this._applySnapshotDocuments(msg.documents);
+                } catch (error) {
+                    this._failFullStateTransfer(
+                        error instanceof Error
+                            ? error
+                            : new Error(String(error))
+                    );
+                    return;
+                }
                 break;
 
             case 'full-state-end':
