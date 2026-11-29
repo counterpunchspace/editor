@@ -11,14 +11,21 @@ require('fake-indexeddb/auto');
 const { clear } = require('idb-keyval');
 
 const {
+    ANONYMOUS_GITHUB_ACCOUNT,
     addGitHubRepository,
     claimGitHubWorkingBranch,
     clearGitHubCredential,
+    decodeGitHubRef,
+    encodeGitHubRef,
     endGitHubChange,
     loadGitHubCredential,
     loadGitHubRepositories,
+    loadVisibleGitHubRepositories,
+    parseGitHubAdapterPath,
+    parseGitHubUrl,
     readBranch,
     removeGitHubRepository,
+    removeVisibleGitHubRepository,
     saveGitHubCredential,
     saveGitHubPullRequest
 } = require('../js/github/github-session');
@@ -149,4 +156,100 @@ test('each account keeps its own repositories across signing out', async () => {
         )
     ).toEqual(['y']);
     await expect(loadGitHubRepositories('nobody')).resolves.toEqual([]);
+});
+
+test('public repositories added while signed out stay visible and merge with signed-in lists', async () => {
+    await addGitHubRepository(
+        ANONYMOUS_GITHUB_ACCOUNT,
+        { owner: 'google', repo: 'fonts' },
+        'main'
+    );
+    expect(
+        (await loadVisibleGitHubRepositories(null)).map((r) => r.repo)
+    ).toEqual(['fonts']);
+
+    await addGitHubRepository('tester', SPEC, 'main');
+    expect(
+        (await loadVisibleGitHubRepositories('tester')).map((r) => r.repo)
+    ).toEqual(['r', 'fonts']);
+
+    await removeVisibleGitHubRepository('tester', {
+        owner: 'google',
+        repo: 'fonts'
+    });
+    expect(
+        (await loadVisibleGitHubRepositories(null)).map((r) => r.repo)
+    ).toEqual([]);
+});
+
+test('parses GitHub URLs for repos, branches, PRs, tags, commits, and raw files', () => {
+    expect(parseGitHubUrl('google/fonts')).toEqual({
+        owner: 'google',
+        repo: 'fonts',
+        ref: null,
+        path: null
+    });
+    expect(parseGitHubUrl('https://github.com/o/r/pull/42/files')).toEqual({
+        owner: 'o',
+        repo: 'r',
+        ref: { kind: 'pr', number: 42 },
+        path: null
+    });
+    expect(parseGitHubUrl('https://github.com/o/r/commit/a1b2c3d')).toEqual({
+        owner: 'o',
+        repo: 'r',
+        ref: { kind: 'commit', sha: 'a1b2c3d' },
+        path: null
+    });
+    expect(
+        parseGitHubUrl('https://github.com/o/r/releases/tag/v1.2.0')
+    ).toEqual({
+        owner: 'o',
+        repo: 'r',
+        ref: { kind: 'tag', name: 'v1.2.0' },
+        path: null
+    });
+    expect(
+        parseGitHubUrl(
+            'https://github.com/o/r/blob/feature/bold/sources/Font.glyphs'
+        )
+    ).toEqual({
+        owner: 'o',
+        repo: 'r',
+        ref: { kind: 'branch', name: 'feature' },
+        path: 'bold/sources/Font.glyphs',
+        ambiguousSegments: ['feature', 'bold', 'sources', 'Font.glyphs']
+    });
+    expect(
+        parseGitHubUrl(
+            'https://raw.githubusercontent.com/o/r/main/sources/Font.ufo/fontinfo.plist'
+        )
+    ).toEqual({
+        owner: 'o',
+        repo: 'r',
+        ref: { kind: 'branch', name: 'main' },
+        path: 'sources/Font.ufo/fontinfo.plist'
+    });
+});
+
+test('encodes/decodes refs and normalizes relative paths in adapter paths', () => {
+    const branchRef = { kind: 'branch', name: 'feature/bold' };
+    expect(decodeGitHubRef(encodeGitHubRef(branchRef))).toEqual(branchRef);
+    expect(decodeGitHubRef(encodeGitHubRef({ kind: 'pr', number: 7 }))).toEqual(
+        { kind: 'pr', number: 7 }
+    );
+
+    const parsed = parseGitHubAdapterPath(
+        `/o/r@${encodeGitHubRef(branchRef)}/sources/./masters/../Regular.ufo/fontinfo.plist`
+    );
+    expect(parsed).toEqual({
+        owner: 'o',
+        repo: 'r',
+        ref: branchRef,
+        relative: 'sources/Regular.ufo/fontinfo.plist',
+        prefix: '/o/r@branch:feature%2Fbold'
+    });
+
+    // Cannot escape repo root with `..`.
+    expect(parseGitHubAdapterPath('/o/r/../../etc/passwd')).toBeNull();
 });

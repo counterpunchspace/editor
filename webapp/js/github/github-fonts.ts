@@ -5,7 +5,14 @@ import {
     fontFormatOf,
     type FontFormatKey
 } from '../font-windows/font-formats';
-import type { GitHubRepositorySpec } from './github-session';
+import {
+    formatGitHubRefLabel,
+    formatGitHubRepoPrefix,
+    parseGitHubAdapterPath,
+    repositoryLabel,
+    type GitHubRef,
+    type GitHubRepositorySpec
+} from './github-session';
 
 export type GitHubFontSource = {
     /** Path inside the repository, with no leading slash. */
@@ -52,10 +59,22 @@ export function foldersIn(filePaths: string[]): string[] {
     return [...folders].sort((a, b) => a.localeCompare(b));
 }
 
-/** The document key of a font in a repository. */
+/** The document key of a font in a repository (optionally pinned to a ref). */
 export function gitHubFontKey(
     spec: GitHubRepositorySpec,
-    path: string
+    path: string,
+    ref?: GitHubRef | null
 ): string {
-    return `github:///${spec.owner}/${spec.repo}/${path}`;
+    const clean = path.replace(/^\/+/, '');
+    return `github://${formatGitHubRepoPrefix(spec, ref)}/${clean}`;
+}
+
+/** Display metadata for a recent `github:///...` font key. */
+export function describeGitHubFontKey(key: string): string[] {
+    const path = key.replace(/^github:\/\//, '');
+    const parsed = parseGitHubAdapterPath(path);
+    if (!parsed) return [];
+    const label = repositoryLabel(parsed);
+    const refLabel = formatGitHubRefLabel(parsed.ref);
+    return refLabel ? [label, refLabel] : [label];
 }

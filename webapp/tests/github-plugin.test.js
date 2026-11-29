@@ -157,12 +157,12 @@ describe('GitHub adapter', () => {
         expect(await github.fileExists('/elsewhere')).toBe(false);
     });
 
-    test('reads a file through the raw contents endpoint', async () => {
+    test('reads a public file through raw.githubusercontent.com and caches by blob SHA', async () => {
         const bytes = new TextEncoder().encode('font bytes');
         const calls = routeGitHub({
             [`GET ${API}/git/trees/main?recursive=1`]: () => json(TREE),
-            [`GET ${API}/contents/sources/Font.glyphs?ref=main`]: () =>
-                raw(bytes)
+            'GET https://raw.githubusercontent.com/o/r/refs/heads/main/sources/Font.glyphs':
+                () => raw(bytes)
         });
         const github = adapter();
 
@@ -171,8 +171,53 @@ describe('GitHub adapter', () => {
         // A second read comes from the blob cache.
         await github.readFile('/o/r/sources/Font.glyphs');
         expect(
-            calls.filter((call) => call.url.includes('/contents/')).length
+            calls.filter((call) =>
+                call.url.startsWith('https://raw.githubusercontent.com/')
+            ).length
         ).toBe(1);
+        expect(
+            calls.filter((call) => call.url.includes('/contents/')).length
+        ).toBe(0);
+    });
+
+    test('opens a public repository transparently without login or prior adding', async () => {
+        const bytes = new TextEncoder().encode('anonymous font');
+        const calls = [];
+        global.fetch = jest.fn(async (url, init = {}) => {
+            calls.push({ url, headers: init.headers || {} });
+            if (url === 'https://api.github.com/repos/other/repo') {
+                return json({
+                    full_name: 'other/repo',
+                    default_branch: 'main',
+                    private: false
+                });
+            }
+            if (
+                url ===
+                'https://api.github.com/repos/other/repo/git/trees/main?recursive=1'
+            ) {
+                return json(TREE);
+            }
+            if (
+                url ===
+                'https://raw.githubusercontent.com/other/repo/refs/heads/main/sources/Font.glyphs'
+            ) {
+                return raw(bytes);
+            }
+            throw new Error(`Unexpected ${url}`);
+        });
+        const github = new GitHubAdapter({
+            credential: null,
+            repositories: [],
+            load: async () => {}
+        });
+
+        const read = await github.readFile('/other/repo/sources/Font.glyphs');
+        expect(Buffer.from(read).toString('utf8')).toBe('anonymous font');
+        // No Authorization header sent when unauthenticated.
+        for (const call of calls) {
+            expect(call.headers.Authorization).toBeUndefined();
+        }
     });
 
     test('reads the open change’s branch instead of the base branch', async () => {
@@ -188,20 +233,12 @@ describe('GitHub adapter', () => {
         ]);
     });
 
-    test('rejects paths in a repository that is not added', async () => {
-        const github = adapter();
-        await expect(
-            github.readFile('/other/repo/sources/Font.glyphs')
-        ).rejects.toThrow('is not added to Counterpunch');
-    });
-
-    test('publishes one save as one commit with every file', async () => {
+    test('publishes one save as one inline-tree commit with every text file (no createBlob calls)', async () => {
         const calls = routeGitHub({
             [`GET ${API}/git/ref/heads/counterpunch-1`]: () =>
                 json({ object: { sha: 'head-1' } }),
             [`GET ${API}/git/commits/head-1`]: () =>
                 json({ tree: { sha: 'tree-1' } }),
-            [`POST ${API}/git/blobs`]: () => json({ sha: 'new-blob' }),
             [`POST ${API}/git/trees`]: () => json({ sha: 'tree-2' }),
             [`POST ${API}/git/commits`]: () => json({ sha: 'commit-2' }),
             [`PATCH ${API}/git/refs/heads/counterpunch-1`]: () => json({})
@@ -210,7 +247,9 @@ describe('GitHub adapter', () => {
 
         await github.writeFile('/o/r/sources/Font.glyphs', 'one');
         await github.writeFile('/o/r/sources/Other.ufo/fontinfo.plist', 'two');
-        expect(github.pendingRepositories()).toEqual([CHANGE]);
+        expect(github.pendingRepositories()).toEqual([
+            { owner: 'o', repo: 'r' }
+        ]);
         const result = await github.commit(CHANGE, 'Update Font');
 
         expect(result).toMatchObject({
@@ -220,12 +259,27 @@ describe('GitHub adapter', () => {
             deleted: 0
         });
 
+        expect(calls.filter((call) => call.url.includes('/git/blobs'))).toEqual(
+            []
+        );
         const treeCall = calls.find((call) => call.url === `${API}/git/trees`);
         expect(treeCall.body.base_tree).toBe('tree-1');
-        expect(treeCall.body.tree.map((entry) => entry.path).sort()).toEqual([
-            'sources/Font.glyphs',
-            'sources/Other.ufo/fontinfo.plist'
-        ]);
+        expect(treeCall.body.tree).toEqual(
+            expect.arrayContaining([
+                {
+                    path: 'sources/Font.glyphs',
+                    mode: '100644',
+                    type: 'blob',
+                    content: 'one'
+                },
+                {
+                    path: 'sources/Other.ufo/fontinfo.plist',
+                    mode: '100644',
+                    type: 'blob',
+                    content: 'two'
+                }
+            ])
+        );
 
         const commitCall = calls.find(
             (call) => call.url === `${API}/git/commits`
@@ -236,11 +290,11 @@ describe('GitHub adapter', () => {
         expect(github.hasPendingChanges()).toBe(false);
     });
 
-    test('never commits to the base branch', async () => {
+    test('never commits without a target branch', async () => {
         const github = adapter();
         await github.writeFile('/o/r/sources/Font.glyphs', 'one');
         await expect(github.commit(REPOSITORY, 'Update Font')).rejects.toThrow(
-            'no working branch'
+            'no target branch'
         );
     });
 
@@ -253,7 +307,9 @@ describe('GitHub adapter', () => {
         };
         const github = new GitHubAdapter(state);
         await github.writeFile('/o/r/sources/Font.glyphs', 'one');
-        expect(github.pendingRepositories()).toEqual([CHANGE]);
+        expect(github.pendingRepositories()).toEqual([
+            { owner: 'o', repo: 'r' }
+        ]);
     });
 
     test('keeps the saves of two repositories apart', async () => {
@@ -357,7 +413,7 @@ describe('GitHub adapter', () => {
         const github = adapter();
 
         await expect(github.requireWriteAccess(REPOSITORY)).rejects.toThrow(
-            'tester can’t write to o/r'
+            'tester can’t write directly to o/r'
         );
         expect(calls.filter((call) => call.method !== 'GET')).toEqual([]);
     });
@@ -367,7 +423,7 @@ describe('GitHub adapter', () => {
             [`GET ${API}`]: () => json({ message: 'Not Found' }, 404)
         });
         await expect(adapter().requireWriteAccess(REPOSITORY)).rejects.toThrow(
-            'tester can’t write to o/r'
+            'tester can’t write directly to o/r'
         );
     });
 
@@ -409,11 +465,12 @@ describe('GitHub adapter', () => {
             repo: ''
         }).listWritableRepositories();
         expect(found.map((entry) => entry.repo)).toEqual(['mine', 'theirs']);
-        expect(found[0]).toEqual({
+        expect(found[0]).toMatchObject({
             owner: 'o',
             repo: 'mine',
             defaultBranch: 'main',
             private: false,
+            canPush: true,
             description: ''
         });
     });

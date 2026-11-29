@@ -87,6 +87,12 @@
                     "title": "Cloud fonts",
                     "kind": "page",
                     "path": "files/05-cloud-fonts.md"
+                },
+                {
+                    "id": "files/github-repositories",
+                    "title": "GitHub repositories",
+                    "kind": "page",
+                    "path": "files/06-github-repositories.md"
                 }
             ]
         },

@@ -82,7 +82,7 @@ describe('saving to GitHub explains why it can’t', () => {
         );
 
         await expect(plugin.afterSave(SUMMARY)).rejects.toThrow(
-            'tester can’t write to o/r'
+            'tester can’t write directly to o/r'
         );
         // Nothing but the access check reached GitHub.
         expect(global.fetch.mock.calls.map(([url]) => url)).toEqual([API]);

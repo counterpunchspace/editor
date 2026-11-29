@@ -7,8 +7,11 @@ import { pluginRegistry } from '../filesystem-plugins/registry';
 import type { DiskPlugin } from '../filesystem-plugins/plugins/disk-plugin';
 import type { GitHubPlugin } from '../filesystem-plugins/plugins/github-plugin';
 import {
+    parseGitHubAdapterPath,
+    parseRepositorySpec,
     repositoryLabel,
-    type GitHubRepository
+    type GitHubRepository,
+    type GitHubRepositorySpec
 } from '../github/github-session';
 import type { FilesystemPlugin } from '../filesystem-plugins/filesystem-plugin';
 import {
@@ -152,11 +155,12 @@ async function githubState(): Promise<GitHubState> {
 function currentGitHubPlace(): { label: string; folder: string } | null {
     const font = window.fontManager?.currentFont;
     if (font?.sourcePlugin?.getId?.() !== 'github') return null;
-    const [owner, repo, ...rest] = font.path.split('/').filter(Boolean);
-    if (!owner || !repo) return null;
+    const parsed = parseGitHubAdapterPath(font.path);
+    if (!parsed) return null;
+    const parts = parsed.relative.split('/').filter(Boolean);
     return {
-        label: repositoryLabel({ owner, repo }),
-        folder: rest.slice(0, -1).join('/')
+        label: repositoryLabel(parsed),
+        folder: parts.slice(0, -1).join('/')
     };
 }
 
@@ -382,30 +386,31 @@ async function saveToCloud(name: string): Promise<boolean> {
 }
 
 /**
- * Save into a folder of a repository. The plugin publishes the save as a
- * commit on the repository's working branch and keeps its pull request up
- * to date.
+ * Save into a folder of a repository. Prompts for GitHub sign-in if needed,
+ * then lets the plugin choose the target branch, PR, or fork.
  */
 async function saveToGitHub(
     fileName: string,
     glyphsVersion: GlyphsFormatVersion | undefined,
-    repository: GitHubRepository,
+    spec: GitHubRepositorySpec,
     folder: string
 ): Promise<void> {
     const github = plugin<GitHubPlugin>('github');
     if (!github) throw new Error('GitHub is not available.');
+    await github.ensureCredential('Sign in to GitHub to save this font.');
     const inside = folder.replace(/^\/+|\/+$/g, '');
-    const path = `/${repository.owner}/${repository.repo}/${inside ? `${inside}/` : ''}${fileName}`;
+    const path = `/${spec.owner}/${spec.repo}/${inside ? `${inside}/` : ''}${fileName}`;
     ensureNotOpenElsewhere(`github://${path}`, fileName);
     const exists = await github.getAdapter().fileExists(path);
     if (
         exists &&
         !confirm(
-            `“${fileName}” already exists in ${repositoryLabel(repository)}. Replace it?`
+            `“${fileName}” already exists in ${repositoryLabel(spec)}. Replace it?`
         )
     ) {
         throw new DOMException('Replace declined', 'AbortError');
     }
+    github.clearSessionSavePlan(spec, null);
     await saveCurrentFontAs(github, path, { exists, glyphsVersion });
 }
 
@@ -472,9 +477,10 @@ export async function showSaveAsDialog(
         </div>
         <div data-github-fields hidden>
             <div class="font-window-fields"><div class="font-window-field-row">
-                <label>Repository<span class="font-window-control">${icon('code')}<select data-github-repository></select></span></label>
+                <label>Repository<span class="font-window-control">${icon('code')}<input type="text" data-github-repository list="font-window-github-repos" placeholder="owner/repository" spellcheck="false" autocomplete="off"></span></label>
                 <label>Folder<span class="font-window-control">${icon('folder')}<input type="text" data-github-folder list="font-window-github-folders" placeholder="Top of the repository" spellcheck="false" autocomplete="off"></span></label>
             </div></div>
+            <datalist id="font-window-github-repos"></datalist>
             <datalist id="font-window-github-folders"></datalist>
         </div>
         <div class="font-window-dialog-actions">
@@ -500,27 +506,37 @@ export async function showSaveAsDialog(
     const githubFields = body.querySelector(
         '[data-github-fields]'
     ) as HTMLElement;
-    const githubRepositorySelect = body.querySelector(
+    const githubRepositoryInput = body.querySelector(
         '[data-github-repository]'
-    ) as HTMLSelectElement;
+    ) as HTMLInputElement;
+    const githubRepoList = body.querySelector(
+        '#font-window-github-repos'
+    ) as HTMLDataListElement;
     const githubFolderInput = body.querySelector(
         '[data-github-folder]'
     ) as HTMLInputElement;
     const githubFolderList = body.querySelector(
         '#font-window-github-folders'
     ) as HTMLDataListElement;
-    const githubRepository = (): GitHubRepository | null =>
-        github.repositories[Number(githubRepositorySelect.value)] ?? null;
+    const githubRepositorySpec = (): GitHubRepositorySpec | null =>
+        parseRepositorySpec(githubRepositoryInput.value);
 
     /** Offer the repository's folders; keep a folder already typed. */
     const loadGitHubFolders = async () => {
-        const repository = githubRepository();
+        const spec = githubRepositorySpec();
         const github = plugin<GitHubPlugin>('github');
         githubFolderList.innerHTML = '';
-        if (!repository || !github) return;
+        if (!spec || !github) return;
         try {
-            const folders = await github.foldersOf(repository);
-            if (githubRepository() !== repository) return;
+            const folders = await github.foldersOf(spec);
+            const current = githubRepositorySpec();
+            if (
+                !current ||
+                repositoryLabel(current).toLowerCase() !==
+                    repositoryLabel(spec).toLowerCase()
+            ) {
+                return;
+            }
             githubFolderList.innerHTML = folders
                 .filter(Boolean)
                 .map((folder) => `<option value="${escapeHtml(folder)}">`)
@@ -529,21 +545,28 @@ export async function showSaveAsDialog(
             console.warn('Could not list the repository’s folders', error);
         }
     };
-    githubRepositorySelect.addEventListener('change', () => {
+    githubRepositoryInput.addEventListener('change', () => {
         githubFolderInput.value = '';
         void loadGitHubFolders();
     });
 
-    /** Fill the repository choice, starting where the font lives. */
+    /** Fill the repository suggestions, starting where the font lives. */
     const fillGitHubFields = () => {
         const place = currentGitHubPlace();
-        githubRepositorySelect.innerHTML = github.repositories
+        githubRepoList.innerHTML = github.repositories
             .map(
-                (repository, index) =>
-                    `<option value="${index}"${repositoryLabel(repository).toLowerCase() === place?.label.toLowerCase() ? ' selected' : ''}>${escapeHtml(repositoryLabel(repository))}</option>`
+                (repository) =>
+                    `<option value="${escapeHtml(repositoryLabel(repository))}">`
             )
             .join('');
-        if (place && githubRepository()) {
+        if (!githubRepositoryInput.value) {
+            githubRepositoryInput.value =
+                place?.label ??
+                (github.repositories[0]
+                    ? repositoryLabel(github.repositories[0])
+                    : '');
+        }
+        if (place && !githubFolderInput.value) {
             githubFolderInput.value = place.folder;
         }
         void loadGitHubFolders();
@@ -646,14 +669,11 @@ export async function showSaveAsDialog(
         fileName: string,
         version: GlyphsFormatVersion | undefined
     ) => {
-        const repository = githubRepository();
-        if (!repository) throw new Error('Choose a repository.');
-        await saveToGitHub(
-            fileName,
-            version,
-            repository,
-            githubFolderInput.value
-        );
+        const spec = githubRepositorySpec();
+        if (!spec) {
+            throw new Error('Enter a GitHub repository as owner/name.');
+        }
+        await saveToGitHub(fileName, version, spec, githubFolderInput.value);
     };
 
     go.addEventListener('click', async () => {

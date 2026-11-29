@@ -217,17 +217,24 @@ class SaveButton {
                 `⏱️ Total save duration: ${totalDuration.toFixed(0)}ms`
             );
         } catch (error) {
-            console.error('[SaveButton]', 'Error saving font:', error);
+            const cancelled =
+                error instanceof DOMException && error.name === 'AbortError';
+            if (!cancelled) {
+                console.error('[SaveButton]', 'Error saving font:', error);
+            }
             // Only show error if callbacks haven't already handled it
             // (callbacks might have been called even if we got an error here)
             if (this.isSaving) {
                 this.isSaving = false;
-                this.showError();
+                if (!cancelled) this.showError();
+                else this.updateButtonState();
             }
-            // Say why: the button alone only flashes.
-            showNotice(
-                `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
-            );
+            if (!cancelled) {
+                // Say why: the button alone only flashes.
+                showNotice(
+                    `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
+                );
+            }
         } finally {
             endLoadingCursor();
         }

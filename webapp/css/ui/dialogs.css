@@ -752,6 +752,32 @@
     margin-left: auto;
 }
 
+.github-ref-select {
+    max-width: 240px;
+    padding: 3px 6px;
+    border: 1px solid var(--border-primary);
+    border-radius: 4px;
+    background: var(--background-secondary);
+    color: var(--text-primary);
+    font-size: 12px;
+}
+
+.github-radio-row,
+.github-checkbox-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.github-radio-row input,
+.github-checkbox-row input {
+    margin: 0;
+    flex-shrink: 0;
+}
+
 .github-account {
     display: flex;
     align-items: center;

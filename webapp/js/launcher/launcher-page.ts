@@ -58,13 +58,13 @@ import {
     clearGitHubCredential,
     loadGitHubCredential,
     onGitHubSignIn,
-    loadGitHubRepositories,
+    loadVisibleGitHubRepositories,
     saveGitHubCredential,
     type GitHubCredential,
     type GitHubRepository,
     type GitHubRepositorySpec
 } from '../github/github-session';
-import { gitHubFontKey } from '../github/github-fonts';
+import { describeGitHubFontKey, gitHubFontKey } from '../github/github-fonts';
 import {
     githubAvatarHtml,
     showAddGitHubRepository,
@@ -454,20 +454,19 @@ let githubRepositories: GitHubRepository[] = [];
 
 /** Whether a window has a font from the repository open. */
 function hasOpenGitHubFont(spec: GitHubRepositorySpec): boolean {
-    const prefix = gitHubFontKey(spec, '').toLowerCase();
-    return [...recents.keys()].some(
-        (key) =>
-            key.toLowerCase().startsWith(prefix) && !!documentOpenState(key)
-    );
+    const base = `github:///${spec.owner}/${spec.repo}`.toLowerCase();
+    return [...recents.keys()].some((key) => {
+        const lower = key.toLowerCase();
+        return (
+            (lower.startsWith(`${base}/`) || lower.startsWith(`${base}@`)) &&
+            !!documentOpenState(key)
+        );
+    });
 }
 
-/** After a sign-in, a first-time user goes straight to adding a repository. */
+/** After a sign-in, refresh the repository list. */
 async function afterGitHubSignIn(): Promise<void> {
     await refresh();
-    if (githubCredential && !githubRepositories.length) {
-        await showAddGitHubRepository(githubCredential, githubRepositories);
-        await refresh();
-    }
 }
 
 // github-login.html (the sign-in popup) stores the login and announces it.
@@ -490,10 +489,6 @@ async function manageGitHubAccount(): Promise<void> {
 }
 
 function openFromGitHub(): void {
-    if (!githubCredential) {
-        startGitHubSignIn();
-        return;
-    }
     showGitHubRepositories({
         credential: githubCredential,
         repositories: githubRepositories,
@@ -503,26 +498,19 @@ function openFromGitHub(): void {
     });
 }
 
-/** Fonts opened from GitHub, with the repository they came from. */
+/** Fonts opened from GitHub, with the repository and ref they came from. */
 function githubRows(): Row[] {
     return [...recents.values()]
         .filter((recent) => recent.source === 'github')
-        .map((recent) => {
-            const repository = recent.key
-                .replace(/^github:\/\/\//, '')
-                .split('/')
-                .slice(0, 2)
-                .join('/');
-            return {
-                key: recent.key,
-                name: recent.name,
-                format: fontFormatOf(recent.name),
-                icon: rowIcon(recent.name),
-                lastOpened: recent.lastOpened,
-                where: [repository],
-                action: 'forget' as const
-            };
-        })
+        .map((recent) => ({
+            key: recent.key,
+            name: recent.name,
+            format: fontFormatOf(recent.name),
+            icon: rowIcon(recent.name),
+            lastOpened: recent.lastOpened,
+            where: describeGitHubFontKey(recent.key),
+            action: 'forget' as const
+        }))
         .sort((a, b) => (b.lastOpened ?? 0) - (a.lastOpened ?? 0));
 }
 
@@ -622,22 +610,22 @@ function render(): void {
     html += groupHtml(
         'GitHub',
         'code',
-        !githubCredential
-            ? `<div class="launcher-callout"><span>Open fonts from GitHub repositories and save your edits as pull requests.</span><span class="launcher-callout-actions"><button type="button" class="dialog-button" data-github-connect>Connect GitHub</button><button type="button" class="launcher-link" data-github-token>Use an access token instead</button></span></div>`
-            : !githubRepositories.length
-              ? `<div class="launcher-callout"><span>Add a repository to open its fonts.</span><button type="button" class="dialog-button" data-github-add>Add repository…</button></div>`
-              : listHtml(
-                    'github',
-                    github,
-                    'Fonts you open from GitHub show up here.'
-                ),
+        github.length
+            ? listHtml(
+                  'github',
+                  github,
+                  'Fonts you open from GitHub show up here.'
+              )
+            : githubRepositories.length
+              ? `<div class="launcher-callout"><span>Browse branches, pull requests, and tags in your added repositories.</span><button type="button" class="dialog-button" data-github-browse>Open…</button></div>`
+              : `<div class="launcher-callout"><span>Open fonts from any public GitHub repository without signing in. Saving asks you to sign in.</span><span class="launcher-callout-actions"><button type="button" class="dialog-button" data-github-add>Add repository or URL…</button></span></div>`,
         '',
-        githubCredential && githubRepositories.length
+        githubRepositories.length
             ? '<button type="button" class="launcher-link" data-github-browse>Open…</button>'
             : '',
         githubCredential
             ? `<button type="button" class="launcher-login" data-github-account title="GitHub account">${githubAvatarHtml(githubCredential, 'launcher-login-avatar')}<span>${escapeHtml(githubCredential.login)}</span></button>`
-            : ''
+            : '<span class="launcher-callout-actions"><button type="button" class="launcher-link" data-github-connect>Connect GitHub</button><button type="button" class="launcher-link" data-github-token>Token</button></span>'
     );
     html += groupHtml(
         'Browser storage',
@@ -661,8 +649,10 @@ $('launcher-recents').addEventListener('click', async (event) => {
         await manageGitHubAccount();
         return;
     }
-    if (target.closest('[data-github-add]') && githubCredential) {
-        await showAddGitHubRepository(githubCredential, githubRepositories);
+    if (target.closest('[data-github-add]')) {
+        await showAddGitHubRepository(githubCredential, githubRepositories, {
+            openFont: (font) => openFontWindow(font)
+        });
         await refresh();
         return;
     }
@@ -1048,10 +1038,11 @@ async function refresh(): Promise<void> {
         loadGitHubCredential()
     ]);
     githubCredential = credential;
-    // Each GitHub account has its own list, kept across signing out.
-    githubRepositories = credential
-        ? await loadGitHubRepositories(credential.login)
-        : [];
+    // Public repositories stay visible when signed out; signed-in accounts
+    // also see their own list.
+    githubRepositories = await loadVisibleGitHubRepositories(
+        credential?.login ?? null
+    );
     await Promise.all(
         docs.map(async (doc) =>
             chains.set(doc.id, await folderChain(doc).catch(() => []))

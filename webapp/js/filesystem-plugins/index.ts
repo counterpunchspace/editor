@@ -1,7 +1,7 @@
 import { Logger } from '../logger';
 import { pluginRegistry } from './registry';
 import { DiskPlugin } from './plugins/disk-plugin';
-import { GitHubPlugin } from './plugins/github-plugin';
+import { browserGitHubPrompts, GitHubPlugin } from './plugins/github-plugin';
 import { MemoryPlugin } from './plugins/memory-plugin';
 
 export { FilesystemPlugin, type CanAddGlyphsResult } from './filesystem-plugin';
@@ -14,7 +14,7 @@ const console = new Logger('FilesystemPlugins');
 
 pluginRegistry.register(new MemoryPlugin());
 pluginRegistry.register(new DiskPlugin());
-pluginRegistry.register(new GitHubPlugin());
+pluginRegistry.register(new GitHubPlugin({ prompts: browserGitHubPrompts }));
 pluginRegistry.setDefault('memory');
 
 console.log(

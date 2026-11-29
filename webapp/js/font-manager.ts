@@ -1140,12 +1140,10 @@ class OpenedFont {
                 const path = joinSourcePath(root, relativePath);
                 markManagedFileInternalWrite(pluginId, path);
                 await adapter.writeFile(path, text);
-                state.record(relativePath, text);
             }
         );
         for (const relativePath of stale) {
             await adapter.deleteItem(joinSourcePath(root, relativePath), false);
-            state.forget(relativePath);
         }
         console.log(
             `Saved ${this.path}: ${changed.length} file(s) written, ${stale.length} removed`
@@ -1155,6 +1153,12 @@ class OpenedFont {
             glyphs: plan.full ? null : plan.glyphs,
             fontLevel: plan.full || plan.fontLevel
         });
+        for (const [relativePath, text] of changed) {
+            state.record(relativePath, text);
+        }
+        for (const relativePath of stale) {
+            state.forget(relativePath);
+        }
 
         this.folderSaveTracker.reset();
         this.needsRecompile = false;

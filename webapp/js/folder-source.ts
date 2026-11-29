@@ -272,36 +272,50 @@ export function joinSourcePath(root: string, relativePath: string): string {
     return `${root.replace(/\/+$/, '')}/${relativePath}`;
 }
 
-/**
- * Reads the files opening a UFO or package needs, by path relative to
- * `rootPath`, several at a time.
- */
-export async function collectFolderSourceEntries(
+type RateLimitCheckingAdapter = FileSystemAdapter & {
+    checkRateLimitForFiles?: (paths: string[]) => Promise<void>;
+};
+
+async function collectFolderSourceFilePaths(
     adapter: FileSystemAdapter,
     rootPath: string,
     format: Exclude<FolderSourceFormat, 'designspace'>
-): Promise<Record<string, Uint8Array>> {
+): Promise<string[]> {
     const root = rootPath.replace(/\/+$/, '');
     const files: string[] = [];
-    const walk = async (directory: string): Promise<void> => {
+    const walk = async (
+        directory: string,
+        relPrefix: string
+    ): Promise<void> => {
         const items = await adapter.scanDirectory(directory);
-        const subdirectories: string[] = [];
-        for (const item of Object.values(items)) {
-            const relativePath = item.path
-                .slice(root.length)
-                .replace(/^\/+/, '');
+        const subdirectories: Array<{ path: string; relPrefix: string }> = [];
+        for (const [name, item] of Object.entries(items)) {
+            const relativePath = relPrefix ? `${relPrefix}/${name}` : name;
             if (item.is_dir) {
                 if (isFolderSourceDirectory(format, relativePath)) {
-                    subdirectories.push(item.path);
+                    subdirectories.push({
+                        path: item.path,
+                        relPrefix: relativePath
+                    });
                 }
             } else if (isFolderSourceFile(format, relativePath)) {
                 files.push(relativePath);
             }
         }
-        await Promise.all(subdirectories.map(walk));
+        await Promise.all(
+            subdirectories.map((sub) => walk(sub.path, sub.relPrefix))
+        );
     };
-    await walk(root);
+    await walk(root, '');
+    return files;
+}
 
+async function readFolderSourceFiles(
+    adapter: FileSystemAdapter,
+    rootPath: string,
+    files: string[]
+): Promise<Record<string, Uint8Array>> {
+    const root = rootPath.replace(/\/+$/, '');
     const entries: Record<string, Uint8Array> = {};
     let next = 0;
     const readNext = async (): Promise<void> => {
@@ -316,6 +330,27 @@ export async function collectFolderSourceEntries(
         Array.from({ length: FOLDER_READ_CONCURRENCY }, () => readNext())
     );
     return entries;
+}
+
+/**
+ * Reads the files opening a UFO or package needs, by path relative to
+ * `rootPath`, several at a time.
+ */
+export async function collectFolderSourceEntries(
+    adapter: FileSystemAdapter,
+    rootPath: string,
+    format: Exclude<FolderSourceFormat, 'designspace'>
+): Promise<Record<string, Uint8Array>> {
+    const root = rootPath.replace(/\/+$/, '');
+    const files = await collectFolderSourceFilePaths(adapter, root, format);
+    const check = (adapter as RateLimitCheckingAdapter).checkRateLimitForFiles;
+    if (typeof check === 'function') {
+        await check.call(
+            adapter,
+            files.map((relativePath) => joinSourcePath(root, relativePath))
+        );
+    }
+    return readFolderSourceFiles(adapter, root, files);
 }
 
 /** The UFOs a designspace document names, relative to its folder. */
@@ -344,13 +379,29 @@ export async function readFolderSource(
     const ufoDirs = await designspaceUfoDirs(
         new TextDecoder().decode(documentBytes)
     );
-    const entries: Record<string, Uint8Array> = { [document]: documentBytes };
-    for (const ufo of ufoDirs) {
-        const ufoEntries = await collectFolderSourceEntries(
-            adapter,
-            joinSourcePath(root, ufo),
-            'ufo'
+    // Walk all UFOs first so rate-limit-aware adapters can pre-check the
+    // combined file count across the entire designspace before fetching files.
+    const ufoFileLists = await Promise.all(
+        ufoDirs.map(async (ufo) => ({
+            ufo,
+            ufoRoot: joinSourcePath(root, ufo),
+            files: await collectFolderSourceFilePaths(
+                adapter,
+                joinSourcePath(root, ufo),
+                'ufo'
+            )
+        }))
+    );
+    const check = (adapter as RateLimitCheckingAdapter).checkRateLimitForFiles;
+    if (typeof check === 'function') {
+        const allPaths = ufoFileLists.flatMap(({ ufoRoot, files }) =>
+            files.map((inner) => joinSourcePath(ufoRoot, inner))
         );
+        await check.call(adapter, allPaths);
+    }
+    const entries: Record<string, Uint8Array> = { [document]: documentBytes };
+    for (const { ufo, ufoRoot, files } of ufoFileLists) {
+        const ufoEntries = await readFolderSourceFiles(adapter, ufoRoot, files);
         for (const [inner, bytes] of Object.entries(ufoEntries)) {
             entries[`${ufo}/${inner}`] = bytes;
         }

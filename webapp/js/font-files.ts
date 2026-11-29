@@ -32,8 +32,11 @@ export function missingFontUrlAction(
 import {
     pluginRegistry,
     FilesystemPlugin,
-    DiskPlugin
+    DiskPlugin,
+    GitHubPlugin
 } from './filesystem-plugins';
+import { GitHubRateLimitError } from './github/github-client';
+import { showGitHubRateLimitDialog } from './github/github-save-dialogs';
 import { Logger } from './logger';
 const { waitForFontEditorReady } = require('./editor-startup-ready.js');
 import {
@@ -896,9 +899,12 @@ async function openFont(
         timelineMark('font.open.failed');
         timelineSpanEnd(openSpan);
         console.error('Error opening font:', error);
-        alert(`Error opening font: ${getErrorMessage(error)}`);
         // Reset cursor on error
         endLoadingCursor();
+        if (error instanceof GitHubRateLimitError) {
+            throw error;
+        }
+        alert(`Error opening font: ${getErrorMessage(error)}`);
     }
 }
 
@@ -1268,18 +1274,43 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
 
-            // The launcher signs in and picks GitHub fonts; the window reads
-            // the font straight from the repository.
+            // Open GitHub fonts directly (even without signing in for public
+            // repos). If a rate limit hits, offer to sign in and retry.
             const githubPlugin =
-                pluginId === 'github' ? pluginRegistry.get('github') : null;
+                pluginId === 'github'
+                    ? (pluginRegistry.get('github') as GitHubPlugin | null)
+                    : null;
             if (githubPlugin && fontPath) {
-                try {
+                const openGitHubFromUrl = async (): Promise<void> => {
                     const ready = waitForUrlOpenFontReady(fontPath);
                     await openFont(fontPath, undefined, {
                         sourcePluginOverride: githubPlugin
                     });
                     await ready;
+                };
+                try {
+                    await openGitHubFromUrl();
                 } catch (error: unknown) {
+                    if (error instanceof GitHubRateLimitError) {
+                        const signedIn = await showGitHubRateLimitDialog(error);
+                        if (signedIn) {
+                            await githubPlugin.refresh();
+                            try {
+                                await openGitHubFromUrl();
+                                return;
+                            } catch (retryError: unknown) {
+                                console.error(
+                                    'Failed to open GitHub font after sign-in:',
+                                    retryError
+                                );
+                                showFontUnavailable(
+                                    'This font couldn’t be opened from GitHub',
+                                    getErrorMessage(retryError)
+                                );
+                                return;
+                            }
+                        }
+                    }
                     console.error(
                         'Failed to open GitHub font from URL params:',
                         error

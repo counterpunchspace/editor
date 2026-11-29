@@ -1,6 +1,6 @@
 # Unreleased
 
-- **Add items here** for the next release (Replace this comment)
+- **GitHub repositories open without signing in, with full branch, pull request, fork, and multi-file support**: Fonts in public GitHub repositories now open transparently without logging in or adding a token, using `raw.githubusercontent.com` so large `.ufo`, `.designspace`, and `.glyphspackage` sources don’t hit the anonymous API rate limit. Counterpunch asks you to sign in only when you save (or when an API rate limit is reached), supports opening and saving across branches, pull requests (including draft and fork PRs), tags, commits, and server-side forks, and commits multi-file sources inline in a single request.
 
 # v0.4.5
 
