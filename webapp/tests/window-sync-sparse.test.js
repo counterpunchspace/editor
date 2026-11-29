@@ -1201,4 +1201,64 @@ describe('linked window collaborator relay', () => {
             window.cloudPlugin = prevCloudPlugin;
         }
     });
+
+    test('requestHydration coalesces identical in-flight requests so re-entrant fontModelSync compiles cannot amplify into a storm', async () => {
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => false,
+            isLinkedWindow: () => true
+        };
+        const bridge = {
+            windowId: 'linked',
+            onLocalUpdate: () => {}
+        };
+        const sync = new WindowSync(bridge, 'test-coalesce-hydration-request');
+        const sent = [];
+        sync._send = (msg) => {
+            sent.push(msg);
+            return true;
+        };
+        try {
+            const p1 = sync.requestHydration({
+                text: 'abc',
+                glyphNames: ['b', 'a'],
+                purpose: 'ui'
+            });
+            const p2 = sync.requestHydration({
+                text: 'abc',
+                glyphNames: ['a', 'b', 'a'],
+                purpose: 'ui'
+            });
+            expect(p2).toBe(p1);
+            expect(sent).toHaveLength(1);
+            expect(sent[0].type).toBe('hydration-request');
+
+            sync._handleMessage({
+                type: 'hydration-result',
+                requestId: sent[0].requestId,
+                glyphNames: ['a', 'b'],
+                windowId: 'main',
+                sessionId: 'test'
+            });
+            await expect(p1).resolves.toEqual(['a', 'b']);
+
+            // After settlement, a subsequent request sends again.
+            const p3 = sync.requestHydration({
+                text: 'abc',
+                glyphNames: ['a', 'b'],
+                purpose: 'ui'
+            });
+            expect(sent).toHaveLength(2);
+            sync._handleMessage({
+                type: 'hydration-result',
+                requestId: sent[1].requestId,
+                glyphNames: ['a', 'b'],
+                windowId: 'main',
+                sessionId: 'test'
+            });
+            await expect(p3).resolves.toEqual(['a', 'b']);
+        } finally {
+            sync.destroy();
+        }
+    });
 });

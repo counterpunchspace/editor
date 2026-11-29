@@ -552,6 +552,7 @@ export class WindowSync {
             timer: ReturnType<typeof setTimeout>;
         }
     >();
+    private _inFlightHydrationByKey = new Map<string, Promise<string[]>>();
     private _mainLockRelease: (() => void) | null = null;
     private _mainLockWatch: AbortController | null = null;
     private _mainPingTimer: ReturnType<typeof setInterval> | null = null;
@@ -1018,8 +1019,17 @@ export class WindowSync {
      * their own cloud sockets; the result arrives after the relayed shards.
      */
     requestHydration(input: LinkedWindowHydrationRequest): Promise<string[]> {
+        const key = `${input.purpose ?? ''}\0${input.text ?? ''}\0${[
+            ...new Set((input.glyphNames ?? []).filter(Boolean))
+        ]
+            .sort()
+            .join(',')}`;
+        const existing = this._inFlightHydrationByKey.get(key);
+        if (existing) {
+            return existing;
+        }
         const requestId = `${this._bridge.windowId}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-        return new Promise((resolve, reject) => {
+        const promise = new Promise<string[]>((resolve, reject) => {
             const timer = setTimeout(() => {
                 this._hydrationRequests.delete(requestId);
                 reject(
@@ -1038,7 +1048,13 @@ export class WindowSync {
                 windowId: this._bridge.windowId,
                 sessionId: this._sessionId
             });
+        }).finally(() => {
+            if (this._inFlightHydrationByKey.get(key) === promise) {
+                this._inFlightHydrationByKey.delete(key);
+            }
         });
+        this._inFlightHydrationByKey.set(key, promise);
+        return promise;
     }
 
     /** Relay glyph revision tokens to linked windows (all when no ids given). */
@@ -1779,6 +1795,7 @@ export class WindowSync {
             this._hydrationRequests.delete(requestId);
             pending.reject(destroyed);
         }
+        this._inFlightHydrationByKey.clear();
         this._pendingYjsMessages = [];
         this._pendingResidency = null;
         this._inboundFlushScheduled = false;

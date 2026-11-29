@@ -1228,6 +1228,10 @@ class FontManager {
     editingSubsetSnapshotGlyphs: string[];
     editingSubsetSnapshotKey: string;
     coveredSparseHydrationKey: string | null = null;
+    private pendingSparseHydrationForCompile: {
+        key: string;
+        promise: Promise<void>;
+    } | null = null;
     private localSparseHydrator: LocalSparseHydrator | null = null;
     private editingCompileInFlight: Promise<unknown> | null = null;
     private editingCompileEnqueueGen = 0;
@@ -4087,6 +4091,10 @@ class FontManager {
         if (this.coveredSparseHydrationKey === coverageKey) {
             return;
         }
+        if (this.pendingSparseHydrationForCompile?.key === coverageKey) {
+            await this.pendingSparseHydrationForCompile.promise;
+            return;
+        }
         const request = {
             text,
             glyphNames: [
@@ -4099,14 +4107,27 @@ class FontManager {
             // edited. Cloud sparse rooms keep `ui` to match sparse open.
             purpose: (isLocal ? 'compile' : 'ui') as 'compile' | 'ui'
         };
-        if (typeof this.ensureSparseHydration === 'function') {
-            await this.ensureSparseHydration(request);
-        } else if (isLocal && this.localSparseHydrator) {
-            await this.localSparseHydrator.ensureHydrated(request);
-        } else if (typeof plugin?.ensureSparseHydration === 'function') {
-            await plugin.ensureSparseHydration(request);
+        const run = (async () => {
+            if (typeof this.ensureSparseHydration === 'function') {
+                await this.ensureSparseHydration(request);
+            } else if (isLocal && this.localSparseHydrator) {
+                await this.localSparseHydrator.ensureHydrated(request);
+            } else if (typeof plugin?.ensureSparseHydration === 'function') {
+                await plugin.ensureSparseHydration(request);
+            }
+            this.coveredSparseHydrationKey = coverageKey;
+        })();
+        this.pendingSparseHydrationForCompile = {
+            key: coverageKey,
+            promise: run
+        };
+        try {
+            await run;
+        } finally {
+            if (this.pendingSparseHydrationForCompile?.promise === run) {
+                this.pendingSparseHydrationForCompile = null;
+            }
         }
-        this.coveredSparseHydrationKey = coverageKey;
     }
 
     getConstrainedEditingSubsetGlyphs(): string[] {
