@@ -610,7 +610,7 @@ export const cloudPluginOpenMethods = {
         currentFont.needsRecompile = false;
         currentFont.hasUnsavedChanges = false;
 
-        const fileUri = `cloud:///${assetId}`;
+        const fileUri = `cloud://${assetId}`;
         if (window.stateManager) {
             window.stateManager.editor_file = fileUri;
         }

@@ -61,7 +61,7 @@ export function documentKeyFromUrl(search = location.search): string | null {
     const file = params.get('file');
     if (file) return file;
     const draft = params.get('new');
-    return draft ? `new:///${draft}` : null;
+    return draft ? `new://${draft}` : null;
 }
 
 /** Same-font view windows (Window → Open In New Window) are not font windows. */

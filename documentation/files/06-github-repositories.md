@@ -14,7 +14,41 @@ In the launcher’s **GitHub** group, click **Add repository or URL…** and ent
 - A pull request (`…/pull/42`)
 - A release tag (`…/releases/tag/v1.2.0`) or a specific commit (`…/commit/a1b2c3d`)
 
-If you paste a direct link to a font file, Counterpunch adds the repository and opens the font right away. Direct `github:///…` links also open transparently without adding the repository first.
+If you paste a direct link to a font file, Counterpunch adds the repository and opens the font right away.
+
+## Sharing links
+
+You can link straight to a font, branch, pull request, tag, commit, or repository on GitHub so anyone can open it in Counterpunch with one click — for example, in a repository’s `README.md`, an issue, or a pull request comment.
+
+Prefix any normal GitHub URL with `https://editor.counterpunch.space/?file=`:
+
+- **A font file or package:**
+  `https://editor.counterpunch.space/?file=https://github.com/owner/repo/blob/main/sources/Font.glyphs`
+  `https://editor.counterpunch.space/?file=https://github.com/owner/repo/tree/main/sources/Font.ufo`
+- **A branch whose name contains slashes:**
+  `https://editor.counterpunch.space/?file=https://github.com/owner/repo/blob/feature/bold/sources/Font.glyphs`
+- **A pull request (same-repo or fork PR):**
+  `https://editor.counterpunch.space/?file=https://github.com/owner/repo/pull/42`
+- **A specific commit or release tag:**
+  `https://editor.counterpunch.space/?file=https://github.com/owner/repo/commit/a1b2c3d`
+  `https://editor.counterpunch.space/?file=https://github.com/owner/repo/releases/tag/v1.2.0`
+- **A whole repository or subfolder:**
+  `https://editor.counterpunch.space/?file=https://github.com/owner/repo`
+  `https://editor.counterpunch.space/?file=https://github.com/owner/repo/tree/main/sources`
+- **A `raw.githubusercontent.com` file link:**
+  `https://editor.counterpunch.space/?file=https://raw.githubusercontent.com/owner/repo/main/sources/Font.glyphs`
+
+When a link points to a repository, folder, pull request, tag, or commit rather than a single font, Counterpunch opens the font automatically if there is only one, or shows a quick picker if there are several.
+
+You can also use the short `github://` form (`github://owner/repo/path/inside/repo`), with an optional `@branch:`, `@pr:`, `@tag:`, or `@commit:` ref after the repository name:
+
+```text
+https://editor.counterpunch.space/?file=github://owner/repo/sources/Font.glyphs
+https://editor.counterpunch.space/?file=github://owner/repo@pr:42/sources/Font.ufo
+https://editor.counterpunch.space/?file=github://owner/repo@branch:feature%2Fbold/sources/Family.designspace
+https://editor.counterpunch.space/?file=github://owner/repo@tag:v1.2.0/sources/Font.glyphs
+https://editor.counterpunch.space/?file=github://owner/repo@commit:a1b2c3d/sources/Font.glyphs
+```
 
 ## Branches, pull requests, tags, and commits
 

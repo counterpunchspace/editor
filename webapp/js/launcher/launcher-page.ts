@@ -84,7 +84,7 @@ import { showUpdateInfo } from '../update-info';
 
 const console = new Logger('Launcher');
 
-const SAMPLE_FONT_KEY = 'memory:///user/Fustat.glyphs';
+const SAMPLE_FONT_KEY = 'memory://Fustat.glyphs';
 const ROWS_SHOWN = 5;
 
 document.title = 'Counterpunch';
@@ -381,7 +381,7 @@ function unsavedRows(): Row[] {
     for (const win of fontWindows()) {
         try {
             const key = win.counterpunchWindows?.documentKey;
-            if (!key?.startsWith('new:///')) continue;
+            if (!key?.startsWith('new://')) continue;
             rows.push({
                 key,
                 name: win.fontManager?.currentFont?.name || 'Untitled',
@@ -415,7 +415,7 @@ function diskRows(): Row[] {
 function browserRows(): Row[] {
     return browserFonts
         .map((name) => {
-            const key = `memory:///user/${name}`;
+            const key = `memory://${name}`;
             return {
                 key,
                 name,
@@ -423,7 +423,7 @@ function browserRows(): Row[] {
                 icon: rowIcon(name),
                 lastOpened: recents.get(key)?.lastOpened ?? null,
                 action:
-                    examplesKnown && !isExampleFontPath(`/user/${name}`)
+                    examplesKnown && !isExampleFontPath(name)
                         ? ('delete' as const)
                         : undefined
             };
@@ -434,7 +434,7 @@ function browserRows(): Row[] {
 function cloudRows(): Row[] {
     return (cloudAssets ?? [])
         .map((asset) => {
-            const key = `cloud:///${asset.id}`;
+            const key = `cloud://${asset.id}`;
             return {
                 key,
                 name: asset.name,
@@ -454,9 +454,9 @@ let githubRepositories: GitHubRepository[] = [];
 
 /** Whether a window has a font from the repository open. */
 function hasOpenGitHubFont(spec: GitHubRepositorySpec): boolean {
-    const base = `github:///${spec.owner}/${spec.repo}`.toLowerCase();
+    const base = `github://${spec.owner}/${spec.repo}`.toLowerCase();
     return [...recents.keys()].some((key) => {
-        const lower = key.toLowerCase();
+        const lower = key.replace(/^github:\/\/\//i, 'github://').toLowerCase();
         return (
             (lower.startsWith(`${base}/`) || lower.startsWith(`${base}@`)) &&
             !!documentOpenState(key)
@@ -699,8 +699,8 @@ $('launcher-recents').addEventListener('click', async (event) => {
     if (font) openFontWindow(font, { sparse: cloudLoadOutlinesLater });
 });
 
-const CLOUD_PREFIX = 'cloud:///';
-const BROWSER_PREFIX = 'memory:///user/';
+const CLOUD_PREFIX = 'cloud://';
+const BROWSER_PREFIX = 'memory://';
 
 function confirmDelete(row: Row): void {
     const cloud = row.key.startsWith(CLOUD_PREFIX);
@@ -751,13 +751,16 @@ async function deleteFont(row: Row): Promise<void> {
         return;
     }
     if (row.key.startsWith(BROWSER_PREFIX)) {
-        if (isExampleFontPath(row.key.slice('memory://'.length))) {
+        const name = row.key
+            .slice(BROWSER_PREFIX.length)
+            .replace(/^\/?(?:user\/)?/, '');
+        if (isExampleFontPath(name)) {
             throw new Error(`“${row.name}” is an example font.`);
         }
         const root = await navigator.storage.getDirectory();
         const user = await root.getDirectoryHandle('user');
         // Packages (.ufo, .glyphspackage) are folders.
-        await user.removeEntry(row.key.slice(BROWSER_PREFIX.length), {
+        await user.removeEntry(name, {
             recursive: true
         });
         await removeRecentFont(row.key);

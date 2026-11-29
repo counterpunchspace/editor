@@ -308,7 +308,7 @@ describe('tour intro', () => {
         await tour.startTour();
 
         expect(window.openFont).toHaveBeenCalledWith(
-            '/user/Fustat.glyphs',
+            '/Fustat.glyphs',
             undefined,
             expect.objectContaining({
                 sourcePluginOverride: expect.anything()

@@ -561,7 +561,7 @@ describe('GitHub fonts in a repository', () => {
     test('a font’s key names its repository', () => {
         expect(
             gitHubFontKey({ owner: 'o', repo: 'r' }, 'sources/Family.glyphs')
-        ).toBe('github:///o/r/sources/Family.glyphs');
+        ).toBe('github://o/r/sources/Family.glyphs');
     });
 });
 

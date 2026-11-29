@@ -122,7 +122,7 @@ export const ASSISTANT_TOOLS: AssistantTool[] = [
         function: {
             name: 'list_available_fonts',
             description:
-                'List all available fonts across all file storage plugins (memory, disk, cloud). Returns the full URL for each font, including the plugin prefix (e.g. memory:///user/Fustat.glyphs). Use this to discover which fonts the user can open.',
+                'List all available fonts across all file storage plugins (memory, disk, cloud). Returns the full URL for each font, including the plugin prefix (e.g. memory://Fustat.glyphs). Use this to discover which fonts the user can open.',
             parameters: {
                 type: 'object',
                 properties: {},
@@ -135,14 +135,14 @@ export const ASSISTANT_TOOLS: AssistantTool[] = [
         function: {
             name: 'open_font',
             description:
-                'Open a font by its full URL (e.g. memory:///user/Fustat.glyphs). Use list_available_fonts first to get valid URLs. Shows a loading spinner while the font opens.',
+                'Open a font by its full URL (e.g. memory://Fustat.glyphs). Use list_available_fonts first to get valid URLs. Shows a loading spinner while the font opens.',
             parameters: {
                 type: 'object',
                 properties: {
                     url: {
                         type: 'string',
                         description:
-                            'Full font URL including plugin prefix, e.g. memory:///user/Fustat.glyphs or cloud://abc-123'
+                            'Full font URL including plugin prefix, e.g. memory://Fustat.glyphs or cloud://abc-123'
                     }
                 },
                 required: ['url']

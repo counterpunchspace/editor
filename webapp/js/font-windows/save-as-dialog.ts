@@ -234,8 +234,7 @@ function defaultDestination(
 function defaultNameAndFormat(): { name: string; format: FontFormatKey } {
     const font = window.fontManager?.currentFont;
     // A new font only has a placeholder path until it is saved.
-    const isNew =
-        window.counterpunchWindows?.documentKey?.startsWith('new:///');
+    const isNew = window.counterpunchWindows?.documentKey?.startsWith('new://');
     const fileName = isNew ? '' : (font?.path?.split('/').pop() ?? '');
     const format = fontFormatOf(fileName);
     if (format && FONT_FORMATS[format].writable) {
@@ -364,8 +363,8 @@ async function saveToBrowser(
 ): Promise<void> {
     const memory = plugin<FilesystemPlugin>('memory');
     if (!memory) throw new Error('Browser storage is not available.');
-    const path = `/user/${fileName}`;
-    const key = `memory://${path}`;
+    const path = `/${fileName}`;
+    const key = `memory://${fileName}`;
     ensureNotOpenElsewhere(key, fileName);
     const exists = await memory.getAdapter().fileExists(path);
     if (
@@ -400,7 +399,7 @@ async function saveToGitHub(
     await github.ensureCredential('Sign in to GitHub to save this font.');
     const inside = folder.replace(/^\/+|\/+$/g, '');
     const path = `/${spec.owner}/${spec.repo}/${inside ? `${inside}/` : ''}${fileName}`;
-    ensureNotOpenElsewhere(`github://${path}`, fileName);
+    ensureNotOpenElsewhere(`github://${path.replace(/^\/+/, '')}`, fileName);
     const exists = await github.getAdapter().fileExists(path);
     if (
         exists &&

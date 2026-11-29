@@ -123,7 +123,7 @@ describe('fonts on this computer', () => {
 
     test('a disk font is keyed by its document id and name', () => {
         const key = disk.diskDocumentKey({ id: 'ab12', name: 'My Font.ufo' });
-        expect(key).toBe('disk:///ab12/My Font.ufo');
+        expect(key).toBe('disk://ab12/My Font.ufo');
         expect(disk.diskDocumentIdFromPath('/ab12/My Font.ufo')).toBe('ab12');
     });
 

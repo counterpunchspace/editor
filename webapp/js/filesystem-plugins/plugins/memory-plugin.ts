@@ -6,7 +6,7 @@ import { FilesystemPlugin } from '../filesystem-plugin';
  */
 export class MemoryPlugin extends FilesystemPlugin {
     constructor() {
-        super(new OPFSAdapter());
+        super(new OPFSAdapter('/user'));
     }
 
     getId(): string {
@@ -22,6 +22,6 @@ export class MemoryPlugin extends FilesystemPlugin {
     }
 
     getDefaultPath(): string {
-        return '/user';
+        return '/';
     }
 }

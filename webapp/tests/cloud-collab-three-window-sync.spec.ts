@@ -253,7 +253,7 @@ test.describe('three-window sync scenarios', () => {
             const editorHref = await editorLink.getAttribute('href');
             expect(editorHref).toBeTruthy();
             const decodedEditorHref = decodeURIComponent(editorHref!);
-            expect(decodedEditorHref).toContain('cloud:///');
+            expect(decodedEditorHref).toContain('cloud://');
             expect(decodedEditorHref).toContain(assetId);
 
             const inviteePage = await inviteeContext.newPage();

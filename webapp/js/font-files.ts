@@ -37,6 +37,11 @@ import {
 } from './filesystem-plugins';
 import { GitHubRateLimitError } from './github/github-client';
 import { showGitHubRateLimitDialog } from './github/github-save-dialogs';
+import {
+    formatGitHubRepoPrefix,
+    parseGitHubUrl
+} from './github/github-session';
+import { resolveGitHubUrlForOpen } from './github/github-url-open';
 import { Logger } from './logger';
 const { waitForFontEditorReady } = require('./editor-startup-ready.js');
 import {
@@ -426,17 +431,22 @@ async function handleCurrentFontDiskChanges(
 }
 
 /**
- * Create a file URI from plugin ID and path
- * Format: pluginId:///path/to/file
+ * Create a canonical two-slash file URI from plugin ID and path:
+ *   `memory://Fustat.glyphs`
+ *   `cloud://<assetId>`
+ *   `disk://<docId>/<name>`
+ *   `github://<owner>/<repo>[@<ref>]/<path>`
  */
 function createFileUri(pluginId: string, path: string): string {
     const directUriPattern = new RegExp(`^${pluginId}:\/\/\/?`);
     let normalizedPath = directUriPattern.test(path)
         ? path.replace(directUriPattern, '')
         : path;
-    normalizedPath = normalizedPath.startsWith('/')
-        ? normalizedPath.slice(1)
-        : normalizedPath;
+    normalizedPath = normalizedPath.replace(/^\/+/, '');
+
+    if (pluginId === 'memory' && normalizedPath.startsWith('user/')) {
+        normalizedPath = normalizedPath.slice('user/'.length);
+    }
 
     // A disk font's path is `/<name>` inside its document; the URI also
     // names the document, because browsers never reveal where files are.
@@ -444,11 +454,11 @@ function createFileUri(pluginId: string, path: string): string {
         const doc = (pluginRegistry.get('disk') as DiskPlugin | undefined)
             ?.document;
         if (doc) {
-            return `disk:///${doc.id}/${normalizedPath}`;
+            return `disk://${doc.id}/${normalizedPath}`;
         }
     }
 
-    return `${pluginId}:///${normalizedPath}`;
+    return `${pluginId}://${normalizedPath}`;
 }
 
 function syncEditorFileState(fileUri: string, eventType: string): void {
@@ -498,22 +508,33 @@ export function syncEditorFileStateFromCurrentFont(): void {
 }
 
 /**
- * Parse a file URI into plugin ID and path
- * Format: pluginId:///path/to/file
+ * Parse a file URI into plugin ID and path. Accepts canonical two-slash URIs
+ * (`pluginId://path`), legacy three-slash URIs (`pluginId:///path`), legacy
+ * `memory:///user/…` paths, and direct GitHub URLs (`https://github.com/…`).
  */
 function parseFileUri(uri: string): { pluginId: string; path: string } | null {
-    if (uri.startsWith('cloud://') && !uri.startsWith('cloud:///')) {
-        return {
-            pluginId: 'cloud',
-            path: '/' + uri.slice('cloud://'.length)
-        };
+    if (/^https?:\/\//i.test(uri)) {
+        const target = parseGitHubUrl(uri);
+        if (target?.path) {
+            const prefix = formatGitHubRepoPrefix(target, target.ref);
+            return {
+                pluginId: 'github',
+                path: `${prefix}/${target.path.replace(/^\/+/, '')}`
+            };
+        }
+        return null;
     }
 
-    const match = uri.match(/^([^:]+):\/\/\/(.*)$/);
+    const match = uri.match(/^([^:]+):\/\/\/?(.*)$/);
     if (!match) return null;
+    const pluginId = match[1];
+    let rest = match[2].replace(/^\/+/, '');
+    if (pluginId === 'memory' && rest.startsWith('user/')) {
+        rest = rest.slice('user/'.length);
+    }
     return {
-        pluginId: match[1],
-        path: '/' + match[2]
+        pluginId,
+        path: '/' + rest
     };
 }
 
@@ -1142,14 +1163,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let pluginId: string | null = null;
     let fontPath: string | null = null;
+    let githubHttpsUrl: string | null = null;
 
     // Try new format first
     if (fileParam) {
-        const parsed = parseFileUri(fileParam);
-        if (parsed) {
-            pluginId = parsed.pluginId;
-            fontPath = parsed.path;
-            console.log(`URL file param detected: ${fileParam}`);
+        if (/^https?:\/\//i.test(fileParam) && parseGitHubUrl(fileParam)) {
+            pluginId = 'github';
+            githubHttpsUrl = fileParam;
+            console.log(`GitHub HTTPS URL param detected: ${fileParam}`);
+        } else {
+            const parsed = parseFileUri(fileParam);
+            if (parsed) {
+                pluginId = parsed.pluginId;
+                fontPath = parsed.path;
+                console.log(`URL file param detected: ${fileParam}`);
+            }
         }
     } else if (legacyPluginId && legacyPath) {
         // Fall back to legacy format
@@ -1275,15 +1303,30 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             // Open GitHub fonts directly (even without signing in for public
-            // repos). If a rate limit hits, offer to sign in and retry.
+            // repos), including full https://github.com/… URLs (branches with
+            // slashes, PRs, commits, tags, folders, or whole repos). If a rate
+            // limit hits, offer to sign in and retry.
             const githubPlugin =
                 pluginId === 'github'
                     ? (pluginRegistry.get('github') as GitHubPlugin | null)
                     : null;
-            if (githubPlugin && fontPath) {
+            if (githubPlugin && (fontPath || githubHttpsUrl)) {
                 const openGitHubFromUrl = async (): Promise<void> => {
-                    const ready = waitForUrlOpenFontReady(fontPath);
-                    await openFont(fontPath, undefined, {
+                    const resolvedPath = githubHttpsUrl
+                        ? await resolveGitHubUrlForOpen(
+                              githubHttpsUrl,
+                              githubPlugin
+                          )
+                        : fontPath;
+                    if (!resolvedPath) {
+                        showFontUnavailable(
+                            'No font selected',
+                            'Choose a font from the launcher or reopen the link to pick one.'
+                        );
+                        return;
+                    }
+                    const ready = waitForUrlOpenFontReady(resolvedPath);
+                    await openFont(resolvedPath, undefined, {
                         sourcePluginOverride: githubPlugin
                     });
                     await ready;

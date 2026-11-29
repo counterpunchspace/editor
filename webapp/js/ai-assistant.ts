@@ -2378,7 +2378,7 @@ def classify_glyph(glyph):
                 const parsed = (window as any).parseFileUri?.(url);
                 if (!parsed)
                     throw new Error(
-                        `Invalid font URL: "${url}". Expected format: pluginId:///path (e.g. memory:///user/Fustat.glyphs)`
+                        `Invalid font URL: "${url}". Expected format: pluginId://path (e.g. memory://Fustat.glyphs)`
                     );
 
                 const plugin = (window as any).pluginRegistry?.get?.(

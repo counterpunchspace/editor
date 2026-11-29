@@ -34,7 +34,7 @@ import {
 } from './dialogs';
 import { announcePendingOpens } from './pending-opens';
 
-const NEW_FONT_PREFIX = 'new:///';
+const NEW_FONT_PREFIX = 'new://';
 
 export const newFontKey = () =>
     `${NEW_FONT_PREFIX}${crypto.randomUUID().slice(0, 8)}`;
@@ -55,7 +55,10 @@ export function fontWindowUrl(
 ): string {
     const params = new URLSearchParams();
     if (isNewFontKey(key)) {
-        params.set('new', key.slice(NEW_FONT_PREFIX.length));
+        params.set(
+            'new',
+            key.slice(NEW_FONT_PREFIX.length).replace(/^\/+/, '')
+        );
     } else {
         params.set('file', key);
     }

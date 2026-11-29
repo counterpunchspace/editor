@@ -66,12 +66,13 @@ export function gitHubFontKey(
     ref?: GitHubRef | null
 ): string {
     const clean = path.replace(/^\/+/, '');
-    return `github://${formatGitHubRepoPrefix(spec, ref)}/${clean}`;
+    const prefix = formatGitHubRepoPrefix(spec, ref).replace(/^\/+/, '');
+    return `github://${prefix}/${clean}`;
 }
 
-/** Display metadata for a recent `github:///...` font key. */
+/** Display metadata for a recent `github://...` (or legacy `github:///...`) font key. */
 export function describeGitHubFontKey(key: string): string[] {
-    const path = key.replace(/^github:\/\//, '');
+    const path = '/' + key.replace(/^github:\/\/\/?/, '');
     const parsed = parseGitHubAdapterPath(path);
     if (!parsed) return [];
     const label = repositoryLabel(parsed);

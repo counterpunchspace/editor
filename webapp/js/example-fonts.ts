@@ -71,20 +71,30 @@ export async function loadExampleManifest(): Promise<
     return entries;
 }
 
+function normalizeMemoryPath(path: string): string {
+    const clean = path.replace(/^\/+|\/+$/g, '');
+    if (!clean || clean === 'user') return '/';
+    const stripped = clean.startsWith('user/') ? clean.slice(5) : clean;
+    return `/${stripped}`;
+}
+
 /**
  * Whether deleting or renaming `path` (a browser-storage path such as
- * `/user/Fustat.glyphs`) would remove an example font: the font itself, a
- * file inside an example package, or a folder that contains one. Knows the
- * examples once `loadExampleManifest` has run.
+ * `/Fustat.glyphs` or legacy `/user/Fustat.glyphs`) would remove an example
+ * font: the font itself, a file inside an example package, or a folder that
+ * contains one. Knows the examples once `loadExampleManifest` has run.
  */
 export function isExampleFontPath(path: string): boolean {
-    const value = path.replace(/\/+$/, '');
-    return exampleDestinations.some(
-        (destination) =>
-            value === destination ||
-            destination.startsWith(`${value}/`) ||
-            value.startsWith(`${destination}/`)
-    );
+    const value = normalizeMemoryPath(path);
+    return exampleDestinations.some((destination) => {
+        const normalizedDest = normalizeMemoryPath(destination);
+        if (value === '/') return true;
+        return (
+            value === normalizedDest ||
+            normalizedDest.startsWith(`${value}/`) ||
+            value.startsWith(`${normalizedDest}/`)
+        );
+    });
 }
 
 /**

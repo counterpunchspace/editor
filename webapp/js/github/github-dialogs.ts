@@ -29,6 +29,7 @@ import {
     type GitHubRepositorySpec
 } from './github-session';
 import { showGitHubRateLimitDialog } from './github-save-dialogs';
+import { resolveAmbiguousBranchPath } from './github-url-open';
 import {
     escapeHtml,
     icon,
@@ -264,40 +265,6 @@ export function githubAvatarHtml(
     const url = new URL(credential.avatarUrl);
     url.searchParams.set('s', '64');
     return `<img class="${className}" src="${escapeHtml(url.toString())}" alt="" crossorigin="anonymous" referrerpolicy="no-referrer">`;
-}
-
-/**
- * Resolve an ambiguous `/tree/` or `/blob/` URL whose branch name may contain
- * `/` (e.g. `feature/bold/sources/Font.glyphs`) against the repo's branches.
- */
-async function resolveAmbiguousBranchPath(
-    client: GitHubClient,
-    segments: string[]
-): Promise<{ ref: GitHubRef; path: string | null }> {
-    const branches = await client.listBranches(3).catch(() => []);
-    // Match the longest branch name prefix.
-    let bestMatch: string | null = null;
-    for (const branch of branches) {
-        const parts = branch.name.split('/');
-        if (parts.length > segments.length) continue;
-        if (parts.every((part, idx) => segments[idx] === part)) {
-            if (!bestMatch || branch.name.length > bestMatch.length) {
-                bestMatch = branch.name;
-            }
-        }
-    }
-    if (bestMatch) {
-        const consumed = bestMatch.split('/').length;
-        const rest = segments.slice(consumed).join('/');
-        return {
-            ref: { kind: 'branch', name: bestMatch },
-            path: rest || null
-        };
-    }
-    return {
-        ref: { kind: 'branch', name: segments[0] },
-        path: segments.length > 1 ? segments.slice(1).join('/') : null
-    };
 }
 
 /**

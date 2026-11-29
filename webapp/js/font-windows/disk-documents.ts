@@ -46,7 +46,7 @@ export type FolderFontEntry = {
 };
 
 export const diskDocumentKey = (doc: Pick<DiskDocument, 'id' | 'name'>) =>
-    `disk:///${doc.id}/${doc.name}`;
+    `disk://${doc.id}/${doc.name}`;
 
 /** The document id inside a disk file URI path (`/<id>/<name>`). */
 export function diskDocumentIdFromPath(path: string): string | null {

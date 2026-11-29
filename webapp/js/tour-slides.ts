@@ -241,7 +241,7 @@ export type TourSlide = {
     prepare?: () => void | Promise<void>;
 };
 
-export const TOUR_FUSTAT_PATH = '/user/Fustat.glyphs';
+export const TOUR_FUSTAT_PATH = '/Fustat.glyphs';
 export const TOUR_SAMPLE_TEXT = 'hëllo مَرْحَباً';
 export const TOUR_REGULAR_STATION_NAME = 'Regular';
 export const TOUR_EXTRABOLD_STATION_NAME = 'ExtraBold';

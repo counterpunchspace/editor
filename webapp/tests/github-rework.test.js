@@ -29,6 +29,7 @@ const {
 const {
     GitHubPlugin
 } = require('../js/filesystem-plugins/plugins/github-plugin');
+const { resolveGitHubUrlForOpen } = require('../js/github/github-url-open');
 
 const API = 'https://api.github.com/repos/o/r';
 const RAW = 'https://raw.githubusercontent.com/o/r';
@@ -798,5 +799,104 @@ describe('interactive save workflows (on-demand auth, direct branch, draft PR, F
         expect(
             calls.some((c) => c.url === `${API}/git/refs/heads/rescue-branch`)
         ).toBe(true);
+    });
+});
+
+describe('resolving direct https://github.com/… URLs for ?file=', () => {
+    test('resolves a branch name containing slashes via listBranches()', async () => {
+        routeFetch({
+            [`GET ${API}/branches?per_page=100`]: () =>
+                json([
+                    { name: 'main', commit: { sha: 's0' }, protected: false },
+                    {
+                        name: 'feature/bold',
+                        commit: { sha: 's1' },
+                        protected: false
+                    }
+                ])
+        });
+        const plugin = new GitHubPlugin();
+        const path = await resolveGitHubUrlForOpen(
+            'https://github.com/o/r/blob/feature/bold/sources/Font.glyphs',
+            plugin
+        );
+        expect(path).toBe('/o/r@branch:feature%2Fbold/sources/Font.glyphs');
+    });
+
+    test('auto-opens a PR URL when the PR holds a single font source', async () => {
+        routeFetch({
+            [`GET ${API}/pulls/42`]: () =>
+                json({
+                    number: 42,
+                    title: 'Update Fustat',
+                    html_url: 'https://github.com/o/r/pull/42',
+                    state: 'open',
+                    draft: false,
+                    maintainer_can_modify: true,
+                    head: {
+                        ref: 'fix-a',
+                        sha: 'pr-sha-42',
+                        repo: { name: 'r', owner: { login: 'o' } }
+                    },
+                    base: { ref: 'main' }
+                }),
+            [`GET ${API}/git/trees/pr-sha-42?recursive=1`]: () =>
+                json({
+                    truncated: false,
+                    tree: [
+                        { path: 'README.md', type: 'blob', sha: 'r1', size: 5 },
+                        {
+                            path: 'sources/Fustat.glyphs',
+                            type: 'blob',
+                            sha: 'f1',
+                            size: 10
+                        }
+                    ]
+                })
+        });
+        const plugin = new GitHubPlugin();
+        const path = await resolveGitHubUrlForOpen(
+            'https://github.com/o/r/pull/42',
+            plugin
+        );
+        expect(path).toBe('/o/r@pr:42/sources/Fustat.glyphs');
+    });
+
+    test('prompts to pick a font when a commit URL holds multiple fonts', async () => {
+        routeFetch({
+            [`GET ${API}/git/trees/a1b2c3d?recursive=1`]: () =>
+                json({
+                    truncated: false,
+                    tree: [
+                        {
+                            path: 'sources/Light.ufo/fontinfo.plist',
+                            type: 'blob',
+                            sha: 'l1',
+                            size: 10
+                        },
+                        {
+                            path: 'sources/Bold.ufo/fontinfo.plist',
+                            type: 'blob',
+                            sha: 'b1',
+                            size: 10
+                        }
+                    ]
+                })
+        });
+        const plugin = new GitHubPlugin();
+        const pickFont = jest.fn(async (_spec, _ref, fonts) => {
+            expect(fonts.map((f) => f.path)).toEqual([
+                'sources/Bold.ufo',
+                'sources/Light.ufo'
+            ]);
+            return fonts[0];
+        });
+        const path = await resolveGitHubUrlForOpen(
+            'https://github.com/o/r/commit/a1b2c3d',
+            plugin,
+            { pickFont }
+        );
+        expect(pickFont).toHaveBeenCalledTimes(1);
+        expect(path).toBe('/o/r@commit:a1b2c3d/sources/Bold.ufo');
     });
 });

@@ -32,6 +32,11 @@ export interface FileSystemAdapter {
 // OPFS Adapter for memory-based file system
 export class OPFSAdapter implements FileSystemAdapter {
     private fs: OPFSFileSystem | null = null;
+    private readonly rootDir: string;
+
+    constructor(rootDir: string = '') {
+        this.rootDir = rootDir.replace(/\/+$/, '');
+    }
 
     private async getFS(): Promise<OPFSFileSystem> {
         if (!this.fs) {
@@ -40,10 +45,39 @@ export class OPFSAdapter implements FileSystemAdapter {
         return this.fs;
     }
 
+    /**
+     * Map a plugin-relative path (e.g. `/Fustat.glyphs`, or legacy
+     * `/user/Fustat.glyphs`) to its physical OPFS path under `rootDir`.
+     */
+    private toPhysicalPath(path: string): string {
+        const clean = path.replace(/^\/+/, '');
+        if (!this.rootDir) return clean ? `/${clean}` : '/';
+        const rootName = this.rootDir.replace(/^\/+/, '');
+        if (!clean || clean === rootName) return this.rootDir;
+        const stripped = clean.startsWith(`${rootName}/`)
+            ? clean.slice(rootName.length + 1)
+            : clean;
+        return stripped ? `${this.rootDir}/${stripped}` : this.rootDir;
+    }
+
+    /** Convert a plugin-relative directory path to a normalized logical prefix. */
+    private toLogicalPath(path: string): string {
+        const clean = path.replace(/^\/+|\/+$/g, '');
+        if (!this.rootDir) return clean ? `/${clean}` : '/';
+        const rootName = this.rootDir.replace(/^\/+/, '');
+        if (!clean || clean === rootName) return '/';
+        const stripped = clean.startsWith(`${rootName}/`)
+            ? clean.slice(rootName.length + 1)
+            : clean;
+        return stripped ? `/${stripped}` : '/';
+    }
+
     async scanDirectory(path: string = '/'): Promise<Record<string, FileInfo>> {
         try {
             const fs = await this.getFS();
-            const dirHandle = await fs.readDir(path);
+            const physicalDir = this.toPhysicalPath(path);
+            const logicalDir = this.toLogicalPath(path);
+            const dirHandle = await fs.readDir(physicalDir);
             const items: Record<string, FileInfo> = {};
 
             for (const dirEnt of dirHandle || []) {
@@ -51,13 +85,14 @@ export class OPFSAdapter implements FileSystemAdapter {
                 let size = 0;
                 let mtime = '';
                 const name = dirEnt.name;
-                const itemPath = path === '/' ? `/${name}` : `${path}/${name}`;
+                const itemPath =
+                    logicalDir === '/' ? `/${name}` : `${logicalDir}/${name}`;
 
                 if (!is_dir) {
                     const fullPath =
-                        path === '/'
+                        physicalDir === '/'
                             ? `/${dirEnt.name}`
-                            : `${path}/${dirEnt.name}`;
+                            : `${physicalDir}/${dirEnt.name}`;
                     try {
                         const stat = await fs.stat(fullPath);
                         size = stat.size;
@@ -81,23 +116,23 @@ export class OPFSAdapter implements FileSystemAdapter {
         const fs = await this.getFS();
         // Force binary mode since files are written as Uint8Array
         // This prevents UTF-8 decoding corruption of binary plist files
-        return await fs.readFile(path, 'binary');
+        return await fs.readFile(this.toPhysicalPath(path), 'binary');
     }
 
     async writeFile(path: string, content: string | Uint8Array): Promise<void> {
         const fs = await this.getFS();
         // Force binary mode for consistent Uint8Array handling
-        await fs.writeFile(path, content, 'binary');
+        await fs.writeFile(this.toPhysicalPath(path), content, 'binary');
     }
 
     async createFolder(path: string): Promise<void> {
         const fs = await this.getFS();
-        await fs.mkdir(path, { recursive: true });
+        await fs.mkdir(this.toPhysicalPath(path), { recursive: true });
     }
 
     async deleteItem(path: string, isDir: boolean): Promise<void> {
         const fs = await this.getFS();
-        await fs.remove(path, { recursive: isDir });
+        await fs.remove(this.toPhysicalPath(path), { recursive: isDir });
     }
 
     async renameItem(
@@ -106,17 +141,18 @@ export class OPFSAdapter implements FileSystemAdapter {
         isDir: boolean
     ): Promise<void> {
         const fs = await this.getFS();
+        const physicalOld = this.toPhysicalPath(oldPath);
         const parentPath =
-            oldPath.substring(0, oldPath.lastIndexOf('/')) || '/';
+            physicalOld.substring(0, physicalOld.lastIndexOf('/')) || '/';
         const newPath =
             parentPath === '/' ? `/${newName}` : `${parentPath}/${newName}`;
-        await fs.rename(oldPath, newPath);
+        await fs.rename(physicalOld, newPath);
     }
 
     async fileExists(path: string): Promise<boolean> {
         try {
             const fs = await this.getFS();
-            await fs.stat(path);
+            await fs.stat(this.toPhysicalPath(path));
             return true;
         } catch (error) {
             return false;
