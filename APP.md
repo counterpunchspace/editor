@@ -62,7 +62,16 @@ In Python, `OtherFonts()` returns the fonts of the other linked font windows. Ch
 
 ## Updates Across Windows
 
-A new version downloads in the background and waits. It takes over in exactly two ways: the user clicks **Update** (Preferences in a font window, or the notice at the bottom of the launcher’s left bar), or every Counterpunch tab and app window has been closed, in which case the next launch starts with the new version. Reloading a window, or closing only some of them, keeps the running version. Both update notices show the new version number, a **Changelog** link and a question-mark button that opens a “How updates work” dialog with this explanation. When the new version takes over, every open window follows: the launcher and every font window without unsaved work reload into it right away. A window with unsaved changes, unsynced cloud edits or a save in progress keeps them on the old version and offers a reload in a notice that stays until it is used. A same-font view window follows its main window. The launcher checks for updates like the font windows and keeps its notice until the update is applied.
+Preferences includes an **Automatic updates** switch, enabled by default (including for existing users).
+
+When **Automatic updates** is on:
+
+- On a cold launch (no other Counterpunch tab or app window is open) or when reloading the last remaining open window, the service worker checks `build-info.json` with a short timeout (falling back immediately to the cached build when offline or slow). If a newer build is published — or a new worker is already waiting — Counterpunch shows an update message in the loading screen, installs and activates the new version, and reloads straight into it.
+- While other Counterpunch tabs or font windows are open, a new version downloads in the background and waits. Newly opened tabs stay on the running version until all windows have been closed (or the last open window is reloaded) or the user clicks **Update** (Preferences in a font window, or the notice at the bottom of the launcher’s left bar).
+
+When **Automatic updates** is off, Counterpunch never updates automatically — not in the background, not when closing all windows, and not after restarting the browser. New service worker installs are rejected unless the user explicitly clicks **Update** after checking in Preferences.
+
+Both update notices show the new version number, a **Changelog** / **What’s new** link and a question-mark button that opens a “How updates work” dialog with this explanation. When the new version takes over, every open window follows: the launcher and every font window without unsaved work reload into it right away. A window with unsaved changes, unsynced cloud edits or a save in progress keeps them on the old version and offers a reload in a notice that stays until it is used. A same-font view window follows its main window. The launcher checks for updates like the font windows (when automatic updates are on) and keeps its notice until the update is applied.
 
 Linked windows only link with windows of the same build. A window still on the old version counts as unreachable for the others: it shows as open in the launcher, opening its font again moves it into a window of the new version (unless it has unsaved changes), and `OtherFonts()` does not include it.
 

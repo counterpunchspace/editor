@@ -2,7 +2,7 @@
 
 If Preferences already shows the version you expect, but switching glyphs does not load outlines and the glyph stack says `(none)`, that is a stuck **editing session**, not a stuck version. Use `developer-docs/STUCK_EDITING_RECOVERY.md`.
 
-The editor keeps a copy of itself on your computer so it can start quickly and work offline. That copy is separate from your fonts. A newly published version downloads in the background and then waits: reloading the page keeps the version you have until you click **Update** in Preferences or in the launcher, or until every Counterpunch tab and app window has been closed; the next launch then starts with the new version. Closing only some of the windows changes nothing. If the old copy is stuck and no update is offered, work through the methods below.
+The editor keeps a copy of itself on your computer so it can start quickly and work offline. That copy is separate from your fonts. With **Automatic updates** on (the default), opening Counterpunch when no other window is open — or reloading your last open window — checks for a newer build and updates automatically in the loading screen. While other Counterpunch tabs or font windows are open, a new version downloads in the background and waits until you click **Update** in Preferences or in the launcher, or until every other window has been closed and you reload or reopen. With **Automatic updates** turned off in Preferences, Counterpunch never updates automatically even after closing all windows or restarting your browser; use **Check for updates** in Preferences to update manually. If the old copy is stuck and no update is offered, work through the methods below.
 
 Work through the methods in order. Stop when Preferences shows the version you expect.
 

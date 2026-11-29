@@ -11,6 +11,11 @@ const {
     shouldForceReinstallFromUrl,
     updateReadiness
 } = require('../js/update-manager.ts');
+const {
+    AUTO_UPDATE_STORAGE_KEY,
+    isAutoUpdateEnabled,
+    setAutoUpdateEnabled
+} = require('../js/app-update.ts');
 
 describe('update-manager version helpers', () => {
     test('parses cache-bust tag and display version', () => {
@@ -207,5 +212,37 @@ describe('update-manager version helpers', () => {
         expect(shouldForceReinstallFromUrl('?update=1734567890123')).toBe(
             false
         );
+    });
+
+    test('treats a newer published build as ready when automatic updates are off', () => {
+        expect(
+            updateReadiness({
+                hasWaitingWorker: false,
+                hasInstallingWorker: false,
+                publishedIsNewer: true,
+                autoUpdateEnabled: false
+            })
+        ).toBe('ready');
+        expect(
+            updateReadiness({
+                hasWaitingWorker: false,
+                hasInstallingWorker: false,
+                publishedIsNewer: false,
+                autoUpdateEnabled: false
+            })
+        ).toBe('none');
+    });
+
+    test('defaults automatic updates to on and persists toggling', async () => {
+        localStorage.removeItem(AUTO_UPDATE_STORAGE_KEY);
+        expect(isAutoUpdateEnabled()).toBe(true);
+
+        await setAutoUpdateEnabled(false);
+        expect(localStorage.getItem(AUTO_UPDATE_STORAGE_KEY)).toBe('false');
+        expect(isAutoUpdateEnabled()).toBe(false);
+
+        await setAutoUpdateEnabled(true);
+        expect(localStorage.getItem(AUTO_UPDATE_STORAGE_KEY)).toBe('true');
+        expect(isAutoUpdateEnabled()).toBe(true);
     });
 });

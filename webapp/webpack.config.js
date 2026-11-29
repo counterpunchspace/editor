@@ -101,6 +101,12 @@ class PrecacheManifestPlugin {
                                 'PrecacheManifestPlugin needs index.html in the build'
                             );
                         }
+                        const buildId = precacheManifest.computeBuildId(
+                            precacheAssets.map((asset) => ({
+                                name: asset.name,
+                                content: asset.source.buffer()
+                            }))
+                        );
                         const workerSource = precacheManifest.injectManifest(
                             fs.readFileSync(workerPath, 'utf8'),
                             {
@@ -122,12 +128,7 @@ class PrecacheManifestPlugin {
                                             .map((asset) => asset.name)
                                     )
                                 ],
-                                buildId: precacheManifest.computeBuildId(
-                                    precacheAssets.map((asset) => ({
-                                        name: asset.name,
-                                        content: asset.source.buffer()
-                                    }))
-                                )
+                                buildId
                             }
                         );
                         compilation.emitAsset(
@@ -135,6 +136,22 @@ class PrecacheManifestPlugin {
                             new webpack.sources.RawSource(workerSource),
                             { minimized: true }
                         );
+                        if (
+                            compilation.getAsset(
+                                precacheManifest.BUILD_INFO_ASSET
+                            )
+                        ) {
+                            compilation.updateAsset(
+                                precacheManifest.BUILD_INFO_ASSET,
+                                new webpack.sources.RawSource(
+                                    JSON.stringify({
+                                        commit: BUILD_HASH_FULL,
+                                        version: EDITOR_VERSION,
+                                        buildId
+                                    }) + '\n'
+                                )
+                            );
+                        }
                     }
                 );
             }

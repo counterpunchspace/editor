@@ -164,7 +164,7 @@ describe('COI service worker fetch routing', () => {
         );
         expect(buildInfoBypass).toBeGreaterThan(-1);
         expect(buildInfoBypass).toBeLessThan(
-            fetchListener[0].indexOf('handleNavigation(request)')
+            fetchListener[0].indexOf('handleNavigation(request, event)')
         );
         expect(swContent).toMatch(
             /const buildInfoUrl = new URL\('\.\/build-info\.json', self\.location\.href\)\.href;/
@@ -202,5 +202,25 @@ describe('COI service worker lifecycle', () => {
             /SharedArrayBuffer already available - skipping reload/
         );
         expect(swContent).toMatch(/Browser is offline - skipping reload/);
+    });
+
+    test('blocks update installs when automatic updates are off unless manually allowed', () => {
+        const swContent = readWorkerSource();
+        expect(swContent).toMatch(
+            /if \(isUpdate && !prefs\.autoUpdate && !manualAllowed\)/
+        );
+        expect(swContent).toMatch(/Automatic updates are disabled/);
+        expect(swContent).toMatch(/ev\.data\.type === 'SET_AUTO_UPDATE'/);
+        expect(swContent).toMatch(/ev\.data\.type === 'ALLOW_MANUAL_INSTALL'/);
+    });
+
+    test('runs cold-launch update check only for sole windows when auto-update is on', () => {
+        const swContent = readWorkerSource();
+        expect(swContent).toMatch(/otherClients\.length === 0/);
+        expect(swContent).toMatch(/client\.id !== event\?\.clientId/);
+        expect(swContent).toMatch(
+            /fetchRemoteBuildInfo\(\s*COLD_UPDATE_CHECK_TIMEOUT_MS\s*\)/
+        );
+        expect(swContent).toMatch(/Updating Counterpunch/);
     });
 });

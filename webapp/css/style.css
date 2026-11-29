@@ -5507,6 +5507,83 @@ html[data-command-modifier='ctrl'] .shortcut-option-modifier::before {
     margin-top: 10px;
 }
 
+.settings-auto-update {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-primary);
+}
+
+.settings-switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    cursor: pointer;
+}
+
+.settings-switch-label {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.settings-switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+}
+
+.settings-switch input {
+    position: absolute;
+    opacity: 0;
+    width: 36px;
+    height: 20px;
+    margin: 0;
+    cursor: pointer;
+}
+
+.settings-switch-track {
+    position: relative;
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background-color: var(--button-bg);
+    border: 1px solid var(--button-border);
+    transition:
+        background-color 0.15s ease,
+        border-color 0.15s ease;
+}
+
+.settings-switch-track::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background-color: var(--text-secondary);
+    transition:
+        transform 0.15s ease,
+        background-color 0.15s ease;
+}
+
+.settings-switch input:checked + .settings-switch-track {
+    background-color: var(--accent-blue);
+    border-color: var(--accent-blue);
+}
+
+.settings-switch input:checked + .settings-switch-track::after {
+    transform: translateX(16px);
+    background-color: var(--background-primary);
+}
+
+.settings-switch input:focus-visible + .settings-switch-track {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+}
+
 /* Theme Switcher */
 .theme-switcher {
     display: flex;

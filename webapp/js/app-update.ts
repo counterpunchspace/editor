@@ -10,7 +10,95 @@
 /** This window's build. Linked windows must share it. */
 export const APP_BUILD = `${process.env.EDITOR_VERSION ?? ''}+${process.env.BUILD_HASH_FULL ?? ''}`;
 
+export const AUTO_UPDATE_STORAGE_KEY = 'counterpunch_auto_update';
+const SW_STATE_CACHE_NAME = 'counterpunch-sw-state';
+const SW_PREFS_PATH = './__sw-prefs';
+const MANUAL_INSTALL_WINDOW_MS = 2 * 60 * 1000;
+
 let applying = false;
+
+/**
+ * Whether automatic updates are enabled. Defaults to `true` when unset so
+ * existing users opt into automatic updates automatically.
+ */
+export function isAutoUpdateEnabled(): boolean {
+    try {
+        return localStorage.getItem(AUTO_UPDATE_STORAGE_KEY) !== 'false';
+    } catch {
+        return true;
+    }
+}
+
+async function patchSwPrefs(patch: Record<string, unknown>): Promise<void> {
+    if (typeof caches === 'undefined' || typeof window === 'undefined') {
+        return;
+    }
+    try {
+        const cache = await caches.open(SW_STATE_CACHE_NAME);
+        const prefsUrl = new URL(SW_PREFS_PATH, window.location.href).href;
+        const existing = await cache.match(prefsUrl);
+        const current = existing
+            ? ((await existing.json().catch(() => null)) as Record<
+                  string,
+                  unknown
+              > | null) || {}
+            : {};
+        const next = { ...current, ...patch };
+        await cache.put(
+            prefsUrl,
+            new Response(JSON.stringify(next), {
+                headers: { 'Content-Type': 'application/json' }
+            })
+        );
+    } catch {
+        // Ignore Cache Storage errors (e.g. restricted contexts or jsdom).
+    }
+}
+
+/** Mirror the automatic-updates preference into Service Worker storage. */
+export async function syncAutoUpdatePreferenceToSw(
+    enabled: boolean = isAutoUpdateEnabled()
+): Promise<void> {
+    await patchSwPrefs({ autoUpdate: enabled });
+    try {
+        const registration = await navigator.serviceWorker?.getRegistration();
+        registration?.active?.postMessage({
+            type: 'SET_AUTO_UPDATE',
+            enabled
+        });
+    } catch {
+        // Ignore if no service worker is registered.
+    }
+}
+
+/** Persist the automatic-updates preference and notify the Service Worker. */
+export async function setAutoUpdateEnabled(enabled: boolean): Promise<void> {
+    try {
+        localStorage.setItem(
+            AUTO_UPDATE_STORAGE_KEY,
+            enabled ? 'true' : 'false'
+        );
+    } catch {
+        // Ignore storage quota / private-mode failures.
+    }
+    await syncAutoUpdatePreferenceToSw(enabled);
+}
+
+/**
+ * Permit one explicit manual update install even when automatic updates are
+ * turned off.
+ */
+export async function allowManualInstallOnce(): Promise<void> {
+    await patchSwPrefs({
+        manualInstallAllowedUntil: Date.now() + MANUAL_INSTALL_WINDOW_MS
+    });
+    try {
+        const registration = await navigator.serviceWorker?.getRegistration();
+        registration?.active?.postMessage({ type: 'ALLOW_MANUAL_INSTALL' });
+    } catch {
+        // Ignore if no service worker is registered.
+    }
+}
 
 /** This window asked for the update and reloads by itself. */
 export function markApplyingUpdate(): void {

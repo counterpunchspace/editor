@@ -35,11 +35,12 @@ Even though now locally installed, the editor’s Python environment will not be
 
 Counterpunch starts with the launcher, where you start a new font or open one; see [The launcher and where fonts live](../files/01-files-view-basics.md). On first visit it also asks for a Settings Folder for your scripts, filters and plugins; see [Settings Folder and fonts on disk](04-project-and-settings-folders.md). Browsers ask again for file access after a restart, unless Counterpunch is installed as an app. This is a result of the editor not being a native OS app.
 
-A new version downloads in the background and then waits. Counterpunch switches to it in one of two ways:
+Counterpunch keeps a local copy so it starts quickly and works offline. **Automatic updates** are turned on by default in Preferences (the gear, or `Cmd/Ctrl+,`):
 
-- **You click Update.** When an update is ready, Preferences (the gear, or `Cmd/Ctrl+,`) shows an orange notification, and the launcher shows a notice at the bottom of its left bar. Both name the new version and link to its changelog. Updating moves all open Counterpunch windows to the new version: windows without unsaved changes reload by themselves, and a window with unsaved changes keeps them and offers a reload once you have saved.
-- **You close every Counterpunch window.** Once no tab or app window is left open, the new version takes over, and Counterpunch starts with it the next time you open it.
+- **Fresh start or reloading your last window:** When no other Counterpunch window is open, opening Counterpunch — or reloading your last open window — checks for a newer version, shows an update message in the loading screen, and opens straight into the latest version. When you are offline, it starts immediately with the cached copy.
+- **While other windows are open:** A new version downloads in the background and waits so your open windows stay on the same version. Newly opened tabs keep that running version until you close all windows, reload the last remaining window, or click **Update** in Preferences or in the launcher. Clicking **Update** moves all open windows to the new version; any window with unsaved changes keeps them and offers a reload once you have saved.
+- **Turning automatic updates off:** Switch **Automatic updates** off in Preferences if you never want Counterpunch to update on its own — even after closing all windows or restarting your browser. You can still update any time using **Check for updates** in Preferences.
 
-Reloading a window, or closing only some of them, keeps the version you have, because the app is cached on purpose. The question mark next to either update notice explains this in the app. Open Preferences to read the version you are running and to check for updates. That behaviour is the same online and in the installed app.
+Open Preferences to see your installed version, read what’s new, or change your update setting. That behaviour is the same in the browser and in the installed app.
 
 Continue with [What is Counterpunch?](01-what-is-counterpunch.md).

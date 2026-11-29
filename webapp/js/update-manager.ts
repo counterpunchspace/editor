@@ -11,8 +11,13 @@
 
 import { Logger } from './logger';
 import {
+    AUTO_UPDATE_STORAGE_KEY,
+    allowManualInstallOnce,
+    isAutoUpdateEnabled,
     markApplyingUpdate,
     releaseNotesUrl,
+    setAutoUpdateEnabled,
+    syncAutoUpdatePreferenceToSw,
     workerVersion
 } from './app-update';
 import { showUpdateInfo } from './update-info';
@@ -102,16 +107,21 @@ export function parseSwVersions(text: string): SwVersionInfo | null {
 }
 
 /**
- * Only an installed, waiting worker can be applied. A newer published
- * version without one is still downloading (or not deployed yet), and
- * reloading then would serve the old build from cache again.
+ * Only an installed, waiting worker can be applied immediately when automatic
+ * updates are on. When automatic updates are off, background downloads are
+ * skipped, so a newer published build is already ready for a manual update
+ * click (which downloads and activates it in one step).
  */
 export function updateReadiness(state: {
     hasWaitingWorker: boolean;
     hasInstallingWorker: boolean;
     publishedIsNewer: boolean;
+    autoUpdateEnabled?: boolean;
 }): UpdateReadiness {
     if (state.hasWaitingWorker) {
+        return 'ready';
+    }
+    if (state.autoUpdateEnabled === false && state.publishedIsNewer) {
         return 'ready';
     }
     if (state.hasInstallingWorker || state.publishedIsNewer) {
@@ -227,6 +237,13 @@ function refreshPreferencesVersionUi(): void {
     const versionEl = document.getElementById('settings-current-version');
     if (versionEl) {
         versionEl.textContent = getRunningDisplayVersion();
+    }
+
+    const autoUpdateToggle = document.getElementById(
+        'settings-auto-update-toggle'
+    ) as HTMLInputElement | null;
+    if (autoUpdateToggle) {
+        autoUpdateToggle.checked = isAutoUpdateEnabled();
     }
 
     const pending = getPendingUpdate();
@@ -483,6 +500,10 @@ function isDevBuild(displayVersion: string): boolean {
 }
 
 async function checkForUpdates(userInitiated = false): Promise<void> {
+    const autoUpdate = isAutoUpdateEnabled();
+    if (!userInitiated && !autoUpdate) {
+        return;
+    }
     if (checkInFlight && !userInitiated) {
         return;
     }
@@ -514,14 +535,16 @@ async function checkForUpdates(userInitiated = false): Promise<void> {
         const registration = navigator.serviceWorker
             ? await navigator.serviceWorker.getRegistration()
             : undefined;
-        const updatePromise = (
-            registration?.update() ?? Promise.resolve()
-        ).catch((error) => {
-            console.warn(
-                'Service worker update() failed:',
-                error instanceof Error ? error.message : String(error)
-            );
-        });
+        // When automatic updates are off, avoid calling registration.update()
+        // during a check so no new worker installs until the user clicks Update.
+        const updatePromise = autoUpdate
+            ? (registration?.update() ?? Promise.resolve()).catch((error) => {
+                  console.warn(
+                      'Service worker update() failed:',
+                      error instanceof Error ? error.message : String(error)
+                  );
+              })
+            : Promise.resolve();
         const publishedPromise = resolvePublishedVersion();
         await Promise.race([
             updatePromise,
@@ -540,14 +563,20 @@ async function checkForUpdates(userInitiated = false): Promise<void> {
             publishedIsNewer:
                 !!published &&
                 !isDevBuild(runningDisplay) &&
-                hasAvailableUpdate(published, runningDisplay, runningTag)
+                hasAvailableUpdate(published, runningDisplay, runningTag),
+            autoUpdateEnabled: autoUpdate
         });
 
-        if (readiness === 'ready' && registration?.waiting) {
+        if (readiness === 'ready') {
             if (statusEl) {
                 statusEl.textContent = '';
             }
-            await markUpdateReady(registration.waiting);
+            if (registration?.waiting) {
+                await markUpdateReady(registration.waiting);
+            } else if (!autoUpdate && published) {
+                setUpdateDownloading(false);
+                setPendingUpdate(pendingUpdateFromSw(published));
+            }
             return;
         }
 
@@ -654,39 +683,140 @@ async function applyPendingUpdate(): Promise<void> {
         ? await navigator.serviceWorker.getRegistration()
         : undefined;
     const waiting = registration?.waiting;
-    // No waiting worker: another tab already activated the new build and
-    // this tab is controlled by it, so a reload loads it.
-    if (!waiting) {
-        reload();
+
+    const activateWorker = (worker: ServiceWorker, timeoutMs: number): void => {
+        const statusEl = document.getElementById('settings-update-status');
+        const previousController = navigator.serviceWorker.controller;
+        navigator.serviceWorker.addEventListener('controllerchange', reload, {
+            once: true
+        });
+        worker.postMessage({ type: 'SKIP_WAITING' });
+        window.setTimeout(() => {
+            if (navigator.serviceWorker.controller !== previousController) {
+                reload();
+                return;
+            }
+            applyUpdateInFlight = false;
+            if (statusEl) {
+                statusEl.textContent =
+                    'The update has not activated yet. Try again in a moment.';
+            }
+            refreshPreferencesVersionUi();
+        }, timeoutMs);
+    };
+
+    if (waiting) {
+        applyUpdateInFlight = true;
+        // The other windows follow once the new version takes over; this one
+        // reloads below.
+        markApplyingUpdate();
+        refreshPreferencesVersionUi();
+        const statusEl = document.getElementById('settings-update-status');
+        if (statusEl) {
+            statusEl.textContent = '';
+        }
+        activateWorker(waiting, APPLY_UPDATE_TIMEOUT_MS);
         return;
     }
 
-    applyUpdateInFlight = true;
-    // The other windows follow once the new version takes over; this one
-    // reloads below.
-    markApplyingUpdate();
-    refreshPreferencesVersionUi();
-    const statusEl = document.getElementById('settings-update-status');
-    if (statusEl) {
-        statusEl.textContent = '';
-    }
-    const previousController = navigator.serviceWorker.controller;
-    navigator.serviceWorker.addEventListener('controllerchange', reload, {
-        once: true
-    });
-    waiting.postMessage({ type: 'SKIP_WAITING' });
-    window.setTimeout(() => {
-        if (navigator.serviceWorker.controller !== previousController) {
-            reload();
+    // When automatic updates are off, the new worker has not downloaded yet.
+    // Grant a one-shot manual install, download it, and activate once ready.
+    if (registration && !isAutoUpdateEnabled()) {
+        applyUpdateInFlight = true;
+        markApplyingUpdate();
+        refreshPreferencesVersionUi();
+        const statusEl = document.getElementById('settings-update-status');
+        if (statusEl) {
+            statusEl.textContent = DOWNLOADING_STATUS;
+        }
+        try {
+            await allowManualInstallOnce();
+            const installedWorker = await new Promise<ServiceWorker | null>(
+                (resolve) => {
+                    let done = false;
+                    const finish = (worker: ServiceWorker | null) => {
+                        if (done) return;
+                        done = true;
+                        window.clearTimeout(timer);
+                        resolve(worker);
+                    };
+                    const timer = window.setTimeout(
+                        () => finish(registration.waiting ?? null),
+                        APPLY_UPDATE_TIMEOUT_MS * 2
+                    );
+                    const watch = (worker: ServiceWorker) => {
+                        if (worker.state === 'installed') {
+                            finish(registration.waiting ?? worker);
+                            return;
+                        }
+                        worker.addEventListener('statechange', () => {
+                            if (worker.state === 'installed') {
+                                finish(registration.waiting ?? worker);
+                            } else if (
+                                worker.state === 'redundant' &&
+                                !registration.waiting &&
+                                !registration.installing
+                            ) {
+                                finish(null);
+                            }
+                        });
+                    };
+                    const onUpdateFound = () => {
+                        if (registration.installing) {
+                            watch(registration.installing);
+                        }
+                    };
+                    registration.addEventListener(
+                        'updatefound',
+                        onUpdateFound,
+                        { once: true }
+                    );
+                    void registration
+                        .update()
+                        .then(() => {
+                            if (registration.waiting) {
+                                finish(registration.waiting);
+                            } else if (registration.installing) {
+                                watch(registration.installing);
+                            } else {
+                                finish(null);
+                            }
+                        })
+                        .catch(() => finish(null));
+                }
+            );
+            if (installedWorker) {
+                if (statusEl) {
+                    statusEl.textContent = '';
+                }
+                activateWorker(installedWorker, APPLY_UPDATE_TIMEOUT_MS);
+                return;
+            }
+            applyUpdateInFlight = false;
+            if (statusEl) {
+                statusEl.textContent =
+                    'Could not download the update. Try again in a moment.';
+            }
+            refreshPreferencesVersionUi();
+            return;
+        } catch (error) {
+            console.warn(
+                'Manual update install failed:',
+                error instanceof Error ? error.message : String(error)
+            );
+            applyUpdateInFlight = false;
+            if (statusEl) {
+                statusEl.textContent =
+                    'Could not download the update. Try again in a moment.';
+            }
+            refreshPreferencesVersionUi();
             return;
         }
-        applyUpdateInFlight = false;
-        if (statusEl) {
-            statusEl.textContent =
-                'The update has not activated yet. Try again in a moment.';
-        }
-        refreshPreferencesVersionUi();
-    }, APPLY_UPDATE_TIMEOUT_MS);
+    }
+
+    // No waiting worker: another tab already activated the new build and
+    // this tab is controlled by it, so a reload loads it.
+    reload();
 }
 
 function stripUpdateQuery(): void {
@@ -756,6 +886,9 @@ export function initPreferencesVersionUi(): void {
     } else {
         stripUpdateQuery();
     }
+    if (!skipUrlReinstall) {
+        void syncAutoUpdatePreferenceToSw();
+    }
     refreshPreferencesVersionUi();
     initScheduledUpdateChecks();
 
@@ -763,6 +896,26 @@ export function initPreferencesVersionUi(): void {
         return;
     }
     preferencesUiInitialized = true;
+
+    const autoUpdateToggle = document.getElementById(
+        'settings-auto-update-toggle'
+    ) as HTMLInputElement | null;
+    autoUpdateToggle?.addEventListener('change', () => {
+        const enabled = autoUpdateToggle.checked;
+        void setAutoUpdateEnabled(enabled).then(() => {
+            if (enabled) {
+                runScheduledUpdateCheck(true);
+            }
+        });
+    });
+
+    window.addEventListener('storage', (event) => {
+        if (event.key !== AUTO_UPDATE_STORAGE_KEY) {
+            return;
+        }
+        refreshPreferencesVersionUi();
+        void syncAutoUpdatePreferenceToSw();
+    });
 
     document
         .getElementById('settings-check-updates-btn')

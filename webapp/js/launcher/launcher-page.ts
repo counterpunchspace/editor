@@ -75,6 +75,7 @@ import {
 } from '../github/github-dialogs';
 import {
     activateUpdate,
+    isAutoUpdateEnabled,
     onNewVersionActive,
     releaseNotesUrl,
     waitingUpdate,
@@ -1135,6 +1136,7 @@ async function offerWaitingUpdate(): Promise<void> {
 }
 
 async function checkForUpdate(): Promise<void> {
+    if (!isAutoUpdateEnabled()) return;
     const now = Date.now();
     if (now - lastUpdateCheck < UPDATE_CHECK_THROTTLE_MS) return;
     lastUpdateCheck = now;

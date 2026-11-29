@@ -21,6 +21,7 @@ When docs disagree, this order wins:
 - No new `any` or `unknown`. Only at I/O, parsed-JSON or plugin boundaries, narrowed right away by a type guard or parser.
 - Type new `window` properties in `webapp/js/index.d.ts`.
 - Keep comments, docs and tests proportional: comments state non-obvious invariants, tests cover real regression risk.
+- **Always update both developer docs and user docs:** Whenever you change behaviour, settings, workflows or UI, update the relevant developer docs (`APP.md`, `developer-docs/*.md`) **and** the user handbook (`documentation/*.md`) in the same change. Keep user docs simple, clear, and informative.
 - Reuse before writing: search for an existing helper (TS, Python and Rust) before adding one.
 - Be concise in chat, plans and commit messages.
 
@@ -98,6 +99,7 @@ Do it in the same change. Never hand-edit generated docs.
 
 | You changed                                                                                  | Also do                                                                                                                                                                                                   |
 | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| User-facing behaviour, settings, workflows or UI                                             | Update both developer docs (`APP.md`, `developer-docs/*.md`) and the user handbook (`documentation/*.md`); keep user docs simple and informative                                                                        |
 | Emitted JS events (add, remove, rename, payload)                                             | `node scripts/generate-js-event-docs.mjs` → `developer-docs/JS_EVENTS.md`                                                                                                                                 |
 | Glyph-filter event registry                                                                  | `node scripts/generate-glyph-filter-event-docs.mjs` → `developer-docs/GLYPH_FILTER_EVENTS.md`                                                                                                             |
 | A `localStorage` key                                                                         | `node scripts/generate-localstorage-docs.mjs` → `developer-docs/LOCALSTORAGE_SETTINGS.md`                                                                                                                 |

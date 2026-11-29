@@ -10,7 +10,7 @@ IndexedDB keys such as directory handles and export destinations are not include
 
 | Keys | Literal | Pattern |
 | ---: | ---: | ---: |
-| 36 | 34 | 2 |
+| 38 | 36 | 2 |
 
 | Key | Purpose | Operations | Files |
 | --- | --- | --- | --- |
@@ -25,7 +25,9 @@ IndexedDB keys such as directory handles and export destinations are not include
 | [`canvasPlugin.ExampleCanvasPlugin.opacity`](#key-canvasplugin-examplecanvasplugin-opacity) | Canvas plugin setting for `ExampleCanvasPlugin` parameter `opacity`. | getItem, setItem | `plugins/canvas/example/example_canvas_plugin/plugin.py` |
 | [`canvasPlugin.ExampleCanvasPlugin.showInfo`](#key-canvasplugin-examplecanvasplugin-showinfo) | Canvas plugin setting for `ExampleCanvasPlugin` parameter `showInfo`. | getItem, setItem | `plugins/canvas/example/example_canvas_plugin/plugin.py` |
 | [`convertToCounterpunchOptions`](#key-converttocounterpunchoptions) | Persists convert to counterpunch options. | getItem, setItem | `webapp/js/convert-to-counterpunch-dialog.ts` |
-| [`counterpunch.plugin-updates.dismissed`](#key-counterpunch-plugin-updates-dismissed) | Persists counterpunch plugin updates dismissed. | getItem, setItem | `webapp/js/installed-plugin-manager.ts` |
+| [`counterpunch_auto_update`](#key-counterpunch-auto-update) | Persists counterpunch auto update. | getItem, setItem | `webapp/js/app-update.ts` |
+| [`counterpunch.plugin-updates.dismissed`](#key-counterpunch-plugin-updates-dismissed) | Persists counterpunch plugin updates dismissed. | getItem | `webapp/js/installed-plugin-manager.ts` |
+| [`editor_text_buffer`](#key-editor-text-buffer) | Persists editor text buffer. | getItem | `webapp/js/font-files.ts` |
 | [`editorNodeSnapping`](#key-editornodesnapping) | Preference: snap outline points while dragging or drawing. | getItem, setItem | `webapp/js/node-snapping-pref.ts` |
 | [`editorPairedLayerVisible`](#key-editorpairedlayervisible) | Preference: show station and drawing guidelines on the canvas. | getItem, setItem | `webapp/js/glyph-canvas/outline-editor.ts` |
 | [`editorPathFillOpacity`](#key-editorpathfillopacity) | Preference: opacity of editable outline fills, placeholder fills, and subtraction cutter fills. | getItem, setItem | `webapp/js/path-fill-opacity-pref.ts` |
@@ -59,8 +61,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`
 - Sites:
-  - webapp/js/add-glyphs-dialog.ts:55 `getItem` via function `loadSavedProviderId`
-  - webapp/js/add-glyphs-dialog.ts:64 `setItem` via function `saveProviderId`
+  - webapp/js/add-glyphs-dialog.ts:68 `getItem` via function `loadSavedProviderId`
+  - webapp/js/add-glyphs-dialog.ts:77 `setItem` via function `saveProviderId`
 
 <a id="key-animationframes"></a>
 
@@ -71,7 +73,7 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`
 - Default when unset: `10`
 - Sites:
-  - webapp/js/glyph-canvas/variations.ts:133 `getItem` via constructor `constructor`
+  - webapp/js/glyph-canvas/variations.ts:131 `getItem` via constructor `constructor`
 
 <a id="key-assistantallowfontedits"></a>
 
@@ -82,8 +84,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`
 - Default when unset: `false`
 - Sites:
-  - webapp/js/ai-assistant.ts:823 `getItem` via constructor `constructor`
-  - webapp/js/ai-assistant.ts:1034 `setItem` via method `initUI`
+  - webapp/js/ai-assistant.ts:814 `getItem` via constructor `constructor`
+  - webapp/js/ai-assistant.ts:1025 `setItem` via method `initUI`
 
 <a id="key-canvasplugin-curvaturecombplugin-exponent"></a>
 
@@ -174,17 +176,38 @@ IndexedDB keys such as directory handles and export destinations are not include
   - webapp/js/convert-to-counterpunch-dialog.ts:234 `getItem` via function `loadSavedOptions`
   - webapp/js/convert-to-counterpunch-dialog.ts:254 `setItem` via function `saveOptions`
 
+<a id="key-counterpunch-auto-update"></a>
+
+## `counterpunch_auto_update`
+
+- Purpose: Persists counterpunch auto update.
+- Kind: literal
+- Operations: `getItem`, `setItem`
+- Default when unset: `true`
+- Sites:
+  - webapp/js/app-update.ts:26 `getItem` via function `isAutoUpdateEnabled`
+  - webapp/js/app-update.ts:77 `setItem` via function `setAutoUpdateEnabled`
+
 <a id="key-counterpunch-plugin-updates-dismissed"></a>
 
 ## `counterpunch.plugin-updates.dismissed`
 
 - Purpose: Persists counterpunch plugin updates dismissed.
 - Kind: literal
-- Operations: `getItem`, `setItem`
+- Operations: `getItem`
 - Default when unset: `{}`
 - Sites:
-  - webapp/js/installed-plugin-manager.ts:310 `getItem` via function `dismissedUpdates`
-  - webapp/js/installed-plugin-manager.ts:320 `setItem` via function `dismissUpdate`
+  - webapp/js/installed-plugin-manager.ts:309 `getItem` via function `dismissedUpdates`
+
+<a id="key-editor-text-buffer"></a>
+
+## `editor_text_buffer`
+
+- Purpose: Persists editor text buffer.
+- Kind: literal
+- Operations: `getItem`
+- Sites:
+  - webapp/js/font-files.ts:811 `getItem` via function `openFont`
 
 <a id="key-editornodesnapping"></a>
 
@@ -207,8 +230,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`
 - Default when unset: `false`
 - Sites:
-  - webapp/js/glyph-canvas/outline-editor.ts:1964 `getItem` via method `loadPairedDrawingVisible`
-  - webapp/js/glyph-canvas/outline-editor.ts:2397 `setItem` via method `setPairedDrawingVisible`
+  - webapp/js/glyph-canvas/outline-editor.ts:1983 `getItem` via method `loadPairedDrawingVisible`
+  - webapp/js/glyph-canvas/outline-editor.ts:2418 `setItem` via method `setPairedDrawingVisible`
 
 <a id="key-editorpathfillopacity"></a>
 
@@ -241,9 +264,9 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`, `removeItem`
 - Sites:
-  - webapp/js/github/github-dialogs.ts:38 `getItem` via function `readRepositorySearch`
-  - webapp/js/github/github-dialogs.ts:46 `setItem` via function `writeRepositorySearch`
-  - webapp/js/github/github-dialogs.ts:47 `removeItem` via function `writeRepositorySearch`
+  - webapp/js/github/github-dialogs.ts:54 `getItem` via function `readRepositorySearch`
+  - webapp/js/github/github-dialogs.ts:62 `setItem` via function `writeRepositorySearch`
+  - webapp/js/github/github-dialogs.ts:63 `removeItem` via function `writeRepositorySearch`
 
 <a id="key-glyphcanvastextbuffer"></a>
 
@@ -254,12 +277,12 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`, `removeItem`
 - Default when unset: `Hamburgevons`
 - Sites:
-  - webapp/js/font-manager.ts:3293 `removeItem` via method `handleNewFont`
-  - webapp/js/font-manager.ts:3427 `getItem` via method `resolveEditingTextForCompile`
-  - webapp/js/glyph-canvas/textrun.ts:166 `getItem` via constructor `constructor`
-  - webapp/js/glyph-canvas/textrun.ts:518 `setItem` via method `setTextBuffer`
-  - webapp/js/glyph-canvas/textrun.ts:2488 `setItem` via method `loadTextBufferFromFont`
-  - webapp/js/glyph-canvas/textrun.ts:2525 `setItem` via method `saveTextBuffer`
+  - webapp/js/font-manager.ts:3538 `removeItem` via method `handleNewFont`
+  - webapp/js/font-manager.ts:3672 `getItem` via method `resolveEditingTextForCompile`
+  - webapp/js/glyph-canvas/textrun.ts:165 `getItem` via constructor `constructor`
+  - webapp/js/glyph-canvas/textrun.ts:519 `setItem` via method `setTextBuffer`
+  - webapp/js/glyph-canvas/textrun.ts:2443 `setItem` via method `loadTextBufferFromFont`
+  - webapp/js/glyph-canvas/textrun.ts:2480 `setItem` via method `saveTextBuffer`
 
 <a id="key-glyphfiltereditormode"></a>
 
@@ -269,8 +292,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`
 - Sites:
-  - webapp/js/glyph-filter-editor-modal.ts:176 `getItem` via function `readStoredMode`
-  - webapp/js/glyph-filter-editor-modal.ts:186 `setItem` via function `storeMode`
+  - webapp/js/glyph-filter-editor-modal.ts:207 `getItem` via function `readStoredMode`
+  - webapp/js/glyph-filter-editor-modal.ts:217 `setItem` via function `storeMode`
 
 <a id="key-launchercloudfonts"></a>
 
@@ -280,9 +303,9 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`, `removeItem`
 - Sites:
-  - webapp/js/launcher/launcher-page.ts:924 `getItem` via function `rememberedCloudFonts`
-  - webapp/js/launcher/launcher-page.ts:938 `setItem` via function `rememberCloudFonts`
-  - webapp/js/launcher/launcher-page.ts:957 `removeItem` via function `forgetCloudFonts`
+  - webapp/js/launcher/launcher-page.ts:917 `getItem` via function `rememberedCloudFonts`
+  - webapp/js/launcher/launcher-page.ts:931 `setItem` via function `rememberCloudFonts`
+  - webapp/js/launcher/launcher-page.ts:950 `removeItem` via function `forgetCloudFonts`
 
 <a id="key-preferredtheme"></a>
 
@@ -293,10 +316,10 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`
 - Default when unset: `auto`
 - Sites:
-  - webapp/js/font-info.ts:3035 `getItem` via function `getInitialTheme`
+  - webapp/js/font-info.ts:3206 `getItem` via function `getInitialTheme`
   - webapp/js/launcher/launcher-page.ts:225 `getItem` via function `themePreference`
   - webapp/js/launcher/launcher-page.ts:287 `setItem` via module `top-level module code`
-  - webapp/js/script-editor.ts:352 `getItem` via function `getInitialTheme`
+  - webapp/js/script-editor.ts:353 `getItem` via function `getInitialTheme`
   - webapp/js/theme-switcher.ts:56 `getItem` via method `init`
   - webapp/js/theme-switcher.ts:58 `setItem` via method `init`
   - webapp/js/theme-switcher.ts:105 `getItem` via method `init`
@@ -312,11 +335,11 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`
 - Default when unset: `# Write your Python script here...`
 - Sites:
-  - webapp/js/script-editor.ts:314 `getItem` via function `init`
-  - webapp/js/script-editor.ts:438 `setItem` via function `init`
-  - webapp/js/script-editor.ts:1165 `setItem` via function `handleNew`
-  - webapp/js/script-editor.ts:1405 `setItem` via function `openFile`
-  - webapp/js/script-editor.ts:1797 `setItem` via function `reloadFileFromDisk`
+  - webapp/js/script-editor.ts:315 `getItem` via function `init`
+  - webapp/js/script-editor.ts:439 `setItem` via function `init`
+  - webapp/js/script-editor.ts:1157 `setItem` via function `handleNew`
+  - webapp/js/script-editor.ts:1386 `setItem` via function `openFile`
+  - webapp/js/script-editor.ts:1801 `setItem` via function `reloadFileFromDisk`
 
 <a id="key-pythonscriptsavedcontent"></a>
 
@@ -326,8 +349,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`
 - Sites:
-  - webapp/js/script-editor.ts:133 `setItem` via function `persistSavedContent`
-  - webapp/js/script-editor.ts:316 `getItem` via function `init`
+  - webapp/js/script-editor.ts:134 `setItem` via function `persistSavedContent`
+  - webapp/js/script-editor.ts:317 `getItem` via function `init`
 
 <a id="key-pythonscripttimestamp"></a>
 
@@ -337,10 +360,10 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`
 - Sites:
-  - webapp/js/script-editor.ts:676 `getItem` via function `tryStartWatcher`
-  - webapp/js/script-editor.ts:1281 `setItem` via function `handleSave`
-  - webapp/js/script-editor.ts:1414 `setItem` via function `openFile`
-  - webapp/js/script-editor.ts:1803 `setItem` via function `reloadFileFromDisk`
+  - webapp/js/script-editor.ts:677 `getItem` via function `tryStartWatcher`
+  - webapp/js/script-editor.ts:1262 `setItem` via function `handleSave`
+  - webapp/js/script-editor.ts:1395 `setItem` via function `openFile`
+  - webapp/js/script-editor.ts:1807 `setItem` via function `reloadFileFromDisk`
 
 <a id="key-pythonscripturi"></a>
 
@@ -350,12 +373,12 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`, `removeItem`
 - Sites:
-  - webapp/js/script-editor.ts:244 `setItem` via function `updateFilePath`
-  - webapp/js/script-editor.ts:321 `getItem` via function `init`
-  - webapp/js/script-editor.ts:332 `setItem` via function `init`
-  - webapp/js/script-editor.ts:1164 `removeItem` via function `handleNew`
-  - webapp/js/script-editor.ts:1406 `setItem` via function `openFile`
-  - webapp/js/script-editor.ts:1854 `removeItem` via module `top-level module code`
+  - webapp/js/script-editor.ts:245 `setItem` via function `updateFilePath`
+  - webapp/js/script-editor.ts:322 `getItem` via function `init`
+  - webapp/js/script-editor.ts:333 `setItem` via function `init`
+  - webapp/js/script-editor.ts:1156 `removeItem` via function `handleNew`
+  - webapp/js/script-editor.ts:1387 `setItem` via function `openFile`
+  - webapp/js/script-editor.ts:1858 `removeItem` via module `top-level module code`
 
 <a id="key-runpythonscriptlastrun"></a>
 
@@ -388,8 +411,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`
 - Sites:
-  - webapp/js/auth-manager.ts:630 `getItem` via method `rememberedSignInEmail`
-  - webapp/js/auth-manager.ts:638 `setItem` via method `rememberSignInEmail`
+  - webapp/js/auth-manager.ts:619 `getItem` via method `rememberedSignInEmail`
+  - webapp/js/auth-manager.ts:627 `setItem` via method `rememberSignInEmail`
 
 <a id="key-tabkeepalivetimestamp"></a>
 
@@ -410,8 +433,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`
 - Default when unset: `false`
 - Sites:
-  - webapp/js/tour.ts:139 `getItem` via function `hasCompletedTour`
-  - webapp/js/tour.ts:289 `setItem` via function `completeTour`
+  - webapp/js/tour.ts:151 `getItem` via function `hasCompletedTour`
+  - webapp/js/tour.ts:305 `setItem` via function `completeTour`
 
 <a id="key-tourlaunchbuttondismissed"></a>
 
@@ -422,9 +445,9 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`
 - Default when unset: `false`
 - Sites:
-  - webapp/js/tour.ts:130 `getItem` via function `hasDismissedTourLaunchButton`
-  - webapp/js/tour.ts:166 `setItem` via function `dismissTourLaunchButton`
-  - webapp/js/tour.ts:290 `setItem` via function `completeTour`
+  - webapp/js/tour.ts:142 `getItem` via function `hasDismissedTourLaunchButton`
+  - webapp/js/tour.ts:178 `setItem` via function `dismissTourLaunchButton`
+  - webapp/js/tour.ts:306 `setItem` via function `completeTour`
 
 <a id="key-tourskipped"></a>
 
@@ -435,8 +458,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`
 - Default when unset: `false`
 - Sites:
-  - webapp/js/tour.ts:113 `getItem` via function `hasSkippedTour`
-  - webapp/js/tour.ts:157 `setItem` via function `skipTour`
+  - webapp/js/tour.ts:125 `getItem` via function `hasSkippedTour`
+  - webapp/js/tour.ts:169 `setItem` via function `skipTour`
 
 <a id="key-tourstarted"></a>
 
@@ -447,8 +470,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Operations: `getItem`, `setItem`
 - Default when unset: `false`
 - Sites:
-  - webapp/js/tour.ts:121 `getItem` via function `hasStartedTour`
-  - webapp/js/tour.ts:270 `setItem` via function `markTourStarted`
+  - webapp/js/tour.ts:133 `getItem` via function `hasStartedTour`
+  - webapp/js/tour.ts:282 `setItem` via function `markTourStarted`
 
 <a id="key-welcomedismissedversion"></a>
 
@@ -458,8 +481,8 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: literal
 - Operations: `getItem`, `setItem`
 - Sites:
-  - webapp/js/welcome-screen.ts:32 `getItem` via function `hasDismissedCurrentWelcome`
-  - webapp/js/welcome-screen.ts:40 `setItem` via function `dismissCurrentWelcome`
+  - webapp/js/welcome-screen.ts:33 `getItem` via function `hasDismissedCurrentWelcome`
+  - webapp/js/welcome-screen.ts:41 `setItem` via function `dismissCurrentWelcome`
 
 <a id="key-linkedwindowoccupancy-sessionid-"></a>
 
@@ -481,7 +504,7 @@ IndexedDB keys such as directory handles and export destinations are not include
 - Kind: pattern
 - Operations: `getItem`, `setItem`
 - Sites:
-  - webapp/js/window-ui-state.ts:651 `getItem` via function `loadSlotIntoRuntime`
-  - webapp/js/window-ui-state.ts:664 `setItem` via function `loadSlotIntoRuntime`
-  - webapp/js/window-ui-state.ts:690 `setItem` via function `persistWindowUi`
+  - webapp/js/window-ui-state.ts:637 `getItem` via function `loadSlotIntoRuntime`
+  - webapp/js/window-ui-state.ts:650 `setItem` via function `loadSlotIntoRuntime`
+  - webapp/js/window-ui-state.ts:676 `setItem` via function `persistWindowUi`
 

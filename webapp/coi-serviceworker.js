@@ -164,6 +164,10 @@ if (typeof window === 'undefined') {
     }
 
     const stateUrl = new URL('./__sw-state', self.location.href).href;
+    const prefsUrl = new URL('./__sw-prefs', self.location.href).href;
+    const COLD_UPDATE_CHECK_TIMEOUT_MS = 1500;
+    const MANUAL_INSTALL_WINDOW_MS = 2 * 60 * 1000;
+    const COLD_UPDATE_SKIP_WINDOW_MS = 30 * 1000;
     let previousCacheName;
 
     async function readState() {
@@ -179,6 +183,48 @@ if (typeof window === 'undefined') {
             new Response(JSON.stringify(state), {
                 headers: { 'Content-Type': 'application/json' }
             })
+        );
+    }
+
+    async function readPrefs() {
+        const cache = await caches.open(STATE_CACHE_NAME);
+        const response = await cache.match(prefsUrl);
+        const stored = response
+            ? await response.json().catch(() => null)
+            : null;
+        return {
+            autoUpdate: stored?.autoUpdate !== false,
+            manualInstallAllowedUntil:
+                typeof stored?.manualInstallAllowedUntil === 'number'
+                    ? stored.manualInstallAllowedUntil
+                    : 0,
+            coldUpdateSkipUntil:
+                typeof stored?.coldUpdateSkipUntil === 'number'
+                    ? stored.coldUpdateSkipUntil
+                    : 0
+        };
+    }
+
+    async function writePrefs(patch) {
+        const current = await readPrefs();
+        const next = { ...current, ...patch };
+        const cache = await caches.open(STATE_CACHE_NAME);
+        await cache.put(
+            prefsUrl,
+            new Response(JSON.stringify(next), {
+                headers: { 'Content-Type': 'application/json' }
+            })
+        );
+        return next;
+    }
+
+    async function hasExistingAppCache(state) {
+        if (state && state.active && state.active !== CACHE_NAME) {
+            return true;
+        }
+        const names = await caches.keys();
+        return names.some(
+            (name) => name.startsWith(APP_CACHE_PREFIX) && name !== CACHE_NAME
         );
     }
 
@@ -206,18 +252,39 @@ if (typeof window === 'undefined') {
     }
 
     // The new worker waits until a client sends SKIP_WAITING (Preferences →
-    // Update) or every tab of the old build has closed.
+    // Update, launcher Update, or cold-launch update) or every tab of the old
+    // build has closed. When automatic updates are turned off, an update
+    // install is rejected unless the user explicitly started a manual update,
+    // so the browser cannot promote a waiting worker after all tabs close.
     self.addEventListener('install', (event) => {
         console.log('[SW] Installing ' + VERSION + ' (' + BUILD_ID + ')');
         event.waitUntil(
-            precacheApp()
-                .then(precacheCdn)
-                .then(() => self.clients.matchAll())
-                .then((clients) => {
-                    clients.forEach((client) => {
-                        client.postMessage({ type: 'OFFLINE_READY' });
-                    });
-                })
+            (async () => {
+                const [prefs, state] = await Promise.all([
+                    readPrefs(),
+                    readState()
+                ]);
+                const isUpdate = await hasExistingAppCache(state);
+                const manualAllowed =
+                    prefs.manualInstallAllowedUntil > Date.now();
+                if (isUpdate && !prefs.autoUpdate && !manualAllowed) {
+                    console.log(
+                        '[SW] Skipping install of ' +
+                            VERSION +
+                            ': automatic updates are off'
+                    );
+                    throw new Error('Automatic updates are disabled');
+                }
+                await precacheApp();
+                await precacheCdn();
+                if (manualAllowed) {
+                    await writePrefs({ manualInstallAllowedUntil: 0 });
+                }
+                const clients = await self.clients.matchAll();
+                clients.forEach((client) => {
+                    client.postMessage({ type: 'OFFLINE_READY' });
+                });
+            })()
         );
     });
 
@@ -279,6 +346,21 @@ if (typeof window === 'undefined') {
             coepCredentialless = ev.data.value;
         } else if (ev.data.type === 'SKIP_WAITING') {
             self.skipWaiting();
+        } else if (ev.data.type === 'SET_AUTO_UPDATE') {
+            ev.waitUntil(writePrefs({ autoUpdate: ev.data.enabled !== false }));
+        } else if (ev.data.type === 'ALLOW_MANUAL_INSTALL') {
+            ev.waitUntil(
+                writePrefs({
+                    manualInstallAllowedUntil:
+                        Date.now() + MANUAL_INSTALL_WINDOW_MS
+                })
+            );
+        } else if (ev.data.type === 'SKIP_COLD_UPDATE_ONCE') {
+            ev.waitUntil(
+                writePrefs({
+                    coldUpdateSkipUntil: Date.now() + COLD_UPDATE_SKIP_WINDOW_MS
+                })
+            );
         } else if (ev.data.type === 'GET_VERSION' && ev.ports[0]) {
             ev.ports[0].postMessage({
                 version: VERSION,
@@ -286,6 +368,203 @@ if (typeof window === 'undefined') {
             });
         }
     });
+
+    function escapeHtml(value) {
+        return String(value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    async function fetchRemoteBuildInfo(timeoutMs) {
+        const controller =
+            typeof AbortController !== 'undefined'
+                ? new AbortController()
+                : null;
+        const timer = controller
+            ? setTimeout(() => controller.abort(), timeoutMs)
+            : null;
+        try {
+            const response = await fetch(buildInfoUrl, {
+                cache: 'no-store',
+                signal: controller ? controller.signal : undefined
+            });
+            if (!response.ok) {
+                return null;
+            }
+            const data = await response.json();
+            return data && typeof data === 'object' ? data : null;
+        } catch (_error) {
+            return null;
+        } finally {
+            if (timer !== null) {
+                clearTimeout(timer);
+            }
+        }
+    }
+
+    function isRemoteBuildNewer(remote) {
+        if (!remote) {
+            return false;
+        }
+        if (
+            typeof remote.buildId === 'string' &&
+            remote.buildId &&
+            BUILD_ID !== '__BUILD_ID__'
+        ) {
+            return remote.buildId !== BUILD_ID;
+        }
+        if (typeof remote.version === 'string' && remote.version) {
+            return (
+                remote.version !== VERSION && remote.version !== DISPLAY_VERSION
+            );
+        }
+        return false;
+    }
+
+    function buildColdUpdateResponse(nextVersion) {
+        const label = nextVersion
+            ? 'Updating Counterpunch to ' + escapeHtml(nextVersion) + '…'
+            : 'Updating Counterpunch…';
+        const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Updating Counterpunch…</title>
+<script>
+(function () {
+    var pref = 'auto';
+    try { pref = localStorage.getItem('preferredTheme') || 'auto'; } catch (e) {}
+    var light = pref === 'light' || (pref === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+    if (light) document.documentElement.setAttribute('data-theme', 'light');
+})();
+</script>
+<style>
+:root { --bg: #0f0f0f; --fg: #e5e5e5; --muted: #9a9a9a; }
+:root[data-theme="light"] { --bg: #ffffff; --fg: #181818; --muted: #555555; }
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif; }
+.loading-overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; }
+.loading-content { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
+.loading-icon { width: 88px; height: auto; display: block; }
+.loading-logo { font-size: 18px; font-weight: 500; line-height: 1.3; letter-spacing: -0.01em; }
+.loading-status { font-size: 14px; color: var(--muted); min-height: 20px; }
+</style>
+</head>
+<body>
+<div class="loading-overlay" role="status" aria-live="polite">
+    <div class="loading-content">
+        <img src="assets/icons/icon.svg" class="loading-icon" alt="Counterpunch icon" />
+        <div class="loading-logo">
+            <div>Counterpunch</div>
+            <div>Font Editor</div>
+        </div>
+    </div>
+    <div class="loading-status" id="cold-update-status">${label}</div>
+</div>
+<script>
+(function () {
+    var settled = false;
+    function reloadNow() {
+        if (settled) return;
+        settled = true;
+        window.location.reload();
+    }
+    async function fallbackToCached() {
+        if (settled) return;
+        settled = true;
+        try {
+            if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+                navigator.serviceWorker.controller.postMessage({ type: 'SKIP_COLD_UPDATE_ONCE' });
+            }
+            if ('caches' in window) {
+                var cache = await caches.open('${STATE_CACHE_NAME}');
+                var prefsUrl = new URL('./__sw-prefs', window.location.href).href;
+                var existing = await cache.match(prefsUrl);
+                var prefs = existing ? await existing.json().catch(function () { return {}; }) : {};
+                prefs.coldUpdateSkipUntil = Date.now() + ${COLD_UPDATE_SKIP_WINDOW_MS};
+                await cache.put(prefsUrl, new Response(JSON.stringify(prefs), { headers: { 'Content-Type': 'application/json' } }));
+            }
+        } catch (e) {}
+        window.location.reload();
+    }
+    var timer = setTimeout(fallbackToCached, 15000);
+    if (!('serviceWorker' in navigator)) {
+        clearTimeout(timer);
+        fallbackToCached();
+        return;
+    }
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+        clearTimeout(timer);
+        reloadNow();
+    }, { once: true });
+    navigator.serviceWorker.getRegistration().then(function (reg) {
+        if (!reg) {
+            clearTimeout(timer);
+            return fallbackToCached();
+        }
+        function activate(worker) {
+            if (!worker) return;
+            worker.postMessage({ type: 'SKIP_WAITING' });
+        }
+        if (reg.waiting) {
+            activate(reg.waiting);
+            return;
+        }
+        function watch(worker) {
+            if (!worker) return;
+            if (worker.state === 'installed') {
+                activate(reg.waiting || worker);
+                return;
+            }
+            worker.addEventListener('statechange', function () {
+                if (worker.state === 'installed') {
+                    activate(reg.waiting || worker);
+                } else if (worker.state === 'redundant' && !reg.waiting && !reg.installing) {
+                    clearTimeout(timer);
+                    fallbackToCached();
+                }
+            });
+        }
+        reg.addEventListener('updatefound', function () {
+            if (reg.installing) watch(reg.installing);
+        });
+        if (reg.installing) {
+            watch(reg.installing);
+            return;
+        }
+        reg.update().then(function () {
+            if (reg.waiting) {
+                activate(reg.waiting);
+            } else if (reg.installing) {
+                watch(reg.installing);
+            } else {
+                clearTimeout(timer);
+                fallbackToCached();
+            }
+        }).catch(function () {
+            clearTimeout(timer);
+            fallbackToCached();
+        });
+    }).catch(function () {
+        clearTimeout(timer);
+        fallbackToCached();
+    });
+})();
+</script>
+</body>
+</html>`;
+        return applyIsolationHeaders(
+            new Response(html, {
+                status: 200,
+                headers: {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Cache-Control': 'no-store'
+                }
+            })
+        );
+    }
 
     async function handleCdnRequest(request) {
         const cache = await caches.open(CDN_CACHE_NAME);
@@ -303,8 +582,9 @@ if (typeof window === 'undefined') {
         return response;
     }
 
-    async function handleNavigation(request) {
+    async function handleNavigation(request, event) {
         const cache = await caches.open(CACHE_NAME);
+        const requestUrl = new URL(request.url);
         const url = new URL(request.url);
         url.search = '';
         url.hash = '';
@@ -317,6 +597,34 @@ if (typeof window === 'undefined') {
                 : undefined;
         const cached = precachedDocument || (await cache.match(shellUrl));
         if (cached) {
+            if (!requestUrl.searchParams.has('update')) {
+                const prefs = await readPrefs();
+                const skipActive = prefs.coldUpdateSkipUntil > Date.now();
+                if (prefs.autoUpdate && !skipActive) {
+                    const windowClients = await self.clients.matchAll({
+                        type: 'window',
+                        includeUncontrolled: true
+                    });
+                    const otherClients = windowClients.filter(
+                        (client) =>
+                            client.id !== event?.clientId &&
+                            client.id !== event?.resultingClientId
+                    );
+                    if (otherClients.length === 0) {
+                        if (self.registration.waiting) {
+                            return buildColdUpdateResponse(null);
+                        }
+                        const remote = await fetchRemoteBuildInfo(
+                            COLD_UPDATE_CHECK_TIMEOUT_MS
+                        );
+                        if (isRemoteBuildNewer(remote)) {
+                            return buildColdUpdateResponse(
+                                remote.version || null
+                            );
+                        }
+                    }
+                }
+            }
             return applyIsolationHeaders(cached);
         }
         return applyIsolationHeaders(await fetch(request));
@@ -421,7 +729,7 @@ if (typeof window === 'undefined') {
             request.mode === 'navigate' &&
             isDocumentPath(new URL(request.url).pathname)
         ) {
-            event.respondWith(handleNavigation(request));
+            event.respondWith(handleNavigation(request, event));
             return;
         }
         event.respondWith(handleAsset(request));
