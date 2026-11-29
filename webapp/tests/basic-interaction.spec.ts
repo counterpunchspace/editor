@@ -289,9 +289,7 @@ test.describe('Font Editor Basic Workflow', () => {
         expect(currentFontPathAfter).not.toBe(currentFontPathBefore);
         expect(currentFontPathAfter).toContain('YanoneKaffeesatz.designspace');
         expect(urlFileAfter).not.toBe(urlFileBefore);
-        expect(urlFileAfter).toBe(
-            'memory:///user/YanoneKaffeesatz.designspace'
-        );
+        expect(urlFileAfter).toBe('memory://YanoneKaffeesatz.designspace');
         expect(refreshedUiState.drawingCount).toBeGreaterThan(0);
         if (refreshedUiState.sourceFeatureCount > 0) {
             expect(refreshedUiState.featureSectionChildren).toBeGreaterThan(0);

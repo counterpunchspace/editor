@@ -2,7 +2,7 @@
     "label": "layer-first-reselected",
     "state": {
         "focused_view": "view-editor",
-        "editor_file": "memory:///user/Fustat.glyphs",
+        "editor_file": "memory://Fustat.glyphs",
         "editor_text_buffer": "hello مَرحَباً",
         "editor_cursor_position": 14,
         "editor_mode": "edit",
