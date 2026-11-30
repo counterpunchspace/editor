@@ -490,10 +490,11 @@ async function evaluateOverviewTiles<T>(
     page: Page,
     glyphNames: string[],
     location: Record<string, number>,
-    mode: 'state' | 'describe'
+    mode: 'state' | 'describe',
+    options?: { skipFixedOutlines?: boolean }
 ): Promise<T> {
     return page.evaluate(
-        async ({ names, fixedLocation, evalMode }) => {
+        async ({ names, fixedLocation, evalMode, skipFixedOutlines }) => {
             const w = window as any;
             const overview = w.glyphOverviewInstance;
             const outlinesAt = async (at: Record<string, number>) => {
@@ -618,7 +619,7 @@ async function evaluateOverviewTiles<T>(
                         needsBinaryTileDigests
                             ? binaryDigestsAt(tileLocation)
                             : Promise.resolve(new Map<string, string>()),
-                        sameLocation
+                        sameLocation || skipFixedOutlines
                             ? Promise.resolve(null)
                             : outlinesAt(fixedLocation)
                     ]);
@@ -741,7 +742,12 @@ async function evaluateOverviewTiles<T>(
             );
             return lines;
         },
-        { names: glyphNames, fixedLocation: location, evalMode: mode }
+        {
+            names: glyphNames,
+            fixedLocation: location,
+            evalMode: mode,
+            skipFixedOutlines: options?.skipFixedOutlines === true
+        }
     ) as Promise<T>;
 }
 
@@ -753,11 +759,12 @@ async function evaluateOverviewTiles<T>(
 export async function overviewTileState(
     page: Page,
     glyphNames: string[],
-    location: Record<string, number>
+    location: Record<string, number>,
+    options?: { skipFixedOutlines?: boolean }
 ): Promise<
     Array<{ name: string; tileStale: boolean; outline: string | null }>
 > {
-    return evaluateOverviewTiles(page, glyphNames, location, 'state');
+    return evaluateOverviewTiles(page, glyphNames, location, 'state', options);
 }
 
 /**
@@ -794,6 +801,8 @@ export interface CloudRoomTraffic {
     }[];
     /** Socket opens and closes, in order. */
     sockets: { url: string; event: 'open' | 'close' }[];
+    /** Running count of binary WebSocket frames (O(1) quiet signature). */
+    binaryFrameCount: number;
 }
 
 /**
@@ -807,7 +816,8 @@ export function recordCloudRoomTraffic(
     const traffic: CloudRoomTraffic = {
         frames: [],
         requests: [],
-        sockets: []
+        sockets: [],
+        binaryFrameCount: 0
     };
     const frameBytes = (payload: string | Buffer) =>
         typeof payload === 'string'
@@ -821,19 +831,27 @@ export function recordCloudRoomTraffic(
                 traffic.sockets.push({ url, event: 'close' });
             });
             socket.on('framesent', (frame) => {
+                const binary = typeof frame.payload !== 'string';
+                if (binary) {
+                    traffic.binaryFrameCount += 1;
+                }
                 traffic.frames.push({
                     url,
                     direction: 'sent',
-                    binary: typeof frame.payload !== 'string',
+                    binary,
                     bytes: frameBytes(frame.payload),
                     page
                 });
             });
             socket.on('framereceived', (frame) => {
+                const binary = typeof frame.payload !== 'string';
+                if (binary) {
+                    traffic.binaryFrameCount += 1;
+                }
                 traffic.frames.push({
                     url,
                     direction: 'received',
-                    binary: typeof frame.payload !== 'string',
+                    binary,
                     bytes: frameBytes(frame.payload),
                     page
                 });
@@ -1311,7 +1329,7 @@ export function roomTrafficQuietSignature(
 ): string {
     return JSON.stringify(
         recorders.map((traffic) => [
-            traffic.frames.filter((frame) => frame.binary).length,
+            traffic.binaryFrameCount,
             traffic.requests.length,
             traffic.sockets.length
         ])

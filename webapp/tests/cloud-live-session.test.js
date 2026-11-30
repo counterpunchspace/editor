@@ -1909,7 +1909,7 @@ describe('CloudLiveSession', () => {
         expect(maxInflight).toBe(4);
     }, 15000);
 
-    test('first live connect HTTP-catches glyphs and deps before connected', async () => {
+    test('first live connect HTTP-catches glyphs and skips redundant deps HTTP when deps socket is synced', async () => {
         const statuses = [];
         const applyDocumentCatchUp = jest.fn().mockReturnValue(true);
         const session = new CloudLiveSession({
@@ -1928,13 +1928,13 @@ describe('CloudLiveSession', () => {
         ).toBe(true);
         expect(
             fetched.some((url) => url.includes('/shards/font-deps/live'))
-        ).toBe(true);
+        ).toBe(false);
         expect(statuses).toContain('syncing');
         expect(statuses.at(-1)).toBe('connected');
         session.disconnect();
     });
 
-    test('reconnect barrier HTTP-catches live glyphs and deps before connected', async () => {
+    test('reconnect barrier HTTP-catches live glyphs and skips redundant deps HTTP when deps socket is synced', async () => {
         const statuses = [];
         const applyDocumentCatchUp = jest.fn().mockReturnValue(true);
         const session = new CloudLiveSession({
@@ -1966,7 +1966,7 @@ describe('CloudLiveSession', () => {
         ).toBe(true);
         expect(
             fetched.some((url) => url.includes('/shards/font-deps/live'))
-        ).toBe(true);
+        ).toBe(false);
         expect(statuses).toContain('syncing');
         expect(statuses.at(-1)).toBe('connected');
         session.disconnect();

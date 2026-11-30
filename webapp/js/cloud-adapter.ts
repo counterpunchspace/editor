@@ -1388,11 +1388,12 @@ export class CloudAdapter implements FileSystemAdapter {
         if (!this._unsentRowsAwaitingRoomState.length || !this._bridge) {
             return;
         }
+        const shownIds = this._shownCollaborationIds();
         try {
             this._applyUnsentRows([], {
                 final: options.final ?? true,
                 stage: options.stage ?? 'catch-up',
-                apply: (row) => this._applyUnsentRowToBridge(row)
+                apply: (row) => this._applyUnsentRowToBridge(row, shownIds)
             });
         } catch (err) {
             this._failDocument(
@@ -1402,7 +1403,25 @@ export class CloudAdapter implements FileSystemAdapter {
         }
     }
 
-    private _applyUnsentRowToBridge(row: CloudOutboundUpdatePacket): void {
+    private _shownCollaborationIds(): Set<string> {
+        const bridge = this._bridge as
+            | (PatchSyncEngine & {
+                  getCollaborationLog?: () => Array<{ id?: string }>;
+              })
+            | null;
+        return new Set(
+            bridge
+                ?.getCollaborationLog?.()
+                ?.map((item) => item.id)
+                .filter((item): item is string => typeof item === 'string') ??
+                []
+        );
+    }
+
+    private _applyUnsentRowToBridge(
+        row: CloudOutboundUpdatePacket,
+        shownIds?: Set<string>
+    ): void {
         const bridge = this._bridge as
             | (PatchSyncEngine & {
                   getCollaborationLog?: () => Array<{ id?: string }>;
@@ -1414,7 +1433,11 @@ export class CloudAdapter implements FileSystemAdapter {
         const id = row.clientTransactionId;
         const shown =
             !!id &&
-            !!bridge.getCollaborationLog?.()?.some((item) => item.id === id);
+            (shownIds
+                ? shownIds.has(id)
+                : !!bridge
+                      .getCollaborationLog?.()
+                      ?.some((item) => item.id === id));
         bridge.applyRemoteUpdate(
             row.update,
             undefined,
@@ -1424,6 +1447,9 @@ export class CloudAdapter implements FileSystemAdapter {
             this._documentId,
             { captureInUndo: false }
         );
+        if (id && shownIds) {
+            shownIds.add(id);
+        }
     }
 
     /**
@@ -1958,11 +1984,12 @@ export class CloudAdapter implements FileSystemAdapter {
         // The room's complete state is in: rows that waited for it apply
         // now, before any live frame. One that still does not fit is a gap.
         if (this._unsentRowsAwaitingRoomState.length) {
+            const shownIds = this._shownCollaborationIds();
             try {
                 this._applyUnsentRows([], {
                     final: true,
                     stage: 'initial-sync',
-                    apply: (row) => this._applyUnsentRowToBridge(row)
+                    apply: (row) => this._applyUnsentRowToBridge(row, shownIds)
                 });
             } catch (err) {
                 this._failDocument(
@@ -3730,7 +3757,11 @@ export class CloudAdapter implements FileSystemAdapter {
             const id = packet.clientTransactionId;
             return (
                 !!id &&
-                !!this._wal.hasPendingDependencies?.(this._documentId, id)
+                !!this._wal.hasPendingDependencies?.(
+                    this._documentId,
+                    id,
+                    this._assetId
+                )
             );
         });
         if (firstBlocked >= 0) {

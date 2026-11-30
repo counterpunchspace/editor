@@ -61,6 +61,7 @@ import { mapPool } from './filesystem-plugins/cloud-bounded-io';
 import {
     CloudRefusalError,
     CloudRoomHttpError,
+    createMicrotaskRevisionLookup,
     extractRoleFromRoomToken,
     isTerminalDocumentError,
     isTransientRoomHttpAnswer,
@@ -621,6 +622,29 @@ export class CloudLiveSession {
     }
 
     /**
+     * Current room credentials when the session is live and its token has at
+     * least `minTtlMs` left, so auxiliary fetches (such as sparse overview
+     * hydration) do not need an extra website `/room-token` round-trip.
+     */
+    getReusableCredentials(
+        minTtlMs = 120_000
+    ): { token: string; roomUrl: string } | null {
+        if (
+            this._disconnected ||
+            this._signedOut ||
+            this._accessRevoked ||
+            !this._token ||
+            !this._roomUrl
+        ) {
+            return null;
+        }
+        if (roomTokenExpiresAt(this._token) <= Date.now() + minTtlMs) {
+            return null;
+        }
+        return { token: this._token, roomUrl: this._roomUrl };
+    }
+
+    /**
      * True while this window may not send edits: the room refused an edit
      * for lack of write access, or the room token says viewer. Write access
      * lost this way comes back only with a new session.
@@ -842,25 +866,7 @@ export class CloudLiveSession {
             const succeeded: string[] = [];
             const failures: Error[] = [];
             const failed: CatchUpBatchFailure[] = [];
-            let cachedRevisionMap: Map<string, string> | null = null;
-            const resolveGlyphRevision = (
-                glyphId: string
-            ): string | undefined => {
-                if (!cachedRevisionMap) {
-                    const map = new Map<string, string>();
-                    for (const entry of bridge.listGlyphRevisionTokens?.() ??
-                        []) {
-                        if (entry?.glyphId && entry.revision) {
-                            map.set(entry.glyphId, entry.revision);
-                        }
-                    }
-                    cachedRevisionMap = map;
-                    queueMicrotask(() => {
-                        cachedRevisionMap = null;
-                    });
-                }
-                return cachedRevisionMap.get(glyphId);
-            };
+            const resolveGlyphRevision = createMicrotaskRevisionLookup(bridge);
             const runCatchUp = async (
                 target: GlyphCatchUpTarget
             ): Promise<boolean> =>
@@ -872,6 +878,7 @@ export class CloudLiveSession {
                     assetId,
                     documentId: target.documentId,
                     expectedRevision: target.expectedRevision,
+                    signal: this._abortSignal,
                     resolveExpectedRevision:
                         options?.matchCoreRevision === false
                             ? undefined
@@ -1349,6 +1356,24 @@ export class CloudLiveSession {
         );
     }
 
+    private _findWalRecord(
+        documentId: string,
+        clientTransactionId: string
+    ): CloudWalRecord | undefined {
+        if (typeof this._wal.getRecord === 'function') {
+            return this._wal.getRecord({
+                assetId: this._options.assetId,
+                documentId,
+                clientTransactionId
+            });
+        }
+        return this._wal
+            .recordsFor(documentId)
+            .find(
+                (record) => record.clientTransactionId === clientTransactionId
+            );
+    }
+
     /** One outbox row write; callers hold the document's chain turn. */
     private async _writeOutgoingRow(
         update: Uint8Array,
@@ -1394,19 +1419,10 @@ export class CloudLiveSession {
             ) {
                 return true;
             }
-            const existing =
-                typeof this._wal.getRecord === 'function'
-                    ? this._wal.getRecord({
-                          assetId: this._options.assetId,
-                          documentId: resolvedDocumentId,
-                          clientTransactionId: messageKey
-                      })
-                    : this._wal
-                          .recordsFor(resolvedDocumentId)
-                          .find(
-                              (record) =>
-                                  record.clientTransactionId === messageKey
-                          );
+            const existing = this._findWalRecord(
+                resolvedDocumentId,
+                messageKey
+            );
             const clientTransactionId =
                 existing?.clientTransactionId || messageKey;
             await this._wal.append({
@@ -2049,20 +2065,10 @@ export class CloudLiveSession {
                 }
                 return true;
             }
-            const existing =
-                typeof this._wal.getRecord === 'function'
-                    ? this._wal.getRecord({
-                          assetId: this._options.assetId,
-                          documentId,
-                          clientTransactionId: packet.clientTransactionId
-                      })
-                    : this._wal
-                          .recordsFor(documentId)
-                          .find(
-                              (record) =>
-                                  record.clientTransactionId ===
-                                  packet.clientTransactionId
-                          );
+            const existing = this._findWalRecord(
+                documentId,
+                packet.clientTransactionId
+            );
             if (existing) {
                 this._wal.releaseStaged({
                     assetId: this._options.assetId,
@@ -3370,39 +3376,55 @@ export class CloudLiveSession {
     private async _catchUpDocumentsOverHttp(
         documentIds: string[]
     ): Promise<void> {
-        for (const documentId of documentIds) {
-            if (this._disconnected) {
-                return;
-            }
-            const state = await this._withAuthRetry(() =>
-                fetchCloudDocumentStateWithLogId({
-                    token: this._token,
-                    roomUrl: this._roomUrl,
-                    websiteBaseUrl: this._options.websiteBaseUrl,
-                    assetId: this._options.assetId,
-                    documentId
-                })
-            );
-            if (state) {
-                const applied = this._options.bridge.applyDocumentCatchUp?.(
-                    documentId,
-                    state.bytes
-                );
-                // The document holds the state through this log id. A
-                // state the bridge refused (or could not take) moves no
-                // cursor: its rows were never applied.
-                if (applied === true) {
-                    rememberLoadedDocumentLogCursor(
-                        this._options.bridge,
-                        documentId,
-                        state.logId,
-                        'joined-layout-state'
-                    );
+        if (!documentIds.length || this._disconnected) {
+            return;
+        }
+        const fetched = await mapPool(
+            documentIds,
+            CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
+            async (documentId) => {
+                if (this._disconnected) {
+                    return null;
                 }
-                this._adapters
-                    .get(documentId)
-                    ?.applyUnsentRowsAwaitingRoomState?.();
+                const state = await this._withAuthRetry(() =>
+                    fetchCloudDocumentStateWithLogId({
+                        token: this._token,
+                        roomUrl: this._roomUrl,
+                        websiteBaseUrl: this._options.websiteBaseUrl,
+                        assetId: this._options.assetId,
+                        documentId,
+                        signal: this._abortSignal
+                    })
+                );
+                return state ? { documentId, state } : null;
             }
+        );
+        if (this._disconnected) {
+            return;
+        }
+        for (const entry of fetched) {
+            if (!entry) {
+                continue;
+            }
+            const { documentId, state } = entry;
+            const applied = this._options.bridge.applyDocumentCatchUp?.(
+                documentId,
+                state.bytes
+            );
+            // The document holds the state through this log id. A
+            // state the bridge refused (or could not take) moves no
+            // cursor: its rows were never applied.
+            if (applied === true) {
+                rememberLoadedDocumentLogCursor(
+                    this._options.bridge,
+                    documentId,
+                    state.logId,
+                    'joined-layout-state'
+                );
+            }
+            this._adapters
+                .get(documentId)
+                ?.applyUnsentRowsAwaitingRoomState?.();
         }
     }
 
@@ -3589,16 +3611,23 @@ export class CloudLiveSession {
                     matchCoreRevision: false
                 });
             }
-            await this._withAuthRetry(() =>
-                catchUpCloudDocument({
-                    bridge: this._options.bridge,
-                    token: this._token,
-                    roomUrl: this._roomUrl,
-                    websiteBaseUrl: this._options.websiteBaseUrl,
-                    assetId: this._options.assetId,
-                    documentId: FONT_DEPS_DOCUMENT_ID
-                })
-            );
+            if (
+                this._adapters
+                    .get(FONT_DEPS_DOCUMENT_ID)
+                    ?.isTransportSynced?.() !== true
+            ) {
+                await this._withAuthRetry(() =>
+                    catchUpCloudDocument({
+                        bridge: this._options.bridge,
+                        token: this._token,
+                        roomUrl: this._roomUrl,
+                        websiteBaseUrl: this._options.websiteBaseUrl,
+                        assetId: this._options.assetId,
+                        documentId: FONT_DEPS_DOCUMENT_ID,
+                        signal: this._abortSignal
+                    })
+                );
+            }
             // A layout room's /state is its checkpoint alone, which a synced
             // socket already has (bootstrap or replay from its cursor);
             // only a room without a synced socket is loaded over HTTP.

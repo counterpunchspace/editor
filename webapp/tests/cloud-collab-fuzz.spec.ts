@@ -846,17 +846,39 @@ test.describe('cloud collaboration fuzz', () => {
                         windowsWithPendingChecks.length > 0 &&
                         !states.some((state) => state.hasCatchUpInFlight)
                     ) {
-                        await Promise.all(
+                        const flushResults = await Promise.all(
                             windowsWithPendingChecks.map((w) =>
-                                w.page.evaluate(() =>
-                                    (
-                                        window as any
-                                    ).remoteCascadePreview?.flushPendingChecks?.()
-                                )
+                                w.page.evaluate(() => {
+                                    const preview = (window as any)
+                                        .remoteCascadePreview;
+                                    const repaired =
+                                        preview?.flushPendingChecks?.();
+                                    return {
+                                        repaired:
+                                            typeof repaired === 'number'
+                                                ? repaired
+                                                : -1,
+                                        pendingChecks:
+                                            preview?.pendingChecks?.length ?? 0,
+                                        pendingTargets:
+                                            preview?.pendingTargets?.length ?? 0
+                                    };
+                                })
                             )
                         );
-                        attempt++;
-                        continue;
+                        const allCleanNoOp = flushResults.every(
+                            (r) =>
+                                r.repaired === 0 &&
+                                r.pendingChecks === 0 &&
+                                r.pendingTargets === 0
+                        );
+                        if (!allCleanNoOp) {
+                            attempt++;
+                            continue;
+                        }
+                        for (let index = 0; index < windows.length; index++) {
+                            states[index].pendingChecks = [];
+                        }
                     }
                     for (let index = 0; index < windows.length; index++) {
                         const window = windows[index];
@@ -1141,88 +1163,108 @@ test.describe('cloud collaboration fuzz', () => {
                             compositeMismatches,
                             `${label}: automatic composites in ${window.name}`
                         ).toEqual([]);
-                        // The binary: what this window compiled for editing
-                        // must match a fresh compile of its current data.
-                        const tOut = performance.now();
+                        // Run overview tile verification concurrently with
+                        // compiled-outline + M's binary facts checks: tiles
+                        // read `window.fontCompilation` and `glyphOverviewInstance`,
+                        // completely independent of `fullFontCompilation` and
+                        // seed-hash computation.
+                        let outMs = 0;
                         let outlinePolls = 0;
-                        const isReference = index === 0;
-                        let compiled = await withinTime(
-                            readCompiledOutlines(window.page, {
-                                skipFreshCompile: !isReference
-                            }),
-                            180000,
-                            isReference
-                                ? `${window.name}: compiling its font fresh`
-                                : `${window.name}: reading its editing font & seed hash`
-                        );
-                        const outlinesMatch = (result: typeof compiled) =>
-                            !result.error &&
-                            JSON.stringify(result.editing) ===
-                                JSON.stringify(result.fresh);
-                        if (isReference && !outlinesMatch(compiled)) {
-                            await expect
-                                .poll(
-                                    async () => {
-                                        outlinePolls++;
-                                        compiled = await withinTime(
-                                            readCompiledOutlines(window.page),
-                                            180000,
-                                            `${window.name}: compiling its font fresh`
-                                        );
-                                        return outlinesMatch(compiled);
-                                    },
-                                    {
-                                        timeout: 60000,
-                                        intervals: [100, 200, 500, 1000],
-                                        message: `${label}: compiled outlines in ${window.name} are stale`
-                                    }
-                                )
-                                .toBe(true)
-                                .catch(async (error) => {
-                                    // A preview overlay compiles what no document
-                                    // holds; name any still pending.
-                                    const previews =
-                                        await readPendingCascadePreviews(
-                                            window.page
-                                        );
-                                    const why = `${await diagnoseStaleCompile(window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
-                                    record(
-                                        `${label}: ${window.name} stale compile: ${why}`
-                                    );
-                                    // The font this window compiles, to compile it
-                                    // again outside the browser.
-                                    const fontJson = await window.page
-                                        .evaluate(() =>
-                                            JSON.stringify(
-                                                (
-                                                    window as any
-                                                ).patchSyncEngine?.getFontJsonSnapshot?.() ??
-                                                    null
-                                            )
-                                        )
-                                        .catch(() => null);
-                                    if (fontJson) {
-                                        fs.writeFileSync(
-                                            test
-                                                .info()
-                                                .outputPath(
-                                                    `font-${window.name}.json`
-                                                ),
-                                            fontJson
-                                        );
-                                    }
-                                    throw new Error(
-                                        `${error instanceof Error ? error.message : String(error)}\n${why}\n${compiled.error ?? ''}\nediting ${JSON.stringify(compiled.editing)}\nfresh   ${JSON.stringify(compiled.fresh)}`
-                                    );
-                                });
-                        }
-                        const outMs = performance.now() - tOut;
-                        // Run M's binary facts check (reusing the fresh compile
-                        // from readCompiledOutlines) concurrently with overview
-                        // tile verification.
                         let binMs = 0;
                         let tilesMs = 0;
                         let tilePolls = 0;
+                        const isReference = index === 0;
+                        const readOutlinesAndBinary = async () => {
+                            const tOut = performance.now();
+                            let compiled = await withinTime(
+                                readCompiledOutlines(window.page, {
+                                    skipFreshCompile: !isReference
+                                }),
+                                180000,
+                                isReference
+                                    ? `${window.name}: compiling its font fresh`
+                                    : `${window.name}: reading its editing font & seed hash`
+                            );
+                            const outlinesMatch = (result: typeof compiled) =>
+                                !result.error &&
+                                JSON.stringify(result.editing) ===
+                                    JSON.stringify(result.fresh);
+                            if (isReference && !outlinesMatch(compiled)) {
+                                await expect
+                                    .poll(
+                                        async () => {
+                                            outlinePolls++;
+                                            compiled = await withinTime(
+                                                readCompiledOutlines(
+                                                    window.page
+                                                ),
+                                                180000,
+                                                `${window.name}: compiling its font fresh`
+                                            );
+                                            return outlinesMatch(compiled);
+                                        },
+                                        {
+                                            timeout: 60000,
+                                            intervals: [100, 200, 500, 1000],
+                                            message: `${label}: compiled outlines in ${window.name} are stale`
+                                        }
+                                    )
+                                    .toBe(true)
+                                    .catch(async (error) => {
+                                        // A preview overlay compiles what no document
+                                        // holds; name any still pending.
+                                        const previews =
+                                            await readPendingCascadePreviews(
+                                                window.page
+                                            );
+                                        const why = `${await diagnoseStaleCompile(window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
+                                        record(
+                                            `${label}: ${window.name} stale compile: ${why}`
+                                        );
+                                        // The font this window compiles, to compile it
+                                        // again outside the browser.
+                                        const fontJson = await window.page
+                                            .evaluate(() =>
+                                                JSON.stringify(
+                                                    (
+                                                        window as any
+                                                    ).patchSyncEngine?.getFontJsonSnapshot?.() ??
+                                                        null
+                                                )
+                                            )
+                                            .catch(() => null);
+                                        if (fontJson) {
+                                            fs.writeFileSync(
+                                                test
+                                                    .info()
+                                                    .outputPath(
+                                                        `font-${window.name}.json`
+                                                    ),
+                                                fontJson
+                                            );
+                                        }
+                                        throw new Error(
+                                            `${error instanceof Error ? error.message : String(error)}\n${why}\n${compiled.error ?? ''}\nediting ${JSON.stringify(compiled.editing)}\nfresh   ${JSON.stringify(compiled.fresh)}`
+                                        );
+                                    });
+                            }
+                            outMs = performance.now() - tOut;
+                            let rawBinary:
+                                | Awaited<ReturnType<typeof collectBinaryFacts>>
+                                | undefined;
+                            if (isReference) {
+                                const tBin = performance.now();
+                                rawBinary = await withinTime(
+                                    collectBinaryFacts(window.page, {
+                                        reuseFreshCompile: true
+                                    }),
+                                    60000,
+                                    `${window.name}: reading its compiled font`
+                                );
+                                binMs = performance.now() - tBin;
+                            }
+                            return { compiled, rawBinary };
+                        };
                         const readTiles = async () => {
                             const tTiles = performance.now();
                             let tiles = await withinTime(
@@ -1246,7 +1288,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             tiles = await overviewTileState(
                                                 window.page,
                                                 FUZZ_GLYPHS,
-                                                FUZZ_COMPARE_LOCATION
+                                                FUZZ_COMPARE_LOCATION,
+                                                { skipFixedOutlines: true }
                                             );
                                             return staleTileNames(tiles);
                                         },
@@ -1268,27 +1311,30 @@ test.describe('cloud collaboration fuzz', () => {
                                             ).join('\n')}`
                                         );
                                     });
+                                // Fetch the fixed-location outlines once after
+                                // stale tiles settle (skipped during retries).
+                                if (
+                                    tiles.some((tile) => tile.outline === null)
+                                ) {
+                                    tiles = await withinTime(
+                                        overviewTileState(
+                                            window.page,
+                                            FUZZ_GLYPHS,
+                                            FUZZ_COMPARE_LOCATION
+                                        ),
+                                        60000,
+                                        `${window.name}: reading settled overview tiles`
+                                    );
+                                }
                             }
                             tilesMs = performance.now() - tTiles;
                             return tiles;
                         };
-                        const [rawBinary, tiles] = await Promise.all([
-                            index === 0
-                                ? (async () => {
-                                      const tBin = performance.now();
-                                      const facts = await withinTime(
-                                          collectBinaryFacts(window.page, {
-                                              reuseFreshCompile: true
-                                          }),
-                                          60000,
-                                          `${window.name}: reading its compiled font`
-                                      );
-                                      binMs = performance.now() - tBin;
-                                      return facts;
-                                  })()
-                                : Promise.resolve(undefined),
-                            readTiles()
-                        ]);
+                        const [{ compiled, rawBinary }, tiles] =
+                            await Promise.all([
+                                readOutlinesAndBinary(),
+                                readTiles()
+                            ]);
                         return {
                             window,
                             compiled,
@@ -2493,18 +2539,27 @@ test.describe('cloud collaboration fuzz', () => {
                 mark: number[][];
                 signature: string;
             } | null = null;
-            const beginTrafficMeasure = async () => {
+            const beginTrafficMeasure = async (options?: {
+                paintGlyphNames?: string[];
+            }) => {
                 const tIdle = performance.now();
+                const paintGlyphNames = options?.paintGlyphNames ?? null;
                 const windowSnapshots = await Promise.all(
                     windows.map(async (fuzzWindow) => {
-                        // Fast path: wait for pending commits, check idle +
-                        // settle live documents + collect live glyph names,
-                        // unsettled work, and (on M) glyph-id & layout-id maps
-                        // in a single Playwright IPC round-trip.
+                        // Fast path: optionally prime overview tiles (local Rust
+                        // worker only, zero room traffic), wait for pending
+                        // commits, check idle + settle live documents + collect
+                        // live glyph names, unsettled work, and (on M) glyph-id
+                        // & layout-id maps in a single Playwright IPC round-trip.
                         const isMain = fuzzWindow.page === mainPage;
                         const first = await fuzzWindow.page.evaluate(
-                            async (includeMeta) => {
+                            async ({ includeMeta, paintNames }) => {
                                 const w = window as any;
+                                if (paintNames?.length) {
+                                    w.glyphOverviewInstance?.refreshChangedGlyphTiles?.(
+                                        paintNames
+                                    );
+                                }
                                 await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                                 const plugin = w.cloudPlugin;
                                 const assetId = plugin?.activeAssetId;
@@ -2585,7 +2640,10 @@ test.describe('cloud collaboration fuzz', () => {
                                             : null
                                 };
                             },
-                            isMain
+                            {
+                                includeMeta: isMain,
+                                paintNames: paintGlyphNames
+                            }
                         );
                         let liveGlyphs = first.liveGlyphs;
                         let unsettledWork = first.unsettledWork;
@@ -3031,11 +3089,10 @@ test.describe('cloud collaboration fuzz', () => {
                     : null;
                 activeProfile = prof;
                 const tStep = performance.now();
-                const tPaint = performance.now();
-                await paintTiles();
-                if (prof) prof.paintMs = Math.round(performance.now() - tPaint);
                 // Open the glyph first: moving the live socket to it is not
-                // part of the edit’s cost.
+                // part of the edit’s cost. Overview tile priming runs inside
+                // `beginTrafficMeasure`’s per-window evaluate (zero room traffic),
+                // avoiding a separate 5-window CDP round-trip barrier.
                 const tOpen = performance.now();
                 await openFuzzGlyph(
                     window.page,
@@ -3044,7 +3101,9 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 if (prof) prof.openMs = Math.round(performance.now() - tOpen);
                 const tBegin = performance.now();
-                const measured = await beginTrafficMeasure();
+                const measured = await beginTrafficMeasure({
+                    paintGlyphNames: FUZZ_GLYPHS
+                });
                 if (prof)
                     prof.beginTrafficMs = Math.round(
                         performance.now() - tBegin

@@ -648,11 +648,14 @@ fn layer_shape_topology_matches(existing: &babelfont::Layer, incoming: &babelfon
 /// sidebearing baking, and post-patch smart-composite/incompatible-component
 /// guards uniformly across both committed visual updates and live preview
 /// overlays. Returns `Ok(None)` whenever a clean filter pass is required.
-fn patch_layers_into_filtered_font<'a, I>(
+/// Parse, validate topology, and bake resting layers against `base_arc` without
+/// mutating `base_arc` or holding `FILTERED_FONT_CACHE` (CW-05).
+/// Returns `Ok(None)` whenever a clean filter pass is required.
+fn parse_and_validate_filtered_layer_patches<'a, I>(
     base_arc: &Arc<babelfont::Font>,
     layer_updates: I,
     skip_bake_targets: Option<&HashSet<LayerTarget>>,
-) -> Result<Option<babelfont::Font>, JsValue>
+) -> Result<Option<Vec<(&'a LayerTarget, babelfont::Layer)>>, JsValue>
 where
     I: IntoIterator<Item = (&'a LayerTarget, &'a serde_json::Value)>,
 {
@@ -662,19 +665,17 @@ where
         // (`name.VAR.n`). A change to a variation layer, or to a glyph that has
         // variations, cannot be patched in place; the filters have to run again.
         if layer_json_is_feature_variation(layer_json)
-            || !filtered_glyph_has_layer(base_arc, &target.glyph_name, &target.layer_id)
             || glyph_has_variation_glyphs(base_arc, &target.glyph_name)
         {
             return Ok(None);
         }
-        let Some(existing_layer) = base_arc
-            .glyphs
-            .get(target.glyph_name.as_str())
-            .and_then(|g| {
-                g.layers
-                    .iter()
-                    .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
-            })
+        let Some(glyph) = base_arc.glyphs.get(target.glyph_name.as_str()) else {
+            return Ok(None);
+        };
+        let Some(existing_layer) = glyph
+            .layers
+            .iter()
+            .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
         else {
             return Ok(None);
         };
@@ -696,21 +697,26 @@ where
         if !layer_shape_topology_matches(existing_layer, &incoming_layer) {
             return Ok(None);
         }
+        // `base_arc` in `FILTERED_FONT_CACHE` is already baked for every untouched
+        // layer. Bake ONLY newly deserialized resting layers (not in
+        // `skip_bake_targets`) so untouched automatic `=+/-=` composites are never
+        // shifted cumulatively.
+        if skip_bake_targets.map_or(true, |skip| !skip.contains(target)) {
+            let glyph_left_key =
+                format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
+            bake_automatic_sidebearing_offset_on_layer(&mut incoming_layer, &glyph_left_key);
+        }
         parsed_layers.push((target, incoming_layer));
     }
+    Ok(Some(parsed_layers))
+}
 
-    let mut font = (**base_arc).clone();
-    // `base_arc` in `FILTERED_FONT_CACHE` is already baked for every untouched
-    // layer. Bake ONLY newly deserialized resting layers (not in
-    // `skip_bake_targets`) so untouched automatic `=+/-=` composites are never
-    // shifted cumulatively.
-    for (target, mut incoming_layer) in parsed_layers {
+fn apply_parsed_layer_patches_to_filtered_font(
+    font: &mut babelfont::Font,
+    parsed_layers: Vec<(&LayerTarget, babelfont::Layer)>,
+) -> bool {
+    for (target, incoming_layer) in parsed_layers {
         if let Some(glyph) = font.glyphs.get_mut(target.glyph_name.as_str()) {
-            if skip_bake_targets.map_or(true, |skip| !skip.contains(target)) {
-                let glyph_left_key =
-                    format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
-                bake_automatic_sidebearing_offset_on_layer(&mut incoming_layer, &glyph_left_key);
-            }
             if let Some(slot) = glyph
                 .layers
                 .iter_mut()
@@ -721,9 +727,30 @@ where
             if glyph_has_subtraction_or_smart_composite(glyph)
                 || glyph_has_incompatible_components(glyph)
             {
-                return Ok(None);
+                return false;
             }
         }
+    }
+    true
+}
+
+fn patch_layers_into_filtered_font<'a, I>(
+    base_arc: &Arc<babelfont::Font>,
+    layer_updates: I,
+    skip_bake_targets: Option<&HashSet<LayerTarget>>,
+) -> Result<Option<babelfont::Font>, JsValue>
+where
+    I: IntoIterator<Item = (&'a LayerTarget, &'a serde_json::Value)>,
+{
+    let Some(parsed_layers) =
+        parse_and_validate_filtered_layer_patches(base_arc, layer_updates, skip_bake_targets)?
+    else {
+        return Ok(None);
+    };
+
+    let mut font = (**base_arc).clone();
+    if !apply_parsed_layer_patches_to_filtered_font(&mut font, parsed_layers) {
+        return Ok(None);
     }
 
     Ok(Some(font))
@@ -752,7 +779,7 @@ fn patch_filtered_font_cache_for_visual_commit(
     }
 
     // Clone the Arc handle out of FILTERED_FONT_CACHE so all fallible parsing
-    // and topology checks happen without holding the mutex.
+    // and topology checks happen without holding the mutex (CW-05).
     let (base_arc, snapshot_filter_epoch, snapshot_cache_epoch) = {
         let cache = FILTERED_FONT_CACHE.lock().unwrap();
         let Some(entry) = cache.as_ref() else {
@@ -777,9 +804,15 @@ fn patch_filtered_font_cache_for_visual_commit(
         layer_updates.push((target, layer_json));
     }
 
-    let Some(font) = patch_layers_into_filtered_font(&base_arc, layer_updates, None)? else {
+    let Some(parsed_layers) =
+        parse_and_validate_filtered_layer_patches(&base_arc, layer_updates, None)?
+    else {
         return Ok(false);
     };
+    // Drop `base_arc` before re-locking FILTERED_FONT_CACHE so `entry.font`
+    // returns to `strong_count == 1` and `Arc::make_mut` mutates in place
+    // with zero full-font clone.
+    drop(base_arc);
 
     let mut cache = FILTERED_FONT_CACHE.lock().unwrap();
     if let Some(entry) = cache.as_mut() {
@@ -787,7 +820,13 @@ fn patch_filtered_font_cache_for_visual_commit(
             && entry.filter_epoch == snapshot_filter_epoch
             && entry.cache_epoch == snapshot_cache_epoch
         {
-            entry.font = Arc::new(font);
+            let font = Arc::make_mut(&mut entry.font);
+            if !apply_parsed_layer_patches_to_filtered_font(font, parsed_layers) {
+                // CW-40 atomicity: never leave FILTERED_FONT_CACHE half-mutated
+                // if a post-patch check fails after in-place mutation.
+                *cache = None;
+                return Ok(false);
+            }
             return Ok(true);
         }
     }
@@ -809,16 +848,6 @@ fn layer_json_is_feature_variation(layer: &serde_json::Value) -> bool {
             .and_then(|fs| fs.get(babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY))
             .and_then(|attributes| attributes.get("axisRules"))
             .is_some_and(|rules| rules.is_array())
-}
-
-fn filtered_glyph_has_layer(font: &babelfont::Font, glyph_name: &str, layer_id: &str) -> bool {
-    font.glyphs.iter().any(|glyph| {
-        glyph.name.as_str() == glyph_name
-            && glyph
-                .layers
-                .iter()
-                .any(|layer| layer.id.as_deref() == Some(layer_id))
-    })
 }
 
 /// The filtered font holds a variation glyph (`name.VAR.n`) made from this glyph.
@@ -2615,40 +2644,70 @@ fn cached_font_with_glyphs(
     Ok(copy)
 }
 
+fn clone_master_without_kerning(m: &babelfont::Master) -> babelfont::Master {
+    babelfont::Master {
+        name: m.name.clone(),
+        id: m.id.clone(),
+        location: m.location.clone(),
+        active: m.active,
+        guides: m.guides.clone(),
+        metrics: m.metrics.clone(),
+        kerning: Default::default(),
+        kerning_rtl: Default::default(),
+        custom_ot_values: m.custom_ot_values.clone(),
+        format_specific: m.format_specific.clone(),
+    }
+}
+
 /// The cached font reduced to `roots` and every glyph their components use,
-/// without background layers. Interpolating and drawing a glyph reads only
-/// these glyphs, so copying the rest of the font is wasted work.
+/// without background layers, kerning tables, features, kern groups, instances,
+/// or names. Interpolating and drawing a glyph reads only `upm`, `axes`,
+/// kerning-free `masters`, and these glyphs, so copying the rest of the font is
+/// wasted work.
 fn generation_font_for_glyphs<S: AsRef<str>>(roots: &[S]) -> Result<babelfont::Font, JsValue> {
-    cached_font_with_glyphs(|glyphs| {
-        let mut wanted: HashSet<String> = HashSet::new();
-        let mut pending: Vec<String> = roots.iter().map(|name| name.as_ref().to_string()).collect();
-        while let Some(name) = pending.pop() {
-            if wanted.contains(&name) {
-                continue;
-            }
-            if let Some(glyph) = glyphs.get(&name) {
-                for layer in glyph.layers.iter().filter(|layer| !layer.is_background) {
-                    for shape in &layer.shapes {
-                        if let babelfont::Shape::Component(component) = shape {
-                            pending.push(component.reference.to_string());
-                        }
+    let cached = get_or_rebuild_font_cache()?;
+    let mut wanted: HashSet<String> = HashSet::new();
+    let mut pending: Vec<String> = roots.iter().map(|name| name.as_ref().to_string()).collect();
+    while let Some(name) = pending.pop() {
+        if wanted.contains(&name) {
+            continue;
+        }
+        if let Some(glyph) = cached.glyphs.get(&name) {
+            for layer in glyph.layers.iter().filter(|layer| !layer.is_background) {
+                for shape in &layer.shapes {
+                    if let babelfont::Shape::Component(component) = shape {
+                        pending.push(component.reference.to_string());
                     }
                 }
             }
-            wanted.insert(name);
         }
-        babelfont::GlyphList(
-            glyphs
-                .iter()
-                .filter(|glyph| wanted.contains(glyph.name.as_str()))
-                .map(|glyph| {
-                    let mut glyph = glyph.clone();
-                    glyph.layers.retain(|layer| !layer.is_background);
-                    glyph
-                })
-                .collect(),
-        )
-    })
+        wanted.insert(name);
+    }
+    let mut copy = babelfont::Font::new();
+    copy.upm = cached.upm;
+    copy.version = cached.version;
+    copy.axes = cached.axes.clone();
+    copy.cross_axis_mappings = cached.cross_axis_mappings.clone();
+    copy.format_specific = cached.format_specific.clone();
+    copy.source = cached.source.clone();
+    copy.masters = cached
+        .masters
+        .iter()
+        .map(clone_master_without_kerning)
+        .collect();
+    copy.glyphs = babelfont::GlyphList(
+        cached
+            .glyphs
+            .iter()
+            .filter(|glyph| wanted.contains(glyph.name.as_str()))
+            .map(|glyph| {
+                let mut glyph = glyph.clone();
+                glyph.layers.retain(|layer| !layer.is_background);
+                glyph
+            })
+            .collect(),
+    );
+    Ok(copy)
 }
 
 /// The cached font with every glyph, layer and component but no background
@@ -3836,12 +3895,7 @@ fn collect_fast_patch_mini_font_from_source(
     mini_font.masters = subset_font
         .masters
         .iter()
-        .map(|m| {
-            let mut copy = m.clone();
-            copy.kerning.clear();
-            copy.kerning_rtl.clear();
-            copy
-        })
+        .map(clone_master_without_kerning)
         .collect();
     mini_font.glyphs = babelfont::GlyphList(
         subset_font
@@ -3923,6 +3977,12 @@ fn compile_and_splice_mini_font(
     Some(zero_head_timestamps(patched))
 }
 
+enum FastPatchFromSubsetCacheOutcome {
+    Patched(Vec<u8>),
+    SubsetCacheCold,
+    Ineligible,
+}
+
 /// Zero-full-subset-clone live-drag fast patch: borrows `SUBSET_FONT_CACHE`
 /// briefly only to clone the 1–4 `needed` glyphs + font metadata into
 /// `mini_font`, drops the mutex immediately (`CW-05`), then applies
@@ -3937,9 +3997,9 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
     base_glyph_order: &[SmolStr],
     overlay_layers: &[(LayerTarget, serde_json::Value)],
     skip_layers: &HashSet<LayerTarget>,
-) -> Option<Vec<u8>> {
+) -> FastPatchFromSubsetCacheOutcome {
     if options.skip_outlines || dirty_glyph_names.is_empty() || dirty_glyph_names.len() > 32 {
-        return None;
+        return FastPatchFromSubsetCacheOutcome::Ineligible;
     }
 
     // Collect any component references present in incoming overlay layer JSON
@@ -3959,7 +4019,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
     // + metadata into `mini_font`; drop immediately before overlay patching,
     // baking, or fontc compilation.
     let (mut mini_font, expanded_dirty_glyphs) =
-        with_fresh_subset_font_cache(prepared_subset_key, |subset_font| {
+        match with_fresh_subset_font_cache(prepared_subset_key, |subset_font| {
             collect_fast_patch_mini_font_from_source(
                 subset_font,
                 dirty_glyph_names,
@@ -3967,8 +4027,11 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
                 base_glyph_order,
                 &overlay_component_refs,
             )
-        })
-        .flatten()?;
+        }) {
+            None => return FastPatchFromSubsetCacheOutcome::SubsetCacheCold,
+            Some(None) => return FastPatchFromSubsetCacheOutcome::Ineligible,
+            Some(Some(pair)) => pair,
+        };
 
     for (target, layer_json) in overlay_layers {
         if replace_layer_in_font_cache(
@@ -3979,7 +4042,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
         )
         .is_err()
         {
-            return None;
+            return FastPatchFromSubsetCacheOutcome::Ineligible;
         }
     }
 
@@ -3992,7 +4055,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
             continue;
         }
         if !glyph_eligible_for_fast_patch(glyph, base_glyph_order) {
-            return None;
+            return FastPatchFromSubsetCacheOutcome::Ineligible;
         }
         for layer in &glyph.layers {
             if layer.is_background {
@@ -4001,7 +4064,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
             for shape in &layer.shapes {
                 if let babelfont::Shape::Component(comp) = shape {
                     if !mini_names.contains(comp.reference.as_str()) {
-                        return None;
+                        return FastPatchFromSubsetCacheOutcome::Ineligible;
                     }
                 }
             }
@@ -4012,13 +4075,16 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
     // are already physical (`skip_layers`), remaining logical autos are baked.
     bake_automatic_sidebearing_offsets_in_font(&mut mini_font, skip_layers);
 
-    compile_and_splice_mini_font(
+    match compile_and_splice_mini_font(
         mini_font,
         &expanded_dirty_glyphs,
         options,
         base_ttf,
         base_glyph_order,
-    )
+    ) {
+        Some(patched) => FastPatchFromSubsetCacheOutcome::Patched(patched),
+        None => FastPatchFromSubsetCacheOutcome::Ineligible,
+    }
 }
 
 /// Attempt to surgically patch `dirty_glyph_names` into the cached compiled TTF
@@ -7735,12 +7801,24 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         // targets (anchors on a supporting glyph). Layer-only patching then
         // skips the snapshot, so the glyph never enters the font the feature
         // parser sees. Names such as a-lat fail with "neither a known glyph".
-        let known_glyph_names: HashSet<String> = CANONICAL_GLYPH_INDEX_CACHE
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|index| index.keys().cloned().collect())
-            .unwrap_or_default();
+        // Check membership only for `changed_glyphs` (O(|changed_glyphs|))
+        // instead of cloning all keys from CANONICAL_GLYPH_INDEX_CACHE.
+        let known_glyph_names: HashSet<String> = if changed_glyphs.is_empty() {
+            HashSet::new()
+        } else {
+            CANONICAL_GLYPH_INDEX_CACHE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|index| {
+                    changed_glyphs
+                        .iter()
+                        .filter(|name| index.contains_key(name.as_str()))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let changed_glyph_snapshots: Vec<(String, Option<serde_json::Value>)> = changed_glyphs
             .iter()
             .filter(|glyph_name| {
@@ -8699,12 +8777,11 @@ pub fn get_glyphs_outlines(
 ) -> Result<String, JsValue> {
     let glyph_names: Vec<String> = serde_json::from_str(glyph_names_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse glyph names: {}", e)))?;
-    let interpolation_font = generation_font_for_glyphs(&glyph_names)?;
-    glyph_outlines::get_glyphs_outlines(
-        &interpolation_font,
+    glyph_outlines::get_glyphs_outlines_lazy(
         &glyph_names,
         location_json,
         flatten_components,
+        |missing| generation_font_for_glyphs(missing),
     )
 }
 
@@ -8717,8 +8794,9 @@ pub fn get_glyphs_overview_binary(
 ) -> Result<Vec<u8>, JsValue> {
     let glyph_names: Vec<String> = serde_json::from_str(glyph_names_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse glyph names: {}", e)))?;
-    let interpolation_font = generation_font_for_glyphs(&glyph_names)?;
-    glyph_outlines::get_glyphs_overview_binary(&interpolation_font, &glyph_names, location_json)
+    glyph_outlines::get_glyphs_overview_binary_lazy(&glyph_names, location_json, |missing| {
+        generation_font_for_glyphs(missing)
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -9653,7 +9731,7 @@ fn try_fast_patch_or_build_filtered_overlay(
         // Fast path: clone only the 1–4 `needed` glyphs directly from
         // `SUBSET_FONT_CACHE` without cloning the entire 50–120+ glyph subset
         // font or baking untouched glyphs.
-        if let Some(patched) = try_fast_patch_compiled_ttf_from_subset_cache(
+        match try_fast_patch_compiled_ttf_from_subset_cache(
             prepared_subset_key,
             &dirty_glyph_names,
             compilation_options,
@@ -9662,29 +9740,41 @@ fn try_fast_patch_or_build_filtered_overlay(
             overlay_layers,
             skip_layers,
         ) {
-            return Ok(OverlayCompileOutcome::Patched(patched));
+            FastPatchFromSubsetCacheOutcome::Patched(patched) => {
+                return Ok(OverlayCompileOutcome::Patched(patched));
+            }
+            FastPatchFromSubsetCacheOutcome::SubsetCacheCold => {
+                // Fallback only when `SUBSET_FONT_CACHE` was cold for this
+                // subset_key: populate it via `materialize_preview_overlay_compile_font`
+                // and retry fast-patch once so frame #1 still hits `fast_ttf_patch`
+                // when eligible.
+                let compile_font = materialize_preview_overlay_compile_font(
+                    prepared_subset_key,
+                    current_base_epoch,
+                    overlay_generation,
+                    closure_subset,
+                    overlay_layers,
+                    skip_layers,
+                )?;
+                if let Some(patched) = try_fast_patch_compiled_ttf(
+                    &compile_font,
+                    &dirty_glyph_names,
+                    compilation_options,
+                    &base_ttf,
+                    &base_glyph_order,
+                ) {
+                    return Ok(OverlayCompileOutcome::Patched(patched));
+                }
+                materialized_compile_font = Some(compile_font);
+            }
+            FastPatchFromSubsetCacheOutcome::Ineligible => {
+                // `SUBSET_FONT_CACHE` is already warm, and this glyph/overlay is
+                // ineligible for `fast_ttf_patch` (e.g. smart composite,
+                // fip001-boolean, incompatible components, >32 dependents).
+                // Jump straight to `try_build_filtered_preview_from_cache` without
+                // wasting a full subset clone + sidebearing bake + duplicate check.
+            }
         }
-        // Fallback when `SUBSET_FONT_CACHE` was cold for this subset_key:
-        // populate it via `materialize_preview_overlay_compile_font` and retry
-        // fast-patch once so frame #1 still hits `fast_ttf_patch` when eligible.
-        let compile_font = materialize_preview_overlay_compile_font(
-            prepared_subset_key,
-            current_base_epoch,
-            overlay_generation,
-            closure_subset,
-            overlay_layers,
-            skip_layers,
-        )?;
-        if let Some(patched) = try_fast_patch_compiled_ttf(
-            &compile_font,
-            &dirty_glyph_names,
-            compilation_options,
-            &base_ttf,
-            &base_glyph_order,
-        ) {
-            return Ok(OverlayCompileOutcome::Patched(patched));
-        }
-        materialized_compile_font = Some(compile_font);
     }
     let filtered = match try_build_filtered_preview_from_cache(
         prepared_subset_key,
@@ -10380,12 +10470,51 @@ pub fn list_debug_cached_font_children(
 /// return only the stable hash used to retrieve those bytes later.
 #[wasm_bindgen]
 pub fn compile_cached_font_to_debug_hash(options: &JsValue) -> Result<String, JsValue> {
+    let apply_preview = get_option(options, "apply_preview_overlay", false);
+    let settings_key = if !apply_preview {
+        let subset_key = match extract_subset_glyphs_option(options) {
+            Some(subset_glyphs) => canonical_subset_key(subset_glyphs),
+            None => "__full__".to_string(),
+        };
+        let compilation_options = parse_compilation_options(options);
+        let committed_font_fingerprint = get_committed_font_fingerprint()?;
+        let key = make_debug_compile_settings_key(
+            &committed_font_fingerprint,
+            &subset_key,
+            &compilation_options,
+        );
+        // CW-05: non-nested debug cache lookups (drop settings lock before bytes lock).
+        if let Some(font_hash) = DEBUG_SETTINGS_TO_FONT_HASH_CACHE
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+        {
+            if DEBUG_FONT_BYTES_CACHE
+                .lock()
+                .unwrap()
+                .touch_if_present(&font_hash)
+            {
+                return Ok(font_hash);
+            }
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     let compiled_font = compile_cached_font(options)?;
     let font_hash = stable_hash_bytes(&compiled_font);
     DEBUG_FONT_BYTES_CACHE
         .lock()
         .unwrap()
         .insert(font_hash.clone(), compiled_font);
+    if let Some(key) = settings_key {
+        DEBUG_SETTINGS_TO_FONT_HASH_CACHE
+            .lock()
+            .unwrap()
+            .insert(key, font_hash.clone());
+    }
     Ok(font_hash)
 }
 
@@ -20461,16 +20590,19 @@ mod tests {
         let skip_layers: HashSet<LayerTarget> = [target.clone()].into_iter().collect();
         let dirty = vec![SmolStr::from("A")];
 
-        let patched_same_width = try_fast_patch_compiled_ttf_from_subset_cache(
-            subset_key,
-            &dirty,
-            &opts,
-            &base_ttf,
-            &base_order,
-            &overlay_layers,
-            &skip_layers,
-        )
-        .expect("fast patch from subset cache should succeed");
+        let FastPatchFromSubsetCacheOutcome::Patched(patched_same_width) =
+            try_fast_patch_compiled_ttf_from_subset_cache(
+                subset_key,
+                &dirty,
+                &opts,
+                &base_ttf,
+                &base_order,
+                &overlay_layers,
+                &skip_layers,
+            )
+        else {
+            panic!("fast patch from subset cache should succeed");
+        };
 
         let base_ref = FontRef::new(&base_ttf).expect("base FontRef");
         let patched_ref = FontRef::new(&patched_same_width).expect("patched FontRef");
@@ -20503,16 +20635,19 @@ mod tests {
         });
         let width_overlay = vec![(target_m1.clone(), width_drag_layer)];
         let width_skip: HashSet<LayerTarget> = [target_m1].into_iter().collect();
-        let patched_new_width = try_fast_patch_compiled_ttf_from_subset_cache(
-            subset_key,
-            &dirty,
-            &opts,
-            &base_ttf,
-            &base_order,
-            &width_overlay,
-            &width_skip,
-        )
-        .expect("width drag fast patch should succeed");
+        let FastPatchFromSubsetCacheOutcome::Patched(patched_new_width) =
+            try_fast_patch_compiled_ttf_from_subset_cache(
+                subset_key,
+                &dirty,
+                &opts,
+                &base_ttf,
+                &base_order,
+                &width_overlay,
+                &width_skip,
+            )
+        else {
+            panic!("width drag fast patch should succeed");
+        };
         let patched_width_ref = FontRef::new(&patched_new_width).expect("patched width FontRef");
         let a_gid = read_fonts::types::GlyphId::new(
             base_order.iter().position(|n| n == "A").unwrap() as u32,
@@ -20546,17 +20681,19 @@ mod tests {
         });
         let bool_overlay = vec![(target, boolean_comp_layer)];
         assert!(
-            try_fast_patch_compiled_ttf_from_subset_cache(
-                subset_key,
-                &dirty,
-                &opts,
-                &base_ttf,
-                &base_order,
-                &bool_overlay,
-                &skip_layers,
-            )
-            .is_none(),
-            "fast patch must bail out when overlay carries fip001-boolean on a component"
+            matches!(
+                try_fast_patch_compiled_ttf_from_subset_cache(
+                    subset_key,
+                    &dirty,
+                    &opts,
+                    &base_ttf,
+                    &base_order,
+                    &bool_overlay,
+                    &skip_layers,
+                ),
+                FastPatchFromSubsetCacheOutcome::Ineligible
+            ),
+            "fast patch must bail out as Ineligible when overlay carries fip001-boolean on a component"
         );
 
         reset_ydoc_set();
@@ -20727,6 +20864,201 @@ mod tests {
         let names = collect_fea_parse_universe_names_from_caches(&font);
         assert!(names.contains(&"A".to_string()));
         assert!(names.contains(&"alef-ar.fina".to_string()));
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m16_clone_master_without_kerning_and_generation_font_strip_kerning_and_features() {
+        reset_ydoc_set();
+
+        let mut font = babelfont::Font::new();
+        let mut master =
+            babelfont::Master::new("Regular", "m0", fontdrasil::coords::DesignLocation::new());
+        master.id = "m0".to_string();
+        master
+            .kerning
+            .insert((SmolStr::from("A"), SmolStr::from("V")), -80);
+        master
+            .kerning_rtl
+            .insert((SmolStr::from("alef-ar"), SmolStr::from("beh-ar")), -40);
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        font.masters.push(master.clone());
+        font.features
+            .features
+            .push((SmolStr::from("liga"), Default::default()));
+        font.features.features[0].1.code = "sub f i by f_i;".to_string();
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = babelfont::Layer::new(600.0);
+        layer.id = Some("m0".to_string());
+        layer.master = LayerType::DefaultForMaster("m0".to_string());
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph);
+
+        let stripped_master = clone_master_without_kerning(&master);
+        assert!(stripped_master.kerning.is_empty());
+        assert!(stripped_master.kerning_rtl.is_empty());
+        assert_eq!(stripped_master.id, "m0");
+        assert_eq!(
+            stripped_master
+                .metrics
+                .get(&babelfont::MetricType::Ascender),
+            Some(&800)
+        );
+
+        install_native_font_cache(font);
+        let gen_font = generation_font_for_glyphs(&["A"]).unwrap();
+        assert_eq!(gen_font.glyphs.len(), 1);
+        assert!(gen_font.masters[0].kerning.is_empty());
+        assert!(gen_font.masters[0].kerning_rtl.is_empty());
+        assert!(gen_font.features.features.is_empty());
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m16_try_fast_patch_from_subset_cache_distinguishes_cold_vs_ineligible() {
+        reset_ydoc_set();
+
+        let opts = CompilationOptions {
+            dont_use_production_names: true,
+            ..Default::default()
+        };
+        let dirty = vec![SmolStr::from("A")];
+        let skip = HashSet::new();
+
+        // Cold SUBSET_FONT_CACHE -> SubsetCacheCold
+        let cold = try_fast_patch_compiled_ttf_from_subset_cache(
+            "m16-subset",
+            &dirty,
+            &opts,
+            &[],
+            &[],
+            &[],
+            &skip,
+        );
+        assert!(matches!(
+            cold,
+            FastPatchFromSubsetCacheOutcome::SubsetCacheCold
+        ));
+
+        // Warm SUBSET_FONT_CACHE with ineligible (unexported) glyph -> Ineligible
+        let mut subset_font = babelfont::Font::new();
+        let mut g = babelfont::Glyph::new("A");
+        g.exported = false;
+        subset_font.glyphs.push(g);
+        let epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("m16-subset".to_string(), epoch, subset_font));
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(epoch, Ordering::Relaxed);
+
+        let ineligible = try_fast_patch_compiled_ttf_from_subset_cache(
+            "m16-subset",
+            &dirty,
+            &opts,
+            &[],
+            &[],
+            &[],
+            &skip,
+        );
+        assert!(matches!(
+            ineligible,
+            FastPatchFromSubsetCacheOutcome::Ineligible
+        ));
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m16_patch_filtered_font_cache_mutates_in_place_and_clears_on_post_patch_failure() {
+        reset_ydoc_set();
+
+        let mut font = babelfont::Font::new();
+        let mut master =
+            babelfont::Master::new("Regular", "m0", fontdrasil::coords::DesignLocation::new());
+        master.id = "m0".to_string();
+        font.masters.push(master);
+
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = babelfont::Layer::new(500.0);
+        layer.id = Some("m0".to_string());
+        layer.master = LayerType::DefaultForMaster("m0".to_string());
+        layer
+            .shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: "B".into(),
+                ..Default::default()
+            }));
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph);
+
+        let subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        *SUBSET_FONT_CACHE.lock().unwrap() =
+            Some(("m16-vis".to_string(), subset_epoch, font.clone()));
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
+
+        let arc = Arc::new(font);
+        let original_ptr = Arc::as_ptr(&arc);
+        *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
+            subset_key: "m16-vis".to_string(),
+            filter_epoch: 1,
+            cache_epoch: 1,
+            options_fingerprint: 0,
+            skip_features: false,
+            produce_varc_table: false,
+            font: arc,
+        });
+
+        let target = LayerTarget {
+            glyph_name: "A".to_string(),
+            layer_id: "m0".to_string(),
+        };
+        let layer_target_glyphs: HashSet<String> = ["A".to_string()].into_iter().collect();
+
+        // 1. Valid visual commit mutates Arc in place (same pointer, updated width).
+        let patched = patch_filtered_font_cache_for_visual_commit(
+            "m16-vis",
+            &[(target.clone(), Some(serde_json::json!({ "width": 640.0 })))],
+            &[],
+            &layer_target_glyphs,
+        )
+        .unwrap();
+        assert!(patched);
+        {
+            let guard = FILTERED_FONT_CACHE.lock().unwrap();
+            let entry = guard
+                .as_ref()
+                .expect("FILTERED_FONT_CACHE should remain populated");
+            assert_eq!(
+                Arc::as_ptr(&entry.font),
+                original_ptr,
+                "sole-owner FILTERED_FONT_CACHE entry must mutate in place via Arc::make_mut"
+            );
+            assert_eq!(entry.font.glyphs.get("A").unwrap().layers[0].width, 640.0);
+        }
+
+        // 2. Post-patch check failure (smart composite introduced on component B)
+        //    must clear FILTERED_FONT_CACHE to None (CW-40 atomicity), never half-mutated.
+        let smart_fail = patch_filtered_font_cache_for_visual_commit(
+            "m16-vis",
+            &[(
+                target,
+                Some(serde_json::json!({
+                    "width": 700.0,
+                    "shapes": [{
+                        "reference": "B",
+                        "location": { "wght": 50.0 }
+                    }]
+                })),
+            )],
+            &[],
+            &layer_target_glyphs,
+        )
+        .unwrap();
+        assert!(!smart_fail);
+        assert!(
+            FILTERED_FONT_CACHE.lock().unwrap().is_none(),
+            "post-patch rejection after in-place mutation must clear FILTERED_FONT_CACHE"
+        );
 
         reset_ydoc_set();
     }

@@ -1,10 +1,12 @@
 // @ts-nocheck
 /** CloudPlugin openAsset / hydrate pipeline. */
 import {
+    CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
     rememberLoadedDocumentLogCursors,
     roomTokenExpiresAt,
     sha256Hex
 } from '../../cloud-adapter-support';
+import { mapPool } from '../cloud-bounded-io';
 import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap';
 import { beginLoadingCursor, endLoadingCursor } from '../../loading-cursor';
 import { readUrlState } from '../../url-state';
@@ -313,25 +315,46 @@ export const cloudPluginOpenMethods = {
                                     })
                                 )
                             );
-                            for (const documentId of layoutDocumentIds) {
-                                if (layoutBytes.get(documentId)?.byteLength) {
-                                    continue;
-                                }
-                                const state =
-                                    await fetchCloudDocumentStateWithLogId({
-                                        token,
-                                        roomUrl,
-                                        websiteBaseUrl: this._websiteBaseUrl,
-                                        assetId,
+                            const missingLayoutIds = layoutDocumentIds.filter(
+                                (documentId) =>
+                                    !layoutBytes.get(documentId)?.byteLength
+                            );
+                            if (missingLayoutIds.length) {
+                                const fallbackStates = await mapPool(
+                                    missingLayoutIds,
+                                    CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
+                                    async (documentId) => ({
                                         documentId,
-                                        signal: session.signal
-                                    });
-                                if (state) {
-                                    console.warn(
-                                        `Cloud: the pack left out layout room ${documentId}; loaded it from its state`
-                                    );
-                                    layoutBytes.set(documentId, state.bytes);
-                                    loadedLogIds.set(documentId, state.logId);
+                                        state: await fetchCloudDocumentStateWithLogId(
+                                            {
+                                                token,
+                                                roomUrl,
+                                                websiteBaseUrl:
+                                                    this._websiteBaseUrl,
+                                                assetId,
+                                                documentId,
+                                                signal: session.signal
+                                            }
+                                        )
+                                    })
+                                );
+                                for (const {
+                                    documentId,
+                                    state
+                                } of fallbackStates) {
+                                    if (state) {
+                                        console.warn(
+                                            `Cloud: the pack left out layout room ${documentId}; loaded it from its state`
+                                        );
+                                        layoutBytes.set(
+                                            documentId,
+                                            state.bytes
+                                        );
+                                        loadedLogIds.set(
+                                            documentId,
+                                            state.logId
+                                        );
+                                    }
                                 }
                             }
                             for (const [documentId, bytes] of layoutBytes) {

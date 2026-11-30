@@ -186,14 +186,20 @@ export class RemoteCascadePreview {
 
     /**
      * Immediately run any queued stored-composite repair checks without
-     * waiting for the debounce timer (no-op if destroyed, busy, or empty).
+     * waiting for the debounce timer. Returns the number of repaired drawings
+     * (`0` when nothing needed repair or nothing was queued), or `-1` when
+     * skipped because destroyed or locally busy.
      */
-    flushPendingChecks(): void {
-        if (this.destroyed || !this.toCheck.size || this.host.isBusyLocally()) {
-            return;
+    flushPendingChecks(): number {
+        if (this.destroyed || this.host.isBusyLocally()) {
+            return -1;
         }
-        this.runPendingChecks();
+        if (!this.toCheck.size) {
+            return 0;
+        }
+        const repairedCount = this.runPendingChecks();
         this.armTimer();
+        return repairedCount;
     }
 
     /** Drawings this window shows ahead of its documents. */
@@ -533,7 +539,7 @@ export class RemoteCascadePreview {
         }
     }
 
-    private runPendingChecks(): void {
+    private runPendingChecks(): number {
         const glyphNames = [...this.toCheck];
         this.toCheck.clear();
         this.checkDueAt = Number.POSITIVE_INFINITY;
@@ -546,5 +552,6 @@ export class RemoteCascadePreview {
             checked: glyphNames,
             written: repaired.map((t) => `${t.glyphName}/${t.layerId}`)
         });
+        return repaired.length;
     }
 }

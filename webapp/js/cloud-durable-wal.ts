@@ -196,6 +196,8 @@ function persistableRecord(record: CloudWalRecord): CloudWalRecord & {
 export class CloudDurableWal {
     private _health: CloudWalHealth = 'initializing';
     private _records = new Map<string, CloudWalRecord>();
+    /** Lazily built set of pending clientTransactionIds; nulled on any `_records` mutation. */
+    private _pendingTxIds: Set<string> | null = null;
     private _db: IDBDatabase | null = null;
     private _openPromise: Promise<IDBDatabase> | null = null;
     private _changeListeners = new Set<() => void>();
@@ -257,6 +259,7 @@ export class CloudDurableWal {
                     }
                 }
                 if (changed) {
+                    this._pendingTxIds = null;
                     this._emitChange();
                 }
             };
@@ -346,6 +349,19 @@ export class CloudDurableWal {
             .sort((a, b) => a.createdAt - b.createdAt);
     }
 
+    private _getPendingTransactionIds(): Set<string> {
+        if (!this._pendingTxIds) {
+            const ids = new Set<string>();
+            for (const candidate of this._records.values()) {
+                if (this._isPending(candidate)) {
+                    ids.add(candidate.clientTransactionId);
+                }
+            }
+            this._pendingTxIds = ids;
+        }
+        return this._pendingTxIds;
+    }
+
     /**
      * True while a row this transaction depends on (`dependsOn`) is still
      * pending, in any document. A glyph-revision stamp must not reach peers
@@ -353,28 +369,32 @@ export class CloudDurableWal {
      */
     hasPendingDependencies(
         documentId: string,
-        clientTransactionId: string
+        clientTransactionId: string,
+        assetId?: string
     ): boolean {
         let record: CloudWalRecord | undefined;
-        for (const candidate of this._records.values()) {
-            if (
-                candidate.documentId === documentId &&
-                candidate.clientTransactionId === clientTransactionId
-            ) {
-                record = candidate;
-                break;
+        if (assetId) {
+            record = this._records.get(
+                recordKey({ assetId, documentId, clientTransactionId })
+            );
+        } else {
+            for (const candidate of this._records.values()) {
+                if (
+                    candidate.documentId === documentId &&
+                    candidate.clientTransactionId === clientTransactionId
+                ) {
+                    record = candidate;
+                    break;
+                }
             }
         }
         const dependsOn = record?.dependsOn ?? [];
         if (!dependsOn.length) {
             return false;
         }
-        const wanted = new Set(dependsOn);
-        for (const candidate of this._records.values()) {
-            if (
-                wanted.has(candidate.clientTransactionId) &&
-                this._isPending(candidate)
-            ) {
+        const pendingTxIds = this._getPendingTransactionIds();
+        for (const dep of dependsOn) {
+            if (pendingTxIds.has(dep)) {
                 return true;
             }
         }
@@ -449,32 +469,47 @@ export class CloudDurableWal {
                 (options?.includeHeld === true ||
                     !this._heldStaged.has(recordKey(record)))
         );
-        const byId = new Map(
-            pending.map((record) => [record.clientTransactionId, record])
-        );
+        const byKey = new Map<string, CloudWalRecord>();
+        const keysByTxId = new Map<string, string[]>();
+        for (const record of pending) {
+            const key = recordKey(record);
+            byKey.set(key, record);
+            const list = keysByTxId.get(record.clientTransactionId);
+            if (list) {
+                list.push(key);
+            } else {
+                keysByTxId.set(record.clientTransactionId, [key]);
+            }
+        }
         const result: CloudWalRecord[] = [];
         const visiting = new Set<string>();
         const visited = new Set<string>();
-        const visit = (id: string): void => {
-            if (visited.has(id) || visiting.has(id)) {
+        const visit = (key: string): void => {
+            if (visited.has(key) || visiting.has(key)) {
                 return;
             }
-            const record = byId.get(id);
+            const record = byKey.get(key);
             if (!record) {
                 return;
             }
-            visiting.add(id);
+            visiting.add(key);
             for (const dep of record.dependsOn || []) {
-                if (byId.has(dep)) {
-                    visit(dep);
+                const depKeys = keysByTxId.get(dep);
+                if (!depKeys) {
+                    continue;
+                }
+                for (const depKey of depKeys) {
+                    if (depKey !== key) {
+                        visit(depKey);
+                    }
                 }
             }
-            visiting.delete(id);
-            visited.add(id);
+            visiting.delete(key);
+            visited.add(key);
             result.push(record);
         };
         for (const record of pending) {
-            visit(record.clientTransactionId);
+            visit(recordKey(record));
         }
         return result;
     }
@@ -593,6 +628,7 @@ export class CloudDurableWal {
                         : []
             );
             this._records.clear();
+            this._pendingTxIds = null;
             for (const record of records) {
                 const key = recordKey(record);
                 if (!this._ackedKeys.has(key)) {
@@ -801,6 +837,7 @@ export class CloudDurableWal {
                 return;
             }
             this._records.set(stored.key, stored);
+            this._pendingTxIds = null;
             this._unpersisted.add(stored.key);
             this._health = 'unavailable';
             this._scheduleRecovery();
@@ -821,6 +858,7 @@ export class CloudDurableWal {
             return;
         }
         this._records.set(stored.key, stored);
+        this._pendingTxIds = null;
         this._markPersisted(writtenKeys);
         if (!this._closed) {
             this._emitChange();
@@ -910,6 +948,7 @@ export class CloudDurableWal {
             this._records.delete(key);
             this._unpersisted.delete(key);
         }
+        this._pendingTxIds = null;
         let deleteError: unknown = null;
         if (persistedKeys.length) {
             try {

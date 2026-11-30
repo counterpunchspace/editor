@@ -49,14 +49,14 @@ impl GsubClosureGraph {
             HashSet::with_capacity(font.glyphs.len() + universe_names.len());
         let mut glyph_names: Vec<&str> =
             Vec::with_capacity(font.glyphs.len() + universe_names.len());
-        for glyph in font.glyphs.iter() {
-            if seen.insert(glyph.name.as_str()) {
-                glyph_names.push(glyph.name.as_str());
-            }
-        }
         for name in universe_names {
             if seen.insert(name.as_str()) {
                 glyph_names.push(name.as_str());
+            }
+        }
+        for glyph in font.glyphs.iter() {
+            if seen.insert(glyph.name.as_str()) {
+                glyph_names.push(glyph.name.as_str());
             }
         }
         let mut feature_file =
@@ -187,12 +187,14 @@ impl<'a> GraphBuilder<'a> {
             trigger_rules: Vec::new(),
             class_definitions: HashMap::new(),
         };
-        for glyph in font.glyphs.iter() {
-            builder.intern(&glyph.name);
-        }
+        // Intern `universe_names` first so GlyphRange indices follow the full
+        // canonical universe rather than arbitrary sparse hydration order.
         for name in universe_names {
             let smol = SmolStr::from(name.as_str());
             builder.intern(&smol);
+        }
+        for glyph in font.glyphs.iter() {
+            builder.intern(&glyph.name);
         }
         builder
     }
@@ -469,6 +471,40 @@ mod tests {
         assert!(
             closed.contains(&SmolStr::from("b.ss01")),
             "sparse GlyphRange must expand unloaded glyphs in universe (got {:?})",
+            closed
+        );
+    }
+
+    #[test]
+    fn m16_glyph_range_independent_of_sparse_hydration_order() {
+        let mut font = Font::new();
+        // Sparse font hydrated out of order: only `c` is loaded, while `universe`
+        // lists the full canonical order `a, b, c`.
+        font.glyphs.push(babelfont::Glyph::new("c"));
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["features"] = serde_json::json!([
+            ["ss01", { "code": "sub [a - c] by [a.ss01 - c.ss01];", "automatic": false }]
+        ]);
+        let font: Font = serde_json::from_value(font_val).unwrap();
+
+        let universe = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "a.ss01".to_string(),
+            "b.ss01".to_string(),
+            "c.ss01".to_string(),
+        ];
+        let graph = GsubClosureGraph::build_with_universe(&font, &universe)
+            .expect("build_with_universe should handle out-of-order sparse hydration");
+
+        let seeds: HashSet<SmolStr> = [SmolStr::from("b"), SmolStr::from("c")]
+            .into_iter()
+            .collect();
+        let closed = graph.close(&seeds);
+        assert!(
+            closed.contains(&SmolStr::from("b.ss01")) && closed.contains(&SmolStr::from("c.ss01")),
+            "GlyphRange [a - c] must expand regardless of sparse font.glyphs order (got {:?})",
             closed
         );
     }

@@ -70,6 +70,7 @@ function logCloudPackFailure(
 const LARGE_SHARD_BYTES = 1024 * 1024;
 const CLIENT_PACK_CONCURRENCY = 6;
 const CLIENT_PACK_INFLIGHT_BYTES = 48 * 1024 * 1024;
+const SEED_PACK_FETCH_TIMEOUT_MS = HYDRATE_PACK_FETCH_TIMEOUT_MS;
 
 export const cloudAdapterShardIoMethods = {
     async _ensureSaveGrant(glyphCount: number): Promise<void> {
@@ -487,7 +488,10 @@ export const cloudAdapterShardIoMethods = {
                                 : {})
                         },
                         body: remainingBody as unknown as BodyInit,
-                        signal: options?.signal
+                        signal: abortSignalWithTimeout(
+                            options?.signal,
+                            SEED_PACK_FETCH_TIMEOUT_MS
+                        )
                     }
                 );
                 if (isPackUnsupportedStatus(response.status)) {
@@ -528,6 +532,7 @@ export const cloudAdapterShardIoMethods = {
                 const reader = response.body.getReader();
                 try {
                     while (true) {
+                        throwIfAborted(options?.signal);
                         const { done, value } = await reader.read();
                         if (value) {
                             for (const frame of parser.push(value)) {
@@ -578,6 +583,11 @@ export const cloudAdapterShardIoMethods = {
                         }
                     }
                     parser.finish();
+                } catch (streamError) {
+                    await reader
+                        .cancel?.(streamError)
+                        ?.catch?.(() => undefined);
+                    throw streamError;
                 } finally {
                     reader.releaseLock();
                 }
@@ -613,7 +623,7 @@ export const cloudAdapterShardIoMethods = {
                     error instanceof Error ? error.message : String(error);
                 const retryable =
                     !options?.signal?.aborted &&
-                    /503|10001|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|incomplete|internal error|network error/i.test(
+                    /503|10001|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|timed out|timeout|incomplete|internal error|network error/i.test(
                         message
                     );
                 logCloudPackFailure('pack seed failed', {

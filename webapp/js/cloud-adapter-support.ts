@@ -743,11 +743,40 @@ export function ackIsDurable(
     );
 }
 
-function defaultGlyphCatchUpWait(attempt: number): Promise<void> {
+export const CLOUD_GLYPH_CATCH_UP_FETCH_TIMEOUT_MS = 15_000;
+
+/**
+ * Build a glyphId -> revision lookup backed by `bridge.listGlyphRevisionTokens`
+ * and cached for the current microtask turn so batch loops do not rebuild it
+ * per glyph.
+ */
+export function createMicrotaskRevisionLookup(
+    bridge: Pick<PatchSyncEngine, 'listGlyphRevisionTokens'>
+): (glyphId: string) => string | undefined {
+    let cached: Map<string, string> | null = null;
+    return (glyphId: string): string | undefined => {
+        if (!cached) {
+            const map = new Map<string, string>();
+            for (const entry of bridge.listGlyphRevisionTokens?.() ?? []) {
+                if (entry?.glyphId && entry.revision) {
+                    map.set(entry.glyphId, entry.revision);
+                }
+            }
+            cached = map;
+            queueMicrotask(() => {
+                cached = null;
+            });
+        }
+        return cached.get(glyphId);
+    };
+}
+
+function defaultGlyphCatchUpWait(
+    attempt: number,
+    signal?: AbortSignal
+): Promise<void> {
     const delayMs = CLOUD_GLYPH_CATCH_UP_RETRY_MS * 2 ** attempt;
-    return new Promise((resolve) => {
-        window.setTimeout(resolve, delayMs);
-    });
+    return waitForRetry(delayMs, signal);
 }
 
 function resolvedCatchUpRevision(options: {
@@ -973,7 +1002,14 @@ export async function catchUpCloudDocument(options: {
     resolveExpectedRevision?: () => string | undefined;
     maxAttempts?: number;
     wait?: (attempt: number) => Promise<void>;
+    signal?: AbortSignal;
+    fetchTimeoutMs?: number;
 }): Promise<boolean> {
+    if (options.signal?.aborted) {
+        throw options.signal.reason ?? new Error('aborted');
+    }
+    const fetchTimeoutMs =
+        options.fetchTimeoutMs ?? CLOUD_GLYPH_CATCH_UP_FETCH_TIMEOUT_MS;
     const liveUrl = new URL(
         normalizeCloudShardLiveHttpUrl(
             options.roomUrl,
@@ -1043,7 +1079,9 @@ export async function catchUpCloudDocument(options: {
         1,
         options.maxAttempts ?? CLOUD_GLYPH_CATCH_UP_MAX_ATTEMPTS
     );
-    const wait = options.wait ?? defaultGlyphCatchUpWait;
+    const wait =
+        options.wait ??
+        ((attempt: number) => defaultGlyphCatchUpWait(attempt, options.signal));
     let lastError: Error | null = null;
     let fetchedCertifiedCheckpoint = false;
 
@@ -1103,7 +1141,8 @@ export async function catchUpCloudDocument(options: {
                 headers: {
                     Authorization: `Bearer ${options.token}`,
                     Accept: 'application/octet-stream'
-                }
+                },
+                signal: abortSignalWithTimeout(options.signal, fetchTimeoutMs)
             }));
         if (!response.ok) {
             if (!stateResponse) {
@@ -1128,6 +1167,9 @@ export async function catchUpCloudDocument(options: {
         }
         const through = checkpointLogIdFromHeaders(response.headers);
         const bytes = new Uint8Array(await response.arrayBuffer());
+        if (options.signal?.aborted) {
+            throw options.signal.reason ?? new Error('aborted');
+        }
         const ok = applyCatchUpBytes(bytes);
         if (bytes.byteLength && through !== null) {
             // The state is the checkpoint folded with the live tail through
@@ -1142,8 +1184,14 @@ export async function catchUpCloudDocument(options: {
     };
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (options.signal?.aborted) {
+            throw options.signal.reason ?? new Error('aborted');
+        }
         if (attempt > 0) {
             await wait(attempt - 1);
+            if (options.signal?.aborted) {
+                throw options.signal.reason ?? new Error('aborted');
+            }
         }
         const expectedRevision = resolvedCatchUpRevision(options);
         if (
@@ -1162,7 +1210,8 @@ export async function catchUpCloudDocument(options: {
                 headers: {
                     Authorization: `Bearer ${options.token}`,
                     Accept: 'application/octet-stream, application/json'
-                }
+                },
+                signal: abortSignalWithTimeout(options.signal, fetchTimeoutMs)
             });
             if (response.status === 401 || response.status === 403) {
                 const error = new Error(
@@ -1302,6 +1351,9 @@ export async function catchUpCloudDocument(options: {
                         ? base64ToU8(payload.update)
                         : new Uint8Array();
             }
+            if (options.signal?.aborted) {
+                throw options.signal.reason ?? new Error('aborted');
+            }
             if (cursorInstanceReplaced()) {
                 // Rows after the old cursor would land on a document that
                 // does not hold the rows before them. Ask again from the
@@ -1402,6 +1454,9 @@ export async function catchUpCloudDocument(options: {
             refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
             return true;
         } catch (error) {
+            if (options.signal?.aborted) {
+                throw error;
+            }
             // A gap, a broken document or a drawing that breaks its
             // invariants comes back the same on every attempt.
             if (

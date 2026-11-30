@@ -1843,54 +1843,77 @@ export function recomposeStaleComposites(
             );
     // Components before the composites built on them.
     const depths = new Map<string, number>();
-    const depth = (glyphName: string, seen = new Set<string>()): number => {
+    const depthInner = (
+        glyphName: string,
+        seen: Set<string>
+    ): { value: number; cyclic: boolean } => {
         const known = depths.get(glyphName);
         if (known !== undefined) {
-            return known;
+            return { value: known, cyclic: false };
         }
         if (seen.has(glyphName)) {
-            return 0;
+            return { value: 0, cyclic: true };
         }
         seen.add(glyphName);
         let result = 0;
+        let cyclic = false;
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
             for (const reference of references(drawing)) {
-                result = Math.max(result, depth(reference, seen) + 1);
+                const sub = depthInner(reference, seen);
+                result = Math.max(result, sub.value + 1);
+                if (sub.cyclic) {
+                    cyclic = true;
+                }
             }
         }
-        depths.set(glyphName, result);
-        return result;
+        seen.delete(glyphName);
+        if (!cyclic) {
+            depths.set(glyphName, result);
+        }
+        return { value: result, cyclic };
     };
+    const depth = (glyphName: string): number =>
+        depthInner(glyphName, new Set<string>()).value;
     const candidates = [...names]
         .filter((glyphName) => isResident(glyphName) && depth(glyphName) > 0)
         .sort((left, right) => depth(left) - depth(right));
     const residentClosure = new Map<string, boolean>();
-    const builtFromResident = (
+    const builtFromResidentInner = (
         glyphName: string,
-        seen = new Set<string>()
-    ): boolean => {
+        seen: Set<string>
+    ): { value: boolean; cyclic: boolean } => {
         const known = residentClosure.get(glyphName);
         if (known !== undefined) {
-            return known;
+            return { value: known, cyclic: false };
         }
         if (seen.has(glyphName)) {
-            return true;
+            return { value: true, cyclic: true };
         }
         seen.add(glyphName);
         let result = isResident(glyphName);
+        let cyclic = false;
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
             for (const reference of references(drawing)) {
                 if (!result) {
                     break;
                 }
-                result = builtFromResident(reference, seen);
+                const sub = builtFromResidentInner(reference, seen);
+                result = sub.value;
+                if (sub.cyclic) {
+                    cyclic = true;
+                }
             }
         }
-        residentClosure.set(glyphName, result);
-        return result;
+        seen.delete(glyphName);
+        if (!cyclic) {
+            residentClosure.set(glyphName, result);
+        }
+        return { value: result, cyclic };
     };
+    const builtFromResident = (glyphName: string): boolean =>
+        builtFromResidentInner(glyphName, new Set<string>()).value;
     const skippedKeys = new Set(stillPending.map(cascadeTargetKey));
     const rebuilt: CascadeDrawingTarget[] = [];
     for (const glyphName of candidates) {

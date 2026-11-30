@@ -4,13 +4,13 @@
 // for efficient batch rendering in the overview.
 // Optimized with persistent caching across requests for the same location.
 
-use babelfont::{Layer, Node, Shape, Tag};
-use fontdrasil::coords::{DesignCoord, DesignLocation, UserCoord};
+use babelfont::{Layer, Node, Shape};
+use fontdrasil::coords::DesignLocation;
 use kurbo::{Affine, PathEl, Point, Shape as KurboShape};
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::str::FromStr;
 use std::sync::Mutex;
 use wasm_bindgen::prelude::*;
 
@@ -447,6 +447,34 @@ pub fn get_glyphs_outlines(
     location_json: &str,
     flatten_components: bool,
 ) -> Result<String, JsValue> {
+    get_glyphs_outlines_with_loader(glyph_names, location_json, flatten_components, |_| {
+        Ok(Cow::Borrowed(font))
+    })
+}
+
+pub fn get_glyphs_outlines_lazy<F>(
+    glyph_names: &[String],
+    location_json: &str,
+    flatten_components: bool,
+    load_font: F,
+) -> Result<String, JsValue>
+where
+    F: FnOnce(&[String]) -> Result<babelfont::Font, JsValue>,
+{
+    get_glyphs_outlines_with_loader(glyph_names, location_json, flatten_components, |missing| {
+        load_font(missing).map(Cow::Owned)
+    })
+}
+
+fn get_glyphs_outlines_with_loader<'a, F>(
+    glyph_names: &[String],
+    location_json: &str,
+    flatten_components: bool,
+    load_font: F,
+) -> Result<String, JsValue>
+where
+    F: FnOnce(&[String]) -> Result<Cow<'a, babelfont::Font>, JsValue>,
+{
     // Normalize location for cache key comparison
     let normalized_location = normalize_location_json(location_json);
     let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
@@ -483,62 +511,19 @@ pub fn get_glyphs_outlines(
         }
     }
 
-    // If all glyphs are cached, return immediately
+    // If all glyphs are cached, return immediately without loading/cloning the font
     if glyphs_to_process.is_empty() {
         return serde_json::to_string(&cached_results)
             .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)));
     }
 
-    // Parse location
-    let location_map: HashMap<String, f64> =
-        if location_json.trim().is_empty() || location_json == "{}" {
-            HashMap::new()
-        } else {
-            serde_json::from_str(location_json)
-                .map_err(|e| JsValue::from_str(&format!("Location parse error: {}", e)))?
-        };
+    let font_cow = load_font(&glyphs_to_process)?;
+    let font: &babelfont::Font = font_cow.as_ref();
 
-    // Convert to design space
-    let design_location: DesignLocation = if location_map.is_empty() {
-        // Use default location (all axes at default)
-        font.axes
-            .iter()
-            .filter_map(|axis| {
-                axis.default
-                    .map(|default_val| (axis.tag, DesignCoord::new(default_val.to_f64())))
-            })
-            .collect()
-    } else {
-        location_map
-            .iter()
-            .filter(|(tag_str, _)| {
-                // Skip axes that don't exist in the current font — they would
-                // cause an AxisConversion error in normalize_location and are
-                // stale data from a previously loaded font.
-                Tag::from_str(tag_str)
-                    .ok()
-                    .map_or(false, |tag| font.axes.iter().any(|a| a.tag == tag))
-            })
-            .map(|(tag_str, user_value)| {
-                let tag = Tag::from_str(tag_str)
-                    .map_err(|e| JsValue::from_str(&format!("Invalid tag '{}': {}", tag_str, e)))?;
-
-                let design_value = if let Some(axis) = font.axes.iter().find(|a| a.tag == tag) {
-                    match axis.userspace_to_designspace(UserCoord::new(*user_value)) {
-                        Ok(design_coord) => design_coord,
-                        Err(_) => DesignCoord::new(*user_value),
-                    }
-                } else {
-                    // Unreachable due to filter above, but keep as fallback
-                    DesignCoord::new(*user_value)
-                };
-
-                Ok((tag, design_value))
-            })
-            .collect::<Result<Vec<_>, JsValue>>()?
-            .into_iter()
-            .collect()
-    };
+    // Parse user-space location and convert to design space via axis maps.
+    // Empty/"{}" leaves DesignLocation empty so babelfont uses font.default_location()
+    // in design space (never raw UserCoord values).
+    let (_, design_location) = parse_userspace_location(font, normalized_location)?;
 
     // Get or create persistent layer cache wrapped in RAII guard so early `?`
     // errors never drop the taken cache (CW-36).
@@ -1131,11 +1116,37 @@ fn collect_overview_binary_shapes(
 /// components once in Rust, merges adjacent non-subtracting contours of the
 /// same fill kind, and returns a single packed `Vec<u8>` ready for zero-copy
 /// `Transferable` handoff to the main thread.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn get_glyphs_overview_binary(
     font: &babelfont::Font,
     glyph_names: &[String],
     location_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
+    get_glyphs_overview_binary_with_loader(glyph_names, location_json, |_| Ok(Cow::Borrowed(font)))
+}
+
+pub fn get_glyphs_overview_binary_lazy<F>(
+    glyph_names: &[String],
+    location_json: &str,
+    load_font: F,
+) -> Result<Vec<u8>, JsValue>
+where
+    F: FnOnce(&[String]) -> Result<babelfont::Font, JsValue>,
+{
+    get_glyphs_overview_binary_with_loader(glyph_names, location_json, |missing| {
+        load_font(missing).map(Cow::Owned)
+    })
+}
+
+fn get_glyphs_overview_binary_with_loader<'a, F>(
+    glyph_names: &[String],
+    location_json: &str,
+    load_font: F,
+) -> Result<Vec<u8>, JsValue>
+where
+    F: FnOnce(&[String]) -> Result<Cow<'a, babelfont::Font>, JsValue>,
+{
     let normalized_location = normalize_location_json(location_json);
     let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
 
@@ -1154,6 +1165,28 @@ pub fn get_glyphs_overview_binary(
     {
         let cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
         if let Some(ref cache) = *cache_guard {
+            // Fast path: full cache hit — assemble output packet directly from
+            // OVERVIEW_BINARY_CACHE with zero per-record Vec<u8> clones and zero
+            // font cloning.
+            if glyph_names
+                .iter()
+                .all(|glyph_name| cache.records.contains_key(glyph_name))
+            {
+                let mut total_bytes = 4usize;
+                for glyph_name in glyph_names {
+                    if let Some(record) = cache.records.get(glyph_name) {
+                        total_bytes += record.len();
+                    }
+                }
+                let mut packet = Vec::with_capacity(total_bytes);
+                packet.extend_from_slice(&(glyph_names.len() as u32).to_le_bytes());
+                for glyph_name in glyph_names {
+                    if let Some(record) = cache.records.get(glyph_name) {
+                        packet.extend_from_slice(record);
+                    }
+                }
+                return Ok(packet);
+            }
             for glyph_name in glyph_names {
                 if let Some(record) = cache.records.get(glyph_name) {
                     cached_by_name.insert(glyph_name.clone(), record.clone());
@@ -1167,6 +1200,8 @@ pub fn get_glyphs_overview_binary(
     }
 
     if !glyphs_to_process.is_empty() {
+        let font_cow = load_font(&glyphs_to_process)?;
+        let font: &babelfont::Font = font_cow.as_ref();
         let (_, design_location) = parse_userspace_location(font, normalized_location)?;
         let layer_cache_guard = LayerCacheGuard {
             cache_key: &current_layer_cache_key,
@@ -1412,6 +1447,113 @@ mod tests {
             Some("base"),
             "non-flattened mode must not receive cached flattened shapes"
         );
+
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m16_get_glyphs_outlines_empty_location_uses_mapped_default_designspace() {
+        clear_outline_cache();
+
+        let mut font = babelfont::Font::new();
+        let wght = babelfont::Tag::new(b"wght");
+        let mut axis = babelfont::Axis::new("Weight".to_string(), wght);
+        axis.min = Some(fontdrasil::coords::UserCoord::new(100.0));
+        axis.default = Some(fontdrasil::coords::UserCoord::new(400.0));
+        axis.max = Some(fontdrasil::coords::UserCoord::new(900.0));
+        // Non-identity user->design map: user 400 maps to design 40 (not 400!).
+        axis.map = Some(vec![
+            (
+                fontdrasil::coords::UserCoord::new(100.0),
+                fontdrasil::coords::DesignCoord::new(0.0),
+            ),
+            (
+                fontdrasil::coords::UserCoord::new(400.0),
+                fontdrasil::coords::DesignCoord::new(40.0),
+            ),
+            (
+                fontdrasil::coords::UserCoord::new(900.0),
+                fontdrasil::coords::DesignCoord::new(100.0),
+            ),
+        ]);
+        font.axes.push(axis);
+
+        let mut m0 = babelfont::Master::new(
+            "Light",
+            "m0",
+            DesignLocation::from(vec![(wght, fontdrasil::coords::DesignCoord::new(0.0))]),
+        );
+        m0.id = "m0".to_string();
+        let mut m1 = babelfont::Master::new(
+            "Regular",
+            "m1",
+            DesignLocation::from(vec![(wght, fontdrasil::coords::DesignCoord::new(40.0))]),
+        );
+        m1.id = "m1".to_string();
+        let mut m2 = babelfont::Master::new(
+            "Bold",
+            "m2",
+            DesignLocation::from(vec![(wght, fontdrasil::coords::DesignCoord::new(100.0))]),
+        );
+        m2.id = "m2".to_string();
+        font.masters.push(m0);
+        font.masters.push(m1);
+        font.masters.push(m2);
+
+        let mut g = babelfont::Glyph::new("A");
+        let mut l0 = babelfont::Layer::new(400.0);
+        l0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        let mut l1 = babelfont::Layer::new(600.0);
+        l1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        let mut l2 = babelfont::Layer::new(900.0);
+        l2.master = babelfont::LayerType::DefaultForMaster("m2".to_string());
+        g.layers.push(l0);
+        g.layers.push(l1);
+        g.layers.push(l2);
+        font.glyphs.push(g);
+
+        let json = get_glyphs_outlines(&font, &["A".to_string()], "{}", true).unwrap();
+        let results: Vec<JsonValue> = serde_json::from_str(&json).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0]["width"].as_f64(),
+            Some(600.0),
+            "empty location must interpolate at mapped default designspace (40 -> width 600), not raw UserCoord 400"
+        );
+
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m16_get_glyphs_overview_binary_lazy_skips_loader_on_full_cache_hit() {
+        clear_outline_cache();
+
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "m0", DesignLocation::new());
+        master.id = "m0".to_string();
+        font.masters.push(master);
+
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = babelfont::Layer::new(500.0);
+        layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph);
+
+        let mut loads = 0usize;
+        let first = get_glyphs_overview_binary_lazy(&["A".to_string()], "{}", |_| {
+            loads += 1;
+            Ok(font.clone())
+        })
+        .unwrap();
+        assert_eq!(loads, 1);
+
+        let second = get_glyphs_overview_binary_lazy(&["A".to_string()], "{}", |_| {
+            loads += 1;
+            panic!("loader must not be invoked on a 100% OVERVIEW_BINARY_CACHE hit");
+        })
+        .unwrap();
+        assert_eq!(loads, 1);
+        assert_eq!(first, second);
 
         clear_outline_cache();
     }

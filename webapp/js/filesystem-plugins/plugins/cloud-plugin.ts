@@ -43,6 +43,7 @@ import {
 import {
     CLOUD_SUBSCRIPTION_LAPSED_CODE,
     CLOUD_SUBSCRIPTION_LAPSED_MESSAGE,
+    createMicrotaskRevisionLookup,
     rememberLoadedDocumentLogCursor,
     rememberLoadedDocumentLogCursors
 } from '../../cloud-adapter-support';
@@ -2750,29 +2751,14 @@ export class CloudPlugin extends FilesystemPlugin {
         });
         let credentials: Promise<{ token: string; roomUrl: string }> | null =
             null;
+        let reusedSessionCredentials = false;
         const loadedNames: string[] = [];
         // Glyphs whose hydrate named no log id; one trace after the run.
         const loadedWithoutLogId: string[] = [];
         // Glyphs deleted while the hydrate ran; nothing was made for them.
         const deletedDuringHydrate = new Set<string>();
-        let cachedRevisionMap: Map<string, string> | null = null;
-        const resolveHydrateGlyphRevision = (
-            glyphId: string
-        ): string | undefined => {
-            if (!cachedRevisionMap) {
-                const map = new Map<string, string>();
-                for (const token of bridge.listGlyphRevisionTokens?.() ?? []) {
-                    if (token?.glyphId && token.revision) {
-                        map.set(token.glyphId, token.revision);
-                    }
-                }
-                cachedRevisionMap = map;
-                queueMicrotask(() => {
-                    cachedRevisionMap = null;
-                });
-            }
-            return cachedRevisionMap.get(glyphId);
-        };
+        const resolveHydrateGlyphRevision =
+            createMicrotaskRevisionLookup(bridge);
         bridge.beginDeferredAfterSync?.();
         try {
             const result = await hydrateSparseGlyphsToFixedPoint({
@@ -2837,22 +2823,41 @@ export class CloudPlugin extends FilesystemPlugin {
                         if (!isCurrent()) {
                             return;
                         }
+                        const skipLinkedRelay =
+                            typeof window.windowSync?.hasLinkedPeers ===
+                                'function' &&
+                            !window.windowSync.hasLinkedPeers();
                         for (const glyphId of glyphIds) {
                             const documentId = glyphDocumentId(glyphId);
                             if (deletedDuringHydrate.has(documentId)) {
                                 continue;
                             }
-                            const bytes =
-                                bridge.encodeDocumentState?.(documentId);
-                            if (!bytes?.byteLength) {
-                                throw new Error(
-                                    `Hydrated shard is empty: ${documentId}`
+                            if (skipLinkedRelay) {
+                                if (
+                                    bridge.hasResidentGlyphDocument?.(
+                                        documentId
+                                    ) === false ||
+                                    bridge.isEmptyGlyphDocument?.(
+                                        documentId
+                                    ) === true
+                                ) {
+                                    throw new Error(
+                                        `Hydrated shard is empty: ${documentId}`
+                                    );
+                                }
+                            } else {
+                                const bytes =
+                                    bridge.encodeDocumentState?.(documentId);
+                                if (!bytes?.byteLength) {
+                                    throw new Error(
+                                        `Hydrated shard is empty: ${documentId}`
+                                    );
+                                }
+                                window.windowSync?.broadcastDocumentCatchUp?.(
+                                    documentId,
+                                    bytes
                                 );
                             }
-                            window.windowSync?.broadcastDocumentCatchUp?.(
-                                documentId,
-                                bytes
-                            );
                             const name = idToName.get(glyphId);
                             if (name) {
                                 loadedNames.push(name);
@@ -2878,16 +2883,53 @@ export class CloudPlugin extends FilesystemPlugin {
                           )
                         : undefined,
                 fetchGlyphs: async (documentIds) => {
-                    credentials ||= this._fetchRoomToken(assetId);
+                    if (!credentials) {
+                        const reusable =
+                            this._liveSession?.getReusableCredentials?.();
+                        if (reusable) {
+                            reusedSessionCredentials = true;
+                            credentials = Promise.resolve(reusable);
+                        } else {
+                            reusedSessionCredentials = false;
+                            credentials = this._fetchRoomToken(assetId);
+                        }
+                    }
                     const { token, roomUrl } = await credentials;
                     if (!isCurrent()) {
                         throw new Error('Sparse hydration session changed');
                     }
-                    return hydrator.hydrateDocumentSet(
-                        token,
-                        roomUrl,
-                        documentIds
-                    );
+                    try {
+                        return await hydrator.hydrateDocumentSet(
+                            token,
+                            roomUrl,
+                            documentIds
+                        );
+                    } catch (error) {
+                        const status = (error as { status?: number } | null)
+                            ?.status;
+                        const message =
+                            error instanceof Error
+                                ? error.message
+                                : String(error);
+                        const isAuthFailure =
+                            status === 401 ||
+                            status === 403 ||
+                            /:\s*40[13]\b/.test(message);
+                        if (!reusedSessionCredentials || !isAuthFailure) {
+                            throw error;
+                        }
+                        reusedSessionCredentials = false;
+                        credentials = this._fetchRoomToken(assetId);
+                        const fresh = await credentials;
+                        if (!isCurrent()) {
+                            throw new Error('Sparse hydration session changed');
+                        }
+                        return hydrator.hydrateDocumentSet(
+                            fresh.token,
+                            fresh.roomUrl,
+                            documentIds
+                        );
+                    }
                 }
             });
             if (

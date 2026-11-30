@@ -991,6 +991,71 @@ function cloneSegmentPoint(point: SegmentPoint): SegmentPoint {
     return { x: point.x, y: point.y };
 }
 
+const CLONE_FALLBACK = Symbol('cloneFallback');
+
+function clonePlainJsonFast(value: unknown, active: Set<object>): unknown {
+    if (
+        value === null ||
+        value === undefined ||
+        typeof value === 'boolean' ||
+        typeof value === 'string'
+    ) {
+        return value;
+    }
+    if (typeof value === 'number') {
+        return Number.isFinite(value) ? value : null;
+    }
+    if (typeof value === 'function' || typeof value === 'symbol') {
+        return undefined;
+    }
+    if (typeof value !== 'object') {
+        // bigint or other non-JSON primitive: let caller fall back.
+        return CLONE_FALLBACK;
+    }
+    if (active.has(value)) {
+        return CLONE_FALLBACK;
+    }
+    if (Array.isArray(value)) {
+        active.add(value);
+        const len = value.length;
+        const out = new Array<unknown>(len);
+        for (let i = 0; i < len; i += 1) {
+            const item = clonePlainJsonFast(value[i], active);
+            if (item === CLONE_FALLBACK) {
+                active.delete(value);
+                return CLONE_FALLBACK;
+            }
+            out[i] = item === undefined ? null : item;
+        }
+        active.delete(value);
+        return out;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (
+        (proto !== Object.prototype && proto !== null) ||
+        typeof (value as { toJSON?: unknown }).toJSON === 'function'
+    ) {
+        return CLONE_FALLBACK;
+    }
+    active.add(value);
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    const out: Record<string, unknown> = {};
+    for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        const cloned = clonePlainJsonFast(record[key], active);
+        if (cloned === CLONE_FALLBACK) {
+            active.delete(value);
+            return CLONE_FALLBACK;
+        }
+        if (cloned !== undefined) {
+            out[key] = cloned;
+        }
+    }
+    active.delete(value);
+    return out;
+}
+
 export function cloneJsonValue<T>(value: T): T {
     if (
         value === null ||
@@ -1002,6 +1067,10 @@ export function cloneJsonValue<T>(value: T): T {
     }
     if (typeof value === 'number') {
         return (Number.isFinite(value) ? value : null) as T;
+    }
+    const fast = clonePlainJsonFast(value, new Set<object>());
+    if (fast !== CLONE_FALLBACK) {
+        return fast as T;
     }
     return JSON.parse(JSON.stringify(value)) as T;
 }
@@ -4771,6 +4840,11 @@ function cloneForHistory<T>(value: T): T {
 
     if (value instanceof Map || value instanceof Set) {
         return cloneSerializableHistoryValue(value) as T;
+    }
+
+    const fast = clonePlainJsonFast(value, new Set<object>());
+    if (fast !== CLONE_FALLBACK) {
+        return fast as T;
     }
 
     try {
@@ -9952,6 +10026,27 @@ export class Drawing extends ArrayElementBase {
 
     private computedAnchorsStamp(): string {
         const parts: string[] = [];
+        const formatTransform = (
+            t:
+                | {
+                      translation?: number[];
+                      scale?: number[];
+                      rotation?: number;
+                      skew?: number[];
+                      tcenter?: number[];
+                  }
+                | null
+                | undefined
+        ): string => {
+            if (!t) {
+                return 'null';
+            }
+            const tr = t.translation;
+            const sc = t.scale;
+            const sk = t.skew;
+            const tc = t.tcenter;
+            return `${tr ? `${tr[0]},${tr[1]}` : ''};${sc ? `${sc[0]},${sc[1]}` : ''};${t.rotation ?? ''};${sk ? `${sk[0]},${sk[1]}` : ''};${tc ? `${tc[0]},${tc[1]}` : ''}`;
+        };
         const visit = (drawing: Drawing, seen: Set<string>) => {
             const glyphName = drawing.getGlyphName() || '';
             if (glyphName && seen.has(glyphName)) {
@@ -9963,25 +10058,22 @@ export class Drawing extends ArrayElementBase {
             const anchors = (drawing.anchors || [])
                 .map((anchor) => `${anchor.name}:${anchor.x},${anchor.y}`)
                 .join(';');
+            const referencedDrawings: Drawing[] = [];
             const components = (drawing.components || [])
                 .map((component) => {
                     const referenced =
                         drawing.getAutomaticComponentDrawing(component);
-                    const transform = JSON.stringify(
-                        component.transform || null
-                    );
-                    return `${component.reference}@${transform}`;
+                    if (referenced) {
+                        referencedDrawings.push(referenced);
+                    }
+                    return `${component.reference}@${formatTransform(component.transform)}`;
                 })
                 .join('|');
             parts.push(
                 `${glyphName}#${drawing.id || ''}[${anchors}](${components})`
             );
-            for (const component of drawing.components || []) {
-                const referenced =
-                    drawing.getAutomaticComponentDrawing(component);
-                if (referenced) {
-                    visit(referenced, seen);
-                }
+            for (const referenced of referencedDrawings) {
+                visit(referenced, seen);
             }
         };
         visit(this, new Set());
