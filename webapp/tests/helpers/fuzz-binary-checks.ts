@@ -1601,12 +1601,13 @@ export function compareBinaryWithModel(
             .map((glyph) => glyph.name)
     );
     const sideGlyphs = (side: string): string[] =>
-        side.startsWith('@')
+        (side.startsWith('@')
             ? [
                   ...(model.firstGroups[side.slice(1)] ?? []),
                   ...(model.secondGroups[side.slice(1)] ?? [])
               ]
-            : [side];
+            : [side]
+        ).filter((name) => glyphByName.has(name));
     // fontc drops a group–group pair that is 0 at every station.
     const droppedGroupPairs = new Set(
         [
@@ -1622,15 +1623,17 @@ export function compareBinaryWithModel(
         )
     );
     const hasLatinKerning = model.stations.some((station) =>
-        Object.keys(station.kerning).some(
-            (pair) =>
-                !droppedGroupPairs.has(pair) &&
-                pair
-                    .split(':')
-                    .some((side) =>
-                        sideGlyphs(side).some((name) => latinGlyphs.has(name))
-                    )
-        )
+        Object.keys(station.kerning).some((pair) => {
+            if (droppedGroupPairs.has(pair)) return false;
+            const sides = pair.split(':').map(sideGlyphs);
+            return (
+                sides.length === 2 &&
+                sides.every((glyphs) => glyphs.length > 0) &&
+                sides.some((glyphs) =>
+                    glyphs.some((name) => latinGlyphs.has(name))
+                )
+            );
+        })
     );
     const marksReachable = latnDeclared || !hasLatinKerning;
     const markParts: string[] = [];

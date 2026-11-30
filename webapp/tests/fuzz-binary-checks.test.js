@@ -334,6 +334,15 @@ describe('compareBinaryWithModel', () => {
         expect(
             check('languagesystem DFLT dflt;', -300, { 'beh-ar:alef-ar': -20 })
         ).toEqual([]);
+        // Kerning pairs referencing an unexported glyph (absent from exported
+        // model.glyphs) are pruned before GPOS compilation and do not add a
+        // `latn` record either.
+        expect(
+            check('languagesystem DFLT dflt;', -300, { 'unexported:a': -20 })
+        ).toEqual([]);
+        expect(
+            check('languagesystem DFLT dflt;', 0, { 'unexported:a': -20 })
+        ).toHaveLength(1);
         expect(
             check('languagesystem DFLT dflt;', 0, { 'beh-ar:alef-ar': -20 })
         ).toHaveLength(1);
