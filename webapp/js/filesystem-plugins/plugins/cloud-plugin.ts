@@ -260,6 +260,7 @@ export class CloudPlugin extends FilesystemPlugin {
     private _isSyncingCatalog = false;
     private _pendingCatalogProjection: {
         catalogDirty: boolean;
+        catalogFullRebuild: boolean;
         deletedGlyphIds: string[];
         catalogGlyphs: string[];
         addedGlyphIds: Record<string, string>;
@@ -2827,6 +2828,10 @@ export class CloudPlugin extends FilesystemPlugin {
                             typeof window.windowSync?.hasLinkedPeers ===
                                 'function' &&
                             !window.windowSync.hasLinkedPeers();
+                        const relayBatch: Array<{
+                            documentId: string;
+                            update: Uint8Array;
+                        }> = [];
                         for (const glyphId of glyphIds) {
                             const documentId = glyphDocumentId(glyphId);
                             if (deletedDuringHydrate.has(documentId)) {
@@ -2853,14 +2858,29 @@ export class CloudPlugin extends FilesystemPlugin {
                                         `Hydrated shard is empty: ${documentId}`
                                     );
                                 }
-                                window.windowSync?.broadcastDocumentCatchUp?.(
-                                    documentId,
-                                    bytes
-                                );
+                                relayBatch.push({ documentId, update: bytes });
                             }
                             const name = idToName.get(glyphId);
                             if (name) {
                                 loadedNames.push(name);
+                            }
+                        }
+                        if (relayBatch.length) {
+                            if (
+                                typeof window.windowSync
+                                    ?.broadcastDocumentCatchUpBatch ===
+                                'function'
+                            ) {
+                                window.windowSync.broadcastDocumentCatchUpBatch(
+                                    relayBatch
+                                );
+                            } else {
+                                for (const item of relayBatch) {
+                                    window.windowSync?.broadcastDocumentCatchUp?.(
+                                        item.documentId,
+                                        item.update
+                                    );
+                                }
                             }
                         }
                     }
@@ -3136,29 +3156,36 @@ export class CloudPlugin extends FilesystemPlugin {
         // brings it back: the catalog follows what the replay did, exactly
         // as it follows a delete or an add.
         const entries = committedEntries.map(committedEntryAsApplied);
+        let catalogDirty = false;
+        let catalogFullRebuild = false;
+        const catalogGlyphSet = new Set<string>();
+        for (const entry of entries) {
+            const path = pathFromCommittedEntry(entry);
+            if (!catalogNeedsUpdate(path)) {
+                continue;
+            }
+            catalogDirty = true;
+            const glyphName = catalogGlyphNameFromCommittedEntry(entry);
+            if (glyphName) {
+                catalogGlyphSet.add(glyphName);
+            } else if (path[0] === 'glyphs') {
+                catalogFullRebuild = true;
+            }
+        }
+        const depsGlyphs = new Set(depsGlyphNamesFromCommittedEntries(entries));
+        if (!catalogDirty && depsGlyphs.size === 0) {
+            return;
+        }
         const fontJson = this._currentFontJson();
         if (!fontJson) {
             return;
         }
-        const catalogDirty = entries.some((entry) =>
-            catalogNeedsUpdate(pathFromCommittedEntry(entry))
-        );
         const deletedGlyphIds = deletedGlyphIdsFromCommittedEntries(
             entries,
             fontJson,
             context.documentId
         );
-        const depsGlyphs = new Set(depsGlyphNamesFromCommittedEntries(entries));
-        if (!catalogDirty && depsGlyphs.size === 0) {
-            return;
-        }
-        const catalogGlyphs = [
-            ...new Set(
-                entries
-                    .map(catalogGlyphNameFromCommittedEntry)
-                    .filter((name): name is string => Boolean(name))
-            )
-        ];
+        const catalogGlyphs = [...catalogGlyphSet];
         // Glyphs this commit added, by name: their catalog entry is keyed by
         // the id the add gave them. Keep the added record as a fallback in case
         // a racing catch-up for an older glyph with the same name clobbers the
@@ -3187,6 +3214,7 @@ export class CloudPlugin extends FilesystemPlugin {
         this._enqueueCatalogProjection(
             {
                 catalogDirty,
+                catalogFullRebuild,
                 deletedGlyphIds,
                 catalogGlyphs,
                 addedGlyphIds,
@@ -3200,6 +3228,7 @@ export class CloudPlugin extends FilesystemPlugin {
     private _enqueueCatalogProjection(
         update: {
             catalogDirty: boolean;
+            catalogFullRebuild: boolean;
             deletedGlyphIds: string[];
             catalogGlyphs: string[];
             addedGlyphIds: Record<string, string>;
@@ -3211,6 +3240,8 @@ export class CloudPlugin extends FilesystemPlugin {
         if (this._pendingCatalogProjection) {
             const pending = this._pendingCatalogProjection;
             pending.catalogDirty = pending.catalogDirty || update.catalogDirty;
+            pending.catalogFullRebuild =
+                pending.catalogFullRebuild || update.catalogFullRebuild;
             const newlyDeleted = new Set(update.deletedGlyphIds);
             const newlyAddedIds = new Set(Object.values(update.addedGlyphIds));
             // Latest operation wins per glyphId: deleting a glyph added earlier
@@ -3248,6 +3279,7 @@ export class CloudPlugin extends FilesystemPlugin {
         } else {
             this._pendingCatalogProjection = {
                 catalogDirty: update.catalogDirty,
+                catalogFullRebuild: update.catalogFullRebuild,
                 deletedGlyphIds: [...update.deletedGlyphIds],
                 catalogGlyphs: [...update.catalogGlyphs],
                 addedGlyphIds: { ...update.addedGlyphIds },
@@ -3300,8 +3332,10 @@ export class CloudPlugin extends FilesystemPlugin {
                     // catalog entries updated.
                     const added = Object.keys(pending.addedGlyphIds);
                     if (!owned) {
-                        const [only] = pending.catalogGlyphs;
-                        if (pending.catalogGlyphs.length !== 1) {
+                        if (
+                            pending.catalogFullRebuild ||
+                            pending.catalogGlyphs.length === 0
+                        ) {
                             owned = applyCloudOwnedData(fontJson, {
                                 deletedGlyphIds: pending.deletedGlyphIds
                             });
@@ -3332,7 +3366,8 @@ export class CloudPlugin extends FilesystemPlugin {
                                     missingAdded
                                 );
                             }
-                        } else {
+                        } else if (pending.catalogGlyphs.length === 1) {
+                            const [only] = pending.catalogGlyphs;
                             const addedId = pending.addedGlyphIds[only];
                             owned = patchCloudOwnedGlyph(
                                 fontJson,
@@ -3341,6 +3376,20 @@ export class CloudPlugin extends FilesystemPlugin {
                                 addedId
                                     ? pending.addedGlyphRecords[addedId]
                                     : undefined
+                            );
+                        } else {
+                            owned = patchCloudOwnedGlyphs(
+                                fontJson,
+                                pending.catalogGlyphs.map((name) => {
+                                    const addedId = pending.addedGlyphIds[name];
+                                    return {
+                                        glyphName: name,
+                                        addedGlyphId: addedId,
+                                        fallbackAddedGlyph: addedId
+                                            ? pending.addedGlyphRecords[addedId]
+                                            : undefined
+                                    };
+                                })
                             );
                         }
                     } else {
@@ -4239,9 +4288,8 @@ export class CloudPlugin extends FilesystemPlugin {
                         error
                     );
                 };
-                // Load the rooms over HTTP right away: the socket sync may
-                // queue behind the apply that brought the new layout.
-                const newRooms = session.catchUpLayoutRooms();
+                // Joining the new layout rooms bootstraps each room's /state
+                // once before opening its socket (`loadRoomState: true`).
                 const joined = session.syncLiveDocumentIds(
                     liveGlyphDocumentIdsFromSubset(
                         options.bridge,
@@ -4252,7 +4300,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 // over edits that reached the old rooms after it (this
                 // window's own included).
                 void (async () => {
-                    await Promise.all([newRooms, joined]);
+                    await joined;
                     if (!options.bridge.retiredLayoutDocumentIds?.().length) {
                         return;
                     }

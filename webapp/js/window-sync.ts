@@ -981,6 +981,41 @@ export class WindowSync {
         );
     }
 
+    /**
+     * Relay multiple document catch-ups in chunked `yjs-update` batches so
+     * linked windows apply each batch inside one `runWithBatchedRemoteAfterSync`
+     * instead of rebuilding the font model once per glyph.
+     */
+    broadcastDocumentCatchUpBatch(
+        items: ReadonlyArray<{ documentId: string; update: Uint8Array }>
+    ): void {
+        if (!items.length) {
+            return;
+        }
+        if (items.length === 1) {
+            this.broadcastDocumentCatchUp(items[0].documentId, items[0].update);
+            return;
+        }
+        for (
+            let index = 0;
+            index < items.length;
+            index += LINKED_WINDOW_GLYPH_BATCH
+        ) {
+            const chunk = items.slice(index, index + LINKED_WINDOW_GLYPH_BATCH);
+            this._sendYjsUpdate(
+                chunk.map(({ documentId, update }) => ({
+                    update,
+                    documentId: documentId || FONT_CORE_DOCUMENT_ID,
+                    collaborationMessage: createLinkedWindowCatchUpEnvelope(
+                        documentId || FONT_CORE_DOCUMENT_ID,
+                        this._bridge.windowId
+                    ),
+                    fromCollaborator: true
+                }))
+            );
+        }
+    }
+
     broadcastCloudRelayUpdate(
         update: Uint8Array,
         collaborationMessage: CollaborationMessageEnvelope,
@@ -1517,6 +1552,7 @@ export class WindowSync {
             return;
         }
         let fallbackIdByName: Map<string, string> | null = null;
+        const batch: Array<{ documentId: string; update: Uint8Array }> = [];
         for (const glyphName of glyphNames) {
             let glyphId: string | null = null;
             const bridgeDocId =
@@ -1541,7 +1577,10 @@ export class WindowSync {
             if (!bytes?.byteLength) {
                 continue;
             }
-            this.broadcastDocumentCatchUp(documentId, bytes);
+            batch.push({ documentId, update: bytes });
+        }
+        if (batch.length) {
+            this.broadcastDocumentCatchUpBatch(batch);
         }
     }
 

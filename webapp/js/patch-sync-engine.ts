@@ -355,7 +355,8 @@ export const CATCH_UP_COMPILE_SOURCE = 'remote-catch-up';
 /** A resident document as it was before a catch-up applied. */
 type CatchUpDescription =
     | { kind: 'glyph'; glyphId: string; snapshot: Record<string, unknown> }
-    | { kind: 'core'; snapshot: Record<string, unknown> };
+    | { kind: 'core'; snapshot: Record<string, unknown> }
+    | { kind: 'layout'; keys: string[]; snapshot: Record<string, unknown> };
 
 export type CommittedChangeOrigin = 'local' | 'remote';
 
@@ -1546,6 +1547,11 @@ export class PatchSyncEngine {
     private _removedGlyphNameById = new Map<string, string>();
     private _glyphIdByName = new Map<string, string>();
     private _glyphNameById = new Map<string, string>();
+    private _fontJsonGlyphIndexSource: Unsafe[] | null = null;
+    private _fontJsonGlyphIndexLength = -1;
+    private _fontJsonGlyphIndexByName: Map<string, number> | null = null;
+    private _fontJsonGlyphIndexById: Map<string, number> | null = null;
+    private _fontJsonGlyphDuplicateIds: Set<string> | null = null;
     /**
      * This window’s updates of each document that no packet has carried yet,
      * in the order Yjs made them. Every outgoing packet is the merge of a
@@ -4602,14 +4608,25 @@ export class PatchSyncEngine {
     private _readCatchUpDescription(
         documentId: string
     ): CatchUpDescription | null {
-        if (
-            documentId === FONT_CORE_DOCUMENT_ID ||
-            isLayoutDocumentId(documentId)
-        ) {
-            // Layout 2 rooms hold parts of the core keys (features, the
-            // catalog, station kerning); describe them the same way.
+        if (documentId === FONT_CORE_DOCUMENT_ID) {
             const snapshot = this._readCoreCatchUpSnapshot();
             return snapshot ? { kind: 'core', snapshot } : null;
+        }
+        if (isLayoutDocumentId(documentId)) {
+            // Layout 2 rooms hold a single core key (features, catalog, or
+            // station kerning); snapshot only that key (plus derived
+            // codepointIndex for catalog) instead of cloning the whole core.
+            const topKey = layoutTopLevelKey(documentId);
+            if (!topKey) {
+                const snapshot = this._readCoreCatchUpSnapshot();
+                return snapshot ? { kind: 'core', snapshot } : null;
+            }
+            const keys =
+                topKey === CORE_GLYPH_CATALOG_KEY
+                    ? [CORE_GLYPH_CATALOG_KEY, CORE_CODEPOINT_INDEX_KEY]
+                    : [topKey];
+            const snapshot = this._readCoreKeysCatchUpSnapshot(keys);
+            return snapshot ? { kind: 'layout', keys, snapshot } : null;
         }
         const glyphId = glyphIdFromDocumentId(documentId);
         if (!glyphId || !this.hasResidentGlyphDocument(documentId)) {
@@ -4645,6 +4662,25 @@ export class PatchSyncEngine {
             }
         }
         return snapshot ? { kind: 'glyph', glyphId, snapshot } : null;
+    }
+
+    /** Specific core keys of the font JSON, for scoped layout-room catch-ups. */
+    private _readCoreKeysCatchUpSnapshot(
+        keys: string[]
+    ): Record<string, unknown> | null {
+        if (!this._fontJson) {
+            return null;
+        }
+        const fontRecord = this._fontJson as Record<string, unknown>;
+        const snapshot: Record<string, unknown> = {};
+        for (const key of keys) {
+            if (key in fontRecord && fontRecord[key] !== undefined) {
+                snapshot[key] = fontRecord[key];
+            }
+        }
+        return Object.keys(snapshot).length
+            ? (cloneHistoryValue(snapshot) as Record<string, unknown>)
+            : {};
     }
 
     /** Core keys of the font JSON; glyphs live in their own shards. */
@@ -4686,6 +4722,9 @@ export class PatchSyncEngine {
                 : null;
             beforeRoot = { glyphs: [before.snapshot] };
             afterRoot = { glyphs: after ? [after] : [] };
+        } else if (before.kind === 'layout') {
+            beforeRoot = before.snapshot;
+            afterRoot = this._readCoreKeysCatchUpSnapshot(before.keys) ?? {};
         } else {
             beforeRoot = before.snapshot;
             afterRoot = this._readCoreCatchUpSnapshot() ?? {};
@@ -4874,7 +4913,7 @@ export class PatchSyncEngine {
         if (typeof storedName !== 'string' || !storedName) {
             return;
         }
-        this._aliasResidentGlyphNamesFromCatalog();
+        this._aliasSingleResidentGlyphNameFromCatalog(glyphId);
         const name = this._glyphNameById.get(glyphId);
         if (!name || name === glyphId) {
             return;
@@ -6036,6 +6075,47 @@ export class PatchSyncEngine {
                 this._forgetGlyphNameForId(glyphId);
             }
         }
+    }
+
+    /**
+     * Single-glyph O(1) counterpart of `_aliasResidentGlyphNamesFromCatalog`,
+     * used when materializing one resident glyph shard. Prefers the shard’s
+     * own `docName` over a stale catalog name, honors catalog tombstones, and
+     * never steals a name already owned by another glyph id.
+     */
+    private _aliasSingleResidentGlyphNameFromCatalog(glyphId: string): void {
+        if (!this._fontJson || !glyphId || !this._hasHeldGlyphDoc(glyphId)) {
+            return;
+        }
+        const liveDoc = this._glyphDocs.get(glyphId);
+        if (liveDoc && liveDoc.getMap('glyph').size === 0) {
+            return;
+        }
+        const indexedName = this._glyphNameById.get(glyphId);
+        if (indexedName && indexedName !== glyphId) {
+            return;
+        }
+        const owned = catalogFromCoreJson(
+            this._fontJson as Record<string, unknown>
+        );
+        const entry = owned?.glyphCatalog?.[glyphId];
+        if (!entry?.glyphId || entry.deleted === true) {
+            return;
+        }
+        const docName = liveDoc?.getMap('glyph').get('name');
+        const targetName =
+            typeof docName === 'string' && docName && docName !== glyphId
+                ? docName
+                : entry.name;
+        if (!targetName) {
+            return;
+        }
+        const previousId = this._glyphIdByName.get(targetName);
+        if (previousId && previousId !== glyphId) {
+            return;
+        }
+        this._glyphIdByName.set(targetName, glyphId);
+        this._glyphNameById.set(glyphId, targetName);
     }
 
     /**
@@ -11066,6 +11146,7 @@ export class PatchSyncEngine {
         const localUpdateBaselines =
             this._captureDocumentBaselines(documentIds);
         this._pushApplyKind(ApplyKind.UndoRedo);
+        this._glyphEvictionSuspendDepth += 1;
         try {
             const timestamp = Date.now();
             const metadataEntries = getSemanticEntriesForHistoryItem(
@@ -11219,6 +11300,12 @@ export class PatchSyncEngine {
                 historyItem
             };
         } finally {
+            this._glyphEvictionSuspendDepth -= 1;
+            if (this._glyphEvictionSuspendDepth === 0) {
+                this._evictIdleLiveGlyphDocs(
+                    PatchSyncEngine.MAX_LIVE_GLYPH_DOCS
+                );
+            }
             this._popApplyKind();
         }
     }
@@ -11604,6 +11691,16 @@ export class PatchSyncEngine {
             if (!didChange) {
                 // This document already had every byte (the integrity gate
                 // refuses an update that would wait for an earlier one).
+                // If we created a fresh placeholder glyph doc for this update,
+                // roll it back so we never leave a ghost empty doc or clobber
+                // `_glyphIdByName`.
+                if (createdGlyphRollback) {
+                    this._rollbackCreatedGlyphDoc(
+                        createdGlyphRollback.glyphId,
+                        createdGlyphRollback.glyphName,
+                        createdGlyphRollback.previousOwnerId
+                    );
+                }
                 if (isCollabTraceOn()) {
                     this._traceRemoteUpdate(
                         'remote-noop',
@@ -12166,8 +12263,13 @@ export class PatchSyncEngine {
             }
         }
 
+        if (syncEntireFont) {
+            throw new Error(
+                'Remote Yjs updates require scoped change metadata.'
+            );
+        }
+
         const fingerprintTargets = this._collectRemoteFingerprintTargets(
-            syncEntireFont,
             glyphNames,
             Array.from(drawingTargets.values())
         );
@@ -12176,29 +12278,23 @@ export class PatchSyncEngine {
                 ? this._collectDrawingFingerprintSnapshot(fingerprintTargets)
                 : null;
 
-        if (syncEntireFont) {
-            throw new Error(
-                'Remote Yjs updates require scoped change metadata.'
-            );
-        } else {
-            for (const glyphName of glyphNames) {
-                this._patchGlyphFromYDoc(glyphName);
+        for (const glyphName of glyphNames) {
+            this._patchGlyphFromYDoc(glyphName);
+        }
+        const fallbackGlyphNames = new Set<string>();
+        for (const target of drawingTargets.values()) {
+            if (glyphNames.has(target.glyphName)) {
+                continue;
             }
-            const fallbackGlyphNames = new Set<string>();
-            for (const target of drawingTargets.values()) {
-                if (glyphNames.has(target.glyphName)) {
-                    continue;
-                }
-                if (!this._patchDrawingFromYDoc(target)) {
-                    fallbackGlyphNames.add(target.glyphName);
-                }
+            if (!this._patchDrawingFromYDoc(target)) {
+                fallbackGlyphNames.add(target.glyphName);
             }
-            for (const glyphName of fallbackGlyphNames) {
-                this._patchGlyphFromYDoc(glyphName);
-            }
-            for (const key of topLevelKeys) {
-                this._syncTopLevelFontKeyFromYDoc(key);
-            }
+        }
+        for (const glyphName of fallbackGlyphNames) {
+            this._patchGlyphFromYDoc(glyphName);
+        }
+        for (const key of topLevelKeys) {
+            this._syncTopLevelFontKeyFromYDoc(key);
         }
 
         if (previousFingerprintSnapshot) {
@@ -12220,6 +12316,7 @@ export class PatchSyncEngine {
         if (!this._fontJson) {
             return;
         }
+        this._invalidateFontJsonGlyphIndex();
 
         const fontRecord = this._fontJson as Record<string, unknown>;
         const nextTopLevelKeys = this._logicalTopLevelKeys();
@@ -12249,14 +12346,9 @@ export class PatchSyncEngine {
     }
 
     private _collectRemoteFingerprintTargets(
-        syncEntireFont: boolean,
         glyphNames: Set<string>,
         drawingTargets: Array<{ glyphName: string; layerId: string }>
-    ): DrawingFingerprintTarget[] | null | undefined {
-        if (syncEntireFont) {
-            return null;
-        }
-
+    ): DrawingFingerprintTarget[] | undefined {
         const targets = normalizeWorkerReplayTargets(drawingTargets);
         for (const glyphName of glyphNames) {
             this._appendGlyphDrawingFingerprintTargets(glyphName, targets);
@@ -12701,6 +12793,90 @@ export class PatchSyncEngine {
         return glyphSnapshot;
     }
 
+    private _invalidateFontJsonGlyphIndex(): void {
+        this._fontJsonGlyphIndexSource = null;
+        this._fontJsonGlyphIndexLength = -1;
+        this._fontJsonGlyphIndexByName = null;
+        this._fontJsonGlyphIndexById = null;
+        this._fontJsonGlyphDuplicateIds = null;
+    }
+
+    private _ensureFontJsonGlyphIndex(glyphs: Unsafe[]): void {
+        if (
+            this._fontJsonGlyphIndexSource === glyphs &&
+            this._fontJsonGlyphIndexLength === glyphs.length &&
+            this._fontJsonGlyphIndexByName &&
+            this._fontJsonGlyphIndexById &&
+            this._fontJsonGlyphDuplicateIds
+        ) {
+            return;
+        }
+        const byName = new Map<string, number>();
+        const byId = new Map<string, number>();
+        const duplicateIds = new Set<string>();
+        for (let i = 0; i < glyphs.length; i += 1) {
+            const g = glyphs[i];
+            const name = g?.name;
+            if (typeof name === 'string' && !byName.has(name)) {
+                byName.set(name, i);
+            }
+            const id = g?.id;
+            if (typeof id === 'string' && id) {
+                if (byId.has(id)) {
+                    duplicateIds.add(id);
+                } else {
+                    byId.set(id, i);
+                }
+            }
+        }
+        this._fontJsonGlyphIndexSource = glyphs;
+        this._fontJsonGlyphIndexLength = glyphs.length;
+        this._fontJsonGlyphIndexByName = byName;
+        this._fontJsonGlyphIndexById = byId;
+        this._fontJsonGlyphDuplicateIds = duplicateIds;
+    }
+
+    private _findFontJsonGlyphIndexByName(
+        glyphs: Unsafe[],
+        glyphName: string
+    ): number {
+        this._ensureFontJsonGlyphIndex(glyphs);
+        const cached = this._fontJsonGlyphIndexByName!.get(glyphName);
+        if (cached !== undefined) {
+            if (glyphs[cached]?.name === glyphName) {
+                return cached;
+            }
+            this._invalidateFontJsonGlyphIndex();
+            this._ensureFontJsonGlyphIndex(glyphs);
+            const refreshed = this._fontJsonGlyphIndexByName!.get(glyphName);
+            return refreshed !== undefined &&
+                glyphs[refreshed]?.name === glyphName
+                ? refreshed
+                : -1;
+        }
+        return -1;
+    }
+
+    private _findFontJsonGlyphIndexById(
+        glyphs: Unsafe[],
+        glyphId: string
+    ): number {
+        this._ensureFontJsonGlyphIndex(glyphs);
+        const cached = this._fontJsonGlyphIndexById!.get(glyphId);
+        if (cached !== undefined) {
+            if (glyphs[cached]?.id === glyphId) {
+                return cached;
+            }
+            this._invalidateFontJsonGlyphIndex();
+            this._ensureFontJsonGlyphIndex(glyphs);
+            const refreshed = this._fontJsonGlyphIndexById!.get(glyphId);
+            return refreshed !== undefined && glyphs[refreshed]?.id === glyphId
+                ? refreshed
+                : -1;
+        }
+        return -1;
+    }
+
     private _patchGlyphFromYDoc(glyphName: string): boolean {
         const patched = this._patchGlyphFromYDocInner(glyphName);
         if (patched) {
@@ -12720,9 +12896,10 @@ export class PatchSyncEngine {
             : [];
         if (!Array.isArray(fontRecord.glyphs)) {
             fontRecord.glyphs = glyphs;
+            this._invalidateFontJsonGlyphIndex();
         }
 
-        let glyphIndex = glyphs.findIndex((glyph) => glyph?.name === glyphName);
+        let glyphIndex = this._findFontJsonGlyphIndexByName(glyphs, glyphName);
         const glyphSnapshot = this._readNormalizedGlyphSnapshotFromYDoc(
             glyphName,
             { ignoreExisting: true }
@@ -12731,14 +12908,20 @@ export class PatchSyncEngine {
         if (!glyphSnapshot) {
             const glyphId = this._glyphIdByName.get(glyphName) ?? null;
             if (glyphId) {
-                glyphIndex = glyphs.findIndex(
-                    (glyph) =>
-                        glyph?.id === glyphId ||
-                        (!glyph?.id && glyph?.name === glyphName)
-                );
+                const byId = this._findFontJsonGlyphIndexById(glyphs, glyphId);
+                if (byId >= 0) {
+                    glyphIndex = byId;
+                } else if (glyphIndex >= 0 && glyphs[glyphIndex]?.id) {
+                    glyphIndex = glyphs.findIndex(
+                        (glyph) =>
+                            glyph?.id === glyphId ||
+                            (!glyph?.id && glyph?.name === glyphName)
+                    );
+                }
             }
             if (glyphIndex >= 0) {
                 glyphs.splice(glyphIndex, 1);
+                this._invalidateFontJsonGlyphIndex();
             }
             return true;
         }
@@ -12753,21 +12936,33 @@ export class PatchSyncEngine {
                 ? ((glyphSnapshot as { id?: string }).id as string)
                 : null);
         if (glyphIndex < 0 && glyphId) {
-            glyphIndex = glyphs.findIndex((glyph) => glyph?.id === glyphId);
+            glyphIndex = this._findFontJsonGlyphIndexById(glyphs, glyphId);
         }
-        if (glyphId) {
+        if (
+            glyphId &&
+            (this._fontJsonGlyphDuplicateIds?.has(glyphId) ||
+                glyphIndex < 0 ||
+                glyphs[glyphIndex]?.id !== glyphId)
+        ) {
+            let spliced = false;
             for (let index = glyphs.length - 1; index >= 0; index -= 1) {
                 if (index !== glyphIndex && glyphs[index]?.id === glyphId) {
                     glyphs.splice(index, 1);
+                    spliced = true;
                     if (index < glyphIndex) {
                         glyphIndex -= 1;
                     }
                 }
             }
+            if (spliced) {
+                this._invalidateFontJsonGlyphIndex();
+            }
         }
 
         if (glyphIndex >= 0) {
             const existingGlyph = glyphs[glyphIndex];
+            const prevName = existingGlyph?.name;
+            const prevId = existingGlyph?.id;
             if (
                 existingGlyph &&
                 typeof existingGlyph === 'object' &&
@@ -12777,12 +12972,19 @@ export class PatchSyncEngine {
             } else {
                 glyphs[glyphIndex] = glyphSnapshot;
             }
+            if (
+                glyphs[glyphIndex]?.name !== prevName ||
+                glyphs[glyphIndex]?.id !== prevId
+            ) {
+                this._invalidateFontJsonGlyphIndex();
+            }
             return true;
         }
 
         const yGlyphsMap = this.fontMap.get('glyphs');
         if (!(yGlyphsMap instanceof Y.Map) && !this._heldGlyphDocCount()) {
             glyphs.push(glyphSnapshot);
+            this._invalidateFontJsonGlyphIndex();
             return true;
         }
 
@@ -12799,16 +13001,12 @@ export class PatchSyncEngine {
         const glyphOrderIndex = orderedGlyphNames.indexOf(glyphName);
         if (glyphOrderIndex < 0) {
             glyphs.push(glyphSnapshot);
+            this._invalidateFontJsonGlyphIndex();
             return true;
         }
 
-        const indexByGlyphName = new Map<string, number>();
-        for (let i = 0; i < glyphs.length; i++) {
-            const name = glyphs[i]?.name;
-            if (typeof name === 'string' && !indexByGlyphName.has(name)) {
-                indexByGlyphName.set(name, i);
-            }
-        }
+        this._ensureFontJsonGlyphIndex(glyphs);
+        const indexByGlyphName = this._fontJsonGlyphIndexByName!;
         let insertIndex = -1;
         for (let i = glyphOrderIndex + 1; i < orderedGlyphNames.length; i++) {
             const candidateIndex = indexByGlyphName.get(orderedGlyphNames[i]);
@@ -12819,10 +13017,12 @@ export class PatchSyncEngine {
         }
         if (insertIndex < 0) {
             glyphs.push(glyphSnapshot);
+            this._invalidateFontJsonGlyphIndex();
             return true;
         }
 
         glyphs.splice(insertIndex, 0, glyphSnapshot);
+        this._invalidateFontJsonGlyphIndex();
         return true;
     }
 

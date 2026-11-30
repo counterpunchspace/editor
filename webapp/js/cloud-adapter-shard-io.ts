@@ -527,6 +527,30 @@ export const cloudAdapterShardIoMethods = {
                     coreCheckpointLogId: number | null;
                     attestation: CloudSeededShardAttestation | null;
                 }> = [];
+                const commitLandedSeedRows = () => {
+                    if (!rows.length) {
+                        return;
+                    }
+                    const existingIds = new Set(
+                        allRows
+                            .map((row) => row.attestation?.shardId)
+                            .filter((shardId): shardId is string => !!shardId)
+                    );
+                    for (const row of rows) {
+                        const shardId = row.attestation?.shardId;
+                        if (shardId && existingIds.has(shardId)) {
+                            continue;
+                        }
+                        if (shardId) {
+                            existingIds.add(shardId);
+                        }
+                        allRows.push(row);
+                    }
+                    rows.length = 0;
+                    state.remaining = state.remaining.filter(
+                        (shard) => !existingIds.has(shard.documentId)
+                    );
+                };
                 let packError: string | null = null;
                 const parser = createPackParser();
                 const reader = response.body.getReader();
@@ -590,6 +614,9 @@ export const cloudAdapterShardIoMethods = {
                     throw streamError;
                 } finally {
                     reader.releaseLock();
+                    // Preserve already-landed shards across mid-stream errors
+                    // so retries only re-send unlanded shards.
+                    commitLandedSeedRows();
                 }
                 if (packError) {
                     throw new Error(
@@ -597,15 +624,6 @@ export const cloudAdapterShardIoMethods = {
                             `shard pack seed failed: ${response.status}`
                     );
                 }
-                allRows.push(...rows);
-                const landed = new Set(
-                    allRows
-                        .map((row) => row.attestation?.shardId)
-                        .filter((shardId): shardId is string => !!shardId)
-                );
-                state.remaining = state.remaining.filter(
-                    (shard) => !landed.has(shard.documentId)
-                );
                 if (!state.remaining.length) {
                     globalThis.console.log('[CloudAdapter] seed pack done', {
                         shards: shards.length,
@@ -862,20 +880,36 @@ export const cloudAdapterShardIoMethods = {
             bytesTotal: cursor.bytesTotal
         });
         if (usePack) {
+            const packStates = new WeakMap<
+                string[],
+                {
+                    accumulated: Map<string, Uint8Array>;
+                    countedShards: Set<string>;
+                }
+            >();
             const packed = await this._runPackSlots(
                 batches,
                 (batch: string[]) =>
                     batch.length * SPARSE_ESTIMATED_BYTES_PER_GLYPH,
                 async (batch: string[], isSlotRetry?: boolean) => {
                     throwIfAborted(options?.signal);
+                    let state = packStates.get(batch);
+                    if (!state) {
+                        state = {
+                            accumulated: new Map<string, Uint8Array>(),
+                            countedShards: new Set<string>()
+                        };
+                        packStates.set(batch, state);
+                    }
                     return await this._hydratePack(
                         token,
                         roomUrl,
                         batch,
                         options,
                         cursor,
-                        undefined,
-                        isSlotRetry ? 1 : 4
+                        state.countedShards,
+                        isSlotRetry ? 1 : 4,
+                        state.accumulated
                     );
                 },
                 { signal: options?.signal }
@@ -912,20 +946,35 @@ export const cloudAdapterShardIoMethods = {
         options: CloudShardIoOptions | undefined,
         cursor: CloudShardIoProgress,
         countedShards: Set<string> = new Set<string>(),
-        maxAttempts = 4
+        maxAttempts = 4,
+        accumulated: Map<string, Uint8Array> = new Map<string, Uint8Array>()
     ): Promise<Map<string, Uint8Array>> {
         let lastError: unknown = null;
         const attempts = Math.max(1, maxAttempts);
         for (let attempt = 0; attempt < attempts; attempt += 1) {
+            const unreceived = documentIds.filter(
+                (documentId) => !accumulated.has(documentId)
+            );
+            // If every shard was already received on a prior attempt that
+            // errored mid-stream before `done`, re-request the batch so
+            // trailing RECEIPT/END framing is not missed.
+            const toRequest = unreceived.length ? unreceived : documentIds;
             try {
-                return await this._hydratePackOnce(
+                const batchResult = await this._hydratePackOnce(
                     token,
                     roomUrl,
-                    documentIds,
+                    toRequest,
                     options,
                     cursor,
-                    countedShards
+                    countedShards,
+                    accumulated
                 );
+                if (batchResult && batchResult !== accumulated) {
+                    for (const [documentId, bytes] of batchResult) {
+                        accumulated.set(documentId, bytes);
+                    }
+                }
+                return accumulated;
             } catch (error) {
                 lastError = error;
                 const message =
@@ -959,7 +1008,8 @@ export const cloudAdapterShardIoMethods = {
         documentIds: string[],
         options: CloudShardIoOptions | undefined,
         cursor: CloudShardIoProgress,
-        countedShards: Set<string> = new Set<string>()
+        countedShards: Set<string> = new Set<string>(),
+        accumulated?: Map<string, Uint8Array>
     ): Promise<Map<string, Uint8Array>> {
         this._noteTransferActivity('receiving');
         const response = await fetch(
@@ -1095,16 +1145,18 @@ export const cloudAdapterShardIoMethods = {
             throw streamError;
         } finally {
             reader.releaseLock();
+            // Record log ids and preserve received shards even on mid-stream
+            // errors so retries only request the unreceived remainder.
+            for (const [documentId, bytes] of result) {
+                this._noteHydratedLogId?.(
+                    documentId,
+                    receiptLogIds.get(documentId) ?? null
+                );
+                accumulated?.set(documentId, bytes);
+            }
         }
         if (packError) {
             throw new Error(packError);
-        }
-        for (const documentId of result.keys()) {
-            // Without a receipt naming it, the pack carried no log id.
-            this._noteHydratedLogId?.(
-                documentId,
-                receiptLogIds.get(documentId) ?? null
-            );
         }
         if (deferred.length) {
             if (deferred.length >= documentIds.length) {
@@ -1116,13 +1168,15 @@ export const cloudAdapterShardIoMethods = {
                 deferred,
                 options,
                 cursor,
-                countedShards
+                countedShards,
+                4,
+                accumulated
             );
             for (const [documentId, bytes] of rest) {
                 result.set(documentId, bytes);
             }
         }
-        return result;
+        return accumulated ?? result;
     },
     async _hydratePerShard(
         token: string,

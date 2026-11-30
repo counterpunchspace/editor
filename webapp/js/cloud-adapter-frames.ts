@@ -137,6 +137,48 @@ export function decodeCheckpointMeta(payload: Uint8Array): {
     };
 }
 
+export type ParsedTailChunkHeader = {
+    chunkIndex: number;
+    totalChunks: number;
+    transactionId: string;
+    blob: Uint8Array;
+};
+
+export function parseTailChunkHeader(frame: {
+    logId: number;
+    payload: Uint8Array;
+}): ParsedTailChunkHeader {
+    if (frame.payload.byteLength < 12) {
+        throw new CollabFrameError(
+            `row ${frame.logId} carries ${frame.payload.byteLength} bytes, under its 12-byte header`
+        );
+    }
+    const view = new DataView(
+        frame.payload.buffer,
+        frame.payload.byteOffset,
+        frame.payload.byteLength
+    );
+    const chunkIndex = view.getUint32(0, false);
+    const totalChunks = Math.max(1, view.getUint32(4, false));
+    const txnLen = view.getUint32(8, false);
+    if (12 + txnLen > frame.payload.byteLength) {
+        throw new CollabFrameError(
+            `row ${frame.logId} names a ${txnLen}-byte transaction id past its end`
+        );
+    }
+    if (chunkIndex >= totalChunks) {
+        throw new CollabFrameError(
+            `row ${frame.logId} is chunk ${chunkIndex} of ${totalChunks}`
+        );
+    }
+    return {
+        chunkIndex,
+        totalChunks,
+        transactionId: utf8Decode(frame.payload.subarray(12, 12 + txnLen)),
+        blob: frame.payload.subarray(12 + txnLen)
+    };
+}
+
 export function assembleTailTransactionsFromFrames(
     frames: Array<{ type: number; logId: number; payload: Uint8Array }>
 ): Uint8Array[] {
@@ -149,33 +191,8 @@ export function assembleTailTransactionsFromFrames(
         if (frame.type !== 2) {
             continue;
         }
-        const view = new DataView(
-            frame.payload.buffer,
-            frame.payload.byteOffset,
-            frame.payload.byteLength
-        );
-        if (frame.payload.byteLength < 12) {
-            throw new CollabFrameError(
-                `row ${frame.logId} carries ${frame.payload.byteLength} bytes, under its 12-byte header`
-            );
-        }
-        const chunkIndex = view.getUint32(0, false);
-        const totalChunks = Math.max(1, view.getUint32(4, false));
-        const txnLen = view.getUint32(8, false);
-        if (12 + txnLen > frame.payload.byteLength) {
-            throw new CollabFrameError(
-                `row ${frame.logId} names a ${txnLen}-byte transaction id past its end`
-            );
-        }
-        if (chunkIndex >= totalChunks) {
-            throw new CollabFrameError(
-                `row ${frame.logId} is chunk ${chunkIndex} of ${totalChunks}`
-            );
-        }
-        const transactionId = utf8Decode(
-            frame.payload.subarray(12, 12 + txnLen)
-        );
-        const blob = frame.payload.subarray(12 + txnLen);
+        const { chunkIndex, totalChunks, transactionId, blob } =
+            parseTailChunkHeader(frame);
         if (totalChunks <= 1) {
             updates.push(blob);
             continue;

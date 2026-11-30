@@ -202,6 +202,36 @@ function featureTupleField(
     return null;
 }
 
+function areTuple2Equal(
+    a: unknown,
+    b: readonly [number, number] | undefined
+): boolean {
+    if (!b) {
+        return a === undefined;
+    }
+    return Array.isArray(a) && a.length === 2 && a[0] === b[0] && a[1] === b[1];
+}
+
+function areDecomposedTransformsEqual(
+    raw: unknown,
+    normalized: ReturnType<typeof toRestingComponentTransform>
+): boolean {
+    if (!isPlainObject(raw)) {
+        return false;
+    }
+    const keys = Object.keys(raw);
+    if (keys.length !== 5) {
+        return false;
+    }
+    return (
+        areTuple2Equal(raw.translation, normalized.translation) &&
+        areTuple2Equal(raw.scale, normalized.scale) &&
+        areTuple2Equal(raw.skew, normalized.skew) &&
+        raw.rotation === normalized.rotation &&
+        raw.order === normalized.order
+    );
+}
+
 export function normalizeValueForYDocWrite(value: unknown): unknown {
     if (!isPlainObject(value)) {
         return value;
@@ -234,14 +264,16 @@ export function normalizeValueForYDocWrite(value: unknown): unknown {
         const normalizedTransform = toRestingComponentTransform(
             record.transform
         );
-        const { tcenter: _tcenter, ...recordWithoutTcenter } = record;
+        const hasTcenter = 'tcenter' in record;
         if (
-            !isPlainObject(record.transform) ||
-            JSON.stringify(record.transform) !==
-                JSON.stringify(normalizedTransform) ||
-            'tcenter' in record ||
+            !areDecomposedTransformsEqual(
+                record.transform,
+                normalizedTransform
+            ) ||
+            hasTcenter ||
             record !== (value as Record<string, unknown>)
         ) {
+            const { tcenter: _tcenter, ...recordWithoutTcenter } = record;
             return {
                 ...recordWithoutTcenter,
                 transform: normalizedTransform

@@ -602,7 +602,19 @@ export class CloudDurableWal {
             const records = await new Promise<CloudWalRecord[]>(
                 (resolve, reject) => {
                     const tx = db.transaction(STORE, 'readonly');
-                    const request = tx.objectStore(STORE).getAll();
+                    const store = tx.objectStore(STORE);
+                    const range =
+                        typeof IDBKeyRange !== 'undefined' &&
+                        typeof IDBKeyRange.bound === 'function'
+                            ? IDBKeyRange.bound(
+                                  `${assetId}:`,
+                                  `${assetId}:\uffff`
+                              )
+                            : undefined;
+                    const request =
+                        range !== undefined
+                            ? store.getAll(range)
+                            : store.getAll();
                     request.onerror = () => reject(request.error);
                     request.onsuccess = () => {
                         const loaded: CloudWalRecord[] = [];

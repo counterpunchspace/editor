@@ -282,6 +282,7 @@ pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
             for name in &to_invalidate {
                 c.results.remove(name);
             }
+            c.order.retain(|name| !to_invalidate.contains(name));
         }
     }
 
@@ -292,6 +293,7 @@ pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
             for name in &to_invalidate {
                 c.records.remove(name);
             }
+            c.order.retain(|name| !to_invalidate.contains(name));
         }
     }
 
@@ -302,6 +304,7 @@ pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
             for name in &to_invalidate {
                 c.layers.remove(name);
             }
+            c.order.retain(|name| !to_invalidate.contains(name));
         }
     }
 }
@@ -1035,6 +1038,7 @@ fn component_fill_kind(component: &babelfont::Component, inherited_fill: u8) -> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_overview_binary_shapes(
     font: &babelfont::Font,
     layer: &Layer,
@@ -1042,6 +1046,7 @@ fn collect_overview_binary_shapes(
     layer_cache: &RefCell<HashMap<String, Layer>>,
     affine: Affine,
     fill_kind: u8,
+    visited: &mut HashSet<String>,
     depth: u8,
     builder: &mut OverviewGlyphBuilder,
 ) -> usize {
@@ -1068,6 +1073,9 @@ fn collect_overview_binary_shapes(
             Shape::Component(component) => {
                 builder.has_components = true;
                 let ref_key = component.reference.to_string();
+                if !visited.insert(ref_key.clone()) {
+                    continue;
+                }
                 let ref_layer = {
                     let cache = layer_cache.borrow();
                     if let Some(cached) = cache.get(&ref_key) {
@@ -1086,6 +1094,7 @@ fn collect_overview_binary_shapes(
                     }
                 };
                 let Some(ref_layer) = ref_layer else {
+                    visited.remove(&ref_key);
                     builder.has_empty_component = true;
                     continue;
                 };
@@ -1098,9 +1107,11 @@ fn collect_overview_binary_shapes(
                     layer_cache,
                     child_affine,
                     child_fill,
+                    visited,
                     depth + 1,
                     builder,
                 );
+                visited.remove(&ref_key);
                 if child_count == 0 {
                     builder.has_empty_component = true;
                 } else {
@@ -1225,6 +1236,8 @@ where
             };
 
             let mut builder = OverviewGlyphBuilder::new();
+            let mut visited = HashSet::new();
+            visited.insert(glyph_name.clone());
             collect_overview_binary_shapes(
                 font,
                 &layer,
@@ -1232,6 +1245,7 @@ where
                 layer_cache,
                 Affine::IDENTITY,
                 OVERVIEW_FILL_PATH,
+                &mut visited,
                 0,
                 &mut builder,
             );
@@ -1554,6 +1568,117 @@ mod tests {
         .unwrap();
         assert_eq!(loads, 1);
         assert_eq!(first, second);
+
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m17_clear_outline_cache_for_glyph_prunes_lru_order_queues() {
+        clear_outline_cache();
+
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "m0", DesignLocation::new());
+        master.id = "m0".to_string();
+        font.masters.push(master);
+
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = babelfont::Layer::new(500.0);
+        layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph);
+
+        let names = vec!["A".to_string()];
+        let _ = get_glyphs_outlines(&font, &names, "{}", true).unwrap();
+        let _ = get_glyphs_overview_binary(&font, &names, "{}").unwrap();
+
+        clear_outline_cache_for_glyph("A");
+
+        {
+            let guard = OUTLINE_CACHE.lock().unwrap();
+            let cache = guard.as_ref().unwrap();
+            assert!(!cache.results.contains_key("A"));
+            assert!(!cache.order.iter().any(|n| n == "A"));
+        }
+        {
+            let guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
+            let cache = guard.as_ref().unwrap();
+            assert!(!cache.records.contains_key("A"));
+            assert!(!cache.order.iter().any(|n| n == "A"));
+        }
+        {
+            let guard = LAYER_CACHE.lock().unwrap();
+            let cache = guard.as_ref().unwrap();
+            assert!(!cache.layers.contains_key("A"));
+            assert!(!cache.order.iter().any(|n| n == "A"));
+        }
+
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m17_overview_binary_stops_cyclic_components_in_linear_time() {
+        clear_outline_cache();
+
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "m0", DesignLocation::new());
+        master.id = "m0".to_string();
+        font.masters.push(master);
+
+        let make_cyclic = |name: &str, ref1: &str, ref2: &str| {
+            let mut g = babelfont::Glyph::new(name);
+            let mut l = babelfont::Layer::new(500.0);
+            l.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+            let mut p = babelfont::Path::default();
+            p.closed = true;
+            p.nodes = vec![
+                Node {
+                    x: 0.0,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    id: None,
+                    format_specific: Default::default(),
+                },
+                Node {
+                    x: 100.0,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    id: None,
+                    format_specific: Default::default(),
+                },
+                Node {
+                    x: 100.0,
+                    y: 100.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    id: None,
+                    format_specific: Default::default(),
+                },
+            ];
+            l.shapes.push(Shape::Path(p));
+            l.shapes.push(Shape::Component(babelfont::Component {
+                reference: ref1.into(),
+                ..Default::default()
+            }));
+            l.shapes.push(Shape::Component(babelfont::Component {
+                reference: ref2.into(),
+                ..Default::default()
+            }));
+            g.layers.push(l);
+            g
+        };
+
+        // Two mutual component refs each: without a visited set this would recurse 2^16 times.
+        font.glyphs.push(make_cyclic("A", "B", "B"));
+        font.glyphs.push(make_cyclic("B", "A", "A"));
+
+        let packet = get_glyphs_overview_binary(&font, &["A".to_string()], "{}").unwrap();
+        assert!(
+            packet.len() < 4096,
+            "cyclic components must terminate immediately via visited set, got {} bytes",
+            packet.len()
+        );
 
         clear_outline_cache();
     }

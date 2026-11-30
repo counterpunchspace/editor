@@ -130,6 +130,8 @@ import fontManager from './font-manager';
                 let needsRecompile = true;
 
                 while (
+                    isEnabled &&
+                    !isStartupBlocked &&
                     needsRecompile &&
                     fontManager.currentFont?.needsRecompile
                 ) {

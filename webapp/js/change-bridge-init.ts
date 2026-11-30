@@ -1646,6 +1646,26 @@ export function recomposeCollaboratorCascade(
         ...(fontModel.collectMetricsKeyDependentGlyphs?.(sourceGlyphNames) ??
             [])
     ]);
+    const sourceLayerIds = new Set(sources.map((s) => s.layerId));
+    const sourceStationIds = new Set<string>();
+    let hasUnscopedSource = false;
+    for (const source of sources) {
+        const sourceDrawing = fontModel
+            .findGlyph?.(source.glyphName)
+            ?.findDrawingById?.(source.layerId);
+        const masterObj = sourceDrawing?.master ?? sourceDrawing?.station;
+        const stationId =
+            typeof masterObj === 'string'
+                ? masterObj
+                : typeof masterObj?.master === 'string'
+                  ? masterObj.master
+                  : null;
+        if (stationId) {
+            sourceStationIds.add(stationId);
+        } else {
+            hasUnscopedSource = true;
+        }
+    }
     const before = new Map<string, string | null>();
     for (const glyphName of candidates) {
         if (sourceGlyphNames.has(glyphName) || !isResident(glyphName)) {
@@ -1654,12 +1674,26 @@ export function recomposeCollaboratorCascade(
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
             const drawingId = (drawing as { id?: string })?.id;
-            if (drawingId) {
-                before.set(
-                    cascadeTargetKey({ glyphName, layerId: drawingId }),
-                    fingerprint(glyphName, drawingId)
-                );
+            if (!drawingId) {
+                continue;
             }
+            if (!hasUnscopedSource && !sourceLayerIds.has(drawingId)) {
+                const masterObj =
+                    (drawing as any).master ?? (drawing as any).station;
+                const stationId =
+                    typeof masterObj === 'string'
+                        ? masterObj
+                        : typeof masterObj?.master === 'string'
+                          ? masterObj.master
+                          : null;
+                if (stationId && !sourceStationIds.has(stationId)) {
+                    continue;
+                }
+            }
+            before.set(
+                cascadeTargetKey({ glyphName, layerId: drawingId }),
+                fingerprint(glyphName, drawingId)
+            );
         }
     }
 
@@ -3063,6 +3097,7 @@ export async function handleCommittedChangeRefresh(
 
     // The overview and filters follow the change even when the canvas
     // refresh or the compile fails; a tile otherwise keeps the old outline.
+    let compileCompleted = false;
     try {
         const localUndoRedoVisualSync =
             origin === 'local'
@@ -3178,7 +3213,11 @@ export async function handleCommittedChangeRefresh(
             return;
         }
         await requestCompile(changeSource, editType);
+        compileCompleted = true;
     } finally {
+        if (appliedIdleViewLock && !compileCompleted) {
+            window.glyphCanvas?.clearIdleViewLock?.();
+        }
         await refreshPostCommitUi();
     }
 }

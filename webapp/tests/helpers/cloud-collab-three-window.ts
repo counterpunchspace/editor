@@ -259,13 +259,17 @@ export async function waitForRoomTokenStatus(
     status: number,
     timeoutMs = 15000
 ): Promise<{ status: number; role: string | null; error: string | null }> {
-    const deadline = Date.now() + timeoutMs;
     let last = await postRoomToken(page, assetId);
-    while (last.status !== status && Date.now() < deadline) {
+    if (last.status !== status) {
         await expect
-            .poll(async () => true, { timeout: 250 + 1000 })
-            .toBeTruthy();
-        last = await postRoomToken(page, assetId);
+            .poll(
+                async () => {
+                    last = await postRoomToken(page, assetId);
+                    return last.status;
+                },
+                { timeout: timeoutMs, intervals: [100, 250, 500] }
+            )
+            .toBe(status);
     }
     expect(last.status).toBe(status);
     return last;
@@ -346,21 +350,22 @@ export async function waitForLiveAccess(
     predicate: (snapshot: Record<string, any>) => boolean,
     timeoutMs = 15000
 ): Promise<Record<string, any>> {
-    const deadline = Date.now() + timeoutMs;
     let snapshot = await getLiveAccessSnapshot(page);
-    while (!snapshot || !predicate(snapshot)) {
-        if (Date.now() >= deadline) {
-            expect(snapshot, 'live access snapshot').toBeTruthy();
-            expect(
-                predicate(snapshot),
-                `live access snapshot: ${JSON.stringify(snapshot)}`
-            ).toBe(true);
-            return snapshot;
-        }
+    if (!snapshot || !predicate(snapshot)) {
         await expect
-            .poll(async () => true, { timeout: 150 + 1000 })
-            .toBeTruthy();
-        snapshot = await getLiveAccessSnapshot(page);
+            .poll(
+                async () => {
+                    snapshot = await getLiveAccessSnapshot(page);
+                    return !!snapshot && predicate(snapshot);
+                },
+                {
+                    timeout: timeoutMs,
+                    intervals: [100, 150, 250],
+                    message:
+                        'live access snapshot predicate did not become true'
+                }
+            )
+            .toBe(true);
     }
     return snapshot;
 }

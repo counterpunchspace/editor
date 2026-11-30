@@ -199,13 +199,18 @@ describe('Mega-Round 15 cloud-collab audit fixes (#1028)', () => {
             onReadOnlyChange: jest.fn(() => () => {})
         };
         const syncLegacy = new WindowSync(bridgeLegacy, 'test-legacy');
-        syncLegacy.broadcastDocumentCatchUp = jest.fn();
+        syncLegacy.broadcastDocumentCatchUpBatch = jest.fn();
 
         expect(syncLegacy._glyphNameForId('g-legacy-1')).toBe('LegacyA');
         getFontJsonSnapshot.mockClear();
         syncLegacy._relayResidentGlyphs(['LegacyA', 'LegacyB']);
         expect(getFontJsonSnapshot).toHaveBeenCalledTimes(1);
-        expect(syncLegacy.broadcastDocumentCatchUp).toHaveBeenCalledTimes(2);
+        expect(syncLegacy.broadcastDocumentCatchUpBatch).toHaveBeenCalledTimes(
+            1
+        );
+        expect(
+            syncLegacy.broadcastDocumentCatchUpBatch.mock.calls[0][0]
+        ).toHaveLength(2);
         syncLegacy.destroy();
     });
 

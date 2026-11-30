@@ -498,15 +498,12 @@ fn bake_automatic_sidebearing_offsets_in_font(
                 continue;
             }
             if has_skips {
-                let Some(layer_id) = layer.id.as_deref() else {
-                    continue;
-                };
-                let target = LayerTarget {
-                    glyph_name: glyph.name.to_string(),
-                    layer_id: layer_id.to_string(),
-                };
-                if skip_layers.contains(&target) {
-                    continue;
+                if let Some(layer_id) = layer.id.as_deref() {
+                    if skip_layers.iter().any(|target| {
+                        target.glyph_name == glyph.name.as_str() && target.layer_id == layer_id
+                    }) {
+                        continue;
+                    }
                 }
             }
             let left_key = glyph_left_key.get_or_insert_with(|| {
@@ -2224,9 +2221,15 @@ fn layout_closure_cache_key(font_revision: &str, subset_key: &str) -> String {
 fn prune_layout_closure_cache_for_subset(
     cache: &mut HashMap<String, Vec<String>>,
     subset_key: &str,
+    pinned_keys: &[Option<&str>],
 ) {
     let suffix = format!("::{}", subset_key);
-    cache.retain(|cache_key, _| !cache_key.ends_with(&suffix));
+    cache.retain(|cache_key, _| {
+        !cache_key.ends_with(&suffix)
+            || pinned_keys
+                .iter()
+                .any(|pinned| *pinned == Some(cache_key.as_str()))
+    });
 }
 
 /// Rebuild babelfont::Font from CANONICAL_JSON_CACHE if the epoch has advanced
@@ -2322,32 +2325,53 @@ fn build_subset_font_from_closure_subset(
     Ok(subset_font)
 }
 
+/// Collect `roots` and all transitively referenced component glyphs present in
+/// `glyphs` in O(|glyphs| + |closure|) using an up-front name index.
+fn collect_component_closure<'a, S: AsRef<str>>(
+    glyphs: &'a babelfont::GlyphList,
+    roots: &[S],
+    include_background: bool,
+) -> HashSet<&'a str> {
+    let glyph_index: HashMap<&'a str, &'a babelfont::Glyph> =
+        glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
+    let mut needed: HashSet<&'a str> = HashSet::with_capacity(roots.len());
+    let mut pending: Vec<&'a babelfont::Glyph> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if let Some(&glyph) = glyph_index.get(root.as_ref()) {
+            if needed.insert(glyph.name.as_str()) {
+                pending.push(glyph);
+            }
+        }
+    }
+    while let Some(glyph) = pending.pop() {
+        for layer in &glyph.layers {
+            if !include_background && layer.is_background {
+                continue;
+            }
+            for shape in &layer.shapes {
+                if let babelfont::Shape::Component(component) = shape {
+                    if let Some(&target) = glyph_index.get(component.reference.as_str()) {
+                        if needed.insert(target.name.as_str()) {
+                            pending.push(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    needed
+}
+
 /// The cached font as `RetainGlyphs` needs it to keep `closure_subset`:
 /// the kept glyphs and every glyph their components reach in full (they are
 /// decomposed from), every other glyph by name only. Those are dropped, and
 /// feature subsetting reads only their names, so copying them is wasted work.
 fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsValue> {
     cached_font_with_glyphs(|glyphs| {
-        let mut needed: HashSet<String> = HashSet::new();
-        let mut pending: Vec<String> = closure_subset.to_vec();
-        while let Some(name) = pending.pop() {
-            if needed.contains(&name) {
-                continue;
-            }
-            if let Some(glyph) = glyphs.get(&name) {
-                for layer in &glyph.layers {
-                    for shape in &layer.shapes {
-                        if let babelfont::Shape::Component(component) = shape {
-                            pending.push(component.reference.to_string());
-                        }
-                    }
-                }
-            }
-            needed.insert(name);
-        }
+        let needed = collect_component_closure(glyphs, closure_subset, true);
         babelfont::GlyphList(
             glyphs
-                .iter_mut()
+                .iter()
                 .map(|glyph| {
                     if needed.contains(glyph.name.as_str()) {
                         glyph.clone()
@@ -2666,23 +2690,7 @@ fn clone_master_without_kerning(m: &babelfont::Master) -> babelfont::Master {
 /// wasted work.
 fn generation_font_for_glyphs<S: AsRef<str>>(roots: &[S]) -> Result<babelfont::Font, JsValue> {
     let cached = get_or_rebuild_font_cache()?;
-    let mut wanted: HashSet<String> = HashSet::new();
-    let mut pending: Vec<String> = roots.iter().map(|name| name.as_ref().to_string()).collect();
-    while let Some(name) = pending.pop() {
-        if wanted.contains(&name) {
-            continue;
-        }
-        if let Some(glyph) = cached.glyphs.get(&name) {
-            for layer in glyph.layers.iter().filter(|layer| !layer.is_background) {
-                for shape in &layer.shapes {
-                    if let babelfont::Shape::Component(component) = shape {
-                        pending.push(component.reference.to_string());
-                    }
-                }
-            }
-        }
-        wanted.insert(name);
-    }
+    let wanted = collect_component_closure(&cached.glyphs, roots, false);
     let mut copy = babelfont::Font::new();
     copy.upm = cached.upm;
     copy.version = cached.version;
@@ -4630,16 +4638,23 @@ fn compute_layout_closure_cached_internal(
     drop(_normalize_span);
 
     let _store_span = PerfSpan::start("layout_closure_cached.store");
+    // CW-05: snapshot pinned keys before locking LAYOUT_CLOSURE_CACHE so no
+    // cache mutex is ever acquired while holding LAYOUT_CLOSURE_CACHE.
+    let pinned_main = LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
+    let pinned_debug = LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
+    let pinned_preview = LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY
+        .lock()
+        .unwrap()
+        .clone();
+    let pinned_refs = [
+        pinned_main.as_deref(),
+        pinned_debug.as_deref(),
+        pinned_preview.as_deref(),
+    ];
     let mut closure_cache = LAYOUT_CLOSURE_CACHE.lock().unwrap();
-    prune_layout_closure_cache_for_subset(&mut closure_cache, &subset_key);
+    prune_layout_closure_cache_for_subset(&mut closure_cache, &subset_key, &pinned_refs);
     closure_cache.insert(cache_key.clone(), result.clone());
     if closure_cache.len() > MAX_LAYOUT_CLOSURE_CACHE_ENTRIES {
-        let pinned_main = LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-        let pinned_debug = LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-        let pinned_preview = LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY
-            .lock()
-            .unwrap()
-            .clone();
         let excess = closure_cache.len() - MAX_LAYOUT_CLOSURE_CACHE_ENTRIES;
         let to_evict: Vec<String> = closure_cache
             .keys()
@@ -7931,55 +7946,72 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             } else {
                 let _partial_span = PerfSpan::start("apply_yjs_update.partial_update");
                 {
-                    let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
-                    let had_canonical_json = canonical_lock.is_some();
+                    // CW-05: probe cache presence sequentially so CANONICAL_JSON_CACHE
+                    // is never held while locking FONT_CACHE, CANONICAL_GLYPH_INDEX_CACHE,
+                    // or clear_derived_font_caches().
+                    let had_canonical_json = CANONICAL_JSON_CACHE.lock().unwrap().is_some();
                     let has_native_font = FONT_CACHE.lock().unwrap().is_some();
                     if had_canonical_json || has_native_font {
-                        if let Some(ref mut canonical) = *canonical_lock {
-                            let mut canonical_index_lock =
-                                CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
-                            let glyph_index = canonical_index_lock
-                                .get_or_insert_with(|| build_glyph_index(canonical));
+                        if had_canonical_json {
+                            let mut taken_index =
+                                CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap().take();
+                            let patch_result: Result<(), JsValue> = {
+                                let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
+                                if let Some(ref mut canonical) = *canonical_lock {
+                                    let glyph_index = taken_index
+                                        .get_or_insert_with(|| build_glyph_index(canonical));
 
-                            if refresh_masters {
-                                replace_top_level_json_entry(
-                                    canonical,
-                                    "masters",
-                                    masters_json.clone(),
-                                );
-                            }
+                                    if refresh_masters {
+                                        replace_top_level_json_entry(
+                                            canonical,
+                                            "masters",
+                                            masters_json.clone(),
+                                        );
+                                    }
 
-                            if refresh_axes {
-                                replace_top_level_json_entry(canonical, "axes", axes_json.clone());
-                            }
+                                    if refresh_axes {
+                                        replace_top_level_json_entry(
+                                            canonical,
+                                            "axes",
+                                            axes_json.clone(),
+                                        );
+                                    }
 
-                            for (target, layer_json) in &changed_layer_snapshots {
-                                replace_layer_json_entry(
-                                    canonical,
-                                    glyph_index,
-                                    &target.glyph_name,
-                                    &target.layer_id,
-                                    layer_json.clone(),
-                                )
-                                .map_err(|error| {
-                                    JsValue::from_str(&format!("apply_yjs_update: {}", error))
-                                })?;
-                            }
+                                    let mut result = Ok(());
+                                    for (target, layer_json) in &changed_layer_snapshots {
+                                        if let Err(error) = replace_layer_json_entry(
+                                            canonical,
+                                            glyph_index,
+                                            &target.glyph_name,
+                                            &target.layer_id,
+                                            layer_json.clone(),
+                                        ) {
+                                            result = Err(JsValue::from_str(&format!(
+                                                "apply_yjs_update: {}",
+                                                error
+                                            )));
+                                            break;
+                                        }
+                                    }
 
-                            for (glyph_name, glyph_json) in &changed_glyph_snapshots {
-                                replace_glyph_json_entry(
-                                    canonical,
-                                    glyph_index,
-                                    glyph_name,
-                                    glyph_json.clone(),
-                                );
-                            }
+                                    if result.is_ok() {
+                                        for (glyph_name, glyph_json) in &changed_glyph_snapshots {
+                                            replace_glyph_json_entry(
+                                                canonical,
+                                                glyph_index,
+                                                glyph_name,
+                                                glyph_json.clone(),
+                                            );
+                                        }
+                                    }
+                                    result
+                                } else {
+                                    Ok(())
+                                }
+                            };
+                            *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = taken_index;
+                            patch_result?;
                         }
-
-                        // Feature refresh re-locks the canonical cache. The renamed
-                        // glyph must be visible there first, but this guard cannot span
-                        // feature parsing because parking_lot mutexes are not reentrant.
-                        drop(canonical_lock);
 
                         let mut subset_cache_refresh: Option<(String, u64, Vec<String>)> = None;
                         // Component-graph (and other closure-affecting) changes must not
@@ -8254,7 +8286,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         // from `font-core`; invalidate caches so the next
                         // `get_or_rebuild_font_cache()` streams the full sharded font
                         // via `stream_native_font_from_ydoc_set()`.
-                        *canonical_lock = None;
+                        *CANONICAL_JSON_CACHE.lock().unwrap() = None;
                         *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
                         *FONT_CACHE.lock().unwrap() = None;
                         clear_derived_font_caches();
@@ -8266,9 +8298,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         // No canonical cache yet — fall back to full rebuild
                         let json_value = ydoc_to_babelfont_json_with_txn(&txn)
                             .map_err(|error| JsValue::from_str(&error))?;
-                        *canonical_lock = Some(json_value.clone());
-                        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() =
-                            Some(build_glyph_index(&json_value));
+                        let glyph_index = build_glyph_index(&json_value);
+                        *CANONICAL_JSON_CACHE.lock().unwrap() = Some(json_value);
+                        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = Some(glyph_index);
                         *FONT_CACHE.lock().unwrap() = None;
                         clear_derived_font_caches();
                         FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -15927,7 +15959,7 @@ mod tests {
             ),
         ]);
 
-        prune_layout_closure_cache_for_subset(&mut cache, "alef\u{1f}beh");
+        prune_layout_closure_cache_for_subset(&mut cache, "alef\u{1f}beh", &[]);
 
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key(&layout_closure_cache_key("1", "teh")));
@@ -21061,5 +21093,125 @@ mod tests {
         );
 
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn m17_bake_automatic_sidebearing_offsets_bakes_idless_layers_even_with_skip_layers() {
+        let make_font = || {
+            let mut font = babelfont::Font::new();
+            let mut glyph = babelfont::Glyph::new("Aacute");
+            glyph.format_specific.insert(
+                GLYPHS_GLYPH_METRIC_LEFT_KEY.to_string(),
+                serde_json::json!("=+25"),
+            );
+            let mut layer = babelfont::Layer::new(600.0);
+            layer.id = None;
+            let mut comp = babelfont::Component {
+                reference: "A".into(),
+                ..Default::default()
+            };
+            comp.format_specific.insert(
+                GLYPHS_COMPONENT_ALIGNMENT_KEY.to_string(),
+                serde_json::json!(1),
+            );
+            layer.shapes.push(babelfont::Shape::Component(comp));
+            glyph.layers.push(layer);
+            font.glyphs.push(glyph);
+            font
+        };
+
+        let mut full_font = make_font();
+        bake_automatic_sidebearing_offsets_in_font(&mut full_font, &HashSet::new());
+
+        let mut overlay_font = make_font();
+        let mut skips = HashSet::new();
+        skips.insert(LayerTarget {
+            glyph_name: "Other".to_string(),
+            layer_id: "m0".to_string(),
+        });
+        bake_automatic_sidebearing_offsets_in_font(&mut overlay_font, &skips);
+
+        let full_tx = match &full_font.glyphs.get("Aacute").unwrap().layers[0].shapes[0] {
+            babelfont::Shape::Component(c) => c.transform.translation.0,
+            _ => panic!("expected component"),
+        };
+        let overlay_tx = match &overlay_font.glyphs.get("Aacute").unwrap().layers[0].shapes[0] {
+            babelfont::Shape::Component(c) => c.transform.translation.0,
+            _ => panic!("expected component"),
+        };
+        assert_eq!(full_tx, 25.0);
+        assert_eq!(
+            overlay_tx, full_tx,
+            "id-less automatic layer must bake identically when skip_layers is non-empty"
+        );
+    }
+
+    #[test]
+    fn m17_prune_layout_closure_cache_preserves_pinned_lane_keys() {
+        let mut cache = HashMap::new();
+        let main_key = "1:a\u{1f}b::a\u{1f}b".to_string();
+        let stale_key = "0:a\u{1f}b::a\u{1f}b".to_string();
+        let other_key = "1:c::c".to_string();
+        cache.insert(main_key.clone(), vec!["a".to_string(), "b".to_string()]);
+        cache.insert(stale_key.clone(), vec!["a".to_string()]);
+        cache.insert(other_key.clone(), vec!["c".to_string()]);
+
+        let pinned = [Some(main_key.as_str()), None, None];
+        prune_layout_closure_cache_for_subset(&mut cache, "a\u{1f}b", &pinned);
+
+        assert!(
+            cache.contains_key(&main_key),
+            "pinned main/preview/debug key must survive prune for the same subset"
+        );
+        assert!(
+            !cache.contains_key(&stale_key),
+            "unpinned stale revision for the same subset should still be pruned"
+        );
+        assert!(cache.contains_key(&other_key));
+    }
+
+    #[test]
+    fn m17_collect_component_closure_resolves_transitive_components_and_respects_background_flag() {
+        let mut g_a = babelfont::Glyph::new("A");
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: "B".into(),
+                ..Default::default()
+            }));
+        let mut bg_a = babelfont::Layer::new(500.0);
+        bg_a.is_background = true;
+        bg_a.shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: "BG".into(),
+                ..Default::default()
+            }));
+        g_a.layers.push(l_a);
+        g_a.layers.push(bg_a);
+
+        let mut g_b = babelfont::Glyph::new("B");
+        let mut l_b = babelfont::Layer::new(500.0);
+        l_b.shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: "C".into(),
+                ..Default::default()
+            }));
+        g_b.layers.push(l_b);
+
+        let g_c = babelfont::Glyph::new("C");
+        let g_bg = babelfont::Glyph::new("BG");
+        let g_unused = babelfont::Glyph::new("Unused");
+        let list = babelfont::GlyphList(vec![g_a, g_b, g_c, g_bg, g_unused]);
+
+        let fg_only = collect_component_closure(&list, &["A", "Missing"], false);
+        assert!(fg_only.contains("A"));
+        assert!(fg_only.contains("B"));
+        assert!(fg_only.contains("C"));
+        assert!(!fg_only.contains("BG"));
+        assert!(!fg_only.contains("Unused"));
+
+        let with_bg = collect_component_closure(&list, &["A"], true);
+        assert!(with_bg.contains("BG"));
+        assert!(!with_bg.contains("Unused"));
     }
 }

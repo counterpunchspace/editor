@@ -428,6 +428,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _wal: CloudDurableWal;
     private _pendingInboundUpdates: CloudLiveUpdateMessage[] = [];
     private _inboundFlushScheduled = false;
+    private _bootstrappedRoomState = false;
     private _initialServerStateApplied = false;
     private _initialSyncDurable = false;
     private _canSkipBootstrapOnReconnect = false;
@@ -686,6 +687,11 @@ export class CloudAdapter implements FileSystemAdapter {
         );
     }
 
+    /** True once `_connectWithCredentials` ran HTTP `/state` bootstrap (or confirmed 404). */
+    didBootstrapRoomState(): boolean {
+        return this._bootstrappedRoomState;
+    }
+
     clearVisibleRebaselineNeeded(): void {
         this._needsVisibleRebaseline = false;
     }
@@ -819,6 +825,7 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
         this._hasSynced = false;
+        this._bootstrappedRoomState = false;
         this._initialServerStateApplied = false;
         this._initialSyncDurable = false;
         this._canSkipBootstrapOnReconnect = false;
@@ -884,6 +891,7 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
         this._hasSynced = false;
+        this._bootstrappedRoomState = false;
         this._initialServerStateApplied = false;
         this._initialSyncDurable = false;
         this._canSkipBootstrapOnReconnect = false;
@@ -925,8 +933,10 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._checkpointLogId = null;
                 this._appliedLogId = null;
             }
+            this._bootstrappedRoomState = true;
         } else if (options?.bootstrapMode !== 'skip') {
             await this._bootstrapFromR2(token, roomUrl);
+            this._bootstrappedRoomState = true;
         }
         if (this._destroyed || generation !== this._connectGeneration) {
             return;
@@ -1181,6 +1191,7 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private _resetBootstrapStateForReconnect(): void {
         this._hasSynced = false;
+        this._bootstrappedRoomState = false;
         this._initialServerStateApplied = false;
         this._initialSyncDurable = false;
         this._lastInboundMessageAt = 0;
@@ -4113,19 +4124,31 @@ export class CloudAdapter implements FileSystemAdapter {
     private _reconcileDurableCollaborationMessageHistory(
         collaborationMessageHistory: CollaborationMessageEnvelope[]
     ): void {
+        if (!collaborationMessageHistory.length) {
+            return;
+        }
+        const walTransactionIds = this._wal.transactionIdsFor(this._documentId);
         if (
-            !collaborationMessageHistory.length ||
-            !this._pendingDurabilityMessages.length
+            !this._pendingDurabilityMessages.length &&
+            !walTransactionIds.size
         ) {
             return;
         }
 
-        const durableTransactions = new Set(
-            collaborationMessageHistory.map((message) =>
-                collaborationMessageKey(message)
-            )
-        );
-        this._dropDurableTransactions(Array.from(durableTransactions));
+        const localPendingKeys = new Set<string>(walTransactionIds);
+        for (const message of this._pendingDurabilityMessages) {
+            localPendingKeys.add(collaborationMessageKey(message));
+        }
+        const matchedTransactions = new Set<string>();
+        for (const message of collaborationMessageHistory) {
+            const key = collaborationMessageKey(message);
+            if (localPendingKeys.has(key)) {
+                matchedTransactions.add(key);
+            }
+        }
+        if (matchedTransactions.size) {
+            this._dropDurableTransactions(Array.from(matchedTransactions));
+        }
     }
 
     /**

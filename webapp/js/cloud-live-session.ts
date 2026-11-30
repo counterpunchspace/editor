@@ -429,7 +429,7 @@ export class CloudLiveSession {
         string,
         ReturnType<typeof setTimeout>
     >();
-    /** HTTP catch-up of layout rooms that joined after the session was live. */
+    /** HTTP catch-up fallback for joined layout rooms whose adapter did not bootstrap `/state`. */
     private _layoutJoinCatchUp: Promise<void> = Promise.resolve();
 
     constructor(options: CloudLiveSessionOptions) {
@@ -820,9 +820,8 @@ export class CloudLiveSession {
     }
 
     /**
-     * Wait for pending room membership changes and the HTTP catch-up of rooms
-     * that joined late, then list the rooms this window wants live but has no
-     * synced socket for.
+     * Wait for pending room membership changes, then list the rooms this window
+     * wants live but has no synced socket for.
      */
     async settleLiveDocuments(): Promise<string[]> {
         await this._syncLiveChain;
@@ -1670,14 +1669,15 @@ export class CloudLiveSession {
         this._options.onSocketsReady?.();
         if (infrastructureAlreadyLive) {
             this._clearNonCoreRebaselineFlags();
-            // A layout room joined mid-session (a peer upgraded the font)
-            // loaded its checkpoint before its socket opened; its state over
-            // HTTP brings the rest of what the room holds.
-            const connectedJoinedLayoutRooms = joinedLayoutRooms.filter((id) =>
-                this._adapters.has(id)
-            );
-            if (connectedJoinedLayoutRooms.length) {
-                this._catchUpJoinedLayoutRooms(connectedJoinedLayoutRooms);
+            // `_connectDocument(..., { loadRoomState: true })` already fetched
+            // `/state` via `bootstrapMode: 'if-present'`. Only fall back to
+            // HTTP catch-up when an adapter did not bootstrap its room state.
+            const unbootstrappedLayoutRooms = joinedLayoutRooms.filter((id) => {
+                const adapter = this._adapters.get(id);
+                return !!adapter && adapter.didBootstrapRoomState?.() !== true;
+            });
+            if (unbootstrappedLayoutRooms.length) {
+                this._catchUpJoinedLayoutRooms(unbootstrappedLayoutRooms);
             }
             return;
         }
@@ -2470,9 +2470,11 @@ export class CloudLiveSession {
             void this._connectDocument(documentId, {
                 loadRoomState: isLayoutDocumentId(documentId)
             }).then(() => {
+                const adapter = this._adapters.get(documentId);
                 if (
                     isLayoutDocumentId(documentId) &&
-                    this._adapters.has(documentId)
+                    adapter &&
+                    adapter.didBootstrapRoomState?.() !== true
                 ) {
                     this._catchUpJoinedLayoutRooms([documentId]);
                 }
@@ -2666,7 +2668,14 @@ export class CloudLiveSession {
                 `CloudLiveSession: failed to connect room ${documentId}:`,
                 error
             );
-            if (
+            if (isTerminalDocumentError(error)) {
+                if (!this._disconnected) {
+                    const detail =
+                        error instanceof Error ? error.message : String(error);
+                    this._erroredDocuments.set(documentId, detail);
+                    this._options.onConnectionStatus?.('error', detail);
+                }
+            } else if (
                 retries &&
                 !isForbiddenCloudCredentialError(error) &&
                 this._desiredDocumentIds.has(documentId)
@@ -3315,15 +3324,6 @@ export class CloudLiveSession {
         );
     }
 
-    /**
-     * Load whole rooms from their state (checkpoint folded with the live
-     * tail). A room seeded over HTTP has its checkpoint at log id 0, so a
-     * live catch-up from 0 would bring only the tail.
-     */
-    /**
-     * A layout room joined after the session was live syncs its socket from
-     * font-core's checkpoint position; load its state over HTTP.
-     */
     private _catchUpJoinedLayoutRooms(documentIds: string[]): void {
         const run = this._catchUpDocumentsOverHttp(documentIds).catch(
             (error) => {

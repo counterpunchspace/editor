@@ -112,7 +112,7 @@ import {
     parseMetricsKey,
     readChangeLogTail,
     readCompiledOutlines,
-    readCompositionMismatches,
+    readCompositesAndCompileReady,
     loadCatalogGlyphs,
     readFuzzConvergeState,
     readFuzzSnapshot,
@@ -1117,29 +1117,27 @@ test.describe('cloud collaboration fuzz', () => {
                     windows.map(async (window, index) => {
                         let compMs = 0;
                         let waitCMs = 0;
-                        const [compositeMismatches] = await Promise.all([
-                            (async () => {
-                                const tComp = performance.now();
-                                const mismatches = await withinTime(
-                                    readCompositionMismatches(window.page),
-                                    60000,
-                                    `${window.name}: checking composites`
-                                );
-                                compMs = performance.now() - tComp;
-                                return mismatches;
-                            })(),
-                            (async () => {
-                                const tWaitC = performance.now();
-                                await withinTime(
-                                    waitForEditingCompile(window.page, {
-                                        settleMs: 0
-                                    }),
-                                    180000,
-                                    `${window.name}: its editing compile`
-                                );
-                                waitCMs = performance.now() - tWaitC;
-                            })()
-                        ]);
+                        const tComp = performance.now();
+                        const {
+                            mismatches: compositeMismatches,
+                            compileReady
+                        } = await withinTime(
+                            readCompositesAndCompileReady(window.page),
+                            60000,
+                            `${window.name}: checking composites`
+                        );
+                        compMs = performance.now() - tComp;
+                        if (!compileReady) {
+                            const tWaitC = performance.now();
+                            await withinTime(
+                                waitForEditingCompile(window.page, {
+                                    settleMs: 0
+                                }),
+                                180000,
+                                `${window.name}: its editing compile`
+                            );
+                            waitCMs = performance.now() - tWaitC;
+                        }
                         if (compositeMismatches.length) {
                             // Stale in the model only, or in this window's
                             // documents too (a missed update)?
@@ -1194,13 +1192,39 @@ test.describe('cloud collaboration fuzz', () => {
                                     .poll(
                                         async () => {
                                             outlinePolls++;
-                                            compiled = await withinTime(
+                                            // Keep seedHash (~1ms) so we reuse
+                                            // `compiled.fresh` while M's model
+                                            // stays unchanged, and re-run full
+                                            // fresh compile if M's seed moved.
+                                            const polled = await withinTime(
                                                 readCompiledOutlines(
-                                                    window.page
+                                                    window.page,
+                                                    { skipFreshCompile: true }
                                                 ),
                                                 180000,
-                                                `${window.name}: compiling its font fresh`
+                                                `${window.name}: reading its editing font & seed hash`
                                             );
+                                            if (
+                                                !compiled.error &&
+                                                compiled.fresh &&
+                                                compiled.seedHash &&
+                                                polled.seedHash ===
+                                                    compiled.seedHash
+                                            ) {
+                                                compiled = {
+                                                    ...compiled,
+                                                    editing: polled.editing,
+                                                    error: polled.error
+                                                };
+                                            } else {
+                                                compiled = await withinTime(
+                                                    readCompiledOutlines(
+                                                        window.page
+                                                    ),
+                                                    180000,
+                                                    `${window.name}: compiling its font fresh`
+                                                );
+                                            }
                                             return outlinesMatch(compiled);
                                         },
                                         {

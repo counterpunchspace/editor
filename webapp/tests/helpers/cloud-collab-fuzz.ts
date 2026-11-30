@@ -962,37 +962,58 @@ export async function readFuzzConvergeState(
                 kerning[stationId] = sortedPairs(kerning[stationId]);
                 kerningRtl[stationId] = sortedPairs(kerningRtl[stationId]);
             }
-            const plain = (value: unknown) =>
-                value === undefined ? null : JSON.parse(JSON.stringify(value));
+            const plainDefined = (value: unknown): unknown => {
+                if (value === undefined || value === null) {
+                    return null;
+                }
+                if (typeof value !== 'object') {
+                    return value;
+                }
+                if (Array.isArray(value)) {
+                    return value.map((item) =>
+                        item === undefined ? null : plainDefined(item)
+                    );
+                }
+                const out: Record<string, unknown> = {};
+                for (const [key, item] of Object.entries(
+                    value as Record<string, unknown>
+                )) {
+                    if (item !== undefined) {
+                        out[key] = plainDefined(item);
+                    }
+                }
+                return out;
+            };
+            const fontRaw = font?.data ?? font;
             const fontData = {
-                axes: plain(
-                    (font?.axes ?? []).map((axis: any) => [
-                        axis.tag,
-                        axis.min,
-                        axis.default,
-                        axis.max
-                    ])
-                ),
-                stations: plain(
-                    (font?.stations ?? []).map((station: any) => ({
-                        id: station.id,
-                        name: station.name,
-                        location: station.location,
-                        metrics: station.metrics
-                    }))
-                ),
-                instances: plain(
-                    (font?.instances ?? []).map((instance: any) => ({
-                        id: instance.id,
-                        name: instance.name,
-                        location: instance.location
-                    }))
-                ),
-                info: plain({
-                    version: font?.version,
-                    designer: font?.names?.designer,
-                    vendor: font?.custom_ot_values?.os2_vendor_id ?? null
-                })
+                axes: (font?.axes ?? []).map((axis: any) => [
+                    axis.tag ?? null,
+                    axis.min ?? null,
+                    axis.default ?? null,
+                    axis.max ?? null
+                ]),
+                stations: (font?.stations ?? []).map((station: any) => {
+                    const raw = station.data ?? station;
+                    return {
+                        id: raw.id ?? null,
+                        name: plainDefined(raw.name),
+                        location: plainDefined(raw.location),
+                        metrics: plainDefined(raw.metrics)
+                    };
+                }),
+                instances: (font?.instances ?? []).map((instance: any) => {
+                    const raw = instance.data ?? instance;
+                    return {
+                        id: raw.id ?? null,
+                        name: plainDefined(raw.name),
+                        location: plainDefined(raw.location)
+                    };
+                }),
+                info: {
+                    version: plainDefined(fontRaw?.version),
+                    designer: plainDefined(fontRaw?.names?.designer),
+                    vendor: fontRaw?.custom_ot_values?.os2_vendor_id ?? null
+                }
             };
             const broken: string[] = (w.__collabBrokenDocuments?.() ?? []).map(
                 (entry: { documentId: string; error: string }) =>
@@ -2603,9 +2624,20 @@ export async function readCompiledOutlines(
             }
             const hashBytes = async (bytes: Uint8Array): Promise<string> => {
                 if (crypto?.subtle?.digest) {
-                    const copy = new Uint8Array(bytes.byteLength);
-                    copy.set(bytes);
-                    const digest = await crypto.subtle.digest('SHA-256', copy);
+                    const input =
+                        bytes.byteOffset === 0 &&
+                        bytes.byteLength === bytes.buffer.byteLength &&
+                        bytes.buffer instanceof ArrayBuffer
+                            ? bytes
+                            : (() => {
+                                  const copy = new Uint8Array(bytes.byteLength);
+                                  copy.set(bytes);
+                                  return copy;
+                              })();
+                    const digest = await crypto.subtle.digest(
+                        'SHA-256',
+                        input as BufferSource
+                    );
                     return Array.from(new Uint8Array(digest))
                         .map((b) => b.toString(16).padStart(2, '0'))
                         .join('');
@@ -2737,11 +2769,17 @@ export async function readCompiledOutlines(
 /**
  * Automatic composites must sit where recomposing them now would put them:
  * mismatches between stored and freshly computed placements and widths.
+ * Also reports whether the window's editing compile is already settled so
+ * callers can skip a separate `waitForEditingCompile` Playwright IPC.
  */
-export async function readCompositionMismatches(page: Page): Promise<string[]> {
+export async function readCompositesAndCompileReady(page: Page): Promise<{
+    mismatches: string[];
+    compileReady: boolean;
+}> {
     return page.evaluate(
         (names) => {
-            const font = (window as any).currentFontModel;
+            const w = window as any;
+            const font = w.currentFontModel;
             const mismatches: string[] = [];
             for (const name of names) {
                 for (const drawing of font?.findGlyph?.(name)?.drawings ?? []) {
@@ -2784,10 +2822,21 @@ export async function readCompositionMismatches(page: Page): Promise<string[]> {
                     }
                 }
             }
-            return mismatches;
+            const fm = w.fontManager;
+            const autoCompileStatus =
+                w.autoCompileManager?.getStatus?.() || null;
+            const compileReady =
+                !!fm?.currentFont &&
+                (!fm.currentFont.needsRecompile ||
+                    (!!fm.editingFont && !autoCompileStatus?.isCompiling));
+            return { mismatches, compileReady };
         },
         FUZZ_COMPOSITES.concat(['adieresis.ss01'])
     );
+}
+
+export async function readCompositionMismatches(page: Page): Promise<string[]> {
+    return (await readCompositesAndCompileReady(page)).mismatches;
 }
 
 /**

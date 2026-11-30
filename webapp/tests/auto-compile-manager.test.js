@@ -119,4 +119,30 @@ describe('auto-compile-manager failure latch', () => {
         expect(recompileEditingFont).toHaveBeenCalledTimes(2);
         expect(currentFont.needsRecompile).toBe(false);
     });
+
+    test('stops drain loop when disabled or startup-blocked mid-flight', async () => {
+        const currentFont = {
+            needsRecompile: true,
+            compileRequestVersion: 20
+        };
+        const recompileEditingFont = jest.fn().mockImplementation(async () => {
+            window.autoCompileManager.setEnabled(false);
+            return true;
+        });
+
+        jest.doMock('../js/font-manager', () => ({
+            __esModule: true,
+            default: {
+                currentFont,
+                isReady: jest.fn(() => true),
+                recompileEditingFont
+            }
+        }));
+
+        require('../js/auto-compile-manager');
+
+        await window.autoCompileManager.forceTrigger();
+
+        expect(recompileEditingFont).toHaveBeenCalledTimes(1);
+    });
 });

@@ -11898,6 +11898,9 @@ function glyphBooleanSourceKey(glyph: Glyph): string {
 
 export class Glyph extends ArrayElementBase {
     private _drawingWrappers: Drawing[] | null = null;
+    private _drawingWrappersReadOnly: Drawing[] | null = null;
+    private _drawingWrappersLayersRef: Unsafe[] | null = null;
+    private _drawingWrappersSignature: string | null = null;
 
     private getGlobalSidebearingKey(side: SidebearingSide): string | undefined {
         return normalizeMetricsKeyValue(
@@ -12412,7 +12415,8 @@ export class Glyph extends ArrayElementBase {
     }
 
     get drawings(): Drawing[] | undefined {
-        if (!this.data.layers) return undefined;
+        const drawingsData = this.data.layers;
+        if (!drawingsData) return undefined;
 
         // Get font stations to filter and sort drawings
         // Navigate up to Font object via parent chain
@@ -12422,17 +12426,84 @@ export class Glyph extends ArrayElementBase {
             // Fallback: return all drawings if we can't access font data
             if (
                 !this._drawingWrappers ||
-                this._drawingWrappers.length !== this.data.layers.length
+                !this._drawingWrappersReadOnly ||
+                this._drawingWrappersLayersRef !== drawingsData ||
+                this._drawingWrappersSignature !== null ||
+                this._drawingWrappers.length !== drawingsData.length
             ) {
-                this._drawingWrappers = this.data.layers.map(
-                    (_: Unsafe, i: number) =>
-                        new Drawing(this.data.layers, i, this)
+                this._drawingWrappers = drawingsData.map(
+                    (_: Unsafe, i: number) => new Drawing(drawingsData, i, this)
                 );
+                this._drawingWrappersReadOnly = getReadOnlyCollectionValue(
+                    this._drawingWrappers,
+                    'Glyph.drawings is a read-only collection view. Use addDrawing() or removeDrawing() for structural edits.'
+                );
+                this._drawingWrappersLayersRef = drawingsData;
+                this._drawingWrappersSignature = null;
             }
-            return getReadOnlyCollectionValue(
-                this._drawingWrappers!,
-                'Glyph.drawings is a read-only collection view. Use addDrawing() or removeDrawing() for structural edits.'
+            return this._drawingWrappersReadOnly!;
+        }
+
+        // Build a lightweight classification signature covering station order
+        // and every mutable per-layer field that affects filtering or sorting
+        // (`is_background`, `master.type`/`master.master`, `location` emptiness,
+        // and feature-variation axis rules).
+        let sig = '';
+        for (let s = 0; s < fontStations.length; s++) {
+            if (s > 0) sig += '\u0001';
+            sig += fontStations[s].id;
+        }
+        sig += `\u0002${drawingsData.length}`;
+
+        for (let i = 0; i < drawingsData.length; i++) {
+            const drawing = drawingsData[i];
+            if (!drawing) {
+                sig += '\u0003-';
+                continue;
+            }
+            const drawingId = drawing.id || '[no-drawing-id]';
+            assertTaggedDrawingStation(
+                drawing.master,
+                `Glyph#${this.name}.${drawingId}`
             );
+            const isBg = drawing.is_background ? 'B' : '';
+            const isFv = canonicalizeFeatureVariationAxisRules(drawing)
+                ? 'V'
+                : '';
+            const masterObj =
+                drawing.master && typeof drawing.master === 'object'
+                    ? (drawing.master as Unsafe)
+                    : null;
+            const mType =
+                masterObj && 'type' in masterObj ? String(masterObj.type) : '';
+            const mId =
+                masterObj && 'type' in masterObj
+                    ? String(masterObj.master || '')
+                    : String(drawing._station || drawing.id || '');
+            let hasLoc = '';
+            if (drawing.location) {
+                for (const _ in drawing.location) {
+                    if (
+                        Object.prototype.hasOwnProperty.call(
+                            drawing.location,
+                            _
+                        )
+                    ) {
+                        hasLoc = 'L';
+                        break;
+                    }
+                }
+            }
+            sig += `\u0003${isBg}${isFv}:${mType}:${mId}:${hasLoc}`;
+        }
+
+        if (
+            this._drawingWrappers &&
+            this._drawingWrappersReadOnly &&
+            this._drawingWrappersLayersRef === drawingsData &&
+            this._drawingWrappersSignature === sig
+        ) {
+            return this._drawingWrappersReadOnly!;
         }
 
         // Filter: foreground drawings that are either
@@ -12441,17 +12512,11 @@ export class Glyph extends ArrayElementBase {
         const stationIds = new Set(fontStations.map((m: Station) => m.id));
         const filteredIndices: number[] = [];
 
-        for (let i = 0; i < this.data.layers.length; i++) {
-            const drawing = this.data.layers[i];
+        for (let i = 0; i < drawingsData.length; i++) {
+            const drawing = drawingsData[i];
             if (!drawing) {
                 continue;
             }
-
-            const drawingId = drawing.id || '[no-drawing-id]';
-            assertTaggedDrawingStation(
-                drawing.master,
-                `Glyph#${this.name}.${drawingId}`
-            );
 
             // Skip background drawings
             if (drawing.is_background) continue;
@@ -12504,7 +12569,6 @@ export class Glyph extends ArrayElementBase {
         fontStations.forEach((m: Station, index: number) => {
             if (!stationIndexById.has(m.id)) stationIndexById.set(m.id, index);
         });
-        const drawingsData = this.data.layers;
         const sortKeys = new Map<number, { pos: number; rank: number }>();
         for (const i of filteredIndices) {
             const stationData = drawingsData[i].master;
@@ -12533,11 +12597,15 @@ export class Glyph extends ArrayElementBase {
         const wrappers = filteredIndices.map(
             (i: number) => new Drawing(drawingsData, i, this)
         );
-
-        return getReadOnlyCollectionValue(
+        const readOnly = getReadOnlyCollectionValue(
             wrappers,
             'Glyph.drawings is a read-only collection view. Use addDrawing() or removeDrawing() for structural edits.'
         );
+        this._drawingWrappers = wrappers;
+        this._drawingWrappersReadOnly = readOnly;
+        this._drawingWrappersLayersRef = drawingsData;
+        this._drawingWrappersSignature = sig;
+        return readOnly;
     }
 
     get exported(): boolean | undefined {

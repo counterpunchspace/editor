@@ -37,6 +37,7 @@ import {
     decodeCollabLiveFrames,
     decodeCheckpointMeta,
     assembleTailTransactionsFromFrames,
+    parseTailChunkHeader,
     CollabFrameError
 } from './cloud-adapter-frames';
 import {
@@ -89,26 +90,26 @@ export function assertContiguousTailFrames(
         if (!payload) {
             continue;
         }
-        if (payload.byteLength < 12) {
+        let chunkIndex: number;
+        let totalChunks: number;
+        let transactionId: string;
+        try {
+            ({ chunkIndex, totalChunks, transactionId } = parseTailChunkHeader({
+                logId: frame.logId,
+                payload
+            }));
+        } catch (error) {
             throw new CloudProtocolError(
                 documentId,
-                `sync page row ${frame.logId} is truncated`
+                error instanceof Error
+                    ? error.message
+                    : `sync page row ${frame.logId} is truncated`
             );
         }
-        const view = new DataView(
-            payload.buffer,
-            payload.byteOffset,
-            payload.byteLength
-        );
-        const chunkIndex = view.getUint32(0, false);
-        const totalChunks = Math.max(1, view.getUint32(4, false));
         if (totalChunks <= 1) {
             continue;
         }
-        const txnLen = view.getUint32(8, false);
-        const key =
-            new TextDecoder().decode(payload.subarray(12, 12 + txnLen)) ||
-            String(frame.logId);
+        const key = transactionId || String(frame.logId);
         const state = chunked.get(key) || {
             total: totalChunks,
             seen: new Set<number>()
@@ -1504,7 +1505,10 @@ type PublishCloudDocumentUpdateOptions = {
     partSeqs?: (count: number) => readonly number[];
     clientTransactionId?: string | null;
     signal?: AbortSignal;
+    fetchTimeoutMs?: number;
 };
+
+export const CLOUD_GLYPH_PUBLISH_FETCH_TIMEOUT_MS = 30_000;
 
 /** The writer name a publish carries; throws when it has none. */
 function requireHttpClientId(options: { clientId?: unknown }): string {
@@ -1703,7 +1707,10 @@ async function publishCloudDocumentPart(
             'Content-Type': 'application/json'
         },
         body: JSON.stringify(body),
-        signal: options.signal
+        signal: abortSignalWithTimeout(
+            options.signal,
+            options.fetchTimeoutMs ?? CLOUD_GLYPH_PUBLISH_FETCH_TIMEOUT_MS
+        )
     });
     if (response.status === 401 || response.status === 403) {
         const error = new Error(
