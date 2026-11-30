@@ -109,6 +109,9 @@ function enqueueBridgeSync(task: () => Promise<void>): Promise<void> {
 function enqueueCommittedChangeRefresh(
     task: () => Promise<void>
 ): Promise<void> {
+    // Any non-catch-up refresh breaks the coalescing window so later catch-ups
+    // cannot merge into an earlier pending catch-up and execute out of order.
+    pendingCatchUpRefresh = null;
     committedChangeRefreshGeneration += 1;
     committedChangeRefreshQueue = committedChangeRefreshQueue.then(task, task);
     return committedChangeRefreshQueue;
@@ -146,7 +149,6 @@ function enqueueCatchUpRefresh(
         entries: [...entries],
         workerForwards: [...workerForwards]
     };
-    pendingCatchUpRefresh = pending;
     enqueueCommittedChangeRefresh(() => {
         if (pendingCatchUpRefresh === pending) {
             pendingCatchUpRefresh = null;
@@ -156,6 +158,7 @@ function enqueueCatchUpRefresh(
                 awaitWorkerReadyForRefresh(pending.workerForwards)
         });
     }).catch(logRefreshFailure);
+    pendingCatchUpRefresh = pending;
 }
 
 /**

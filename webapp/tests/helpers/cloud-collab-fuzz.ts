@@ -1039,10 +1039,20 @@ export async function openFuzzGlyph(
         (station) => station.id === stationId
     )!.wght;
     const selected = await page.evaluate(
-        async ({ text, name, location }) => {
+        async ({ text, name, location, targetStationId }) => {
             const w = window as any;
             const canvas = w.glyphCanvas;
             const editor = canvas.textRunEditor;
+            const axes = canvas.axesManager;
+            if (
+                editor.textBuffer === text &&
+                canvas.outlineEditor?.active === true &&
+                canvas.outlineEditor?.currentGlyphName === name &&
+                canvas.outlineEditor?.selectedDrawingId === targetStationId &&
+                Number(axes?.variationSettings?.wght) === location
+            ) {
+                return targetStationId;
+            }
             if (editor.textBuffer !== text) {
                 editor.setTextBuffer(text);
                 await editor.shapeText?.(true);
@@ -1053,7 +1063,6 @@ export async function openFuzzGlyph(
             }
             canvas.outlineEditor.active = true;
             canvas.outlineEditor.currentGlyphName = name;
-            const axes = canvas.axesManager;
             axes?.setVariation?.('wght', location);
             axes?.call?.('onSliderChange', 'wght', location);
             await canvas.doUIUpdateAsync?.();
@@ -1063,7 +1072,12 @@ export async function openFuzzGlyph(
                 ? canvas.outlineEditor.selectedDrawingId
                 : null;
         },
-        { text: FUZZ_TEXT, name: glyphName, location: wght }
+        {
+            text: FUZZ_TEXT,
+            name: glyphName,
+            location: wght,
+            targetStationId: stationId
+        }
     );
     if (selected === stationId) {
         return;
@@ -1491,7 +1505,7 @@ export function describeFuzzEdit(edit: FuzzEdit): string {
 export async function applyFuzzEdit(
     page: Page,
     edit: FuzzEdit,
-    options: { awaitCloud?: boolean } = {}
+    options: { awaitCloud?: boolean; skipOpen?: boolean } = {}
 ) {
     try {
         await applyFuzzEditUnguarded(page, edit, options);
@@ -1526,9 +1540,11 @@ export async function applyFuzzEdit(
 async function applyFuzzEditUnguarded(
     page: Page,
     edit: FuzzEdit,
-    options: { awaitCloud?: boolean } = {}
+    options: { awaitCloud?: boolean; skipOpen?: boolean } = {}
 ) {
-    await openFuzzGlyph(page, fuzzEditOpenGlyph(edit), edit.master);
+    if (options.skipOpen !== true) {
+        await openFuzzGlyph(page, fuzzEditOpenGlyph(edit), edit.master);
+    }
     if (isExtendedFuzzEdit(edit)) {
         await applyExtendedFuzzEdit(page, edit, options.awaitCloud !== false);
         return;

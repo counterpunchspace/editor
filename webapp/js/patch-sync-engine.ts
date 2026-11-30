@@ -125,6 +125,7 @@ import { windowRole } from './window-role';
 import {
     cloneJsonValue,
     computeDrawingFingerprintFromJson,
+    isDeepEqual,
     isEmptyYjsUpdate,
     withSuppressedModelRecording,
     pathHasSubtractionFlag
@@ -1771,35 +1772,7 @@ export class PatchSyncEngine {
      * Short-circuits on the first difference.
      */
     private _isDeepEqual(a: unknown, b: unknown): boolean {
-        if (a === b) return true;
-        if (typeof a !== typeof b) return false;
-        if (a === null || b === null) return a === b;
-        if (typeof a !== 'object') return a === b;
-
-        if (Array.isArray(a)) {
-            if (!Array.isArray(b) || a.length !== b.length) {
-                return false;
-            }
-            for (let i = 0; i < a.length; i++) {
-                if (!this._isDeepEqual(a[i], b[i])) return false;
-            }
-            return true;
-        }
-
-        if (Array.isArray(b)) return false;
-
-        const aObj = a as Record<string, unknown>;
-        const bObj = b as Record<string, unknown>;
-        const aKeys = Object.keys(aObj).sort();
-        const bKeys = Object.keys(bObj).sort();
-        if (aKeys.length !== bKeys.length) return false;
-        for (let i = 0; i < aKeys.length; i++) {
-            if (aKeys[i] !== bKeys[i]) return false;
-            if (!this._isDeepEqual(aObj[aKeys[i]], bObj[bKeys[i]])) {
-                return false;
-            }
-        }
-        return true;
+        return isDeepEqual(a, b);
     }
     private _getWindowRoleLabel(): string {
         return window.windowRole?.getRoleLabel() ?? windowRole.getRoleLabel();
@@ -4238,12 +4211,14 @@ export class PatchSyncEngine {
                         const idx = glyphs.findIndex(
                             (g) =>
                                 g?.id === glyphId ||
-                                (glyphName && !g?.id && g?.name === glyphName)
+                                (glyphNameBefore &&
+                                    !g?.id &&
+                                    g?.name === glyphNameBefore)
                         );
                         if (idx >= 0) {
                             glyphs.splice(idx, 1);
                             this._noteGlyphModelRebuilt(
-                                glyphName ? [glyphName] : []
+                                glyphNameBefore ? [glyphNameBefore] : []
                             );
                         }
                         // If a newly re-added glyph shares `glyphNameBefore`
@@ -4447,7 +4422,27 @@ export class PatchSyncEngine {
         }
         // Only a glyph already held here counts: hydrating a glyph for the
         // first time is not anyone’s edit.
-        const stateBefore = this.hasResidentGlyphDocument(documentId)
+        const isGlyphDoc = documentId.startsWith('glyph:');
+        const glyphIdBefore = isGlyphDoc
+            ? documentId.slice('glyph:'.length)
+            : null;
+        const wasResidentBefore = isGlyphDoc
+            ? this.hasResidentGlyphDocument(documentId)
+            : this._stateLoadedDocumentIds.has(documentId) &&
+              !!this._docForId(documentId);
+        const glyphNameBefore = glyphIdBefore
+            ? (this._glyphNameById.get(glyphIdBefore) ?? null)
+            : null;
+        const glyphModeledBefore =
+            isGlyphDoc &&
+            wasResidentBefore &&
+            Array.isArray(this._fontJson?.glyphs) &&
+            (this._fontJson.glyphs as Unsafe[]).some(
+                (g) =>
+                    g?.id === glyphIdBefore ||
+                    (glyphNameBefore && !g?.id && g?.name === glyphNameBefore)
+            );
+        const stateBefore = wasResidentBefore
             ? this.encodeDocumentStateVector(documentId)
             : null;
         const describedBefore = this._readCatchUpDescription(documentId);
@@ -4457,45 +4452,62 @@ export class PatchSyncEngine {
         } finally {
             this.endDeferredAfterSync();
         }
-        // Catch-up brings in other people’s edits of a glyph that has no live
-        // socket here; undo must not overwrite them.
-        const touchedGlyphName =
-            stateBefore &&
-            !stateVectorsEqual(
-                stateBefore,
-                this.encodeDocumentStateVector(documentId)
-            )
-                ? (this._glyphNameById.get(documentId.slice('glyph:'.length)) ??
-                  null)
-                : null;
-        if (documentId !== FONT_DEPS_DOCUMENT_ID) {
-            // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
-            // Worker replace seeds an empty Yrs doc, so it must receive a
-            // full encodeStateAsUpdate of the merged JS shard.
-            const workerState = this.encodeDocumentState(documentId);
-            if (workerState.length) {
-                this._workerDocumentReplaceCallback?.(documentId, workerState);
-            }
-        }
-        const described = describedBefore
-            ? this._emitCatchUpCommittedChange(
-                  documentId,
-                  update,
-                  describedBefore
-              )
+        const stateAfter = wasResidentBefore
+            ? this.encodeDocumentStateVector(documentId)
             : null;
-        if (described !== null) {
-            if (described.length) {
-                // Guard exactly what changed (glyph, core, or layout rooms).
-                this._noteCollaboratorTouches(
-                    described.flatMap(conflictTouchPathsForEntry)
-                );
+        const stateUnchanged = !!(
+            wasResidentBefore &&
+            stateBefore &&
+            stateAfter &&
+            stateVectorsEqual(stateBefore, stateAfter)
+        );
+        // When an already-resident (and, for glyphs, already-modeled) document
+        // did not advance its Yjs state vector, the catch-up was a no-op: skip
+        // redundant full-document worker replacement and snapshot diffing while
+        // still running the expectedRevision check below.
+        const canSkipNoOpCatchUp =
+            stateUnchanged && (!isGlyphDoc || glyphModeledBefore);
+        if (!canSkipNoOpCatchUp) {
+            // Catch-up brings in other people’s edits of a glyph that has no live
+            // socket here; undo must not overwrite them.
+            const touchedGlyphName =
+                isGlyphDoc && stateBefore && !stateUnchanged
+                    ? (this._glyphNameById.get(
+                          documentId.slice('glyph:'.length)
+                      ) ?? null)
+                    : null;
+            if (documentId !== FONT_DEPS_DOCUMENT_ID) {
+                // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
+                // Worker replace seeds an empty Yrs doc, so it must receive a
+                // full encodeStateAsUpdate of the merged JS shard.
+                const workerState = this.encodeDocumentState(documentId);
+                if (workerState.length) {
+                    this._workerDocumentReplaceCallback?.(
+                        documentId,
+                        workerState
+                    );
+                }
             }
-        } else if (touchedGlyphName) {
-            // Whole-glyph fallback only when the change could not be described.
-            this._noteCollaboratorTouches([
-                joinPathWithGlyphSeparator(['glyphs', touchedGlyphName])
-            ]);
+            const described = describedBefore
+                ? this._emitCatchUpCommittedChange(
+                      documentId,
+                      update,
+                      describedBefore
+                  )
+                : null;
+            if (described !== null) {
+                if (described.length) {
+                    // Guard exactly what changed (glyph, core, or layout rooms).
+                    this._noteCollaboratorTouches(
+                        described.flatMap(conflictTouchPathsForEntry)
+                    );
+                }
+            } else if (touchedGlyphName) {
+                // Whole-glyph fallback only when the change could not be described.
+                this._noteCollaboratorTouches([
+                    joinPathWithGlyphSeparator(['glyphs', touchedGlyphName])
+                ]);
+            }
         }
         if (
             expectedRevision &&
@@ -14701,6 +14713,7 @@ export class PatchSyncEngine {
         };
 
         const slots: Slot[] = [];
+        const lastSlotIndexByPathKey = new Map<string, number>();
         for (const operation of operations) {
             const applyPath = this._toYDocPath(
                 operation.applyPath ?? operation.path
@@ -14709,16 +14722,13 @@ export class PatchSyncEngine {
             const finalValue =
                 operation.op === 'remove'
                     ? undefined
-                    : cloneHistoryValue(
-                          operation.applyNewValue === undefined
-                              ? operation.newValue
-                              : operation.applyNewValue
-                      );
-            const originalValue = cloneHistoryValue(
+                    : operation.applyNewValue === undefined
+                      ? operation.newValue
+                      : operation.applyNewValue;
+            const originalValue =
                 operation.applyOldValue === undefined
                     ? operation.oldValue
-                    : operation.applyOldValue
-            );
+                    : operation.applyOldValue;
 
             // Never coalesce add/remove or snapshot-mode operations: removing
             // two elements at index 0 must stay two removes, and two sparse
@@ -14733,6 +14743,7 @@ export class PatchSyncEngine {
                 operation.op === 'remove' ||
                 isSnapshotOp
             ) {
+                lastSlotIndexByPathKey.set(pathKey, slots.length);
                 slots.push({
                     pathKey,
                     applyPath,
@@ -14747,20 +14758,25 @@ export class PatchSyncEngine {
 
             // Coalesce `set` only with a prior `set` on the exact same path
             // when no intervening op touches an ancestor/descendant path.
+            const priorIndex = lastSlotIndexByPathKey.get(pathKey);
             let mergeIndex = -1;
-            for (let i = slots.length - 1; i >= 0; i -= 1) {
-                if (slots[i].pathKey === pathKey && slots[i].coalesceable) {
-                    mergeIndex = i;
-                    break;
+            if (priorIndex !== undefined && slots[priorIndex].coalesceable) {
+                let blocked = false;
+                for (let i = slots.length - 1; i > priorIndex; i -= 1) {
+                    if (pathsOverlap(slots[i].applyPath, applyPath)) {
+                        blocked = true;
+                        break;
+                    }
                 }
-                if (pathsOverlap(slots[i].applyPath, applyPath)) {
-                    break;
+                if (!blocked) {
+                    mergeIndex = priorIndex;
                 }
             }
             if (mergeIndex >= 0) {
                 slots[mergeIndex].last = operation;
                 slots[mergeIndex].finalValue = finalValue;
             } else {
+                lastSlotIndexByPathKey.set(pathKey, slots.length);
                 slots.push({
                     pathKey,
                     applyPath,

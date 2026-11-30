@@ -140,7 +140,7 @@ export const cloudPluginCatchUpMethods = {
         this._seenGlyphRevisions = next;
         const subsetIds = this._editingSubsetGlyphIdsForCatchUp(bridge);
         const subsetIdSet = new Set(subsetIds);
-        const staleIds = this._staleGlyphIdsForCatchUp(bridge).filter(
+        const staleIds = this._staleGlyphIdsForCatchUp(bridge, tokens).filter(
             (glyphId) =>
                 this._glyphIdEligibleForCatchUp(bridge, glyphId, subsetIdSet)
         );
@@ -159,7 +159,11 @@ export const cloudPluginCatchUpMethods = {
             ])
         ];
         if (toCatchUp.length) {
-            this._enqueueGlyphCatchUp(toCatchUp, { includeUnloaded: true });
+            this._enqueueGlyphCatchUp(
+                toCatchUp,
+                { includeUnloaded: true },
+                next
+            );
         }
     },
 
@@ -214,8 +218,12 @@ export const cloudPluginCatchUpMethods = {
             .map((documentId) => documentId.slice('glyph:'.length));
     },
 
-    _staleGlyphIdsForCatchUp(bridge: PatchSyncEngine): string[] {
-        const tokens = bridge.listGlyphRevisionTokens?.() ?? [];
+    _staleGlyphIdsForCatchUp(
+        bridge: PatchSyncEngine,
+        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
+    ): string[] {
+        const tokens =
+            prefetchedTokens ?? bridge.listGlyphRevisionTokens?.() ?? [];
         if (typeof bridge.glyphHasCatchUpRevision !== 'function') {
             return [];
         }
@@ -256,32 +264,45 @@ export const cloudPluginCatchUpMethods = {
 
     _enqueueGlyphCatchUp(
         glyphIds?: string[],
-        options?: { includeUnloaded?: boolean }
+        options?: {
+            includeUnloaded?: boolean;
+        },
+        prefetchedTokenByGlyphId?: ReadonlyMap<string, string>
     ): void {
         const bridge = this._activeAssetSizeBridge;
         if (!this._liveSession || !bridge) {
             return;
         }
-        const tokens = bridge.listGlyphRevisionTokens?.() ?? [];
-        const subsetIds = this._editingSubsetGlyphIdsForCatchUp(bridge);
-        const subsetIdSet = new Set(subsetIds);
-        const requestedIds = glyphIds?.length
-            ? glyphIds.filter(
-                  (glyphId) =>
-                      options?.includeUnloaded === true ||
-                      this._glyphIdEligibleForCatchUp(
-                          bridge,
-                          glyphId,
-                          subsetIdSet
-                      )
-              )
-            : subsetIds;
+        let requestedIds: string[];
+        if (glyphIds?.length) {
+            if (options?.includeUnloaded === true) {
+                requestedIds = glyphIds;
+            } else {
+                const subsetIdSet = new Set(
+                    this._editingSubsetGlyphIdsForCatchUp(bridge)
+                );
+                requestedIds = glyphIds.filter((glyphId) =>
+                    this._glyphIdEligibleForCatchUp(
+                        bridge,
+                        glyphId,
+                        subsetIdSet
+                    )
+                );
+            }
+        } else {
+            requestedIds = this._editingSubsetGlyphIdsForCatchUp(bridge);
+        }
         if (!requestedIds.length) {
             return;
         }
-        const tokenByGlyphId = new Map(
-            tokens.map((entry) => [entry.glyphId, entry.revision])
-        );
+        const tokenByGlyphId =
+            prefetchedTokenByGlyphId ??
+            new Map(
+                (bridge.listGlyphRevisionTokens?.() ?? []).map((entry) => [
+                    entry.glyphId,
+                    entry.revision
+                ])
+            );
         const selected = requestedIds.map((glyphId) => ({
             glyphId,
             revision: this._glyphCatchUpForceBody.has(glyphId)

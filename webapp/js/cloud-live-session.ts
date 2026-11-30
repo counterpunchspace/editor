@@ -94,6 +94,8 @@ type HttpOutboxPacket = {
     walRecord: CloudWalRecord | null;
     /** Its WAL row exists (on disk, or kept in memory while storage recovers). */
     written: boolean;
+    /** True once `collaborationMessage` has already passed `fitEnvelopeForWire`. */
+    envelopeFitted?: boolean;
 };
 
 /** The ordered HTTP outbox of one glyph without a socket. */
@@ -372,6 +374,8 @@ export class CloudLiveSession {
     private _httpPublishActive = 0;
     private readonly _httpPublishInFlight = new Set<Promise<void>>();
     private readonly _httpEnqueueInFlight = new Set<Promise<void>>();
+    private readonly _httpFlushWaiters = new Set<() => void>();
+    private readonly _transportSyncWaiters = new Set<() => void>();
     private _localUpdateUnsubscribe: (() => void) | null = null;
     private _documentLoadedUnsubscribe: (() => void) | null = null;
     private _lastEmittedTransferActivity: CloudTransferActivity = 'idle';
@@ -688,6 +692,7 @@ export class CloudLiveSession {
             await this._ensureWalLoaded();
             const kept = this._keptEditCount();
             this._httpOutboxes.clear();
+            this._notifyHttpFlushWaiters();
             this._emitPendingSyncCount();
             this._emitTransferActivity();
             if (kept > 0) {
@@ -716,6 +721,7 @@ export class CloudLiveSession {
 
     markAccessRevoked(detail = 'Access revoked'): void {
         this._accessRevoked = true;
+        this._notifyHttpFlushWaiters();
         for (const adapter of this._allAdapters()) {
             adapter.markAccessRevoked?.(detail);
         }
@@ -835,6 +841,25 @@ export class CloudLiveSession {
             const succeeded: string[] = [];
             const failures: Error[] = [];
             const failed: CatchUpBatchFailure[] = [];
+            let cachedRevisionMap: Map<string, string> | null = null;
+            const resolveGlyphRevision = (
+                glyphId: string
+            ): string | undefined => {
+                if (!cachedRevisionMap) {
+                    const map = new Map<string, string>();
+                    for (const entry of bridge.listGlyphRevisionTokens?.() ??
+                        []) {
+                        if (entry?.glyphId && entry.revision) {
+                            map.set(entry.glyphId, entry.revision);
+                        }
+                    }
+                    cachedRevisionMap = map;
+                    queueMicrotask(() => {
+                        cachedRevisionMap = null;
+                    });
+                }
+                return cachedRevisionMap.get(glyphId);
+            };
             const runCatchUp = async (
                 target: GlyphCatchUpTarget
             ): Promise<boolean> =>
@@ -862,11 +887,7 @@ export class CloudLiveSession {
                                   ) {
                                       return target.expectedRevision;
                                   }
-                                  return bridge
-                                      .listGlyphRevisionTokens()
-                                      .find(
-                                          (entry) => entry.glyphId === glyphId
-                                      )?.revision;
+                                  return resolveGlyphRevision(glyphId);
                               }
                 });
             await mapPool(
@@ -1166,6 +1187,8 @@ export class CloudLiveSession {
         this._httpPublishActive = 0;
         this._httpPublishInFlight.clear();
         this._httpEnqueueInFlight.clear();
+        this._notifyHttpFlushWaiters();
+        this._notifyTransportSyncWaiters();
         this._lastEmittedTransferActivity = 'idle';
         const pendingWalWrites = [...this._walWriteChains.values()];
         if (pendingWalWrites.length) {
@@ -1184,6 +1207,28 @@ export class CloudLiveSession {
     async replayPendingOfflinePublishes(): Promise<void> {
         await this._replayPendingHttpWal({ includeLiveAdapters: true });
         await this.flushPendingHttpPublishes();
+    }
+
+    private _notifyHttpFlushWaiters(): void {
+        if (!this._httpFlushWaiters.size) {
+            return;
+        }
+        const waiters = [...this._httpFlushWaiters];
+        this._httpFlushWaiters.clear();
+        for (const wake of waiters) {
+            wake();
+        }
+    }
+
+    private _notifyTransportSyncWaiters(): void {
+        if (!this._transportSyncWaiters.size) {
+            return;
+        }
+        const waiters = [...this._transportSyncWaiters];
+        this._transportSyncWaiters.clear();
+        for (const wake of waiters) {
+            wake();
+        }
     }
 
     /**
@@ -1214,9 +1259,9 @@ export class CloudLiveSession {
             if (!waiting) {
                 return;
             }
-            if (!(await this._sleep(25))) {
-                return;
-            }
+            await new Promise<void>((resolve) => {
+                this._httpFlushWaiters.add(resolve);
+            });
         }
     }
 
@@ -1414,12 +1459,15 @@ export class CloudLiveSession {
                 // The WAL kept the row in memory and retries the write, so
                 // the packet stays sendable; the caller still reports it.
                 const resolvedDocumentId = documentId || FONT_CORE_DOCUMENT_ID;
-                if (!options.staged) {
-                    this._wal.releaseStaged({
-                        assetId: this._options.assetId,
-                        documentId: resolvedDocumentId,
-                        clientTransactionId: messageKey
-                    });
+                const walKey = {
+                    assetId: this._options.assetId,
+                    documentId: resolvedDocumentId,
+                    clientTransactionId: messageKey
+                };
+                if (options.staged) {
+                    this._wal.holdStaged(walKey);
+                } else {
+                    this._wal.releaseStaged(walKey);
                 }
                 this._emitPendingSyncCount();
                 this._notifyOutgoingRowWritten(resolvedDocumentId, options);
@@ -1571,6 +1619,7 @@ export class CloudLiveSession {
             // queued now so no later edit of that glyph overtakes them.
             this._queueWalRowsForHttp(droppedGlyphIds);
         }
+        this._notifyTransportSyncWaiters();
         if (!this._adapters.has(FONT_CORE_DOCUMENT_ID)) {
             await this._connectDocument(FONT_CORE_DOCUMENT_ID);
             if (this._disconnected) {
@@ -1840,11 +1889,13 @@ export class CloudLiveSession {
             this._token = next.token;
             this._roomUrl = next.roomUrl;
             this._credentialsFetchedAt = Date.now();
+            this._notifyHttpFlushWaiters();
             return true;
         } catch (error) {
             console.warn('CloudLiveSession: credential refresh failed:', error);
             if (isSignedOutCloudCredentialError(error)) {
                 this._signedOut = true;
+                this._notifyHttpFlushWaiters();
                 for (const adapter of this._allAdapters()) {
                     adapter.markSignedOut?.();
                 }
@@ -1991,18 +2042,26 @@ export class CloudLiveSession {
                         if (!outbox.packets.length && !outbox.halted) {
                             this._httpOutboxes.delete(documentId);
                         }
+                        this._notifyHttpFlushWaiters();
                         this._emitTransferActivity();
                     }
                 }
                 return true;
             }
-            const existing = this._wal
-                .recordsFor(documentId)
-                .find(
-                    (record) =>
-                        record.clientTransactionId ===
-                        packet.clientTransactionId
-                );
+            const existing =
+                typeof this._wal.getRecord === 'function'
+                    ? this._wal.getRecord({
+                          assetId: this._options.assetId,
+                          documentId,
+                          clientTransactionId: packet.clientTransactionId
+                      })
+                    : this._wal
+                          .recordsFor(documentId)
+                          .find(
+                              (record) =>
+                                  record.clientTransactionId ===
+                                  packet.clientTransactionId
+                          );
             if (existing) {
                 this._wal.releaseStaged({
                     assetId: this._options.assetId,
@@ -2011,7 +2070,16 @@ export class CloudLiveSession {
                 });
                 packet.walRecord = existing;
                 packet.written = true;
+                this._notifyHttpFlushWaiters();
                 return this._wal.health === 'ready';
+            }
+            const { message: fittedMessage, tooLarge } = fitEnvelopeForWal(
+                packet.collaborationMessage,
+                documentId
+            );
+            if (!tooLarge) {
+                packet.collaborationMessage = fittedMessage;
+                packet.envelopeFitted = true;
             }
             const record: CloudWalRecord = {
                 assetId: this._options.assetId,
@@ -2020,10 +2088,7 @@ export class CloudLiveSession {
                 updateBytes: packet.update,
                 // Oversized envelopes keep their row as they came; the
                 // publish refuses them and halts this document's outbox.
-                collaborationMessage: fitEnvelopeForWal(
-                    packet.collaborationMessage,
-                    documentId
-                ).message,
+                collaborationMessage: fittedMessage,
                 createdAt: Date.now(),
                 attempts: 0,
                 state: 'applied'
@@ -2043,6 +2108,7 @@ export class CloudLiveSession {
             }
             packet.walRecord = record;
             packet.written = true;
+            this._notifyHttpFlushWaiters();
             this._emitPendingSyncCount();
             return durable;
         }
@@ -2099,10 +2165,12 @@ export class CloudLiveSession {
                     if (!outbox.packets.length && !outbox.halted) {
                         this._httpOutboxes.delete(documentId);
                     }
+                    this._notifyHttpFlushWaiters();
                     this._emitTransferActivity();
                     this._pumpHttpPublishQueue();
                 });
             this._httpPublishInFlight.add(running);
+            this._notifyHttpFlushWaiters();
         }
     }
 
@@ -2115,10 +2183,15 @@ export class CloudLiveSession {
         // Throws EnvelopeTooLargeError before anything is sent; the pump
         // halts this outbox on it, the head stays queued and in the WAL, and
         // the document is marked broken.
-        const collaborationMessage = fitEnvelopeForWire(
-            head.collaborationMessage,
-            { documentId }
-        );
+        let collaborationMessage = head.collaborationMessage;
+        if (!head.envelopeFitted) {
+            collaborationMessage = fitEnvelopeForWire(
+                head.collaborationMessage,
+                { documentId }
+            );
+            head.collaborationMessage = collaborationMessage;
+            head.envelopeFitted = true;
+        }
         // Taken on the first send and kept: every resend carries the same.
         if (head.seq === null) {
             head.seq = ++this._httpPublishSeq;
@@ -2273,6 +2346,7 @@ export class CloudLiveSession {
                 outbox.retryTimer = null;
                 outbox.refreshed = false;
                 this._pumpHttpPublishQueue();
+                this._notifyHttpFlushWaiters();
             }, delay);
         }
     }
@@ -2321,6 +2395,7 @@ export class CloudLiveSession {
         error: Error
     ): void {
         outbox.halted = error;
+        this._notifyHttpFlushWaiters();
         this._emitTransferActivity();
         console.error(
             `CloudLiveSession: ${documentId} stopped at a refused publish:`,
@@ -2562,6 +2637,7 @@ export class CloudLiveSession {
                 }
                 this._adapters.set(documentId, adapter);
                 this._connectAttempts.delete(documentId);
+                this._notifyTransportSyncWaiters();
                 this._emitPendingSyncCount();
                 this._emitTransferActivity();
             } else {
@@ -2620,6 +2696,7 @@ export class CloudLiveSession {
     ): void {
         const previousStatus = this._coreAdapterStatus;
         this._coreAdapterStatus = status;
+        this._notifyTransportSyncWaiters();
         if (status === 'connected') {
             // Only a change into `connected` (first open or reconnect) needs
             // the barrier; a repeated report (a `tail_full` detail) does not.
@@ -2674,6 +2751,7 @@ export class CloudLiveSession {
         // "Catching up" / visible rebaseline. That path recompiles the
         // editing font and redraws the overview, which freezes the UI.
         this._clearNonCoreRebaselineFlags();
+        this._notifyTransportSyncWaiters();
         if (!documentId || this._disconnected) {
             return;
         }
@@ -3381,37 +3459,68 @@ export class CloudLiveSession {
         await this._waitForLiveTransportSynced(timeoutMs);
     }
 
+    private _pendingLiveTransportDocumentIds(): string[] {
+        return [
+            FONT_CORE_DOCUMENT_ID,
+            FONT_DEPS_DOCUMENT_ID,
+            ...(this._options.bridge.layoutDocumentIds?.() ?? [])
+        ].filter((documentId) => {
+            if (!this._desiredDocumentIds.has(documentId)) {
+                return false;
+            }
+            const adapter = this._adapters.get(documentId);
+            if (!adapter) {
+                return true;
+            }
+            if (typeof adapter.isTransportSynced === 'function') {
+                return !adapter.isTransportSynced();
+            }
+            return adapter.status !== 'connected';
+        });
+    }
+
     private async _waitForLiveTransportSynced(
         timeoutMs = 30_000
     ): Promise<void> {
+        if (this._disconnected) {
+            throw new Error('cloud session disconnected');
+        }
+        if (!this._pendingLiveTransportDocumentIds().length) {
+            return;
+        }
         const deadline = Date.now() + timeoutMs;
-        while (!this._disconnected && Date.now() < deadline) {
-            const pending = [
-                FONT_CORE_DOCUMENT_ID,
-                FONT_DEPS_DOCUMENT_ID,
-                ...(this._options.bridge.layoutDocumentIds?.() ?? [])
-            ].filter((documentId) => {
-                if (!this._desiredDocumentIds.has(documentId)) {
-                    return false;
-                }
-                const adapter = this._adapters.get(documentId);
-                if (!adapter) {
-                    return true;
-                }
-                if (typeof adapter.isTransportSynced === 'function') {
-                    return !adapter.isTransportSynced();
-                }
-                return adapter.status !== 'connected';
-            });
-            if (!pending.length) {
-                return;
-            }
+        while (!this._disconnected) {
             const remaining = deadline - Date.now();
             if (remaining <= 0) {
                 break;
             }
-            if (!(await this._sleep(Math.min(50, remaining)))) {
-                throw new Error('cloud session disconnected');
+            await new Promise<void>((resolve) => {
+                let settled = false;
+                let timer: ReturnType<typeof setTimeout> | null = null;
+                const wake = () => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    this._transportSyncWaiters.delete(wake);
+                    if (timer !== null) {
+                        clearTimeout(timer);
+                        this._timers.delete(timer);
+                        timer = null;
+                    }
+                    resolve();
+                };
+                this._transportSyncWaiters.add(wake);
+                timer = this._scheduleTimer(wake, remaining);
+                if (timer === null) {
+                    wake();
+                }
+            });
+            if (
+                !this._disconnected &&
+                !this._pendingLiveTransportDocumentIds().length
+            ) {
+                return;
             }
         }
         if (this._disconnected) {

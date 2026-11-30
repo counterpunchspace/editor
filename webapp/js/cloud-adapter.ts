@@ -122,7 +122,10 @@ import {
 } from './cloud-adapter-wal-restore';
 import { cloudAdapterFsMethods } from './cloud-adapter-fs';
 import { cloudAdapterLivenessMethods } from './cloud-adapter-liveness';
-import { cloudAdapterTimeoutMethods } from './cloud-adapter-timeouts';
+import {
+    cloudAdapterTimeoutMethods,
+    teardownSocketForReconnect
+} from './cloud-adapter-timeouts';
 export type {
     CloudAccessCloseEvent,
     CloudAccessServerError,
@@ -1201,25 +1204,10 @@ export class CloudAdapter implements FileSystemAdapter {
 
         const detail = 'Browser is offline';
         this._connectGeneration += 1;
-        this._clearReconnectTimer();
-        this._stopLiveness();
-        this._clearAuthenticationTimeout();
-        this._clearInitialSyncTimeout();
-        this._clearOutboundAckTimeout();
-        this._markVisibleRebaselineNeeded();
-        this._resetBootstrapStateForReconnect();
-        this._abandonSocketState();
-
-        const ws = this._ws;
-        if (ws) {
-            this._ws = null;
-            this._clientId = null;
-            this._requestSocketClose(
-                ws,
-                CLIENT_RECONNECT_CLOSE_CODE,
-                'browser-offline'
-            );
-        }
+        teardownSocketForReconnect(this, {
+            reason: 'browser-offline',
+            clearReconnectTimer: true
+        });
         this._setStatus('disconnected', detail);
     }
 
@@ -1236,25 +1224,11 @@ export class CloudAdapter implements FileSystemAdapter {
 
         const detail = 'Browser is online; reconnecting';
         this._lastReconnectReason = 'browser-online';
-        this._clearReconnectTimer();
-        this._stopLiveness();
-        this._clearAuthenticationTimeout();
-        this._clearInitialSyncTimeout();
-        this._markVisibleRebaselineNeeded();
-        this._resetBootstrapStateForReconnect();
-        this._abandonSocketState();
-        this._setStatus('connecting', detail);
-
-        const ws = this._ws;
-        if (ws) {
-            this._ws = null;
-            this._clientId = null;
-            this._requestSocketClose(
-                ws,
-                CLIENT_RECONNECT_CLOSE_CODE,
-                'browser-online'
-            );
-        }
+        teardownSocketForReconnect(this, {
+            reason: 'browser-online',
+            clearReconnectTimer: true,
+            status: { status: 'connecting', detail }
+        });
 
         const directConnection = this._directConnection;
         if (directConnection) {
@@ -3792,13 +3766,21 @@ export class CloudAdapter implements FileSystemAdapter {
             }
             let collaborationMessages: CollaborationMessageEnvelope[];
             try {
-                collaborationMessages = packet.collaborationMessage
-                    ? [
-                          fitEnvelopeForWire(packet.collaborationMessage, {
-                              documentId: this._documentId
-                          })
-                      ]
-                    : [];
+                if (!packet.collaborationMessage) {
+                    collaborationMessages = [];
+                } else if (packet.envelopeFitted) {
+                    collaborationMessages = [packet.collaborationMessage];
+                } else {
+                    const fitted = fitEnvelopeForWire(
+                        packet.collaborationMessage,
+                        {
+                            documentId: this._documentId
+                        }
+                    );
+                    packet.collaborationMessage = fitted;
+                    packet.envelopeFitted = true;
+                    collaborationMessages = [fitted];
+                }
             } catch (error) {
                 if (!(error instanceof EnvelopeTooLargeError)) {
                     throw error;

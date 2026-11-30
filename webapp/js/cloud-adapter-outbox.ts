@@ -22,6 +22,8 @@ export type CloudOutboundUpdatePacket = {
     update: Uint8Array;
     collaborationMessage?: CollaborationMessageEnvelope;
     clientTransactionId?: string;
+    /** True once `collaborationMessage` has already passed `fitEnvelopeForWire`. */
+    envelopeFitted?: boolean;
 };
 
 export function getCloudClientTransactionId(
@@ -128,7 +130,8 @@ export function enqueueOutboundPacket(
     const packet: CloudOutboundUpdatePacket = {
         update,
         collaborationMessage,
-        clientTransactionId
+        clientTransactionId,
+        envelopeFitted: tooLarge === null
     };
     pending.push(packet);
     host.setPendingPackets(pending);

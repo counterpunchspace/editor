@@ -197,14 +197,45 @@ function handleRustYjsBatchMessage(
         timelineMark(`font.worker.${messageType}.started`);
         const result = runBatch();
         requireRustBatchResult(result);
-        self.postMessage({
+        const transferList: Transferable[] = [];
+        const seenBuffers = new Set<Transferable>();
+        const adoptForTransfer = (bytes: Uint8Array): Uint8Array => {
+            let buffer = toTransferableBuffer(bytes);
+            if (seenBuffers.has(buffer)) {
+                buffer = bytes.slice().buffer;
+            }
+            seenBuffers.add(buffer);
+            transferList.push(buffer);
+            return new Uint8Array(buffer);
+        };
+        const update = adoptForTransfer(result.update);
+        const updates = Array.isArray(result.updates)
+            ? result.updates.map((entry) =>
+                  entry.update instanceof Uint8Array
+                      ? { ...entry, update: adoptForTransfer(entry.update) }
+                      : entry
+              )
+            : result.updates;
+        const payload = {
             id,
             type: messageType,
             success: true,
-            update: result.update,
-            updates: result.updates,
+            update,
+            updates,
             metadataJson: result.metadataJson
-        });
+        };
+        if (transferList.length > 0) {
+            (
+                self as unknown as {
+                    postMessage: (
+                        message: unknown,
+                        transfer: Transferable[]
+                    ) => void;
+                }
+            ).postMessage(payload, transferList);
+        } else {
+            self.postMessage(payload);
+        }
         timelineMark(`font.worker.${messageType}.success`);
     } catch (e: unknown) {
         timelineMark(`font.worker.${messageType}.failed`);

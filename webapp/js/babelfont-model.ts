@@ -1016,6 +1016,41 @@ function cloneNodeData<T extends Babelfont.Node>(
     };
 }
 
+export function isDeepEqual(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (typeof a !== typeof b) return false;
+    if (a === null || b === null) return false;
+    if (typeof a !== 'object') return false;
+
+    if (Array.isArray(a)) {
+        if (!Array.isArray(b) || a.length !== b.length) {
+            return false;
+        }
+        for (let i = 0; i < a.length; i++) {
+            if (!isDeepEqual(a[i], b[i])) return false;
+        }
+        return true;
+    }
+
+    if (Array.isArray(b)) return false;
+
+    const aObj = a as Record<string, unknown>;
+    const bObj = b as Record<string, unknown>;
+    const aKeys = Object.keys(aObj);
+    const bKeys = Object.keys(bObj);
+    if (aKeys.length !== bKeys.length) return false;
+    for (let i = 0; i < aKeys.length; i++) {
+        const key = aKeys[i];
+        if (
+            !Object.prototype.hasOwnProperty.call(bObj, key) ||
+            !isDeepEqual(aObj[key], bObj[key])
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function areNodeArraysEqual(
     left: readonly Babelfont.Node[],
     right: readonly Babelfont.Node[]
@@ -1037,8 +1072,7 @@ function areNodeArraysEqual(
         }
         if (
             a.format_specific !== b.format_specific &&
-            JSON.stringify(a.format_specific) !==
-                JSON.stringify(b.format_specific)
+            !isDeepEqual(a.format_specific, b.format_specific)
         ) {
             return false;
         }
@@ -4256,8 +4290,10 @@ function recordDrawingShapesGeometryChange(
                 oldShape?.id !== newShape?.id ||
                 oldShape?.closed !== newShape?.closed ||
                 oldShape?.direction !== newShape?.direction ||
-                JSON.stringify(oldShape?.format_specific) !==
-                    JSON.stringify(newShape?.format_specific) ||
+                !isDeepEqual(
+                    oldShape?.format_specific,
+                    newShape?.format_specific
+                ) ||
                 !topologyEqualsForNodes(oldNodes, newNodes)
             ) {
                 topologyChanged = true;
@@ -4267,10 +4303,8 @@ function recordDrawingShapesGeometryChange(
             Boolean(oldNodes) !== Boolean(newNodes) ||
             oldShape?.id !== newShape?.id ||
             oldShape?.reference !== newShape?.reference ||
-            JSON.stringify(oldShape?.location) !==
-                JSON.stringify(newShape?.location) ||
-            JSON.stringify(oldShape?.format_specific) !==
-                JSON.stringify(newShape?.format_specific)
+            !isDeepEqual(oldShape?.location, newShape?.location) ||
+            !isDeepEqual(oldShape?.format_specific, newShape?.format_specific)
         ) {
             topologyChanged = true;
             break;
@@ -4297,10 +4331,7 @@ function recordDrawingShapesGeometryChange(
             );
             continue;
         }
-        if (
-            JSON.stringify(oldShape?.transform) !==
-            JSON.stringify(newShape?.transform)
-        ) {
+        if (!isDeepEqual(oldShape?.transform, newShape?.transform)) {
             recordPathChangeAndMarkDirty(
                 [...drawingPath, 'shapes', i, 'transform'],
                 oldShape?.transform,
@@ -4720,8 +4751,22 @@ const liveMutableProxyTargets = new WeakMap<object, object>();
 const readOnlyCollectionProxyCache = new WeakMap<object, object>();
 
 function cloneForHistory<T>(value: T): T {
-    if (value === undefined) {
+    if (value === null || value === undefined) {
         return value;
+    }
+
+    const valueType = typeof value;
+    if (valueType === 'string' || valueType === 'boolean') {
+        return value;
+    }
+    if (valueType === 'number') {
+        return (Number.isFinite(value) ? value : null) as T;
+    }
+    if (valueType === 'bigint') {
+        return Number(value) as T;
+    }
+    if (valueType === 'function' || valueType === 'symbol') {
+        return undefined as T;
     }
 
     if (value instanceof Map || value instanceof Set) {
@@ -4948,15 +4993,14 @@ function getPreciseLiveMutableValue<T>(
                 const unwrappedValue = unwrapLiveMutableValue(nextValue);
 
                 if (Array.isArray(target)) {
-                    const oldArray = cloneForHistory(target);
-                    const success = Reflect.set(
-                        target,
-                        key,
-                        unwrappedValue,
-                        receiver
-                    );
-
                     if (key === 'length') {
+                        const oldArray = cloneForHistory(target);
+                        const success = Reflect.set(
+                            target,
+                            key,
+                            unwrappedValue,
+                            receiver
+                        );
                         recordPathChangeAndMarkDirty(
                             currentPath,
                             oldArray,
@@ -4967,17 +5011,33 @@ function getPreciseLiveMutableValue<T>(
 
                     if (isArrayIndexKey(key)) {
                         const index = Number(key);
+                        const oldElement = cloneForHistory(
+                            (target as unknown[])[index]
+                        );
+                        const success = Reflect.set(
+                            target,
+                            key,
+                            unwrappedValue,
+                            receiver
+                        );
                         recordPathChangeAndMarkDirty(
                             currentPath.concat(index),
-                            cloneForHistory(oldArray[index]),
+                            oldElement,
                             cloneForHistory((target as unknown[])[index])
                         );
                         return success;
                     }
 
+                    const oldProp = cloneForHistory((target as Unsafe)[key]);
+                    const success = Reflect.set(
+                        target,
+                        key,
+                        unwrappedValue,
+                        receiver
+                    );
                     recordPathChangeAndMarkDirty(
                         currentPath.concat(String(key)),
-                        cloneForHistory((oldArray as Unsafe)[key]),
+                        oldProp,
                         cloneForHistory((target as Unsafe)[key])
                     );
                     return success;

@@ -154,16 +154,13 @@ pub fn splice_glyphs_into_ttf(
 
     // 4b. Rebuild HVAR if present in base_font so advance-width deltas stay
     //     100% exact at every master and interpolated location (including wght:400).
+    //     When every dirty glyph's advance-width deltas are unchanged, splice_hvar
+    //     returns Some(None) so copy_missing_tables copies base_font's HVAR verbatim.
     let new_hvar = match (
         base_font.table_data(TAG_HVAR),
         mini_font.table_data(TAG_HVAR),
     ) {
-        (Some(_), Some(_)) => Some(splice_hvar(
-            &base_font,
-            &mini_font,
-            num_glyphs,
-            &dirty_base_to_mini,
-        )?),
+        (Some(_), Some(_)) => splice_hvar(&base_font, &mini_font, num_glyphs, &dirty_base_to_mini)?,
         (None, None) => None,
         // Mismatch in variable vs static status — fall back cleanly.
         _ => return None,
@@ -671,12 +668,16 @@ fn extract_hvar_advance_deltas(
     Some(deltas)
 }
 
+fn hvar_deltas_equal(a: &[(VariationRegion, i32)], b: &[(VariationRegion, i32)]) -> bool {
+    a.len() == b.len() && a.iter().all(|pair| b.contains(pair))
+}
+
 fn splice_hvar(
     base_font: &FontRef<'_>,
     mini_font: &FontRef<'_>,
     num_glyphs: usize,
     dirty_base_to_mini: &HashMap<u16, u16>,
-) -> Option<Vec<u8>> {
+) -> Option<Option<Vec<u8>>> {
     let base_hvar = base_font.hvar().ok()?;
     let mini_hvar = mini_font.hvar().ok()?;
     if base_hvar.lsb_mapping().is_some()
@@ -699,12 +700,31 @@ fn splice_hvar(
     let base_regions = convert_variation_regions(&base_region_list)?;
     let mini_regions = convert_variation_regions(&mini_region_list)?;
 
+    // Fast path: if every dirty glyph's advance-width variation deltas in
+    // `mini_font` match `base_font` identically (e.g. contour/node drag without
+    // changing advance widths), skip rebuilding the entire ItemVariationStore
+    // and let `copy_missing_tables(base_font)` copy `HVAR` verbatim.
+    let mut dirty_deltas: HashMap<u16, Vec<(VariationRegion, i32)>> =
+        HashMap::with_capacity(dirty_base_to_mini.len());
+    let mut any_delta_changed = false;
+    for (&base_gid, &mini_gid) in dirty_base_to_mini {
+        let base_d = extract_hvar_advance_deltas(&base_hvar, &base_ivs, &base_regions, base_gid)?;
+        let mini_d = extract_hvar_advance_deltas(&mini_hvar, &mini_ivs, &mini_regions, mini_gid)?;
+        if !hvar_deltas_equal(&base_d, &mini_d) {
+            any_delta_changed = true;
+        }
+        dirty_deltas.insert(base_gid, mini_d);
+    }
+    if !any_delta_changed {
+        return Some(None);
+    }
+
     let mut builder = VariationStoreBuilder::new(axis_count);
     let mut var_idxes = Vec::with_capacity(num_glyphs);
     for gid in 0..num_glyphs {
         let gid16 = gid as u16;
-        let deltas = if let Some(&mini_gid) = dirty_base_to_mini.get(&gid16) {
-            extract_hvar_advance_deltas(&mini_hvar, &mini_ivs, &mini_regions, mini_gid)?
+        let deltas = if let Some(mini_d) = dirty_deltas.remove(&gid16) {
+            mini_d
         } else {
             extract_hvar_advance_deltas(&base_hvar, &base_ivs, &base_regions, gid16)?
         };
@@ -719,7 +739,7 @@ fn splice_hvar(
         .into_iter()
         .collect();
     let hvar = Hvar::new(varstore, Some(varidx_map), None, None);
-    write_fonts::dump_table(&hvar).ok()
+    Some(Some(write_fonts::dump_table(&hvar).ok()?))
 }
 
 /// Splice the `GPOS` (and `GDEF`, if present) table from a `skip_outlines=true`

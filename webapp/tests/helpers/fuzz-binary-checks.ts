@@ -241,17 +241,20 @@ export async function collectBinaryFacts(
                 }
                 return result;
             };
-            const stations = (font.stations ?? []).map((station: any) => ({
-                id: String(station.id),
-                location: full(plain(station.location)),
-                metrics: plain(station.metrics) ?? {},
-                // babelfont merges RTL pairs into the same set, RTL winning.
-                kerning: {
-                    ...(plain(station.kerning) ?? {}),
-                    ...(plain(station.kerning_rtl) ?? {})
-                },
-                rtlPairs: Object.keys(plain(station.kerning_rtl) ?? {})
-            }));
+            const stations = (font.stations ?? []).map((station: any) => {
+                const kerningRtl = plain(station.kerning_rtl) ?? {};
+                return {
+                    id: String(station.id),
+                    location: full(plain(station.location)),
+                    metrics: plain(station.metrics) ?? {},
+                    // babelfont merges RTL pairs into the same set, RTL winning.
+                    kerning: {
+                        ...(plain(station.kerning) ?? {}),
+                        ...kerningRtl
+                    },
+                    rtlPairs: Object.keys(kerningRtl)
+                };
+            });
             const drawingFacts = (drawing: any, location: any) => {
                 let paths: any[] | null = null;
                 try {
@@ -380,12 +383,13 @@ export async function collectBinaryFacts(
                             };
                         }
                     );
+                    const category = categoryName(plain(glyph.category));
                     return {
                         name: String(glyph.name),
                         productionName: glyph.production_name ?? null,
-                        category: categoryName(plain(glyph.category)),
+                        category,
                         nonspacing:
-                            categoryName(plain(glyph.category)) === 'Mark' &&
+                            category === 'Mark' &&
                             (typeof glyph.format_specific?.subcategory ===
                             'string'
                                 ? glyph.format_specific.subcategory ===
@@ -468,11 +472,19 @@ export async function collectBinaryFacts(
                 if (!data?.length) {
                     return null;
                 }
-                let text = '';
-                for (const byte of data) {
-                    text += String.fromCharCode(byte);
+                const chunks: string[] = [];
+                const CHUNK = 8192;
+                for (let i = 0; i < data.length; i += CHUNK) {
+                    chunks.push(
+                        String.fromCharCode(
+                            ...data.subarray(
+                                i,
+                                Math.min(i + CHUNK, data.length)
+                            )
+                        )
+                    );
                 }
-                return btoa(text);
+                return btoa(chunks.join(''));
             };
             try {
                 const reference = fontAt(full({}));
@@ -483,28 +495,6 @@ export async function collectBinaryFacts(
                 for (let gid = 0; gid < numGlyphs; gid += 1) {
                     glyphNames.push(String(reference.glyphName(gid) ?? ''));
                 }
-                const shapeAt = (
-                    location: Record<string, number>,
-                    text: string,
-                    features?: string
-                ) => {
-                    const instance = fontAt(location);
-                    const buffer = hb.createBuffer();
-                    buffer.addText(text);
-                    buffer.guessSegmentProperties();
-                    hb.shape(instance, buffer, features);
-                    const result = buffer.json().map((glyph: any) => ({
-                        gid: Number(glyph.g),
-                        cluster: Number(glyph.cl),
-                        ax: Number(glyph.ax),
-                        dx: Number(glyph.dx),
-                        dy: Number(glyph.dy),
-                        advance: Number(instance.glyphHAdvance(glyph.g))
-                    }));
-                    buffer.destroy();
-                    return result;
-                };
-
                 // Where outlines are read: every station, every free drawing.
                 const locations = new Map<string, Record<string, number>>();
                 for (const station of stations) {
@@ -527,6 +517,36 @@ export async function collectBinaryFacts(
                     }
                     outlines[locationKey] = row;
                 }
+                const shapeAt = (
+                    location: Record<string, number>,
+                    text: string,
+                    features?: string,
+                    includeAdvance = false
+                ) => {
+                    const locKey = key(location);
+                    const instance = fontAt(location);
+                    const outlineRow = includeAdvance
+                        ? outlines[locKey]
+                        : undefined;
+                    const buffer = hb.createBuffer();
+                    buffer.addText(text);
+                    buffer.guessSegmentProperties();
+                    hb.shape(instance, buffer, features);
+                    const result = buffer.json().map((glyph: any) => ({
+                        gid: Number(glyph.g),
+                        cluster: Number(glyph.cl),
+                        ax: Number(glyph.ax),
+                        dx: Number(glyph.dx),
+                        dy: Number(glyph.dy),
+                        advance: includeAdvance
+                            ? outlineRow && outlineRow[glyph.g]
+                                ? outlineRow[glyph.g][1]
+                                : Number(instance.glyphHAdvance(glyph.g))
+                            : 0
+                    }));
+                    buffer.destroy();
+                    return result;
+                };
 
                 const unicodes = [...face.collectUnicodes()].map(Number);
                 const defaults = full({});
@@ -689,7 +709,9 @@ export async function collectBinaryFacts(
                             const shaped = shapeAt(
                                 station.location,
                                 String.fromCodePoint(left.codepoints[0]) +
-                                    String.fromCodePoint(right.codepoints[0])
+                                    String.fromCodePoint(right.codepoints[0]),
+                                undefined,
+                                true
                             );
                             if (shaped.length !== 2) {
                                 continue;

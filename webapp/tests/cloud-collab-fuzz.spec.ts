@@ -2341,45 +2341,17 @@ test.describe('cloud collaboration fuzz', () => {
                             )
                     )
                     .sort((a, b) => (a.undoneAt ?? 0) - (b.undoneAt ?? 0));
-            /** Did this window’s latest edit also change data outside glyphs? */
-            const latestEditIsFontWide = (page: Page) =>
-                page.evaluate(() => {
-                    const log: any[] =
-                        (window as any).patchSyncEngine?._changeLog ?? [];
-                    const isUserHistoryEntry = (entry: any) =>
-                        entry.historyAction === 'change' &&
-                        entry.transactionLabel !== 'Glyph revision' &&
-                        entry.transactionLabel !== 'Update cloud catalog' &&
-                        entry.path !== 'fontDeps' &&
-                        !String(entry.path || '').startsWith(
-                            'glyphRevisions.'
-                        ) &&
-                        !String(entry.path || '').startsWith('glyphCatalog.');
-                    const own = log.filter(isUserHistoryEntry);
-                    const last = own.at(-1);
-                    if (!last) {
-                        return false;
-                    }
-                    return own
-                        .filter(
-                            (entry) =>
-                                entry.historyItemId === last.historyItemId
-                        )
-                        .some(
-                            (entry) =>
-                                !String(entry.path || '').startsWith('glyphs.')
-                        );
-                });
-
             /**
-             * Where this window filed its latest edit, read from the history
-             * the app recorded (extended edits; the first ten are modelled
-             * above): null for font scope, which undo in any glyph reaches,
-             * otherwise the glyph, whichever of its drawings it changed.
+             * Where this window filed its latest edit, and whether it also
+             * changed data outside glyphs, in one `page.evaluate`.
              */
-            const observedHistoryGlyph = (page: Page, edit: FuzzEdit) =>
+            const readLatestEditHistoryMeta = (
+                page: Page,
+                edit: FuzzEdit,
+                observeGlyph: boolean
+            ): Promise<{ historyGlyph: string | null; fontWide: boolean }> =>
                 page.evaluate(
-                    (glyph) => {
+                    ({ glyph, shouldObserveGlyph }) => {
                         const log: any[] =
                             (window as any).patchSyncEngine?._changeLog ?? [];
                         const isUserHistoryEntry = (entry: any) =>
@@ -2395,24 +2367,32 @@ test.describe('cloud collaboration fuzz', () => {
                             );
                         const own = log.filter(isUserHistoryEntry);
                         const last = own.at(-1);
-                        if (!last || !glyph) {
-                            return null;
+                        if (!last) {
+                            return { historyGlyph: null, fontWide: false };
                         }
-                        const fontScoped = own
-                            .filter(
-                                (entry) =>
-                                    entry.historyItemId === last.historyItemId
-                            )
-                            .some(
-                                (entry) =>
-                                    entry.undoScope === 'font' ||
-                                    !String(entry.path || '').startsWith(
-                                        'glyphs.'
-                                    )
-                            );
-                        return fontScoped ? null : glyph;
+                        const lastEntries = own.filter(
+                            (entry) =>
+                                entry.historyItemId === last.historyItemId
+                        );
+                        const hasNonGlyphPath = lastEntries.some(
+                            (entry) =>
+                                !String(entry.path || '').startsWith('glyphs.')
+                        );
+                        let historyGlyph: string | null = null;
+                        if (shouldObserveGlyph) {
+                            const fontScoped =
+                                hasNonGlyphPath ||
+                                lastEntries.some(
+                                    (entry) => entry.undoScope === 'font'
+                                );
+                            historyGlyph = !glyph || fontScoped ? null : glyph;
+                        }
+                        return { historyGlyph, fontWide: hasNonGlyphPath };
                     },
-                    'glyph' in edit ? edit.glyph : null
+                    {
+                        glyph: 'glyph' in edit ? edit.glyph : null,
+                        shouldObserveGlyph: observeGlyph
+                    }
                 );
 
             // ── Traffic: each step costs the minimum the rooms prove ─────
@@ -2445,6 +2425,38 @@ test.describe('cloud collaboration fuzz', () => {
                     knownGlyphNamesById.set(id, name);
                 }
                 return new Map(knownGlyphNamesById);
+            };
+            let cachedMainRoomSession: {
+                roomUrl: string;
+                assetId: string;
+            } | null = null;
+            const readMainRoomMeta = async () => {
+                const meta = await mainPage.evaluate(() => {
+                    const w = window as any;
+                    const s = w.cloudPlugin?._liveSession;
+                    return {
+                        glyphNameEntries: [
+                            ...(w.changeBridge?._glyphNameById ?? new Map())
+                        ] as Array<[string, string]>,
+                        layoutIds: (w.patchSyncEngine?.layoutDocumentIds?.() ??
+                            []) as string[],
+                        roomUrl: (s?._roomUrl as string) || '',
+                        assetId: (s?._options?.assetId as string) || ''
+                    };
+                });
+                for (const [id, name] of meta.glyphNameEntries) {
+                    knownGlyphNamesById.set(id, name);
+                }
+                if (meta.roomUrl && meta.assetId) {
+                    cachedMainRoomSession = {
+                        roomUrl: meta.roomUrl,
+                        assetId: meta.assetId
+                    };
+                }
+                return {
+                    names: new Map(knownGlyphNamesById),
+                    layoutIds: meta.layoutIds
+                };
             };
             let settledTrafficBaseline: {
                 rooms: Record<string, RoomCounters>;
@@ -2529,7 +2541,18 @@ test.describe('cloud collaboration fuzz', () => {
                                     layoutIds: includeMeta
                                         ? (w.patchSyncEngine?.layoutDocumentIds?.() ??
                                           [])
-                                        : null
+                                        : null,
+                                    roomSession:
+                                        includeMeta &&
+                                        session?._roomUrl &&
+                                        session?._options?.assetId
+                                            ? {
+                                                  roomUrl:
+                                                      session._roomUrl as string,
+                                                  assetId: session._options
+                                                      .assetId as string
+                                              }
+                                            : null
                                 };
                             },
                             isMain
@@ -2538,6 +2561,9 @@ test.describe('cloud collaboration fuzz', () => {
                         let unsettledWork = first.unsettledWork;
                         let glyphNameEntries = first.glyphNameEntries;
                         let layoutIds = first.layoutIds;
+                        if (first.roomSession) {
+                            cachedMainRoomSession = first.roomSession;
+                        }
                         if (!first.isIdle) {
                             await waitForCloudLiveIdle(fuzzWindow.page).catch(
                                 async (error) => {
@@ -2698,7 +2724,7 @@ test.describe('cloud collaboration fuzz', () => {
                         mainPage,
                         roomDocs,
                         roomTraffic,
-                        { quietMs: 500 }
+                        { quietMs: 500, session: cachedMainRoomSession }
                     ));
                 }
                 if (activeProfile) {
@@ -2754,15 +2780,19 @@ test.describe('cloud collaboration fuzz', () => {
                 // Query every glyph room known before or after the step: added
                 // glyphs have a new room, and deleted glyphs keep their room
                 // until whole-font purge (their delete/undo update lands there).
-                const namesAfter = await glyphNamesById();
+                const { names: namesAfter, layoutIds: layoutIdsAfter } =
+                    await readMainRoomMeta();
                 for (const [id, name] of namesAfter) {
                     if (!measured.names.has(id)) {
                         measured.names.set(id, name);
                     }
                 }
-                const roomDocsAfter = await fontRoomDocumentIds(mainPage, [
-                    ...measured.names.keys()
-                ]);
+                const roomDocsAfter = [
+                    'font-core',
+                    'font-deps',
+                    ...layoutIdsAfter,
+                    ...[...measured.names.keys()].map((id) => `glyph:${id}`)
+                ];
                 const traffic = summarizeRoomTraffic(
                     roomTraffic,
                     measured.mark,
@@ -2777,7 +2807,8 @@ test.describe('cloud collaboration fuzz', () => {
                 const tFetch = performance.now();
                 const afterRooms = await readRoomCounters(
                     mainPage,
-                    roomDocsAfter
+                    roomDocsAfter,
+                    cachedMainRoomSession
                 );
                 if (activeProfile) {
                     activeProfile.expectTrafficFetchMs = Math.round(
@@ -2961,7 +2992,7 @@ test.describe('cloud collaboration fuzz', () => {
                         performance.now() - tBegin
                     );
                 const tApply = performance.now();
-                await applyFuzzEdit(window.page, edit);
+                await applyFuzzEdit(window.page, edit, { skipOpen: true });
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCheck = performance.now();
                 snapshot = await checkAll(`step ${step} (${description})`);
@@ -3335,15 +3366,26 @@ test.describe('cloud collaboration fuzz', () => {
                     if (!changed.length) {
                         throw failure('the edit changed nothing');
                     }
-                    const historyGlyph = isExtendedFuzzEdit(edit)
-                        ? await observedHistoryGlyph(window.page, edit)
+                    const extended = isExtendedFuzzEdit(edit);
+                    const staticHistoryGlyph = extended
+                        ? null
                         : historyGlyphOf(edit);
+                    const needsMetaEval =
+                        extended || staticHistoryGlyph !== null;
+                    const historyMeta = needsMetaEval
+                        ? await readLatestEditHistoryMeta(
+                              window.page,
+                              edit,
+                              extended
+                          )
+                        : { historyGlyph: null, fontWide: false };
+                    const historyGlyph = extended
+                        ? historyMeta.historyGlyph
+                        : staticHistoryGlyph;
                     items.push({
                         group,
                         historyGlyph,
-                        fontWide:
-                            historyGlyph !== null &&
-                            (await latestEditIsFontWide(window.page)),
+                        fontWide: historyGlyph !== null && historyMeta.fontWide,
                         master: edit.master,
                         description,
                         changed,

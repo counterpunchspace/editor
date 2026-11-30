@@ -7,7 +7,7 @@
  */
 
 import * as Y from 'yjs';
-import { generateStableId } from './babelfont-model';
+import { generateStableId, isDeepEqual } from './babelfont-model';
 import {
     describeDrawingStationViolation,
     describeRestingDrawingViolation,
@@ -656,10 +656,7 @@ export function buildDrawingDiffDeltaWithOldValues(
     const isSkippedKey = (key: string) =>
         (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
         YMAP_INFRASTRUCTURE_KEYS.has(key);
-    const valuesEqual =
-        options?.isEqual ??
-        ((left: unknown, right: unknown) =>
-            JSON.stringify(left) === JSON.stringify(right));
+    const valuesEqual = options?.isEqual ?? isDeepEqual;
 
     for (const [key, value] of Object.entries(drawingJson)) {
         if (isSkippedKey(key)) {

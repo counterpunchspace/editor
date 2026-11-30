@@ -335,4 +335,60 @@ describe('fontc-worker layout closure retry predicates', () => {
             global.self.postMessage = originalPostMessage;
         }
     });
+
+    test('handleRustYjsBatchMessage transfers unique update and shard ArrayBuffers', async () => {
+        const wasmMock = require('../wasm-dist/babelfont_fontc_web.js');
+        const originalPostMessage = global.self.postMessage;
+        const calls = [];
+        global.self.postMessage = jest.fn((msg, transfer) =>
+            calls.push({ msg, transfer })
+        );
+
+        const sharedBuf = new ArrayBuffer(12);
+        const coreUpdate = new Uint8Array(sharedBuf, 0, 6);
+        coreUpdate.set([1, 2, 3, 4, 5, 6]);
+        const shard1Update = new Uint8Array(sharedBuf, 6, 6);
+        shard1Update.set([7, 8, 9, 10, 11, 12]);
+        const shard2Update = new Uint8Array([21, 22, 23, 24]);
+
+        wasmMock.reinterpolate_layer_yjs.mockImplementationOnce(() => ({
+            update: coreUpdate,
+            updates: [
+                { documentId: 'glyph:a', update: shard1Update },
+                { documentId: 'glyph:b', update: shard2Update }
+            ],
+            metadataJson: '{"changedGlyphs":["a","b"]}'
+        }));
+
+        try {
+            await global.self.onmessage({ data: { type: 'init', id: 20 } });
+            calls.length = 0;
+
+            await global.self.onmessage({
+                data: {
+                    type: 'reinterpolateDrawingYjs',
+                    id: 21,
+                    glyphName: 'a',
+                    layerId: 'm0'
+                }
+            });
+
+            expect(calls).toHaveLength(1);
+            const { msg, transfer } = calls[0];
+            expect(msg.success).toBe(true);
+            expect(Array.from(msg.update)).toEqual([1, 2, 3, 4, 5, 6]);
+            expect(Array.from(msg.updates[0].update)).toEqual([
+                7, 8, 9, 10, 11, 12
+            ]);
+            expect(Array.from(msg.updates[1].update)).toEqual([21, 22, 23, 24]);
+            expect(Array.isArray(transfer)).toBe(true);
+            expect(transfer).toHaveLength(3);
+            expect(new Set(transfer).size).toBe(3);
+            expect(transfer).toContain(msg.update.buffer);
+            expect(transfer).toContain(msg.updates[0].update.buffer);
+            expect(transfer).toContain(msg.updates[1].update.buffer);
+        } finally {
+            global.self.postMessage = originalPostMessage;
+        }
+    });
 });

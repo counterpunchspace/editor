@@ -29,21 +29,25 @@ function isInitialSyncStillPending(adapter): boolean {
     );
 }
 
-export function reconnectAfterTimeout(
+export function teardownSocketForReconnect(
     adapter,
     options: {
         reason: string;
-        detail: string;
         ws?: WebSocket;
+        clearReconnectTimer?: boolean;
+        status?: { status: string; detail: string };
     }
 ): void {
-    console.warn(`CloudAdapter: ${options.detail}`);
-    adapter._lastReconnectReason = options.reason;
+    if (options.clearReconnectTimer) {
+        adapter._clearReconnectTimer?.();
+    }
     adapter._stopLiveness();
     adapter._clearAuthenticationTimeout();
     adapter._clearInitialSyncTimeout();
     adapter._clearOutboundAckTimeout();
-    adapter._setStatus('connecting', options.detail);
+    if (options.status) {
+        adapter._setStatus(options.status.status, options.status.detail);
+    }
     adapter._markVisibleRebaselineNeeded();
     adapter._resetBootstrapStateForReconnect();
     // Buffered live frames, half pages, and unacknowledged packets are dropped
@@ -62,6 +66,23 @@ export function reconnectAfterTimeout(
             options.reason
         );
     }
+}
+
+export function reconnectAfterTimeout(
+    adapter,
+    options: {
+        reason: string;
+        detail: string;
+        ws?: WebSocket;
+    }
+): void {
+    console.warn(`CloudAdapter: ${options.detail}`);
+    adapter._lastReconnectReason = options.reason;
+    teardownSocketForReconnect(adapter, {
+        reason: options.reason,
+        ws: options.ws,
+        status: { status: 'connecting', detail: options.detail }
+    });
     adapter._scheduleReconnect();
 }
 

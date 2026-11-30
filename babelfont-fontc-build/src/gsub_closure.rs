@@ -37,13 +37,33 @@ struct TriggerRule {
 impl GsubClosureGraph {
     /// Build a precomputed closure graph from a font's features and glyph universe.
     pub fn build(font: &Font) -> Result<Self, String> {
+        Self::build_with_universe(font, &[])
+    }
+
+    /// Build a precomputed closure graph from a font's features and an optional
+    /// full glyph universe (e.g. from catalog / glyphOrder in sparse cloud fonts
+    /// where `font.glyphs` holds only the hydrated working set).
+    pub fn build_with_universe(font: &Font, universe_names: &[String]) -> Result<Self, String> {
         let fea_text = font.features.to_fea();
-        let glyph_names: Vec<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
+        let mut seen: HashSet<&str> =
+            HashSet::with_capacity(font.glyphs.len() + universe_names.len());
+        let mut glyph_names: Vec<&str> =
+            Vec::with_capacity(font.glyphs.len() + universe_names.len());
+        for glyph in font.glyphs.iter() {
+            if seen.insert(glyph.name.as_str()) {
+                glyph_names.push(glyph.name.as_str());
+            }
+        }
+        for name in universe_names {
+            if seen.insert(name.as_str()) {
+                glyph_names.push(name.as_str());
+            }
+        }
         let mut feature_file =
             FeatureFile::new_from_fea(&fea_text, Some(&glyph_names), font.source.clone())
                 .map_err(|e| format!("FEA parse failed: {e}"))?;
 
-        let mut builder = GraphBuilder::new(font);
+        let mut builder = GraphBuilder::new(font, universe_names);
         builder
             .visit(&mut feature_file)
             .map_err(|e| format!("FEA closure graph build failed: {e}"))?;
@@ -156,18 +176,23 @@ struct GraphBuilder<'a> {
 }
 
 impl<'a> GraphBuilder<'a> {
-    fn new(font: &'a Font) -> Self {
+    fn new(font: &'a Font, universe_names: &[String]) -> Self {
+        let cap = font.glyphs.len() + universe_names.len();
         let mut builder = Self {
             font,
-            names: Vec::with_capacity(font.glyphs.len()),
-            name_to_id: HashMap::with_capacity(font.glyphs.len()),
-            direct_edges: Vec::with_capacity(font.glyphs.len()),
+            names: Vec::with_capacity(cap),
+            name_to_id: HashMap::with_capacity(cap),
+            direct_edges: Vec::with_capacity(cap),
             contextual_single_rules: Vec::new(),
             trigger_rules: Vec::new(),
             class_definitions: HashMap::new(),
         };
         for glyph in font.glyphs.iter() {
             builder.intern(&glyph.name);
+        }
+        for name in universe_names {
+            let smol = SmolStr::from(name.as_str());
+            builder.intern(&smol);
         }
         builder
     }
@@ -210,8 +235,16 @@ impl<'a> GraphBuilder<'a> {
                 Vec::new()
             }
             GlyphContainer::GlyphRange(range) => {
-                let start = self.font.glyphs.iter().position(|g| g.name == range.start);
-                let end = self.font.glyphs.iter().position(|g| g.name == range.end);
+                let start = self
+                    .name_to_id
+                    .get(&range.start)
+                    .map(|&id| id as usize)
+                    .filter(|&id| id < self.font.glyphs.len());
+                let end = self
+                    .name_to_id
+                    .get(&range.end)
+                    .map(|&id| id as usize)
+                    .filter(|&id| id < self.font.glyphs.len());
                 if let (Some(s), Some(e)) = (start, end) {
                     if s <= e {
                         return self.font.glyphs.0[s..=e]

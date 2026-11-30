@@ -216,7 +216,11 @@ export class CloudDurableWal {
     private _peerChannel: BroadcastChannel | null = null;
 
     private _ensurePeerChannel(): void {
-        if (this._peerChannel || typeof BroadcastChannel === 'undefined') {
+        if (
+            this._closed ||
+            this._peerChannel ||
+            typeof BroadcastChannel === 'undefined'
+        ) {
             return;
         }
         try {
@@ -247,7 +251,7 @@ export class CloudDurableWal {
     }
 
     private _announceDropped(keys: string[]): void {
-        if (!keys.length) {
+        if (this._closed || !keys.length) {
             return;
         }
         this._ensurePeerChannel();
@@ -786,7 +790,9 @@ export class CloudDurableWal {
             this._unpersisted.add(stored.key);
             this._health = 'unavailable';
             this._scheduleRecovery();
-            this._emitChange();
+            if (!this._closed) {
+                this._emitChange();
+            }
             throw new CloudWalPersistError(error);
         }
         const writtenKeys = rowsToWrite.map((row) => row.key);
@@ -802,7 +808,9 @@ export class CloudDurableWal {
         }
         this._records.set(stored.key, stored);
         this._markPersisted(writtenKeys);
-        this._emitChange();
+        if (!this._closed) {
+            this._emitChange();
+        }
     }
 
     private async _probe(): Promise<void> {
@@ -904,7 +912,9 @@ export class CloudDurableWal {
             }
         }
         this._announceDropped(keys);
-        this._emitChange();
+        if (!this._closed) {
+            this._emitChange();
+        }
         if (deleteError) {
             throw deleteError;
         }

@@ -694,9 +694,11 @@ export async function sha256Digest(bytes: Uint8Array): Promise<Uint8Array> {
     if (!subtle?.digest) {
         throw new Error('SHA-256 is unavailable in this environment');
     }
-    const buffer = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(buffer).set(bytes);
-    return new Uint8Array(await subtle.digest('SHA-256', buffer));
+    const input: ArrayBuffer | Uint8Array<ArrayBuffer> =
+        bytes.buffer instanceof ArrayBuffer
+            ? (bytes as Uint8Array<ArrayBuffer>)
+            : new Uint8Array(bytes);
+    return new Uint8Array(await subtle.digest('SHA-256', input));
 }
 
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -806,6 +808,12 @@ export function relayGlyphStateToLinkedWindows(
     documentId: string
 ): void {
     if (!window.windowRole?.isMainWindow?.()) {
+        return;
+    }
+    if (
+        typeof window.windowSync?.hasLinkedPeers === 'function' &&
+        !window.windowSync.hasLinkedPeers()
+    ) {
         return;
     }
     const bytes = bridge.encodeDocumentState?.(documentId);

@@ -3862,6 +3862,10 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
                     {
                         documentId: 'glyph:loaded-a',
                         expectedRevision: 'rev-4'
+                    },
+                    {
+                        documentId: 'glyph:visible-b',
+                        expectedRevision: undefined
                     }
                 ],
                 { includeLiveDocuments: true }
