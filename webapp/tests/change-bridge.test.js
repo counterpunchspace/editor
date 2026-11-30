@@ -10924,9 +10924,10 @@ describe('syncGlyphFromJson', () => {
                 )
             )
         ).toBe(true);
-        // Anchors are not: drawings that differ in anchors still compile
-        // (interpolation only warns), so undoing an anchor add, remove or
-        // rename stays allowed (fuzz seed 20261110, step 10).
+        // Anchor add, remove or rename changes the anchor name set across
+        // drawings (an anchor present on a free/non-default drawing but
+        // missing on the default station fails fontc with
+        // `BadAnchor { kind: NoDefault }`, e.g. fuzz seed 16003 step 11).
         expect(
             blocks(
                 set(
@@ -10938,8 +10939,8 @@ describe('syncGlyphFromJson', () => {
                     ]
                 )
             )
-        ).toBe(false);
-        expect(blocks(set('anchors.0.name', 'top', 'ogonek'))).toBe(false);
+        ).toBe(true);
+        expect(blocks(set('anchors.0.name', 'top', 'ogonek'))).toBe(true);
 
         // Moves are not structure.
         expect(blocks(set('shapes.0.nodes.0.x', 100, 120))).toBe(false);

@@ -1083,6 +1083,24 @@ function shapesStructureSignature(shapes: unknown): string | null {
         : null;
 }
 
+/** An anchor's interpolation identity: its name. Null when unknown. */
+function anchorStructureSignature(anchor: unknown): string | null {
+    if (!isPlainRecord(anchor)) {
+        return null;
+    }
+    return typeof anchor.name === 'string' ? anchor.name : null;
+}
+
+function anchorsStructureSignature(anchors: unknown): string | null {
+    if (!Array.isArray(anchors)) {
+        return null;
+    }
+    const names = anchors.map(anchorStructureSignature);
+    return names.every((name): name is string => name !== null)
+        ? [...names].sort().join('\0')
+        : null;
+}
+
 /** Signatures differ, or either side cannot be read: count it as changed. */
 function structureSignaturesDiffer(
     signature: (value: unknown) => string | null,
@@ -1098,10 +1116,10 @@ function structureSignaturesDiffer(
  * Whether a history entry changes what interpolation needs to match across
  * a glyph’s drawings: a contour opened or closed, a node inserted, removed
  * or given another type, a shape or component added, removed, reordered or
- * swapped. Moving points or components does not. Anchors never count: a
- * glyph whose drawings differ in anchors still compiles (interpolation only
- * warns), so undoing an anchor add or remove stays allowed. A glyph-level
- * entry counts as such a change.
+ * swapped, or an anchor added, removed or renamed (an anchor missing on the
+ * default station fails fontc with `BadAnchor { kind: NoDefault }`). Moving
+ * points, components or anchors (x/y) does not. A glyph-level entry counts
+ * as such a change.
  */
 function isBackgroundDrawingEntry(entry: ChangeLogEntry): boolean {
     const oldValue = historyReplayValue(entry, 'undo');
@@ -1138,16 +1156,50 @@ function historyEntryChangesInterpolationStructure(
         if (!isPlainRecord(newValue)) {
             return true;
         }
-        return structureSignaturesDiffer(
-            shapesStructureSignature,
-            oldValue.shapes ?? [],
-            newValue.shapes ?? []
+        return (
+            structureSignaturesDiffer(
+                shapesStructureSignature,
+                oldValue.shapes ?? [],
+                newValue.shapes ?? []
+            ) ||
+            structureSignaturesDiffer(
+                anchorsStructureSignature,
+                oldValue.anchors ?? [],
+                newValue.anchors ?? []
+            )
         );
     }
     const area = segments[4];
     const rest = segments.slice(5);
     if (area === 'geometryTopology') {
         return true;
+    }
+    if (area === 'anchors') {
+        if (rest.length === 0) {
+            return (
+                addsOrRemoves ||
+                structureSignaturesDiffer(
+                    anchorsStructureSignature,
+                    oldValue,
+                    newValue
+                )
+            );
+        }
+        if (rest.length === 1) {
+            return (
+                addsOrRemoves ||
+                structureSignaturesDiffer(
+                    anchorStructureSignature,
+                    oldValue,
+                    newValue
+                )
+            );
+        }
+        return (
+            rest.length === 2 &&
+            rest[1] === 'name' &&
+            (addsOrRemoves || oldValue !== newValue)
+        );
     }
     if (area === 'shapes') {
         if (rest.length === 0) {

@@ -585,4 +585,104 @@ describe('history replay problems', () => {
             engine.destroy();
         }
     });
+
+    test('anchor add/remove/rename undo is blocked after a collaborator adds a drawing, while anchor x/y move stays undoable', () => {
+        const makeAnchorFont = () => {
+            const font = makeFont();
+            font.glyphs[0].layers[0].anchors = [
+                { id: 'anc-1', name: 'bottom', x: 90, y: -200 }
+            ];
+            return font;
+        };
+
+        const runScenario = (label, mutate) => {
+            const engine = new PatchSyncEngine(`anchor-guard-${label}`);
+            const font = makeAnchorFont();
+            engine.initFromJson(font);
+            const problems = [];
+            engine.onHistoryReplayProblem((problem) => problems.push(problem));
+            try {
+                engine.beginTransaction(label, null, {
+                    compileChangeSource: 'keyboard-outline',
+                    compileEditType: null
+                });
+                mutate(engine);
+                engine.endTransaction();
+
+                // Simulate a collaborator adding a free drawing on glyph A afterwards.
+                engine._noteCollaboratorTouches(['glyphs.A:layers.L-FREE']);
+
+                const result = engine.undo('A', 'LA');
+                return { result, problems };
+            } finally {
+                engine.destroy();
+            }
+        };
+
+        // 1. Anchor rename (anchors.0.name) -> blocked
+        const rename = runScenario('Rename anchor', (engine) => {
+            engine.recordChange(
+                ['glyphs', 'A', 'layers', 'LA', 'anchors', 0],
+                'name',
+                'bottom',
+                'ogonek'
+            );
+        });
+        expect(rename.result).toBeNull();
+        expect(rename.problems).toEqual([
+            expect.objectContaining({
+                kind: 'blocked',
+                reason: 'collaborator-edit',
+                historyAction: 'undo'
+            })
+        ]);
+
+        // 2. Anchor add (anchors.1 add) -> blocked
+        const add = runScenario('Add anchor', (engine) => {
+            engine.recordAdd(['glyphs', 'A', 'layers', 'LA', 'anchors', 1], {
+                id: 'anc-2',
+                name: 'top',
+                x: 100,
+                y: 500
+            });
+        });
+        expect(add.result).toBeNull();
+        expect(add.problems).toEqual([
+            expect.objectContaining({
+                kind: 'blocked',
+                reason: 'collaborator-edit',
+                historyAction: 'undo'
+            })
+        ]);
+
+        // 3. Anchor remove (anchors.0 remove) -> blocked
+        const remove = runScenario('Remove anchor', (engine) => {
+            engine.recordRemove(['glyphs', 'A', 'layers', 'LA', 'anchors', 0], {
+                id: 'anc-1',
+                name: 'bottom',
+                x: 90,
+                y: -200
+            });
+        });
+        expect(remove.result).toBeNull();
+        expect(remove.problems).toEqual([
+            expect.objectContaining({
+                kind: 'blocked',
+                reason: 'collaborator-edit',
+                historyAction: 'undo'
+            })
+        ]);
+
+        // 4. Anchor x/y move (anchors.0.x) -> still allowed!
+        const move = runScenario('Move anchor', (engine) => {
+            engine.recordChange(
+                ['glyphs', 'A', 'layers', 'LA', 'anchors', 0],
+                'x',
+                90,
+                140
+            );
+        });
+        expect(move.result).not.toBeNull();
+        expect(move.problems).toEqual([]);
+    });
 });
