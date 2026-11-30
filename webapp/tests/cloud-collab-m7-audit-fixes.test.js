@@ -242,7 +242,6 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
         };
         adapter._ws = fakeWs;
         adapter._startLiveness();
-        expect(adapter._pingTimer).not.toBeNull();
         expect(adapter._livenessTimer).not.toBeNull();
 
         reconnectAfterTimeout(adapter, {
@@ -252,7 +251,6 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
             clearOutboundAck: true
         });
 
-        expect(adapter._pingTimer).toBeNull();
         expect(adapter._livenessTimer).toBeNull();
         expect(adapter._ws).toBeNull();
         adapter.disconnect();

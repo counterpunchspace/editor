@@ -2,6 +2,7 @@
 /** CloudPlugin openAsset / hydrate pipeline. */
 import {
     rememberLoadedDocumentLogCursors,
+    roomTokenExpiresAt,
     sha256Hex
 } from '../../cloud-adapter-support';
 import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap';
@@ -32,6 +33,7 @@ import {
 const OPEN_RETRY_BASE_MS = 1000;
 const OPEN_RETRY_MAX_MS = 15000;
 const OPEN_RETRY_DEADLINE_MS = 10 * 60 * 1000;
+const OPEN_TOKEN_REUSE_MIN_TTL_MS = 120_000;
 
 function isCloudNetworkFailure(error: unknown): boolean {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -590,7 +592,10 @@ export const cloudPluginOpenMethods = {
                             'open-hydrate'
                         );
                         const liveTokenResponse =
-                            await this._fetchRoomToken(assetId);
+                            roomTokenExpiresAt(token) >
+                            Date.now() + OPEN_TOKEN_REUSE_MIN_TTL_MS
+                                ? { token, roomUrl }
+                                : await this._fetchRoomToken(assetId);
                         if (this._activeAssetId !== assetId) {
                             resolve();
                             return;

@@ -645,7 +645,26 @@ export function abortSignalWithTimeout(
     if (typeof AbortSignal.any === 'function') {
         return AbortSignal.any([signal, timeout]);
     }
-    return timeout;
+    const controller = new AbortController();
+    if (signal.aborted) {
+        controller.abort(signal.reason);
+        return controller.signal;
+    }
+    const cleanup = (): void => {
+        signal.removeEventListener('abort', onCallerAbort);
+        timeout.removeEventListener('abort', onTimeoutAbort);
+    };
+    const onCallerAbort = (): void => {
+        cleanup();
+        controller.abort(signal.reason);
+    };
+    const onTimeoutAbort = (): void => {
+        cleanup();
+        controller.abort(timeout.reason);
+    };
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+    timeout.addEventListener('abort', onTimeoutAbort, { once: true });
+    return controller.signal;
 }
 
 export async function parseRequiredJsonResponse<T>(

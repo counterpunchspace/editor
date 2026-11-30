@@ -138,26 +138,28 @@ export const cloudPluginCatchUpMethods = {
         }
         this._glyphRevisionSnapshotReady = true;
         this._seenGlyphRevisions = next;
-        const unloaded = [...new Set([...extraUnloadedIds, ...changed])];
-        if (unloaded.length) {
-            this._enqueueGlyphCatchUp(unloaded, { includeUnloaded: true });
-        }
-        const alreadyEnqueued = new Set(unloaded);
         const subsetIds = this._editingSubsetGlyphIdsForCatchUp(bridge);
+        const subsetIdSet = new Set(subsetIds);
         const staleIds = this._staleGlyphIdsForCatchUp(bridge).filter(
             (glyphId) =>
-                this._glyphIdEligibleForCatchUp(bridge, glyphId, subsetIds)
+                this._glyphIdEligibleForCatchUp(bridge, glyphId, subsetIdSet)
         );
         const missingCatalogIds =
             cloudPluginCatchUpMethods._missingCatalogGlyphIds.call(
                 this,
                 bridge
             );
-        const remaining = [
-            ...new Set([...subsetIds, ...staleIds, ...missingCatalogIds])
-        ].filter((glyphId) => !alreadyEnqueued.has(glyphId));
-        if (remaining.length) {
-            this._enqueueGlyphCatchUp(remaining, { includeUnloaded: true });
+        const toCatchUp = [
+            ...new Set([
+                ...extraUnloadedIds,
+                ...changed,
+                ...subsetIds,
+                ...staleIds,
+                ...missingCatalogIds
+            ])
+        ];
+        if (toCatchUp.length) {
+            this._enqueueGlyphCatchUp(toCatchUp, { includeUnloaded: true });
         }
     },
 
@@ -238,9 +240,13 @@ export const cloudPluginCatchUpMethods = {
     _glyphIdEligibleForCatchUp(
         bridge: PatchSyncEngine,
         glyphId: string,
-        subsetIds: string[]
+        subsetIds: ReadonlySet<string> | string[]
     ): boolean {
-        if (subsetIds.includes(glyphId)) {
+        if (
+            subsetIds instanceof Set
+                ? subsetIds.has(glyphId)
+                : subsetIds.includes(glyphId)
+        ) {
             return true;
         }
         return (
@@ -258,6 +264,7 @@ export const cloudPluginCatchUpMethods = {
         }
         const tokens = bridge.listGlyphRevisionTokens?.() ?? [];
         const subsetIds = this._editingSubsetGlyphIdsForCatchUp(bridge);
+        const subsetIdSet = new Set(subsetIds);
         const requestedIds = glyphIds?.length
             ? glyphIds.filter(
                   (glyphId) =>
@@ -265,7 +272,7 @@ export const cloudPluginCatchUpMethods = {
                       this._glyphIdEligibleForCatchUp(
                           bridge,
                           glyphId,
-                          subsetIds
+                          subsetIdSet
                       )
               )
             : subsetIds;
@@ -496,6 +503,15 @@ export const cloudPluginCatchUpMethods = {
 
     _settleGlyphCatchUp(bridge, targets, reachedTail: Set<string>): void {
         const retryIds: string[] = [];
+        const workingSetBatch =
+            bridge.hasSparseWorkingSet?.() === true
+                ? {
+                      ids: new Set<string>(
+                          bridge.listSparseWorkingGlyphIds?.() ?? []
+                      ),
+                      dirty: false
+                  }
+                : null;
         // Every target leaves the in-flight set first, so one that fails
         // below never stays flagged in flight (and never blocks its later
         // revision stamps) while the rest of the batch settles.
@@ -510,7 +526,8 @@ export const cloudPluginCatchUpMethods = {
                     bridge,
                     target,
                     reachedTail,
-                    retryIds
+                    retryIds,
+                    workingSetBatch
                 );
             } catch (error) {
                 // One glyph’s settle failed: it is shown, and the others,
@@ -520,6 +537,9 @@ export const cloudPluginCatchUpMethods = {
                     error
                 );
             }
+        }
+        if (workingSetBatch?.dirty) {
+            bridge.replaceSparseWorkingGlyphIds?.([...workingSetBatch.ids]);
         }
         cloudPluginCatchUpMethods._finishGlyphCatchUpSettle.call(
             this,
@@ -533,7 +553,8 @@ export const cloudPluginCatchUpMethods = {
         bridge,
         target: { documentId: string; expectedRevision?: string },
         reachedTail: Set<string>,
-        retryIds: string[]
+        retryIds: string[],
+        workingSetBatch?: { ids: Set<string>; dirty: boolean } | null
     ): void {
         const glyphId = glyphIdFromDocumentId(target.documentId) ?? '';
         const resident =
@@ -619,22 +640,37 @@ export const cloudPluginCatchUpMethods = {
             resident &&
             !settledDeletion &&
             glyphId &&
-            bridge.hasSparseWorkingSet?.() === true &&
-            !(bridge.listSparseWorkingGlyphIds?.() ?? []).includes(glyphId)
+            bridge.hasSparseWorkingSet?.() === true
         ) {
             // Catch-up fetched it because this window needs it (editing
             // subset, already loaded, or asked for). Outside the working
             // set the next resident-closure pass would unload it again
             // and the window would lose the glyph until reload.
-            bridge.replaceSparseWorkingGlyphIds?.([
-                ...(bridge.listSparseWorkingGlyphIds?.() ?? []),
-                glyphId
-            ]);
-            recordCollabTrace(
-                'working-set-add',
-                [bridge.glyphNameForId?.(glyphId)].filter(Boolean),
-                { document: target.documentId, reason: 'catch-up' }
-            );
+            let added = false;
+            if (workingSetBatch) {
+                if (!workingSetBatch.ids.has(glyphId)) {
+                    workingSetBatch.ids.add(glyphId);
+                    workingSetBatch.dirty = true;
+                    added = true;
+                }
+            } else {
+                const currentWorkingIds =
+                    bridge.listSparseWorkingGlyphIds?.() ?? [];
+                if (!currentWorkingIds.includes(glyphId)) {
+                    bridge.replaceSparseWorkingGlyphIds?.([
+                        ...currentWorkingIds,
+                        glyphId
+                    ]);
+                    added = true;
+                }
+            }
+            if (added) {
+                recordCollabTrace(
+                    'working-set-add',
+                    [bridge.glyphNameForId?.(glyphId)].filter(Boolean),
+                    { document: target.documentId, reason: 'catch-up' }
+                );
+            }
         }
         if ((resident && modeled && current) || settledDeletion) {
             bridge.noteGlyphRevisionFetched?.(glyphId, target.expectedRevision);

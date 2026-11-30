@@ -991,6 +991,21 @@ function cloneSegmentPoint(point: SegmentPoint): SegmentPoint {
     return { x: point.x, y: point.y };
 }
 
+export function cloneJsonValue<T>(value: T): T {
+    if (
+        value === null ||
+        value === undefined ||
+        typeof value === 'boolean' ||
+        typeof value === 'string'
+    ) {
+        return value;
+    }
+    if (typeof value === 'number') {
+        return (Number.isFinite(value) ? value : null) as T;
+    }
+    return JSON.parse(JSON.stringify(value)) as T;
+}
+
 function cloneNodeData<T extends Babelfont.Node>(
     node: T,
     overrides: Partial<T> = {}
@@ -999,6 +1014,36 @@ function cloneNodeData<T extends Babelfont.Node>(
         ...node,
         ...overrides
     };
+}
+
+function areNodeArraysEqual(
+    left: readonly Babelfont.Node[],
+    right: readonly Babelfont.Node[]
+): boolean {
+    if (left.length !== right.length) {
+        return false;
+    }
+    for (let i = 0; i < left.length; i++) {
+        const a = left[i];
+        const b = right[i];
+        if (
+            a.x !== b.x ||
+            a.y !== b.y ||
+            a.nodetype !== b.nodetype ||
+            Boolean(a.smooth) !== Boolean(b.smooth) ||
+            a.id !== b.id
+        ) {
+            return false;
+        }
+        if (
+            a.format_specific !== b.format_specific &&
+            JSON.stringify(a.format_specific) !==
+                JSON.stringify(b.format_specific)
+        ) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function flattenedPathToStoredShape(path: Babelfont.Path): Babelfont.Path {
@@ -6151,28 +6196,24 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         );
     }
 
-    _slideSmoothOnCurve(
-        nodeIndex: number,
-        targetPoint: { x: number; y: number }
+    private _applySmoothPointSlideMutation(
+        buildMutation: (nodeArray: Babelfont.Node[]) => {
+            nodes: Babelfont.Node[];
+            insertedNodeIndex: number;
+            t: number;
+        } | null
     ): { insertedNodeIndex: number; changed: boolean; t: number } | null {
         return this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
             const nodeArray = this.getMutableNodeArray();
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            const mutation = buildSmoothPointSlideMutation(
-                nodeArray,
-                nodeIndex,
-                targetPoint,
-                this.closed
-            );
+            const mutation = buildMutation(nodeArray);
 
             if (!mutation) {
                 return null;
             }
 
-            const changed =
-                JSON.stringify(oldNodes) !== JSON.stringify(mutation.nodes);
-
+            const changed = !areNodeArraysEqual(oldNodes, mutation.nodes);
             if (!changed) {
                 return {
                     insertedNodeIndex: mutation.insertedNodeIndex,
@@ -6187,52 +6228,38 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             recordGranularNodesChange(this.getPath(), oldNodes, mutation.nodes);
             return {
                 insertedNodeIndex: mutation.insertedNodeIndex,
-                changed,
+                changed: true,
                 t: mutation.t
             };
         });
+    }
+
+    _slideSmoothOnCurve(
+        nodeIndex: number,
+        targetPoint: { x: number; y: number }
+    ): { insertedNodeIndex: number; changed: boolean; t: number } | null {
+        return this._applySmoothPointSlideMutation((nodeArray) =>
+            buildSmoothPointSlideMutation(
+                nodeArray,
+                nodeIndex,
+                targetPoint,
+                this.closed
+            )
+        );
     }
 
     _slideSmoothOnCurveAtT(
         nodeIndex: number,
         t: number
     ): { insertedNodeIndex: number; changed: boolean; t: number } | null {
-        return this.withDrawingFingerprintChangeEvent(() => {
-            assertModelMutationAllowed();
-            const nodeArray = this.getMutableNodeArray();
-            const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            const mutation = buildSmoothPointSlideMutationAtT(
+        return this._applySmoothPointSlideMutation((nodeArray) =>
+            buildSmoothPointSlideMutationAtT(
                 nodeArray,
                 nodeIndex,
                 t,
                 this.closed
-            );
-
-            if (!mutation) {
-                return null;
-            }
-
-            const changed =
-                JSON.stringify(oldNodes) !== JSON.stringify(mutation.nodes);
-
-            if (!changed) {
-                return {
-                    insertedNodeIndex: mutation.insertedNodeIndex,
-                    changed: false,
-                    t: mutation.t
-                };
-            }
-
-            this.data.nodes = mutation.nodes;
-            this._nodeWrappers = null;
-
-            recordGranularNodesChange(this.getPath(), oldNodes, mutation.nodes);
-            return {
-                insertedNodeIndex: mutation.insertedNodeIndex,
-                changed,
-                t: mutation.t
-            };
-        });
+            )
+        );
     }
 
     /**
@@ -15932,11 +15959,7 @@ export class Font extends ModelBase {
     }
 
     private clonePlainValue<T>(value: T): T {
-        if (value === undefined) {
-            return value;
-        }
-
-        return JSON.parse(JSON.stringify(value)) as T;
+        return cloneJsonValue(value);
     }
 
     private getAddStationInterpolationLocations(
@@ -16247,6 +16270,13 @@ export class Font extends ModelBase {
                 metadata.mastersOperation!.newValue
             ) as Babelfont.Master[];
 
+            const overlayGlyphsByName = new Map<string, Babelfont.Glyph>();
+            for (const glyph of overlayData.glyphs ?? []) {
+                if (glyph?.name) {
+                    overlayGlyphsByName.set(glyph.name, glyph);
+                }
+            }
+
             for (const operation of metadata.layerOperations) {
                 if (
                     operation.newValue === undefined ||
@@ -16254,9 +16284,7 @@ export class Font extends ModelBase {
                 ) {
                     continue;
                 }
-                const glyphData = overlayData.glyphs?.find(
-                    (glyph) => glyph.name === operation.glyphName
-                );
+                const glyphData = overlayGlyphsByName.get(operation.glyphName);
                 if (!glyphData) {
                     continue;
                 }
@@ -16311,27 +16339,38 @@ export class Font extends ModelBase {
             const autoGlyphNames = new Set(
                 autoTargets.map((target) => target.glyphName)
             );
-            const remaining = new Map(
-                autoTargets.map((target) => [target.glyphName, target])
-            );
+            const remaining = new Map<string, AutoTarget[]>();
+            for (const target of autoTargets) {
+                const list = remaining.get(target.glyphName);
+                if (list) {
+                    list.push(target);
+                } else {
+                    remaining.set(target.glyphName, [target]);
+                }
+            }
             const ordered: AutoTarget[] = [];
             while (remaining.size > 0) {
                 let progressed = false;
-                for (const [glyphName, target] of [...remaining]) {
-                    const blocked = target.componentRefs.some(
-                        (reference) =>
-                            autoGlyphNames.has(reference) &&
-                            remaining.has(reference)
+                for (const [glyphName, targets] of [...remaining]) {
+                    const blocked = targets.some((target) =>
+                        target.componentRefs.some(
+                            (reference) =>
+                                reference !== glyphName &&
+                                autoGlyphNames.has(reference) &&
+                                remaining.has(reference)
+                        )
                     );
                     if (blocked) {
                         continue;
                     }
-                    ordered.push(target);
+                    ordered.push(...targets);
                     remaining.delete(glyphName);
                     progressed = true;
                 }
                 if (!progressed) {
-                    ordered.push(...remaining.values());
+                    for (const targets of remaining.values()) {
+                        ordered.push(...targets);
+                    }
                     break;
                 }
             }
@@ -16346,22 +16385,20 @@ export class Font extends ModelBase {
                 layer: Babelfont.Layer;
             }> = [];
             for (const target of ordered) {
-                const before = JSON.stringify(target.drawing.toJSON());
+                const beforeJson = JSON.stringify(target.drawing.toJSON());
                 const changed =
                     target.drawing.rebuildAutomaticComposition(sourceDataCache);
                 if (!changed) {
                     continue;
                 }
-                const afterData = this.clonePlainValue(
-                    target.drawing.toJSON()
-                ) as Babelfont.Layer;
-                if (JSON.stringify(afterData) === before) {
+                const afterJson = JSON.stringify(target.drawing.toJSON());
+                if (afterJson === beforeJson) {
                     continue;
                 }
                 overrides.push({
                     glyphName: target.glyphName,
                     layerId: target.drawingId,
-                    layer: afterData
+                    layer: JSON.parse(afterJson) as Babelfont.Layer
                 });
             }
             return overrides;

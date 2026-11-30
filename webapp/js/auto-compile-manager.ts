@@ -9,7 +9,6 @@ import fontManager from './font-manager';
     let isEnabled = true;
     let isCompiling = false; // Prevent overlapping compilations
     let loopRunning = false;
-    let animationFrameId: number | null = null;
     let initialCheckTimeoutId: number | null = null;
     let isStartupBlocked = false;
     let triggerQueued = false;
@@ -45,8 +44,7 @@ import fontManager from './font-manager';
     }
 
     /**
-     * Continuous check loop using requestAnimationFrame
-     * Runs every frame to detect changes and compile immediately
+     * One-shot check invoked on startup or when re-enabled / unblocked.
      */
     function checkLoop() {
         if (!isEnabled) {
@@ -56,7 +54,6 @@ import fontManager from './font-manager';
 
         if (isStartupBlocked) {
             loopRunning = false;
-            animationFrameId = null;
             return;
         }
 
@@ -67,26 +64,24 @@ import fontManager from './font-manager';
             !isCurrentRequestFailureLatched()
         ) {
             // Trigger compilation immediately (non-blocking); triggerCompilation
-            // drains any edits arriving mid-flight, so no rAF spin is needed.
+            // drains any edits arriving mid-flight, so no polling loop is needed.
             loopRunning = false;
-            animationFrameId = null;
             triggerCompilation().catch((err) => {
                 console.error('Compilation error:', err);
                 isCompiling = false; // Reset flag on error
             });
         } else {
-            // Nothing to do (or compilation already in flight) - stop the loop to save CPU
+            // Nothing to do (or compilation already in flight)
             loopRunning = false;
-            animationFrameId = null;
         }
     }
 
     /**
-     * Start the continuous check loop
+     * Schedule a deferred one-shot check (used on startup / enable / unblock).
      */
     function startLoop() {
         if (loopRunning) {
-            return; // Already running
+            return; // Already scheduled
         }
         loopRunning = true;
         if (initialCheckTimeoutId !== null) {
@@ -99,16 +94,12 @@ import fontManager from './font-manager';
     }
 
     /**
-     * Stop the continuous check loop
+     * Cancel any pending deferred check.
      */
     function stopLoop() {
         if (initialCheckTimeoutId !== null) {
             clearTimeout(initialCheckTimeoutId);
             initialCheckTimeoutId = null;
-        }
-        if (animationFrameId !== null) {
-            cancelAnimationFrame(animationFrameId);
-            animationFrameId = null;
         }
         loopRunning = false;
     }
@@ -199,15 +190,11 @@ import fontManager from './font-manager';
     }
 
     /**
-     * Called when data changes to trigger compilation check.
-     * Now just ensures the loop is running.
+     * Called when data changes to trigger compilation via a microtask.
      */
     function checkAndSchedule() {
         if (!isEnabled) {
             return;
-        }
-        if (!loopRunning) {
-            startLoop();
         }
         queueImmediateTrigger();
     }

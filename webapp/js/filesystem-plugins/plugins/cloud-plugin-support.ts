@@ -483,6 +483,54 @@ export function canonicalizeCloudExportFontJson(
     return fontJson;
 }
 
+function isCanonicalNumericPair(
+    actual: unknown,
+    expected: readonly number[]
+): boolean {
+    return (
+        Array.isArray(actual) &&
+        actual.length === 2 &&
+        typeof actual[0] === 'number' &&
+        typeof actual[1] === 'number' &&
+        actual[0] === expected[0] &&
+        actual[1] === expected[1]
+    );
+}
+
+function isCanonicalComponentTransform(
+    transform: unknown,
+    normalizedTransform: Record<string, unknown>
+): boolean {
+    if (
+        !transform ||
+        typeof transform !== 'object' ||
+        Array.isArray(transform)
+    ) {
+        return false;
+    }
+    const candidate = transform as Record<string, unknown>;
+    if (Object.keys(candidate).length !== 5) {
+        return false;
+    }
+    return (
+        candidate.order === normalizedTransform.order &&
+        typeof candidate.rotation === 'number' &&
+        candidate.rotation === normalizedTransform.rotation &&
+        isCanonicalNumericPair(
+            candidate.translation,
+            normalizedTransform.translation as number[]
+        ) &&
+        isCanonicalNumericPair(
+            candidate.scale,
+            normalizedTransform.scale as number[]
+        ) &&
+        isCanonicalNumericPair(
+            candidate.skew,
+            normalizedTransform.skew as number[]
+        )
+    );
+}
+
 export function validateCloudExportForFontOpen(
     fontJson: Record<string, unknown>,
     _operation: 'open' | 'save' = 'open'
@@ -529,18 +577,10 @@ export function validateCloudExportForFontOpen(
             const normalizedTransform = normalizeCloudComponentTransform(
                 componentShape.transform
             );
-            const transform = componentShape.transform;
             if (
-                !transform ||
-                typeof transform !== 'object' ||
-                Array.isArray(transform) ||
-                Object.keys(transform).length !==
-                    Object.keys(normalizedTransform).length ||
-                !Object.keys(normalizedTransform).every(
-                    (key) =>
-                        JSON.stringify(
-                            (transform as Record<string, unknown>)[key]
-                        ) === JSON.stringify(normalizedTransform[key])
+                !isCanonicalComponentTransform(
+                    componentShape.transform,
+                    normalizedTransform
                 )
             ) {
                 throw new TypeError(

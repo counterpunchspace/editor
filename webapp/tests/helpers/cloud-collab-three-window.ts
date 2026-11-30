@@ -587,15 +587,6 @@ export async function overviewTileState(
             const tileLocation = overview?.currentLocation ?? {};
             const sameLocation =
                 JSON.stringify(tileLocation) === JSON.stringify(fixedLocation);
-            const [atTile, atTileBinaryDigests, atFixedOrNull] =
-                await Promise.all([
-                    outlinesAt(tileLocation),
-                    binaryDigestsAt(tileLocation),
-                    sameLocation
-                        ? Promise.resolve(null)
-                        : outlinesAt(fixedLocation)
-                ]);
-            const atFixed = atFixedOrNull ?? atTile;
             const tiles = Array.from(
                 overview?.tiles?.values?.() ?? []
             ) as Array<{
@@ -607,11 +598,41 @@ export async function overviewTileState(
                     width?: unknown;
                 };
             }>;
+            const tileByName = new Map(
+                tiles.map((entry) => [entry.glyphName, entry])
+            );
+            const needsLegacyTileOutlines =
+                sameLocation ||
+                names.some((name) => {
+                    const cached = tileByName.get(name)?.cachedData;
+                    return !!cached && !cached.__compiledTileGlyph;
+                });
+            const needsBinaryTileDigests = names.some(
+                (name) =>
+                    !!tileByName.get(name)?.cachedData?.__compiledTileGlyph
+            );
+            const [atTileOrNull, atTileBinaryDigests, atFixedOrNull] =
+                await Promise.all([
+                    needsLegacyTileOutlines
+                        ? outlinesAt(tileLocation)
+                        : Promise.resolve(null),
+                    needsBinaryTileDigests
+                        ? binaryDigestsAt(tileLocation)
+                        : Promise.resolve(new Map<string, string>()),
+                    sameLocation
+                        ? Promise.resolve(null)
+                        : outlinesAt(fixedLocation)
+                ]);
+            const atTile = atTileOrNull ?? [];
+            const atFixed = atFixedOrNull ?? atTile;
+            const atTileByName = new Map(
+                atTile.map((outline) => [outline.name, outline] as const)
+            );
+            const atFixedByName = new Map(
+                atFixed.map((outline) => [outline.name, outline] as const)
+            );
             return names.map((name) => {
-                const tile = tiles.find((entry) => entry.glyphName === name);
-                const current = drawable(
-                    atTile.find((outline) => outline.name === name)
-                );
+                const tile = tileByName.get(name);
                 const cached = tile?.cachedData;
                 const tileStale = cached?.__compiledTileGlyph
                     ? typeof cached.geometryDigest === 'string' &&
@@ -623,13 +644,11 @@ export async function overviewTileState(
                       drawable({
                           shapes: cached.shapes,
                           width: cached.width
-                      }) !== current;
+                      }) !== drawable(atTileByName.get(name));
                 return {
                     name,
                     tileStale,
-                    outline: drawable(
-                        atFixed.find((outline) => outline.name === name)
-                    )
+                    outline: drawable(atFixedByName.get(name))
                 };
             });
         },

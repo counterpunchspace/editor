@@ -58,10 +58,29 @@ export function decodeCollabLiveFrames(bytes: Uint8Array): Array<{
     return frames;
 }
 
+let cachedTextDecoder: TextDecoder | null | undefined;
+let cachedTextEncoder: TextEncoder | null | undefined;
+
+function getTextDecoder(): TextDecoder | null {
+    if (cachedTextDecoder === undefined) {
+        cachedTextDecoder =
+            typeof TextDecoder === 'function' ? new TextDecoder() : null;
+    }
+    return cachedTextDecoder;
+}
+
+function getTextEncoder(): TextEncoder {
+    if (!cachedTextEncoder) {
+        cachedTextEncoder = new TextEncoder();
+    }
+    return cachedTextEncoder;
+}
+
 export function utf8Decode(bytes: Uint8Array): string {
-    if (typeof TextDecoder === 'function') {
+    const decoder = getTextDecoder();
+    if (decoder) {
         try {
-            return new TextDecoder().decode(bytes);
+            return decoder.decode(bytes);
         } catch {
             /* fall through */
         }
@@ -289,9 +308,10 @@ export type LiveUpdatePayloadFields = {
     collaborationMessages?: CollaborationMessageEnvelope[] | null;
 };
 
-export function encodeLiveUpdatePayload(
-    fields: LiveUpdatePayloadFields
-): Uint8Array {
+function encodeLiveUpdateBuffer(
+    fields: LiveUpdatePayloadFields,
+    headerBytes: number
+): { out: Uint8Array; payloadLen: number } {
     const extra: Record<string, unknown> = {};
     if (fields.clientTransactionId) {
         extra.clientTransactionId = fields.clientTransactionId;
@@ -302,26 +322,32 @@ export function encodeLiveUpdatePayload(
     ) {
         extra.collaborationMessages = fields.collaborationMessages;
     }
-    const utf8 = new TextEncoder();
+    const utf8 = getTextEncoder();
     const clientIdBytes = utf8.encode(String(fields.clientId || ''));
     const extraBytes = Object.keys(extra).length
         ? utf8.encode(JSON.stringify(extra))
         : new Uint8Array(0);
     const body = fields.update || new Uint8Array();
-    const out = new Uint8Array(
-        16 + clientIdBytes.length + body.byteLength + extraBytes.length
-    );
+    const payloadLen =
+        16 + clientIdBytes.length + body.byteLength + extraBytes.length;
+    const out = new Uint8Array(headerBytes + payloadLen);
     const view = new DataView(out.buffer);
-    view.setInt32(0, Number(fields.seq || 0), false);
-    view.setUint32(4, clientIdBytes.length, false);
-    out.set(clientIdBytes, 8);
-    const updateLenOff = 8 + clientIdBytes.length;
+    view.setInt32(headerBytes, Number(fields.seq || 0), false);
+    view.setUint32(headerBytes + 4, clientIdBytes.length, false);
+    out.set(clientIdBytes, headerBytes + 8);
+    const updateLenOff = headerBytes + 8 + clientIdBytes.length;
     view.setUint32(updateLenOff, body.byteLength, false);
     out.set(body, updateLenOff + 4);
     const extraLenOff = updateLenOff + 4 + body.byteLength;
     view.setUint32(extraLenOff, extraBytes.length, false);
     out.set(extraBytes, extraLenOff + 4);
-    return out;
+    return { out, payloadLen };
+}
+
+export function encodeLiveUpdatePayload(
+    fields: LiveUpdatePayloadFields
+): Uint8Array {
+    return encodeLiveUpdateBuffer(fields, 0).out;
 }
 
 /**
@@ -332,13 +358,11 @@ export function encodeLiveUpdatePayload(
 export function encodeLiveUpdateFrame(
     fields: LiveUpdatePayloadFields
 ): Uint8Array {
-    const payload = encodeLiveUpdatePayload(fields);
-    const out = new Uint8Array(16 + payload.byteLength);
+    const { out, payloadLen } = encodeLiveUpdateBuffer(fields, 16);
     const view = new DataView(out.buffer);
     view.setUint32(0, FRAME_TYPE.LIVE_UPDATE, false);
     view.setUint32(4, 0, false);
     view.setUint32(8, 0, false);
-    view.setUint32(12, payload.byteLength, false);
-    out.set(payload, 16);
+    view.setUint32(12, payloadLen, false);
     return out;
 }

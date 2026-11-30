@@ -1348,10 +1348,19 @@ export class CloudLiveSession {
             ) {
                 return true;
             }
-            const candidates = this._wal.recordsFor(resolvedDocumentId);
-            const existing = candidates.find(
-                (record) => record.clientTransactionId === messageKey
-            );
+            const existing =
+                typeof this._wal.getRecord === 'function'
+                    ? this._wal.getRecord({
+                          assetId: this._options.assetId,
+                          documentId: resolvedDocumentId,
+                          clientTransactionId: messageKey
+                      })
+                    : this._wal
+                          .recordsFor(resolvedDocumentId)
+                          .find(
+                              (record) =>
+                                  record.clientTransactionId === messageKey
+                          );
             const clientTransactionId =
                 existing?.clientTransactionId || messageKey;
             await this._wal.append({
@@ -2079,8 +2088,14 @@ export class CloudLiveSession {
                 })
                 .finally(() => {
                     outbox.sending = false;
-                    this._httpPublishActive -= 1;
                     this._httpPublishInFlight.delete(running);
+                    if (this._disconnected) {
+                        return;
+                    }
+                    this._httpPublishActive = Math.max(
+                        0,
+                        this._httpPublishActive - 1
+                    );
                     if (!outbox.packets.length && !outbox.halted) {
                         this._httpOutboxes.delete(documentId);
                     }

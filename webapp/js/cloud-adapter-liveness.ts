@@ -16,19 +16,15 @@ export const cloudAdapterLivenessMethods = {
         if (this._destroyed || !this._ws) {
             return;
         }
-        this._pingTimer = setInterval(() => {
-            this._sendPing();
-        }, CLOUD_PING_INTERVAL_MS);
         this._livenessTimer = setInterval(() => {
             this._checkLiveness();
+            if (!this._destroyed && this._ws) {
+                this._sendPing();
+            }
         }, CLOUD_PING_INTERVAL_MS);
     },
 
     _stopLiveness(): void {
-        if (this._pingTimer !== null) {
-            clearInterval(this._pingTimer);
-            this._pingTimer = null;
-        }
         if (this._livenessTimer !== null) {
             clearInterval(this._livenessTimer);
             this._livenessTimer = null;

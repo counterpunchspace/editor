@@ -37,15 +37,18 @@ export function copyUpdateBytes(bytes: Uint8Array): Uint8Array {
     return bytes.slice();
 }
 
+const BASE64_CHUNK_BYTES = 0x4000;
+
 export function bytesToBase64(bytes: Uint8Array): string {
     if (!bytes?.byteLength) {
         return '';
     }
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += 1) {
-        binary += String.fromCharCode(bytes[i]);
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += BASE64_CHUNK_BYTES) {
+        const end = Math.min(i + BASE64_CHUNK_BYTES, bytes.length);
+        chunks.push(String.fromCharCode(...bytes.subarray(i, end)));
     }
-    return btoa(binary);
+    return btoa(chunks.join(''));
 }
 
 export function base64ToBytes(encoded: string | undefined): Uint8Array {
@@ -171,7 +174,6 @@ function persistableRecord(record: CloudWalRecord): CloudWalRecord & {
     }
     return {
         ...normalized,
-        updateBytes: copyUpdateBytes(normalized.updateBytes),
         key: recordKey(normalized)
     };
 }
@@ -309,6 +311,15 @@ export class CloudDurableWal {
         for (const listener of this._changeListeners) {
             listener();
         }
+    }
+
+    getRecord(
+        record: Pick<
+            CloudWalRecord,
+            'assetId' | 'documentId' | 'clientTransactionId'
+        >
+    ): CloudWalRecord | undefined {
+        return this._records.get(recordKey(record));
     }
 
     recordsFor(documentId?: string): CloudWalRecord[] {

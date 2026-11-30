@@ -2023,9 +2023,16 @@ function replaceYArrayOrder(
     }
 }
 
+const MAX_LCS_DP_CELLS = 4_000_000;
+
 /**
  * Shared LCS-based diff on a `Y.Array`. Compares elements by `getKey`,
  * keeping matching entries in place and inserting new ones via `toInserted`.
+ *
+ * Strips common prefix/suffix in O(min(m, n)) first so single-element edits
+ * on large arrays (e.g. CJK `glyphOrder`) allocate zero DP cells, uses
+ * `Uint32Array` to avoid 16-bit overflow above 65,535 elements, and coalesces
+ * contiguous deletes/inserts into batched Y.Array operations.
  */
 function diffYArrayWith<T>(
     arr: Y.Array<unknown>,
@@ -2038,41 +2045,70 @@ function diffYArrayWith<T>(
     const currentKeys = current.map(getCurrentKey);
     const nextKeys = nextValues.map(getNextKey);
 
+    const minLen = Math.min(currentKeys.length, nextKeys.length);
+    let prefix = 0;
+    while (prefix < minLen && currentKeys[prefix] === nextKeys[prefix]) {
+        prefix++;
+    }
+
     // Fast path: identical
-    if (
-        currentKeys.length === nextKeys.length &&
-        currentKeys.every((key, idx) => key === nextKeys[idx])
-    ) {
+    if (prefix === currentKeys.length && prefix === nextKeys.length) {
         return;
     }
 
-    // Fast path: empty current → just insert
-    if (current.length === 0) {
-        if (nextValues.length > 0) {
-            arr.insert(0, nextValues.map(toInserted));
+    let suffix = 0;
+    while (
+        suffix < minLen - prefix &&
+        currentKeys[currentKeys.length - 1 - suffix] ===
+            nextKeys[nextKeys.length - 1 - suffix]
+    ) {
+        suffix++;
+    }
+
+    const m = currentKeys.length - prefix - suffix;
+    const n = nextKeys.length - prefix - suffix;
+
+    // Fast path: pure insert in the middle
+    if (m === 0) {
+        if (n > 0) {
+            arr.insert(
+                prefix,
+                nextValues.slice(prefix, prefix + n).map(toInserted)
+            );
         }
         return;
     }
 
-    // Fast path: empty next → just delete all
-    if (nextValues.length === 0) {
-        arr.delete(0, current.length);
+    // Fast path: pure delete in the middle
+    if (n === 0) {
+        arr.delete(prefix, m);
         return;
     }
 
-    // Compute LCS DP table
-    const m = currentKeys.length;
-    const n = nextKeys.length;
-    const dp: Uint16Array[] = Array.from(
+    // Guard against OOM / main-thread stalls on huge completely-diverged slices
+    if (m * n > MAX_LCS_DP_CELLS) {
+        arr.delete(prefix, m);
+        arr.insert(
+            prefix,
+            nextValues.slice(prefix, prefix + n).map(toInserted)
+        );
+        return;
+    }
+
+    // Compute LCS DP table on the trimmed middle slice
+    const dp: Uint32Array[] = Array.from(
         { length: m + 1 },
-        () => new Uint16Array(n + 1)
+        () => new Uint32Array(n + 1)
     );
     for (let i = 1; i <= m; i++) {
+        const curKey = currentKeys[prefix + i - 1];
+        const row = dp[i];
+        const prevRow = dp[i - 1];
         for (let j = 1; j <= n; j++) {
-            if (currentKeys[i - 1] === nextKeys[j - 1]) {
-                dp[i][j] = dp[i - 1][j - 1] + 1;
+            if (curKey === nextKeys[prefix + j - 1]) {
+                row[j] = prevRow[j - 1] + 1;
             } else {
-                dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+                row[j] = prevRow[j] >= row[j - 1] ? prevRow[j] : row[j - 1];
             }
         }
     }
@@ -2084,12 +2120,16 @@ function diffYArrayWith<T>(
     let i = m;
     let j = n;
     while (i > 0 || j > 0) {
-        if (i > 0 && j > 0 && currentKeys[i - 1] === nextKeys[j - 1]) {
+        if (
+            i > 0 &&
+            j > 0 &&
+            currentKeys[prefix + i - 1] === nextKeys[prefix + j - 1]
+        ) {
             ops.push({ type: 'keep' });
             i--;
             j--;
         } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-            ops.push({ type: 'insert', value: nextValues[j - 1] });
+            ops.push({ type: 'insert', value: nextValues[prefix + j - 1] });
             j--;
         } else {
             ops.push({ type: 'delete' });
@@ -2098,19 +2138,32 @@ function diffYArrayWith<T>(
     }
     ops.reverse();
 
-    // Apply operations using a cursor into the Y.Array.
-    // - keep: advance cursor
-    // - delete: delete at cursor (next element shifts down, cursor stays)
-    // - insert: insert at cursor, advance cursor
-    let cursor = 0;
-    for (const op of ops) {
+    // Apply operations using a cursor into the Y.Array, coalescing contiguous
+    // deletes and inserts into single Yjs calls.
+    let cursor = prefix;
+    let idx = 0;
+    while (idx < ops.length) {
+        const op = ops[idx];
         if (op.type === 'keep') {
             cursor++;
+            idx++;
         } else if (op.type === 'delete') {
-            arr.delete(cursor, 1);
+            let count = 0;
+            while (idx < ops.length && ops[idx].type === 'delete') {
+                count++;
+                idx++;
+            }
+            arr.delete(cursor, count);
         } else {
-            arr.insert(cursor, [toInserted(op.value)]);
-            cursor++;
+            const batch: unknown[] = [];
+            while (idx < ops.length && ops[idx].type === 'insert') {
+                batch.push(
+                    toInserted((ops[idx] as { type: 'insert'; value: T }).value)
+                );
+                idx++;
+            }
+            arr.insert(cursor, batch);
+            cursor += batch.length;
         }
     }
 }

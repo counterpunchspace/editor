@@ -31,7 +31,11 @@ import {
     DRAWING_SHAPE_DATA_KEY
 } from './drawing-geometry-ydoc';
 import { isGlyphRevisionPath } from './filesystem-plugins/cloud-document-set';
-import { Font, withSuppressedModelRecording } from './babelfont-model';
+import {
+    cloneJsonValue,
+    Font,
+    withSuppressedModelRecording
+} from './babelfont-model';
 import {
     WindowSync,
     createWindowSyncChannelName,
@@ -268,11 +272,7 @@ export function getCommittedChangeRefreshPromise(): Promise<void> {
 }
 
 function cloneBridgeValue<T>(value: T): T {
-    if (value === undefined) {
-        return value;
-    }
-
-    return JSON.parse(JSON.stringify(value)) as T;
+    return cloneJsonValue(value);
 }
 
 function isAnchorPath(path: (string | number)[]): boolean {
@@ -2090,7 +2090,10 @@ export function createRemoteCascadePreviewHost(
             }),
         repaint: notifyGlyphs,
         settle: (targets, sources, stillPending) => {
-            if (window.cloudPlugin?.canMutateCurrentAsset?.() === false) {
+            if (
+                bridge.isReadOnly?.() === true ||
+                window.cloudPlugin?.canMutateCurrentAsset?.() === false
+            ) {
                 revert(targets);
                 return [];
             }
@@ -2115,7 +2118,10 @@ export function createRemoteCascadePreviewHost(
             return written;
         },
         repairComposites: (glyphNames, stillPending) => {
-            if (window.cloudPlugin?.canMutateCurrentAsset?.() === false) {
+            if (
+                bridge.isReadOnly?.() === true ||
+                window.cloudPlugin?.canMutateCurrentAsset?.() === false
+            ) {
                 return [];
             }
             const stale = recomposeStaleComposites(

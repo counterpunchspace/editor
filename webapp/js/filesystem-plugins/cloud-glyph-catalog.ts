@@ -757,6 +757,7 @@ export function incompleteCloudSeedReason(
         return 'Cloud seed blocked: glyph catalog is missing.';
     }
     const liveIds = liveCatalogGlyphIds(owned.glyphCatalog);
+    const liveIdSet = new Set(liveIds);
     const loadedIds = new Set(
         listGlyphRecords(fontJson)
             .map((glyph) => ensureImmutableGlyphId(glyph))
@@ -768,7 +769,7 @@ export function incompleteCloudSeedReason(
     }
     const extraBodies = [...loadedIds].filter(
         (glyphId) =>
-            !liveIds.includes(glyphId) &&
+            !liveIdSet.has(glyphId) &&
             owned.glyphCatalog[glyphId]?.deleted !== true
     );
     if (extraBodies.length) {

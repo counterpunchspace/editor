@@ -1038,7 +1038,7 @@ export async function openFuzzGlyph(
     const wght = FUZZ_STATIONS.find(
         (station) => station.id === stationId
     )!.wght;
-    await page.evaluate(
+    const selected = await page.evaluate(
         async ({ text, name, location }) => {
             const w = window as any;
             const canvas = w.glyphCanvas;
@@ -1059,9 +1059,15 @@ export async function openFuzzGlyph(
             await canvas.doUIUpdateAsync?.();
             await canvas.outlineEditor.autoSelectMatchingDrawing?.();
             await canvas.doUIUpdateAsync?.();
+            return canvas.outlineEditor?.currentGlyphName === name
+                ? canvas.outlineEditor.selectedDrawingId
+                : null;
         },
         { text: FUZZ_TEXT, name: glyphName, location: wght }
     );
+    if (selected === stationId) {
+        return;
+    }
     await expect
         .poll(
             () =>
@@ -2518,14 +2524,18 @@ export function fuzzEditOpenGlyph(edit: FuzzEdit): string {
  * Both are shaped with the fuzz text at the comparison location; each
  * glyph’s outline and advance must match.
  */
-export async function readCompiledOutlines(page: Page): Promise<{
+export async function readCompiledOutlines(
+    page: Page,
+    options?: { skipFreshCompile?: boolean }
+): Promise<{
     editing: Array<{ path: string; advance: number }> | null;
     fresh: Array<{ path: string; advance: number }> | null;
     freshHash?: string | null;
+    seedHash?: string | null;
     error?: string;
 }> {
     return page.evaluate(
-        async ({ text, location, cacheKey }) => {
+        async ({ text, location, cacheKey, skipFreshCompile }) => {
             const w = window as any;
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const editingBytes: Uint8Array | null = w.fontManager?.editingFont;
@@ -2534,6 +2544,7 @@ export async function readCompiledOutlines(page: Page): Promise<{
                     editing: null,
                     fresh: null,
                     freshHash: null,
+                    seedHash: null,
                     error: 'not compiled'
                 };
             }
@@ -2552,6 +2563,48 @@ export async function readCompiledOutlines(page: Page): Promise<{
                     hash = Math.imul(hash, 16777619);
                 }
                 return `fnv32:${bytes.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+            };
+            const hashDocumentSet = async (
+                docs: Array<{ documentId: string; bytes: Uint8Array }> | null
+            ): Promise<string | null> => {
+                if (!Array.isArray(docs) || docs.length === 0) {
+                    return null;
+                }
+                const sorted = [...docs].sort((a, b) =>
+                    a.documentId < b.documentId
+                        ? -1
+                        : a.documentId > b.documentId
+                          ? 1
+                          : 0
+                );
+                const encoder = new TextEncoder();
+                const encodedIds = sorted.map((doc) =>
+                    encoder.encode(doc.documentId)
+                );
+                let totalLen = 0;
+                for (let i = 0; i < sorted.length; i++) {
+                    totalLen +=
+                        4 +
+                        encodedIds[i].byteLength +
+                        4 +
+                        sorted[i].bytes.byteLength;
+                }
+                const combined = new Uint8Array(totalLen);
+                const view = new DataView(combined.buffer);
+                let offset = 0;
+                for (let i = 0; i < sorted.length; i++) {
+                    const idBytes = encodedIds[i];
+                    const docBytes = sorted[i].bytes;
+                    view.setUint32(offset, idBytes.byteLength, true);
+                    offset += 4;
+                    combined.set(idBytes, offset);
+                    offset += idBytes.byteLength;
+                    view.setUint32(offset, docBytes.byteLength, true);
+                    offset += 4;
+                    combined.set(docBytes, offset);
+                    offset += docBytes.byteLength;
+                }
+                return hashBytes(combined);
             };
             const shape = (bytes: Uint8Array) => {
                 const blob = hb.createBlob(bytes);
@@ -2574,6 +2627,15 @@ export async function readCompiledOutlines(page: Page): Promise<{
             };
             try {
                 const documents = w.fontManager.buildWorkerSeedDocumentSet();
+                const seedHash = await hashDocumentSet(documents);
+                if (skipFreshCompile) {
+                    return {
+                        editing: shape(new Uint8Array(editingBytes)),
+                        fresh: null,
+                        freshHash: null,
+                        seedHash
+                    };
+                }
                 await w.fullFontCompilation.seedWorkerDocumentSet(documents);
                 w.fullFontCompilation.setCompileFeatureOverlay('');
                 const compiled = await w.fullFontCompilation.compileCached(
@@ -2586,7 +2648,8 @@ export async function readCompiledOutlines(page: Page): Promise<{
                 return {
                     editing: shape(new Uint8Array(editingBytes)),
                     fresh: shape(freshBytes),
-                    freshHash
+                    freshHash,
+                    seedHash
                 };
             } catch (error) {
                 w[cacheKey] = null;
@@ -2594,6 +2657,7 @@ export async function readCompiledOutlines(page: Page): Promise<{
                     editing: null,
                     fresh: null,
                     freshHash: null,
+                    seedHash: null,
                     error:
                         error instanceof Error ? error.message : String(error)
                 };
@@ -2602,7 +2666,8 @@ export async function readCompiledOutlines(page: Page): Promise<{
         {
             text: FUZZ_TEXT,
             location: FUZZ_COMPARE_LOCATION,
-            cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY
+            cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY,
+            skipFreshCompile: options?.skipFreshCompile === true
         }
     );
 }

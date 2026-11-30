@@ -1669,16 +1669,16 @@ self.onmessage = async (event) => {
                         hasNonGlyphShard = true;
                     }
                 }
-                if (preserveLocalFont === true) {
-                    if (hasNonGlyphShard) {
+                if (hasNonGlyphShard) {
+                    if (preserveLocalFont === true) {
                         merge_ydoc_set_into_font_cache();
-                    } else if (seededGlyphIds.length > 0) {
-                        patch_seeded_glyph_shards_into_font_cache(
-                            JSON.stringify(seededGlyphIds)
-                        );
+                    } else {
+                        rebuild_caches_from_ydoc_set();
                     }
-                } else {
-                    rebuild_caches_from_ydoc_set();
+                } else if (seededGlyphIds.length > 0) {
+                    patch_seeded_glyph_shards_into_font_cache(
+                        JSON.stringify(seededGlyphIds)
+                    );
                 }
                 self.postMessage({
                     id,

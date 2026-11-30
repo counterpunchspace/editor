@@ -1116,16 +1116,21 @@ test.describe('cloud collaboration fuzz', () => {
                         const waitCMs = performance.now() - tWaitC;
                         const tOut = performance.now();
                         let outlinePolls = 0;
+                        const isReference = index === 0;
                         let compiled = await withinTime(
-                            readCompiledOutlines(window.page),
+                            readCompiledOutlines(window.page, {
+                                skipFreshCompile: !isReference
+                            }),
                             180000,
-                            `${window.name}: compiling its font fresh`
+                            isReference
+                                ? `${window.name}: compiling its font fresh`
+                                : `${window.name}: reading its editing font & seed hash`
                         );
                         const outlinesMatch = (result: typeof compiled) =>
                             !result.error &&
                             JSON.stringify(result.editing) ===
                                 JSON.stringify(result.fresh);
-                        if (!outlinesMatch(compiled)) {
+                        if (isReference && !outlinesMatch(compiled)) {
                             await expect
                                 .poll(
                                     async () => {
@@ -1139,7 +1144,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     },
                                     {
                                         timeout: 60000,
-                                        intervals: [500, 1000, 2000],
+                                        intervals: [100, 200, 500, 1000],
                                         message: `${label}: compiled outlines in ${window.name} are stale`
                                     }
                                 )
@@ -1240,7 +1245,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     },
                                     {
                                         timeout: 30000,
-                                        intervals: [500, 1000, 2000],
+                                        intervals: [100, 200, 500, 1000],
                                         message: `${label}: stale overview tiles in ${window.name}`
                                     }
                                 )
@@ -1281,8 +1286,71 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 const referenceRun = results[0].run;
                 const referenceTiles = results[0].outlines;
-                const referenceFreshHash = results[0].compiled.freshHash;
+                const referenceSeedHash = results[0].compiled.seedHash;
                 await checkBinaryForWindow(windows[0], results[0].rawBinary);
+                // If a peer's async editing compile was still catching up when
+                // readCompiledOutlines ran in parallel, poll it to match M's
+                // verified editing/fresh run (preserving stale-compile checks).
+                await Promise.all(
+                    results.slice(1).map(async (entry) => {
+                        if (
+                            !entry.compiled.error &&
+                            entry.run === referenceRun
+                        ) {
+                            return;
+                        }
+                        await expect
+                            .poll(
+                                async () => {
+                                    entry.outlinePolls++;
+                                    entry.compiled = await withinTime(
+                                        readCompiledOutlines(
+                                            entry.window.page,
+                                            { skipFreshCompile: true }
+                                        ),
+                                        180000,
+                                        `${entry.window.name}: reading its editing font & seed hash`
+                                    );
+                                    entry.run = JSON.stringify(
+                                        entry.compiled.editing
+                                    );
+                                    return (
+                                        !entry.compiled.error &&
+                                        entry.run === referenceRun
+                                    );
+                                },
+                                {
+                                    timeout: 60000,
+                                    intervals: [100, 200, 500, 1000],
+                                    message: `${label}: compiled outlines in ${entry.window.name} are stale`
+                                }
+                            )
+                            .toBe(true)
+                            .catch(async (error) => {
+                                const previews = await entry.window.page
+                                    .evaluate(() =>
+                                        (
+                                            (window as any).remoteCascadePreview
+                                                ?.pendingTargets ?? []
+                                        ).map(
+                                            (target: {
+                                                glyphName: string;
+                                                layerId: string;
+                                            }) =>
+                                                `${target.glyphName}/${target.layerId}`
+                                        )
+                                    )
+                                    .catch(() => []);
+                                const why = `${await diagnoseStaleCompile(entry.window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
+                                record(
+                                    `${label}: ${entry.window.name} stale compile: ${why}`
+                                );
+                                throw new Error(
+                                    `${error instanceof Error ? error.message : String(error)}\n${why}\n${entry.compiled.error ?? ''}\nediting ${entry.run}\nref     ${referenceRun}`
+                                );
+                            });
+                    })
+                );
                 for (let index = 1; index < results.length; index++) {
                     const entry = results[index];
                     expect(
@@ -1294,21 +1362,36 @@ test.describe('cloud collaboration fuzz', () => {
                         `${label}: overview outlines in ${entry.window.name} differ from M`
                     ).toBe(referenceTiles);
                 }
-                // Skip redundant 4x HarfBuzz analysis when a peer's fresh TTF
-                // byte hash matches M's exact byte hash; fall back otherwise.
+                // Skip 4x redundant peer full WASM compiles + HarfBuzz analysis
+                // when a peer's worker-seed document SHA-256 matches M's exact
+                // seed hash (and its editing compile already matched M's); fall
+                // back to full fresh compile + binary check on any mismatch.
                 const mismatchedBinaryPeers = results
                     .slice(1)
                     .filter(
                         (entry) =>
-                            !referenceFreshHash ||
-                            entry.compiled.freshHash !== referenceFreshHash
+                            !referenceSeedHash ||
+                            entry.compiled.seedHash !== referenceSeedHash
                     );
                 const tPeerBin = performance.now();
                 if (mismatchedBinaryPeers.length > 0) {
                     await Promise.all(
-                        mismatchedBinaryPeers.map((entry) =>
-                            checkBinaryForWindow(entry.window)
-                        )
+                        mismatchedBinaryPeers.map(async (entry) => {
+                            const peerFresh = await withinTime(
+                                readCompiledOutlines(entry.window.page),
+                                180000,
+                                `${entry.window.name}: compiling its font fresh (seed hash fallback)`
+                            );
+                            expect(
+                                peerFresh.error,
+                                `${label}: fresh compile error in ${entry.window.name}`
+                            ).toBeUndefined();
+                            expect(
+                                JSON.stringify(peerFresh.editing),
+                                `${label}: compiled outlines in ${entry.window.name} against its own fresh compile`
+                            ).toBe(JSON.stringify(peerFresh.fresh));
+                            await checkBinaryForWindow(entry.window);
+                        })
                     );
                 }
                 if (activeProfile) {
@@ -2370,85 +2453,194 @@ test.describe('cloud collaboration fuzz', () => {
             } | null = null;
             const beginTrafficMeasure = async () => {
                 const tIdle = performance.now();
-                await Promise.all(
+                const windowSnapshots = await Promise.all(
                     windows.map(async (fuzzWindow) => {
-                        await waitForCloudLiveIdle(fuzzWindow.page).catch(
-                            async (error) => {
-                                if (PROFILE) {
-                                    const walDump = await fuzzWindow.page
-                                        .evaluate(() => {
-                                            const s = (window as any)
-                                                .cloudPlugin?._liveSession;
-                                            const wal = s?._wal;
-                                            const records = (
-                                                wal?.recordsFor?.() ?? []
-                                            ).map((r: any) => ({
-                                                doc: r.documentId,
-                                                tx: r.clientTransactionId,
-                                                state: r.state,
-                                                staged:
-                                                    wal?._heldStaged?.has?.(
-                                                        `${r.assetId}\0${r.documentId}\0${r.clientTransactionId}`
-                                                    ) ??
-                                                    wal?._heldStaged?.size ??
-                                                    null,
-                                                attempts: r.attempts,
-                                                lastError: r.lastError ?? null,
-                                                dependsOn: r.dependsOn ?? null
-                                            }));
-                                            const outboxes = Array.from(
-                                                (s?._httpOutboxes?.entries?.() ??
-                                                    []) as any[]
-                                            ).map(([doc, box]: any) => ({
-                                                doc,
-                                                len: box.packets.length,
-                                                sending: box.sending,
-                                                halted: box.halted,
-                                                written0:
-                                                    box.packets[0]?.written ??
-                                                    null,
-                                                tx0:
-                                                    box.packets[0]
-                                                        ?.clientTransactionId ??
-                                                    null
-                                            }));
-                                            return {
-                                                heldSize:
-                                                    wal?._heldStaged?.size ??
-                                                    null,
-                                                records,
-                                                outboxes
-                                            };
-                                        })
-                                        .catch(() => null);
-                                    console.log(
-                                        `[fuzz-profile] waitForCloudLiveIdle failed on ${fuzzWindow.name}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}\n  walDump=${JSON.stringify(walDump)}`
+                        // Fast path: wait for pending commits, check idle +
+                        // settle live documents + collect live glyph names,
+                        // unsettled work, and (on M) glyph-id & layout-id maps
+                        // in a single Playwright IPC round-trip.
+                        const isMain = fuzzWindow.page === mainPage;
+                        const first = await fuzzWindow.page.evaluate(
+                            async (includeMeta) => {
+                                const w = window as any;
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                                const plugin = w.cloudPlugin;
+                                const assetId = plugin?.activeAssetId;
+                                const isIdle =
+                                    !!plugin &&
+                                    !!assetId &&
+                                    plugin.connectionStatus === 'connected' &&
+                                    plugin.getAssetPendingSyncCount(assetId) ===
+                                        0;
+                                const session = plugin?._liveSession;
+                                const unsettledLive = isIdle
+                                    ? ((await session?.settleLiveDocuments?.()) ??
+                                      [])
+                                    : null;
+                                const bridge = w.changeBridge;
+                                const liveIds: string[] =
+                                    session?.liveDocumentIds?.() ?? [];
+                                const liveGlyphs = liveIds
+                                    .filter((id) => id.startsWith('glyph:'))
+                                    .map(
+                                        (id) =>
+                                            bridge?._glyphNameById?.get(
+                                                id.slice('glyph:'.length)
+                                            ) ?? id
                                     );
-                                }
-                            }
+                                const preview = w.remoteCascadePreview;
+                                const unsettledWork = [
+                                    ...[
+                                        ...(plugin?._glyphCatchUpInFlight ?? [])
+                                    ].map((id: string) => `catch-up ${id}`),
+                                    ...[
+                                        ...(plugin?._glyphCatchUpAgain ?? [])
+                                    ].map(
+                                        (id: string) => `catch-up again ${id}`
+                                    ),
+                                    ...[
+                                        ...(plugin?._glyphCatchUpRetryIds ?? [])
+                                    ].map(
+                                        (id: string) => `catch-up retry ${id}`
+                                    ),
+                                    ...(preview?.pendingTargets ?? []).map(
+                                        (target: {
+                                            glyphName: string;
+                                            layerId: string;
+                                        }) =>
+                                            `preview ${target.glyphName}/${target.layerId}`
+                                    ),
+                                    ...(preview?.pendingChecks ?? []).map(
+                                        (glyphName: string) =>
+                                            `check ${glyphName}`
+                                    )
+                                ];
+                                return {
+                                    isIdle,
+                                    unsettledLive,
+                                    liveGlyphs,
+                                    unsettledWork,
+                                    glyphNameEntries: includeMeta
+                                        ? [
+                                              ...(bridge?._glyphNameById ??
+                                                  new Map())
+                                          ]
+                                        : null,
+                                    layoutIds: includeMeta
+                                        ? (w.patchSyncEngine?.layoutDocumentIds?.() ??
+                                          [])
+                                        : null
+                                };
+                            },
+                            isMain
                         );
-                        // A glyph opened for this step connects its live socket,
-                        // and asks for the room’s status once connected. A room
-                        // that joins or reconnects late also loads its state.
-                        // None of it is the step’s traffic, so wait until every
-                        // room the window wants has a synced socket.
-                        await expect
-                            .poll(
-                                () =>
-                                    fuzzWindow.page.evaluate(async () => {
-                                        const session = (window as any)
-                                            .cloudPlugin?._liveSession;
-                                        return (
-                                            (await session?.settleLiveDocuments?.()) ??
-                                            []
+                        let liveGlyphs = first.liveGlyphs;
+                        let unsettledWork = first.unsettledWork;
+                        let glyphNameEntries = first.glyphNameEntries;
+                        let layoutIds = first.layoutIds;
+                        if (!first.isIdle) {
+                            await waitForCloudLiveIdle(fuzzWindow.page).catch(
+                                async (error) => {
+                                    if (PROFILE) {
+                                        const walDump = await fuzzWindow.page
+                                            .evaluate(() => {
+                                                const s = (window as any)
+                                                    .cloudPlugin?._liveSession;
+                                                const wal = s?._wal;
+                                                const records = (
+                                                    wal?.recordsFor?.() ?? []
+                                                ).map((r: any) => ({
+                                                    doc: r.documentId,
+                                                    tx: r.clientTransactionId,
+                                                    state: r.state,
+                                                    staged:
+                                                        wal?._heldStaged?.has?.(
+                                                            `${r.assetId}\0${r.documentId}\0${r.clientTransactionId}`
+                                                        ) ??
+                                                        wal?._heldStaged
+                                                            ?.size ??
+                                                        null,
+                                                    attempts: r.attempts,
+                                                    lastError:
+                                                        r.lastError ?? null,
+                                                    dependsOn:
+                                                        r.dependsOn ?? null
+                                                }));
+                                                const outboxes = Array.from(
+                                                    (s?._httpOutboxes?.entries?.() ??
+                                                        []) as any[]
+                                                ).map(([doc, box]: any) => ({
+                                                    doc,
+                                                    len: box.packets.length,
+                                                    sending: box.sending,
+                                                    halted: box.halted,
+                                                    written0:
+                                                        box.packets[0]
+                                                            ?.written ?? null,
+                                                    tx0:
+                                                        box.packets[0]
+                                                            ?.clientTransactionId ??
+                                                        null
+                                                }));
+                                                return {
+                                                    heldSize:
+                                                        wal?._heldStaged
+                                                            ?.size ?? null,
+                                                    records,
+                                                    outboxes
+                                                };
+                                            })
+                                            .catch(() => null);
+                                        console.log(
+                                            `[fuzz-profile] waitForCloudLiveIdle failed on ${fuzzWindow.name}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}\n  walDump=${JSON.stringify(walDump)}`
                                         );
-                                    }),
-                                {
-                                    timeout: 30000,
-                                    message: `${fuzzWindow.name}: live sockets connected`
+                                    }
                                 }
-                            )
-                            .toEqual([]);
+                            );
+                        }
+                        if (
+                            !first.isIdle ||
+                            (first.unsettledLive &&
+                                first.unsettledLive.length > 0)
+                        ) {
+                            // A glyph opened for this step connects its live socket,
+                            // and asks for the room’s status once connected. A room
+                            // that joins or reconnects late also loads its state.
+                            // None of it is the step’s traffic, so wait until every
+                            // room the window wants has a synced socket.
+                            await expect
+                                .poll(
+                                    () =>
+                                        fuzzWindow.page.evaluate(async () => {
+                                            const session = (window as any)
+                                                .cloudPlugin?._liveSession;
+                                            return (
+                                                (await session?.settleLiveDocuments?.()) ??
+                                                []
+                                            );
+                                        }),
+                                    {
+                                        timeout: 30000,
+                                        message: `${fuzzWindow.name}: live sockets connected`
+                                    }
+                                )
+                                .toEqual([]);
+                            liveGlyphs = await liveGlyphNames(fuzzWindow.page);
+                            unsettledWork = await unsettledCollabWork([
+                                fuzzWindow.page
+                            ]);
+                            if (isMain) {
+                                glyphNameEntries = null;
+                                layoutIds = null;
+                            }
+                        }
+                        return {
+                            name: fuzzWindow.name,
+                            liveGlyphs,
+                            unsettledWork,
+                            glyphNameEntries,
+                            layoutIds
+                        };
                     })
                 );
                 if (activeProfile) {
@@ -2456,24 +2648,32 @@ test.describe('cloud collaboration fuzz', () => {
                         performance.now() - tIdle
                     );
                 }
-                const names = await glyphNamesById();
-                const [roomDocs, liveEntries] = await Promise.all([
-                    fontRoomDocumentIds(mainPage, [...names.keys()]),
-                    Promise.all(
-                        ['M', 'O2', 'I'].map(
-                            async (name) =>
-                                [
-                                    name,
-                                    await liveGlyphNames(
-                                        windows.find((w) => w.name === name)!
-                                            .page
-                                    )
-                                ] as const
-                        )
-                    )
-                ]);
-                const live: Record<string, string[]> =
-                    Object.fromEntries(liveEntries);
+                const mainSnap = windowSnapshots[0];
+                let names: Map<string, string>;
+                if (mainSnap.glyphNameEntries) {
+                    for (const [id, name] of mainSnap.glyphNameEntries) {
+                        knownGlyphNamesById.set(id, name);
+                    }
+                    names = new Map(knownGlyphNamesById);
+                } else {
+                    names = await glyphNamesById();
+                }
+                const roomDocs = mainSnap.layoutIds
+                    ? [
+                          'font-core',
+                          'font-deps',
+                          ...mainSnap.layoutIds,
+                          ...[...names.keys()].map((id) => `glyph:${id}`)
+                      ]
+                    : await fontRoomDocumentIds(mainPage, [...names.keys()]);
+                const live: Record<string, string[]> = Object.fromEntries(
+                    windowSnapshots
+                        .filter((snap) => ['M', 'O2', 'I'].includes(snap.name))
+                        .map((snap) => [snap.name, snap.liveGlyphs] as const)
+                );
+                const anyUnsettledWork = windowSnapshots.some(
+                    (snap) => snap.unsettledWork.length > 0
+                );
                 // Reuse the settled room baseline from the end of the previous
                 // step whenever zero traffic moved and no collab work is
                 // pending; otherwise wait for a full quiet window.
@@ -2485,13 +2685,10 @@ test.describe('cloud collaboration fuzz', () => {
                 let baselineHit = false;
                 if (
                     baseline &&
+                    !anyUnsettledWork &&
                     roomTrafficQuietSignature(roomTraffic) ===
                         baseline.signature &&
-                    roomDocs.every((docId) => docId in baseline.rooms) &&
-                    (await unsettledCollabWork(windows.map((w) => w.page)))
-                        .length === 0 &&
-                    roomTrafficQuietSignature(roomTraffic) ===
-                        baseline.signature
+                    roomDocs.every((docId) => docId in baseline.rooms)
                 ) {
                     rooms = baseline.rooms;
                     mark = baseline.mark;

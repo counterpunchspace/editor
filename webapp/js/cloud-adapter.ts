@@ -345,7 +345,6 @@ export class CloudAdapter implements FileSystemAdapter {
     private _visibilityHandler: (() => void) | null = null;
     private _destroyed = false;
     private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    private _pingTimer: ReturnType<typeof setInterval> | null = null;
     private _livenessTimer: ReturnType<typeof setInterval> | null = null;
     private _reconnectAttempt = 0;
     private _authenticationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -986,6 +985,11 @@ export class CloudAdapter implements FileSystemAdapter {
         // They stay in the write-ahead log for the next connect.
         this._unsentRowsAwaitingRoomState = [];
         this._pendingInboundUpdates = [];
+        this._heldUntilLoaded = [];
+        this._partedInbound.clear();
+        this._partedHeldFromLogId = null;
+        this._pendingTailFrames = null;
+        this._pendingSyncPageMeta = null;
         this._inboundFlushScheduled = false;
         this._initialServerStateApplied = false;
         this._initialSyncDurable = false;

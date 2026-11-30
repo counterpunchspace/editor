@@ -123,6 +123,7 @@ import {
 } from './collaboration-message';
 import { windowRole } from './window-role';
 import {
+    cloneJsonValue,
     computeDrawingFingerprintFromJson,
     isEmptyYjsUpdate,
     withSuppressedModelRecording,
@@ -1378,7 +1379,7 @@ function normalizeCloudOwnedValue(value: unknown): unknown {
         return undefined;
     }
     try {
-        return JSON.parse(JSON.stringify(value));
+        return cloneJsonValue(value);
     } catch {
         return value;
     }
@@ -4217,9 +4218,13 @@ export class PatchSyncEngine {
                 );
             } else if (documentId.startsWith('glyph:')) {
                 const glyphId = documentId.slice('glyph:'.length);
-                this._rebuildGlyphNameIndexFromDocs();
-                const glyphName = this._glyphNameById.get(glyphId);
                 const glyphMap = doc.getMap('glyph');
+                if (glyphMap.size === 0) {
+                    this._rebuildGlyphNameIndexFromDocs();
+                } else {
+                    this._syncSingleGlyphNameIndexFromDoc(glyphId, doc);
+                }
+                const glyphName = this._glyphNameById.get(glyphId);
                 if (glyphMap.size === 0) {
                     // An emptied shard is a remote deletion arriving before
                     // font-core's glyphOrder or the catalog tombstone: drop
@@ -5804,6 +5809,76 @@ export class PatchSyncEngine {
     }
 
     /**
+     * O(1) incremental glyph-name index update for a single loaded glyph shard,
+     * preserving catalog tombstone guards (PM-51), stale-name cleanup on
+     * rename/empty (PM-47), and existing-holder precedence (PM-75).
+     */
+    private _syncSingleGlyphNameIndexFromDoc(
+        glyphId: string,
+        doc: Y.Doc
+    ): void {
+        const fontJsonCatalog = this._fontJson
+            ? catalogFromCoreJson(this._fontJson as Record<string, unknown>)
+                  ?.glyphCatalog
+            : undefined;
+        let catalog = fontJsonCatalog;
+        if (!catalog) {
+            const liveCatalog = this._readTopLevelJsonFromY(
+                CORE_GLYPH_CATALOG_KEY
+            );
+            catalog =
+                liveCatalog &&
+                typeof liveCatalog === 'object' &&
+                !Array.isArray(liveCatalog)
+                    ? catalogFromCoreJson({
+                          [CORE_GLYPH_CATALOG_KEY]: liveCatalog
+                      })?.glyphCatalog
+                    : undefined;
+        }
+        if (
+            isCatalogTombstone(catalog, glyphId) ||
+            this._pendingDestroyedGlyphIds.has(glyphId)
+        ) {
+            this._forgetGlyphNameForId(glyphId);
+            return;
+        }
+        const glyphMap = doc.getMap('glyph');
+        if (glyphMap.size === 0) {
+            this._forgetGlyphNameForId(glyphId);
+            return;
+        }
+        const nameValue = glyphMap.get('name');
+        const docName =
+            typeof nameValue === 'string' && nameValue ? nameValue : glyphId;
+        const catalogEntry = catalog?.[glyphId];
+        const name =
+            catalogEntry &&
+            catalogEntry.deleted !== true &&
+            typeof catalogEntry.name === 'string' &&
+            catalogEntry.name
+                ? catalogEntry.name
+                : docName;
+        const previousName = this._glyphNameById.get(glyphId);
+        if (previousName && previousName !== name) {
+            if (this._glyphIdByName.get(previousName) === glyphId) {
+                this._glyphIdByName.delete(previousName);
+            }
+        }
+        const holder = this._glyphIdByName.get(name);
+        if (holder && holder !== glyphId) {
+            if (catalog?.[glyphId]?.name !== name) {
+                return;
+            }
+            if (catalog?.[holder]?.name === name) {
+                return;
+            }
+            this._forgetGlyphNameForId(holder);
+        }
+        this._glyphIdByName.set(name, glyphId);
+        this._glyphNameById.set(glyphId, name);
+    }
+
+    /**
      * A name the index gave a glyph the catalog has since deleted is free: a
      * catalog tombstone can arrive after the glyph's last catch-up indexed
      * it, and a glyph added again under that name must not resolve to the
@@ -7035,6 +7110,7 @@ export class PatchSyncEngine {
             return [];
         }
         const encodedShards: EncodedShard[] = [];
+        const hydratedNames: string[] = [];
         this._glyphEvictionSuspendDepth += 1;
         this._pushApplyKind(ApplyKind.ManualEmit);
         this._isSyncing = true;
@@ -7053,6 +7129,7 @@ export class PatchSyncEngine {
                 const bytes = Y.encodeStateAsUpdate(doc);
                 this._lastEncodedShardBytes.set(documentId, bytes.byteLength);
                 encodedShards.push({ documentId, bytes });
+                hydratedNames.push(glyphName);
             }
         } finally {
             this._isSyncing = false;
@@ -7060,12 +7137,11 @@ export class PatchSyncEngine {
             this._glyphEvictionSuspendDepth -= 1;
         }
         if (encodedShards.length) {
-            const hydratedNames = items.map((item) => item.glyphName);
             this._withGlyphModelRebuild(
                 'hydrate',
                 hydratedNames,
                 () => {
-                    for (const { glyphName } of items) {
+                    for (const glyphName of hydratedNames) {
                         this._patchGlyphFromYDoc(glyphName);
                     }
                 },
@@ -12422,7 +12498,7 @@ export class PatchSyncEngine {
             return;
         }
 
-        fontRecord[key] = cloneHistoryValue(value);
+        fontRecord[key] = value;
         if (key === CORE_GLYPH_CATALOG_KEY && this.roomLayout) {
             // The index is derived from the catalog under layout 2.
             fontRecord[CORE_CODEPOINT_INDEX_KEY] = codepointIndexFromCatalog(
@@ -12457,15 +12533,14 @@ export class PatchSyncEngine {
             return null;
         }
 
-        const glyphSnapshot = cloneHistoryValue(
-            this._normalizeGlyphSnapshot(
-                fromYType(glyphMap),
-                readOptions?.existingGlyph,
-                {
-                    strictDrawings: true,
-                    ignoreExisting: readOptions?.ignoreExisting === true
-                }
-            )
+        const glyphSnapshot = this._normalizeGlyphSnapshot(
+            fromYType(glyphMap),
+            readOptions?.existingGlyph,
+            {
+                strictDrawings: true,
+                ignoreExisting: readOptions?.ignoreExisting === true,
+                cloneIncoming: false
+            }
         ) as Unsafe;
         return glyphSnapshot;
     }
@@ -12571,19 +12646,21 @@ export class PatchSyncEngine {
             return true;
         }
 
-        const followingGlyphName = orderedGlyphNames
-            .slice(glyphOrderIndex + 1)
-            .find((candidateGlyphName) =>
-                glyphs.some((glyph) => glyph?.name === candidateGlyphName)
-            );
-        if (!followingGlyphName) {
-            glyphs.push(glyphSnapshot);
-            return true;
+        const indexByGlyphName = new Map<string, number>();
+        for (let i = 0; i < glyphs.length; i++) {
+            const name = glyphs[i]?.name;
+            if (typeof name === 'string' && !indexByGlyphName.has(name)) {
+                indexByGlyphName.set(name, i);
+            }
         }
-
-        const insertIndex = glyphs.findIndex(
-            (glyph) => glyph?.name === followingGlyphName
-        );
+        let insertIndex = -1;
+        for (let i = glyphOrderIndex + 1; i < orderedGlyphNames.length; i++) {
+            const candidateIndex = indexByGlyphName.get(orderedGlyphNames[i]);
+            if (candidateIndex !== undefined) {
+                insertIndex = candidateIndex;
+                break;
+            }
+        }
         if (insertIndex < 0) {
             glyphs.push(glyphSnapshot);
             return true;
@@ -17451,7 +17528,11 @@ export class PatchSyncEngine {
     private _normalizeGlyphSnapshot(
         glyphSnapshot: unknown,
         existingGlyphSnapshot?: unknown,
-        options?: { strictDrawings?: boolean; ignoreExisting?: boolean }
+        options?: {
+            strictDrawings?: boolean;
+            ignoreExisting?: boolean;
+            cloneIncoming?: boolean;
+        }
     ): unknown {
         if (
             !glyphSnapshot ||
@@ -17472,10 +17553,11 @@ export class PatchSyncEngine {
                       unknown
                   >)
                 : {};
-        const incomingGlyphRecord = cloneHistoryValue(glyphSnapshot) as Record<
-            string,
-            unknown
-        >;
+        const incomingGlyphRecord = (
+            options?.cloneIncoming === false
+                ? glyphSnapshot
+                : cloneHistoryValue(glyphSnapshot)
+        ) as Record<string, unknown>;
         const mergedGlyphRecord = ignoreExisting
             ? { ...incomingGlyphRecord }
             : {
@@ -18415,8 +18497,5 @@ export class PatchSyncEngine {
 }
 
 function cloneHistoryValue<T>(value: T): T {
-    if (value === undefined || value === null || typeof value !== 'object') {
-        return value;
-    }
-    return JSON.parse(JSON.stringify(value)) as T;
+    return cloneJsonValue(value);
 }
