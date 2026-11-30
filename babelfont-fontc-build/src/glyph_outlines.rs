@@ -499,27 +499,32 @@ where
     invalidate_layer_cache_if_key_changed(&current_layer_cache_key);
 
     // Check how many glyphs are already in persistent cache
-    let mut cached_results: Vec<JsonValue> = Vec::new();
     let mut glyphs_to_process: Vec<String> = Vec::new();
     {
         let cache_guard = OUTLINE_CACHE.lock().unwrap();
         if let Some(ref cache) = *cache_guard {
+            // Fast path: full cache hit — borrow cached JsonValues directly and
+            // serialize with zero deep clones and zero font loading.
+            if glyph_names
+                .iter()
+                .all(|glyph_name| cache.results.contains_key(glyph_name))
+            {
+                let borrowed: Vec<&JsonValue> = glyph_names
+                    .iter()
+                    .filter_map(|glyph_name| cache.results.get(glyph_name))
+                    .collect();
+                return serde_json::to_string(&borrowed).map_err(|e| {
+                    JsValue::from_str(&format!("Failed to serialize results: {}", e))
+                });
+            }
             for glyph_name in glyph_names {
-                if let Some(cached) = cache.results.get(glyph_name) {
-                    cached_results.push(cached.clone());
-                } else {
+                if !cache.results.contains_key(glyph_name) {
                     glyphs_to_process.push(glyph_name.clone());
                 }
             }
         } else {
             glyphs_to_process = glyph_names.to_vec();
         }
-    }
-
-    // If all glyphs are cached, return immediately without loading/cloning the font
-    if glyphs_to_process.is_empty() {
-        return serde_json::to_string(&cached_results)
-            .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)));
     }
 
     let font_ref = load_font(&glyphs_to_process)?;
@@ -630,18 +635,13 @@ where
         record_component_dependencies(font, &layer, glyph_name);
     }
 
-    // Build response map from cached + newly computed entries before any LRU
-    // eviction so a batch request never drops its own results.
-    let mut response_by_name: HashMap<String, JsonValue> =
-        HashMap::with_capacity(cached_results.len() + new_results.len());
-    for cached in cached_results {
-        if let Some(name) = cached.get("name").and_then(|v| v.as_str()) {
-            response_by_name.insert(name.to_string(), cached);
-        }
-    }
+    // CW-05: drop LAYER_CACHE guard before locking OUTLINE_CACHE.
+    drop(layer_cache_guard);
 
-    // Add new results to persistent cache with bounded LRU eviction
-    {
+    // Insert newly computed results, serialize directly from borrowed cache
+    // entries in original order (zero JsonValue clones), and evict LRU overflow
+    // afterward so a batch never drops its own results.
+    let result_json = {
         let mut cache_guard = OUTLINE_CACHE.lock().unwrap();
         if cache_guard.is_none() {
             *cache_guard = Some(OutlineCache {
@@ -651,36 +651,33 @@ where
                 order: VecDeque::new(),
             });
         }
-        if let Some(ref mut cache) = *cache_guard {
+        let result_json = if let Some(ref mut cache) = *cache_guard {
             for (name, result) in new_results {
-                response_by_name.insert(name.clone(), result.clone());
                 if !cache.results.contains_key(&name) {
                     cache.order.push_back(name.clone());
                 }
                 cache.results.insert(name, result);
             }
+            let mut final_results: Vec<&JsonValue> = Vec::with_capacity(glyph_names.len());
+            for glyph_name in glyph_names {
+                if let Some(result) = cache.results.get(glyph_name) {
+                    final_results.push(result);
+                }
+            }
+            let encoded = serde_json::to_string(&final_results)
+                .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)));
             while cache.results.len() > MAX_OUTLINE_CACHE_ENTRIES {
                 let Some(oldest) = cache.order.pop_front() else {
                     break;
                 };
                 cache.results.remove(&oldest);
             }
-        }
-    }
-
-    drop(layer_cache_guard);
-
-    // Combine cached results with new results in original order (borrowing from
-    // `response_by_name` avoids deep-cloning every `JsonValue` before serialization).
-    let mut final_results: Vec<&JsonValue> = Vec::with_capacity(glyph_names.len());
-    for glyph_name in glyph_names {
-        if let Some(result) = response_by_name.get(glyph_name) {
-            final_results.push(result);
-        }
-    }
-
-    let result_json = serde_json::to_string(&final_results)
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)))?;
+            encoded
+        } else {
+            Ok("[]".to_string())
+        };
+        result_json?
+    };
 
     Ok(result_json)
 }
@@ -906,20 +903,17 @@ impl OverviewGlyphBuilder {
                 0
             };
         // Merge consecutive non-subtracting contours of the same fill kind into one Path2D run.
-        let can_merge = !subtract
-            && self
-                .runs
-                .last()
-                .map_or(false, |last| last.flags == run_flags);
-        let cmds = if can_merge {
-            &mut self.runs.last_mut().unwrap().cmds
-        } else {
+        let can_merge = !subtract && self.runs.last().is_some_and(|last| last.flags == run_flags);
+        if !can_merge {
             self.runs.push(OverviewContourRun {
                 flags: run_flags,
                 cmds: Vec::with_capacity(64),
             });
-            &mut self.runs.last_mut().unwrap().cmds
+        }
+        let Some(run) = self.runs.last_mut() else {
+            return;
         };
+        let cmds = &mut run.cmds;
 
         let mut emitted_close = false;
         for el in bez.elements() {

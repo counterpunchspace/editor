@@ -476,4 +476,60 @@ describe('binary font export', () => {
             expect.stringContaining('compile boom')
         );
     });
+
+    test('aborts the writable stream when write throws and clears preview overlay if setup fails after staging', async () => {
+        const abortMock = jest.fn().mockResolvedValue(undefined);
+        const failingWritable = {
+            write: jest.fn().mockRejectedValue(new Error('disk full')),
+            close: jest.fn().mockResolvedValue(undefined),
+            abort: abortMock
+        };
+        const handleWithFailingWrite = {
+            name: 'Example.ttf',
+            createWritable: jest.fn().mockResolvedValue(failingWritable),
+            queryPermission: jest.fn().mockResolvedValue('granted'),
+            requestPermission: jest.fn().mockResolvedValue('granted')
+        };
+        window.showSaveFilePicker = jest
+            .fn()
+            .mockResolvedValue(handleWithFailingWrite);
+
+        const filterDrawingUpdates = [
+            {
+                glyphName: 'A',
+                layerId: 'm0',
+                layerData: { width: 600, shapes: [] }
+            }
+        ];
+        jest.doMock('../js/compile-filter-host', () => ({
+            prepareCompileFilters: jest.fn().mockResolvedValue({
+                drawingUpdates: filterDrawingUpdates,
+                features: 'pos A B -20;'
+            })
+        }));
+
+        const { fullFontCompilation } = require('../js/font-compilation');
+        const { exportBinaryFont } = require('../js/binary-font-export.ts');
+
+        await exportBinaryFont();
+
+        expect(abortMock).toHaveBeenCalledTimes(1);
+        expect(failingWritable.close).not.toHaveBeenCalled();
+        expect(fullFontCompilation.sendMessage).toHaveBeenCalledWith({
+            type: 'clearPreviewDrawingOverlay'
+        });
+
+        // Also verify clearPreviewDrawingOverlay runs in finally if setCompileFeatureOverlay throws
+        // after applyPreviewDrawingOverlay succeeded.
+        fullFontCompilation.sendMessage.mockClear();
+        fullFontCompilation.setCompileFeatureOverlay.mockImplementationOnce(
+            () => {
+                throw new Error('overlay setup boom');
+            }
+        );
+        await exportBinaryFont();
+        expect(fullFontCompilation.sendMessage).toHaveBeenCalledWith({
+            type: 'clearPreviewDrawingOverlay'
+        });
+    });
 });

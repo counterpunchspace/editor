@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * CloudAdapter FileSystemAdapter stubs (directory listing + CRUD).
  * Installed onto CloudAdapter.prototype from cloud-adapter.ts.
@@ -8,13 +7,24 @@ import { getCloudRequestHeaders } from './cloud-adapter-support';
 import { deleteCloudAssetUntilComplete } from './cloud-delete-asset';
 import type { CloudAssetRole } from './cloud-adapter-support';
 
+interface CloudAdapterFsHost {
+    _websiteBaseUrl: string;
+    _assetId: string;
+    _assetRoles: Map<string, CloudAssetRole>;
+    disconnect(): void;
+}
+
 export const cloudAdapterFsMethods = {
-    async scanDirectory(_path: string): Promise<Record<string, FileInfo>> {
+    async scanDirectory(
+        this: object,
+        _path: string
+    ): Promise<Record<string, FileInfo>> {
+        const host = this as CloudAdapterFsHost;
         try {
             const resp = await fetch(
                 // presence=1: this listing shows who is connected. Other
                 // listings leave it off so they do not wake every font’s room.
-                `${this._websiteBaseUrl}/api/cloud/assets?presence=1`,
+                `${host._websiteBaseUrl}/api/cloud/assets?presence=1`,
                 {
                     credentials: 'include',
                     headers: getCloudRequestHeaders()
@@ -33,10 +43,10 @@ export const cloudAdapterFsMethods = {
                 }>;
             };
             const items: Record<string, FileInfo> = {};
-            this._assetRoles.clear();
+            host._assetRoles.clear();
             for (const asset of data.assets ?? []) {
                 if (asset.role) {
-                    this._assetRoles.set(asset.id, asset.role);
+                    host._assetRoles.set(asset.id, asset.role);
                 }
                 const displayName = asset.name.endsWith('.babelfont')
                     ? asset.name
@@ -72,7 +82,12 @@ export const cloudAdapterFsMethods = {
         throw new Error('CloudAdapter.createFolder not implemented in Phase 0');
     },
 
-    async deleteItem(path: string, isDir: boolean): Promise<void> {
+    async deleteItem(
+        this: object,
+        path: string,
+        isDir: boolean
+    ): Promise<void> {
+        const host = this as CloudAdapterFsHost;
         if (isDir) {
             throw new Error('Cloud folders are not supported');
         }
@@ -83,11 +98,11 @@ export const cloudAdapterFsMethods = {
         }
 
         await deleteCloudAssetUntilComplete({
-            websiteBaseUrl: this._websiteBaseUrl,
+            websiteBaseUrl: host._websiteBaseUrl,
             assetId
         });
-        if (this._assetId === assetId) {
-            this.disconnect();
+        if (host._assetId === assetId) {
+            host.disconnect();
         }
     },
 

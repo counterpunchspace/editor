@@ -484,24 +484,34 @@ export const cloudAdapterShardIoMethods = {
                 this._noteTransferActivity('sending');
                 const remainingFrames: Uint8Array[] = [];
                 const assemblyStartedAt = performance.now();
+                const HASH_CHUNK_SIZE = 64;
                 for (
-                    let index = 0;
-                    index < state.remaining.length;
-                    index += 1
+                    let chunkStart = 0;
+                    chunkStart < state.remaining.length;
+                    chunkStart += HASH_CHUNK_SIZE
                 ) {
-                    const shard = state.remaining[index];
                     throwIfAborted(options?.signal);
-                    let frame = encodedFramesById.get(shard.documentId);
-                    if (!frame) {
-                        frame = encodePackShardFrame(
-                            shard.documentId,
-                            shard.bytes,
-                            await sha256Digest(shard.bytes)
-                        );
-                        encodedFramesById.set(shard.documentId, frame);
-                    }
-                    remainingFrames.push(frame);
-                    if (index % 64 === 63) {
+                    const chunk = state.remaining.slice(
+                        chunkStart,
+                        chunkStart + HASH_CHUNK_SIZE
+                    );
+                    const chunkFrames = await Promise.all(
+                        chunk.map(async (shard) => {
+                            let frame = encodedFramesById.get(shard.documentId);
+                            if (!frame) {
+                                frame = encodePackShardFrame(
+                                    shard.documentId,
+                                    shard.bytes,
+                                    await sha256Digest(shard.bytes)
+                                );
+                                encodedFramesById.set(shard.documentId, frame);
+                            }
+                            return frame;
+                        })
+                    );
+                    throwIfAborted(options?.signal);
+                    remainingFrames.push(...chunkFrames);
+                    if (chunkStart + HASH_CHUNK_SIZE < state.remaining.length) {
                         await yieldToUi();
                     }
                 }
@@ -1124,6 +1134,19 @@ export const cloudAdapterShardIoMethods = {
                             frame.missing
                         ) {
                             missingShards?.add(frame.shardId);
+                            if (!countedShards.has(frame.shardId)) {
+                                countedShards.add(frame.shardId);
+                                cursor.completed += 1;
+                            }
+                            throwIfAborted(options?.signal);
+                            await options?.onProgress?.({
+                                ...cursor,
+                                shardId: frame.shardId
+                            });
+                            if (cursor.completed % 64 === 0) {
+                                await yieldToUi();
+                            }
+                            throwIfAborted(options?.signal);
                         } else if (
                             frame.type === PACK_FRAME_TYPE.SHARD &&
                             !frame.missing

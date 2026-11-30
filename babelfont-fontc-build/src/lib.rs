@@ -4112,13 +4112,12 @@ fn compile_and_splice_mini_font(
             return None;
         }
     };
-    let patched = fast_ttf_patch::splice_glyphs_into_ttf(
+    fast_ttf_patch::splice_glyphs_into_ttf(
         base_ttf,
         base_glyph_order,
         &mini_ttf,
         &post_dirty_glyphs,
-    )?;
-    Some(zero_head_timestamps(patched))
+    )
 }
 
 enum FastPatchFromSubsetCacheOutcome {
@@ -6056,26 +6055,67 @@ fn touch_glyph_doc_lru(glyph_id: &str) {
 }
 
 fn evict_idle_live_glyph_docs(keep_glyph_id: &str) {
-    let mut docs = GLYPH_DOCS.lock().unwrap();
-    if docs.len() <= MAX_LIVE_GLYPH_DOCS {
+    // CW-05: acquire GLYPH_DOCS, GLYPH_DOC_LRU, and DORMANT_GLYPH_STATES strictly
+    // sequentially, and encode evicted Y.Docs outside all mutex locks.
+    let excess = {
+        let docs = GLYPH_DOCS.lock().unwrap();
+        docs.len().saturating_sub(MAX_LIVE_GLYPH_DOCS)
+    };
+    if excess == 0 {
         return;
     }
-    let mut dormant = DORMANT_GLYPH_STATES.lock().unwrap();
-    let mut lru = GLYPH_DOC_LRU.lock().unwrap();
-    while docs.len() > MAX_LIVE_GLYPH_DOCS {
-        let Some(candidate) = lru.pop_front() else {
-            break;
-        };
-        if candidate == keep_glyph_id {
-            lru.push_back(candidate);
-            break;
+
+    let mut candidates: Vec<String> = Vec::with_capacity(excess);
+    {
+        let mut lru = GLYPH_DOC_LRU.lock().unwrap();
+        let max_scans = lru.len();
+        let mut scanned = 0usize;
+        while candidates.len() < excess && scanned < max_scans {
+            let Some(candidate) = lru.pop_front() else {
+                break;
+            };
+            scanned += 1;
+            if candidate == keep_glyph_id {
+                lru.push_back(candidate);
+                continue;
+            }
+            candidates.push(candidate);
         }
-        if let Some(doc) = docs.remove(&candidate) {
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let evicted_docs: Vec<(String, yrs::Doc)> = {
+        let mut docs = GLYPH_DOCS.lock().unwrap();
+        let mut removed = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            if docs.len() <= MAX_LIVE_GLYPH_DOCS {
+                break;
+            }
+            if let Some(doc) = docs.remove(&candidate) {
+                removed.push((candidate, doc));
+            }
+        }
+        removed
+    };
+    if evicted_docs.is_empty() {
+        return;
+    }
+
+    let encoded_entries: Vec<(String, Vec<u8>)> = evicted_docs
+        .into_iter()
+        .map(|(glyph_id, doc)| {
             let encoded = doc
                 .transact()
                 .encode_state_as_update_v1(&yrs::StateVector::default());
-            dormant.insert(candidate, encoded);
-        }
+            (glyph_id, encoded)
+        })
+        .collect();
+
+    let mut dormant = DORMANT_GLYPH_STATES.lock().unwrap();
+    for (glyph_id, encoded) in encoded_entries {
+        dormant.insert(glyph_id, encoded);
     }
 }
 
@@ -10478,8 +10518,7 @@ fn try_fast_patch_kerning_gpos(
         "try_fast_patch_kerning_gpos",
     )
     .ok()?;
-    let patched = fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)?;
-    Some(zero_head_timestamps(patched))
+    fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)
 }
 
 /// Set transient live-drag / keyboard-burst kerning pair overrides without
@@ -22770,5 +22809,138 @@ mod tests {
         drop(guard);
 
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn m24_evict_idle_live_glyph_docs_rotates_past_keep_and_decodes_dormant() {
+        reset_ydoc_set();
+        let keep_id = "g-keep";
+        // Populate MAX_LIVE_GLYPH_DOCS + 3 docs, placing `keep_id` at the VERY
+        // FRONT of GLYPH_DOC_LRU so eviction must rotate past it rather than
+        // breaking early.
+        let total = MAX_LIVE_GLYPH_DOCS + 3;
+        for i in 0..total {
+            let id = if i == 0 {
+                keep_id.to_string()
+            } else {
+                format!("g-{}", i)
+            };
+            let doc = yrs::Doc::new();
+            {
+                let mut txn = doc.transact_mut();
+                let root = txn.get_or_insert_map("glyph");
+                root.insert(&mut txn, "name", id.as_str());
+            }
+            GLYPH_DOCS.lock().unwrap().insert(id.clone(), doc);
+            GLYPH_DOC_LRU.lock().unwrap().push_back(id);
+        }
+
+        evict_idle_live_glyph_docs(keep_id);
+
+        let live_len = GLYPH_DOCS.lock().unwrap().len();
+        let has_keep = GLYPH_DOCS.lock().unwrap().contains_key(keep_id);
+        let dormant_keys: Vec<String> = DORMANT_GLYPH_STATES
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(live_len, MAX_LIVE_GLYPH_DOCS);
+        assert!(has_keep, "keep_glyph_id must stay live");
+        assert_eq!(dormant_keys.len(), 3);
+        assert!(!dormant_keys.contains(&keep_id.to_string()));
+
+        // Verify an evicted dormant glyph wakes cleanly.
+        let evicted_id = dormant_keys[0].clone();
+        let bytes = DORMANT_GLYPH_STATES
+            .lock()
+            .unwrap()
+            .get(&evicted_id)
+            .cloned()
+            .expect("evicted bytes");
+        let decoded = decode_glyph_doc_from_bytes_str(&evicted_id, &bytes)
+            .expect("dormant doc must decode cleanly");
+        let txn = decoded.transact();
+        let root = txn.get_map("glyph").expect("glyph map");
+        assert_eq!(
+            root.get(&txn, "name"),
+            Some(yrs::types::Value::Any(yrs::Any::String(
+                evicted_id.as_str().into()
+            )))
+        );
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m24_fast_ttf_splice_is_byte_identical_to_zero_head_timestamps() {
+        let mut base_font = babelfont::Font::new();
+        base_font.upm = 1000;
+        let mut m0 =
+            babelfont::Master::new("Regular", "m1", fontdrasil::coords::DesignLocation::new());
+        m0.kerning
+            .insert((SmolStr::from("A"), SmolStr::from("V")), -40);
+        base_font.masters.push(m0);
+        for name in [".notdef", "A", "V"] {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = true;
+            let mut layer = babelfont::Layer::new(600.0);
+            layer.id = Some("m1".to_string());
+            layer.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+            g.layers.push(layer);
+            base_font.glyphs.push(g);
+        }
+
+        let opts = CompilationOptions {
+            skip_kerning: false,
+            skip_features: false,
+            skip_metrics: false,
+            skip_outlines: false,
+            dont_use_production_names: true,
+            drop_incompatible_paths: true,
+            produce_varc_table: false,
+            debug_feature_file: None,
+        };
+        let base_ttf = BabelfontIrSource::compile(base_font.clone(), opts.clone())
+            .expect("base compile should succeed");
+        let base_glyph_order =
+            fast_ttf_patch::extract_ttf_glyph_order(&base_ttf).expect("glyph order");
+
+        let mut edited = base_font.clone();
+        edited.glyphs.get_mut("A").unwrap().layers[0].width = 640.0;
+        let spliced_glyphs = try_fast_patch_compiled_ttf(
+            &edited,
+            &[SmolStr::from("A")],
+            &opts,
+            &base_ttf,
+            &base_glyph_order,
+        )
+        .expect("glyph splice should succeed");
+        assert_eq!(
+            spliced_glyphs,
+            zero_head_timestamps(spliced_glyphs.clone()),
+            "splice_glyphs_into_ttf must already produce zeroed head timestamps and exact checkSumAdjustment"
+        );
+
+        let kerning_entries = vec![PreviewKerningOverlayEntry {
+            master_id: "m1".to_string(),
+            is_rtl: false,
+            first_key: "A".to_string(),
+            second_key: "V".to_string(),
+            value: Some(-90),
+        }];
+        let spliced_gpos = try_fast_patch_kerning_gpos(
+            &base_font,
+            &kerning_entries,
+            &opts,
+            &base_ttf,
+            &base_glyph_order,
+        )
+        .expect("gpos splice should succeed");
+        assert_eq!(
+            spliced_gpos,
+            zero_head_timestamps(spliced_gpos.clone()),
+            "splice_gpos_into_ttf must already produce zeroed head timestamps and exact checkSumAdjustment"
+        );
     }
 }

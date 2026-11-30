@@ -1571,12 +1571,12 @@ test.describe('cloud collaboration fuzz', () => {
                 const referenceRun = results[0].run;
                 const referenceTilesHash = results[0].outlinesHash;
                 const referenceSeedHash = results[0].compiled.seedHash;
-                await checkBinaryForWindow(windows[0], results[0].rawBinary);
-                // If a peer's async editing compile was still catching up when
-                // readCompiledOutlines ran in parallel, poll it to match M's
-                // verified editing/fresh run (preserving stale-compile checks).
-                await Promise.all(
-                    results.slice(1).map(async (entry) => {
+                // Overlap M's CPU-heavy binary-vs-model verification with any
+                // peer async editing-compile catch-up polling (independent once
+                // `referenceRun` is captured).
+                await Promise.all([
+                    checkBinaryForWindow(windows[0], results[0].rawBinary),
+                    ...results.slice(1).map(async (entry) => {
                         if (
                             !entry.compiled.error &&
                             entry.run === referenceRun
@@ -1640,7 +1640,7 @@ test.describe('cloud collaboration fuzz', () => {
                             ));
                         entry.compiled = { ...entry.compiled, seedHash };
                     })
-                );
+                ]);
                 for (let index = 1; index < results.length; index++) {
                     const entry = results[index];
                     expect(
@@ -2862,9 +2862,32 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                 }
                                 if (paintNames?.length) {
-                                    w.glyphOverviewInstance?.refreshChangedGlyphTiles?.(
-                                        paintNames
-                                    );
+                                    const overview = w.glyphOverviewInstance;
+                                    const tiles = overview?.tiles;
+                                    if (tiles) {
+                                        const cachedNames = new Set<string>();
+                                        for (const tile of tiles.values()) {
+                                            if (
+                                                tile?.glyphName &&
+                                                tile.cachedData
+                                            ) {
+                                                cachedNames.add(tile.glyphName);
+                                            }
+                                        }
+                                        const uncached = paintNames.filter(
+                                            (name: string) =>
+                                                !cachedNames.has(name)
+                                        );
+                                        if (uncached.length) {
+                                            await overview?.refreshChangedGlyphTiles?.(
+                                                uncached
+                                            );
+                                        }
+                                    } else {
+                                        await overview?.refreshChangedGlyphTiles?.(
+                                            paintNames
+                                        );
+                                    }
                                 }
                                 w.fontManager?.notifyActiveEditorGlyphRoom?.();
                                 await w.patchSyncEngine?.waitForPendingCloudCommits?.();

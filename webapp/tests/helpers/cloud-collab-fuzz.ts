@@ -1125,11 +1125,10 @@ export async function readFuzzConvergeState(
             for (const [part, value] of Object.entries(snapshot.font)) {
                 flattened[`font:${part}`] = JSON.stringify(value);
             }
-            const canonical = JSON.stringify(
-                Object.keys(flattened)
-                    .sort()
-                    .map((k) => [k, flattened[k]])
-            );
+            const canonical = Object.keys(flattened)
+                .sort()
+                .map((k) => `${k}\0${flattened[k]}`)
+                .join('\u0001');
             const encoded = new TextEncoder().encode(canonical);
             let snapshotHash: string;
             if (crypto?.subtle?.digest) {

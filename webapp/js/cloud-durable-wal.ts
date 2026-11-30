@@ -837,6 +837,7 @@ export class CloudDurableWal {
             for (const key of acked) {
                 this._pendingDeletes.add(key);
             }
+            this._health = 'unavailable';
             this._scheduleRecovery();
         }
     }
@@ -1061,8 +1062,17 @@ export class CloudDurableWal {
                 for (const key of persistedKeys) {
                     this._pendingDeletes.add(key);
                 }
+                this._health = 'unavailable';
                 this._scheduleRecovery();
             }
+        }
+        if (
+            !deleteError &&
+            this._unpersisted.size === 0 &&
+            this._pendingDeletes.size === 0 &&
+            this._health === 'unavailable'
+        ) {
+            this._markPersisted();
         }
         if (hadLocal || persistedKeys.length) {
             this._announceDropped(keys);

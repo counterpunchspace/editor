@@ -46,6 +46,22 @@ export function adoptTransferredUint8Array(bytes: Uint8Array): Uint8Array {
     return bytes.slice();
 }
 
+function normalizeCompiledResult(value: unknown): Uint8Array | undefined {
+    if (value === undefined || value === null) {
+        return undefined;
+    }
+    if (value instanceof Uint8Array) {
+        return adoptTransferredUint8Array(value);
+    }
+    if (value instanceof ArrayBuffer) {
+        return new Uint8Array(value);
+    }
+    if (Array.isArray(value)) {
+        return new Uint8Array(value);
+    }
+    return undefined;
+}
+
 interface CompilationOptions {
     skip_kerning: boolean;
     skip_features: boolean;
@@ -207,15 +223,6 @@ const COMPILATION_TARGETS: Record<string, CompilationOptions> = {
         skip_outlines: false,
         dont_use_production_names: false
     },
-
-    // // Only compile outlines (glyf/gvar tables), skip everything else
-    // glyph_overview: {
-    //     skip_kerning: true,
-    //     skip_features: true,
-    //     skip_metrics: false,
-    //     skip_outlines: false,
-    //     dont_use_production_names: true
-    // },
 
     // Subset font for canvas display with layout closure.
     // GSUB features included (via layout closure), GPOS retained for mark positioning.
@@ -1488,24 +1495,6 @@ export class FontCompilation {
             workerPostedAtMs
         } = e.data;
 
-        const normalizeCompiledResult = (
-            value: unknown
-        ): Uint8Array | undefined => {
-            if (value === undefined || value === null) {
-                return undefined;
-            }
-            if (value instanceof Uint8Array) {
-                return adoptTransferredUint8Array(value);
-            }
-            if (value instanceof ArrayBuffer) {
-                return new Uint8Array(value);
-            }
-            if (Array.isArray(value)) {
-                return new Uint8Array(value);
-            }
-            return undefined;
-        };
-
         if (id !== undefined && this.pendingCompilations.has(id)) {
             const {
                 resolve,
@@ -1635,6 +1624,7 @@ export class FontCompilation {
     /** Clear JS-side tracking of worker documents and any queued shard replaces. */
     resetWorkerDocumentTracking(): void {
         this.documentTrackingEpoch += 1;
+        this.inFlightDocumentMutationCount = 0;
         this.workerCacheDocumentReady = false;
         this.workerDocumentsSeeded = false;
         this.workerLoadedDocumentIds = new Set();
@@ -1862,16 +1852,17 @@ export class FontCompilation {
                     }
                 }
                 if (isDocumentMutation) {
-                    this.inFlightDocumentMutationCount = Math.max(
-                        0,
-                        this.inFlightDocumentMutationCount - 1
-                    );
-                    if (
-                        isCurrentEpoch &&
-                        this.inFlightDocumentMutationCount === 0 &&
-                        !this.documentMutationPoisoned
-                    ) {
-                        this.workerCacheDocumentReady = true;
+                    if (isCurrentEpoch) {
+                        this.inFlightDocumentMutationCount = Math.max(
+                            0,
+                            this.inFlightDocumentMutationCount - 1
+                        );
+                        if (
+                            this.inFlightDocumentMutationCount === 0 &&
+                            !this.documentMutationPoisoned
+                        ) {
+                            this.workerCacheDocumentReady = true;
+                        }
                     }
                 } else if (messageType === 'clearCache') {
                     this.resetWorkerDocumentTracking();
@@ -1883,15 +1874,13 @@ export class FontCompilation {
             const wrappedReject = (reason?: any) => {
                 const isCurrentEpoch =
                     mutationEpoch === this.documentTrackingEpoch;
-                if (isDocumentMutation) {
+                if (isDocumentMutation && isCurrentEpoch) {
                     this.inFlightDocumentMutationCount = Math.max(
                         0,
                         this.inFlightDocumentMutationCount - 1
                     );
-                    if (isCurrentEpoch) {
-                        this.documentMutationPoisoned = true;
-                        this.workerCacheDocumentReady = false;
-                    }
+                    this.documentMutationPoisoned = true;
+                    this.workerCacheDocumentReady = false;
                 }
                 if (isCurrentEpoch && messageType === 'storeFontJson') {
                     this.pendingStoreFontJsonPromise = null;

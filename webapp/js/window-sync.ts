@@ -1081,6 +1081,9 @@ export class WindowSync {
      * their own cloud sockets; the result arrives after the relayed shards.
      */
     requestHydration(input: LinkedWindowHydrationRequest): Promise<string[]> {
+        if (this._destroyed) {
+            return Promise.reject(new Error('WindowSync destroyed'));
+        }
         const key = `${input.purpose ?? ''}\0${input.text ?? ''}\0${[
             ...new Set((input.glyphNames ?? []).filter(Boolean))
         ]
@@ -2369,11 +2372,13 @@ export class WindowSync {
         }
         // If a non-catch-up catalog or core packet in this batch restored a
         // glyph whose delta was already held from an earlier message, hydrate
-        // it now. Never re-trigger on `window-sync.catch-up` (which main sends
-        // while serving a hydration request) or deleted/missing glyphs loop.
+        // it now (on both main and linked windows). Never re-trigger on
+        // `window-sync.catch-up` (which main sends while serving a hydration
+        // request) or deleted/missing glyphs loop.
         if (
             sawCatalogOrCoreUpdate &&
-            window.windowRole?.isLinkedWindow?.() === true
+            (window.windowRole?.isLinkedWindow?.() === true ||
+                window.windowRole?.isMainWindow?.() === true)
         ) {
             for (const documentId of this._heldUntilLoaded.documentIds()) {
                 if (documentId.startsWith('glyph:')) {

@@ -492,291 +492,6 @@ export async function paintOverviewTiles(
     );
 }
 
-async function evaluateOverviewTiles<T>(
-    page: Page,
-    glyphNames: string[],
-    location: Record<string, number>,
-    mode: 'state' | 'describe',
-    options?: { skipFixedOutlines?: boolean; onlyFixedOutlines?: boolean }
-): Promise<T> {
-    return page.evaluate(
-        async ({
-            names,
-            fixedLocation,
-            evalMode,
-            skipFixedOutlines,
-            onlyFixedOutlines
-        }) => {
-            const w = window as any;
-            const overview = w.glyphOverviewInstance;
-            const outlinesAt = async (at: Record<string, number>) => {
-                const response = await w.fontCompilation.sendMessage({
-                    type: 'getGlyphOutlines',
-                    glyphNames: names,
-                    location: at,
-                    flattenComponents: false
-                });
-                return JSON.parse(response.outlinesJson || '[]') as Array<{
-                    name: string;
-                    shapes: unknown;
-                    width: unknown;
-                }>;
-            };
-            const binaryDigestsAt = async (at: Record<string, number>) => {
-                const digests = new Map<string, string>();
-                const response = await w.fontCompilation.sendMessage({
-                    type: 'getGlyphOutlinesBinary',
-                    glyphNames: names,
-                    location: at
-                });
-                const buffer = response?.buffer;
-                if (!(buffer instanceof ArrayBuffer)) {
-                    return digests;
-                }
-                const byteOffset = response.byteOffset ?? 0;
-                const byteLength =
-                    response.byteLength ?? buffer.byteLength - byteOffset;
-                if (byteLength < 4) {
-                    return digests;
-                }
-                const view = new DataView(buffer, byteOffset, byteLength);
-                const bytes = new Uint8Array(buffer, byteOffset, byteLength);
-                const decoder = new TextDecoder('utf-8');
-                const glyphCount = view.getUint32(0, true);
-                let pos = 4;
-                for (let g = 0; g < glyphCount; g++) {
-                    const nameLen = view.getUint16(pos, true);
-                    pos += 2;
-                    const name = decoder.decode(
-                        bytes.subarray(pos, pos + nameLen)
-                    );
-                    pos += nameLen;
-                    const payloadStart = pos;
-                    const width = view.getFloat32(pos, true);
-                    pos += 21; // width + 4 bbox floats + flags
-                    const runCount = view.getUint16(pos, true);
-                    pos += 2;
-                    for (let r = 0; r < runCount; r++) {
-                        pos += 1; // runFlags
-                        const cmdLen = view.getUint32(pos, true);
-                        pos += 4 + cmdLen;
-                    }
-                    let hash = 2166136261;
-                    for (let i = payloadStart; i < pos; i++) {
-                        hash ^= bytes[i];
-                        hash = Math.imul(hash, 16777619);
-                    }
-                    digests.set(
-                        name,
-                        `bin:${width}:${runCount}:${(hash >>> 0)
-                            .toString(16)
-                            .padStart(8, '0')}`
-                    );
-                }
-                return digests;
-            };
-            const tileLocation = overview?.currentLocation ?? {};
-            const tiles = Array.from(
-                overview?.tiles?.values?.() ?? []
-            ) as Array<{
-                glyphName: string;
-                cachedData?: {
-                    __compiledTileGlyph?: boolean;
-                    geometryDigest?: string;
-                    contours?: unknown[];
-                    shapes?: unknown;
-                    width?: unknown;
-                };
-            }>;
-            if (evalMode === 'state') {
-                // Anchor order is not drawn and may differ between windows.
-                const drawable = (outline?: {
-                    shapes: unknown;
-                    width: unknown;
-                }) =>
-                    outline
-                        ? JSON.stringify(
-                              { shapes: outline.shapes, width: outline.width },
-                              (key, value) =>
-                                  key === 'anchors' && Array.isArray(value)
-                                      ? [...value].sort((left, right) =>
-                                            String(left?.name).localeCompare(
-                                                String(right?.name)
-                                            )
-                                        )
-                                      : value
-                          )
-                        : null;
-                if (onlyFixedOutlines) {
-                    const atFixed = await outlinesAt(fixedLocation);
-                    const atFixedByName = new Map(
-                        atFixed.map(
-                            (outline) => [outline.name, outline] as const
-                        )
-                    );
-                    return names.map((name) => ({
-                        name,
-                        tileStale: false,
-                        outline: drawable(atFixedByName.get(name))
-                    }));
-                }
-                const sameLocation =
-                    JSON.stringify(tileLocation) ===
-                    JSON.stringify(fixedLocation);
-                const tileByName = new Map(
-                    tiles.map((entry) => [entry.glyphName, entry])
-                );
-                const needsLegacyTileOutlines =
-                    sameLocation ||
-                    names.some((name) => {
-                        const cached = tileByName.get(name)?.cachedData;
-                        return !!cached && !cached.__compiledTileGlyph;
-                    });
-                const needsBinaryTileDigests = names.some(
-                    (name) =>
-                        !!tileByName.get(name)?.cachedData?.__compiledTileGlyph
-                );
-                const [atTileOrNull, atTileBinaryDigests, atFixedOrNull] =
-                    await Promise.all([
-                        needsLegacyTileOutlines
-                            ? outlinesAt(tileLocation)
-                            : Promise.resolve(null),
-                        needsBinaryTileDigests
-                            ? binaryDigestsAt(tileLocation)
-                            : Promise.resolve(new Map<string, string>()),
-                        sameLocation || skipFixedOutlines
-                            ? Promise.resolve(null)
-                            : outlinesAt(fixedLocation)
-                    ]);
-                const atTile = atTileOrNull ?? [];
-                const atFixed = atFixedOrNull ?? atTile;
-                const atTileByName = new Map(
-                    atTile.map((outline) => [outline.name, outline] as const)
-                );
-                const atFixedByName = new Map(
-                    atFixed.map((outline) => [outline.name, outline] as const)
-                );
-                return names.map((name) => {
-                    const tile = tileByName.get(name);
-                    const cached = tile?.cachedData;
-                    const tileStale = cached?.__compiledTileGlyph
-                        ? typeof cached.geometryDigest === 'string' &&
-                          atTileBinaryDigests.has(name)
-                            ? cached.geometryDigest !==
-                              atTileBinaryDigests.get(name)
-                            : false
-                        : !!cached &&
-                          drawable({
-                              shapes: cached.shapes,
-                              width: cached.width
-                          }) !== drawable(atTileByName.get(name));
-                    return {
-                        name,
-                        tileStale,
-                        outline: drawable(atFixedByName.get(name))
-                    };
-                });
-            }
-
-            const [worker, workerBinaryDigests] = await Promise.all([
-                outlinesAt(tileLocation),
-                binaryDigestsAt(tileLocation)
-            ]);
-            // Width, then the first shape (or binary digest) where tile and worker differ.
-            const describe = (
-                tile?: {
-                    __compiledTileGlyph?: boolean;
-                    geometryDigest?: string;
-                    contours?: unknown[];
-                    shapes?: unknown;
-                    width?: unknown;
-                },
-                held?: { shapes: unknown; width: unknown },
-                workerDigest?: string
-            ) => {
-                if (!tile || !held) {
-                    return `tile ${tile ? 'present' : 'none'} | worker ${held ? 'present' : 'none'}`;
-                }
-                if (tile.__compiledTileGlyph) {
-                    const match =
-                        typeof tile.geometryDigest === 'string' &&
-                        tile.geometryDigest === workerDigest;
-                    return `width ${String(tile.width)} vs ${String(held.width)}; ${match ? 'digest matches' : `digest ${String(tile.geometryDigest ?? 'none')} vs ${String(workerDigest ?? 'none')}`} (${Array.isArray(tile.contours) ? tile.contours.length : 0} contours)`;
-                }
-                const tileShapes = Array.isArray(tile.shapes)
-                    ? tile.shapes
-                    : [];
-                const heldShapes = Array.isArray(held.shapes)
-                    ? held.shapes
-                    : [];
-                const count = Math.max(tileShapes.length, heldShapes.length);
-                for (let index = 0; index < count; index += 1) {
-                    const a = JSON.stringify(tileShapes[index] ?? null);
-                    const b = JSON.stringify(heldShapes[index] ?? null);
-                    if (a !== b) {
-                        return `width ${String(tile.width)} vs ${String(held.width)}; shape ${index} of ${tileShapes.length} vs ${heldShapes.length}: tile ${a} | worker ${b}`;
-                    }
-                }
-                return `width ${String(tile.width)} vs ${String(held.width)}; shapes match`;
-            };
-            const changedLog = (w.__glyphChangedLog ?? []) as Array<{
-                at: number;
-                glyphs: string[];
-            }>;
-            const now = Math.round(performance.now());
-            const lines = names.map((name) => {
-                const tile = tiles.find((entry) => entry.glyphName === name);
-                // When this window was last told the glyph changed, if the spec
-                // records it.
-                const told = changedLog
-                    .filter((entry) => entry.glyphs.includes(name))
-                    .slice(-3)
-                    .map((entry) => `${now - entry.at} ms ago`);
-                return `${name}: ${describe(
-                    tile?.cachedData,
-                    worker.find((outline) => outline.name === name),
-                    workerBinaryDigests.get(name)
-                )}; glyphChanged ${told.length ? told.join(', ') : 'never recorded'}`;
-            });
-            const pending = (w.remoteCascadePreview?.pendingTargets ?? []).map(
-                (target: { glyphName: string; layerId: string }) =>
-                    `${target.glyphName}/${target.layerId}`
-            );
-            lines.push(`cascade previews: ${pending.join(', ') || 'none'}`);
-            // Where the tiles were asked for, against the stations and axes now:
-            // a tile fetched before a station change interpolates differently.
-            const fontModel = w.currentFontModel;
-            lines.push(
-                `overview location ${JSON.stringify(overview?.currentLocation ?? {})}; stations ${JSON.stringify(
-                    (fontModel?.stations ?? []).map(
-                        (station: { name?: unknown; location?: unknown }) => [
-                            String(station?.name ?? ''),
-                            station?.location ?? null
-                        ]
-                    )
-                )}; axes ${JSON.stringify(
-                    (fontModel?.axes ?? []).map(
-                        (axis: {
-                            tag?: unknown;
-                            min?: unknown;
-                            default?: unknown;
-                            max?: unknown;
-                        }) => [axis?.tag, axis?.min, axis?.default, axis?.max]
-                    )
-                )}`
-            );
-            return lines;
-        },
-        {
-            names: glyphNames,
-            fixedLocation: location,
-            evalMode: mode,
-            skipFixedOutlines: options?.skipFixedOutlines === true,
-            onlyFixedOutlines: options?.onlyFixedOutlines === true
-        }
-    ) as Promise<T>;
-}
-
 /**
  * Per glyph: whether its overview tile holds an outline other than what this
  * window’s worker holds now (an empty tile fetches when shown), and that
@@ -790,7 +505,17 @@ export async function overviewTileState(
 ): Promise<
     Array<{ name: string; tileStale: boolean; outline: string | null }>
 > {
-    return evaluateOverviewTiles(page, glyphNames, location, 'state', options);
+    const raw = await collectBinaryFacts(page, {
+        onlyTiles: true,
+        readTiles: {
+            glyphNames,
+            fixedLocation: location,
+            skipFixedOutlines: options?.skipFixedOutlines === true,
+            onlyFixedOutlines: options?.onlyFixedOutlines === true,
+            mode: 'state'
+        }
+    });
+    return raw.tiles?.state ?? [];
 }
 
 /**
@@ -826,7 +551,15 @@ export async function describeStaleTiles(
     page: Page,
     glyphNames: string[]
 ): Promise<string[]> {
-    return evaluateOverviewTiles(page, glyphNames, {}, 'describe');
+    const raw = await collectBinaryFacts(page, {
+        onlyTiles: true,
+        readTiles: {
+            glyphNames,
+            fixedLocation: {},
+            mode: 'describe'
+        }
+    });
+    return raw.tiles?.description ?? [];
 }
 
 /** Room traffic one browser context sent and received, seen by Playwright. */

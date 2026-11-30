@@ -238,21 +238,17 @@ fn close_with_offs(
             }
         },
         NodeKind::QCurve => {
-            let mut controls = std::mem::take(offs);
-            controls.push(start);
-            let last = *controls.last().unwrap();
-            let body = &controls[..controls.len() - 1];
-            if body.is_empty() {
+            if offs.is_empty() {
                 return Err("Closing quadratic needs an off-curve node".to_string());
             }
-            for (index, control) in body.iter().copied().enumerate() {
-                if index + 1 < body.len() {
-                    let next = body[index + 1];
+            for (index, control) in offs.iter().copied().enumerate() {
+                if index + 1 < offs.len() {
+                    let next = offs[index + 1];
                     let implied =
                         Point::new((control.x + next.x) / 2.0, (control.y + next.y) / 2.0);
                     bez.quad_to(control, implied);
                 } else {
-                    bez.quad_to(control, last);
+                    bez.quad_to(control, start);
                 }
             }
         }
@@ -281,13 +277,14 @@ fn bez_to_path(path: BezPath) -> OutPath {
             PathEl::ClosePath => closed = true,
         }
     }
-    if closed && !nodes.is_empty() {
-        let last = nodes.last().cloned().unwrap();
-        let first = &mut nodes[0];
-        if (first.x - last.x).abs() < 1e-6 && (first.y - last.y).abs() < 1e-6 {
-            nodes.remove(0);
-        } else if first.nodetype == "Move" {
-            first.nodetype = "Line".to_string();
+    if closed {
+        if let Some(last) = nodes.last().cloned() {
+            let first = &mut nodes[0];
+            if (first.x - last.x).abs() < 1e-6 && (first.y - last.y).abs() < 1e-6 {
+                nodes.remove(0);
+            } else if first.nodetype == "Move" {
+                first.nodetype = "Line".to_string();
+            }
         }
     }
     if closed {

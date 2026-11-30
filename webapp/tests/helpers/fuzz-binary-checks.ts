@@ -111,6 +111,12 @@ export type RawFacts = {
     tiles?: {
         staleNames: string[];
         outlinesHash: string | null;
+        state?: Array<{
+            name: string;
+            tileStale: boolean;
+            outline: string | null;
+        }>;
+        description?: string[];
     };
 };
 
@@ -182,6 +188,7 @@ export type CollectBinaryFactsOptions = {
         fixedLocation: Record<string, number>;
         skipFixedOutlines?: boolean;
         onlyFixedOutlines?: boolean;
+        mode?: 'digest' | 'state' | 'describe';
     };
 };
 
@@ -333,7 +340,16 @@ export async function collectBinaryFacts(
                 return hashBytes(combined);
             };
             const readOverviewTiles = async (): Promise<
-                | { staleNames: string[]; outlinesHash: string | null }
+                | {
+                      staleNames: string[];
+                      outlinesHash: string | null;
+                      state?: Array<{
+                          name: string;
+                          tileStale: boolean;
+                          outline: string | null;
+                      }>;
+                      description?: string[];
+                  }
                 | undefined
             > => {
                 if (!readTiles) {
@@ -343,7 +359,8 @@ export async function collectBinaryFacts(
                     glyphNames: names,
                     fixedLocation,
                     skipFixedOutlines,
-                    onlyFixedOutlines
+                    onlyFixedOutlines,
+                    mode = 'digest'
                 } = readTiles;
                 const overview = w.glyphOverviewInstance;
                 const outlinesAt = async (at: Record<string, number>) => {
@@ -433,6 +450,125 @@ export async function collectBinaryFacts(
                                       : v
                           )
                         : null;
+                if (mode === 'describe') {
+                    const tileLocation = overview?.currentLocation ?? {};
+                    const tilesList = Array.from(
+                        overview?.tiles?.values?.() ?? []
+                    ) as Array<{
+                        glyphName: string;
+                        cachedData?: {
+                            __compiledTileGlyph?: boolean;
+                            geometryDigest?: string;
+                            contours?: unknown[];
+                            shapes?: unknown;
+                            width?: unknown;
+                        };
+                    }>;
+                    const [worker, workerBinaryDigests] = await Promise.all([
+                        outlinesAt(tileLocation),
+                        binaryDigestsAt(tileLocation)
+                    ]);
+                    const describe = (
+                        tile?: {
+                            __compiledTileGlyph?: boolean;
+                            geometryDigest?: string;
+                            contours?: unknown[];
+                            shapes?: unknown;
+                            width?: unknown;
+                        },
+                        held?: { shapes: unknown; width: unknown },
+                        workerDigest?: string
+                    ) => {
+                        if (!tile || !held) {
+                            return `tile ${tile ? 'present' : 'none'} | worker ${held ? 'present' : 'none'}`;
+                        }
+                        if (tile.__compiledTileGlyph) {
+                            const match =
+                                typeof tile.geometryDigest === 'string' &&
+                                tile.geometryDigest === workerDigest;
+                            return `width ${String(tile.width)} vs ${String(held.width)}; ${match ? 'digest matches' : `digest ${String(tile.geometryDigest ?? 'none')} vs ${String(workerDigest ?? 'none')}`} (${Array.isArray(tile.contours) ? tile.contours.length : 0} contours)`;
+                        }
+                        const tileShapes = Array.isArray(tile.shapes)
+                            ? tile.shapes
+                            : [];
+                        const heldShapes = Array.isArray(held.shapes)
+                            ? held.shapes
+                            : [];
+                        const count = Math.max(
+                            tileShapes.length,
+                            heldShapes.length
+                        );
+                        for (let index = 0; index < count; index += 1) {
+                            const a = JSON.stringify(tileShapes[index] ?? null);
+                            const b = JSON.stringify(heldShapes[index] ?? null);
+                            if (a !== b) {
+                                return `width ${String(tile.width)} vs ${String(held.width)}; shape ${index} of ${tileShapes.length} vs ${heldShapes.length}: tile ${a} | worker ${b}`;
+                            }
+                        }
+                        return `width ${String(tile.width)} vs ${String(held.width)}; shapes match`;
+                    };
+                    const changedLog = (w.__glyphChangedLog ?? []) as Array<{
+                        at: number;
+                        glyphs: string[];
+                    }>;
+                    const now = Math.round(performance.now());
+                    const lines = names.map((name) => {
+                        const tile = tilesList.find(
+                            (entry) => entry.glyphName === name
+                        );
+                        const told = changedLog
+                            .filter((entry) => entry.glyphs.includes(name))
+                            .slice(-3)
+                            .map((entry) => `${now - entry.at} ms ago`);
+                        return `${name}: ${describe(
+                            tile?.cachedData,
+                            worker.find((outline) => outline.name === name),
+                            workerBinaryDigests.get(name)
+                        )}; glyphChanged ${told.length ? told.join(', ') : 'never recorded'}`;
+                    });
+                    const pending = (
+                        w.remoteCascadePreview?.pendingTargets ?? []
+                    ).map(
+                        (target: { glyphName: string; layerId: string }) =>
+                            `${target.glyphName}/${target.layerId}`
+                    );
+                    lines.push(
+                        `cascade previews: ${pending.join(', ') || 'none'}`
+                    );
+                    const fontModel = w.currentFontModel;
+                    lines.push(
+                        `overview location ${JSON.stringify(overview?.currentLocation ?? {})}; stations ${JSON.stringify(
+                            (fontModel?.stations ?? []).map(
+                                (station: {
+                                    name?: unknown;
+                                    location?: unknown;
+                                }) => [
+                                    String(station?.name ?? ''),
+                                    station?.location ?? null
+                                ]
+                            )
+                        )}; axes ${JSON.stringify(
+                            (fontModel?.axes ?? []).map(
+                                (axis: {
+                                    tag?: unknown;
+                                    min?: unknown;
+                                    default?: unknown;
+                                    max?: unknown;
+                                }) => [
+                                    axis?.tag,
+                                    axis?.min,
+                                    axis?.default,
+                                    axis?.max
+                                ]
+                            )
+                        )}`
+                    );
+                    return {
+                        staleNames: [],
+                        outlinesHash: null,
+                        description: lines
+                    };
+                }
                 if (onlyFixedOutlines) {
                     const atFixed = await outlinesAt(fixedLocation);
                     const atFixedByName = new Map(
@@ -440,6 +576,17 @@ export async function collectBinaryFacts(
                             (outline) => [outline.name, outline] as const
                         )
                     );
+                    if (mode === 'state') {
+                        return {
+                            staleNames: [],
+                            outlinesHash: null,
+                            state: names.map((name) => ({
+                                name,
+                                tileStale: false,
+                                outline: drawable(atFixedByName.get(name))
+                            }))
+                        };
+                    }
                     const canonical = JSON.stringify(
                         names.map((name) => ({
                             name,
@@ -516,6 +663,26 @@ export async function collectBinaryFacts(
                     if (tileStale) {
                         staleNames.push(name);
                     }
+                }
+                const staleSet = new Set(staleNames);
+                if (mode === 'state') {
+                    const atFixed =
+                        atFixedOrNull ??
+                        (sameLocation && atTileOrNull ? atTileOrNull : []);
+                    const atFixedByName = new Map(
+                        atFixed.map(
+                            (outline) => [outline.name, outline] as const
+                        )
+                    );
+                    return {
+                        staleNames,
+                        outlinesHash: null,
+                        state: names.map((name) => ({
+                            name,
+                            tileStale: staleSet.has(name),
+                            outline: drawable(atFixedByName.get(name))
+                        }))
+                    };
                 }
                 if (staleNames.length > 0 || skipFixedOutlines) {
                     return { staleNames, outlinesHash: null };

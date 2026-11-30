@@ -203,6 +203,10 @@ pub fn splice_glyphs_into_ttf(
         return None;
     }
     new_head[8..12].copy_from_slice(&0u32.to_be_bytes());
+    // Zero `created` (20..28) and `modified` (28..36) before FontBuilder computes
+    // head checksum + checkSumAdjustment so spliced TTFs stay deterministic without
+    // a redundant second full-TTF checksum pass.
+    new_head[20..36].fill(0);
     new_head[50..52].copy_from_slice(&1u16.to_be_bytes());
     for (offset, is_max) in [(36usize, false), (38, false), (40, true), (42, true)] {
         let b = read_i16_be(&new_head, offset)?;
@@ -575,8 +579,13 @@ fn splice_gvar(
 
     let tuple_bytes = base.axis_count * 2;
     let base_shared_map: HashMap<&[u8], u16> = if mini.is_some() {
-        let mut map = HashMap::with_capacity(base.shared_tuple_count);
-        for idx in 0..base.shared_tuple_count {
+        // TupleVariationHeader's shared-tuple index is 12 bits (`TUPLE_INDEX_MASK = 0x0FFF`);
+        // indices >= 4096 would collide with EMBEDDED_PEAK_TUPLE / INTERMEDIATE_REGION /
+        // PRIVATE_POINT_NUMBERS flags, so leave them unmapped to fall back to embedded peaks.
+        let addressable_shared_tuples =
+            base.shared_tuple_count.min((TUPLE_INDEX_MASK as usize) + 1);
+        let mut map = HashMap::with_capacity(addressable_shared_tuples);
+        for idx in 0..addressable_shared_tuples {
             if let Some(slice) = base
                 .shared_tuples_raw
                 .get(idx * tuple_bytes..(idx + 1) * tuple_bytes)
@@ -845,6 +854,7 @@ pub fn splice_gpos_into_ttf(
             }
             let mut head = raw.to_vec();
             head[8..12].copy_from_slice(&0u32.to_be_bytes());
+            head[20..36].fill(0);
             builder.add_raw(TAG_HEAD, head);
         } else {
             builder.add_raw(tag, raw.to_vec());
@@ -852,4 +862,82 @@ pub fn splice_gpos_into_ttf(
     }
 
     Some(builder.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m24_splice_gvar_caps_shared_tuple_index_to_12_bits() {
+        // Build a synthetic 1-axis base gvar with 4097 shared tuples where
+        // index 4096 holds a distinct peak tuple `[0x40, 0x00]` (1.0 in F2Dot14).
+        // Because TupleVariationHeader's shared-tuple index is 12 bits
+        // (`TUPLE_INDEX_MASK = 0x0FFF`), splicing a mini glyph referencing that
+        // peak must fall back to EMBEDDED_PEAK_TUPLE rather than ORing 4096
+        // (`0x1000`) into the flag bits.
+        let shared_count = 4097usize;
+        let axis_count = 1usize;
+        let num_glyphs = 1usize;
+        let target_peak = [0x40u8, 0x00u8];
+
+        let build_gvar = |shared_tuples: &[u8], glyph_data: &[u8]| -> Vec<u8> {
+            let shared_cnt = shared_tuples.len() / (axis_count * 2);
+            let offsets_len = (num_glyphs + 1) * 4;
+            let shared_off = 20 + offsets_len;
+            let data_off = shared_off + shared_tuples.len();
+            let mut out = Vec::new();
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&(axis_count as u16).to_be_bytes());
+            out.extend_from_slice(&(shared_cnt as u16).to_be_bytes());
+            out.extend_from_slice(&(shared_off as u32).to_be_bytes());
+            out.extend_from_slice(&(num_glyphs as u16).to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // long offsets
+            out.extend_from_slice(&(data_off as u32).to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(glyph_data.len() as u32).to_be_bytes());
+            out.extend_from_slice(shared_tuples);
+            out.extend_from_slice(glyph_data);
+            out
+        };
+
+        let mut base_shared = vec![0u8; shared_count * 2];
+        base_shared[4096 * 2..4096 * 2 + 2].copy_from_slice(&target_peak);
+        let base_gvar = build_gvar(&base_shared, &[]);
+
+        // Mini gvar has 1 shared tuple at index 0 matching base's index 4096,
+        // and 1 TupleVariationHeader referencing shared index 0 (flags = 0x0000).
+        let mini_shared = target_peak;
+        let mut mini_glyph_data = Vec::new();
+        mini_glyph_data.extend_from_slice(&1u16.to_be_bytes()); // tupleVariationCount = 1
+        mini_glyph_data.extend_from_slice(&8u16.to_be_bytes()); // dataOffset = 4 + 4
+        mini_glyph_data.extend_from_slice(&2u16.to_be_bytes()); // variationDataSize = 2
+        mini_glyph_data.extend_from_slice(&0u16.to_be_bytes()); // tupleIndex = shared #0
+        mini_glyph_data.extend_from_slice(&[0x00, 0x01]); // payload
+        let mini_gvar = build_gvar(&mini_shared, &mini_glyph_data);
+
+        let mut dirty = HashMap::new();
+        dirty.insert(0u16, 0u16);
+        let spliced = splice_gvar(&base_gvar, Some(&mini_gvar), num_glyphs, &dirty)
+            .expect("splice_gvar should succeed");
+        let parsed = parse_gvar(&spliced).expect("spliced gvar should parse");
+        let rec = &parsed.data_array[parsed.glyph_offsets[0]..parsed.glyph_offsets[1]];
+        let rewritten_tuple_index = read_u16_be(rec, 6).expect("tupleIndex");
+        assert_ne!(
+            rewritten_tuple_index & EMBEDDED_PEAK_TUPLE,
+            0,
+            "shared tuple >= 4096 must fall back to EMBEDDED_PEAK_TUPLE"
+        );
+        assert_eq!(
+            rewritten_tuple_index & INTERMEDIATE_REGION,
+            0,
+            "INTERMEDIATE_REGION flag must not be clobbered"
+        );
+        assert_eq!(
+            &rec[8..10],
+            &target_peak,
+            "embedded peak bytes must match target_peak"
+        );
+    }
 }

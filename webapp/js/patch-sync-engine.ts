@@ -4631,7 +4631,8 @@ export class PatchSyncEngine {
                     : null;
                 if (described && described.length) {
                     this._noteCollaboratorTouches(
-                        described.flatMap(conflictTouchPathsForEntry)
+                        described.flatMap(conflictTouchPathsForEntry),
+                        described
                     );
                 } else if (glyphNameBefore) {
                     this._noteCollaboratorTouches([
@@ -4736,7 +4737,8 @@ export class PatchSyncEngine {
                 if (described.length) {
                     // Guard exactly what changed (glyph, core, or layout rooms).
                     this._noteCollaboratorTouches(
-                        described.flatMap(conflictTouchPathsForEntry)
+                        described.flatMap(conflictTouchPathsForEntry),
+                        described
                     );
                 }
             } else if (touchedGlyphName) {
@@ -6210,6 +6212,7 @@ export class PatchSyncEngine {
         const previousName = this._glyphNameById.get(glyphId);
         if (previousName && previousName !== name) {
             this._deleteGlyphNameIfOwned(previousName, glyphId);
+            this._glyphNameById.delete(glyphId);
         }
         const holder = this._glyphIdByName.get(name);
         if (holder && holder !== glyphId) {
@@ -11950,7 +11953,8 @@ export class PatchSyncEngine {
             this._renameWholeDocumentGlyphEntries(wholeDocumentGlyphEntries);
             if (options?.fromCollaborator) {
                 this._noteCollaboratorTouches(
-                    effectiveRemoteEntries.flatMap(conflictTouchPathsForEntry)
+                    effectiveRemoteEntries.flatMap(conflictTouchPathsForEntry),
+                    effectiveRemoteEntries
                 );
             }
             if (effectiveRemoteEntries.length) {
@@ -17361,19 +17365,55 @@ export class PatchSyncEngine {
         return stripEditorIds(value);
     }
 
-    private _noteCollaboratorTouches(paths: string[]): void {
+    private _noteCollaboratorTouches(
+        paths: string[],
+        entries?: ChangeLogEntry[]
+    ): void {
         const seq = this._changeLog.length;
+        const drawingSetGlyphs = new Set<string>();
         for (const path of new Set(paths)) {
             if (path) {
                 this._collaboratorTouches.push({ seq, path });
-                const glyphName = drawingSetChangeGlyphName(path);
-                if (glyphName) {
-                    this._collaboratorDrawingSetTouches.push({
-                        seq,
-                        glyphName
-                    });
+                if (!entries) {
+                    const glyphName = drawingSetChangeGlyphName(path);
+                    if (glyphName) {
+                        const segs = historyPathSegments(path);
+                        if (!(
+                            segs.length === 4 &&
+                            segs[3] &&
+                            this._isBackgroundDrawing(segs[1], segs[3])
+                        )) {
+                            drawingSetGlyphs.add(glyphName);
+                        }
+                    }
                 }
             }
+        }
+        if (entries) {
+            for (const entry of entries) {
+                if (isBackgroundDrawingEntry(entry)) {
+                    continue;
+                }
+                const glyphName = entryChangesDrawingSet(entry);
+                if (!glyphName) {
+                    continue;
+                }
+                const segs = historyPathSegments(String(entry.path || ''));
+                if (
+                    segs.length === 4 &&
+                    segs[3] &&
+                    this._isBackgroundDrawing(segs[1], segs[3])
+                ) {
+                    continue;
+                }
+                drawingSetGlyphs.add(glyphName);
+            }
+        }
+        for (const glyphName of drawingSetGlyphs) {
+            this._collaboratorDrawingSetTouches.push({
+                seq,
+                glyphName
+            });
         }
         if (this._collaboratorTouches.length > MAX_COLLABORATOR_TOUCHES) {
             const dropped = this._collaboratorTouches.splice(

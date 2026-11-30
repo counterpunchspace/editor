@@ -572,6 +572,39 @@ export function writeDrawingGeometry(
     writeDrawingGeometryInTransaction(drawingMap, shapes, toYType);
 }
 
+function geometryShapesEqual(a: GeometryShape[], b: GeometryShape[]): boolean {
+    if (a.length !== b.length) {
+        return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+        const left = a[i];
+        const right = b[i];
+        if (left.id !== right.id || left.k !== right.k) {
+            return false;
+        }
+        if (left.k === PATH_KIND && right.k === PATH_KIND) {
+            if (
+                left.c !== right.c ||
+                left.n.length !== right.n.length ||
+                left.t.length !== right.t.length ||
+                left.s.length !== right.s.length
+            ) {
+                return false;
+            }
+            for (let j = 0; j < left.n.length; j += 1) {
+                if (
+                    left.n[j] !== right.n[j] ||
+                    left.t[j] !== right.t[j] ||
+                    left.s[j] !== right.s[j]
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 function writeDrawingGeometryInTransaction(
     drawingMap: Y.Map<unknown>,
     shapes: unknown[],
@@ -588,18 +621,13 @@ function writeDrawingGeometryInTransaction(
     }
     const topologyChanged =
         !previousTopology ||
-        JSON.stringify(previousTopology.shapes) !==
-            JSON.stringify(topology.shapes);
-    topology.g = topologyChanged
-        ? (previousTopology?.g ?? 0) + 1
-        : previousTopology!.g;
+        !geometryShapesEqual(previousTopology.shapes, topology.shapes);
     if (drawingMap.doc && yMapHas(drawingMap, 'shapes')) {
         drawingMap.delete('shapes');
     }
-    const encodedTopology = encodeGeometryTopology(topology);
-    if (
-        yMapGet(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY) !== encodedTopology
-    ) {
+    if (topologyChanged) {
+        topology.g = (previousTopology?.g ?? 0) + 1;
+        const encodedTopology = encodeGeometryTopology(topology);
         drawingMap.set(DRAWING_GEOMETRY_TOPOLOGY_KEY, encodedTopology);
     }
 

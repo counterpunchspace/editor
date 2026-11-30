@@ -258,21 +258,25 @@ async function compileFullFont(): Promise<{
     });
     const compileFilters = await prepareCompileFilters(null);
     const hasFilterDrawingUpdates = compileFilters.drawingUpdates.length > 0;
-    if (hasFilterDrawingUpdates) {
-        await fullFontCompilation.sendMessage({
-            type: 'applyPreviewDrawingOverlay',
-            layerUpdates: compileFilters.drawingUpdates,
-            changedGlyphs: compileFilters.drawingUpdates.map(
-                (update) => update.glyphName
-            ),
-            nonGlyphChangeHints: [],
-            invalidateLayoutClosure: true
-        });
-    }
-    fullFontCompilation.setCompileFeatureOverlay(compileFilters.features || '');
-
     const filename = getSuggestedFilename(currentFont.path);
+    let overlayApplied = false;
     try {
+        if (hasFilterDrawingUpdates) {
+            await fullFontCompilation.sendMessage({
+                type: 'applyPreviewDrawingOverlay',
+                layerUpdates: compileFilters.drawingUpdates,
+                changedGlyphs: compileFilters.drawingUpdates.map(
+                    (update) => update.glyphName
+                ),
+                nonGlyphChangeHints: [],
+                invalidateLayoutClosure: true
+            });
+            overlayApplied = true;
+        }
+        fullFontCompilation.setCompileFeatureOverlay(
+            compileFilters.features || ''
+        );
+
         const compiled = hasFilterDrawingUpdates
             ? await fullFontCompilation.compileCached('user', filename, {
                   applyPreviewOverlay: true
@@ -285,7 +289,7 @@ async function compileFullFont(): Promise<{
         };
     } finally {
         fullFontCompilation.setCompileFeatureOverlay('');
-        if (hasFilterDrawingUpdates) {
+        if (overlayApplied) {
             await fullFontCompilation
                 .sendMessage({ type: 'clearPreviewDrawingOverlay' })
                 .catch(() => undefined);
@@ -365,14 +369,20 @@ async function runBinaryFontExport(
         const compiled = await compileFullFont();
         try {
             const writable = await handle.createWritable();
-            const writeBuffer =
-                compiled.bytes.buffer instanceof ArrayBuffer &&
-                compiled.bytes.byteOffset === 0 &&
-                compiled.bytes.byteLength === compiled.bytes.buffer.byteLength
-                    ? compiled.bytes.buffer
-                    : compiled.bytes.slice().buffer;
-            await writable.write(writeBuffer);
-            await writable.close();
+            try {
+                const writeBuffer =
+                    compiled.bytes.buffer instanceof ArrayBuffer &&
+                    compiled.bytes.byteOffset === 0 &&
+                    compiled.bytes.byteLength ===
+                        compiled.bytes.buffer.byteLength
+                        ? compiled.bytes.buffer
+                        : compiled.bytes.slice().buffer;
+                await writable.write(writeBuffer);
+                await writable.close();
+            } catch (writeError: unknown) {
+                await writable.abort?.().catch(() => undefined);
+                throw writeError;
+            }
         } catch (error: unknown) {
             if (previousDestination) {
                 await forgetExportDestination(storageKey);

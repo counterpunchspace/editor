@@ -21,8 +21,10 @@ import {
 import { flattenKerningMap } from './delete-glyphs-preflight';
 import { recordCollabTrace } from './collab-trace';
 import {
+    decodePackedXY,
+    DrawingGeometryIntegrityError,
     geometryHasNormalizedStorage,
-    getNodeIdAt,
+    getDrawingTopology,
     DRAWING_GEOMETRY_TOPOLOGY_KEY,
     DRAWING_NODE_POSITIONS_KEY,
     DRAWING_SHAPE_DATA_KEY,
@@ -2861,35 +2863,86 @@ function writeNormalizedShapePath(
         }
         return false;
     }
-    if (!geometryHasNormalizedStorage(drawingMap) && rest.length > 1) {
-        // No placeholder shapes are invented to hold this write.
-        throw new MissingDrawingError(
-            `Cannot write shapes.${rest.slice(1).join('.')}: the drawing has no shapes.`
-        );
-    }
-    if (!geometryHasNormalizedStorage(drawingMap) && rest.length === 1) {
-        if (Array.isArray(value)) {
-            writeDrawingGeometry(drawingMap, value as unknown[], toYType);
-            return true;
-        }
-        return false;
-    }
-
-    const shapes = readDrawingGeometry(drawingMap);
-    if (!shapes) {
-        if (Array.isArray(value) && rest.length === 1) {
-            writeDrawingGeometry(drawingMap, value as unknown[], toYType);
-            return true;
-        }
-        return false;
-    }
-
     if (rest.length === 1) {
+        if (!geometryHasNormalizedStorage(drawingMap)) {
+            if (Array.isArray(value)) {
+                writeDrawingGeometry(drawingMap, value as unknown[], toYType);
+                return true;
+            }
+            return false;
+        }
         if (!Array.isArray(value)) {
             throw new TypeError('Drawing shapes must be an array.');
         }
         writeDrawingGeometry(drawingMap, value as unknown[], toYType);
         return true;
+    }
+    if (!geometryHasNormalizedStorage(drawingMap)) {
+        // No placeholder shapes are invented to hold this write.
+        throw new MissingDrawingError(
+            `Cannot write shapes.${rest.slice(1).join('.')}: the drawing has no shapes.`
+        );
+    }
+
+    // Fast path for single-axis node coordinate writes (strict `rest.length === 5`
+    // so deeper paths like `shapes.0.nodes.0.format_specific.x` fall through to
+    // `setDeepValue`). Avoids full-drawing reconstruction and double topology parse.
+    if (
+        rest.length === 5 &&
+        rest[2] === 'nodes' &&
+        (String(rest[4]) === 'x' || String(rest[4]) === 'y')
+    ) {
+        const topology = getDrawingTopology(drawingMap);
+        const shapeIndex = Number(rest[1]);
+        if (
+            !Number.isInteger(shapeIndex) ||
+            shapeIndex < 0 ||
+            shapeIndex >= topology.shapes.length
+        ) {
+            throw new MissingDrawingError(
+                `Cannot write shapes.${rest.slice(1).join('.')}: the drawing has no shape ${String(rest[1])}.`
+            );
+        }
+        const topoShape = topology.shapes[shapeIndex];
+        if (topoShape.k !== 'P') {
+            throw new MissingDrawingError(
+                `Cannot write shapes.${rest.slice(1).join('.')}: shape ${shapeIndex} is not a path.`
+            );
+        }
+        const nodeIndex = Number(rest[3]);
+        if (
+            !Number.isInteger(nodeIndex) ||
+            nodeIndex < 0 ||
+            nodeIndex >= topoShape.n.length
+        ) {
+            throw new MissingDrawingError(
+                `Cannot write shapes.${rest.slice(1).join('.')}: the path has no node ${String(rest[3])}.`
+            );
+        }
+        const nodeId = topoShape.n[nodeIndex];
+        const positionMap = yMapGet(drawingMap, DRAWING_NODE_POSITIONS_KEY);
+        if (!isYMap(positionMap)) {
+            throw new DrawingGeometryIntegrityError(
+                positionMap === undefined
+                    ? `The drawing’s geometry has no ${DRAWING_NODE_POSITIONS_KEY} map.`
+                    : `The drawing’s ${DRAWING_NODE_POSITIONS_KEY} is not a map.`
+            );
+        }
+        const packed = yMapGet(positionMap, nodeId);
+        if (packed === undefined) {
+            throw new TypeError(`Missing position for node ${nodeId}.`);
+        }
+        const { x, y } = decodePackedXY(packed);
+        const property = String(rest[4]);
+        const nextX = property === 'x' ? Number(value) : x;
+        const nextY = property === 'y' ? Number(value) : y;
+        writeNodePosition(drawingMap, nodeId, nextX, nextY);
+        return true;
+    }
+
+    const shapes = readDrawingGeometry(drawingMap);
+    if (!shapes) {
+        return false;
     }
 
     const shapeIndex = Number(rest[1]);
@@ -2948,14 +3001,6 @@ function writeNormalizedShapePath(
             return true;
         }
         const property = String(rest[4]);
-        if (rest.length === 5 && (property === 'x' || property === 'y')) {
-            const nodeId = getNodeIdAt(drawingMap, shapeIndex, nodeIndex);
-            const node = nodes[nodeIndex];
-            const nextX = property === 'x' ? Number(value) : Number(node.x);
-            const nextY = property === 'y' ? Number(value) : Number(node.y);
-            writeNodePosition(drawingMap, nodeId, nextX, nextY);
-            return true;
-        }
         const node: Record<string, unknown> = { ...nodes[nodeIndex] };
         if (rest.length > 5) {
             setDeepValue(node, rest.slice(4), value);

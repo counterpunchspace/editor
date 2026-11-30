@@ -569,9 +569,8 @@ export function invertForwardEdges(
                 continue;
             }
             if (!reverse[target]) {
-                reverse[target] = [];
-            }
-            if (!reverse[target].includes(source)) {
+                reverse[target] = [source];
+            } else {
                 reverse[target].push(source);
             }
         }
@@ -591,9 +590,8 @@ function forwardAdjacencyOfKind(
                 continue;
             }
             if (!adjacency[source]) {
-                adjacency[source] = [];
-            }
-            if (!adjacency[source].includes(target)) {
+                adjacency[source] = [target];
+            } else {
                 adjacency[source].push(target);
             }
         }
@@ -1063,12 +1061,14 @@ export function closeLayoutSubstitutionsFromFeatureCode(options: {
     );
     const ids: string[] = [];
     const seen = new Set<string>();
+    const seedNameSet = new Set(seedNames);
+    const seedIdSet = new Set(options.seedIds);
     for (const name of closedNames) {
-        if (seedNames.includes(name)) {
+        if (seedNameSet.has(name)) {
             continue;
         }
         const id = nameToId.get(name);
-        if (!id || options.seedIds.includes(id) || seen.has(id)) {
+        if (!id || seedIdSet.has(id) || seen.has(id)) {
             continue;
         }
         seen.add(id);
@@ -1367,20 +1367,69 @@ export function afdkoFeatureCodeFromFontJson(
 }
 
 const LAYOUT_CLOSE_CACHE_LIMIT = 32;
-const layoutCloseCache = new Map<string, string[]>();
+const LAYOUT_CLOSE_BUCKET_LIMIT = 4;
+let lastLayoutCatalogNames: string[] | null = null;
+let lastLayoutCatalogKey = '';
+const layoutCloseBuckets = new Map<
+    string,
+    {
+        featureCode: string;
+        catalogKey: string;
+        entries: Map<string, string[]>;
+    }
+>();
 
-function layoutCloseCacheKey(
+function layoutCatalogNamesKey(catalogNames: string[]): string {
+    if (
+        lastLayoutCatalogNames &&
+        lastLayoutCatalogNames.length === catalogNames.length
+    ) {
+        let same = true;
+        for (let i = 0; i < catalogNames.length; i += 1) {
+            if (lastLayoutCatalogNames[i] !== catalogNames[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return lastLayoutCatalogKey;
+        }
+    }
+    const key = catalogNames.slice().sort().join('\0');
+    lastLayoutCatalogNames = catalogNames;
+    lastLayoutCatalogKey = key;
+    return key;
+}
+
+function getLayoutCloseBucket(
     featureCode: string,
-    catalogNames: string[],
-    seedNames: string[]
-): string {
-    // Cache values are catalog-independent glyph names. Keep the complete
-    // lookup key so a hash collision cannot return another font's closure.
-    return JSON.stringify([
-        featureCode,
-        catalogNames.slice().sort(),
-        seedNames.slice().sort()
-    ]);
+    catalogNames: string[]
+): Map<string, string[]> {
+    const catalogKey = layoutCatalogNamesKey(catalogNames);
+    const bucketKey = `${featureCode.length}:${catalogKey.length}:${featureCode}\0${catalogKey}`;
+    const existing = layoutCloseBuckets.get(bucketKey);
+    if (
+        existing &&
+        existing.featureCode === featureCode &&
+        existing.catalogKey === catalogKey
+    ) {
+        return existing.entries;
+    }
+    const entries = new Map<string, string[]>();
+    layoutCloseBuckets.set(bucketKey, { featureCode, catalogKey, entries });
+    if (layoutCloseBuckets.size > LAYOUT_CLOSE_BUCKET_LIMIT) {
+        const oldest = layoutCloseBuckets.keys().next().value;
+        if (oldest !== undefined) {
+            layoutCloseBuckets.delete(oldest);
+        }
+    }
+    return entries;
+}
+
+function layoutSeedNamesKey(seedNames: string[]): string {
+    return seedNames.length <= 1
+        ? (seedNames[0] ?? '')
+        : seedNames.slice().sort().join('\0');
 }
 
 export function layoutGlyphIdsFromFeatureCode(options: {
@@ -1406,21 +1455,24 @@ export function layoutGlyphIdsFromFeatureCode(options: {
         return [];
     }
 
+    const seedIdSet = new Set(options.seedIds);
+    const catalogNames = [...nameToId.keys()];
     const canCache = options.closeLayoutFromFea === undefined;
-    const cacheKey = canCache
-        ? layoutCloseCacheKey(
-              options.featureCode,
-              [...nameToId.keys()],
-              seedNameList
-          )
-        : '';
-    if (canCache) {
-        const hit = layoutCloseCache.get(cacheKey);
+    const bucket = canCache
+        ? getLayoutCloseBucket(options.featureCode, catalogNames)
+        : null;
+    const seedKey = canCache ? layoutSeedNamesKey(seedNameList) : '';
+    if (bucket) {
+        const hit = bucket.get(seedKey);
         if (hit) {
-            const ids = hit
-                .map((name) => nameToId.get(name))
-                .filter((id): id is string => Boolean(id));
-            return ids.filter((id) => !options.seedIds.includes(id));
+            const ids: string[] = [];
+            for (const name of hit) {
+                const id = nameToId.get(name);
+                if (id && !seedIdSet.has(id)) {
+                    ids.push(id);
+                }
+            }
+            return ids;
         }
     }
 
@@ -1431,11 +1483,7 @@ export function layoutGlyphIdsFromFeatureCode(options: {
     if (!closeLayout) {
         throw new TypeError('close_layout_from_fea is required');
     }
-    const closed = closeLayout(
-        options.featureCode,
-        [...nameToId.keys()],
-        seedNameList
-    );
+    const closed = closeLayout(options.featureCode, catalogNames, seedNameList);
     const closedNames = new Set(
         Array.isArray(closed)
             ? closed.filter((name) => typeof name === 'string')
@@ -1444,16 +1492,16 @@ export function layoutGlyphIdsFromFeatureCode(options: {
     const ids: string[] = [];
     for (const name of closedNames) {
         const id = nameToId.get(name);
-        if (id && !options.seedIds.includes(id)) {
+        if (id && !seedIdSet.has(id)) {
             ids.push(id);
         }
     }
-    if (canCache) {
-        layoutCloseCache.set(cacheKey, [...closedNames]);
-        if (layoutCloseCache.size > LAYOUT_CLOSE_CACHE_LIMIT) {
-            const oldest = layoutCloseCache.keys().next().value;
+    if (bucket) {
+        bucket.set(seedKey, [...closedNames]);
+        if (bucket.size > LAYOUT_CLOSE_CACHE_LIMIT) {
+            const oldest = bucket.keys().next().value;
             if (oldest !== undefined) {
-                layoutCloseCache.delete(oldest);
+                bucket.delete(oldest);
             }
         }
     }

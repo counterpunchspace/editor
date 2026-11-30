@@ -3097,10 +3097,12 @@ export class GlyphOverviewView {
         }
 
         const glyphNameToTile: Map<string, GlyphTile> = new Map();
-        for (const glyphName of glyphNames) {
-            for (const tile of this.tiles.values()) {
-                if (tile.glyphName === glyphName) {
-                    glyphNameToTile.set(glyphName, tile);
+        const wantedGlyphNames = new Set(glyphNames);
+        for (const tile of this.tiles.values()) {
+            const name = tile.glyphName;
+            if (wantedGlyphNames.has(name) && !glyphNameToTile.has(name)) {
+                glyphNameToTile.set(name, tile);
+                if (glyphNameToTile.size === wantedGlyphNames.size) {
                     break;
                 }
             }

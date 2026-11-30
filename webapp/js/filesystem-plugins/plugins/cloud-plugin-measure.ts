@@ -1,16 +1,42 @@
-// @ts-nocheck
 /**
  * CloudPlugin seed/hydrate batch measurement helpers.
  * Installed onto CloudPlugin.prototype from cloud-plugin.ts.
  */
-import { CloudAdapter, type CloudShardIoOptions } from '../../cloud-adapter';
+import {
+    CloudAdapter,
+    type CloudSeededShardAttestation,
+    type CloudShardIoOptions
+} from '../../cloud-adapter';
+import type { EncodedShard } from '../cloud-document-set';
 import {
     captureCloudSaveSeedState,
-    createPendingCloudAsset
+    createPendingCloudAsset,
+    type CloudPreparedSeedShards
 } from './cloud-plugin-support';
+
+interface CloudPluginMeasureHost {
+    _websiteBaseUrl: string;
+    _eligibility: unknown;
+    _ensureCloudUser(options: { allowSignInPrompt: boolean }): Promise<unknown>;
+    prepareToSeed(): Promise<void>;
+    _consumePreparedSeed?(): CloudPreparedSeedShards | null;
+    _fetchRoomToken(
+        assetId: string
+    ): Promise<{ token: string; roomUrl: string }>;
+    _finalizePendingAsset(
+        assetId: string,
+        options: {
+            shards: EncodedShard[];
+            receipts: CloudSeededShardAttestation[];
+            glyphCount: number;
+        }
+    ): Promise<void>;
+    _abortPendingAsset(assetId: string): Promise<void>;
+}
 
 export const cloudPluginMeasureMethods = {
     async measureCloudSeedBatch(
+        this: object,
         assetName: string,
         concurrency: number,
         options?: { transport?: 'auto' | 'pack' | 'per-shard' }
@@ -22,15 +48,16 @@ export const cloudPluginMeasureMethods = {
         documentIds: string[];
         glyphCount: number;
     }> {
-        const user = await this._ensureCloudUser({
+        const host = this as CloudPluginMeasureHost;
+        const user = await host._ensureCloudUser({
             allowSignInPrompt: true
         });
         if (!user) {
             throw new Error('Authentication required');
         }
 
-        await this.prepareToSeed();
-        const preEncoded = this._consumePreparedSeed?.() ?? null;
+        await host.prepareToSeed();
+        const preEncoded = host._consumePreparedSeed?.() ?? null;
         const seed = await captureCloudSaveSeedState(undefined, preEncoded);
         const ioOptions: CloudShardIoOptions = {
             concurrency,
@@ -38,19 +65,19 @@ export const cloudPluginMeasureMethods = {
         };
 
         const asset = await createPendingCloudAsset({
-            websiteBaseUrl: this._websiteBaseUrl,
+            websiteBaseUrl: host._websiteBaseUrl,
             name: assetName,
             estimatedSeedBytes: seed.byteLength,
             estimatedGlyphCount: seed.glyphCount
         });
         const assetId = asset.id;
-        this._eligibility = null;
+        host._eligibility = null;
         let seeder: CloudAdapter | null = null;
         try {
-            const { token, roomUrl } = await this._fetchRoomToken(assetId);
+            const { token, roomUrl } = await host._fetchRoomToken(assetId);
             seeder = new CloudAdapter({
                 assetId,
-                websiteBaseUrl: this._websiteBaseUrl
+                websiteBaseUrl: host._websiteBaseUrl
             });
             const startedAt = performance.now();
             const seeded = await seeder.seedDocumentSet(
@@ -61,7 +88,7 @@ export const cloudPluginMeasureMethods = {
                 ioOptions
             );
             const seedMs = performance.now() - startedAt;
-            await this._finalizePendingAsset(assetId, {
+            await host._finalizePendingAsset(assetId, {
                 shards: seed.shards,
                 receipts: seeded.attestations,
                 glyphCount: seed.glyphCount
@@ -75,7 +102,7 @@ export const cloudPluginMeasureMethods = {
                 glyphCount: seed.glyphCount
             };
         } catch (error) {
-            await this._abortPendingAsset(assetId).catch(() => undefined);
+            await host._abortPendingAsset(assetId).catch(() => undefined);
             throw error;
         } finally {
             seeder?.disconnect();
@@ -83,6 +110,7 @@ export const cloudPluginMeasureMethods = {
     },
 
     async measureCloudHydrateBatch(
+        this: object,
         assetId: string,
         documentIds: string[],
         concurrency: number,
@@ -92,10 +120,11 @@ export const cloudPluginMeasureMethods = {
         loaded: number;
         byteLength: number;
     }> {
-        const { token, roomUrl } = await this._fetchRoomToken(assetId);
+        const host = this as CloudPluginMeasureHost;
+        const { token, roomUrl } = await host._fetchRoomToken(assetId);
         const hydrator = new CloudAdapter({
             assetId,
-            websiteBaseUrl: this._websiteBaseUrl
+            websiteBaseUrl: host._websiteBaseUrl
         });
         const ioOptions: CloudShardIoOptions = {
             concurrency,

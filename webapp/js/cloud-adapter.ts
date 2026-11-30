@@ -993,6 +993,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._clearInitialSyncTimeout();
         this._resetLiveAckTracking();
         this._clearTransientHold();
+        this._transientRetries = 0;
         if (this._partedOutbound?.retryTimer) {
             clearTimeout(this._partedOutbound.retryTimer);
         }
@@ -4742,6 +4743,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._outboundBroadcastEntryCounts.clear();
         this._outboundPendingTransactionIds.clear();
         this._outboundAckSentAtBySeq.clear();
+        this._transientRefusedSeqs.clear();
     }
 
     private _asLivenessHost(): CloudAdapterLivenessHost {

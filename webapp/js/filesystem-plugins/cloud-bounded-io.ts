@@ -16,14 +16,20 @@ export async function mapPool<T, R>(
     const limit = Math.max(1, Math.min(concurrency, items.length));
     const results = new Array<R>(items.length);
     let nextIndex = 0;
+    let failed = false;
     const workers = Array.from({ length: limit }, async () => {
-        while (true) {
+        while (!failed) {
             const index = nextIndex;
             nextIndex += 1;
             if (index >= items.length) {
                 return;
             }
-            results[index] = await fn(items[index], index);
+            try {
+                results[index] = await fn(items[index], index);
+            } catch (error) {
+                failed = true;
+                throw error;
+            }
         }
     });
     await Promise.all(workers);

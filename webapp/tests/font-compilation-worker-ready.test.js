@@ -1523,5 +1523,74 @@ describe('FontCompilation worker document readiness', () => {
             });
             await secondStore;
         });
+
+        test('resetWorkerDocumentTracking resets inFlightDocumentMutationCount and ignores stale-epoch mutation settlements', async () => {
+            const posted = [];
+            const fontCompilation = new FontCompilation();
+            fontCompilation.worker = {
+                postMessage: jest.fn((message) => posted.push(message))
+            };
+            fontCompilation.isInitialized = true;
+
+            // Start an epoch-0 mutation that stays in flight across reset.
+            const staleUpdate = fontCompilation.sendMessage({
+                type: 'applyYjsUpdate',
+                update: new Uint8Array([1, 2, 3]),
+                changedGlyphs: ['a']
+            });
+            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+
+            // Reset tracking (e.g. openFont / clearCache) -> epoch 1.
+            fontCompilation.resetWorkerDocumentTracking();
+
+            // Start an epoch-1 seedYdoc.
+            const freshSeed = fontCompilation.sendMessage({
+                type: 'seedYdoc',
+                state: new Uint8Array([4, 5, 6])
+            });
+            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+
+            // Settle the epoch-1 seedYdoc BEFORE the stale epoch-0 mutation:
+            // workerCacheDocumentReady must become true immediately (not blocked by epoch 0).
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: posted[1].id,
+                    type: 'seedYdoc',
+                    success: true
+                }
+            });
+            await freshSeed;
+            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+
+            // Now start another epoch-1 mutation, then settle the stale epoch-0
+            // mutation first: it must NOT decrement epoch-1's in-flight count
+            // or flip workerCacheDocumentReady true prematurely.
+            const activeUpdate = fontCompilation.sendMessage({
+                type: 'applyYjsUpdate',
+                update: new Uint8Array([7, 8, 9]),
+                changedGlyphs: ['b']
+            });
+            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: posted[0].id,
+                    type: 'applyYjsUpdate',
+                    success: true
+                }
+            });
+            await staleUpdate;
+            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: posted[2].id,
+                    type: 'applyYjsUpdate',
+                    success: true
+                }
+            });
+            await activeUpdate;
+            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+        });
     });
 });
