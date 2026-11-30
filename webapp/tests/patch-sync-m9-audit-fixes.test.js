@@ -411,4 +411,176 @@ describe('Mega-Round 9 sync hardening', () => {
 
         engine.destroy();
     });
+
+    test('Seed 11003 (#860): applyDocumentCatchUp with empty described diff does not poison collaborator touches or block redo', () => {
+        const engine = new PatchSyncEngine('win-m9-catchup');
+        engine.initFromJson(makeMinimalFont());
+
+        engine.beginTransaction('Set width', null, {
+            compileChangeSource: 'keyboard-sidebearing',
+            compileEditType: 'sidebearing'
+        });
+        engine.recordChange(
+            ['glyphs', 'A', 'layers', 'layer-1'],
+            'width',
+            600,
+            625
+        );
+        engine.endTransaction();
+
+        expect(engine.undo('A', 'layer-1')).not.toBeNull();
+        expect(engine.readStoredDrawing('A', 'layer-1')?.width).toBe(600);
+
+        // Simulate a rebaseline/compaction checkpoint that advances the glyph
+        // Y.Doc state vector (e.g. another client’s sync metadata) without
+        // changing any glyph JSON field.
+        const docId = engine.glyphDocumentIdForName('A');
+        const otherDoc = new Y.Doc();
+        Y.applyUpdate(otherDoc, engine.encodeDocumentState(docId));
+        otherDoc
+            .getMap(GLYPH_SYNC_MAP_KEY)
+            .set(GLYPH_SYNC_REVISION_KEY, 'remote-peer:99');
+        const checkpoint = Y.encodeStateAsUpdate(otherDoc);
+        otherDoc.destroy();
+
+        const touchesBefore = engine._collaboratorTouches.length;
+        expect(engine.applyDocumentCatchUp(docId, checkpoint)).toBe(true);
+        expect(engine._collaboratorTouches.length).toBe(touchesBefore);
+
+        // Redo must succeed because no glyph data changed during catch-up.
+        expect(engine.redo('A', 'layer-1')).not.toBeNull();
+        expect(engine.readStoredDrawing('A', 'layer-1')?.width).toBe(625);
+
+        // When _readCatchUpDescription returns null (change could not be
+        // described) and the state vector advances, the whole-glyph fallback
+        // must still fire.
+        const descSpy = jest
+            .spyOn(engine, '_readCatchUpDescription')
+            .mockReturnValue(null);
+        const otherDoc2 = new Y.Doc();
+        Y.applyUpdate(otherDoc2, engine.encodeDocumentState(docId));
+        otherDoc2
+            .getMap(GLYPH_SYNC_MAP_KEY)
+            .set(GLYPH_SYNC_REVISION_KEY, 'remote-peer:100');
+        const checkpoint2 = Y.encodeStateAsUpdate(otherDoc2);
+        otherDoc2.destroy();
+        try {
+            expect(engine.applyDocumentCatchUp(docId, checkpoint2)).toBe(true);
+        } finally {
+            descSpy.mockRestore();
+        }
+        expect(
+            engine._collaboratorTouches.some((t) => t.path === 'glyphs.A:')
+        ).toBe(true);
+
+        engine.destroy();
+    });
+
+    test('Seed 11001/11002 (#863): sparse drawing delta on M1 does not trigger drawing-set undo refusal when collaborator edits M2', () => {
+        const twoStationFont = makeMinimalFont({
+            masters: [
+                {
+                    id: 'master-regular',
+                    name: { dflt: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {},
+                    guides: [],
+                    kerning: {}
+                },
+                {
+                    id: 'master-bold',
+                    name: { dflt: 'Bold' },
+                    location: { wght: 700 },
+                    metrics: {},
+                    guides: [],
+                    kerning: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    id: 'glyph-A',
+                    category: 'Base',
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 600,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'master-regular'
+                            },
+                            shapes: [],
+                            anchors: []
+                        },
+                        {
+                            id: 'M2',
+                            width: 650,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'master-bold'
+                            },
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const engine = new PatchSyncEngine('win-m9-sparse');
+        engine.initFromJson(twoStationFont);
+
+        // Local history item with a 4-segment sparse drawing delta on M1
+        // (same shape as recomposition-closure.ts emits for linked glyphs).
+        const oldM1 = engine.readStoredDrawing('A', 'M1');
+        engine.beginTransaction('Set width', null, {
+            compileChangeSource: 'keyboard-sidebearing',
+            compileEditType: 'sidebearing'
+        });
+        engine.recordChange(['glyphs', 'A', 'layers'], 'M1', oldM1, {
+            id: 'M1',
+            width: 615
+        });
+        engine.endTransaction();
+        expect(engine.readStoredDrawing('A', 'M1')?.width).toBe(615);
+
+        // Collaborator edits disjoint station M2 of the same glyph.
+        engine._noteCollaboratorTouches(['glyphs.A:layers.M2:width']);
+
+        // Undo of M1 must NOT be blocked by the drawing-set guard.
+        expect(engine.undo('A', 'M1')).not.toBeNull();
+        expect(engine.readStoredDrawing('A', 'M1')?.width).toBe(600);
+
+        // Contrast: actually adding an interpolating free drawing DOES change
+        // the glyph’s drawing set, so a later collaborator edit to M2 must
+        // still block undo.
+        engine.beginTransaction('Add free drawing', null, {
+            compileChangeSource: 'model-edit',
+            compileEditType: null
+        });
+        engine.recordChange(
+            ['glyphs', 'A', 'layers'],
+            'free-1',
+            undefined,
+            {
+                id: 'free-1',
+                width: 620,
+                master: {
+                    type: 'AssociatedWithMaster',
+                    master: 'master-regular'
+                },
+                location: { wght: 550 },
+                shapes: [],
+                anchors: []
+            },
+            'add'
+        );
+        engine.endTransaction();
+
+        engine._noteCollaboratorTouches(['glyphs.A:layers.M2:shapes']);
+        expect(engine.undo('A', 'free-1')).toBeNull();
+
+        engine.destroy();
+    });
 });

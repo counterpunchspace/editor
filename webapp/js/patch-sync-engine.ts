@@ -1002,6 +1002,40 @@ function drawingSetChangeGlyphName(path: string): string | null {
     return null;
 }
 
+/**
+ * The glyph whose set of drawings this change entry adds, removes or
+ * replaces as a list (`glyphs.<name>:layers`), or null.
+ *
+ * A 4-segment `glyphs.<name>:layers.<id>` entry with `op === 'replace'` and
+ * both `oldValue` and `newValue` present modifies an existing drawing (e.g. a
+ * recomposition sparse delta) rather than changing the glyph’s set of drawings.
+ */
+function entryChangesDrawingSet(entry: {
+    op?: string;
+    path?: string;
+    oldValue?: unknown;
+    newValue?: unknown;
+}): string | null {
+    const segments = historyPathSegments(String(entry.path || ''));
+    if (segments[0] !== 'glyphs' || segments[2] !== 'layers' || !segments[1]) {
+        return null;
+    }
+    if (segments.length === 3) {
+        return segments[1];
+    }
+    if (segments.length === 4) {
+        if (
+            entry.op === 'add' ||
+            entry.op === 'remove' ||
+            (entry.oldValue == null && entry.newValue != null) ||
+            (entry.oldValue != null && entry.newValue == null)
+        ) {
+            return segments[1];
+        }
+    }
+    return null;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -4342,11 +4376,13 @@ export class PatchSyncEngine {
                   describedBefore
               )
             : null;
-        if (described?.length) {
-            // Guard exactly what changed (glyph, core, or layout rooms).
-            this._noteCollaboratorTouches(
-                described.flatMap(conflictTouchPathsForEntry)
-            );
+        if (described !== null) {
+            if (described.length) {
+                // Guard exactly what changed (glyph, core, or layout rooms).
+                this._noteCollaboratorTouches(
+                    described.flatMap(conflictTouchPathsForEntry)
+                );
+            }
         } else if (touchedGlyphName) {
             // Whole-glyph fallback only when the change could not be described.
             this._noteCollaboratorTouches([
@@ -16515,7 +16551,7 @@ export class PatchSyncEngine {
         // `background_layer_id` are already guarded by `historyPathsOverlap`).
         const drawingSetChangedGlyphs = new Set(
             interpolatingEntries
-                .map((entry) => drawingSetChangeGlyphName(String(entry.path)))
+                .map((entry) => entryChangesDrawingSet(entry))
                 .filter((name): name is string => Boolean(name))
         );
         if (drawingSetChangedGlyphs.size > 0) {
