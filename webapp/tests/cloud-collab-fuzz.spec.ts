@@ -3068,28 +3068,17 @@ test.describe('cloud collaboration fuzz', () => {
                                     const plugin = w.cloudPlugin;
                                     const preview = w.remoteCascadePreview;
                                     const session = plugin?._liveSession;
-                                    const bridge = w.patchSyncEngine;
-                                    const liveGlyphs = [
-                                        ...new Set(
-                                            (
-                                                (session?.liveGlyphDocumentIds?.() ??
-                                                    []) as string[]
-                                            )
-                                                .map(
-                                                    (id) =>
-                                                        bridge?._glyphNameById?.get?.(
-                                                            id.replace(
-                                                                /^glyph:/,
-                                                                ''
-                                                            )
-                                                        ) as string | undefined
-                                                )
-                                                .filter(
-                                                    (name): name is string =>
-                                                        Boolean(name)
-                                                )
-                                        )
-                                    ].sort();
+                                    const bridge = w.changeBridge;
+                                    const liveIds: string[] =
+                                        session?.liveDocumentIds?.() ?? [];
+                                    const liveGlyphs = liveIds
+                                        .filter((id) => id.startsWith('glyph:'))
+                                        .map(
+                                            (id) =>
+                                                bridge?._glyphNameById?.get(
+                                                    id.slice('glyph:'.length)
+                                                ) ?? id
+                                        );
                                     const unsettledWork = [
                                         ...[
                                             ...(plugin?._glyphCatchUpInFlight ??
@@ -3132,7 +3121,7 @@ test.describe('cloud collaboration fuzz', () => {
                                               ] as Array<[string, string]>)
                                             : null,
                                         layoutIds: wantMainMeta
-                                            ? ((bridge?.layoutDocumentIds?.() ??
+                                            ? ((w.patchSyncEngine?.layoutDocumentIds?.() ??
                                                   []) as string[])
                                             : null
                                     };
