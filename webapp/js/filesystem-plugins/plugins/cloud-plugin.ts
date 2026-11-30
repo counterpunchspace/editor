@@ -2470,6 +2470,7 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _residentWorkingGlyphNames(bridge: PatchSyncEngine): string[] {
+        bridge.refreshOwnedCatalogFromYDoc?.();
         const fontJson = this._currentFontJson() || {};
         const catalog = Object.values(
             catalogFromCoreJson(fontJson)?.glyphCatalog || {}
@@ -2704,20 +2705,33 @@ export class CloudPlugin extends FilesystemPlugin {
         const previousWorkingIds = (
             bridge.listSparseWorkingGlyphIds?.() ?? []
         ).filter((glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId)));
+        const plannedIds = new Set(catalogIds);
         const rememberWorkingIds = (workingIds: string[]): boolean => {
             if (!isCurrent()) {
                 return false;
             }
-            const previous = new Set(
-                bridge.listSparseWorkingGlyphIds?.() ?? []
+            const previousList = bridge.listSparseWorkingGlyphIds?.() ?? [];
+            // The plan only decided about glyphs in `plannedIds`. Keep any
+            // working glyph outside `plannedIds` (such as a newly added
+            // collaborator glyph loaded by catch-up before its catalog entry
+            // arrived) so the next closure pass after the catalog lands does
+            // not unload it.
+            const unplannedWorkingIds = previousList.filter(
+                (id) =>
+                    !plannedIds.has(id) &&
+                    !isDeletedOrEmptied(glyphDocumentId(id))
             );
+            const mergedWorkingIds = [
+                ...new Set([...workingIds, ...unplannedWorkingIds])
+            ];
+            const previous = new Set(previousList);
             if (
-                workingIds.length === previous.size &&
-                workingIds.every((id) => previous.has(id))
+                mergedWorkingIds.length === previous.size &&
+                mergedWorkingIds.every((id) => previous.has(id))
             ) {
                 return false;
             }
-            bridge.replaceSparseWorkingGlyphIds?.(workingIds);
+            bridge.replaceSparseWorkingGlyphIds?.(mergedWorkingIds);
             window.dispatchEvent(new CustomEvent('fontModelSync'));
             return true;
         };
@@ -2860,7 +2874,6 @@ export class CloudPlugin extends FilesystemPlugin {
                 // started from. A glyph that arrived while it ran (a
                 // collaborator's new glyph, loaded by catch-up) was never
                 // planned, so it stays.
-                const plannedIds = new Set(catalogIds);
                 const arrivedIds = (bridge.listLiveGlyphDocumentIds?.() ?? [])
                     .map((documentId) => documentId.slice('glyph:'.length))
                     .filter((glyphId) => !plannedIds.has(glyphId));

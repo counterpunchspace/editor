@@ -2956,8 +2956,15 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                     });
                     // Which own item, if any, this change reverts or restores.
+                    // Check `target` first, then newest-to-oldest, so an older
+                    // un-undone item whose `before` state matches `target.before`
+                    // (e.g. after a collaborator removed the older item's edit)
+                    // does not shadow `target`.
                     const matched = ownChanged.length
-                        ? ownItems.find((item) => {
+                        ? [
+                              ...(target ? [target] : []),
+                              ...ownItems.slice().reverse()
+                          ].find((item) => {
                               const goal =
                                   edit.kind === 'undo'
                                       ? item.before

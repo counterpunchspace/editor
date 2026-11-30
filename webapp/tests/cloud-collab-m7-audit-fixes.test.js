@@ -1,9 +1,13 @@
+const Y = require('yjs');
 const { CloudAdapter } = require('../js/cloud-adapter');
 const { reconnectAfterTimeout } = require('../js/cloud-adapter-timeouts');
 const cloudAdapterSupport = require('../js/cloud-adapter-support');
 const { CloudLiveSession } = require('../js/cloud-live-session');
 const { WindowSync } = require('../js/window-sync');
 const { ClockGapError } = require('../js/yjs-update-integrity');
+const {
+    CloudPlugin
+} = require('../js/filesystem-plugins/plugins/cloud-plugin');
 const {
     committedChangeAffectsResidentClosure
 } = require('../js/filesystem-plugins/plugins/cloud-plugin-support');
@@ -323,5 +327,75 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
     test('Item 9: dead helpers getLiveUpdateChunkKey and _encodeLocalStateVector are removed', () => {
         expect(cloudAdapterSupport.getLiveUpdateChunkKey).toBeUndefined();
         expect(CloudAdapter.prototype._encodeLocalStateVector).toBeUndefined();
+    });
+
+    test('Seed 9003 regression: _hydrateOverviewGlyphs preserves unplanned catch-up working glyph until its catalog entry arrives', async () => {
+        const plugin = new CloudPlugin();
+        plugin._activeAssetId = 'asset-1';
+        let workingIds = ['id-a', 'id-new'];
+        const catalog = {
+            'id-a': {
+                glyphId: 'id-a',
+                name: 'a',
+                codepoints: [97],
+                latestGlyphRevision: 'r1',
+                generation: 0
+            }
+        };
+        const fontJson = {
+            format_specific: {
+                'com.counterpunch.cloud': { glyphCatalog: catalog }
+            },
+            glyphs: [
+                { id: 'id-a', name: 'a', layers: [] },
+                { id: 'id-new', name: 'fuzz.new', layers: [] }
+            ]
+        };
+        const depsDoc = new Y.Doc();
+        const unloadCleanGlyphDocuments = jest.fn();
+        const bridge = {
+            depsDoc,
+            hasSparseWorkingSet: () => true,
+            listSparseWorkingGlyphIds: () => [...workingIds],
+            replaceSparseWorkingGlyphIds: (next) => {
+                workingIds = [...next];
+            },
+            listLiveGlyphDocumentIds: () => ['glyph:id-a', 'glyph:id-new'],
+            listGlyphRevisionTokens: () => [],
+            isDeletedGlyphDocument: () => false,
+            isEmptyGlyphDocument: () => false,
+            getFontJsonSnapshot: () => fontJson,
+            unloadCleanGlyphDocuments
+        };
+        window.patchSyncEngine = bridge;
+        plugin._currentFontJson = () => fontJson;
+
+        // Pass 1: catch-up already loaded `fuzz.new` (`id-new`) and added it
+        // to workingIds, before its `catalog:1` entry has arrived.
+        await plugin._hydrateOverviewGlyphs({
+            glyphNames: ['a'],
+            purpose: 'ui'
+        });
+        expect(workingIds).toContain('id-new');
+        expect(unloadCleanGlyphDocuments).toHaveBeenCalledTimes(1);
+        expect(unloadCleanGlyphDocuments.mock.calls[0][0]).toContain('id-new');
+
+        // Pass 2: `catalog:1` arrives with `id-new` and resident closure runs again.
+        catalog['id-new'] = {
+            glyphId: 'id-new',
+            name: 'fuzz.new',
+            codepoints: [],
+            latestGlyphRevision: 'r2',
+            generation: 0
+        };
+        await plugin._hydrateOverviewGlyphs({
+            glyphNames: ['a'],
+            purpose: 'ui'
+        });
+        expect(workingIds).toContain('id-new');
+        expect(unloadCleanGlyphDocuments).toHaveBeenCalledTimes(2);
+        expect(unloadCleanGlyphDocuments.mock.calls[1][0]).toContain('id-new');
+
+        depsDoc.destroy();
     });
 });
