@@ -2991,6 +2991,43 @@ test.describe('cloud collaboration fuzz', () => {
                                       ) {
                                           return true;
                                       }
+                                      // A non-originating glyph drawing that
+                                      // cascaded via a metrics key when `item`
+                                      // ran is not reverted if its metrics key
+                                      // was later changed or cleared: the
+                                      // replay leaves it untouched.
+                                      const slash = key.indexOf('/');
+                                      if (
+                                          slash > 0 &&
+                                          after[key] === before[key]
+                                      ) {
+                                          const glyph = key.slice(0, slash);
+                                          const propsKey = `props:${glyph}`;
+                                          const itemProps = item.after[propsKey]
+                                              ? JSON.parse(item.after[propsKey])
+                                              : item.before[propsKey]
+                                                ? JSON.parse(
+                                                      item.before[propsKey]
+                                                  )
+                                                : null;
+                                          const currentProps = after[propsKey]
+                                              ? JSON.parse(after[propsKey])
+                                              : null;
+                                          if (
+                                              glyph !== item.historyGlyph &&
+                                              (itemProps?.leftMetricsKey !==
+                                                  currentProps?.leftMetricsKey ||
+                                                  itemProps?.rightMetricsKey !==
+                                                      currentProps?.rightMetricsKey) &&
+                                              onlyMetricsKeyGeometryChanged(
+                                                  item.before[key],
+                                                  item.after[key],
+                                                  true
+                                              )
+                                          ) {
+                                              return true;
+                                          }
+                                      }
                                       // Redoing an automatic-alignment-off edit
                                       // flips `automatic` back to false without
                                       // reverting derived width/translations
