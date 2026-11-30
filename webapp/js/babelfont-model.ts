@@ -805,6 +805,101 @@ type PathSegmentDescriptor = {
     wrapsAround: boolean;
 };
 
+function normalizeDrawingSignatureNodeType(nodeType: unknown): string {
+    switch (nodeType) {
+        case 'Move':
+            // Open-path endpoints can round-trip as either Move or Line
+            // while remaining structurally equivalent for interpolation and
+            // linked-drawing compatibility purposes.
+            return 'Line';
+        case 'Line':
+        case 'OffCurve':
+        case 'Curve':
+        case 'QCurve':
+            return nodeType;
+        default:
+            return String(nodeType || 'Unknown');
+    }
+}
+
+/**
+ * Compute the structural fingerprint of a raw drawing JSON object.
+ * Shared by `Drawing.prototype.fingerprint` and `PatchSyncEngine` so both
+ * agree on open-path `'Move'`/`'Line'` equivalence and subtraction flags.
+ */
+export function computeDrawingFingerprintFromJson(
+    drawingJson: unknown
+): string | null {
+    if (!drawingJson || typeof drawingJson !== 'object') {
+        return null;
+    }
+
+    const record = drawingJson as Record<string, unknown>;
+    const shapes = Array.isArray(record.shapes) ? record.shapes : [];
+    const anchors = Array.isArray(record.anchors) ? record.anchors : [];
+
+    const componentSignatures: string[] = [];
+    const pathSignatures: string[] = [];
+
+    for (const shape of shapes) {
+        if (!shape || typeof shape !== 'object') {
+            continue;
+        }
+        const shapeRec = shape as Record<string, unknown>;
+        const wrappedComponent =
+            'Component' in shapeRec &&
+            shapeRec.Component &&
+            typeof shapeRec.Component === 'object'
+                ? (shapeRec.Component as Record<string, unknown>)
+                : null;
+        if (wrappedComponent || 'reference' in shapeRec) {
+            const ref = wrappedComponent
+                ? wrappedComponent.reference
+                : shapeRec.reference;
+            componentSignatures.push(`C:${String(ref || '')}`);
+            continue;
+        }
+        const pathShape =
+            'Path' in shapeRec &&
+            shapeRec.Path &&
+            typeof shapeRec.Path === 'object'
+                ? (shapeRec.Path as Record<string, unknown>)
+                : Array.isArray(shapeRec.nodes)
+                  ? shapeRec
+                  : null;
+        if (pathShape) {
+            const nodes = Array.isArray(pathShape.nodes) ? pathShape.nodes : [];
+            const nodeTypes = nodes.map((node: unknown) =>
+                normalizeDrawingSignatureNodeType(
+                    (node as Record<string, unknown> | null)?.nodetype
+                )
+            );
+            const closedFlag = pathShape.closed === false ? '0' : '1';
+            const booleanSuffix = pathHasSubtractionFlag(
+                pathShape.format_specific as Record<string, Unsafe> | undefined
+            )
+                ? ':subtraction'
+                : '';
+            pathSignatures.push(
+                `P:${closedFlag}:${nodeTypes.length}:${nodeTypes.join(',')}${booleanSuffix}`
+            );
+        }
+    }
+
+    const anchorSignatures = anchors
+        .map(
+            (anchor: unknown) =>
+                `A:${String((anchor as Record<string, unknown> | null)?.name || '')}`
+        )
+        .sort((a: string, b: string) => a.localeCompare(b));
+
+    return [
+        `components[${componentSignatures.join('|')}]`,
+        `paths[${pathSignatures.join('|')}]`,
+        `anchors[${anchorSignatures.join('|')}]`
+    ].join(';');
+}
+
 export function withSuppressedModelRecording<T>(fn: () => T): T {
     suppressModelRecordingDepth++;
     try {
@@ -7112,25 +7207,6 @@ export class Drawing extends ArrayElementBase {
         return result;
     }
 
-    private static normalizeSignatureNodeType(
-        nodeType: string | undefined
-    ): string {
-        switch (nodeType) {
-            case 'Move':
-                // Open-path endpoints can round-trip as either Move or Line
-                // while remaining structurally equivalent for interpolation and
-                // linked-drawing compatibility purposes.
-                return 'Line';
-            case 'Line':
-            case 'OffCurve':
-            case 'Curve':
-            case 'QCurve':
-                return nodeType;
-            default:
-                return String(nodeType || 'Unknown');
-        }
-    }
-
     private getSelectionSnapshotFromOutlineEditor(
         outlineEditor: OutlineEditorSelectionController
     ): SelectableDrawingObject[] {
@@ -11384,26 +11460,7 @@ export class Drawing extends ArrayElementBase {
      * sorted by name and guides excluded.
      */
     get fingerprint(): string {
-        const componentSignatures = (this.components || []).map(
-            (component) => `C:${component.reference || ''}`
-        );
-        const pathSignatures = (this.paths || []).map((path) => {
-            const nodeTypes = path.nodes.map((node) =>
-                Drawing.normalizeSignatureNodeType(node.nodetype)
-            );
-            const closedFlag = path.closed === false ? '0' : '1';
-            const booleanSuffix = path.isSubtraction ? ':subtraction' : '';
-            return `P:${closedFlag}:${nodeTypes.length}:${nodeTypes.join(',')}${booleanSuffix}`;
-        });
-        const anchorSignatures = (this.anchors || [])
-            .map((anchor) => `A:${anchor.name || ''}`)
-            .sort((a, b) => a.localeCompare(b));
-
-        return [
-            `components[${componentSignatures.join('|')}]`,
-            `paths[${pathSignatures.join('|')}]`,
-            `anchors[${anchorSignatures.join('|')}]`
-        ].join(';');
+        return computeDrawingFingerprintFromJson(this.data) ?? '';
     }
 
     /**

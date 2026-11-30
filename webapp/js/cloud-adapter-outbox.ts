@@ -17,7 +17,6 @@ import {
     EnvelopeTooLargeError,
     fitEnvelopeForWire
 } from './cloud-envelope-budget';
-import type { PatchSyncEngine } from './patch-sync-engine';
 
 export type CloudOutboundUpdatePacket = {
     update: Uint8Array;
@@ -38,7 +37,6 @@ export function getCloudClientTransactionId(
 export type CloudOutboxHost = {
     documentId: string;
     assetId: string;
-    wal: CloudDurableWal;
     getPendingPackets(): CloudOutboundUpdatePacket[];
     setPendingPackets(packets: CloudOutboundUpdatePacket[]): void;
     noteTransferActivity(activity: 'sending' | 'receiving'): void;
@@ -46,15 +44,6 @@ export type CloudOutboxHost = {
     noteServerError(error: { message: string }): void;
     getCachedAssetRole(assetId: string): string | null | undefined;
     accessRevoked: boolean;
-    hasSynced: boolean;
-    isBrowserOffline(): boolean;
-    getWebSocket(): WebSocket | null;
-    getBridge(): PatchSyncEngine | null;
-    clientId: string | null;
-    nextSeq(): number;
-    peekSeq(): number;
-    armOutboundAckTimeout(): void;
-    recordOutboundAckSent(seq: number, clientTransactionIds: string[]): void;
     enqueuePendingDurabilityMessages(
         messages: CollaborationMessageEnvelope[]
     ): void;

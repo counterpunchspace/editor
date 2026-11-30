@@ -632,6 +632,7 @@ export class FontCompilation {
     workerCacheDocumentReady: boolean;
     private inFlightDocumentMutationCount: number;
     private documentMutationPoisoned: boolean;
+    private documentTrackingEpoch: number;
     /**
      * The worker holds the bridge's documents (it was seeded from them), so
      * the bridge's Yjs updates apply on top. Unlike `workerCacheDocumentReady`
@@ -668,6 +669,7 @@ export class FontCompilation {
         this.workerCacheDocumentReady = false;
         this.inFlightDocumentMutationCount = 0;
         this.documentMutationPoisoned = false;
+        this.documentTrackingEpoch = 0;
         this.workerDocumentsSeeded = false;
         this.pendingWorkerDocumentSync = Promise.resolve();
         this.pendingWorkerDocumentSyncCount = 0;
@@ -1556,6 +1558,7 @@ export class FontCompilation {
 
     /** Clear JS-side tracking of worker documents and any queued shard replaces. */
     resetWorkerDocumentTracking(): void {
+        this.documentTrackingEpoch += 1;
         this.workerCacheDocumentReady = false;
         this.workerDocumentsSeeded = false;
         this.workerLoadedDocumentIds = new Set();
@@ -1736,40 +1739,45 @@ export class FontCompilation {
             traceContext
         );
 
+        const mutationEpoch = this.documentTrackingEpoch;
         let postMessageThrew = false;
         const requestPromise = new Promise((resolve, reject) => {
             const id = requestId;
 
             const wrappedResolve = (value: any) => {
-                if (messageType === 'storeFontJson') {
-                    const payload =
-                        typeof data.babelfontJson === 'string'
-                            ? data.babelfontJson
-                            : null;
-                    if (payload) {
-                        this.lastStoredFontJson = payload;
+                const isCurrentEpoch =
+                    mutationEpoch === this.documentTrackingEpoch;
+                if (isCurrentEpoch) {
+                    if (messageType === 'storeFontJson') {
+                        const payload =
+                            typeof data.babelfontJson === 'string'
+                                ? data.babelfontJson
+                                : null;
+                        if (payload) {
+                            this.lastStoredFontJson = payload;
+                        }
+                        this.pendingStoreFontJsonPromise = null;
+                        this.pendingStoreFontJsonPayload = null;
                     }
-                    this.pendingStoreFontJsonPromise = null;
-                    this.pendingStoreFontJsonPayload = null;
-                }
-                if (
-                    messageType === 'seedYdoc' ||
-                    messageType === 'replaceYdocDocuments'
-                ) {
-                    this.noteWorkerDocumentsLoaded(messageType, data);
-                    this.lastStoredFontJson = null;
-                }
-                if (
-                    messageType === 'seedYdoc' ||
-                    messageType === 'storeFontJson'
-                ) {
-                    this.documentMutationPoisoned = false;
-                }
-                if (
-                    messageType === 'applyYjsUpdate' &&
-                    value?.skipped === 'ydoc_not_initialized'
-                ) {
-                    this.documentMutationPoisoned = true;
+                    if (
+                        messageType === 'seedYdoc' ||
+                        messageType === 'replaceYdocDocuments'
+                    ) {
+                        this.noteWorkerDocumentsLoaded(messageType, data);
+                        this.lastStoredFontJson = null;
+                    }
+                    if (
+                        messageType === 'seedYdoc' ||
+                        messageType === 'storeFontJson'
+                    ) {
+                        this.documentMutationPoisoned = false;
+                    }
+                    if (
+                        messageType === 'applyYjsUpdate' &&
+                        value?.skipped === 'ydoc_not_initialized'
+                    ) {
+                        this.documentMutationPoisoned = true;
+                    }
                 }
                 if (isDocumentMutation) {
                     this.inFlightDocumentMutationCount = Math.max(
@@ -1777,6 +1785,7 @@ export class FontCompilation {
                         this.inFlightDocumentMutationCount - 1
                     );
                     if (
+                        isCurrentEpoch &&
                         this.inFlightDocumentMutationCount === 0 &&
                         !this.documentMutationPoisoned
                     ) {
@@ -1790,22 +1799,27 @@ export class FontCompilation {
             };
 
             const wrappedReject = (reason?: any) => {
+                const isCurrentEpoch =
+                    mutationEpoch === this.documentTrackingEpoch;
                 if (isDocumentMutation) {
                     this.inFlightDocumentMutationCount = Math.max(
                         0,
                         this.inFlightDocumentMutationCount - 1
                     );
-                    this.documentMutationPoisoned = true;
-                    this.workerCacheDocumentReady = false;
+                    if (isCurrentEpoch) {
+                        this.documentMutationPoisoned = true;
+                        this.workerCacheDocumentReady = false;
+                    }
                 }
-                if (messageType === 'storeFontJson') {
+                if (isCurrentEpoch && messageType === 'storeFontJson') {
                     this.pendingStoreFontJsonPromise = null;
                     this.pendingStoreFontJsonPayload = null;
                 }
                 if (
-                    messageType === 'seedYdoc' ||
-                    messageType === 'replaceYdocDocuments' ||
-                    messageType === 'applyYjsUpdate'
+                    isCurrentEpoch &&
+                    (messageType === 'seedYdoc' ||
+                        messageType === 'replaceYdocDocuments' ||
+                        messageType === 'applyYjsUpdate')
                 ) {
                     // The worker discards its documents when one of these fails.
                     this.workerDocumentsSeeded = false;

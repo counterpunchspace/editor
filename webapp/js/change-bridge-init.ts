@@ -21,7 +21,7 @@ import {
     type CommittedUiBatch
 } from './patch-sync-engine';
 import {
-    buildDrawingDiffDelta,
+    buildDrawingDiffDeltaWithOldValues,
     fromYDrawing,
     YMAP_INFRASTRUCTURE_KEYS
 } from './change-bridge-ydoc';
@@ -777,13 +777,13 @@ function buildCascadeDrawingOperations(
             glyphName,
             drawingId
         );
-        const delta = buildDrawingDiffDelta(
+        const diff = buildDrawingDiffDeltaWithOldValues(
             drawingJson as Record<string, unknown>,
             baseDrawingSnapshot,
             drawingId,
             cloneBridgeValue
         );
-        if (!delta) {
+        if (!diff) {
             continue;
         }
 
@@ -791,9 +791,10 @@ function buildCascadeDrawingOperations(
             op: 'set',
             path: ['glyphs', glyphName, 'layers', drawingId],
             oldValue: cloneBridgeValue(baseDrawingSnapshot),
-            newValue: cloneBridgeValue(delta),
+            newValue: cloneBridgeValue(diff.delta),
             applyPath: ['glyphs', glyphName, 'layers', drawingId],
-            applyNewValue: cloneBridgeValue(delta),
+            applyOldValue: cloneBridgeValue(diff.oldValues),
+            applyNewValue: cloneBridgeValue(diff.delta),
             applyMode: 'drawing-snapshot',
             workerReplayTargets: [{ glyphName, layerId: drawingId }],
             originatingGlyphName,
@@ -1426,14 +1427,7 @@ function getActiveEditedGlyphName(): string | null {
  * Does not encode or submit whole-drawing repair traffic — the bridge packet is
  * the only steady-state worker mutation (COMPILATION_EDIT_POLICY §19).
  */
-async function refreshRustWorkerCache(
-    _rootGlyphName?: string,
-    _editedGlyphName?: string,
-    _options?: {
-        workerReplayTargets?: WorkerReplayTarget[];
-        allowSelectedDrawingFallback?: boolean;
-    }
-): Promise<void> {
+async function refreshRustWorkerCache(): Promise<void> {
     if (!window.fontManager?.currentFont || !fontCompilation?.isInitialized) {
         return;
     }
@@ -1461,7 +1455,7 @@ export async function syncRustCacheAndRefreshCanvas(
     const refreshRootGlyphName =
         rootGlyphName ?? parsedStack[0]?.glyphName ?? undefined;
 
-    await refreshRustWorkerCache(rootGlyphName, editedGlyphName, options);
+    await refreshRustWorkerCache();
 
     await refreshCanvasFromCommittedModelSync(
         refreshRootGlyphName,
@@ -3372,6 +3366,19 @@ function destroyExisting(): void {
     resetCommittedUiRefreshCoalescer();
     pendingCatchUpRefresh = null;
     pendingLocalUndoRedoContext = null;
+    const activeCascadePreview = (
+        window as Window & {
+            remoteCascadePreview?: RemoteCascadePreview;
+        }
+    ).remoteCascadePreview;
+    if (activeCascadePreview) {
+        activeCascadePreview.destroy();
+        delete (
+            window as Window & {
+                remoteCascadePreview?: RemoteCascadePreview;
+            }
+        ).remoteCascadePreview;
+    }
     if (window.windowSync) {
         window.windowSync.destroy();
         window.windowSync = undefined;

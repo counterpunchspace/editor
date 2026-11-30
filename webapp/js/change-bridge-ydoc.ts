@@ -635,54 +635,108 @@ export function mergeDrawingDeltaIntoYMap(
  * `fromYDrawing` materializes empty arrays while Babelfont JSON omits them)
  * and emits `[]` when the base is non-empty.
  */
+export function buildDrawingDiffDeltaWithOldValues(
+    drawingJson: Record<string, unknown>,
+    baseDrawingJson: Record<string, unknown> | null | undefined,
+    drawingId: string,
+    cloneValue: <T>(value: T) => T,
+    options?: {
+        preserveOmittedFields?: boolean;
+        includeOldValues?: boolean;
+        isEqual?: (left: unknown, right: unknown) => boolean;
+    }
+): {
+    delta: Record<string, unknown>;
+    oldValues: Record<string, unknown>;
+} | null {
+    const delta: Record<string, unknown> = { id: drawingId };
+    const oldValues: Record<string, unknown> = {};
+    const includeOldValues = options?.includeOldValues !== false;
+    let hasChanges = false;
+    const isSkippedKey = (key: string) =>
+        (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
+        YMAP_INFRASTRUCTURE_KEYS.has(key);
+    const valuesEqual =
+        options?.isEqual ??
+        ((left: unknown, right: unknown) =>
+            JSON.stringify(left) === JSON.stringify(right));
+
+    for (const [key, value] of Object.entries(drawingJson)) {
+        if (isSkippedKey(key)) {
+            continue;
+        }
+        const baseVal = baseDrawingJson?.[key];
+        if (valuesEqual(value, baseVal)) {
+            continue;
+        }
+        delta[key] = cloneValue(value);
+        if (includeOldValues) {
+            if (baseVal !== undefined) {
+                oldValues[key] = cloneValue(baseVal);
+            } else if (
+                !(RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
+                    key
+                )
+            ) {
+                oldValues[key] =
+                    key === 'shapes' || key === 'anchors' || key === 'guides'
+                        ? []
+                        : null;
+            }
+        }
+        hasChanges = true;
+    }
+
+    if (!options?.preserveOmittedFields) {
+        for (const key of Object.keys(baseDrawingJson || {})) {
+            if (
+                key === 'id' ||
+                isSkippedKey(key) ||
+                (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
+                    key
+                ) ||
+                key in drawingJson
+            ) {
+                continue;
+            }
+            const baseVal = baseDrawingJson?.[key];
+            if (key === 'shapes' || key === 'anchors' || key === 'guides') {
+                if (Array.isArray(baseVal) && baseVal.length === 0) {
+                    continue;
+                }
+                delta[key] = [];
+                if (includeOldValues) {
+                    oldValues[key] = cloneValue(baseVal);
+                }
+                hasChanges = true;
+                continue;
+            }
+            delta[key] = null;
+            if (includeOldValues) {
+                oldValues[key] = cloneValue(baseVal);
+            }
+            hasChanges = true;
+        }
+    }
+
+    return hasChanges ? { delta, oldValues } : null;
+}
+
 export function buildDrawingDiffDelta(
     drawingJson: Record<string, unknown>,
     baseDrawingJson: Record<string, unknown> | null | undefined,
     drawingId: string,
     cloneValue: <T>(value: T) => T
 ): Record<string, unknown> | null {
-    const delta: Record<string, unknown> = { id: drawingId };
-    let hasChanges = false;
-    const isSkippedKey = (key: string) =>
-        (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
-        YMAP_INFRASTRUCTURE_KEYS.has(key);
-
-    for (const [key, value] of Object.entries(drawingJson)) {
-        if (isSkippedKey(key)) {
-            continue;
-        }
-        if (JSON.stringify(value) === JSON.stringify(baseDrawingJson?.[key])) {
-            continue;
-        }
-        delta[key] = cloneValue(value);
-        hasChanges = true;
-    }
-
-    for (const key of Object.keys(baseDrawingJson || {})) {
-        if (
-            key === 'id' ||
-            isSkippedKey(key) ||
-            (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
-                key
-            ) ||
-            key in drawingJson
-        ) {
-            continue;
-        }
-        if (key === 'shapes' || key === 'anchors' || key === 'guides') {
-            const baseVal = baseDrawingJson?.[key];
-            if (Array.isArray(baseVal) && baseVal.length === 0) {
-                continue;
-            }
-            delta[key] = [];
-            hasChanges = true;
-            continue;
-        }
-        delta[key] = null;
-        hasChanges = true;
-    }
-
-    return hasChanges ? delta : null;
+    return (
+        buildDrawingDiffDeltaWithOldValues(
+            drawingJson,
+            baseDrawingJson,
+            drawingId,
+            cloneValue,
+            { includeOldValues: false }
+        )?.delta ?? null
+    );
 }
 
 /**
@@ -2374,34 +2428,25 @@ function indexedEntryToAdd(
         }
         return { ...record, id };
     }
-    const wrapped = isPlainObject(value)
-        ? (value.Path ?? value.Component)
-        : undefined;
-    const inner = wrapped ?? value;
-    if (!isPlainObject(inner)) {
+    if (!isPlainObject(value)) {
         throw new RestingDrawingWriteError(
             `the ${arrayKey} entry written to ${path.join('.')} is not a map`,
             'Y.Doc write'
         );
     }
-    const id = typeof inner.id === 'string' && inner.id ? inner.id : undefined;
+    const id = typeof value.id === 'string' && value.id ? value.id : undefined;
     if (id === undefined) {
-        if (arrayKey === 'anchors' || arrayKey === 'guides') {
-            throw new RestingDrawingWriteError(
-                `the ${arrayKey} entry written to ${path.join('.')} has no id`,
-                'Y.Doc write'
-            );
-        }
-        const generated = generateStableId();
-        inner.id = generated;
-        return { ...inner, id: generated };
+        throw new RestingDrawingWriteError(
+            `the ${arrayKey} entry written to ${path.join('.')} has no id`,
+            'Y.Doc write'
+        );
     }
     if (byIdMap.get(id) !== undefined) {
         throw new MissingDrawingError(
             `Cannot write ${path.join('.')}: ${arrayKey} entry “${id}” is already in the list.`
         );
     }
-    return { ...inner, id };
+    return { ...value, id };
 }
 
 /**
@@ -2870,6 +2915,8 @@ export function setYPath(
         return;
     }
 
+    // Intentionally refuses legacy nested `nodes.<idx>.<prop>` leaf writes on
+    // non-normalized drawings (recursing into the `nodes` guard below).
     const nodesSegmentIndex = path.lastIndexOf('nodes');
     if (
         nodesSegmentIndex >= 0 &&
@@ -3265,6 +3312,12 @@ export function setYPath(
     ) {
         const existingDrawing = current.get(lastSegStr);
         if (isYMap(existingDrawing)) {
+            if ('master' in value && 'shapes' in value && !('width' in value)) {
+                throw new RestingDrawingWriteError(
+                    'drawing has no width',
+                    'Y.Doc write'
+                );
+            }
             const glyphName = isMonolithicDrawingPath
                 ? String(path[1])
                 : String(yMapGet(root, 'name') ?? '');

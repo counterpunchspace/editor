@@ -56,7 +56,8 @@ import {
 import {
     type CloudOutboundUpdatePacket,
     enqueueOutboundPacket as enqueueOutboundPacketShared,
-    sendableOutboxPrefix
+    sendableOutboxPrefix,
+    walRecordsReadyToRestore
 } from './cloud-adapter-outbox';
 import {
     assertEncodableDocumentState,
@@ -159,7 +160,6 @@ import {
     base64ToU8,
     cloudReconnectDelayMs,
     CLOUD_RECONNECT_IDLE_AFTER_ATTEMPTS,
-    decodeBase64UrlJson,
     dedupeCollaborationMessages,
     getCloudRequestHeaders,
     getDefaultRoomWorkerUrl,
@@ -170,6 +170,7 @@ import {
     parseRequiredJsonResponse,
     refreshEditorAfterGlyphDocumentCatchUp,
     relayGlyphStateToLinkedWindows,
+    roomTokenExpiresAt,
     runCloudVisibleReconnectRebaseline,
     sha256Hex,
     type CloudAccessCloseEvent,
@@ -270,20 +271,8 @@ function finiteNumberOrNull(value: unknown): number | null {
 }
 
 function isRoomTokenExpired(token: string | null | undefined): boolean {
-    const payload = String(token || '').split('.')[1];
-    if (!payload) {
-        return false;
-    }
-    const json = decodeBase64UrlJson<{ exp?: unknown }>(payload);
-    if (!json) {
-        return false;
-    }
-    const exp = Number(json.exp);
-    if (!Number.isFinite(exp) || exp <= 0) {
-        return false;
-    }
-    const expMs = exp < 1e12 ? exp * 1000 : exp;
-    return expMs <= Date.now();
+    const expMs = roomTokenExpiresAt(token);
+    return expMs > 0 && expMs <= Date.now();
 }
 
 /**
@@ -1280,7 +1269,6 @@ export class CloudAdapter implements FileSystemAdapter {
             {
                 documentId: this._documentId,
                 assetId: this._assetId,
-                wal: this._wal,
                 getPendingPackets: () => this._pendingOutboundPackets,
                 setPendingPackets: (packets) => {
                     this._pendingOutboundPackets = packets;
@@ -1293,18 +1281,6 @@ export class CloudAdapter implements FileSystemAdapter {
                 getCachedAssetRole: (assetId) =>
                     this.getCachedAssetRole(assetId),
                 accessRevoked: this._accessRevoked,
-                hasSynced: this._hasSynced,
-                isBrowserOffline: () => this._isBrowserOffline(),
-                getWebSocket: () => this._ws,
-                getBridge: () => this._bridge,
-                clientId: this._clientId,
-                nextSeq: () => ++this._seq,
-                peekSeq: () => this._seq,
-                armOutboundAckTimeout: () => this._armOutboundAckTimeout(),
-                recordOutboundAckSent: (seq, ids) => {
-                    this._outboundPendingTransactionIds.set(seq, ids);
-                    this._outboundAckSentAtBySeq.set(seq, Date.now());
-                },
                 enqueuePendingDurabilityMessages: (messages) =>
                     this._enqueuePendingDurabilityMessages(messages),
                 isInFlight: (clientTransactionId) =>
@@ -1333,15 +1309,11 @@ export class CloudAdapter implements FileSystemAdapter {
             if (this._wal.health === 'initializing') {
                 await this._wal.load(this._assetId);
             }
-            records = this._wal
-                .recordsFor(this._documentId)
-                .filter(
-                    (record) =>
-                        record.assetId === this._assetId &&
-                        !!record.clientTransactionId &&
-                        walUpdateBytes(record).byteLength > 0 &&
-                        !!record.collaborationMessage
-                );
+            records = walRecordsReadyToRestore(
+                this._wal,
+                this._assetId,
+                this._documentId
+            );
         } catch (error) {
             // Unsent edits we cannot read would be sent never: refuse.
             throw new Error(
@@ -4569,13 +4541,25 @@ export class CloudAdapter implements FileSystemAdapter {
             const response = await fetch(statusUrl, {
                 headers: { Authorization: `Bearer ${connection.token}` }
             });
-            if (!response.ok) {
+            if (
+                this._destroyed ||
+                this._status !== 'connected' ||
+                this._directConnection !== connection ||
+                !response.ok
+            ) {
                 return;
             }
             const body = (await response.json()) as {
                 compactStatus?: string;
                 tailFull?: boolean;
             };
+            if (
+                this._destroyed ||
+                this._status !== 'connected' ||
+                this._directConnection !== connection
+            ) {
+                return;
+            }
             if (typeof body.compactStatus === 'string') {
                 this._compactStatus = body.compactStatus;
             }

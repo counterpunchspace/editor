@@ -60,13 +60,14 @@ import { mapPool } from './filesystem-plugins/cloud-bounded-io';
 import {
     CloudRefusalError,
     CloudRoomHttpError,
-    decodeBase64UrlJson,
     extractRoleFromRoomToken,
     isTerminalDocumentError,
     isTransientRoomHttpAnswer,
     OUTBOUND_ACK_TIMEOUT_MS,
-    rememberLoadedDocumentLogCursor
+    rememberLoadedDocumentLogCursor,
+    roomTokenExpiresAt
 } from './cloud-adapter-support';
+export { roomTokenExpiresAt };
 import {
     CloudReadOnlyError,
     MissingEnvelopeError
@@ -257,22 +258,6 @@ const DEGRADED_BARRIER_RETRY_MAX_MS = 120_000;
 
 /** How long a freshly fetched room token is reused by reconnecting sockets. */
 const CREDENTIAL_REUSE_MS = 30_000;
-
-/** A room token's expiry (ms), or 0 when it cannot be read. */
-export function roomTokenExpiresAt(token: string | null | undefined): number {
-    const payload = String(token || '').split('.')[1];
-    if (!payload) {
-        return 0;
-    }
-    const json = decodeBase64UrlJson<{ exp?: unknown }>(payload);
-    if (!json) {
-        return 0;
-    }
-    const exp = Number(json.exp);
-    // Room tokens carry milliseconds; a JWT-style seconds value is
-    // read as such.
-    return Number.isFinite(exp) ? (exp < 1e12 ? exp * 1000 : exp) : 0;
-}
 
 /**
  * The envelope a WAL row keeps: fitted to the room's cap, or, when no

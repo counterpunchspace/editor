@@ -501,6 +501,22 @@ export function extractRoleFromRoomToken(token: string): CloudAssetRole | null {
     return null;
 }
 
+/** A room token's expiry (ms), or 0 when it cannot be read. */
+export function roomTokenExpiresAt(token: string | null | undefined): number {
+    const payload = String(token || '').split('.')[1];
+    if (!payload) {
+        return 0;
+    }
+    const json = decodeBase64UrlJson<{ exp?: unknown }>(payload);
+    if (!json) {
+        return 0;
+    }
+    const exp = Number(json.exp);
+    // Room tokens carry milliseconds; a JWT-style seconds value is
+    // read as such.
+    return Number.isFinite(exp) ? (exp < 1e12 ? exp * 1000 : exp) : 0;
+}
+
 export type CloudSeededShardAttestation = {
     shardId: string;
     checkpointObjectKey: string;
@@ -1062,6 +1078,24 @@ export async function catchUpCloudDocument(options: {
                 }
             }));
         if (!response.ok) {
+            if (!stateResponse) {
+                if (response.status === 401 || response.status === 403) {
+                    const error = new Error(
+                        `Live glyph catch-up failed (${response.status}) for ${options.documentId}`
+                    ) as Error & { status?: number };
+                    error.status = response.status;
+                    throw error;
+                }
+                const body = await readRoomErrorBody(response);
+                const refusal = cloudRefusalFromBody(
+                    options.documentId,
+                    body,
+                    undefined
+                );
+                if (refusal) {
+                    throw refusal;
+                }
+            }
             return false;
         }
         const through = Number(response.headers.get('X-Checkpoint-Log-Id'));

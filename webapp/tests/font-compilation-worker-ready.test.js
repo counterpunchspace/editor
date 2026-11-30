@@ -1162,5 +1162,69 @@ describe('FontCompilation worker document readiness', () => {
                 singletonFc.isInitialized = originalInit;
             }
         });
+
+        test('stale in-flight document mutation does not re-open readiness after resetWorkerDocumentTracking', async () => {
+            const { fontCompilation, getPostedMessage } =
+                createReadyFontCompilation();
+
+            const staleReplace = fontCompilation.sendMessage({
+                type: 'replaceYdocDocuments',
+                documents: [
+                    {
+                        documentId: 'glyph:old',
+                        state: new Uint8Array([1, 2, 3])
+                    }
+                ]
+            });
+            const staleId = getPostedMessage().id;
+            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+
+            // Simulate opening a new font (which resets tracking and clears Rust cache).
+            fontCompilation.resetWorkerDocumentTracking();
+            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.workerHoldsDocument('glyph:old')).toBe(
+                false
+            );
+
+            // Old font's replace finishes after the reset: must NOT re-open readiness
+            // or re-register the old document ID.
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: staleId,
+                    type: 'replaceYdocDocuments',
+                    success: true
+                }
+            });
+            await expect(staleReplace).resolves.toEqual(
+                expect.objectContaining({ success: true })
+            );
+            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.workerHoldsDocument('glyph:old')).toBe(
+                false
+            );
+
+            // A subsequent seed for the new font still opens readiness cleanly.
+            const newSeed = fontCompilation.sendMessage({
+                type: 'seedYdoc',
+                documents: [
+                    {
+                        documentId: 'font-core',
+                        state: new Uint8Array([4, 5, 6])
+                    }
+                ]
+            });
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: getPostedMessage().id,
+                    type: 'seedYdoc',
+                    success: true
+                }
+            });
+            await expect(newSeed).resolves.toEqual(
+                expect.objectContaining({ success: true })
+            );
+            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+            expect(fontCompilation.workerHoldsDocument('font-core')).toBe(true);
+        });
     });
 });

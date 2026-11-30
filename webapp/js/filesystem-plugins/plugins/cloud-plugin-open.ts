@@ -485,16 +485,34 @@ export const cloudPluginOpenMethods = {
                     }
                 ).__pendingSparseWorkingGlyphIds = sparseWorkingGlyphIds;
             }
+            const clearPendingBootstrapGlobals = (): void => {
+                const win = window as Window & {
+                    __pendingCloudBridgeBootstrapDocuments?: EncodedShard[];
+                    __skipCloudBridgeRebindMerge?: boolean;
+                    __pendingSparseSession?: boolean;
+                    __pendingSparseWorkingGlyphIds?: string[];
+                };
+                delete win.__pendingCloudBridgeBootstrapDocuments;
+                delete win.__skipCloudBridgeRebindMerge;
+                delete win.__pendingSparseSession;
+                delete win.__pendingSparseWorkingGlyphIds;
+            };
             const bridgeReadyPromise = new Promise<void>((resolve, reject) => {
+                let modelReadySeen = false;
                 const timeoutId = window.setTimeout(() => {
                     window.removeEventListener(
                         'fontModelReady',
                         onFontModelReady
                     );
+                    if (!modelReadySeen && this._activeAssetId === assetId) {
+                        clearPendingBootstrapGlobals();
+                        this._disconnectCurrent();
+                    }
                     reject(new Error('cloud bridge bootstrap timed out'));
                 }, 30_000);
 
                 const onFontModelReady = async (event: Event) => {
+                    modelReadySeen = true;
                     window.clearTimeout(timeoutId);
                     window.removeEventListener(
                         'fontModelReady',
@@ -507,11 +525,7 @@ export const cloudPluginOpenMethods = {
                         event as CustomEvent<FontModelReadyDetail | undefined>
                     ).detail?.bridgeError;
                     if (bridgeError) {
-                        delete (
-                            window as Window & {
-                                __skipCloudBridgeRebindMerge?: boolean;
-                            }
-                        ).__skipCloudBridgeRebindMerge;
+                        clearPendingBootstrapGlobals();
                         this._disconnectCurrent();
                         reject(bridgeError);
                         return;
@@ -565,6 +579,10 @@ export const cloudPluginOpenMethods = {
                         this.syncCatalogGlyphCount();
                         resolve();
                     } catch (error) {
+                        if (this._activeAssetId === assetId) {
+                            clearPendingBootstrapGlobals();
+                            this._disconnectCurrent();
+                        }
                         reject(
                             error instanceof Error
                                 ? error

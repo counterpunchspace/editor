@@ -33,6 +33,7 @@ import {
     DRAWING_FORMAT_SPECIFIC_KEY,
     writeDrawingFormatSpecific,
     buildDrawingDiffDelta,
+    buildDrawingDiffDeltaWithOldValues,
     mergeDrawingDeltaIntoYMap
 } from './change-bridge-ydoc';
 import {
@@ -122,6 +123,7 @@ import {
 } from './collaboration-message';
 import { windowRole } from './window-role';
 import {
+    computeDrawingFingerprintFromJson,
     isEmptyYjsUpdate,
     withSuppressedModelRecording,
     pathHasSubtractionFlag
@@ -1317,19 +1319,6 @@ function getDrawingFingerprintTargetKey(
     return getDrawingManagerKey(glyphName, drawingId);
 }
 
-function normalizeDrawingSignatureNodeType(nodeType: unknown): string {
-    switch (nodeType) {
-        case 'Move':
-        case 'Line':
-        case 'OffCurve':
-        case 'Curve':
-        case 'QCurve':
-            return nodeType;
-        default:
-            return String(nodeType || 'Unknown');
-    }
-}
-
 function getComponentReferenceFromShape(shape: Unsafe): string {
     if (!shape || typeof shape !== 'object') {
         return '';
@@ -1344,72 +1333,6 @@ function getComponentReferenceFromShape(shape: Unsafe): string {
     }
 
     return String(shape.reference || '');
-}
-
-function getPathLikeShape(shape: Unsafe): Unsafe | null {
-    if (!shape || typeof shape !== 'object') {
-        return null;
-    }
-
-    if ('Path' in shape && shape.Path && typeof shape.Path === 'object') {
-        return shape.Path as Unsafe;
-    }
-
-    if (Array.isArray(shape.nodes)) {
-        return shape;
-    }
-
-    return null;
-}
-
-function getDrawingFingerprintFromJson(drawingJson: Unsafe): string | null {
-    if (!drawingJson || typeof drawingJson !== 'object') {
-        return null;
-    }
-
-    const shapes = Array.isArray(drawingJson.shapes) ? drawingJson.shapes : [];
-    const anchors = Array.isArray(drawingJson.anchors)
-        ? drawingJson.anchors
-        : [];
-
-    const componentSignatures = shapes
-        .filter(
-            (shape: unknown) =>
-                !!shape &&
-                typeof shape === 'object' &&
-                ('Component' in shape || 'reference' in shape)
-        )
-        .map(
-            (shape: unknown) =>
-                `C:${getComponentReferenceFromShape(shape as Unsafe)}`
-        );
-
-    const pathSignatures = shapes
-        .map((shape: unknown) => getPathLikeShape(shape as Unsafe))
-        .filter((shape: Unsafe | null): shape is Unsafe => Boolean(shape))
-        .map((pathShape: Unsafe) => {
-            const nodes = Array.isArray(pathShape.nodes) ? pathShape.nodes : [];
-            const nodeTypes = nodes.map((node: unknown) =>
-                normalizeDrawingSignatureNodeType((node as Unsafe)?.nodetype)
-            );
-            const closedFlag = pathShape.closed === false ? '0' : '1';
-            const booleanFlag = pathHasSubtractionFlag(
-                pathShape.format_specific
-            )
-                ? ':subtraction'
-                : '';
-            return `P:${closedFlag}:${nodeTypes.length}:${nodeTypes.join(',')}${booleanFlag}`;
-        });
-
-    const anchorSignatures = anchors
-        .map((anchor: unknown) => `A:${String((anchor as Unsafe)?.name || '')}`)
-        .sort((a: string, b: string) => a.localeCompare(b));
-
-    return [
-        `components[${componentSignatures.join('|')}]`,
-        `paths[${pathSignatures.join('|')}]`,
-        `anchors[${anchorSignatures.join('|')}]`
-    ].join(';');
 }
 
 /**
@@ -1603,8 +1526,6 @@ export class PatchSyncEngine {
     private _nextTxId = 1;
     /** Identifies multi-document emits that belong to one UI refresh. */
     private _nextUiBatchSerial = 1;
-    /** Transaction-scoped tokens that already persisted a cloud WAL prepared row. */
-    private _cloudWalApplyTokens = new Set<string>();
     /** Serializes cloud WAL-before-apply commits so callers can await them. */
     private _cloudWalCommitChain: Promise<void> = Promise.resolve();
     /** Serializes persist-then-deliver of local cloud emits after apply. */
@@ -1682,7 +1603,6 @@ export class PatchSyncEngine {
      * envelope carries its token to the room (see `_withGlyphRevisionCatchUp`).
      */
     private _pendingGlyphRevisions: Map<string, string> | null = null;
-    private _lastCloudCommitDebug: Record<string, unknown> | null = null;
     /** Next logical history item counter */
     private _nextHistoryItemId = 1;
     /** Current transaction-level history item ID */
@@ -1919,7 +1839,7 @@ export class PatchSyncEngine {
                 snapshot.set(targetKey, {
                     glyphName,
                     layerId: drawingId,
-                    fingerprint: getDrawingFingerprintFromJson(drawing)
+                    fingerprint: computeDrawingFingerprintFromJson(drawing)
                 });
             }
             return snapshot;
@@ -1948,7 +1868,7 @@ export class PatchSyncEngine {
                 snapshot.set(targetKey, {
                     glyphName,
                     layerId: drawingId,
-                    fingerprint: getDrawingFingerprintFromJson(drawing)
+                    fingerprint: computeDrawingFingerprintFromJson(drawing)
                 });
             }
         }
@@ -3958,8 +3878,7 @@ export class PatchSyncEngine {
             glyphDocumentId: this.glyphDocumentIdForName(glyphName),
             modelX: typeof modelX === 'number' ? modelX : null,
             jsonX: typeof jsonX === 'number' ? jsonX : null,
-            yDocX: this.debugGlyphFirstNodeX(glyphName),
-            lastCloudCommit: this._lastCloudCommitDebug
+            yDocX: this.debugGlyphFirstNodeX(glyphName)
         };
     }
 
@@ -5573,7 +5492,7 @@ export class PatchSyncEngine {
                     shard.bytes.byteLength
                 );
             }
-            this._rebuildGlyphNameIndexFromDocs();
+            this._rebuildGlyphNameIndexFromDocs(true);
             this._rehydrateEntireFontJsonFromYDoc();
             this._canonicalizeFullStateRawFontJson();
             this._evictIdleLiveGlyphDocs(PatchSyncEngine.MAX_LIVE_GLYPH_DOCS);
@@ -5634,7 +5553,7 @@ export class PatchSyncEngine {
         if (!this._fontJson) {
             this._fontJson = {};
         }
-        this._rebuildGlyphNameIndexFromDocs();
+        this._rebuildGlyphNameIndexFromDocs(true);
         this._rehydrateEntireFontJsonFromYDoc();
         this._canonicalizeFullStateRawFontJson();
         this._evictIdleLiveGlyphDocs(PatchSyncEngine.MAX_LIVE_GLYPH_DOCS);
@@ -5670,7 +5589,9 @@ export class PatchSyncEngine {
         return doc;
     }
 
-    private _rebuildGlyphNameIndexFromDocs(): void {
+    private _rebuildGlyphNameIndexFromDocs(
+        preferLiveYDocCatalog = false
+    ): void {
         const previousDormantNames = new Map<string, string>();
         for (const glyphId of this._dormantGlyphStates.keys()) {
             const existing = this._glyphNameById.get(glyphId);
@@ -5683,11 +5604,29 @@ export class PatchSyncEngine {
         // A deleted glyph's document can stay resident a while, still named.
         // It must not take the name back: a glyph added again under that
         // name would then write into the deleted glyph's room, which never
-        // sends.
-        const catalog = this._fontJson
+        // sends. During snapshot hydration (`_applyDocumentSetState` /
+        // `_materializeSnapshotFont`), read from the live Y.Doc first because
+        // `_rehydrateEntireFontJsonFromYDoc` has not copied the catalog into
+        // `_fontJson` yet.
+        const readLiveCatalog = () => {
+            const liveCatalog = this._readTopLevelJsonFromY(
+                CORE_GLYPH_CATALOG_KEY
+            );
+            return liveCatalog &&
+                typeof liveCatalog === 'object' &&
+                !Array.isArray(liveCatalog)
+                ? catalogFromCoreJson({
+                      [CORE_GLYPH_CATALOG_KEY]: liveCatalog
+                  })?.glyphCatalog
+                : undefined;
+        };
+        const fontJsonCatalog = this._fontJson
             ? catalogFromCoreJson(this._fontJson as Record<string, unknown>)
                   ?.glyphCatalog
             : undefined;
+        const catalog = preferLiveYDocCatalog
+            ? (readLiveCatalog() ?? fontJsonCatalog)
+            : (fontJsonCatalog ?? readLiveCatalog());
         for (const [glyphId, name] of previousDormantNames) {
             if (
                 isCatalogTombstone(catalog, glyphId) ||
@@ -9210,6 +9149,14 @@ export class PatchSyncEngine {
                         'format_specific'
                     ] as OptionalDrawingField[]) {
                         if (authoritativeFields.has(key)) {
+                            if (
+                                !Object.prototype.hasOwnProperty.call(
+                                    drawingJson,
+                                    key
+                                )
+                            ) {
+                                delete storageDrawingJson[key];
+                            }
                             continue;
                         }
                         if (
@@ -9462,7 +9409,8 @@ export class PatchSyncEngine {
         const sparseDrawingDelta = this._buildSparseDrawingDelta(
             previousDrawing,
             storageDrawingJson,
-            drawingId
+            drawingId,
+            metadata.preserveOmittedFields
         );
         if (!sparseDrawingDelta) {
             return [];
@@ -10272,37 +10220,22 @@ export class PatchSyncEngine {
     private _buildSparseDrawingDelta(
         previousDrawing: Record<string, unknown> | null,
         nextDrawing: Record<string, unknown>,
-        drawingId: string
+        drawingId: string,
+        preserveOmittedFields = false
     ): {
         delta: Record<string, unknown>;
         oldValues: Record<string, unknown>;
     } | null {
-        const delta: Record<string, unknown> = { id: drawingId };
-        const oldValues: Record<string, unknown> = {};
-
-        for (const [key, value] of Object.entries(nextDrawing)) {
-            const oldValue = previousDrawing?.[key];
-            if (this._isDeepEqual(value, oldValue)) {
-                continue;
+        return buildDrawingDiffDeltaWithOldValues(
+            nextDrawing,
+            previousDrawing,
+            drawingId,
+            cloneHistoryValue,
+            {
+                preserveOmittedFields,
+                isEqual: (left, right) => this._isDeepEqual(left, right)
             }
-
-            delta[key] = value;
-            if (oldValue !== undefined) {
-                oldValues[key] = oldValue;
-            } else if (
-                !(RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
-                    key
-                )
-            ) {
-                oldValues[key] = null;
-            }
-        }
-
-        if (Object.keys(delta).length <= 1) {
-            return null;
-        }
-
-        return { delta, oldValues };
+        );
     }
 
     /**
@@ -13143,6 +13076,26 @@ export class PatchSyncEngine {
      * without recording a change or touching the documents. The commit that
      * follows replaces them; `revertLivePreviewDrawings` undoes them.
      */
+    private _applyDrawingDataToModelDrawing(
+        modelDrawing: Unsafe,
+        data: Unsafe
+    ): void {
+        modelDrawing.syncFromEditorDrawingData({
+            width: data.width,
+            ...(data.height !== undefined ? { height: data.height } : {}),
+            ...(data.vertWidth !== undefined
+                ? { vertWidth: data.vertWidth }
+                : {}),
+            ...(data.shapes !== undefined ? { shapes: data.shapes } : {}),
+            ...(data.anchors !== undefined ? { anchors: data.anchors } : {}),
+            ...(data.guides !== undefined ? { guides: data.guides } : {}),
+            ...(data.format_specific !== undefined
+                ? { format_specific: data.format_specific }
+                : {})
+        });
+        modelDrawing.invalidateContentCaches?.();
+    }
+
     applyLivePreviewDrawings(
         records: Array<{
             glyphName: string;
@@ -13167,28 +13120,7 @@ export class PatchSyncEngine {
                 ) {
                     continue;
                 }
-                modelDrawing.syncFromEditorDrawingData({
-                    width: data.width,
-                    ...(data.height !== undefined
-                        ? { height: data.height }
-                        : {}),
-                    ...(data.vertWidth !== undefined
-                        ? { vertWidth: data.vertWidth }
-                        : {}),
-                    ...(data.shapes !== undefined
-                        ? { shapes: data.shapes }
-                        : {}),
-                    ...(data.anchors !== undefined
-                        ? { anchors: data.anchors }
-                        : {}),
-                    ...(data.guides !== undefined
-                        ? { guides: data.guides }
-                        : {}),
-                    ...(data.format_specific !== undefined
-                        ? { format_specific: data.format_specific }
-                        : {})
-                });
-                modelDrawing.invalidateContentCaches?.();
+                this._applyDrawingDataToModelDrawing(modelDrawing, data);
             }
         });
     }
@@ -13520,28 +13452,10 @@ export class PatchSyncEngine {
                 if (
                     typeof modelDrawing.syncFromEditorDrawingData === 'function'
                 ) {
-                    modelDrawing.syncFromEditorDrawingData({
-                        width: storedDrawing.width,
-                        ...(storedDrawing.height !== undefined
-                            ? { height: storedDrawing.height }
-                            : {}),
-                        ...(storedDrawing.vertWidth !== undefined
-                            ? { vertWidth: storedDrawing.vertWidth }
-                            : {}),
-                        ...(storedDrawing.shapes !== undefined
-                            ? { shapes: storedDrawing.shapes }
-                            : {}),
-                        ...(storedDrawing.anchors !== undefined
-                            ? { anchors: storedDrawing.anchors }
-                            : {}),
-                        ...(storedDrawing.guides !== undefined
-                            ? { guides: storedDrawing.guides }
-                            : {}),
-                        ...(storedDrawing.format_specific !== undefined
-                            ? { format_specific: storedDrawing.format_specific }
-                            : {})
-                    });
-                    modelDrawing.invalidateContentCaches?.();
+                    this._applyDrawingDataToModelDrawing(
+                        modelDrawing,
+                        storedDrawing
+                    );
                     continue;
                 }
 
@@ -13993,8 +13907,7 @@ export class PatchSyncEngine {
         historyTarget?: TransactionHistoryTarget | null,
         promptGroupId?: string | null,
         historySummary?: string | null,
-        skipTransactionFinalizer = false,
-        cloudWalApplyToken: string | null = null
+        skipTransactionFinalizer = false
     ): TransactionCommitResult | null {
         this._commitDepth += 1;
         try {
@@ -14006,8 +13919,7 @@ export class PatchSyncEngine {
                 historyTarget,
                 promptGroupId,
                 historySummary,
-                skipTransactionFinalizer,
-                cloudWalApplyToken
+                skipTransactionFinalizer
             );
         } finally {
             this._commitDepth -= 1;
@@ -14022,8 +13934,7 @@ export class PatchSyncEngine {
         historyTarget: TransactionHistoryTarget | null | undefined,
         promptGroupId: string | null | undefined,
         historySummary: string | null | undefined,
-        skipTransactionFinalizer: boolean,
-        cloudWalApplyToken: string | null
+        skipTransactionFinalizer: boolean
     ): TransactionCommitResult | null {
         const normalizedOperations = operations.filter(
             (operation) => operation.path.length > 0
@@ -14290,10 +14201,15 @@ export class PatchSyncEngine {
                     this.hasUnsentLocalUpdates(documentId)
                 )
             );
+            const sentGlyphIds = this._glyphIdsTouchedByOperations(
+                routedOperations
+            ).filter((glyphId) => sentDocumentIds.has(`glyph:${glyphId}`));
+            const reusePreStampedTokens =
+                revisionTokensForCommit.length > 0 &&
+                sentGlyphIds.length === revisionTokensForCommit.length &&
+                sentGlyphIds.every((glyphId) => revisionByGlyphId.has(glyphId));
             this._withGlyphRevisionCatchUp(
-                this._glyphIdsTouchedByOperations(routedOperations).filter(
-                    (glyphId) => sentDocumentIds.has(`glyph:${glyphId}`)
-                ),
+                sentGlyphIds,
                 () => {
                     const uiPackets: Array<{
                         update: YjsUpdate;
@@ -14364,7 +14280,8 @@ export class PatchSyncEngine {
                         uiPackets
                     );
                     this._emitLocalUpdateBatch(uiPackets);
-                }
+                },
+                reusePreStampedTokens ? revisionTokensForCommit : undefined
             );
         } finally {
             const persistChainAfterEmit = this._cloudEmitPersistChain;
@@ -15078,13 +14995,35 @@ export class PatchSyncEngine {
 
     private _withGlyphRevisionCatchUp(
         glyphIds: string[],
-        emitLocalGlyphUpdates: () => void
+        emitLocalGlyphUpdates: () => void,
+        preStampedTokens?: Array<{ glyphId: string; revision: string }>
     ): void {
         this._beginCloudCommit();
-        const tokens = this._allocateGlyphRevisionTokens(glyphIds);
+        const uniqueGlyphIds = [...new Set(glyphIds.filter(Boolean))];
+        const preStampedByGlyphId = new Map(
+            (preStampedTokens ?? []).map((token) => [token.glyphId, token])
+        );
+        const missingGlyphIds = uniqueGlyphIds.filter(
+            (glyphId) => !preStampedByGlyphId.has(glyphId)
+        );
         // Revision stamps are applied in the same glyph transactions as outline
-        // writes when possible; keep an explicit stamp for undo/redo paths.
-        this._stampGlyphCatchUpRevisions(tokens);
+        // writes when possible; lazily allocate+stamp any glyph not already
+        // stamped (e.g. undo/redo or live-preview settle paths).
+        const newlyAllocatedTokens =
+            this._allocateGlyphRevisionTokens(missingGlyphIds);
+        this._stampGlyphCatchUpRevisions(newlyAllocatedTokens);
+        const newlyAllocatedByGlyphId = new Map(
+            newlyAllocatedTokens.map((token) => [token.glyphId, token])
+        );
+        const tokens: Array<{ glyphId: string; revision: string }> = [];
+        for (const glyphId of uniqueGlyphIds) {
+            const token =
+                preStampedByGlyphId.get(glyphId) ??
+                newlyAllocatedByGlyphId.get(glyphId);
+            if (token) {
+                tokens.push(token);
+            }
+        }
         // Each glyph's envelope carries its token. The glyph room tells
         // font-core once the write is durable, and font-core pushes it to
         // every window, so peers never fetch a glyph before its bytes land.
@@ -17939,11 +17878,6 @@ export class PatchSyncEngine {
             ...workingRecord
         };
         this._assertDrawingInvariants(drawingId, resultingRecord, context);
-
-        // Strip isInterpolated if set to false in the delta.
-        if (workingRecord.isInterpolated === false) {
-            workingRecord.isInterpolated = null;
-        }
 
         if (!existingDrawingMap) {
             // A new drawing is built whole while detached, then inserted,

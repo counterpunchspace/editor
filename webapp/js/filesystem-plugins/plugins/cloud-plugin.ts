@@ -1459,7 +1459,11 @@ export class CloudPlugin extends FilesystemPlugin {
         if (
             assetId === this._activeAssetId &&
             this._liveSession &&
-            !window.windowRole?.isLinkedWindow?.()
+            !window.windowRole?.isLinkedWindow?.() &&
+            (status === 'disconnected' ||
+                (status === 'connected' &&
+                    (!this._liveSession.coreAdapter ||
+                        this._liveSession.coreAdapter.status === 'connected')))
         ) {
             this._offlineEditLimit.noteStatus(status);
         }
@@ -4094,6 +4098,13 @@ export class CloudPlugin extends FilesystemPlugin {
         this._liveSession = session;
         this._cloudAdapter = session.coreAdapter;
         this._startTrackingActiveAssetSize(options.assetId, options.bridge);
+        if (
+            !window.windowRole?.isLinkedWindow?.() &&
+            (session.coreAdapter?.status === 'connected' ||
+                session.status === 'connected')
+        ) {
+            this._offlineEditLimit.noteStatus('connected');
+        }
         this._startEditingSubsetSync(options.bridge);
         if (options.bridge.hasSparseWorkingSet?.()) {
             const text = readUrlState().text || '';
@@ -4173,6 +4184,8 @@ export class CloudPlugin extends FilesystemPlugin {
         ) {
             return;
         }
+        const expectedSession = this._liveSession;
+        const isStale = () => this._liveSession !== expectedSession;
         if (bridge.roomLayout) {
             // A bucket that outgrew its budget moves the catalog or kerning
             // to more buckets (a rebase), the same way an upgrade does; a
@@ -4190,8 +4203,14 @@ export class CloudPlugin extends FilesystemPlugin {
                     )
                 );
                 await session.waitForLiveRoomsSynced(60_000);
+                if (isStale()) {
+                    return;
+                }
                 if (bridge.retiredLayoutDocumentIds?.().length) {
                     await session.catchUpRetiredLayoutRooms();
+                    if (isStale()) {
+                        return;
+                    }
                     bridge.forwardRetiredLayoutEdits?.();
                     this._scheduleRetiredRoomsRelease(bridge, session);
                 }
@@ -4230,6 +4249,9 @@ export class CloudPlugin extends FilesystemPlugin {
         );
         await session.waitForLiveRoomsSynced(60_000);
         await session.waitForLayoutRoomsStored(60_000);
+        if (isStale()) {
+            return;
+        }
         if (bridge.publishAdoptedRoomLayout() && bridge.roomLayout) {
             void this._reportLayoutRooms(assetId, bridge);
             // Edits that reached the old rooms while the copy was stored,

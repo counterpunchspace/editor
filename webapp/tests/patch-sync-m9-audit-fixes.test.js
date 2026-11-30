@@ -1,0 +1,414 @@
+/**
+ * Mega-Round 9 sync & model hardening regression tests:
+ *  1. Symmetric sparse drawing deltas (forward deletions & undo of added optional keys)
+ *  2. RemoteCascadePreview destroyed when bridge re-initializes (no timer leak across fonts)
+ *  3. _rebuildGlyphNameIndexFromDocs reads live Y.Doc catalog before full JSON rehydration
+ *  4. Shared drawing fingerprint normalizes open-path 'Move' -> 'Line' consistently
+ *  5. Single-pass GLYPH_SYNC_REVISION_KEY stamping in _commitOperationsInner
+ */
+
+import * as Y from 'yjs';
+import { PatchSyncEngine } from '../js/patch-sync-engine';
+import {
+    buildDrawingDiffDeltaWithOldValues,
+    fromYDrawing
+} from '../js/change-bridge-ydoc';
+import { computeDrawingFingerprintFromJson, Font } from '../js/babelfont-model';
+import { CORE_GLYPH_CATALOG_KEY } from '../js/filesystem-plugins/cloud-glyph-catalog';
+import {
+    GLYPH_SYNC_MAP_KEY,
+    GLYPH_SYNC_REVISION_KEY
+} from '../js/filesystem-plugins/cloud-document-set';
+
+function makeMinimalFont(overrides = {}) {
+    return {
+        upm: 1000,
+        axes: [],
+        masters: [
+            {
+                id: 'master-regular',
+                name: { dflt: 'Regular' },
+                location: {},
+                metrics: {}
+            }
+        ],
+        instances: [],
+        glyphs: [
+            {
+                name: 'A',
+                id: 'glyph-A',
+                category: 'Base',
+                codepoints: [65],
+                layers: [
+                    {
+                        id: 'layer-1',
+                        width: 600,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: 'master-regular'
+                        },
+                        shapes: [],
+                        anchors: []
+                    }
+                ]
+            }
+        ],
+        ...overrides
+    };
+}
+
+describe('Mega-Round 9 sync hardening', () => {
+    afterEach(() => {
+        jest.restoreAllMocks();
+    });
+
+    test('Item 1a: buildDrawingDiffDeltaWithOldValues produces symmetric tombstones for added and removed optional fields', () => {
+        const clone = (v) =>
+            v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+        const base = {
+            id: 'layer-1',
+            width: 600,
+            master: { type: 'DefaultForMaster', master: 'master-regular' },
+            shapes: [],
+            anchors: [{ id: 'a1', name: 'top', x: 100, y: 700 }],
+            background_layer_id: 'bg-1'
+        };
+        const next = {
+            id: 'layer-1',
+            width: 600,
+            master: { type: 'DefaultForMaster', master: 'master-regular' },
+            shapes: [],
+            format_specific: { 'com.example.flag': true }
+        };
+
+        const diff = buildDrawingDiffDeltaWithOldValues(
+            next,
+            base,
+            'layer-1',
+            clone
+        );
+        expect(diff).not.toBeNull();
+        // Forward delta adds format_specific, empties anchors, deletes background_layer_id
+        expect(diff.delta).toEqual({
+            id: 'layer-1',
+            format_specific: { 'com.example.flag': true },
+            anchors: [],
+            background_layer_id: null
+        });
+        // Reverse oldValues deletes added format_specific, restores anchors and background_layer_id
+        expect(diff.oldValues).toEqual({
+            format_specific: null,
+            anchors: [{ id: 'a1', name: 'top', x: 100, y: 700 }],
+            background_layer_id: 'bg-1'
+        });
+    });
+
+    test('Item 1b: syncDrawingSnapshotsFromJson deletes removed optional fields and undo removes added optional fields', () => {
+        const fontData = makeMinimalFont({
+            glyphs: [
+                {
+                    name: 'A',
+                    id: 'glyph-A',
+                    category: 'Base',
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            width: 600,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'master-regular'
+                            },
+                            shapes: [],
+                            anchors: [],
+                            format_specific: { 'com.example.old': 1 }
+                        }
+                    ]
+                }
+            ]
+        });
+        const engine = new PatchSyncEngine('win-m9-1');
+        engine.initFromJson(fontData);
+
+        // Remove format_specific via snapshot sync (and also change width + add background_layer_id
+        // so the sparse drawing-snapshot path is exercised alongside optional-key removal)
+        engine.syncDrawingSnapshotsFromJson(
+            [
+                {
+                    glyphName: 'A',
+                    layerId: 'layer-1',
+                    drawingJson: {
+                        id: 'layer-1',
+                        width: 650,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: 'master-regular'
+                        },
+                        shapes: [],
+                        anchors: [],
+                        background_layer_id: 'bg-new'
+                    },
+                    authoritativeOptionalDrawingFields: ['format_specific']
+                }
+            ],
+            'Update drawing',
+            undefined,
+            undefined,
+            null,
+            [{ glyphName: 'A', layerId: 'layer-1' }],
+            'model-edit',
+            'model-edit',
+            'outline'
+        );
+
+        const readStored = () => engine.readStoredDrawing('A', 'layer-1');
+        expect(readStored().width).toBe(650);
+        expect(readStored().background_layer_id).toBe('bg-new');
+        expect(readStored().format_specific).toBeUndefined();
+
+        // Undo must restore format_specific AND remove background_layer_id
+        const undone = engine.undo('A', 'layer-1');
+        expect(undone).not.toBeNull();
+        expect(readStored().width).toBe(600);
+        expect(readStored().background_layer_id).toBeUndefined();
+        expect(readStored().format_specific).toEqual({ 'com.example.old': 1 });
+
+        engine.destroy();
+    });
+
+    test('Item 2: destroyExisting destroys active window.remoteCascadePreview on font reload', () => {
+        const destroySpy = jest.fn();
+        window.remoteCascadePreview = { destroy: destroySpy };
+
+        // Requiring change-bridge-init registers the fontModelReady listener
+        jest.isolateModules(() => {
+            require('../js/change-bridge-init');
+        });
+
+        // Dispatching fontModelReady triggers initializeBridge -> destroyExisting()
+        window.dispatchEvent(
+            new CustomEvent('fontModelReady', {
+                detail: {
+                    path: 'test.babelfont',
+                    babelfontData: makeMinimalFont()
+                }
+            })
+        );
+
+        expect(destroySpy).toHaveBeenCalledTimes(1);
+        expect(window.remoteCascadePreview).toBeDefined();
+        expect(window.remoteCascadePreview.destroy).not.toBe(destroySpy);
+
+        // Clean up initialized bridge/sync/cascade preview
+        window.remoteCascadePreview?.destroy?.();
+        delete window.remoteCascadePreview;
+        window.windowSync?.destroy?.();
+        window.windowSync = undefined;
+        window.patchSyncEngine?.destroy?.();
+        window.patchSyncEngine = undefined;
+        window.changeBridge = undefined;
+    });
+
+    test('Item 3: applyDocumentSetState uses live Y.Doc catalog so tombstoned shard cannot hijack re-added glyph name', () => {
+        // Build a document set with:
+        //  - font-core whose catalog tombstones glyph-old ('A') and lists glyph-new ('A') as live
+        //  - glyph:glyph-old (still named 'A', width 111)
+        //  - glyph:glyph-new (named 'A', width 777)
+        const source = new PatchSyncEngine('win-m9-src');
+        source.initFromJson(
+            makeMinimalFont({
+                glyphs: [
+                    {
+                        name: 'A',
+                        id: 'glyph-old',
+                        category: 'Base',
+                        codepoints: [65],
+                        layers: [
+                            {
+                                id: 'layer-old',
+                                width: 111,
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'master-regular'
+                                },
+                                shapes: [],
+                                anchors: []
+                            }
+                        ]
+                    },
+                    {
+                        name: 'B',
+                        id: 'glyph-new',
+                        category: 'Base',
+                        codepoints: [66],
+                        layers: [
+                            {
+                                id: 'layer-new',
+                                width: 777,
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'master-regular'
+                                },
+                                shapes: [],
+                                anchors: []
+                            }
+                        ]
+                    }
+                ]
+            })
+        );
+
+        // Mutate the raw shard docs to simulate a tombstoned glyph-old and live glyph-new both named 'A'
+        const shards = source.encodeDocumentSet();
+        const coreShard = shards.find((s) => s.documentId === 'font-core');
+        const newGlyphShard = shards.find(
+            (s) => s.documentId === 'glyph:glyph-new'
+        );
+        const oldGlyphShard = shards.find(
+            (s) => s.documentId === 'glyph:glyph-old'
+        );
+
+        const newDoc = new Y.Doc();
+        Y.applyUpdate(newDoc, newGlyphShard.bytes);
+        newDoc.getMap('glyph').set('name', 'A');
+        const patchedNewBytes = Y.encodeStateAsUpdate(newDoc);
+        newDoc.destroy();
+
+        const coreDoc = new Y.Doc();
+        Y.applyUpdate(coreDoc, coreShard.bytes);
+        const fontMap = coreDoc.getMap('font');
+        const order = fontMap.get('glyphOrder');
+        order.delete(0, order.length);
+        order.insert(0, ['A']);
+        const catalogMap = new Y.Map();
+        const oldEntry = new Y.Map();
+        oldEntry.set('glyphId', 'glyph-old');
+        oldEntry.set('name', 'A');
+        oldEntry.set('deletedAt', 123456789);
+        oldEntry.set('generation', 1);
+        catalogMap.set('glyph-old', oldEntry);
+        const newEntry = new Y.Map();
+        newEntry.set('glyphId', 'glyph-new');
+        newEntry.set('name', 'A');
+        newEntry.set('generation', 2);
+        catalogMap.set('glyph-new', newEntry);
+        fontMap.set(CORE_GLYPH_CATALOG_KEY, catalogMap);
+        const patchedCoreBytes = Y.encodeStateAsUpdate(coreDoc);
+        coreDoc.destroy();
+
+        // Load into a fresh receiver with empty _fontJson (tombstoned shard listed first!)
+        const receiver = new PatchSyncEngine('win-m9-dst');
+        receiver.setFontJson({});
+        receiver.applyDocumentSetState([
+            { documentId: 'font-core', bytes: patchedCoreBytes },
+            { documentId: 'glyph:glyph-old', bytes: oldGlyphShard.bytes },
+            { documentId: 'glyph:glyph-new', bytes: patchedNewBytes }
+        ]);
+
+        expect(receiver.glyphDocumentIdForName('A')).toBe('glyph:glyph-new');
+        const storedA = receiver.readStoredDrawing('A', 'layer-new');
+        expect(storedA?.width).toBe(777);
+        const snapshot = receiver.getFontJsonSnapshot();
+        const glyphA = snapshot.glyphs.find((g) => g.name === 'A');
+        expect(glyphA?.id).toBe('glyph-new');
+        expect(glyphA?.layers?.[0]?.width).toBe(777);
+
+        source.destroy();
+        receiver.destroy();
+    });
+
+    test('Item 4: Drawing.fingerprint and computeDrawingFingerprintFromJson normalize open-path Move to Line identically', () => {
+        const moveDrawing = {
+            id: 'layer-1',
+            width: 500,
+            master: { type: 'DefaultForMaster', master: 'master-regular' },
+            shapes: [
+                {
+                    closed: false,
+                    nodes: [
+                        { x: 0, y: 0, nodetype: 'Move' },
+                        { x: 100, y: 100, nodetype: 'Line' }
+                    ]
+                }
+            ],
+            anchors: [{ name: 'top', x: 50, y: 200 }]
+        };
+        const lineDrawing = {
+            ...moveDrawing,
+            shapes: [
+                {
+                    closed: false,
+                    nodes: [
+                        { x: 0, y: 0, nodetype: 'Line' },
+                        { x: 100, y: 100, nodetype: 'Line' }
+                    ]
+                }
+            ]
+        };
+
+        const fpMove = computeDrawingFingerprintFromJson(moveDrawing);
+        const fpLine = computeDrawingFingerprintFromJson(lineDrawing);
+        expect(fpMove).toBe(fpLine);
+        expect(fpMove).toBe(
+            'components[];paths[P:0:2:Line,Line];anchors[A:top]'
+        );
+
+        const font = Font.fromData(
+            makeMinimalFont({
+                glyphs: [
+                    {
+                        name: 'A',
+                        id: 'glyph-A',
+                        category: 'Base',
+                        codepoints: [65],
+                        layers: [moveDrawing]
+                    }
+                ]
+            })
+        );
+        expect(font.findGlyph('A').drawings[0].fingerprint).toBe(fpMove);
+    });
+
+    test('Item 5: single-glyph commit stamps GLYPH_SYNC_REVISION_KEY once without double-allocating revision clock', () => {
+        const engine = new PatchSyncEngine('win-m9-rev');
+        engine.initFromJson(makeMinimalFont());
+
+        const emittedRevisions = [];
+        engine.onLocalUpdate((_update, envelope, _entries, documentId) => {
+            if (documentId.startsWith('glyph:') && envelope?.glyphRevision) {
+                emittedRevisions.push(envelope.glyphRevision);
+            }
+        });
+
+        const clockBefore = engine._glyphRevisionClock;
+        engine.beginTransaction('Widen A', null, {
+            compileChangeSource: 'model-edit',
+            compileEditType: 'sidebearing'
+        });
+        engine.recordChange(
+            ['glyphs', 'A', 'layers', 'layer-1'],
+            'width',
+            600,
+            640
+        );
+        engine.endTransaction();
+
+        expect(engine._glyphRevisionClock).toBe(clockBefore + 1);
+        expect(emittedRevisions).toHaveLength(1);
+        expect(emittedRevisions[0]).toBe(`win-m9-rev:${clockBefore + 1}`);
+
+        // Verify the revision stored in the glyph doc matches the emitted envelope revision
+        const glyphDoc = engine._glyphDocs.get('glyph-A');
+        expect(
+            glyphDoc.getMap(GLYPH_SYNC_MAP_KEY).get(GLYPH_SYNC_REVISION_KEY)
+        ).toBe(emittedRevisions[0]);
+
+        // Undo still allocates and stamps a fresh revision token lazily
+        engine.undo('A', 'layer-1');
+        expect(engine._glyphRevisionClock).toBe(clockBefore + 2);
+        expect(emittedRevisions).toHaveLength(2);
+        expect(emittedRevisions[1]).toBe(`win-m9-rev:${clockBefore + 2}`);
+
+        engine.destroy();
+    });
+});

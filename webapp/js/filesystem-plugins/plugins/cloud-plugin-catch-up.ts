@@ -649,44 +649,45 @@ export const cloudPluginCatchUpMethods = {
             this._glyphCatchUpAttempts.set(target.documentId, attempts);
             if (attempts < 8) {
                 retryIds.push(glyphId);
-            } else if (materializeError) {
-                // Eight catch-ups never reached the room's tail, so the
-                // glyph is not known to be broken: the failure shows,
-                // and its next revision stamp fetches it again.
-                this._glyphCatchUpAttempts.delete(target.documentId);
-                cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
-                    this,
-                    materializeError
-                );
-            } else if (!target.expectedRevision) {
-                // No revision names a write, so nothing is known to be
-                // missing. Either the glyph’s first rows have not
-                // reached the room yet (its writer may be reconnecting),
-                // or its document is here whole but font-core (glyph
-                // order, catalog) has not caught up to show it. A
-                // revision stamp or the font-core update that follows
-                // starts the catch-up or the projection again.
-                this._glyphCatchUpAttempts.delete(target.documentId);
-                recordCollabTrace(
-                    'catch-up-waits-for-rows',
-                    [bridge.glyphNameForId?.(glyphId)].filter(Boolean),
-                    {
-                        document: target.documentId,
-                        attempts,
-                        resident,
-                        modeled
-                    }
-                );
             } else {
-                // Never mark it fetched without the write: the
-                // glyph stays outstanding and the failure shows.
                 this._glyphCatchUpAttempts.delete(target.documentId);
-                cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
-                    this,
-                    new Error(
-                        `Glyph ${bridge.glyphNameForId?.(glyphId) ?? glyphId} did not reach revision ${String(target.expectedRevision)} after ${attempts} catch-ups`
-                    )
-                );
+                this._glyphCatchUpForceBody.delete(glyphId);
+                if (materializeError) {
+                    // Eight catch-ups never reached the room's tail, so the
+                    // glyph is not known to be broken: the failure shows,
+                    // and its next revision stamp fetches it again.
+                    cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
+                        this,
+                        materializeError
+                    );
+                } else if (!target.expectedRevision) {
+                    // No revision names a write, so nothing is known to be
+                    // missing. Either the glyph’s first rows have not
+                    // reached the room yet (its writer may be reconnecting),
+                    // or its document is here whole but font-core (glyph
+                    // order, catalog) has not caught up to show it. A
+                    // revision stamp or the font-core update that follows
+                    // starts the catch-up or the projection again.
+                    recordCollabTrace(
+                        'catch-up-waits-for-rows',
+                        [bridge.glyphNameForId?.(glyphId)].filter(Boolean),
+                        {
+                            document: target.documentId,
+                            attempts,
+                            resident,
+                            modeled
+                        }
+                    );
+                } else {
+                    // Never mark it fetched without the write: the
+                    // glyph stays outstanding and the failure shows.
+                    cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
+                        this,
+                        new Error(
+                            `Glyph ${bridge.glyphNameForId?.(glyphId) ?? glyphId} did not reach revision ${String(target.expectedRevision)} after ${attempts} catch-ups`
+                        )
+                    );
+                }
             }
         }
     },
