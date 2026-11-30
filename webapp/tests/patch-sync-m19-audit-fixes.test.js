@@ -21,6 +21,7 @@ import * as Y from 'yjs';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
 import { Font } from '../js/babelfont-model';
 import { LiveDragEditFunnel } from '../js/live-drag-edit-funnel';
+import { createLogEntry, resolveHistoryTargetItem } from '../js/change-log';
 
 function makeFontJson(overrides = {}) {
     return {
@@ -337,5 +338,75 @@ describe('Mega-Round 19 sync, font-model & live-drag fixes (#1135)', () => {
         } finally {
             window.fontManager = previousFontManager;
         }
+    });
+
+    test('#1156: glyph-scoped canvas edit discards undone redo branch on all stations of that glyph', () => {
+        const entries = [
+            createLogEntry({
+                timestamp: 1,
+                windowId: 'w1',
+                historyItemId: 'item-1',
+                historyAction: 'change',
+                transactionLabel: 'Delete point',
+                op: 'set',
+                undoScope: 'layer',
+                undoSurfaceAffinity: 'canvas',
+                originatingGlyphName: 'p',
+                originatingLayerId: 'M2',
+                path: 'glyphs.p:layers.M2:shapes.2.nodes',
+                oldValue: [{ x: 0, y: 0 }],
+                newValue: []
+            }),
+            createLogEntry({
+                timestamp: 2,
+                windowId: 'w1',
+                historyItemId: 'item-undo-1',
+                targetHistoryItemId: 'item-1',
+                historyAction: 'undo',
+                transactionLabel: 'Undo',
+                op: 'set',
+                undoScope: 'layer',
+                path: 'glyphs.p:',
+                oldValue: undefined,
+                newValue: 'undo'
+            })
+        ];
+
+        // Before the glyph-scoped edit, item-1 is redoable on p/M2.
+        expect(
+            resolveHistoryTargetItem(entries, {
+                glyphName: 'p',
+                layerId: 'M2',
+                historyAction: 'redo',
+                surface: 'canvas'
+            })?.id
+        ).toBe('item-1');
+
+        // Same author makes a glyph-scoped canvas edit (e.g. glyph-property exported=false).
+        entries.push(
+            createLogEntry({
+                timestamp: 3,
+                windowId: 'w1',
+                historyItemId: 'item-2',
+                historyAction: 'change',
+                transactionLabel: 'Set glyph property',
+                op: 'set',
+                undoScope: 'glyph',
+                undoSurfaceAffinity: 'canvas',
+                path: 'glyphs.p:exported',
+                oldValue: true,
+                newValue: false
+            })
+        );
+
+        // The newer glyph-scoped edit belongs to every station of p, so p/M2 redo is discarded.
+        expect(
+            resolveHistoryTargetItem(entries, {
+                glyphName: 'p',
+                layerId: 'M2',
+                historyAction: 'redo',
+                surface: 'canvas'
+            })
+        ).toBeNull();
     });
 });

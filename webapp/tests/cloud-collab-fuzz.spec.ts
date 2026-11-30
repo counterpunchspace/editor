@@ -165,6 +165,12 @@ type HistoryItem = {
      * toggle can write kerning groups): undo reaches it from any glyph.
      */
     fontWide?: boolean;
+    /**
+     * Glyph-scoped (`undoScope === 'glyph'`) canvas edit (e.g. `glyph-property`
+     * on `exported`/`category`/`production_name`): matches every station/drawing
+     * of `historyGlyph` in `historyItemMatchesCanvasSurface` (`change-log.ts`).
+     */
+    glyphWide?: boolean;
     master: FuzzStationId;
     description: string;
     changed: string[];
@@ -2542,7 +2548,8 @@ test.describe('cloud collaboration fuzz', () => {
                 station: FuzzStationId
             ) =>
                 (item.historyGlyph === glyph &&
-                    (item.master === station ||
+                    (item.glyphWide === true ||
+                        item.master === station ||
                         item.changed.includes(`${glyph}/${station}`))) ||
                 item.historyGlyph === null ||
                 item.fontWide === true;
@@ -2571,7 +2578,11 @@ test.describe('cloud collaboration fuzz', () => {
                 page: Page,
                 edit: FuzzEdit,
                 observeGlyph: boolean
-            ): Promise<{ historyGlyph: string | null; fontWide: boolean }> =>
+            ): Promise<{
+                historyGlyph: string | null;
+                fontWide: boolean;
+                glyphWide: boolean;
+            }> =>
                 page.evaluate(
                     ({ glyph, shouldObserveGlyph }) => {
                         const log: any[] =
@@ -2590,7 +2601,11 @@ test.describe('cloud collaboration fuzz', () => {
                         const own = log.filter(isUserHistoryEntry);
                         const last = own.at(-1);
                         if (!last) {
-                            return { historyGlyph: null, fontWide: false };
+                            return {
+                                historyGlyph: null,
+                                fontWide: false,
+                                glyphWide: false
+                            };
                         }
                         const lastEntries = own.filter(
                             (entry) =>
@@ -2599,6 +2614,9 @@ test.describe('cloud collaboration fuzz', () => {
                         const hasNonGlyphPath = lastEntries.some(
                             (entry) =>
                                 !String(entry.path || '').startsWith('glyphs.')
+                        );
+                        const glyphWide = lastEntries.some(
+                            (entry) => entry.undoScope === 'glyph'
                         );
                         let historyGlyph: string | null = null;
                         if (shouldObserveGlyph) {
@@ -2609,7 +2627,11 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                             historyGlyph = !glyph || fontScoped ? null : glyph;
                         }
-                        return { historyGlyph, fontWide: hasNonGlyphPath };
+                        return {
+                            historyGlyph,
+                            fontWide: hasNonGlyphPath,
+                            glyphWide
+                        };
                     },
                     {
                         glyph: 'glyph' in edit ? edit.glyph : null,
@@ -3762,7 +3784,11 @@ test.describe('cloud collaboration fuzz', () => {
                               edit,
                               extended
                           )
-                        : { historyGlyph: null, fontWide: false };
+                        : {
+                              historyGlyph: null,
+                              fontWide: false,
+                              glyphWide: false
+                          };
                     const historyGlyph = extended
                         ? historyMeta.historyGlyph
                         : staticHistoryGlyph;
@@ -3770,6 +3796,8 @@ test.describe('cloud collaboration fuzz', () => {
                         group,
                         historyGlyph,
                         fontWide: historyGlyph !== null && historyMeta.fontWide,
+                        glyphWide:
+                            historyGlyph !== null && historyMeta.glyphWide,
                         master: edit.master,
                         description,
                         changed,
