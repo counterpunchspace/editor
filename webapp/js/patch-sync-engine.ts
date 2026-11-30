@@ -31,7 +31,9 @@ import {
     replaceYMapContents,
     YMAP_INFRASTRUCTURE_KEYS,
     DRAWING_FORMAT_SPECIFIC_KEY,
-    writeDrawingFormatSpecific
+    writeDrawingFormatSpecific,
+    buildDrawingDiffDelta,
+    mergeDrawingDeltaIntoYMap
 } from './change-bridge-ydoc';
 import {
     assertDrawingGeometryComplete,
@@ -1077,7 +1079,8 @@ function historyEntryChangesInterpolationStructure(
         return false;
     }
     const addsOrRemoves = entry.op === 'add' || entry.op === 'remove';
-    const { oldValue, newValue } = entry;
+    const oldValue = historyReplayValue(entry, 'undo');
+    const newValue = historyReplayValue(entry, 'redo');
     if (segments.length === 4) {
         if (addsOrRemoves || !isPlainRecord(oldValue)) {
             return true;
@@ -10268,6 +10271,12 @@ export class PatchSyncEngine {
             delta[key] = value;
             if (oldValue !== undefined) {
                 oldValues[key] = oldValue;
+            } else if (
+                !(RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
+                    key
+                )
+            ) {
+                oldValues[key] = null;
             }
         }
 
@@ -11755,9 +11764,11 @@ export class PatchSyncEngine {
                 pathSegments.length === 2 && entry.op === 'set';
             const isWholeGlyphChange =
                 !drawingId &&
-                (entry.undoScope !== 'layer' ||
+                (pathSegments.length >= 3 ||
+                    entry.undoScope !== 'layer' ||
                     isGlyphRootSet ||
-                    entry.op === 'remove');
+                    entry.op === 'remove' ||
+                    !hasExplicitDrawingTargets);
             const isWholeDrawingChange =
                 drawingId !== null &&
                 pathSegments.length === 4 &&
@@ -16197,32 +16208,13 @@ export class PatchSyncEngine {
             string,
             unknown
         >;
-        const delta: Record<string, unknown> = { id: drawingId };
-        let hasChanges = false;
-        const isSkippedKey = (key: string) =>
-            (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
-            YMAP_INFRASTRUCTURE_KEYS.has(key);
-        for (const [key, value] of Object.entries(drawingJson)) {
-            if (isSkippedKey(key)) {
-                continue;
-            }
-            if (JSON.stringify(value) === JSON.stringify(yDrawingJson?.[key])) {
-                continue;
-            }
-            delta[key] = cloneHistoryValue(value);
-            hasChanges = true;
-        }
-        for (const key of Object.keys(yDrawingJson || {})) {
-            if (key === 'id' || isSkippedKey(key) || key in drawingJson) {
-                continue;
-            }
-            if (key === 'shapes' || key === 'anchors' || key === 'guides') {
-                continue;
-            }
-            delta[key] = null;
-            hasChanges = true;
-        }
-        if (!hasChanges) {
+        const delta = buildDrawingDiffDelta(
+            drawingJson,
+            yDrawingJson,
+            drawingId,
+            cloneHistoryValue
+        );
+        if (!delta) {
             return false;
         }
         // The JSON can differ from the stored drawing in form only; then the
@@ -16464,9 +16456,7 @@ export class PatchSyncEngine {
             );
             return true;
         }
-        const paths = item.entries
-            .map((entry) => String(entry.path || ''))
-            .filter(Boolean);
+        const paths = item.entries.flatMap(conflictTouchPathsForEntry);
         if (
             this._collaboratorTouches.some(
                 (touch) =>
@@ -16547,8 +16537,7 @@ export class PatchSyncEngine {
                         )
                     )
             )
-            .map((entry) => String(entry.path || ''))
-            .filter(Boolean);
+            .flatMap(conflictTouchPathsForEntry);
         if (!paths.length) {
             return false;
         }
@@ -17890,57 +17879,12 @@ export class PatchSyncEngine {
         }
         const drawingMap = existingDrawingMap;
 
-        for (const runtimeKey of RESTING_DRAWING_RUNTIME_KEYS) {
-            drawingMap.delete(runtimeKey);
-        }
-
-        // Apply each delta key to the Y.Map.
-        for (const [key, value] of Object.entries(workingRecord)) {
-            if (value === null || value === undefined) {
-                if (YMAP_INFRASTRUCTURE_KEYS.has(key)) {
-                    continue;
-                }
-                if (key === 'shapes') {
-                    writeDrawingGeometry(drawingMap, [], toYType);
-                    continue;
-                }
-                if (key === 'anchors' || key === 'guides') {
-                    // The keyed maps are created with the drawing and never
-                    // deleted: a map created again by a later first entry
-                    // races a collaborator's, and every entry in the map
-                    // that loses disappears. Only the entries go.
-                    applyIndexedMapArrayToYMap(drawingMap, key, []);
-                    continue;
-                }
-                if (key === DRAWING_FORMAT_SPECIFIC_KEY) {
-                    // Emptied, never deleted: the map is created with the
-                    // drawing so collaborators share it.
-                    writeDrawingFormatSpecific(drawingMap, null);
-                    continue;
-                }
-                drawingMap.delete(key);
-            } else {
-                // Anchors/guides are stored as indexed maps. Shapes use
-                // atomic topology plus packed node positions.
-                if (
-                    (key === 'anchors' || key === 'guides') &&
-                    Array.isArray(value)
-                ) {
-                    applyIndexedMapArrayToYMap(drawingMap, key, value);
-                    continue;
-                }
-                if (key === 'shapes' && Array.isArray(value)) {
-                    writeDrawingGeometry(drawingMap, value, toYType);
-                    continue;
-                }
-                if (key === DRAWING_FORMAT_SPECIFIC_KEY) {
-                    writeDrawingFormatSpecific(drawingMap, value);
-                    continue;
-                }
-
-                this._replaceYMapEntry(drawingMap, key, value);
-            }
-        }
+        mergeDrawingDeltaIntoYMap(
+            drawingMap,
+            workingRecord,
+            (targetMap, key, value) =>
+                this._replaceYMapEntry(targetMap, key, value)
+        );
     }
 
     private _targetFromHistoryItem(

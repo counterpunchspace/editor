@@ -549,12 +549,28 @@ export function applyDrawingDelta(
         sanitizedDrawingData
     ) as Record<string, unknown>;
 
+    mergeDrawingDeltaIntoYMap(drawingMap, normalizedDrawingData);
+}
+
+/**
+ * Shared Y.Map merge loop for applying a validated drawing delta in place.
+ * Preserves runtime/infrastructure/identity guards and never deletes keyed
+ * child maps (`anchors`, `guides`, `format_specific`).
+ */
+export function mergeDrawingDeltaIntoYMap(
+    drawingMap: Y.Map<unknown>,
+    deltaRecord: Record<string, unknown>,
+    writeGenericEntry?: (
+        targetMap: Y.Map<unknown>,
+        key: string,
+        value: unknown
+    ) => void
+): void {
     for (const runtimeKey of RESTING_DRAWING_RUNTIME_KEYS) {
         drawingMap.delete(runtimeKey);
     }
 
-    // Deep-merge each key
-    for (const [key, value] of Object.entries(normalizedDrawingData)) {
+    for (const [key, value] of Object.entries(deltaRecord)) {
         if (value === null || value === undefined) {
             if (
                 (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
@@ -574,6 +590,8 @@ export function applyDrawingDelta(
                 continue;
             }
             if (key === DRAWING_FORMAT_SPECIFIC_KEY) {
+                // Emptied, never deleted: the map is created with the drawing
+                // so collaborators share it.
                 writeDrawingFormatSpecific(drawingMap, null);
                 continue;
             }
@@ -587,6 +605,8 @@ export function applyDrawingDelta(
             Array.isArray(value)
         ) {
             applyIndexedMapArray(drawingMap, key, value);
+        } else if (writeGenericEntry) {
+            writeGenericEntry(drawingMap, key, value);
         } else {
             const existing = drawingMap.get(key);
             if (isYMap(existing) && isPlainObject(value)) {
@@ -603,6 +623,66 @@ export function applyDrawingDelta(
             }
         }
     }
+}
+
+/**
+ * Diff a model drawing JSON against a Y.Doc-derived base snapshot to produce
+ * a minimal delta for `applyDrawingDelta` / `_applyDrawingDelta`, or `null`
+ * when nothing changed.
+ *
+ * Skips runtime, infrastructure, and identity keys on deletion. For absent
+ * `shapes`/`anchors`/`guides`, skips when the base is already `[]` (since
+ * `fromYDrawing` materializes empty arrays while Babelfont JSON omits them)
+ * and emits `[]` when the base is non-empty.
+ */
+export function buildDrawingDiffDelta(
+    drawingJson: Record<string, unknown>,
+    baseDrawingJson: Record<string, unknown> | null | undefined,
+    drawingId: string,
+    cloneValue: <T>(value: T) => T
+): Record<string, unknown> | null {
+    const delta: Record<string, unknown> = { id: drawingId };
+    let hasChanges = false;
+    const isSkippedKey = (key: string) =>
+        (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
+        YMAP_INFRASTRUCTURE_KEYS.has(key);
+
+    for (const [key, value] of Object.entries(drawingJson)) {
+        if (isSkippedKey(key)) {
+            continue;
+        }
+        if (JSON.stringify(value) === JSON.stringify(baseDrawingJson?.[key])) {
+            continue;
+        }
+        delta[key] = cloneValue(value);
+        hasChanges = true;
+    }
+
+    for (const key of Object.keys(baseDrawingJson || {})) {
+        if (
+            key === 'id' ||
+            isSkippedKey(key) ||
+            (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
+                key
+            ) ||
+            key in drawingJson
+        ) {
+            continue;
+        }
+        if (key === 'shapes' || key === 'anchors' || key === 'guides') {
+            const baseVal = baseDrawingJson?.[key];
+            if (Array.isArray(baseVal) && baseVal.length === 0) {
+                continue;
+            }
+            delta[key] = [];
+            hasChanges = true;
+            continue;
+        }
+        delta[key] = null;
+        hasChanges = true;
+    }
+
+    return hasChanges ? delta : null;
 }
 
 /**
@@ -3255,7 +3335,6 @@ export function setYPath(
         return;
     }
 
-    const yValue = toYType(value);
     if (current instanceof Y.Map) {
         const existing = current.get(lastSegStr);
         if (isYArray(existing) && Array.isArray(value)) {
@@ -3270,7 +3349,7 @@ export function setYPath(
             // An equal leaf is not written again (see applyDrawingDelta).
             return;
         }
-        current.set(lastSegStr, yValue);
+        current.set(lastSegStr, toYType(value));
     } else if (current instanceof Y.Array) {
         const idx = pathSegmentIndex(lastSeg);
         if (!Number.isInteger(idx) || idx < 0 || idx > current.length) {
@@ -3279,7 +3358,7 @@ export function setYPath(
             );
         }
         if (options?.insert || idx === current.length) {
-            current.insert(idx, [yValue]);
+            current.insert(idx, [toYType(value)]);
         } else {
             const existing = current.get(idx);
             if (isYArray(existing) && Array.isArray(value)) {
@@ -3291,7 +3370,7 @@ export function setYPath(
                 return;
             }
             current.delete(idx, 1);
-            current.insert(idx, [yValue]);
+            current.insert(idx, [toYType(value)]);
         }
     } else {
         throw new TypeError(

@@ -2372,6 +2372,11 @@ export class WindowSync {
                 }
                 kept.length = 0;
                 this._refusedWhileReadOnly.delete(documentId);
+                if (documentId.startsWith('glyph:')) {
+                    queueMicrotask(() => {
+                        this._requestHydrationForHeldGlyph(documentId);
+                    });
+                }
                 return;
             }
             if (unsentRowIsIntegrated(doc, update)) {

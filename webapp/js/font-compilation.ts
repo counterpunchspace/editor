@@ -849,6 +849,18 @@ export class FontCompilation {
         }
     }
 
+    private async ensureInitialized(
+        errorMessage = 'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
+    ): Promise<void> {
+        if (this.isInitialized) {
+            return;
+        }
+        const initialized = await this.initialize();
+        if (!initialized) {
+            throw new Error(errorMessage);
+        }
+    }
+
     async seedWorkerYDocFromState(
         state: Uint8Array | ArrayBufferLike | null | undefined
     ): Promise<void> {
@@ -857,14 +869,7 @@ export class FontCompilation {
             throw new Error('Cannot seed worker Yjs document without state');
         }
 
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error(
-                    'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                );
-            }
-        }
+        await this.ensureInitialized();
 
         this.workerCacheDocumentReady = false;
         // Updates the bridge sends from now on queue behind this seed.
@@ -894,14 +899,7 @@ export class FontCompilation {
             throw new Error('Cannot seed worker document set without shards');
         }
 
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error(
-                    'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                );
-            }
-        }
+        await this.ensureInitialized();
 
         this.workerCacheDocumentReady = false;
 
@@ -962,14 +960,7 @@ export class FontCompilation {
         }
         const shards = documents;
 
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error(
-                    'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                );
-            }
-        }
+        await this.ensureInitialized();
 
         this.workerCacheDocumentReady = false;
         const preserveLocalFont =
@@ -1001,12 +992,9 @@ export class FontCompilation {
         if (!glyphNames.length) {
             return [];
         }
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error('Font compilation worker is not initialized');
-            }
-        }
+        await this.ensureInitialized(
+            'Font compilation worker is not initialized'
+        );
         const result = await this.sendMessage({
             type: 'getGlyphsJsonBatch',
             glyphNames
@@ -1929,12 +1917,9 @@ export class FontCompilation {
     async requestFilteredBooleanFingerprints(
         glyphName: string
     ): Promise<Record<string, string>> {
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error('Font compilation worker is not initialized');
-            }
-        }
+        await this.ensureInitialized(
+            'Font compilation worker is not initialized'
+        );
         const result = await this.sendMessage({
             type: 'filteredBooleanFingerprints',
             glyphName
@@ -1970,12 +1955,9 @@ export class FontCompilation {
             }>
         >
     > {
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error('Font compilation worker is not initialized');
-            }
-        }
+        await this.ensureInitialized(
+            'Font compilation worker is not initialized'
+        );
         const result = await this.sendMessage({
             type: 'booleanOpPaths',
             op,
@@ -2025,74 +2007,52 @@ export class FontCompilation {
             'fontCompilation.compileFromJson'
         );
 
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
+        try {
+            try {
+                await this.ensureInitialized();
+            } catch (error) {
                 timelineMark('fontCompilation.compileFromJson.notInitialized');
-                timelineSpanEnd(compileSpanId);
-                throw new Error(
-                    'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
+                throw error;
+            }
+
+            // Resolve compilation options
+            const resolveOptionsSpanId = timelineSpanStart(
+                'fontCompilation.compileFromJson.resolveOptions'
+            );
+            let options: CompilationOptions;
+            try {
+                options = resolveCompilationOptions(target);
+            } finally {
+                timelineSpanEnd(resolveOptionsSpanId);
+            }
+
+            // Add subset glyphs if provided
+            const subsetOptionsSpanId = timelineSpanStart(
+                'fontCompilation.compileFromJson.applySubsetOptions'
+            );
+            if (subsetGlyphs && subsetGlyphs.length > 0) {
+                options.subset_glyphs = subsetGlyphs;
+                console.log(
+                    '[FontCompilation]',
+                    `Subsetting to ${subsetGlyphs.length} glyphs:`,
+                    subsetGlyphs
+                );
+            } else {
+                console.log(
+                    '[FontCompilation]',
+                    'No subset_glyphs specified, compiling full font'
                 );
             }
-        }
+            timelineSpanEnd(subsetOptionsSpanId);
 
-        // Resolve compilation options
-        const resolveOptionsSpanId = timelineSpanStart(
-            'fontCompilation.compileFromJson.resolveOptions'
-        );
-        let options: CompilationOptions;
-        try {
-            options = resolveCompilationOptions(target);
-        } finally {
-            timelineSpanEnd(resolveOptionsSpanId);
-        }
-
-        // Add subset glyphs if provided
-        const subsetOptionsSpanId = timelineSpanStart(
-            'fontCompilation.compileFromJson.applySubsetOptions'
-        );
-        if (subsetGlyphs && subsetGlyphs.length > 0) {
-            options.subset_glyphs = subsetGlyphs;
             console.log(
                 '[FontCompilation]',
-                `Subsetting to ${subsetGlyphs.length} glyphs:`,
-                subsetGlyphs
+                `🔨 Compiling ${filename} from .babelfont JSON (target: ${typeof target === 'string' ? target : 'custom'})...`
             );
-        } else {
             console.log(
                 '[FontCompilation]',
-                'No subset_glyphs specified, compiling full font'
+                `📊 JSON size: ${babelfontJson.length} bytes`
             );
-        }
-        timelineSpanEnd(subsetOptionsSpanId);
-
-        console.log(
-            '[FontCompilation]',
-            `🔨 Compiling ${filename} from .babelfont JSON (target: ${typeof target === 'string' ? target : 'custom'})...`
-        );
-        console.log(
-            '[FontCompilation]',
-            `📊 JSON size: ${babelfontJson.length} bytes`
-        );
-
-        const id = this.compilationId++;
-
-        return new Promise((resolve, reject) => {
-            const wrappedResolve = (value: any) => {
-                timelineSpanEnd(compileSpanId);
-                resolve(value);
-            };
-            const wrappedReject = (reason?: any) => {
-                timelineMark('fontCompilation.compileFromJson.failed');
-                timelineSpanEnd(compileSpanId);
-                reject(reason);
-            };
-
-            this.pendingCompilations.set(id, {
-                resolve: wrappedResolve,
-                reject: wrappedReject,
-                filename
-            });
 
             // Validate JSON before sending to worker
             try {
@@ -2116,9 +2076,8 @@ export class FontCompilation {
                         babelfontJson.substring(pos - 100, pos + 100)
                     );
                 }
-                this.pendingCompilations.delete(id);
-                wrappedReject(error);
-                return;
+                timelineMark('fontCompilation.compileFromJson.failed');
+                throw error;
             }
 
             // Send JSON string directly to worker only for paths that still
@@ -2127,23 +2086,24 @@ export class FontCompilation {
             // cached Yjs-backed worker state instead.
             timelineMark('fontCompilation.compileFromJson.posted');
             try {
-                const postMessageSpanId = timelineSpanStart(
-                    'fontCompilation.compileFromJson.postMessage'
-                );
-                this.worker!.postMessage({
+                const result = await this.sendMessage({
                     type: 'compile',
-                    id,
                     babelfontJson,
                     filename,
-                    options,
-                    featureOverlay: this.compileFeatureOverlay
+                    options
                 });
-                timelineSpanEnd(postMessageSpanId);
+                return {
+                    result: result.result,
+                    filename: result.filename || filename,
+                    time_taken: result.time_taken || 0
+                };
             } catch (error) {
-                this.pendingCompilations.delete(id);
-                wrappedReject(error);
+                timelineMark('fontCompilation.compileFromJson.failed');
+                throw error;
             }
-        });
+        } finally {
+            timelineSpanEnd(compileSpanId);
+        }
     }
 
     async compileCached(
@@ -2156,16 +2116,11 @@ export class FontCompilation {
         );
 
         try {
-            if (!this.isInitialized) {
-                const initialized = await this.initialize();
-                if (!initialized) {
-                    timelineMark(
-                        'fontCompilation.compileCached.notInitialized'
-                    );
-                    throw new Error(
-                        'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                    );
-                }
+            try {
+                await this.ensureInitialized();
+            } catch (error) {
+                timelineMark('fontCompilation.compileCached.notInitialized');
+                throw error;
             }
 
             await this.awaitWorkerDocumentReadyForCompile();
@@ -2207,14 +2162,7 @@ export class FontCompilation {
         filename: string;
         time_taken: number;
     }> {
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error(
-                    'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                );
-            }
-        }
+        await this.ensureInitialized();
 
         if (!workerState) {
             throw new Error(
@@ -2260,14 +2208,7 @@ export class FontCompilation {
             throw new Error('fontHash is required.');
         }
 
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error(
-                    'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                );
-            }
-        }
+        await this.ensureInitialized();
 
         const result = await this.sendMessage({
             type: 'getDebugCachedFont',
@@ -2293,14 +2234,7 @@ export class FontCompilation {
             throw new Error('Binary-font inspection requires a paths array.');
         }
 
-        if (!this.isInitialized) {
-            const initialized = await this.initialize();
-            if (!initialized) {
-                throw new Error(
-                    'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                );
-            }
-        }
+        await this.ensureInitialized();
 
         const result = await this.sendMessage({
             type: 'inspectDebugCachedFont',
@@ -2436,16 +2370,13 @@ export class FontCompilation {
             'fontCompilation.compileEditingFromJsonCached'
         );
         try {
-            if (!this.isInitialized) {
-                const initialized = await this.initialize();
-                if (!initialized) {
-                    timelineMark(
-                        'fontCompilation.compileEditingFromJsonCached.notInitialized'
-                    );
-                    throw new Error(
-                        'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                    );
-                }
+            try {
+                await this.ensureInitialized();
+            } catch (error) {
+                timelineMark(
+                    'fontCompilation.compileEditingFromJsonCached.notInitialized'
+                );
+                throw error;
             }
 
             const options: CompilationOptions = {
@@ -2542,14 +2473,7 @@ export class FontCompilation {
         );
 
         try {
-            if (!this.isInitialized) {
-                const initialized = await this.initialize();
-                if (!initialized) {
-                    throw new Error(
-                        'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
-                    );
-                }
-            }
+            await this.ensureInitialized();
 
             await this.awaitWorkerDocumentReadyForCompile();
 

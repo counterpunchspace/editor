@@ -698,7 +698,7 @@ export class CloudLiveSession {
                     outbox.retryTimer = null;
                 }
             }
-            for (const adapter of this._adapters.values()) {
+            for (const adapter of this._allAdapters()) {
                 adapter.keepUnsentEditsWhileReadOnly?.();
             }
             // Packets still being written finish their WAL rows first.
@@ -735,9 +735,18 @@ export class CloudLiveSession {
         return this._writeAccessLostHandling;
     }
 
+    private _allAdapters(): CloudAdapter[] {
+        return [
+            ...new Set([
+                ...this._adapters.values(),
+                ...this._connectingAdapters.values()
+            ])
+        ];
+    }
+
     markAccessRevoked(detail = 'Access revoked'): void {
         this._accessRevoked = true;
-        for (const adapter of this._adapters.values()) {
+        for (const adapter of this._allAdapters()) {
             adapter.markAccessRevoked?.(detail);
         }
     }
@@ -748,7 +757,7 @@ export class CloudLiveSession {
             return;
         }
         this._signedOut = false;
-        for (const adapter of this._adapters.values()) {
+        for (const adapter of this._allAdapters()) {
             adapter.resumeAfterSignIn?.();
         }
         for (const documentId of this._desiredDocumentIds) {
@@ -1868,7 +1877,7 @@ export class CloudLiveSession {
             console.warn('CloudLiveSession: credential refresh failed:', error);
             if (isSignedOutCloudCredentialError(error)) {
                 this._signedOut = true;
-                for (const adapter of this._adapters.values()) {
+                for (const adapter of this._allAdapters()) {
                     adapter.markSignedOut?.();
                 }
                 throw error;
@@ -2551,15 +2560,26 @@ export class CloudLiveSession {
             }
             if (
                 !this._disconnected &&
+                !this._accessRevoked &&
                 this._desiredDocumentIds.has(documentId)
             ) {
+                if (this._signedOut) {
+                    adapter.markSignedOut?.();
+                }
+                if (this._writeAccessLost) {
+                    adapter.keepUnsentEditsWhileReadOnly?.();
+                }
                 this._adapters.set(documentId, adapter);
                 this._connectAttempts.delete(documentId);
                 this._emitPendingSyncCount();
                 this._emitTransferActivity();
             } else {
                 adapter.disconnect();
-                if (!this._disconnected && documentId.startsWith('glyph:')) {
+                if (
+                    !this._disconnected &&
+                    !this._accessRevoked &&
+                    documentId.startsWith('glyph:')
+                ) {
                     handOffToHttp = true;
                 }
             }

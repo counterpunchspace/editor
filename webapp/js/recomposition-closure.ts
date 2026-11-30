@@ -822,6 +822,7 @@ export function computeDrawingRecompositionClosure(options: {
             )) {
                 if (!sourceGlyphNames.has(depGlyphName)) {
                     automaticCandidates.add(depGlyphName);
+                    invalidateGlyphNames.add(depGlyphName);
                 }
             }
         }

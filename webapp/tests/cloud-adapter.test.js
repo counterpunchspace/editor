@@ -913,7 +913,6 @@ describe('CloudAdapter outbound updates', () => {
             onLocalUpdate: jest.fn(),
             offLocalUpdate: jest.fn()
         };
-        adapter._encodeLocalStateVector = jest.fn(() => new Uint8Array([1]));
         adapter._applyServerState = jest.fn().mockReturnValue(true);
         const finishSpy = jest.spyOn(adapter, '_finishInitialSyncAfterPages');
 

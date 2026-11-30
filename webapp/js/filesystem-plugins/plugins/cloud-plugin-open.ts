@@ -71,6 +71,7 @@ export const cloudPluginOpenMethods = {
             window.removeEventListener('online', onOnline);
             if (this._openRetryCancel === cleanup) {
                 this._openRetryCancel = null;
+                this._openRetryAssetId = null;
             }
         };
         const schedule = (): void => {
@@ -115,6 +116,7 @@ export const cloudPluginOpenMethods = {
             }
         };
         this._openRetryCancel = cleanup;
+        this._openRetryAssetId = assetId;
         window.addEventListener('online', onOnline);
         schedule();
     },
@@ -141,12 +143,13 @@ export const cloudPluginOpenMethods = {
     _cancelOpenRetry(): void {
         this._openRetryCancel?.();
         this._openRetryCancel = null;
+        this._openRetryAssetId = null;
     },
     async openAsset(assetId: string): Promise<void> {
         if (this._pendingOpenAsset?.assetId === assetId) {
             return this._pendingOpenAsset.promise;
         }
-        if (!this._openRetryInFlight) {
+        if (!this._openRetryInFlight || this._openRetryAssetId !== assetId) {
             this._cancelOpenRetry();
         }
 
@@ -547,6 +550,10 @@ export const cloudPluginOpenMethods = {
                         );
                         const liveTokenResponse =
                             await this._fetchRoomToken(assetId);
+                        if (this._activeAssetId !== assetId) {
+                            resolve();
+                            return;
+                        }
                         await this._attachLiveSession({
                             assetId,
                             token: liveTokenResponse.token,

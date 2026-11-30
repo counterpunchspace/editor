@@ -42,6 +42,7 @@ export function reconnectAfterTimeout(
 ): void {
     console.warn(`CloudAdapter: ${options.detail}`);
     adapter._lastReconnectReason = options.reason;
+    adapter._stopLiveness();
     if (options.clearAuth) {
         adapter._clearAuthenticationTimeout();
     }

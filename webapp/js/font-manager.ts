@@ -8102,19 +8102,26 @@ class FontManager {
                     );
                 }
                 const mergedUpdates = Array.from(mergedByKey.values());
+                const existingKerningUpdates =
+                    this.pendingFusedPreviewOverlay?.kerningUpdates;
+                const existingNonGlyphChangeHints =
+                    this.pendingFusedPreviewOverlay?.nonGlyphChangeHints ?? [];
                 this.pendingFusedPreviewOverlay = {
                     layerUpdates: mergedUpdates,
                     changedGlyphs: Array.from(
                         new Set(mergedUpdates.map((u) => u.glyphName))
                     ),
-                    nonGlyphChangeHints: [],
+                    nonGlyphChangeHints: [...existingNonGlyphChangeHints],
                     layerTargets: normalizeWorkerReplayTargets(
                         mergedUpdates.map((u) => ({
                             glyphName: u.glyphName,
                             layerId: u.layerId
                         }))
                     ),
-                    invalidateLayoutClosure: false
+                    invalidateLayoutClosure: false,
+                    ...(existingKerningUpdates?.length
+                        ? { kerningUpdates: existingKerningUpdates }
+                        : undefined)
                 };
             } else {
                 this.pendingFusedPreviewOverlay = null;

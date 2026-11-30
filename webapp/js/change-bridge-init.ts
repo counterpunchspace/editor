@@ -20,8 +20,11 @@ import {
     type CommittedChangeOrigin,
     type CommittedUiBatch
 } from './patch-sync-engine';
-import { fromYDrawing, YMAP_INFRASTRUCTURE_KEYS } from './change-bridge-ydoc';
-import { RESTING_DRAWING_RUNTIME_KEYS } from './resting-drawing-json';
+import {
+    buildDrawingDiffDelta,
+    fromYDrawing,
+    YMAP_INFRASTRUCTURE_KEYS
+} from './change-bridge-ydoc';
 import {
     decodePackedXY,
     DRAWING_NODE_POSITIONS_KEY,
@@ -773,41 +776,13 @@ function buildCascadeDrawingOperations(
             glyphName,
             drawingId
         );
-        const delta: Record<string, unknown> = { id: drawingId };
-        let hasChanges = false;
-        const isSkippedDrawingDiffKey = (key: string) =>
-            (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
-            YMAP_INFRASTRUCTURE_KEYS.has(key);
-
-        for (const [key, value] of Object.entries(drawingJson)) {
-            if (isSkippedDrawingDiffKey(key)) {
-                continue;
-            }
-            if (
-                JSON.stringify(value) ===
-                JSON.stringify(baseDrawingSnapshot?.[key])
-            ) {
-                continue;
-            }
-
-            delta[key] = cloneBridgeValue(value);
-            hasChanges = true;
-        }
-
-        for (const key of Object.keys(baseDrawingSnapshot || {})) {
-            if (
-                key === 'id' ||
-                isSkippedDrawingDiffKey(key) ||
-                key in (drawingJson as Record<string, unknown>)
-            ) {
-                continue;
-            }
-
-            delta[key] = null;
-            hasChanges = true;
-        }
-
-        if (!hasChanges) {
+        const delta = buildDrawingDiffDelta(
+            drawingJson as Record<string, unknown>,
+            baseDrawingSnapshot,
+            drawingId,
+            cloneBridgeValue
+        );
+        if (!delta) {
             continue;
         }
 

@@ -54,7 +54,8 @@ import fontManager from './font-manager';
         }
 
         if (isStartupBlocked) {
-            animationFrameId = requestAnimationFrame(checkLoop);
+            loopRunning = false;
+            animationFrameId = null;
             return;
         }
 
@@ -119,11 +120,7 @@ import fontManager from './font-manager';
      * ensuring only one compilation is in flight at a time.
      */
     async function triggerCompilation() {
-        if (isCompiling) {
-            return;
-        }
-
-        if (isStartupBlocked) {
+        if (!isEnabled || isCompiling || isStartupBlocked) {
             return;
         }
 
@@ -190,6 +187,9 @@ import fontManager from './font-manager';
      * Now just ensures the loop is running.
      */
     function checkAndSchedule() {
+        if (!isEnabled) {
+            return;
+        }
         if (!loopRunning) {
             startLoop();
         }

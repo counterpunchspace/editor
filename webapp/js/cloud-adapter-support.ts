@@ -1927,14 +1927,3 @@ export function allGlyphsChangedFlag(metadata: object): {
 // ── Binary ↔ base64 helpers ──────────────────────────────────────────────────
 
 export { u8ToBase64, base64ToU8 };
-
-export function getLiveUpdateChunkKey(
-    clientId: string | null | undefined,
-    seq: number | null | undefined
-): string | null {
-    if (!clientId || typeof seq !== 'number' || !Number.isFinite(seq)) {
-        return null;
-    }
-
-    return `${clientId}:${seq}`;
-}

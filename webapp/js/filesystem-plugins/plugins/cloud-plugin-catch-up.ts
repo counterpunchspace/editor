@@ -437,18 +437,13 @@ export const cloudPluginCatchUpMethods = {
                                 entry.documentId,
                                 false
                             );
-                            // Only a document this window holds can be
-                            // marked; an unloaded one has nothing to mark.
-                            if (
-                                bridge.hasResidentGlyphDocument?.(
-                                    entry.documentId
-                                ) === true
-                            ) {
-                                bridge.markDocumentBroken?.(
-                                    entry.documentId,
-                                    entry.error
-                                );
-                            }
+                            // Mark by document id in the engine's broken
+                            // scope too, so an unloaded glyph that failed
+                            // terminally stays refused if loaded later.
+                            bridge.markDocumentBroken?.(
+                                entry.documentId,
+                                entry.error
+                            );
                             cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
                                 this,
                                 entry.error

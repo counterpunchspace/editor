@@ -30,6 +30,7 @@ import {
     glyphIdFromDocumentId,
     type EncodedShard
 } from '../cloud-document-set';
+import { layoutDocumentKind } from '../cloud-room-layout';
 import {
     MAX_SHARD_BYTES,
     type ShardSizeGate,
@@ -213,8 +214,14 @@ export function committedChangeAffectsResidentClosure(
     if (documentId === FONT_DEPS_DOCUMENT_ID) {
         return true;
     }
-    if (documentId && documentId !== FONT_CORE_DOCUMENT_ID) {
-        return false;
+    if (documentId) {
+        const kind = layoutDocumentKind(documentId);
+        if (kind === 'features' || kind === 'catalog') {
+            return true;
+        }
+        if (documentId !== FONT_CORE_DOCUMENT_ID) {
+            return false;
+        }
     }
     return entries.some((entry) =>
         RESIDENT_CLOSURE_CORE_ROOTS.has(

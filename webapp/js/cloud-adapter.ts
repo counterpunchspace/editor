@@ -2351,6 +2351,8 @@ export class CloudAdapter implements FileSystemAdapter {
                     event.reason
                 );
                 if (terminalDetail) {
+                    this._reconnectForbidden = true;
+                    this._ws = null;
                     this._localUpdateUnsubscribe?.();
                     this._localUpdateUnsubscribe = null;
                     this._terminalCloseDetail = null;
@@ -2918,14 +2920,20 @@ export class CloudAdapter implements FileSystemAdapter {
                     }
                     // Only a durable ack names rows the room journaled.
                     this._noteOwnRowsAcked(msg);
-                    this._dropDurableTransactions([txId]);
-                    // Also clear seq-tracked waiters that match this tx.
+                    // Clear seq-tracked waiters that match this tx (which
+                    // also drops the durable WAL row); fall back to dropping
+                    // txId directly when no seq entry matched (CT-03/CT-19).
+                    let matchedSeq = false;
                     for (const [seq, ids] of [
                         ...this._outboundPendingTransactionIds
                     ]) {
                         if (ids.includes(txId)) {
+                            matchedSeq = true;
                             this._recordDurableAck(seq);
                         }
+                    }
+                    if (!matchedSeq) {
+                        this._dropDurableTransactions([txId]);
                     }
                     void this._maybeMarkInitialSyncConnected().catch(() => {});
                     break;
@@ -3109,14 +3117,6 @@ export class CloudAdapter implements FileSystemAdapter {
             this._websiteBaseUrl,
             this._assetId,
             this._documentId
-        );
-    }
-
-    private _encodeLocalStateVector(): Uint8Array {
-        return (
-            this._bridge?.encodeDocumentStateVector?.(this._documentId) ??
-            this._bridge?.encodeBridgeStateVector?.() ??
-            new Uint8Array(0)
         );
     }
 

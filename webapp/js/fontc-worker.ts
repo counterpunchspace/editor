@@ -108,6 +108,7 @@ function parseRustResultJson<T>(resultJson: unknown, operation: string): T {
 // Using standard console.log with facility prefix
 
 let initialized = false;
+let initializationPromise: Promise<string> | null = null;
 let cachedBabelfontJson: string | null = null; // Cache babelfont JSON for re-use
 let cachedBaseSubsetKey: string | null = null;
 let cachedClosureGlyphCount: number | null = null;
@@ -655,49 +656,62 @@ export function sanitizeDumpLayerTargets(
 }
 
 async function initializeWasm(traceContext?: TimelineTraceContext) {
-    const initSpanId = timelineSpanStart(
-        'font.worker.initializeWasm',
-        undefined,
-        traceContext
-    );
-    try {
-        timelineMark(
-            'font.worker.initializeWasm.started',
-            withProcess(traceContext || {}, 'worker', initSpanId)
-        );
-        // Check if SharedArrayBuffer is available
-        if (typeof SharedArrayBuffer === 'undefined') {
-            throw new Error(
-                'SharedArrayBuffer is not available. Make sure the page is served with proper CORS headers:\n' +
-                    'Cross-Origin-Embedder-Policy: require-corp\n' +
-                    'Cross-Origin-Opener-Policy: same-origin'
-            );
-        }
-
-        await init();
-
-        // NOTE: initThreadPool causes Memory cloning errors in some browsers (Brave, etc.)
-        // Skip it - fontc will run single-threaded but still works
-        // await initThreadPool(1);
-
-        initialized = true;
-        const ver = version();
-        timelineMark(
-            'font.worker.initializeWasm.ready',
-            withProcess(traceContext || {}, 'worker', initSpanId)
-        );
-
-        return ver;
-    } catch (error: any) {
-        timelineMark(
-            'font.worker.initializeWasm.failed',
-            withProcess(traceContext || {}, 'worker', initSpanId)
-        );
-        console.error('[Fontc Worker] Initialization error:', error);
-        throw error;
-    } finally {
-        timelineSpanEnd(initSpanId);
+    if (initialized) {
+        return version();
     }
+    if (initializationPromise) {
+        return initializationPromise;
+    }
+
+    const run = (async () => {
+        const initSpanId = timelineSpanStart(
+            'font.worker.initializeWasm',
+            undefined,
+            traceContext
+        );
+        try {
+            timelineMark(
+                'font.worker.initializeWasm.started',
+                withProcess(traceContext || {}, 'worker', initSpanId)
+            );
+            // Check if SharedArrayBuffer is available
+            if (typeof SharedArrayBuffer === 'undefined') {
+                throw new Error(
+                    'SharedArrayBuffer is not available. Make sure the page is served with proper CORS headers:\n' +
+                        'Cross-Origin-Embedder-Policy: require-corp\n' +
+                        'Cross-Origin-Opener-Policy: same-origin'
+                );
+            }
+
+            await init();
+
+            // NOTE: initThreadPool causes Memory cloning errors in some browsers (Brave, etc.)
+            // Skip it - fontc will run single-threaded but still works
+            // await initThreadPool(1);
+
+            initialized = true;
+            const ver = version();
+            timelineMark(
+                'font.worker.initializeWasm.ready',
+                withProcess(traceContext || {}, 'worker', initSpanId)
+            );
+
+            return ver;
+        } catch (error: any) {
+            initializationPromise = null;
+            timelineMark(
+                'font.worker.initializeWasm.failed',
+                withProcess(traceContext || {}, 'worker', initSpanId)
+            );
+            console.error('[Fontc Worker] Initialization error:', error);
+            throw error;
+        } finally {
+            timelineSpanEnd(initSpanId);
+        }
+    })();
+
+    initializationPromise = run;
+    return run;
 }
 
 // Handle compilation requests - supports both message protocols
