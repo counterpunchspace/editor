@@ -2842,6 +2842,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         canvas.outlineEditor.active = true;
                                         canvas.outlineEditor.currentGlyphName =
                                             openRequest.name;
+                                        w.fontManager?.notifyActiveEditorGlyphRoom?.();
                                         axes?.setVariation?.(
                                             'wght',
                                             openRequest.location
@@ -2880,6 +2881,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         paintNames
                                     );
                                 }
+                                w.fontManager?.notifyActiveEditorGlyphRoom?.();
                                 await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                                 const plugin = w.cloudPlugin;
                                 const assetId = plugin?.activeAssetId;

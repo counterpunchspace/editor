@@ -1207,6 +1207,7 @@ export async function openFuzzGlyph(
             }
             canvas.outlineEditor.active = true;
             canvas.outlineEditor.currentGlyphName = name;
+            w.fontManager?.notifyActiveEditorGlyphRoom?.();
             axes?.setVariation?.('wght', location);
             axes?.call?.('onSliderChange', 'wght', location);
             await canvas.doUIUpdateAsync?.();
