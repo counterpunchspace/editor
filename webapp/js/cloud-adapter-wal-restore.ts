@@ -44,7 +44,11 @@ export function documentInstanceOf(
  * of them. A row of deletions alone is never counted as held: deleting
  * twice is harmless, so it simply applies again.
  */
-export function unsentRowIsIntegrated(doc: Y.Doc, update: Uint8Array): boolean {
+export function unsentRowIsIntegrated(
+    doc: Y.Doc,
+    update: Uint8Array,
+    docState?: Map<number, number>
+): boolean {
     if (!update?.byteLength) {
         return true;
     }
@@ -64,9 +68,9 @@ export function unsentRowIsIntegrated(doc: Y.Doc, update: Uint8Array): boolean {
     if (rowState.size === 0) {
         return false;
     }
-    const docState = Y.decodeStateVector(Y.encodeStateVector(doc));
+    const state = docState ?? Y.decodeStateVector(Y.encodeStateVector(doc));
     for (const [client, clock] of rowState) {
-        if ((docState.get(client) ?? 0) < clock) {
+        if ((state.get(client) ?? 0) < clock) {
             return false;
         }
     }
@@ -81,12 +85,13 @@ export function unsentRowIsIntegrated(doc: Y.Doc, update: Uint8Array): boolean {
 export function classifyUnsentRow(
     doc: Y.Doc | null,
     update: Uint8Array,
-    documentId: string
+    documentId: string,
+    docState?: Map<number, number>
 ): { verdict: UnsentRowVerdict; gap?: ClockGapError } {
     if (!doc) {
         return { verdict: 'waiting' };
     }
-    if (unsentRowIsIntegrated(doc, update)) {
+    if (unsentRowIsIntegrated(doc, update, docState)) {
         return { verdict: 'integrated' };
     }
     try {
@@ -135,6 +140,8 @@ export function applyUnsentRowsInOrder<T>(
         skipped: [],
         waiting: []
     };
+    let cachedDoc: Y.Doc | null = null;
+    let cachedDocState: Map<number, number> | undefined;
     for (let index = 0; index < rows.length; index += 1) {
         const row = rows[index];
         const update = options.update(row);
@@ -147,10 +154,18 @@ export function applyUnsentRowsInOrder<T>(
             result.applied.push(row);
             continue;
         }
+        const currentDoc = options.doc();
+        if (currentDoc !== cachedDoc || !cachedDocState) {
+            cachedDoc = currentDoc;
+            cachedDocState = currentDoc
+                ? Y.decodeStateVector(Y.encodeStateVector(currentDoc))
+                : undefined;
+        }
         const { verdict, gap } = classifyUnsentRow(
-            options.doc(),
+            currentDoc,
             update,
-            options.documentId
+            options.documentId,
+            cachedDocState
         );
         if (verdict === 'integrated') {
             result.skipped.push(row);
@@ -162,6 +177,7 @@ export function applyUnsentRowsInOrder<T>(
             return result;
         }
         options.apply(row, update);
+        cachedDocState = undefined;
         result.applied.push(row);
     }
     return result;

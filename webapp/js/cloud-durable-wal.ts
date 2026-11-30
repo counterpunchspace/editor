@@ -475,13 +475,22 @@ export class CloudDurableWal {
      * rows). Rows a hold in this page still owns are left out unless
      * `includeHeld`.
      */
-    replayableRecords(options?: { includeHeld?: boolean }): CloudWalRecord[] {
-        const pending = this.recordsFor().filter(
+    replayableRecords(options?: {
+        includeHeld?: boolean;
+        documentId?: string;
+    }): CloudWalRecord[] {
+        const pending = this.recordsFor(options?.documentId).filter(
             (record) =>
                 record.state !== 'acknowledged' &&
                 (options?.includeHeld === true ||
                     !this._heldStaged.has(recordKey(record)))
         );
+        if (
+            pending.length <= 1 ||
+            pending.every((record) => !record.dependsOn?.length)
+        ) {
+            return pending;
+        }
         const byKey = new Map<string, CloudWalRecord>();
         const keysByTxId = new Map<string, string[]>();
         for (const record of pending) {
@@ -610,8 +619,15 @@ export class CloudDurableWal {
             this._health = 'unavailable';
             return [];
         }
+        if (this._closed) {
+            return [];
+        }
         try {
             const db = await this._ensureDb();
+            if (this._closed) {
+                this._resetDb();
+                return [];
+            }
             const records = await new Promise<CloudWalRecord[]>(
                 (resolve, reject) => {
                     const tx = db.transaction(STORE, 'readonly');
@@ -646,6 +662,10 @@ export class CloudDurableWal {
                     };
                 }
             );
+            if (this._closed) {
+                this._resetDb();
+                return [];
+            }
             const existingForAsset = [...this._records.entries()].flatMap(
                 ([key, record]) =>
                     record.assetId === assetId && !this._ackedKeys.has(key)
@@ -672,8 +692,11 @@ export class CloudDurableWal {
             }
             this._loaded = true;
             this._ensurePeerChannel();
-            this._health = this._unpersisted.size ? 'unavailable' : 'ready';
-            return records;
+            this._health =
+                this._unpersisted.size > 0 || this._pendingDeletes.size > 0
+                    ? 'unavailable'
+                    : 'ready';
+            return [...this._records.values()];
         } catch (error) {
             this._health = 'unavailable';
             this._resetDb();

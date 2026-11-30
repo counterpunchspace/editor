@@ -5,7 +5,7 @@
  */
 import { expect, type Page } from '@playwright/test';
 import { rectLineNodes } from './babelfont-test-data';
-import { FUZZ_FRESH_COMPILED_CACHE_KEY } from './fuzz-binary-checks';
+import { collectBinaryFacts } from './fuzz-binary-checks';
 
 export const FUZZ_STATIONS = [
     { id: 'M1', wght: 100 },
@@ -2780,6 +2780,11 @@ export async function readCompiledOutlines(
         skipReadIfNotCompileReady?: boolean;
         onlySeedHash?: boolean;
         onlyComposites?: boolean;
+        awaitCompileReady?: boolean;
+        readTiles?: {
+            glyphNames: string[];
+            fixedLocation: Record<string, number>;
+        };
     }
 ): Promise<{
     editing: Array<{ path: string; advance: number }> | null;
@@ -2787,269 +2792,39 @@ export async function readCompiledOutlines(
     freshHash?: string | null;
     seedHash?: string | null;
     composites?: { mismatches: string[]; compileReady: boolean };
+    tiles?: { staleNames: string[]; outlinesHash: string | null };
     error?: string;
 }> {
-    return page.evaluate(
-        async ({
-            text,
-            location,
-            cacheKey,
-            skipFreshCompile,
-            skipSeedHash,
-            compositeNames,
-            skipReadIfNotCompileReady,
-            onlySeedHash,
-            onlyComposites
-        }) => {
-            const w = window as any;
-            const hb = w.glyphCanvas?.textRunEditor?.hb;
-            const editingBytes: Uint8Array | null = w.fontManager?.editingFont;
-            let composites:
-                { mismatches: string[]; compileReady: boolean } | undefined;
-            if (Array.isArray(compositeNames)) {
-                const font = w.currentFontModel;
-                const mismatches: string[] = [];
-                for (const name of compositeNames) {
-                    for (const drawing of font?.findGlyph?.(name)?.drawings ??
-                        []) {
-                        if (!drawing.isAutomaticAlignedDrawing?.()) {
-                            continue;
-                        }
-                        drawing.invalidateLayoutCache?.();
-                        const layout =
-                            drawing.getAutomaticCompositionLayout?.();
-                        if (!layout) {
-                            continue;
-                        }
-                        drawing.components.forEach(
-                            (component: any, index: number) => {
-                                const placement = layout.placements?.[index];
-                                if (!placement) {
-                                    return;
-                                }
-                                const [x, y] = component.transform
-                                    ?.translation ?? [0, 0];
-                                if (
-                                    Math.abs(x - placement.translationX) >
-                                        0.5 ||
-                                    Math.abs(y - placement.translationY) > 0.5
-                                ) {
-                                    mismatches.push(
-                                        `${name}/${drawing.id} component ${index} at (${x}, ${y}), recomposes to (${placement.translationX}, ${placement.translationY})`
-                                    );
-                                }
-                            }
-                        );
-                        const width =
-                            drawing.getAutomaticCompositionDerivedWidth?.(
-                                layout
-                            );
-                        if (
-                            typeof width === 'number' &&
-                            Math.abs(drawing.width - width) > 0.5
-                        ) {
-                            mismatches.push(
-                                `${name}/${drawing.id} width ${drawing.width}, recomposes to ${width}`
-                            );
-                        }
-                    }
-                }
-                const fm = w.fontManager;
-                const autoCompileStatus =
-                    w.autoCompileManager?.getStatus?.() || null;
-                const compileReady =
-                    !!fm?.currentFont &&
-                    (!fm.currentFont.needsRecompile ||
-                        (!!fm.editingFont && !autoCompileStatus?.isCompiling));
-                composites = { mismatches, compileReady };
-                if (
-                    onlyComposites ||
-                    (skipReadIfNotCompileReady && !compileReady)
-                ) {
-                    return {
-                        editing: null,
-                        fresh: null,
-                        freshHash: null,
-                        seedHash: null,
-                        composites
-                    };
-                }
-            }
-            if (!onlySeedHash && (!hb || !editingBytes)) {
-                return {
-                    editing: null,
-                    fresh: null,
-                    freshHash: null,
-                    seedHash: null,
-                    ...(composites ? { composites } : {}),
-                    error: 'not compiled'
-                };
-            }
-            const hashBytes = async (bytes: Uint8Array): Promise<string> => {
-                if (crypto?.subtle?.digest) {
-                    const input =
-                        bytes.byteOffset === 0 &&
-                        bytes.byteLength === bytes.buffer.byteLength &&
-                        bytes.buffer instanceof ArrayBuffer
-                            ? bytes
-                            : (() => {
-                                  const copy = new Uint8Array(bytes.byteLength);
-                                  copy.set(bytes);
-                                  return copy;
-                              })();
-                    const digest = await crypto.subtle.digest(
-                        'SHA-256',
-                        input as BufferSource
-                    );
-                    return Array.from(new Uint8Array(digest))
-                        .map((b) => b.toString(16).padStart(2, '0'))
-                        .join('');
-                }
-                let hash = 2166136261;
-                for (let i = 0; i < bytes.length; i++) {
-                    hash ^= bytes[i];
-                    hash = Math.imul(hash, 16777619);
-                }
-                return `fnv32:${bytes.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
-            };
-            const hashDocumentSet = async (
-                docs: Array<{ documentId: string; bytes: Uint8Array }> | null
-            ): Promise<string | null> => {
-                if (!Array.isArray(docs) || docs.length === 0) {
-                    return null;
-                }
-                const sorted = [...docs].sort((a, b) =>
-                    a.documentId < b.documentId
-                        ? -1
-                        : a.documentId > b.documentId
-                          ? 1
-                          : 0
-                );
-                const encoder = new TextEncoder();
-                const encodedIds = sorted.map((doc) =>
-                    encoder.encode(doc.documentId)
-                );
-                let totalLen = 0;
-                for (let i = 0; i < sorted.length; i++) {
-                    totalLen +=
-                        4 +
-                        encodedIds[i].byteLength +
-                        4 +
-                        sorted[i].bytes.byteLength;
-                }
-                const combined = new Uint8Array(totalLen);
-                const view = new DataView(combined.buffer);
-                let offset = 0;
-                for (let i = 0; i < sorted.length; i++) {
-                    const idBytes = encodedIds[i];
-                    const docBytes = sorted[i].bytes;
-                    view.setUint32(offset, idBytes.byteLength, true);
-                    offset += 4;
-                    combined.set(idBytes, offset);
-                    offset += idBytes.byteLength;
-                    view.setUint32(offset, docBytes.byteLength, true);
-                    offset += 4;
-                    combined.set(docBytes, offset);
-                    offset += docBytes.byteLength;
-                }
-                return hashBytes(combined);
-            };
-            const shape = (bytes: Uint8Array) => {
-                const blob = hb.createBlob(bytes);
-                const face = hb.createFace(blob, 0);
-                const font = hb.createFont(face);
-                font.setVariations?.(location);
-                const buffer = hb.createBuffer();
-                buffer.addText(text);
-                buffer.guessSegmentProperties();
-                hb.shape(font, buffer);
-                const glyphs = buffer.json().map((glyph: any) => ({
-                    path: String(font.glyphToPath(glyph.g)),
-                    advance: Math.round(Number(glyph.ax))
-                }));
-                buffer.destroy();
-                font.destroy();
-                face.destroy();
-                blob.destroy();
-                return glyphs;
-            };
-            try {
-                if (onlySeedHash) {
-                    const documents =
-                        w.fontManager?.buildWorkerSeedDocumentSet?.() ?? null;
-                    const seedHash = await hashDocumentSet(documents);
-                    return {
-                        editing: null,
-                        fresh: null,
-                        freshHash: null,
-                        seedHash
-                    };
-                }
-                if (skipFreshCompile && skipSeedHash) {
-                    return {
-                        editing: shape(new Uint8Array(editingBytes!)),
-                        fresh: null,
-                        freshHash: null,
-                        seedHash: null,
-                        ...(composites ? { composites } : {})
-                    };
-                }
-                const documents = w.fontManager.buildWorkerSeedDocumentSet();
-                const seedHash = await hashDocumentSet(documents);
-                if (skipFreshCompile) {
-                    return {
-                        editing: shape(new Uint8Array(editingBytes!)),
-                        fresh: null,
-                        freshHash: null,
-                        seedHash,
-                        ...(composites ? { composites } : {})
-                    };
-                }
-                await w.fullFontCompilation.seedWorkerDocumentSet(documents);
-                w.fullFontCompilation.setCompileFeatureOverlay('');
-                const compiled = await w.fullFontCompilation.compileCached(
-                    'user',
-                    'fuzz-fresh.ttf'
-                );
-                const freshBytes = new Uint8Array(compiled.result);
-                const freshHash = await hashBytes(freshBytes);
-                w[cacheKey] = { bytes: freshBytes, hash: freshHash };
-                return {
-                    editing: shape(new Uint8Array(editingBytes!)),
-                    fresh: shape(freshBytes),
-                    freshHash,
-                    seedHash,
-                    ...(composites ? { composites } : {})
-                };
-            } catch (error) {
-                w[cacheKey] = null;
-                return {
-                    editing: null,
-                    fresh: null,
-                    freshHash: null,
-                    seedHash: null,
-                    ...(composites ? { composites } : {}),
-                    error:
-                        error instanceof Error ? error.message : String(error)
-                };
-            }
-        },
-        {
+    const raw = await collectBinaryFacts(page, {
+        skipBinary: true,
+        readOutlines: {
             text: FUZZ_TEXT,
-            location: FUZZ_COMPARE_LOCATION,
-            cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY,
-            skipFreshCompile: options?.skipFreshCompile === true,
-            skipSeedHash: options?.skipSeedHash === true,
-            skipReadIfNotCompileReady:
-                options?.skipReadIfNotCompileReady === true,
-            onlySeedHash: options?.onlySeedHash === true,
-            onlyComposites: options?.onlyComposites === true,
-            compositeNames:
-                options?.checkComposites === true
-                    ? FUZZ_COMPOSITES.concat(['adieresis.ss01'])
-                    : null
-        }
-    );
+            location: FUZZ_COMPARE_LOCATION
+        },
+        skipFreshCompile: options?.skipFreshCompile === true,
+        skipSeedHash: options?.skipSeedHash === true,
+        skipReadIfNotCompileReady: options?.skipReadIfNotCompileReady === true,
+        onlySeedHash: options?.onlySeedHash === true,
+        onlyComposites: options?.onlyComposites === true,
+        awaitCompileReady: options?.awaitCompileReady === true,
+        checkComposites:
+            options?.checkComposites === true
+                ? FUZZ_COMPOSITES.concat(['adieresis.ss01'])
+                : undefined,
+        readTiles: options?.readTiles
+    });
+    const compiled = raw.compiledOutlines ?? {
+        editing: null,
+        fresh: null,
+        freshHash: null,
+        seedHash: null,
+        ...(raw.error ? { error: raw.error } : {})
+    };
+    return {
+        ...compiled,
+        ...(raw.composites ? { composites: raw.composites } : {}),
+        ...(raw.tiles ? { tiles: raw.tiles } : {})
+    };
 }
 
 export async function readWorkerSeedHash(page: Page): Promise<string | null> {

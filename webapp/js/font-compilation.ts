@@ -1624,6 +1624,8 @@ export class FontCompilation {
         this.workerDocumentsSeeded = false;
         this.workerLoadedDocumentIds = new Set();
         this.lastStoredFontJson = null;
+        this.pendingStoreFontJsonPromise = null;
+        this.pendingStoreFontJsonPayload = null;
         this.pendingWorkerDocumentReplaces.clear();
         this.pendingWorkerDocumentReaders.clear();
     }

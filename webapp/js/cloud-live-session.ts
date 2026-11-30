@@ -1453,27 +1453,41 @@ export class CloudLiveSession {
             );
             const clientTransactionId =
                 existing?.clientTransactionId || messageKey;
-            await this._wal.append({
-                assetId: this._options.assetId,
-                documentId: existing?.documentId || resolvedDocumentId,
-                clientTransactionId,
-                dependsOn: dependsOn || existing?.dependsOn || [],
-                updateBytes: update,
-                collaborationMessage: walMessage,
-                collaborationMetadata: collaborationMessage.metadata,
-                revisionObligations: existing?.revisionObligations || [],
-                state: 'applied',
-                createdAt: existing?.createdAt || Date.now(),
-                attempts: existing?.attempts || 0
-            });
             const walKey = {
                 assetId: this._options.assetId,
                 documentId: existing?.documentId || resolvedDocumentId,
                 clientTransactionId
             };
+            // Mark staged BEFORE `wal.append()` so `append()`'s synchronous
+            // `_records.set()` + `_emitChange()` cannot expose an unmerged
+            // burst row to outbound flushers or reconnect replays.
             if (options.staged) {
                 this._wal.holdStaged(walKey);
-            } else {
+            }
+            try {
+                await this._wal.append({
+                    assetId: this._options.assetId,
+                    documentId: walKey.documentId,
+                    clientTransactionId,
+                    dependsOn: dependsOn || existing?.dependsOn || [],
+                    updateBytes: update,
+                    collaborationMessage: walMessage,
+                    collaborationMetadata: collaborationMessage.metadata,
+                    revisionObligations: existing?.revisionObligations || [],
+                    state: 'applied',
+                    createdAt: existing?.createdAt || Date.now(),
+                    attempts: existing?.attempts || 0
+                });
+            } catch (appendError) {
+                if (
+                    options.staged &&
+                    !(appendError instanceof CloudWalPersistError)
+                ) {
+                    this._wal.releaseStaged(walKey);
+                }
+                throw appendError;
+            }
+            if (!options.staged) {
                 this._wal.releaseStaged(walKey);
             }
             this._emitPendingSyncCount();
@@ -1504,15 +1518,12 @@ export class CloudLiveSession {
                 // The WAL kept the row in memory and retries the write, so
                 // the packet stays sendable; the caller still reports it.
                 const resolvedDocumentId = documentId || FONT_CORE_DOCUMENT_ID;
-                const walKey = {
-                    assetId: this._options.assetId,
-                    documentId: resolvedDocumentId,
-                    clientTransactionId: messageKey
-                };
-                if (options.staged) {
-                    this._wal.holdStaged(walKey);
-                } else {
-                    this._wal.releaseStaged(walKey);
+                if (!options.staged) {
+                    this._wal.releaseStaged({
+                        assetId: this._options.assetId,
+                        documentId: resolvedDocumentId,
+                        clientTransactionId: messageKey
+                    });
                 }
                 this._emitPendingSyncCount();
                 if (tooLarge) {
@@ -3505,65 +3516,80 @@ export class CloudLiveSession {
     async waitForLayoutRoomsStored(timeoutMs = 60_000): Promise<void> {
         const bridge = this._options.bridge;
         const deadline = Date.now() + timeoutMs;
+        const roomsToWait: string[] = [];
         for (const documentId of bridge.layoutDocumentIds?.() ?? []) {
             const local = bridge.encodeDocumentState?.(documentId);
-            if (!local || local.length <= 2) {
-                continue;
+            if (local && local.length > 2) {
+                roomsToWait.push(documentId);
             }
-            for (;;) {
-                if (this._disconnected) {
-                    throw new Error('cloud session disconnected');
-                }
-                const url = normalizeCloudShardHttpUrl(
-                    this._roomUrl,
-                    this._options.websiteBaseUrl,
-                    this._options.assetId,
-                    documentId
-                );
-                const response = await fetch(url, {
-                    cache: 'no-store',
-                    headers: { Authorization: `Bearer ${this._token}` },
-                    signal: this._abortSignal
-                }).catch(() => null);
-                if (response?.status === 401 || response?.status === 403) {
-                    const refreshed = await this._refreshCredentialsOnce({
-                        force: true
-                    });
+        }
+        if (!roomsToWait.length) {
+            return;
+        }
+        await mapPool(
+            roomsToWait,
+            CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
+            async (documentId) => {
+                for (;;) {
                     if (this._disconnected) {
                         throw new Error('cloud session disconnected');
                     }
-                    if (refreshed) {
-                        continue;
-                    }
-                    if (this._signedOut || this._accessRevoked) {
-                        throw new Error(
-                            `layout room ${documentId} authorization failed (${response.status})`
-                        );
-                    }
-                }
-                if (response?.ok) {
-                    let bytes: Uint8Array | null = null;
-                    try {
-                        bytes = new Uint8Array(await response.arrayBuffer());
-                    } catch {
-                        if (this._disconnected || this._abortSignal.aborted) {
+                    const url = normalizeCloudShardHttpUrl(
+                        this._roomUrl,
+                        this._options.websiteBaseUrl,
+                        this._options.assetId,
+                        documentId
+                    );
+                    const response = await fetch(url, {
+                        cache: 'no-store',
+                        headers: { Authorization: `Bearer ${this._token}` },
+                        signal: this._abortSignal
+                    }).catch(() => null);
+                    if (response?.status === 401 || response?.status === 403) {
+                        const refreshed = await this._refreshCredentialsOnce({
+                            force: true
+                        });
+                        if (this._disconnected) {
                             throw new Error('cloud session disconnected');
                         }
+                        if (refreshed) {
+                            continue;
+                        }
+                        if (this._signedOut || this._accessRevoked) {
+                            throw new Error(
+                                `layout room ${documentId} authorization failed (${response.status})`
+                            );
+                        }
                     }
-                    if (bytes && bytes.length > 2) {
-                        break;
+                    if (response?.ok) {
+                        let bytes: Uint8Array | null = null;
+                        try {
+                            bytes = new Uint8Array(
+                                await response.arrayBuffer()
+                            );
+                        } catch {
+                            if (
+                                this._disconnected ||
+                                this._abortSignal.aborted
+                            ) {
+                                throw new Error('cloud session disconnected');
+                            }
+                        }
+                        if (bytes && bytes.length > 2) {
+                            break;
+                        }
                     }
-                }
-                if (Date.now() > deadline) {
-                    throw new Error(
-                        `layout room ${documentId} was not stored in time`
-                    );
-                }
-                if (!(await this._sleep(500))) {
-                    throw new Error('cloud session disconnected');
+                    if (Date.now() > deadline) {
+                        throw new Error(
+                            `layout room ${documentId} was not stored in time`
+                        );
+                    }
+                    if (!(await this._sleep(500))) {
+                        throw new Error('cloud session disconnected');
+                    }
                 }
             }
-        }
+        );
     }
 
     /**

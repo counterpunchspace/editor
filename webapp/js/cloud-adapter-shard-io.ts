@@ -67,6 +67,43 @@ function logCloudPackFailure(
     globalThis.console.log(`[CloudAdapter] ${channel}`, detail);
 }
 
+function parseSeedAttestation(
+    shardId: string,
+    receipt: {
+        checkpointObjectKey?: unknown;
+        checkpointSha256?: unknown;
+        snapshotSha256?: unknown;
+        checkpointByteLength?: unknown;
+        snapshotBytes?: unknown;
+        checkpointLogId?: unknown;
+        checkpointAt?: unknown;
+    }
+): CloudSeededShardAttestation | null {
+    const sha256 = receipt.checkpointSha256 || receipt.snapshotSha256;
+    const byteLength = receipt.checkpointByteLength || receipt.snapshotBytes;
+    if (
+        typeof receipt.checkpointObjectKey !== 'string' ||
+        typeof sha256 !== 'string' ||
+        typeof byteLength !== 'number'
+    ) {
+        return null;
+    }
+    return {
+        shardId,
+        checkpointObjectKey: receipt.checkpointObjectKey,
+        checkpointSha256: sha256,
+        checkpointByteLength: byteLength,
+        checkpointLogId:
+            typeof receipt.checkpointLogId === 'number'
+                ? receipt.checkpointLogId
+                : 0,
+        checkpointAt:
+            typeof receipt.checkpointAt === 'number'
+                ? receipt.checkpointAt
+                : undefined
+    };
+}
+
 const LARGE_SHARD_BYTES = 1024 * 1024;
 const CLIENT_PACK_CONCURRENCY = 6;
 const CLIENT_PACK_INFLIGHT_BYTES = 48 * 1024 * 1024;
@@ -194,7 +231,7 @@ export const cloudAdapterShardIoMethods = {
                     }
                     inFlight += 1;
                     inFlightBytes += bytes;
-                    globalThis.console.log('[CloudAdapter] pack in flight', {
+                    console.log('pack in flight', {
                         bytes,
                         inFlight,
                         inFlightBytes,
@@ -279,7 +316,7 @@ export const cloudAdapterShardIoMethods = {
             (sum, shard) => sum + shard.bytes.byteLength,
             0
         );
-        globalThis.console.log('[CloudAdapter] seed start', {
+        console.log('seed start', {
             packs: batches.length,
             shards: shards.length,
             bytes: bytesTotal,
@@ -383,7 +420,7 @@ export const cloudAdapterShardIoMethods = {
                 attestations.push(row.attestation);
             }
         }
-        globalThis.console.log('[CloudAdapter] seed done', {
+        console.log('seed done', {
             packs: batches.length,
             shards: shards.length,
             attested: attestations.length,
@@ -515,7 +552,7 @@ export const cloudAdapterShardIoMethods = {
                     });
                     throw new Error(message);
                 }
-                globalThis.console.log('[CloudAdapter] seed pack response', {
+                console.log('seed pack response', {
                     shards: state.remaining.length,
                     bytes: remainingBody.byteLength,
                     assemblyMs,
@@ -631,7 +668,7 @@ export const cloudAdapterShardIoMethods = {
                 }
                 if (!state.remaining.length) {
                     encodedFramesById.clear();
-                    globalThis.console.log('[CloudAdapter] seed pack done', {
+                    console.log('seed pack done', {
                         shards: shards.length,
                         attested: allRows.filter((row) => row.attestation)
                             .length,
@@ -697,31 +734,7 @@ export const cloudAdapterShardIoMethods = {
         }
         const receipt = frame.receipt;
         const shardId = String(receipt.shardId || frame.shardId || '');
-        const attestation =
-            typeof receipt.checkpointObjectKey === 'string' &&
-            typeof (receipt.checkpointSha256 || receipt.snapshotSha256) ===
-                'string' &&
-            typeof (receipt.checkpointByteLength || receipt.snapshotBytes) ===
-                'number'
-                ? {
-                      shardId,
-                      checkpointObjectKey: String(receipt.checkpointObjectKey),
-                      checkpointSha256: String(
-                          receipt.checkpointSha256 || receipt.snapshotSha256
-                      ),
-                      checkpointByteLength: Number(
-                          receipt.checkpointByteLength || receipt.snapshotBytes
-                      ),
-                      checkpointLogId:
-                          typeof receipt.checkpointLogId === 'number'
-                              ? receipt.checkpointLogId
-                              : 0,
-                      checkpointAt:
-                          typeof receipt.checkpointAt === 'number'
-                              ? receipt.checkpointAt
-                              : undefined
-                  }
-                : null;
+        const attestation = parseSeedAttestation(shardId, receipt);
         rows.push({
             coreCheckpointLogId:
                 attestation && shardId === FONT_CORE_DOCUMENT_ID
@@ -826,25 +839,7 @@ export const cloudAdapterShardIoMethods = {
             shard.documentId === FONT_CORE_DOCUMENT_ID
                 ? result.checkpointLogId
                 : null;
-        const attestation =
-            typeof result.checkpointObjectKey === 'string' &&
-            typeof result.snapshotSha256 === 'string' &&
-            typeof result.snapshotBytes === 'number'
-                ? {
-                      shardId: shard.documentId,
-                      checkpointObjectKey: result.checkpointObjectKey,
-                      checkpointSha256: result.snapshotSha256,
-                      checkpointByteLength: result.snapshotBytes,
-                      checkpointLogId:
-                          typeof result.checkpointLogId === 'number'
-                              ? result.checkpointLogId
-                              : 0,
-                      checkpointAt:
-                          typeof result.checkpointAt === 'number'
-                              ? result.checkpointAt
-                              : undefined
-                  }
-                : null;
+        const attestation = parseSeedAttestation(shard.documentId, result);
         if (attestation) {
             await options?.onShardLanded?.(attestation);
             cursor.completed += 1;

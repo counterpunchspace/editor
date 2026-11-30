@@ -138,19 +138,35 @@ pub fn splice_glyphs_into_ttf(
         &dirty_base_to_mini,
     )?;
 
+    let base_is_variable = base_font.table_data(TAG_FVAR).is_some();
+    let mini_is_variable = mini_font.table_data(TAG_FVAR).is_some();
+    if base_is_variable != mini_is_variable {
+        return None;
+    }
+
     // 4. Rebuild gvar if present in base_font.
+    //    When both fonts are variable (`fvar` present) and `mini_font` omits `gvar`
+    //    (e.g. dirty glyph is `space` or has identical outlines across all stations),
+    //    treat dirty glyphs' mini variation data as empty (`&[]`) instead of bailing out.
     let new_gvar = match (
         base_font.table_data(TAG_GVAR),
         mini_font.table_data(TAG_GVAR),
     ) {
         (Some(base_gvar), Some(mini_gvar)) => Some(splice_gvar(
             base_gvar.as_bytes(),
-            mini_gvar.as_bytes(),
+            Some(mini_gvar.as_bytes()),
+            num_glyphs,
+            &dirty_base_to_mini,
+        )?),
+        (Some(base_gvar), None) if base_is_variable => Some(splice_gvar(
+            base_gvar.as_bytes(),
+            None,
             num_glyphs,
             &dirty_base_to_mini,
         )?),
         (None, None) => None,
-        // Mismatch in variable vs static status — fall back cleanly.
+        // Mismatch in variable vs static status (e.g. mini_font gained gvar where
+        // base_font had none) — fall back cleanly.
         _ => return None,
     };
 
@@ -161,11 +177,6 @@ pub fn splice_glyphs_into_ttf(
     //     When both fonts are variable (`fvar` present) and `mini_font` omits `HVAR`
     //     (e.g. dirty glyph's advance width is constant across all masters), treat
     //     dirty glyphs' mini deltas as empty (all zero) instead of bailing out.
-    let base_is_variable = base_font.table_data(TAG_FVAR).is_some();
-    let mini_is_variable = mini_font.table_data(TAG_FVAR).is_some();
-    if base_is_variable != mini_is_variable {
-        return None;
-    }
     let new_hvar = match (
         base_font.table_data(TAG_HVAR),
         mini_font.table_data(TAG_HVAR),
@@ -543,26 +554,40 @@ fn rewrite_gvar_glyph_data(
 
 fn splice_gvar(
     base_gvar_bytes: &[u8],
-    mini_gvar_bytes: &[u8],
+    mini_gvar_bytes: Option<&[u8]>,
     num_glyphs: usize,
     dirty_base_to_mini: &HashMap<u16, u16>,
 ) -> Option<Vec<u8>> {
     let base = parse_gvar(base_gvar_bytes)?;
-    let mini = parse_gvar(mini_gvar_bytes)?;
-    if base.axis_count != mini.axis_count || base.glyph_offsets.len() != num_glyphs + 1 {
+    if base.glyph_offsets.len() != num_glyphs + 1 {
         return None;
     }
+    let mini = match mini_gvar_bytes {
+        Some(bytes) => {
+            let parsed = parse_gvar(bytes)?;
+            if base.axis_count != parsed.axis_count {
+                return None;
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
 
     let tuple_bytes = base.axis_count * 2;
-    let mut base_shared_map: HashMap<&[u8], u16> = HashMap::with_capacity(base.shared_tuple_count);
-    for idx in 0..base.shared_tuple_count {
-        if let Some(slice) = base
-            .shared_tuples_raw
-            .get(idx * tuple_bytes..(idx + 1) * tuple_bytes)
-        {
-            base_shared_map.entry(slice).or_insert(idx as u16);
+    let base_shared_map: HashMap<&[u8], u16> = if mini.is_some() {
+        let mut map = HashMap::with_capacity(base.shared_tuple_count);
+        for idx in 0..base.shared_tuple_count {
+            if let Some(slice) = base
+                .shared_tuples_raw
+                .get(idx * tuple_bytes..(idx + 1) * tuple_bytes)
+            {
+                map.entry(slice).or_insert(idx as u16);
+            }
         }
-    }
+        map
+    } else {
+        HashMap::new()
+    };
 
     let mut new_data_array = Vec::with_capacity(base.data_array.len() + 1024);
     let mut new_offsets: Vec<u32> = Vec::with_capacity(num_glyphs + 1);
@@ -570,20 +595,24 @@ fn splice_gvar(
     for gid in 0..num_glyphs {
         new_offsets.push(new_data_array.len() as u32);
         if let Some(&mini_gid) = dirty_base_to_mini.get(&(gid as u16)) {
-            let m = mini_gid as usize;
-            let start = *mini.glyph_offsets.get(m)?;
-            let end = *mini.glyph_offsets.get(m + 1)?;
-            let raw = mini.data_array.get(start..end)?;
-            let rewritten = rewrite_gvar_glyph_data(
-                raw,
-                base.axis_count,
-                mini.shared_tuples_raw,
-                &base_shared_map,
-            )?;
-            new_data_array.extend_from_slice(&rewritten);
-            if new_data_array.len() % 2 != 0 {
-                new_data_array.push(0);
+            if let Some(ref mini) = mini {
+                let m = mini_gid as usize;
+                let start = *mini.glyph_offsets.get(m)?;
+                let end = *mini.glyph_offsets.get(m + 1)?;
+                let raw = mini.data_array.get(start..end)?;
+                let rewritten = rewrite_gvar_glyph_data(
+                    raw,
+                    base.axis_count,
+                    mini.shared_tuples_raw,
+                    &base_shared_map,
+                )?;
+                new_data_array.extend_from_slice(&rewritten);
+                if new_data_array.len() % 2 != 0 {
+                    new_data_array.push(0);
+                }
             }
+            // When `mini` is `None`, the dirty glyph has zero outline deltas across
+            // all stations, so its spliced gvar record is empty (0 bytes).
         } else {
             let start = *base.glyph_offsets.get(gid)?;
             let end = *base.glyph_offsets.get(gid + 1)?;

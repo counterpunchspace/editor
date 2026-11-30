@@ -263,13 +263,14 @@ export class CloudPlugin extends FilesystemPlugin {
     private _pendingCatalogProjection: {
         catalogDirty: boolean;
         catalogFullRebuild: boolean;
-        deletedGlyphIds: string[];
-        catalogGlyphs: string[];
+        deletedGlyphIds: Set<string>;
+        catalogGlyphs: Set<string>;
         addedGlyphIds: Record<string, string>;
         addedGlyphRecords: Record<string, Record<string, unknown>>;
         depsGlyphs: Set<string>;
     } | null = null;
     private _activeAssetId: string | null = null;
+    private _openGeneration = 0;
     private _openRetryCancel: (() => void) | null = null;
     private _openRetryAssetId: string | null = null;
     private _openRetryInFlight = false;
@@ -1756,7 +1757,7 @@ export class CloudPlugin extends FilesystemPlugin {
         // snapshot: only glyphs this window holds or edits and that are out
         // of date are fetched. Later pages name glyphs that changed.
         this._glyphRevisionFeedUnsubscribe =
-            bridge.onGlyphRevisionFeed?.((_glyphIds, { initial }) => {
+            bridge.onGlyphRevisionFeed?.((glyphIds, { initial }) => {
                 if (initial) {
                     this._seenGlyphRevisions = new Map(
                         (bridge.listGlyphRevisionTokens?.() ?? []).map(
@@ -1767,6 +1768,56 @@ export class CloudPlugin extends FilesystemPlugin {
                     if (bridge.hasSparseWorkingSet?.()) {
                         return;
                     }
+                    this._catchUpFromCoreRevisionMap();
+                    return;
+                }
+                if (
+                    this._glyphRevisionSnapshotReady &&
+                    Array.isArray(glyphIds) &&
+                    glyphIds.length > 0
+                ) {
+                    const tokenMap = new Map<string, string>();
+                    for (const token of bridge.listGlyphRevisionTokens?.() ??
+                        []) {
+                        if (token?.glyphId && token.revision) {
+                            tokenMap.set(token.glyphId, token.revision);
+                        }
+                    }
+                    const changed: string[] = [];
+                    const seenChanged = new Set<string>();
+                    for (const glyphId of glyphIds) {
+                        if (!glyphId || seenChanged.has(glyphId)) {
+                            continue;
+                        }
+                        const revision = tokenMap.get(glyphId);
+                        if (revision) {
+                            const prev = this._seenGlyphRevisions.get(glyphId);
+                            this._seenGlyphRevisions.set(glyphId, revision);
+                            if (
+                                prev !== revision ||
+                                (typeof bridge.glyphHasCatchUpRevision ===
+                                    'function' &&
+                                    !bridge.glyphHasCatchUpRevision(
+                                        glyphDocumentId(glyphId),
+                                        revision
+                                    ))
+                            ) {
+                                seenChanged.add(glyphId);
+                                changed.push(glyphId);
+                            }
+                        } else {
+                            seenChanged.add(glyphId);
+                            changed.push(glyphId);
+                        }
+                    }
+                    if (changed.length) {
+                        this._enqueueGlyphCatchUp(
+                            changed,
+                            { includeUnloaded: true },
+                            tokenMap
+                        );
+                    }
+                    return;
                 }
                 this._catchUpFromCoreRevisionMap();
             }) ?? null;
@@ -3311,19 +3362,16 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             }
             if (newlyAddedIds.size) {
-                pending.deletedGlyphIds = pending.deletedGlyphIds.filter(
-                    (id) => !newlyAddedIds.has(id)
-                );
+                for (const id of newlyAddedIds) {
+                    pending.deletedGlyphIds.delete(id);
+                }
             }
-            pending.deletedGlyphIds = [
-                ...new Set([
-                    ...pending.deletedGlyphIds,
-                    ...update.deletedGlyphIds
-                ])
-            ];
-            pending.catalogGlyphs = [
-                ...new Set([...pending.catalogGlyphs, ...update.catalogGlyphs])
-            ];
+            for (const id of update.deletedGlyphIds) {
+                pending.deletedGlyphIds.add(id);
+            }
+            for (const name of update.catalogGlyphs) {
+                pending.catalogGlyphs.add(name);
+            }
             Object.assign(pending.addedGlyphIds, update.addedGlyphIds);
             Object.assign(pending.addedGlyphRecords, update.addedGlyphRecords);
             for (const glyph of update.depsGlyphs) {
@@ -3333,8 +3381,8 @@ export class CloudPlugin extends FilesystemPlugin {
             this._pendingCatalogProjection = {
                 catalogDirty: update.catalogDirty,
                 catalogFullRebuild: update.catalogFullRebuild,
-                deletedGlyphIds: [...update.deletedGlyphIds],
-                catalogGlyphs: [...update.catalogGlyphs],
+                deletedGlyphIds: new Set(update.deletedGlyphIds),
+                catalogGlyphs: new Set(update.catalogGlyphs),
                 addedGlyphIds: { ...update.addedGlyphIds },
                 addedGlyphRecords: { ...update.addedGlyphRecords },
                 depsGlyphs: new Set(update.depsGlyphs)
@@ -3373,11 +3421,10 @@ export class CloudPlugin extends FilesystemPlugin {
             this._isSyncingCatalog = true;
             try {
                 if (pending.catalogDirty) {
-                    let owned = pending.deletedGlyphIds.length
-                        ? tombstoneCloudOwnedGlyphs(
-                              fontJson,
-                              pending.deletedGlyphIds
-                          )
+                    const deletedGlyphIds = [...pending.deletedGlyphIds];
+                    const catalogGlyphs = [...pending.catalogGlyphs];
+                    let owned = deletedGlyphIds.length
+                        ? tombstoneCloudOwnedGlyphs(fontJson, deletedGlyphIds)
                         : null;
                     // Adds or edits to other glyphs queued alongside deletes
                     // (a name deleted and added again, or a second glyph
@@ -3387,10 +3434,10 @@ export class CloudPlugin extends FilesystemPlugin {
                     if (!owned) {
                         if (
                             pending.catalogFullRebuild ||
-                            pending.catalogGlyphs.length === 0
+                            catalogGlyphs.length === 0
                         ) {
                             owned = applyCloudOwnedData(fontJson, {
-                                deletedGlyphIds: pending.deletedGlyphIds
+                                deletedGlyphIds
                             });
                             const missingAdded = added
                                 .map((name) => {
@@ -3419,8 +3466,8 @@ export class CloudPlugin extends FilesystemPlugin {
                                     missingAdded
                                 );
                             }
-                        } else if (pending.catalogGlyphs.length === 1) {
-                            const [only] = pending.catalogGlyphs;
+                        } else if (catalogGlyphs.length === 1) {
+                            const [only] = catalogGlyphs;
                             const addedId = pending.addedGlyphIds[only];
                             owned = patchCloudOwnedGlyph(
                                 fontJson,
@@ -3433,7 +3480,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         } else {
                             owned = patchCloudOwnedGlyphs(
                                 fontJson,
-                                pending.catalogGlyphs.map((name) => {
+                                catalogGlyphs.map((name) => {
                                     const addedId = pending.addedGlyphIds[name];
                                     return {
                                         glyphName: name,
@@ -3452,7 +3499,7 @@ export class CloudPlugin extends FilesystemPlugin {
                                 .filter(Boolean)
                         );
                         const toPatch = new Set<string>(added);
-                        for (const name of pending.catalogGlyphs) {
+                        for (const name of catalogGlyphs) {
                             if (liveGlyphNames.has(name)) {
                                 toPatch.add(name);
                             }
@@ -3508,7 +3555,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
                 if (
                     pending.catalogDirty &&
-                    (pending.deletedGlyphIds.length > 0 ||
+                    (pending.deletedGlyphIds.size > 0 ||
                         Object.keys(pending.addedGlyphIds).length > 0)
                 ) {
                     void this._refreshAssetLimitsAfterCatalogChange();
@@ -4158,6 +4205,7 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         this._readOnlyEngine = null;
         this._offlineEditLimit.reset();
+        this._openGeneration += 1;
         this._hydrationGeneration += 1;
         this._overviewHydrateQueued = [];
         window.windowSync?.notifyCloudBootstrapPending?.();

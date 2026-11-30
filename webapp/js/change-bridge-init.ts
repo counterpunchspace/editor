@@ -729,10 +729,6 @@ function buildCascadeDrawingOperations(
     drawingTargets: WorkerReplayTarget[],
     directOperations: TransactionBufferedOperation[]
 ): TransactionBufferedOperation[] {
-    const fontJson = bridge.getFontJsonSnapshot();
-    const glyphs = Array.isArray((fontJson as Unsafe)?.glyphs)
-        ? ((fontJson as Unsafe).glyphs as Unsafe[])
-        : [];
     if (!drawingTargets.length) {
         return [];
     }
@@ -750,18 +746,41 @@ function buildCascadeDrawingOperations(
     const originatingDrawingId =
         originOperation?.originatingLayerId ?? sourceTarget?.layerId ?? null;
 
-    const glyphsByName = new Map<string, Unsafe>();
-    for (let i = 0; i < glyphs.length; i += 1) {
-        const glyph = glyphs[i];
-        const name = glyph?.name;
-        if (typeof name === 'string' && !glyphsByName.has(name)) {
-            glyphsByName.set(name, glyph);
+    const fontModel = window.fontManager?.currentFont?.fontModel ?? null;
+    let fallbackGlyphsByName: Map<string, Unsafe> | null = null;
+    const resolveGlyphJson = (glyphName: string): Unsafe | undefined => {
+        const modelGlyphData = fontModel?.findGlyph?.(glyphName)?.data;
+        if (modelGlyphData) {
+            return modelGlyphData;
         }
-    }
+        if (fallbackGlyphsByName === null) {
+            const fontJson = bridge.getFontJsonSnapshot();
+            const glyphs = Array.isArray((fontJson as Unsafe)?.glyphs)
+                ? ((fontJson as Unsafe).glyphs as Unsafe[])
+                : [];
+            const needed = new Set(drawingTargets.map((t) => t.glyphName));
+            fallbackGlyphsByName = new Map<string, Unsafe>();
+            for (let i = 0; i < glyphs.length; i += 1) {
+                const glyph = glyphs[i];
+                const name = glyph?.name;
+                if (
+                    typeof name === 'string' &&
+                    needed.has(name) &&
+                    !fallbackGlyphsByName.has(name)
+                ) {
+                    fallbackGlyphsByName.set(name, glyph);
+                    if (fallbackGlyphsByName.size === needed.size) {
+                        break;
+                    }
+                }
+            }
+        }
+        return fallbackGlyphsByName.get(glyphName);
+    };
 
     const operations: TransactionBufferedOperation[] = [];
     for (const { glyphName, layerId: drawingId } of drawingTargets) {
-        const glyphJson = glyphsByName.get(glyphName);
+        const glyphJson = resolveGlyphJson(glyphName);
         const drawingJson = Array.isArray(glyphJson?.layers)
             ? (glyphJson.layers as Unsafe[]).find(
                   (drawing) => drawing?.id === drawingId
@@ -1599,6 +1618,12 @@ function requestPreviewOverlayCompile(compile: {
         }
     });
     window.autoCompileManager?.checkAndSchedule?.();
+    if (
+        fm.lastChangeSource === compile.changeSource &&
+        fm.lastEditType === editType
+    ) {
+        fm.clearEditingCompileContext();
+    }
 }
 
 function isBusyWithOwnEdit(): boolean {

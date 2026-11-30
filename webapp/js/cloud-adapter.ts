@@ -1580,15 +1580,19 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         this._inFlightPackets = [];
 
-        const records = this._wal
-            .replayableRecords()
-            .filter((record) => record.documentId === this._documentId);
+        const records = this._wal.replayableRecords({
+            documentId: this._documentId
+        });
         const createdAtById = new Map(
             records.map((record) => [
                 record.clientTransactionId,
                 record.createdAt
             ])
         );
+        const toInsert: Array<{
+            packet: CloudOutboundUpdatePacket;
+            createdAt: number;
+        }> = [];
         for (const record of records) {
             const clientTransactionId = record.clientTransactionId;
             if (queuedIds.has(clientTransactionId)) {
@@ -1599,23 +1603,68 @@ export class CloudAdapter implements FileSystemAdapter {
                     `CloudAdapter: unsent edit ${clientTransactionId} of ${this._documentId} has no envelope`
                 );
             }
-            const packet: CloudOutboundUpdatePacket = {
-                update: walUpdateBytes(record),
-                collaborationMessage: record.collaborationMessage,
-                clientTransactionId
-            };
+            toInsert.push({
+                packet: {
+                    update: walUpdateBytes(record),
+                    collaborationMessage: record.collaborationMessage,
+                    clientTransactionId
+                },
+                createdAt: record.createdAt
+            });
+            queuedIds.add(clientTransactionId);
+        }
+        if (!toInsert.length) {
+            this._pendingOutboundPackets = ordered;
+            return;
+        }
+        if (!ordered.length) {
+            this._pendingOutboundPackets = toInsert.map((item) => item.packet);
+            return;
+        }
+        let monotonic = true;
+        for (let i = 1; i < toInsert.length; i += 1) {
+            if (toInsert[i].createdAt < toInsert[i - 1].createdAt) {
+                monotonic = false;
+                break;
+            }
+        }
+        if (monotonic) {
+            const merged: CloudOutboundUpdatePacket[] = [];
+            let insertIndex = 0;
+            for (const queued of ordered) {
+                const queuedCreatedAt = queued.clientTransactionId
+                    ? createdAtById.get(queued.clientTransactionId)
+                    : undefined;
+                if (queuedCreatedAt !== undefined) {
+                    while (
+                        insertIndex < toInsert.length &&
+                        toInsert[insertIndex].createdAt < queuedCreatedAt
+                    ) {
+                        merged.push(toInsert[insertIndex].packet);
+                        insertIndex += 1;
+                    }
+                }
+                merged.push(queued);
+            }
+            while (insertIndex < toInsert.length) {
+                merged.push(toInsert[insertIndex].packet);
+                insertIndex += 1;
+            }
+            this._pendingOutboundPackets = merged;
+            return;
+        }
+        for (const item of toInsert) {
             const before = ordered.findIndex((queued) => {
                 const createdAt = queued.clientTransactionId
                     ? createdAtById.get(queued.clientTransactionId)
                     : undefined;
-                return createdAt !== undefined && createdAt > record.createdAt;
+                return createdAt !== undefined && createdAt > item.createdAt;
             });
             if (before >= 0) {
-                ordered.splice(before, 0, packet);
+                ordered.splice(before, 0, item.packet);
             } else {
-                ordered.push(packet);
+                ordered.push(item.packet);
             }
-            queuedIds.add(clientTransactionId);
         }
         this._pendingOutboundPackets = ordered;
     }
@@ -2910,6 +2959,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     for (const encoded of encodedUpdates) {
                         if (!this._applyServerState(base64ToU8(encoded))) {
                             applied = false;
+                            break;
                         }
                     }
                 } else if (!this._applyServerState(new Uint8Array())) {

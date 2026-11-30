@@ -23,6 +23,29 @@ import {
 import { recordCollabTrace } from '../../collab-trace';
 import { isTerminalDocumentError } from '../../cloud-adapter-support';
 
+function hasCoreGlyphTopologyEntry(entries: unknown): boolean {
+    if (!Array.isArray(entries)) {
+        return false;
+    }
+    for (const entry of entries) {
+        const raw = (entry as { path?: string | Array<string | number> | null })
+            ?.path;
+        const head = Array.isArray(raw)
+            ? String(raw[0] ?? '')
+            : typeof raw === 'string'
+              ? raw.replace(/^\./, '').split('.')[0]
+              : '';
+        if (
+            head === 'glyphCatalog' ||
+            head === 'glyphOrder' ||
+            head === 'glyphRevisions'
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 export const cloudPluginCatchUpMethods = {
     _syncGlyphCatchUpFromCommittedChange(entries, context) {
         if (context.origin !== 'remote') {
@@ -110,6 +133,15 @@ export const cloudPluginCatchUpMethods = {
         const isCoreChange =
             !context.documentId || context.documentId === FONT_CORE_DOCUMENT_ID;
         if (isCoreChange) {
+            if (
+                this._glyphRevisionSnapshotReady &&
+                Array.isArray(entries) &&
+                entries.length > 0 &&
+                glyphIds.length === 0 &&
+                !hasCoreGlyphTopologyEntry(entries)
+            ) {
+                return;
+            }
             this._catchUpFromCoreRevisionMap(glyphIds);
             return;
         }

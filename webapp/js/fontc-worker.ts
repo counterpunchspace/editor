@@ -119,6 +119,7 @@ let cachedPreviewBaseSubsetKey: string | null = null;
 let cachedPreviewClosureGlyphCount: number | null = null;
 let hasStagedPreviewDrawingOverlay = false;
 let fontCacheEpoch = 0;
+let lastAppliedCompileFeatureOverlay = '';
 const PERF_TRACE_CONTEXT_GLOBAL_KEY = '__cpPerfTraceContext';
 const MAX_DUMP_DRAWING_TARGETS = 256;
 
@@ -189,7 +190,11 @@ function handleDebugFontQuery(
 function applyCompileFeatureOverlay(data: { featureOverlay?: unknown }): void {
     const text =
         typeof data.featureOverlay === 'string' ? data.featureOverlay : '';
+    if (text === lastAppliedCompileFeatureOverlay) {
+        return;
+    }
     set_compile_feature_overlay(text);
+    lastAppliedCompileFeatureOverlay = text;
 }
 
 function stagePreviewKerningOverlayInWorker(kerningOverlay: unknown): string {
@@ -1008,7 +1013,6 @@ self.onmessage = async (event) => {
                 withProcess(messageTraceContext, 'worker', messageSpanId)
             );
 
-            let stagedKerningOverlay = false;
             try {
                 const kerningOverlay = Array.isArray(data.kerningOverlay)
                     ? data.kerningOverlay
@@ -1018,7 +1022,6 @@ self.onmessage = async (event) => {
                 if (isFusedPreview) {
                     if (kerningOverlay) {
                         stagePreviewKerningOverlayInWorker(kerningOverlay);
-                        stagedKerningOverlay = true;
                     } else {
                         clear_preview_kerning_overlay();
                     }
@@ -1276,16 +1279,10 @@ self.onmessage = async (event) => {
                     cachedPreviewClosureGlyphCount = null;
                     hasStagedPreviewDrawingOverlay = false;
                     try {
+                        // Clears both PREVIEW_OVERLAY and PREVIEW_KERNING_OVERLAY in Rust.
                         clear_preview_layer_overlay();
                     } catch {
                         // Preserve the primary compile error.
-                    }
-                    if (stagedKerningOverlay) {
-                        try {
-                            clear_preview_kerning_overlay();
-                        } catch {
-                            // Preserve the primary compile error.
-                        }
                     }
                 }
                 timelineMark(

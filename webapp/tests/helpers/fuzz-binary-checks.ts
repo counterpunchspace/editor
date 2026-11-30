@@ -108,6 +108,10 @@ export type RawFacts = {
         mismatches: string[];
         compileReady: boolean;
     };
+    tiles?: {
+        staleNames: string[];
+        outlinesHash: string | null;
+    };
 };
 
 export function locationKey(location: Location): string {
@@ -147,6 +151,34 @@ export type CollectBinaryFactsOptions = {
      * evaluate, saving a serial `readCompositesAndCompileReady` IPC round-trip.
      */
     checkComposites?: string[];
+    /**
+     * Skip model + HarfBuzz binary table extraction (used by
+     * `readCompiledOutlines` so both paths share one CSP-safe evaluator).
+     */
+    skipBinary?: boolean;
+    /** Skip fresh WASM compile (peers only need `editing` + `seedHash`). */
+    skipFreshCompile?: boolean;
+    /** Skip computing `seedHash` (used during editing-outline polling). */
+    skipSeedHash?: boolean;
+    /** Only compute and return `seedHash`. */
+    onlySeedHash?: boolean;
+    /** Only compute and return `composites` + `compileReady`. */
+    onlyComposites?: boolean;
+    /** Return early without shaping/hashing when `!compileReady`. */
+    skipReadIfNotCompileReady?: boolean;
+    /**
+     * Await editing-compile readiness in-browser (bounded 5s timeout matching
+     * `waitForEditingCompile`) before reading `composites` and `editingFont`.
+     */
+    awaitCompileReady?: boolean;
+    /**
+     * When provided, also compute the initial overview tile digest
+     * (`staleNames` + `outlinesHash`) in the same Playwright evaluate.
+     */
+    readTiles?: {
+        glyphNames: string[];
+        fixedLocation: Record<string, number>;
+    };
 };
 
 /**
@@ -165,73 +197,62 @@ export async function collectBinaryFacts(
             reuseFreshCompile,
             cacheKey,
             readOutlines,
-            checkComposites
+            checkComposites,
+            skipBinary,
+            skipFreshCompile,
+            skipSeedHash,
+            onlySeedHash,
+            onlyComposites,
+            skipReadIfNotCompileReady,
+            awaitCompileReady,
+            readTiles
         }) => {
             const w = window as any;
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const font = w.currentFontModel;
-            let composites:
-                { mismatches: string[]; compileReady: boolean } | undefined;
-            if (Array.isArray(checkComposites)) {
-                const mismatches: string[] = [];
-                for (const name of checkComposites) {
-                    for (const drawing of font?.findGlyph?.(name)?.drawings ??
-                        []) {
-                        if (!drawing.isAutomaticAlignedDrawing?.()) {
-                            continue;
-                        }
-                        drawing.invalidateLayoutCache?.();
-                        const layout =
-                            drawing.getAutomaticCompositionLayout?.();
-                        if (!layout) {
-                            continue;
-                        }
-                        drawing.components.forEach(
-                            (component: any, index: number) => {
-                                const placement = layout.placements?.[index];
-                                if (!placement) {
-                                    return;
-                                }
-                                const [x, y] = component.transform
-                                    ?.translation ?? [0, 0];
-                                if (
-                                    Math.abs(x - placement.translationX) >
-                                        0.5 ||
-                                    Math.abs(y - placement.translationY) > 0.5
-                                ) {
-                                    mismatches.push(
-                                        `${name}/${drawing.id} component ${index} at (${x}, ${y}), recomposes to (${placement.translationX}, ${placement.translationY})`
-                                    );
-                                }
-                            }
-                        );
-                        const width =
-                            drawing.getAutomaticCompositionDerivedWidth?.(
-                                layout
-                            );
-                        if (
-                            typeof width === 'number' &&
-                            Math.abs(drawing.width - width) > 0.5
-                        ) {
-                            mismatches.push(
-                                `${name}/${drawing.id} width ${drawing.width}, recomposes to ${width}`
-                            );
-                        }
-                    }
-                }
+            const isCompileReady = (): boolean => {
                 const fm = w.fontManager;
                 const autoCompileStatus =
                     w.autoCompileManager?.getStatus?.() || null;
-                const compileReady =
-                    !!fm?.currentFont &&
-                    (!fm.currentFont.needsRecompile ||
-                        (!!fm.editingFont && !autoCompileStatus?.isCompiling));
-                composites = { mismatches, compileReady };
-            }
-            let bytes: Uint8Array | null = null;
-            let binaryHash: string | undefined;
-            let seedHash: string | null = null;
-            let compileError: string | null = null;
+                if (!fm?.currentFont) return false;
+                if (!fm.currentFont.needsRecompile) {
+                    return true;
+                }
+                return !!fm.editingFont && !autoCompileStatus?.isCompiling;
+            };
+            const awaitCompileReadyIfNeeded = async (): Promise<void> => {
+                if (!awaitCompileReady || isCompileReady()) {
+                    return;
+                }
+                await new Promise<void>((resolve) => {
+                    let settled = false;
+                    const finish = () => {
+                        if (settled) return;
+                        settled = true;
+                        window.removeEventListener(
+                            'editingFontCompiled',
+                            onCompiled
+                        );
+                        clearInterval(pollTimer);
+                        clearTimeout(timeoutTimer);
+                        resolve();
+                    };
+                    const onCompiled = () => {
+                        if (isCompileReady()) {
+                            finish();
+                        }
+                    };
+                    window.addEventListener('editingFontCompiled', onCompiled);
+                    const pollTimer = setInterval(() => {
+                        if (isCompileReady()) {
+                            finish();
+                        }
+                    }, 25);
+                    // Match waitForEditingCompile's bounded 5s timeout + fallback
+                    // so coalesced remote anchor flows never hang.
+                    const timeoutTimer = setTimeout(finish, 5000);
+                });
+            };
             const hashBytes = async (
                 inputBytes: Uint8Array
             ): Promise<string> => {
@@ -306,45 +327,259 @@ export async function collectBinaryFacts(
                 }
                 return hashBytes(combined);
             };
-            const cachedFresh =
-                reuseFreshCompile && !readOutlines ? w[cacheKey] : null;
-            if (cachedFresh?.bytes instanceof Uint8Array) {
-                bytes = cachedFresh.bytes;
-                if (typeof cachedFresh.hash === 'string') {
-                    binaryHash = cachedFresh.hash;
+            const readOverviewTiles = async (): Promise<
+                | { staleNames: string[]; outlinesHash: string | null }
+                | undefined
+            > => {
+                if (!readTiles) {
+                    return undefined;
                 }
-            } else {
-                try {
-                    const documents =
-                        w.fontManager.buildWorkerSeedDocumentSet();
-                    if (readOutlines) {
-                        seedHash = await hashDocumentSet(documents);
+                const { glyphNames: names, fixedLocation } = readTiles;
+                const overview = w.glyphOverviewInstance;
+                const outlinesAt = async (at: Record<string, number>) => {
+                    const response = await w.fontCompilation.sendMessage({
+                        type: 'getAllGlyphOutlinesAtLocation',
+                        glyphNames: names,
+                        location: at
+                    });
+                    return (response?.outlines ?? []) as Array<{
+                        name: string;
+                        shapes: unknown;
+                        width: unknown;
+                    }>;
+                };
+                const binaryDigestsAt = async (at: Record<string, number>) => {
+                    const digests = new Map<string, string>();
+                    const response = await w.fontCompilation.sendMessage({
+                        type: 'getGlyphOutlinesBinary',
+                        glyphNames: names,
+                        location: at
+                    });
+                    const buffer = response?.buffer;
+                    if (!(buffer instanceof ArrayBuffer)) {
+                        return digests;
                     }
-                    await w.fullFontCompilation.seedWorkerDocumentSet(
-                        documents
-                    );
-                    w.fullFontCompilation.setCompileFeatureOverlay('');
-                    const compiled = await w.fullFontCompilation.compileCached(
-                        'user',
-                        readOutlines
-                            ? 'fuzz-fresh.ttf'
-                            : 'fuzz-binary-check.ttf'
-                    );
-                    bytes = new Uint8Array(compiled.result);
-                } catch (error) {
-                    if (readOutlines) {
-                        w[cacheKey] = null;
+                    const byteOffset = response.byteOffset ?? 0;
+                    const byteLength =
+                        response.byteLength ?? buffer.byteLength - byteOffset;
+                    if (byteLength < 4) {
+                        return digests;
                     }
-                    compileError =
-                        error instanceof Error ? error.message : String(error);
+                    const view = new DataView(buffer, byteOffset, byteLength);
+                    const binBytes = new Uint8Array(
+                        buffer,
+                        byteOffset,
+                        byteLength
+                    );
+                    const decoder = new TextDecoder('utf-8');
+                    const glyphCount = view.getUint32(0, true);
+                    let pos = 4;
+                    for (let g = 0; g < glyphCount; g++) {
+                        const nameLen = view.getUint16(pos, true);
+                        pos += 2;
+                        const name = decoder.decode(
+                            binBytes.subarray(pos, pos + nameLen)
+                        );
+                        pos += nameLen;
+                        const payloadStart = pos;
+                        const width = view.getFloat32(pos, true);
+                        pos += 21;
+                        const runCount = view.getUint16(pos, true);
+                        pos += 2;
+                        for (let r = 0; r < runCount; r++) {
+                            pos += 1;
+                            const cmdLen = view.getUint32(pos, true);
+                            pos += 4 + cmdLen;
+                        }
+                        let hash = 2166136261;
+                        for (let i = payloadStart; i < pos; i++) {
+                            hash ^= binBytes[i];
+                            hash = Math.imul(hash, 16777619);
+                        }
+                        digests.set(
+                            name,
+                            `bin:${width}:${runCount}:${(hash >>> 0)
+                                .toString(16)
+                                .padStart(8, '0')}`
+                        );
+                    }
+                    return digests;
+                };
+                const drawable = (outline?: {
+                    shapes: unknown;
+                    width: unknown;
+                }) =>
+                    outline
+                        ? JSON.stringify(
+                              { shapes: outline.shapes, width: outline.width },
+                              (k, v) =>
+                                  k === 'anchors' && Array.isArray(v)
+                                      ? [...v].sort((left, right) =>
+                                            String(left?.name).localeCompare(
+                                                String(right?.name)
+                                            )
+                                        )
+                                      : v
+                          )
+                        : null;
+                const tileLocation = overview?.currentLocation ?? {};
+                const tilesList = Array.from(
+                    overview?.tiles?.values?.() ?? []
+                ) as Array<{
+                    glyphName: string;
+                    cachedData?: {
+                        __compiledTileGlyph?: boolean;
+                        geometryDigest?: string;
+                        shapes?: unknown;
+                        width?: unknown;
+                    };
+                }>;
+                const sameLocation =
+                    JSON.stringify(tileLocation) ===
+                    JSON.stringify(fixedLocation);
+                const tileByName = new Map(
+                    tilesList.map((entry) => [entry.glyphName, entry])
+                );
+                const needsLegacyTileOutlines =
+                    sameLocation ||
+                    names.some((name) => {
+                        const cached = tileByName.get(name)?.cachedData;
+                        return !!cached && !cached.__compiledTileGlyph;
+                    });
+                const needsBinaryTileDigests = names.some(
+                    (name) =>
+                        !!tileByName.get(name)?.cachedData?.__compiledTileGlyph
+                );
+                const [atTileOrNull, atTileBinaryDigests] = await Promise.all([
+                    needsLegacyTileOutlines
+                        ? outlinesAt(tileLocation)
+                        : Promise.resolve(null),
+                    needsBinaryTileDigests
+                        ? binaryDigestsAt(tileLocation)
+                        : Promise.resolve(new Map<string, string>())
+                ]);
+                const atTile = atTileOrNull ?? [];
+                const atTileByName = new Map(
+                    atTile.map((outline) => [outline.name, outline] as const)
+                );
+                const staleNames: string[] = [];
+                for (const name of names) {
+                    const cached = tileByName.get(name)?.cachedData;
+                    const tileStale = cached?.__compiledTileGlyph
+                        ? typeof cached.geometryDigest === 'string' &&
+                          atTileBinaryDigests.has(name)
+                            ? cached.geometryDigest !==
+                              atTileBinaryDigests.get(name)
+                            : false
+                        : !!cached &&
+                          drawable({
+                              shapes: cached.shapes,
+                              width: cached.width
+                          }) !== drawable(atTileByName.get(name));
+                    if (tileStale) {
+                        staleNames.push(name);
+                    }
                 }
-            }
-            if (bytes && !binaryHash) {
-                binaryHash = await hashBytes(bytes);
-            }
-            if (readOutlines && bytes && binaryHash) {
-                w[cacheKey] = { bytes, hash: binaryHash };
-            }
+                if (staleNames.length > 0) {
+                    return { staleNames, outlinesHash: null };
+                }
+                const atFixed =
+                    sameLocation && atTileOrNull
+                        ? atTileOrNull
+                        : await outlinesAt(fixedLocation);
+                const atFixedByName = new Map(
+                    atFixed.map((outline) => [outline.name, outline] as const)
+                );
+                const canonical = JSON.stringify(
+                    names.map((name) => ({
+                        name,
+                        outline: drawable(atFixedByName.get(name))
+                    }))
+                );
+                const encoded = new TextEncoder().encode(canonical);
+                return {
+                    staleNames,
+                    outlinesHash: await hashBytes(encoded)
+                };
+            };
+            const checkCompositesNow = ():
+                { mismatches: string[]; compileReady: boolean } | undefined => {
+                if (!Array.isArray(checkComposites)) {
+                    return undefined;
+                }
+                const mismatches: string[] = [];
+                for (const name of checkComposites) {
+                    for (const drawing of font?.findGlyph?.(name)?.drawings ??
+                        []) {
+                        if (!drawing.isAutomaticAlignedDrawing?.()) {
+                            continue;
+                        }
+                        drawing.invalidateLayoutCache?.();
+                        const layout =
+                            drawing.getAutomaticCompositionLayout?.();
+                        if (!layout) {
+                            continue;
+                        }
+                        drawing.components.forEach(
+                            (component: any, index: number) => {
+                                const placement = layout.placements?.[index];
+                                if (!placement) {
+                                    return;
+                                }
+                                const [x, y] = component.transform
+                                    ?.translation ?? [0, 0];
+                                if (
+                                    Math.abs(x - placement.translationX) >
+                                        0.5 ||
+                                    Math.abs(y - placement.translationY) > 0.5
+                                ) {
+                                    mismatches.push(
+                                        `${name}/${drawing.id} component ${index} at (${x}, ${y}), recomposes to (${placement.translationX}, ${placement.translationY})`
+                                    );
+                                }
+                            }
+                        );
+                        const width =
+                            drawing.getAutomaticCompositionDerivedWidth?.(
+                                layout
+                            );
+                        if (
+                            typeof width === 'number' &&
+                            Math.abs(drawing.width - width) > 0.5
+                        ) {
+                            mismatches.push(
+                                `${name}/${drawing.id} width ${drawing.width}, recomposes to ${width}`
+                            );
+                        }
+                    }
+                }
+                return { mismatches, compileReady: isCompileReady() };
+            };
+            const shapeBytes = (
+                targetBytes: Uint8Array,
+                targetOutlines: {
+                    text: string;
+                    location: Record<string, number>;
+                }
+            ) => {
+                const targetBlob = hb.createBlob(new Uint8Array(targetBytes));
+                const targetFace = hb.createFace(targetBlob, 0);
+                const targetFont = hb.createFont(targetFace);
+                targetFont.setVariations?.(targetOutlines.location);
+                const buf = hb.createBuffer();
+                buf.addText(targetOutlines.text);
+                buf.guessSegmentProperties();
+                hb.shape(targetFont, buf);
+                const shaped = buf.json().map((g: any) => ({
+                    path: String(targetFont.glyphToPath(g.g)),
+                    advance: Math.round(Number(g.ax))
+                }));
+                buf.destroy();
+                targetFont.destroy();
+                targetFace.destroy();
+                targetBlob.destroy();
+                return shaped;
+            };
             const empty = {
                 model: {
                     axes: [],
@@ -375,7 +610,230 @@ export async function collectBinaryFacts(
                     tables: {}
                 }
             };
+            if (onlySeedHash) {
+                const documents =
+                    w.fontManager?.buildWorkerSeedDocumentSet?.() ?? null;
+                const seedHash = await hashDocumentSet(documents);
+                return {
+                    ...empty,
+                    compiledOutlines: {
+                        editing: null,
+                        fresh: null,
+                        freshHash: null,
+                        seedHash
+                    }
+                };
+            }
+            const compileReadyPromise = awaitCompileReadyIfNeeded();
+            const tilesPromise = compileReadyPromise.then(() =>
+                readOverviewTiles()
+            );
+            if (skipBinary) {
+                await compileReadyPromise;
+                const composites = checkCompositesNow();
+                if (
+                    onlyComposites ||
+                    (skipReadIfNotCompileReady &&
+                        composites &&
+                        !composites.compileReady)
+                ) {
+                    const tiles = await tilesPromise;
+                    return {
+                        ...empty,
+                        compiledOutlines: {
+                            editing: null,
+                            fresh: null,
+                            freshHash: null,
+                            seedHash: null
+                        },
+                        ...(composites ? { composites } : {}),
+                        ...(tiles ? { tiles } : {})
+                    };
+                }
+                const editingBytes: Uint8Array | null =
+                    w.fontManager?.editingFont ?? null;
+                if (!hb || !editingBytes || !readOutlines) {
+                    const tiles = await tilesPromise;
+                    return {
+                        ...empty,
+                        error: 'not compiled',
+                        compiledOutlines: {
+                            editing: null,
+                            fresh: null,
+                            freshHash: null,
+                            seedHash: null,
+                            error: 'not compiled'
+                        },
+                        ...(composites ? { composites } : {}),
+                        ...(tiles ? { tiles } : {})
+                    };
+                }
+                try {
+                    if (skipFreshCompile && skipSeedHash) {
+                        const tiles = await tilesPromise;
+                        return {
+                            ...empty,
+                            compiledOutlines: {
+                                editing: shapeBytes(editingBytes, readOutlines),
+                                fresh: null,
+                                freshHash: null,
+                                seedHash: null
+                            },
+                            ...(composites ? { composites } : {}),
+                            ...(tiles ? { tiles } : {})
+                        };
+                    }
+                    const documents =
+                        w.fontManager.buildWorkerSeedDocumentSet();
+                    const seedHash = await hashDocumentSet(documents);
+                    if (skipFreshCompile) {
+                        const tiles = await tilesPromise;
+                        return {
+                            ...empty,
+                            compiledOutlines: {
+                                editing: shapeBytes(editingBytes, readOutlines),
+                                fresh: null,
+                                freshHash: null,
+                                seedHash
+                            },
+                            ...(composites ? { composites } : {}),
+                            ...(tiles ? { tiles } : {})
+                        };
+                    }
+                    await w.fullFontCompilation.seedWorkerDocumentSet(
+                        documents
+                    );
+                    w.fullFontCompilation.setCompileFeatureOverlay('');
+                    const compiled = await w.fullFontCompilation.compileCached(
+                        'user',
+                        'fuzz-fresh.ttf'
+                    );
+                    const freshBytes = new Uint8Array(compiled.result);
+                    const freshHash = await hashBytes(freshBytes);
+                    const freshOutlines = shapeBytes(freshBytes, readOutlines);
+                    w[cacheKey] = {
+                        seedHash,
+                        bytes: freshBytes,
+                        hash: freshHash,
+                        freshOutlinesKey: JSON.stringify([
+                            readOutlines.text,
+                            readOutlines.location
+                        ]),
+                        freshOutlines
+                    };
+                    const tiles = await tilesPromise;
+                    return {
+                        ...empty,
+                        compiledOutlines: {
+                            editing: shapeBytes(editingBytes, readOutlines),
+                            fresh: freshOutlines,
+                            freshHash,
+                            seedHash
+                        },
+                        ...(composites ? { composites } : {}),
+                        ...(tiles ? { tiles } : {})
+                    };
+                } catch (error) {
+                    w[cacheKey] = null;
+                    const errMsg =
+                        error instanceof Error ? error.message : String(error);
+                    const tiles = await tilesPromise;
+                    return {
+                        ...empty,
+                        error: errMsg,
+                        compiledOutlines: {
+                            editing: null,
+                            fresh: null,
+                            freshHash: null,
+                            seedHash: null,
+                            error: errMsg
+                        },
+                        ...(composites ? { composites } : {}),
+                        ...(tiles ? { tiles } : {})
+                    };
+                }
+            }
+            let bytes: Uint8Array | null = null;
+            let binaryHash: string | undefined;
+            let seedHash: string | null = null;
+            let compileError: string | null = null;
+            let reusedBinaryFromSeedCache: any = null;
+            let reusedFreshOutlines: Array<{
+                path: string;
+                advance: number;
+            }> | null = null;
+            const outlinesKey = readOutlines
+                ? JSON.stringify([readOutlines.text, readOutlines.location])
+                : null;
+            const existingCache = w[cacheKey];
+            const cachedFresh =
+                reuseFreshCompile && !readOutlines ? existingCache : null;
+            if (cachedFresh?.bytes instanceof Uint8Array) {
+                bytes = cachedFresh.bytes;
+                if (typeof cachedFresh.hash === 'string') {
+                    binaryHash = cachedFresh.hash;
+                }
+                if (typeof cachedFresh.seedHash === 'string') {
+                    seedHash = cachedFresh.seedHash;
+                }
+                if (cachedFresh.binary) {
+                    reusedBinaryFromSeedCache = cachedFresh.binary;
+                }
+            } else {
+                try {
+                    const documents =
+                        w.fontManager.buildWorkerSeedDocumentSet();
+                    if (readOutlines) {
+                        seedHash = await hashDocumentSet(documents);
+                    }
+                    if (
+                        readOutlines &&
+                        seedHash &&
+                        existingCache?.seedHash === seedHash &&
+                        existingCache?.bytes instanceof Uint8Array
+                    ) {
+                        bytes = existingCache.bytes;
+                        if (typeof existingCache.hash === 'string') {
+                            binaryHash = existingCache.hash;
+                        }
+                        if (existingCache.binary) {
+                            reusedBinaryFromSeedCache = existingCache.binary;
+                        }
+                        if (
+                            existingCache.freshOutlinesKey === outlinesKey &&
+                            Array.isArray(existingCache.freshOutlines)
+                        ) {
+                            reusedFreshOutlines = existingCache.freshOutlines;
+                        }
+                    } else {
+                        await w.fullFontCompilation.seedWorkerDocumentSet(
+                            documents
+                        );
+                        w.fullFontCompilation.setCompileFeatureOverlay('');
+                        const compiled =
+                            await w.fullFontCompilation.compileCached(
+                                'user',
+                                readOutlines
+                                    ? 'fuzz-fresh.ttf'
+                                    : 'fuzz-binary-check.ttf'
+                            );
+                        bytes = new Uint8Array(compiled.result);
+                    }
+                } catch (error) {
+                    if (readOutlines) {
+                        w[cacheKey] = null;
+                    }
+                    compileError =
+                        error instanceof Error ? error.message : String(error);
+                }
+            }
+            if (bytes && !binaryHash) {
+                binaryHash = await hashBytes(bytes);
+            }
+            await compileReadyPromise;
+            const composites = checkCompositesNow();
             if (!hb || !bytes || !font) {
+                const tiles = await tilesPromise;
                 return {
                     ...empty,
                     error: compileError ?? 'no compiled font or model',
@@ -390,7 +848,8 @@ export async function collectBinaryFacts(
                               }
                           }
                         : {}),
-                    ...(composites ? { composites } : {})
+                    ...(composites ? { composites } : {}),
+                    ...(tiles ? { tiles } : {})
                 };
             }
             const plain = (value: unknown): any => {
@@ -648,6 +1107,49 @@ export async function collectBinaryFacts(
             };
 
             // ── Binary ───────────────────────────────────────────────────
+            if (reusedBinaryFromSeedCache) {
+                let compiledOutlines: RawFacts['compiledOutlines'];
+                if (readOutlines) {
+                    const editingBytes: Uint8Array | null =
+                        w.fontManager?.editingFont ?? null;
+                    if (!editingBytes) {
+                        compiledOutlines = {
+                            editing: null,
+                            fresh: null,
+                            freshHash: null,
+                            seedHash: null,
+                            error: 'not compiled'
+                        };
+                    } else {
+                        const editingOutlines = shapeBytes(
+                            editingBytes,
+                            readOutlines
+                        );
+                        const freshOutlines =
+                            reusedFreshOutlines ??
+                            shapeBytes(bytes, readOutlines);
+                        if (w[cacheKey] && !reusedFreshOutlines) {
+                            w[cacheKey].freshOutlinesKey = outlinesKey;
+                            w[cacheKey].freshOutlines = freshOutlines;
+                        }
+                        compiledOutlines = {
+                            editing: editingOutlines,
+                            fresh: freshOutlines,
+                            freshHash: binaryHash ?? null,
+                            seedHash
+                        };
+                    }
+                }
+                const tiles = await tilesPromise;
+                return {
+                    binaryHash,
+                    model,
+                    binary: reusedBinaryFromSeedCache,
+                    ...(compiledOutlines ? { compiledOutlines } : {}),
+                    ...(composites ? { composites } : {}),
+                    ...(tiles ? { tiles } : {})
+                };
+            }
             const blob = hb.createBlob(new Uint8Array(bytes));
             const face = hb.createFace(blob, 0);
             const fonts: any[] = [];
@@ -1053,27 +1555,41 @@ export async function collectBinaryFacts(
                         };
                     }
                 }
+                const extractedBinary = {
+                    glyphNames,
+                    outlines,
+                    unicodes,
+                    cmap,
+                    gsubFeatures,
+                    gsubScripts,
+                    substitutions,
+                    variationSamples,
+                    marks,
+                    kerning,
+                    names,
+                    tables
+                };
+                if (readOutlines && bytes && binaryHash) {
+                    w[cacheKey] = {
+                        seedHash,
+                        bytes,
+                        hash: binaryHash,
+                        binary: extractedBinary,
+                        freshOutlinesKey: outlinesKey,
+                        freshOutlines: compiledOutlines?.fresh ?? null
+                    };
+                }
+                const tiles = await tilesPromise;
                 return {
                     binaryHash,
                     model,
-                    binary: {
-                        glyphNames,
-                        outlines,
-                        unicodes,
-                        cmap,
-                        gsubFeatures,
-                        gsubScripts,
-                        substitutions,
-                        variationSamples,
-                        marks,
-                        kerning,
-                        names,
-                        tables
-                    },
+                    binary: extractedBinary,
                     ...(compiledOutlines ? { compiledOutlines } : {}),
-                    ...(composites ? { composites } : {})
+                    ...(composites ? { composites } : {}),
+                    ...(tiles ? { tiles } : {})
                 };
             } catch (error) {
+                const tiles = await tilesPromise;
                 return {
                     ...empty,
                     binaryHash,
@@ -1094,7 +1610,8 @@ export async function collectBinaryFacts(
                               }
                           }
                         : {}),
-                    ...(composites ? { composites } : {})
+                    ...(composites ? { composites } : {}),
+                    ...(tiles ? { tiles } : {})
                 };
             } finally {
                 for (const instance of fonts) {
@@ -1108,7 +1625,16 @@ export async function collectBinaryFacts(
             reuseFreshCompile: options?.reuseFreshCompile === true,
             cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY,
             readOutlines: options?.readOutlines ?? null,
-            checkComposites: options?.checkComposites ?? null
+            checkComposites: options?.checkComposites ?? null,
+            skipBinary: options?.skipBinary === true,
+            skipFreshCompile: options?.skipFreshCompile === true,
+            skipSeedHash: options?.skipSeedHash === true,
+            onlySeedHash: options?.onlySeedHash === true,
+            onlyComposites: options?.onlyComposites === true,
+            skipReadIfNotCompileReady:
+                options?.skipReadIfNotCompileReady === true,
+            awaitCompileReady: options?.awaitCompileReady === true,
+            readTiles: options?.readTiles ?? null
         }
     ) as Promise<RawFacts>;
 }

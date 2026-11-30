@@ -174,6 +174,8 @@ export const cloudPluginOpenMethods = {
         }
 
         beginLoadingCursor();
+        this._openGeneration = (this._openGeneration ?? 0) + 1;
+        const openGeneration = this._openGeneration;
         const urlSparse = readUrlState().sparse === true;
         const deferGlyphHydration =
             window.windowRole?.isLinkedWindow?.() === true ||
@@ -182,7 +184,8 @@ export const cloudPluginOpenMethods = {
         const openPromise = this._openAssetInternal(assetId, {
             awaitLiveBridge: true,
             sparseHydration: this._pendingSparseHydration || urlSparse,
-            deferGlyphHydration
+            deferGlyphHydration,
+            openGeneration
         });
         this._pendingSparseHydration = false;
         this._pendingOpenAsset = {
@@ -218,13 +221,22 @@ export const cloudPluginOpenMethods = {
             awaitLiveBridge?: boolean;
             sparseHydration?: boolean;
             deferGlyphHydration?: boolean;
+            openGeneration?: number;
         }
     ): Promise<void> {
+        let expectedGeneration =
+            options?.openGeneration ?? this._openGeneration ?? 0;
+        const isSuperseded = (): boolean =>
+            (this._openGeneration ?? 0) !== expectedGeneration;
+
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
         });
         if (!user) {
             throw new Error('Authentication required');
+        }
+        if (isSuperseded()) {
+            return;
         }
 
         void this._ensureCloudSizePolicy().then(() => {
@@ -232,9 +244,13 @@ export const cloudPluginOpenMethods = {
         });
 
         this._disconnectCurrent();
+        expectedGeneration = this._openGeneration ?? 0;
         void this._fetchAssetLimits(assetId);
 
         let { token, roomUrl } = await this._fetchRoomToken(assetId);
+        if (isSuperseded()) {
+            return;
+        }
 
         const hydrator = new CloudAdapter({
             assetId,
@@ -452,7 +468,9 @@ export const cloudPluginOpenMethods = {
                                 }
                             }
                         }
-                        hydratedFontJson = documentSet.assembleFontJson();
+                        hydratedFontJson = options?.deferGlyphHydration
+                            ? coreJson
+                            : documentSet.assembleFontJson();
                         hydratedShards = [
                             {
                                 documentId: FONT_CORE_DOCUMENT_ID,
@@ -489,6 +507,9 @@ export const cloudPluginOpenMethods = {
         } finally {
             hydrator.disconnect();
         }
+        if (isSuperseded()) {
+            return;
+        }
 
         // Fail closed: HTTP hydrate either produced shards or threw. Never
         // fall back to an unbounded full-room WebSocket bootstrap.
@@ -507,6 +528,9 @@ export const cloudPluginOpenMethods = {
                 }
             })
         );
+        if (isSuperseded()) {
+            return;
+        }
         if (openedShards.length > 0 && hydratedFontJson) {
             validateCloudExportForFontOpen(hydratedFontJson);
 
@@ -576,7 +600,7 @@ export const cloudPluginOpenMethods = {
                         'fontModelReady',
                         onFontModelReady
                     );
-                    if (this._activeAssetId !== assetId) {
+                    if (this._activeAssetId !== assetId || isSuperseded()) {
                         clearPendingBootstrapGlobals();
                         resolve();
                         return;

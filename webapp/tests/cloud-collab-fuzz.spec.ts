@@ -1234,10 +1234,17 @@ test.describe('cloud collaboration fuzz', () => {
                             let recompiledDuringPoll = false;
                             let compositeMismatches: string[];
                             let compileReady: boolean;
+                            let tileDigest:
+                                | {
+                                      staleNames: string[];
+                                      outlinesHash: string | null;
+                                  }
+                                | undefined;
                             if (isReference) {
                                 // Fuse M's fresh compile, seedHash, outline
-                                // shaping, binary fact collection, and
-                                // composite/compileReady check into one
+                                // shaping, binary fact collection, in-browser
+                                // compileReady wait, composite check, and
+                                // initial overview tile digest into one
                                 // Playwright IPC round-trip.
                                 rawBinary = await withinTime(
                                     collectBinaryFacts(window.page, {
@@ -1245,7 +1252,12 @@ test.describe('cloud collaboration fuzz', () => {
                                             text: FUZZ_TEXT,
                                             location: FUZZ_COMPARE_LOCATION
                                         },
-                                        checkComposites: compositeCheckNames
+                                        checkComposites: compositeCheckNames,
+                                        awaitCompileReady: true,
+                                        readTiles: {
+                                            glyphNames: FUZZ_GLYPHS,
+                                            fixedLocation: FUZZ_COMPARE_LOCATION
+                                        }
                                     }),
                                     180000,
                                     `${window.name}: compiling its font fresh & collecting binary facts`
@@ -1261,12 +1273,18 @@ test.describe('cloud collaboration fuzz', () => {
                                     rawBinary.composites?.mismatches ?? [];
                                 compileReady =
                                     rawBinary.composites?.compileReady ?? false;
+                                tileDigest = rawBinary.tiles;
                             } else {
                                 compiled = await withinTime(
                                     readCompiledOutlines(window.page, {
                                         skipFreshCompile: true,
                                         checkComposites: true,
-                                        skipReadIfNotCompileReady: true
+                                        awaitCompileReady: true,
+                                        skipReadIfNotCompileReady: true,
+                                        readTiles: {
+                                            glyphNames: FUZZ_GLYPHS,
+                                            fixedLocation: FUZZ_COMPARE_LOCATION
+                                        }
                                     }),
                                     180000,
                                     `${window.name}: reading its editing font & seed hash`
@@ -1275,6 +1293,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     compiled.composites?.mismatches ?? [];
                                 compileReady =
                                     compiled.composites?.compileReady ?? false;
+                                tileDigest = compiled.tiles;
                             }
                             if (!compileReady) {
                                 const tWaitC = performance.now();
@@ -1459,19 +1478,24 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                                 binMs = performance.now() - tBin;
                             }
-                            return { compiled, rawBinary };
+                            return { compiled, rawBinary, tileDigest };
                         };
-                        const readTiles = async () => {
+                        const settleTiles = async (initialTileDigest?: {
+                            staleNames: string[];
+                            outlinesHash: string | null;
+                        }) => {
                             const tTiles = performance.now();
-                            let tileDigest = await withinTime(
-                                overviewTileDigest(
-                                    window.page,
-                                    FUZZ_GLYPHS,
-                                    FUZZ_COMPARE_LOCATION
-                                ),
-                                60000,
-                                `${window.name}: reading its overview tiles`
-                            );
+                            let tileDigest =
+                                initialTileDigest ??
+                                (await withinTime(
+                                    overviewTileDigest(
+                                        window.page,
+                                        FUZZ_GLYPHS,
+                                        FUZZ_COMPARE_LOCATION
+                                    ),
+                                    60000,
+                                    `${window.name}: reading its overview tiles`
+                                ));
                             if (tileDigest.staleNames.length > 0) {
                                 await expect
                                     .poll(
@@ -1522,11 +1546,12 @@ test.describe('cloud collaboration fuzz', () => {
                             tilesMs = performance.now() - tTiles;
                             return tileDigest;
                         };
-                        const [{ compiled, rawBinary }, tileDigest] =
-                            await Promise.all([
-                                readOutlinesAndBinary(),
-                                readTiles()
-                            ]);
+                        const {
+                            compiled,
+                            rawBinary,
+                            tileDigest: initialTileDigest
+                        } = await readOutlinesAndBinary();
+                        const tileDigest = await settleTiles(initialTileDigest);
                         return {
                             window,
                             compiled,

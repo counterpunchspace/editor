@@ -1475,5 +1475,53 @@ describe('FontCompilation worker document readiness', () => {
                 errorSpy.mockRestore();
             }
         });
+
+        test('resetWorkerDocumentTracking clears in-flight storeFontJson dedup state so re-storing posts cleanly', async () => {
+            const posted = [];
+            const fontCompilation = new FontCompilation();
+            fontCompilation.worker = {
+                postMessage: jest.fn((message) => posted.push(message))
+            };
+            fontCompilation.isInitialized = true;
+
+            const payload = '{"glyphs":[]}';
+            const firstStore = fontCompilation.sendMessage({
+                type: 'storeFontJson',
+                babelfontJson: payload
+            });
+            expect(posted).toHaveLength(1);
+            expect(posted[0].type).toBe('storeFontJson');
+
+            // Reset tracking (e.g. openFont / clearCache) while first storeFontJson is in flight.
+            fontCompilation.resetWorkerDocumentTracking();
+
+            // Settle the old-epoch storeFontJson response.
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: posted[0].id,
+                    type: 'storeFontJson',
+                    success: true
+                }
+            });
+            await firstStore;
+
+            // A subsequent storeFontJson with the same payload must NOT join the
+            // stale promise — it must post a fresh storeFontJson to the worker.
+            const secondStore = fontCompilation.sendMessage({
+                type: 'storeFontJson',
+                babelfontJson: payload
+            });
+            expect(posted).toHaveLength(2);
+            expect(posted[1].type).toBe('storeFontJson');
+
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: posted[1].id,
+                    type: 'storeFontJson',
+                    success: true
+                }
+            });
+            await secondStore;
+        });
     });
 });

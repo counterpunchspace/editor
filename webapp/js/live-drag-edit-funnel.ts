@@ -138,6 +138,14 @@ export class LiveDragEditFunnel {
                 await this.activeCommit;
                 continue;
             }
+            if (
+                this.asyncPrepareCount > 0 ||
+                this.runningRequest ||
+                this.queuedRequest
+            ) {
+                await this.drainAndClearQueued();
+                continue;
+            }
             if (this.commitTimer !== null) {
                 window.clearTimeout(this.commitTimer);
                 this.commitTimer = null;

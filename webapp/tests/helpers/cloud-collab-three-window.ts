@@ -1457,7 +1457,7 @@ export async function waitForSettledCollabWork(
     await expect
         .poll(() => unsettledCollabWork(pages), {
             timeout: timeoutMs,
-            intervals: [500, 1000],
+            intervals: [50, 100, 250, 500],
             message: `${label}: earlier catch-ups and cascades settle`
         })
         .toEqual([]);

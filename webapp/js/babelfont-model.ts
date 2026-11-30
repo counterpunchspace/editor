@@ -17705,16 +17705,31 @@ export class Font extends ModelBase {
                     recordAndMarkDirty(this, 'features', oldFeatures, features);
                 }
 
-                for (const name of deletedNames) {
-                    const index = this._data.glyphs.findIndex(
-                        (glyph: Unsafe) => glyph.name === name
-                    );
-                    if (index < 0) {
-                        continue;
+                const deletedNameSet = new Set(deletedNames);
+                const removedByName = new Map<string, Unsafe>();
+                const survivingGlyphs: Unsafe[] = [];
+                for (let i = 0; i < this._data.glyphs.length; i += 1) {
+                    const glyph = this._data.glyphs[i];
+                    const name = glyph?.name;
+                    if (
+                        typeof name === 'string' &&
+                        deletedNameSet.has(name) &&
+                        !removedByName.has(name)
+                    ) {
+                        removedByName.set(name, glyph);
+                    } else {
+                        survivingGlyphs.push(glyph);
                     }
-                    const removedGlyph = this._data.glyphs[index];
-                    this._data.glyphs.splice(index, 1);
-                    recordRemoveAndMarkDirty(['glyphs', name], removedGlyph);
+                }
+                this._data.glyphs = survivingGlyphs;
+                for (const name of deletedNames) {
+                    const removedGlyph = removedByName.get(name);
+                    if (removedGlyph !== undefined) {
+                        recordRemoveAndMarkDirty(
+                            ['glyphs', name],
+                            removedGlyph
+                        );
+                    }
                 }
 
                 this._glyphWrappers = null;

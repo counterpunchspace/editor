@@ -2226,10 +2226,64 @@ function diffYArrayOrder(
  * Used by `_replaceYArrayContents` to avoid full teardown+rebuild
  * when the array length changes.
  */
+function canonicalDiffKey(value: unknown): string {
+    if (value === null) return 'null';
+    if (value === undefined) return 'u';
+    const type = typeof value;
+    if (type === 'string') return `s:${value as string}`;
+    if (type === 'number') {
+        const num = value as number;
+        return Number.isFinite(num) ? `n:${num}` : 'null';
+    }
+    if (type === 'boolean') return (value as boolean) ? 'b:1' : 'b:0';
+    const plain =
+        isYMap(value) || isYArray(value)
+            ? (value as { toJSON(): unknown }).toJSON()
+            : value;
+    return `o:${canonicalSerializeForDiff(plain)}`;
+}
+
+function canonicalSerializeForDiff(value: unknown): string {
+    if (value === null || value === undefined) return 'null';
+    const type = typeof value;
+    if (type === 'string') return JSON.stringify(value);
+    if (type === 'number') {
+        return Number.isFinite(value as number) ? String(value) : 'null';
+    }
+    if (type === 'boolean') return (value as boolean) ? 'true' : 'false';
+    if (Array.isArray(value)) {
+        let out = '[';
+        for (let i = 0; i < value.length; i += 1) {
+            if (i > 0) out += ',';
+            out += canonicalSerializeForDiff(value[i]);
+        }
+        return `${out}]`;
+    }
+    if (type === 'object') {
+        const record = value as Record<string, unknown>;
+        const keys = Object.keys(record).sort();
+        let out = '{';
+        let written = 0;
+        for (let i = 0; i < keys.length; i += 1) {
+            const key = keys[i];
+            const entry = record[key];
+            if (entry === undefined) continue;
+            if (written > 0) out += ',';
+            out += `${JSON.stringify(key)}:${canonicalSerializeForDiff(entry)}`;
+            written += 1;
+        }
+        return `${out}}`;
+    }
+    return JSON.stringify(value) ?? 'null';
+}
+
 export function diffYArray(arr: Y.Array<unknown>, nextValues: unknown[]): void {
-    const serialize = (value: unknown) => JSON.stringify(value);
-    diffYArrayWith(arr, nextValues, serialize, serialize, (value) =>
-        toYType(value)
+    diffYArrayWith(
+        arr,
+        nextValues,
+        canonicalDiffKey,
+        canonicalDiffKey,
+        (value) => toYType(value)
     );
 }
 
@@ -3526,6 +3580,13 @@ export function setYPath(
             }
             if (isYMap(existing) && isPlainObject(value)) {
                 replaceYMapContents(existing, value as Record<string, unknown>);
+                return;
+            }
+            if (
+                !isYMap(existing) &&
+                !isYArray(existing) &&
+                existing === value
+            ) {
                 return;
             }
             current.delete(idx, 1);

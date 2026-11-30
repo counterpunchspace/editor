@@ -194,24 +194,6 @@ impl GraphBuilder {
         for glyph in font.glyphs.iter() {
             builder.intern(&glyph.name);
         }
-        // Pre-intern font-level feature classes once into `Vec<u32>` so
-        // repeated `@class` references in FEA statements copy integer IDs
-        // without cloning `Vec<SmolStr>` or re-hashing glyph names. Inline FEA
-        // `GlyphClassDefinition` statements still override these entries.
-        for (name, class) in &font.features.classes {
-            let members: Vec<u32> = class
-                .code
-                .split_whitespace()
-                .filter(|tok| !tok.is_empty())
-                .map(|tok| {
-                    let smol = SmolStr::from(tok);
-                    builder.intern(&smol)
-                })
-                .collect();
-            builder
-                .class_definitions
-                .insert(SmolStr::from(name.as_str()), members);
-        }
         builder
     }
 
@@ -570,5 +552,41 @@ mod tests {
         assert!(closed_b.contains(&SmolStr::from("b.sc")));
         assert!(!closed_b.contains(&SmolStr::from("a.sc")));
         assert!(!closed_b.contains(&SmolStr::from("c.sc")));
+    }
+
+    #[test]
+    fn m22_class_comments_and_nested_class_refs_do_not_pollute_graph() {
+        let mut font = Font::new();
+        for name in ["a", "b", "c", "a.alt", "b.alt", "c.alt"] {
+            font.glyphs.push(babelfont::Glyph::new(name));
+        }
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["classes"] = serde_json::json!({
+            "base": { "code": "a b # comment words", "automatic": false },
+            "src": { "code": "@base c # nested ref", "automatic": false },
+            "dst": { "code": "a.alt b.alt c.alt", "automatic": false }
+        });
+        font_val["features"]["features"] = serde_json::json!([
+            ["ss01", { "code": "sub @src by @dst;", "automatic": false }]
+        ]);
+        let font: Font = serde_json::from_value(font_val).unwrap();
+
+        let graph = GsubClosureGraph::build(&font).expect("graph build should succeed");
+        assert!(
+            !graph.name_to_id.contains_key(&SmolStr::from("#")),
+            "comment marker must not be interned"
+        );
+        assert!(
+            !graph.name_to_id.contains_key(&SmolStr::from("comment")),
+            "comment prose must not be interned"
+        );
+        assert!(
+            !graph.name_to_id.contains_key(&SmolStr::from("@base")),
+            "nested @class token must not be interned as a glyph name"
+        );
+        let closed_b = graph.close(&[SmolStr::from("b")].into_iter().collect());
+        assert!(closed_b.contains(&SmolStr::from("b.alt")));
+        let closed_c = graph.close(&[SmolStr::from("c")].into_iter().collect());
+        assert!(closed_c.contains(&SmolStr::from("c.alt")));
     }
 }
