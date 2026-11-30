@@ -5861,15 +5861,19 @@ export class PatchSyncEngine {
         }
         const nameValue = glyphMap.get('name');
         const docName =
-            typeof nameValue === 'string' && nameValue ? nameValue : glyphId;
+            typeof nameValue === 'string' && nameValue ? nameValue : null;
         const catalogEntry = catalog?.[glyphId];
-        const name =
+        const catalogName =
             catalogEntry &&
             catalogEntry.deleted !== true &&
             typeof catalogEntry.name === 'string' &&
             catalogEntry.name
                 ? catalogEntry.name
-                : docName;
+                : null;
+        // A real glyph name from the shard always wins; the catalog only fills
+        // the fallback when a shard arrives before its name field (matching
+        // `_rebuildGlyphNameIndexFromDocs` + `_aliasResidentGlyphNamesFromCatalog`).
+        const name = docName ?? catalogName ?? glyphId;
         const previousName = this._glyphNameById.get(glyphId);
         if (previousName && previousName !== name) {
             if (this._glyphIdByName.get(previousName) === glyphId) {

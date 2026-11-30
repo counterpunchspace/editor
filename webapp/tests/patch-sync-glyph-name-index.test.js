@@ -74,3 +74,25 @@ test('an added glyph whose name a delete removed from glyphOrder before it appli
     engine._renewGlyphOrderEntry('missing');
     expect(names()).toEqual(['A', 'fuzz.renamed', 'B']);
 });
+
+test('incremental name index sync prefers the glyph shard’s new name over a stale catalog name', () => {
+    const { engine, json, idOf } = engineWith(['A', 'fuzz.old']);
+    const glyphId = idOf('fuzz.old');
+    const doc = engine._glyphDocs.get(glyphId);
+
+    // Remote rename catch-up updates the glyph shard before catalog:2 arrives.
+    doc.getMap('glyph').set('name', 'fuzz.new');
+    expect(json.glyphCatalog[glyphId].name).toBe('fuzz.old');
+
+    engine._syncSingleGlyphNameIndexFromDoc(glyphId, doc);
+
+    expect(engine._glyphNameById.get(glyphId)).toBe('fuzz.new');
+    expect(engine._glyphIdByName.get('fuzz.new')).toBe(glyphId);
+    expect(engine._glyphIdByName.has('fuzz.old')).toBe(false);
+
+    // When a shard arrives without a name field, fall back to the catalog name.
+    doc.getMap('glyph').delete('name');
+    engine._syncSingleGlyphNameIndexFromDoc(glyphId, doc);
+    expect(engine._glyphNameById.get(glyphId)).toBe('fuzz.old');
+    expect(engine._glyphIdByName.get('fuzz.old')).toBe(glyphId);
+});
