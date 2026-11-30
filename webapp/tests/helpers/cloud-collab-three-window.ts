@@ -1067,33 +1067,85 @@ export async function readRoomCounters(
  * settles on its own after `REMOTE_CASCADE_PREVIEW_MAX_MS` and writes the
  * glyph, so it lands in whatever is measured next.
  */
+export type WindowCollabWorkAndMeta = {
+    unsettledWork: string[];
+    liveGlyphs: string[];
+    glyphNameEntries: Array<[string, string]> | null;
+    layoutIds: string[] | null;
+};
+
+/**
+ * Inspect a single window’s pending catch-ups and collaborator cascades,
+ * optionally also returning live glyph names and (on main) glyph-id/layout-id
+ * metadata in the same CSP-safe `page.evaluate` round-trip.
+ */
+export async function readWindowCollabWorkAndMeta(
+    page: Page,
+    options: { includeLive?: boolean; wantMainMeta?: boolean } = {}
+): Promise<WindowCollabWorkAndMeta> {
+    return page.evaluate(
+        ({ includeLive, wantMainMeta }) => {
+            const w = window as any;
+            const plugin = w.cloudPlugin;
+            const preview = w.remoteCascadePreview;
+            const unsettledWork = [
+                ...[...(plugin?._glyphCatchUpInFlight ?? [])].map(
+                    (id: string) => `catch-up ${id}`
+                ),
+                ...[...(plugin?._glyphCatchUpAgain ?? [])].map(
+                    (id: string) => `catch-up again ${id}`
+                ),
+                ...[...(plugin?._glyphCatchUpRetryIds ?? [])].map(
+                    (id: string) => `catch-up retry ${id}`
+                ),
+                ...(preview?.pendingTargets ?? []).map(
+                    (target: { glyphName: string; layerId: string }) =>
+                        `preview ${target.glyphName}/${target.layerId}`
+                ),
+                ...(preview?.pendingChecks ?? []).map(
+                    (glyphName: string) => `check ${glyphName}`
+                )
+            ];
+            let liveGlyphs: string[] = [];
+            if (includeLive) {
+                const session = plugin?._liveSession;
+                const bridge = w.changeBridge;
+                const liveIds: string[] = session?.liveDocumentIds?.() ?? [];
+                liveGlyphs = liveIds
+                    .filter((id) => id.startsWith('glyph:'))
+                    .map(
+                        (id) =>
+                            bridge?._glyphNameById?.get(
+                                id.slice('glyph:'.length)
+                            ) ?? id
+                    );
+            }
+            return {
+                unsettledWork,
+                liveGlyphs,
+                glyphNameEntries: wantMainMeta
+                    ? ([
+                          ...(w.changeBridge?._glyphNameById ?? new Map())
+                      ] as Array<[string, string]>)
+                    : null,
+                layoutIds: wantMainMeta
+                    ? ((w.patchSyncEngine?.layoutDocumentIds?.() ??
+                          []) as string[])
+                    : null
+            };
+        },
+        {
+            includeLive: options.includeLive === true,
+            wantMainMeta: options.wantMainMeta === true
+        }
+    );
+}
+
 export async function unsettledCollabWork(pages: Page[]): Promise<string[]> {
     const perPage = await Promise.all(
         pages.map(async (page, index) => {
-            const work: string[] = await page.evaluate(() => {
-                const w = window as any;
-                const plugin = w.cloudPlugin;
-                const preview = w.remoteCascadePreview;
-                return [
-                    ...[...(plugin?._glyphCatchUpInFlight ?? [])].map(
-                        (id: string) => `catch-up ${id}`
-                    ),
-                    ...[...(plugin?._glyphCatchUpAgain ?? [])].map(
-                        (id: string) => `catch-up again ${id}`
-                    ),
-                    ...[...(plugin?._glyphCatchUpRetryIds ?? [])].map(
-                        (id: string) => `catch-up retry ${id}`
-                    ),
-                    ...(preview?.pendingTargets ?? []).map(
-                        (target: { glyphName: string; layerId: string }) =>
-                            `preview ${target.glyphName}/${target.layerId}`
-                    ),
-                    ...(preview?.pendingChecks ?? []).map(
-                        (glyphName: string) => `check ${glyphName}`
-                    )
-                ];
-            });
-            return work.map((item) => `window ${index}: ${item}`);
+            const { unsettledWork } = await readWindowCollabWorkAndMeta(page);
+            return unsettledWork.map((item) => `window ${index}: ${item}`);
         })
     );
     return perPage.flat();

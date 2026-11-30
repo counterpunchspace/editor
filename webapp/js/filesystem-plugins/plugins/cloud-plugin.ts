@@ -41,18 +41,25 @@ import {
     type CloudShardIoOptions
 } from '../../cloud-adapter';
 import {
+    abortSignalWithTimeout,
     CLOUD_SUBSCRIPTION_LAPSED_CODE,
     CLOUD_SUBSCRIPTION_LAPSED_MESSAGE,
     createMicrotaskRevisionLookup,
     rememberLoadedDocumentLogCursor,
     rememberLoadedDocumentLogCursors
 } from '../../cloud-adapter-support';
-import { cloudPluginOpenMethods } from './cloud-plugin-open';
+import {
+    cloudPluginOpenMethods,
+    type CloudPluginOpenHost
+} from './cloud-plugin-open';
 import { cloudPluginSaveAsMethods } from './cloud-plugin-save-as';
 import { cloudPluginLiveMethods } from './cloud-plugin-live';
 import { cloudPluginSharingMethods } from './cloud-plugin-sharing';
 import { cloudPluginMeasureMethods } from './cloud-plugin-measure';
-import { cloudPluginCatchUpMethods } from './cloud-plugin-catch-up';
+import {
+    cloudPluginCatchUpMethods,
+    type CloudPluginCatchUpHost
+} from './cloud-plugin-catch-up';
 import { isTransferCancelled } from '../cancellable-shard-transfer';
 import {
     CloudLiveSession,
@@ -3566,32 +3573,38 @@ export class CloudPlugin extends FilesystemPlugin {
         }
     }
 
+    private _asCatchUpHost(): CloudPluginCatchUpHost {
+        return this as unknown as CloudPluginCatchUpHost;
+    }
+
     private _syncGlyphCatchUpFromCommittedChange: CommittedChangeListener = (
         entries,
         context
     ) =>
         cloudPluginCatchUpMethods._syncGlyphCatchUpFromCommittedChange.call(
-            this,
+            this._asCatchUpHost(),
             entries,
             context
         );
 
     private _catchUpFromCoreRevisionMap(extraUnloadedIds?: string[]): void {
         cloudPluginCatchUpMethods._catchUpFromCoreRevisionMap.call(
-            this,
+            this._asCatchUpHost(),
             extraUnloadedIds
         );
     }
 
     private _catchUpMissingCatalogGlyphs(): void {
-        cloudPluginCatchUpMethods._catchUpMissingCatalogGlyphs.call(this);
+        cloudPluginCatchUpMethods._catchUpMissingCatalogGlyphs.call(
+            this._asCatchUpHost()
+        );
     }
 
     private _editingSubsetGlyphIdsForCatchUp(
         bridge: PatchSyncEngine
     ): string[] {
         return cloudPluginCatchUpMethods._editingSubsetGlyphIdsForCatchUp.call(
-            this,
+            this._asCatchUpHost(),
             bridge
         );
     }
@@ -3601,7 +3614,7 @@ export class CloudPlugin extends FilesystemPlugin {
         prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
     ): string[] {
         return cloudPluginCatchUpMethods._staleGlyphIdsForCatchUp.call(
-            this,
+            this._asCatchUpHost(),
             bridge,
             prefetchedTokens
         );
@@ -3613,7 +3626,7 @@ export class CloudPlugin extends FilesystemPlugin {
         subsetIds: ReadonlySet<string> | string[]
     ): boolean {
         return cloudPluginCatchUpMethods._glyphIdEligibleForCatchUp.call(
-            this,
+            this._asCatchUpHost(),
             bridge,
             glyphId,
             subsetIds
@@ -3626,7 +3639,7 @@ export class CloudPlugin extends FilesystemPlugin {
         prefetchedTokenByGlyphId?: ReadonlyMap<string, string>
     ): void {
         cloudPluginCatchUpMethods._enqueueGlyphCatchUp.call(
-            this,
+            this._asCatchUpHost(),
             glyphIds,
             options,
             prefetchedTokenByGlyphId
@@ -3635,7 +3648,7 @@ export class CloudPlugin extends FilesystemPlugin {
 
     private _scheduleGlyphCatchUpRetry(glyphIds: string[]): void {
         cloudPluginCatchUpMethods._scheduleGlyphCatchUpRetry.call(
-            this,
+            this._asCatchUpHost(),
             glyphIds
         );
     }
@@ -4098,7 +4111,10 @@ export class CloudPlugin extends FilesystemPlugin {
      *     `fontModelReady`, then rebind the adapter to it.
      */
     async openAsset(assetId: string): Promise<void> {
-        return cloudPluginOpenMethods.openAsset.call(this, assetId);
+        return cloudPluginOpenMethods.openAsset.call(
+            this as unknown as CloudPluginOpenHost,
+            assetId
+        );
     }
 
     async saveAs(name: string): Promise<string> {
@@ -4859,7 +4875,8 @@ export class CloudPlugin extends FilesystemPlugin {
             }),
             // This editor reads room layout 2 (features, catalog and kerning
             // rooms); the website refuses older editors for such fonts.
-            body: JSON.stringify({ roomLayout: ROOM_LAYOUT_VERSION })
+            body: JSON.stringify({ roomLayout: ROOM_LAYOUT_VERSION }),
+            signal: abortSignalWithTimeout(undefined, 15_000)
         });
         const body = await resp.text().catch(() => '');
         let data: {

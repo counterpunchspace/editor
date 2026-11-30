@@ -559,17 +559,26 @@ function requireGeometryChildMap(
 export function writeDrawingGeometry(
     drawingMap: Y.Map<unknown>,
     shapes: unknown[],
-    toYType: (value: unknown) => unknown = (value) => value
+    toYType: (value: unknown) => unknown = (value) => value,
+    updateYMap?: (
+        existing: Y.Map<unknown>,
+        next: Record<string, unknown>
+    ) => void
 ): void {
     // Public callers (external imports, Python, tests) do not necessarily
     // hold a transaction. Nested transactions join an existing one in Yjs.
     if (drawingMap.doc) {
         drawingMap.doc.transact(() => {
-            writeDrawingGeometryInTransaction(drawingMap, shapes, toYType);
+            writeDrawingGeometryInTransaction(
+                drawingMap,
+                shapes,
+                toYType,
+                updateYMap
+            );
         });
         return;
     }
-    writeDrawingGeometryInTransaction(drawingMap, shapes, toYType);
+    writeDrawingGeometryInTransaction(drawingMap, shapes, toYType, updateYMap);
 }
 
 function geometryShapesEqual(a: GeometryShape[], b: GeometryShape[]): boolean {
@@ -608,7 +617,11 @@ function geometryShapesEqual(a: GeometryShape[], b: GeometryShape[]): boolean {
 function writeDrawingGeometryInTransaction(
     drawingMap: Y.Map<unknown>,
     shapes: unknown[],
-    toYType: (value: unknown) => unknown
+    toYType: (value: unknown) => unknown,
+    updateYMap?: (
+        existing: Y.Map<unknown>,
+        next: Record<string, unknown>
+    ) => void
 ): void {
     const { topology, positions, shapeData } = splitShapesForYDoc(shapes);
     const previousTopologyRaw = yMapGet(
@@ -666,7 +679,14 @@ function writeDrawingGeometryInTransaction(
         ) {
             continue;
         }
-        shapeDataMap.set(key, toYType(value));
+        if (isYMap(current) && updateYMap) {
+            // Mutate existing shapeData Y.Map entries field-by-field instead
+            // of replacing the whole map so concurrent edits to disjoint
+            // component fields (e.g. transform vs format_specific) merge.
+            updateYMap(current, value);
+        } else {
+            shapeDataMap.set(key, toYType(value));
+        }
     }
 
     // Positions of removed nodes are never deleted: a concurrent topology

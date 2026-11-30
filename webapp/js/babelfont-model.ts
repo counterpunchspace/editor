@@ -4627,7 +4627,7 @@ function localMetricsKeyPublicToStorage(
 
     if (font) {
         const glyphMatch = matchGlyphNamePrefix(
-            font.getGlyphNamesByLengthDesc(),
+            font._getGlyphNameSet(),
             localBody
         );
         if (glyphMatch && glyphMatch.rest === '') {
@@ -4776,7 +4776,7 @@ function parseMetricsKey(
     font: Font,
     rawKey: string
 ): ParsedMetricsKey | { error: string } {
-    return parseMetricsKeyText(rawKey, font.getGlyphNamesByLengthDesc());
+    return parseMetricsKeyText(rawKey, font._getGlyphNameSet());
 }
 
 function applyMetricOperation(
@@ -14166,6 +14166,7 @@ export class Font extends ModelBase {
      * alongside `_reverseComponentIndex` whenever glyphs are added/removed/renamed.
      */
     private _glyphNamesByLengthDesc: string[] | null = null;
+    private _glyphNameSet: Set<string> | null = null;
 
     constructor(data: Babelfont.Font) {
         super(normalizeLegacyGlyphsRtlKerning(data));
@@ -15885,6 +15886,7 @@ export class Font extends ModelBase {
     invalidateReverseComponentIndex(): void {
         this._reverseComponentIndex = null;
         this._glyphNamesByLengthDesc = null;
+        this._glyphNameSet = null;
         this._metricsKeyDependencyEntries = null;
         this._metricsKeyDependencyLookup = null;
     }
@@ -15913,6 +15915,18 @@ export class Font extends ModelBase {
             this._glyphNamesByLengthDesc = names;
         }
         return this._glyphNamesByLengthDesc;
+    }
+
+    /** @internal O(1)-lookup glyph name set for metrics-key prefix matching. */
+    _getGlyphNameSet(): ReadonlySet<string> {
+        if (!this._glyphNameSet) {
+            const names = new Set<string>();
+            for (const g of this._data.glyphs) {
+                if (g && g.name) names.add(g.name);
+            }
+            this._glyphNameSet = names;
+        }
+        return this._glyphNameSet;
     }
 
     findDirectGlyphsUsingComponent(componentGlyphName: string): string[] {

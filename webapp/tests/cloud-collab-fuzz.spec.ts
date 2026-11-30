@@ -68,6 +68,7 @@ import {
     summarizeRoomTraffic,
     fontRoomDocumentIds,
     readRoomCounters,
+    readWindowCollabWorkAndMeta,
     describeStaleTiles,
     diffRoomCounters,
     expectMinimalRoomTraffic,
@@ -110,6 +111,7 @@ import {
     diagnoseStaleCompile,
     loadFuzzFont,
     openFuzzGlyph,
+    runFuzzWindowPrep,
     metricsKeyMismatches,
     parseMetricsKey,
     readChangeLogTail,
@@ -2777,206 +2779,12 @@ test.describe('cloud collaboration fuzz', () => {
                                       targetStationId: openTarget.stationId
                                   }
                                 : null;
-                        const first = await fuzzWindow.page.evaluate(
-                            async ({
-                                includeMeta,
-                                paintNames,
-                                openRequest
-                            }) => {
-                                const w = window as any;
-                                let openedSelected: string | null = null;
-                                if (openRequest) {
-                                    const canvas = w.glyphCanvas;
-                                    const editor = canvas.textRunEditor;
-                                    const axes = canvas.axesManager;
-                                    if (
-                                        editor.textBuffer ===
-                                            openRequest.text &&
-                                        canvas.outlineEditor?.active === true &&
-                                        canvas.outlineEditor
-                                            ?.currentGlyphName ===
-                                            openRequest.name &&
-                                        canvas.outlineEditor
-                                            ?.selectedDrawingId ===
-                                            openRequest.targetStationId &&
-                                        Number(
-                                            axes?.variationSettings?.wght
-                                        ) === openRequest.location
-                                    ) {
-                                        openedSelected =
-                                            openRequest.targetStationId;
-                                    } else {
-                                        if (
-                                            editor.textBuffer !==
-                                            openRequest.text
-                                        ) {
-                                            editor.setTextBuffer(
-                                                openRequest.text
-                                            );
-                                            await editor.shapeText?.(true);
-                                        }
-                                        const index = (
-                                            editor.glyphNameBuffer ?? []
-                                        ).indexOf(openRequest.name);
-                                        if (index >= 0) {
-                                            await editor.selectGlyphByIndex(
-                                                index,
-                                                true
-                                            );
-                                        }
-                                        canvas.outlineEditor.active = true;
-                                        canvas.outlineEditor.currentGlyphName =
-                                            openRequest.name;
-                                        w.fontManager?.notifyActiveEditorGlyphRoom?.();
-                                        axes?.setVariation?.(
-                                            'wght',
-                                            openRequest.location
-                                        );
-                                        axes?.call?.(
-                                            'onSliderChange',
-                                            'wght',
-                                            openRequest.location
-                                        );
-                                        await canvas.doUIUpdateAsync?.();
-                                        const beforeAutoSelect =
-                                            canvas.outlineEditor
-                                                .selectedDrawingId;
-                                        await canvas.outlineEditor.autoSelectMatchingDrawing?.();
-                                        if (
-                                            canvas.outlineEditor
-                                                .selectedDrawingId !==
-                                                beforeAutoSelect ||
-                                            canvas.outlineEditor
-                                                .selectedDrawingId !==
-                                                openRequest.targetStationId
-                                        ) {
-                                            await canvas.doUIUpdateAsync?.();
-                                        }
-                                        openedSelected =
-                                            canvas.outlineEditor
-                                                ?.currentGlyphName ===
-                                            openRequest.name
-                                                ? canvas.outlineEditor
-                                                      .selectedDrawingId
-                                                : null;
-                                    }
-                                }
-                                if (paintNames?.length) {
-                                    const overview = w.glyphOverviewInstance;
-                                    const tiles = overview?.tiles;
-                                    if (tiles) {
-                                        const cachedNames = new Set<string>();
-                                        for (const tile of tiles.values()) {
-                                            if (
-                                                tile?.glyphName &&
-                                                tile.cachedData
-                                            ) {
-                                                cachedNames.add(tile.glyphName);
-                                            }
-                                        }
-                                        const uncached = paintNames.filter(
-                                            (name: string) =>
-                                                !cachedNames.has(name)
-                                        );
-                                        if (uncached.length) {
-                                            await overview?.refreshChangedGlyphTiles?.(
-                                                uncached
-                                            );
-                                        }
-                                    } else {
-                                        await overview?.refreshChangedGlyphTiles?.(
-                                            paintNames
-                                        );
-                                    }
-                                }
-                                w.fontManager?.notifyActiveEditorGlyphRoom?.();
-                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                                const plugin = w.cloudPlugin;
-                                const assetId = plugin?.activeAssetId;
-                                const isIdle =
-                                    !!plugin &&
-                                    !!assetId &&
-                                    plugin.connectionStatus === 'connected' &&
-                                    plugin.getAssetPendingSyncCount(assetId) ===
-                                        0;
-                                const session = plugin?._liveSession;
-                                const unsettledLive = isIdle
-                                    ? ((await session?.settleLiveDocuments?.()) ??
-                                      [])
-                                    : null;
-                                const bridge = w.changeBridge;
-                                const liveIds: string[] =
-                                    session?.liveDocumentIds?.() ?? [];
-                                const liveGlyphs = liveIds
-                                    .filter((id) => id.startsWith('glyph:'))
-                                    .map(
-                                        (id) =>
-                                            bridge?._glyphNameById?.get(
-                                                id.slice('glyph:'.length)
-                                            ) ?? id
-                                    );
-                                const preview = w.remoteCascadePreview;
-                                const unsettledWork = [
-                                    ...[
-                                        ...(plugin?._glyphCatchUpInFlight ?? [])
-                                    ].map((id: string) => `catch-up ${id}`),
-                                    ...[
-                                        ...(plugin?._glyphCatchUpAgain ?? [])
-                                    ].map(
-                                        (id: string) => `catch-up again ${id}`
-                                    ),
-                                    ...[
-                                        ...(plugin?._glyphCatchUpRetryIds ?? [])
-                                    ].map(
-                                        (id: string) => `catch-up retry ${id}`
-                                    ),
-                                    ...(preview?.pendingTargets ?? []).map(
-                                        (target: {
-                                            glyphName: string;
-                                            layerId: string;
-                                        }) =>
-                                            `preview ${target.glyphName}/${target.layerId}`
-                                    ),
-                                    ...(preview?.pendingChecks ?? []).map(
-                                        (glyphName: string) =>
-                                            `check ${glyphName}`
-                                    )
-                                ];
-                                return {
-                                    openedSelected,
-                                    isIdle,
-                                    unsettledLive,
-                                    liveGlyphs,
-                                    unsettledWork,
-                                    glyphNameEntries: includeMeta
-                                        ? [
-                                              ...(bridge?._glyphNameById ??
-                                                  new Map())
-                                          ]
-                                        : null,
-                                    layoutIds: includeMeta
-                                        ? (w.patchSyncEngine?.layoutDocumentIds?.() ??
-                                          [])
-                                        : null,
-                                    roomSession:
-                                        includeMeta &&
-                                        session?._roomUrl &&
-                                        session?._options?.assetId
-                                            ? {
-                                                  roomUrl:
-                                                      session._roomUrl as string,
-                                                  assetId: session._options
-                                                      .assetId as string
-                                              }
-                                            : null
-                                };
-                            },
-                            {
-                                includeMeta: isMain,
-                                paintNames: paintGlyphNames,
-                                openRequest: openForThisWindow
-                            }
-                        );
+                        const first = await runFuzzWindowPrep(fuzzWindow.page, {
+                            openRequest: openForThisWindow,
+                            paintNames: paintGlyphNames,
+                            collectTrafficState: true,
+                            includeMeta: isMain
+                        });
                         let didFallbackOpen = false;
                         if (
                             openForThisWindow &&
@@ -3085,72 +2893,14 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                 )
                                 .toEqual([]);
-                            const postSettle = await fuzzWindow.page.evaluate(
-                                (wantMainMeta) => {
-                                    const w = window as any;
-                                    const plugin = w.cloudPlugin;
-                                    const preview = w.remoteCascadePreview;
-                                    const session = plugin?._liveSession;
-                                    const bridge = w.changeBridge;
-                                    const liveIds: string[] =
-                                        session?.liveDocumentIds?.() ?? [];
-                                    const liveGlyphs = liveIds
-                                        .filter((id) => id.startsWith('glyph:'))
-                                        .map(
-                                            (id) =>
-                                                bridge?._glyphNameById?.get(
-                                                    id.slice('glyph:'.length)
-                                                ) ?? id
-                                        );
-                                    const unsettledWork = [
-                                        ...[
-                                            ...(plugin?._glyphCatchUpInFlight ??
-                                                [])
-                                        ].map((id: string) => `catch-up ${id}`),
-                                        ...[
-                                            ...(plugin?._glyphCatchUpAgain ??
-                                                [])
-                                        ].map(
-                                            (id: string) =>
-                                                `catch-up again ${id}`
-                                        ),
-                                        ...[
-                                            ...(plugin?._glyphCatchUpRetryIds ??
-                                                [])
-                                        ].map(
-                                            (id: string) =>
-                                                `catch-up retry ${id}`
-                                        ),
-                                        ...(preview?.pendingTargets ?? []).map(
-                                            (target: {
-                                                glyphName: string;
-                                                layerId: string;
-                                            }) =>
-                                                `preview ${target.glyphName}/${target.layerId}`
-                                        ),
-                                        ...(preview?.pendingChecks ?? []).map(
-                                            (glyphName: string) =>
-                                                `check ${glyphName}`
-                                        )
-                                    ];
-                                    return {
-                                        liveGlyphs,
-                                        unsettledWork,
-                                        glyphNameEntries: wantMainMeta
-                                            ? ([
-                                                  ...(w.changeBridge
-                                                      ?._glyphNameById ??
-                                                      new Map())
-                                              ] as Array<[string, string]>)
-                                            : null,
-                                        layoutIds: wantMainMeta
-                                            ? ((w.patchSyncEngine?.layoutDocumentIds?.() ??
-                                                  []) as string[])
-                                            : null
-                                    };
-                                },
-                                isMain
-                            );
+                            const postSettle =
+                                await readWindowCollabWorkAndMeta(
+                                    fuzzWindow.page,
+                                    {
+                                        includeLive: true,
+                                        wantMainMeta: isMain
+                                    }
+                                );
                             liveGlyphs = postSettle.liveGlyphs;
                             unsettledWork = postSettle.unsettledWork;
                             if (isMain) {

@@ -566,8 +566,7 @@ export class CloudDocumentSet {
         );
     }
 
-    assembleFontJson(): Record<string, unknown> {
-        const core = yDocToJson(this.coreDoc.getMap('font'));
+    assembleGlyphRecords(): Record<string, unknown>[] {
         const glyphs: Record<string, unknown>[] = [];
         for (const [glyphId, glyphDoc] of this.glyphDocs) {
             const glyphMap = glyphDoc.getMap('glyph');
@@ -577,10 +576,15 @@ export class CloudDocumentSet {
             }
             glyphs.push(glyphJson);
         }
+        return glyphs;
+    }
+
+    assembleFontJson(): Record<string, unknown> {
+        const core = yDocToJson(this.coreDoc.getMap('font'));
         // Glyph bodies live in glyph documents. Never keep leftover
         // `glyphs` from a pre-shard font-core Y.Map — that would assemble
         // the whole catalog on a sparse open.
-        core.glyphs = glyphs;
+        core.glyphs = this.assembleGlyphRecords();
         return mergeLayoutDocumentsIntoFontJson(core, this.layoutDocs);
     }
 

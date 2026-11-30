@@ -203,19 +203,34 @@ fn push_node(bez: &mut BezPath, node: &InNode, offs: &mut Vec<Point>) -> Result<
             offs.clear();
         }
         NodeKind::QCurve => {
-            if offs.is_empty() {
-                return Err("Quadratic node needs a preceding off-curve node".to_string());
-            }
-            while let Some(control) = offs.first().copied() {
-                offs.remove(0);
-                if let Some(next) = offs.first().copied() {
-                    let implied =
-                        Point::new((control.x + next.x) / 2.0, (control.y + next.y) / 2.0);
-                    bez.quad_to(control, implied);
-                } else {
-                    bez.quad_to(control, point);
-                }
-            }
+            emit_qcurve_from_offs(
+                bez,
+                offs,
+                point,
+                "Quadratic node needs a preceding off-curve node",
+            )?;
+            offs.clear();
+        }
+    }
+    Ok(())
+}
+
+fn emit_qcurve_from_offs(
+    bez: &mut BezPath,
+    offs: &[Point],
+    target: Point,
+    empty_error: &str,
+) -> Result<(), String> {
+    if offs.is_empty() {
+        return Err(empty_error.to_string());
+    }
+    for (index, control) in offs.iter().copied().enumerate() {
+        if index + 1 < offs.len() {
+            let next = offs[index + 1];
+            let implied = Point::new((control.x + next.x) / 2.0, (control.y + next.y) / 2.0);
+            bez.quad_to(control, implied);
+        } else {
+            bez.quad_to(control, target);
         }
     }
     Ok(())
@@ -238,19 +253,12 @@ fn close_with_offs(
             }
         },
         NodeKind::QCurve => {
-            if offs.is_empty() {
-                return Err("Closing quadratic needs an off-curve node".to_string());
-            }
-            for (index, control) in offs.iter().copied().enumerate() {
-                if index + 1 < offs.len() {
-                    let next = offs[index + 1];
-                    let implied =
-                        Point::new((control.x + next.x) / 2.0, (control.y + next.y) / 2.0);
-                    bez.quad_to(control, implied);
-                } else {
-                    bez.quad_to(control, start);
-                }
-            }
+            emit_qcurve_from_offs(
+                bez,
+                offs,
+                start,
+                "Closing quadratic needs an off-curve node",
+            )?;
         }
         _ => return Err("Off-curve nodes are left over at the end of the path".to_string()),
     }

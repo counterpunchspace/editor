@@ -140,9 +140,12 @@ fn check_update_against(
                     ));
                 }
                 BLOCK_GC_REF_NUMBER => {
-                    clock += decoder
+                    let len = decoder
                         .read_len()
                         .map_err(|error| decode_error(document_id, error))?;
+                    clock = clock
+                        .checked_add(len)
+                        .ok_or_else(|| decode_error(document_id, "clock overflow"))?;
                 }
                 info => {
                     let cant_copy_parent_info = info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0;
@@ -183,7 +186,11 @@ fn check_update_against(
                     }
                     let content = ItemContent::decode(&mut decoder, info)
                         .map_err(|error| decode_error(document_id, error))?;
-                    clock += content.len(OffsetKind::Utf16) as u32;
+                    let content_len = u32::try_from(content.len(OffsetKind::Utf16))
+                        .map_err(|_| decode_error(document_id, "clock overflow"))?;
+                    clock = clock
+                        .checked_add(content_len)
+                        .ok_or_else(|| decode_error(document_id, "clock overflow"))?;
                 }
             }
         }
@@ -382,5 +389,30 @@ mod tests {
         clear_broken_document("glyph:broken");
         let mut txn = receiver.transact_mut();
         apply_update_with_integrity(&mut txn, &first, "glyph:broken").unwrap();
+    }
+
+    #[test]
+    fn m25_clock_overflow_returns_decode_error() {
+        use yrs::encoding::write::Write;
+        use yrs::updates::encoder::{Encoder, EncoderV1};
+
+        // Craft a V1 update with 1 client, 1 GC block starting at u32::MAX with length 2
+        // so `clock + len` overflows u32.
+        let mut encoder = EncoderV1::new();
+        encoder.write_var(1u32); // clients_len
+        encoder.write_var(1u32); // blocks_len
+        encoder.write_client(99); // client id
+        encoder.write_var(u32::MAX); // start clock
+        encoder.write_info(BLOCK_GC_REF_NUMBER);
+        encoder.write_len(2u32);
+        encoder.write_var(0u32); // empty delete set
+        let malformed = encoder.to_vec();
+
+        let error = check_update_against(&StateVector::default(), &malformed, "glyph:overflow")
+            .expect_err("clock overflow must return decode error");
+        assert!(
+            error.contains("clock overflow"),
+            "expected clock overflow error, got: {error}"
+        );
     }
 }

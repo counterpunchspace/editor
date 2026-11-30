@@ -1168,6 +1168,213 @@ export async function readFuzzSnapshot(page: Page): Promise<FuzzSnapshot> {
     return (await readFuzzConvergeState(page)).snapshot;
 }
 
+export type FuzzWindowPrepOpenRequest = {
+    text: string;
+    name: string;
+    location: number;
+    targetStationId: FuzzStationId;
+};
+
+export type FuzzWindowPrepResult = {
+    openedSelected: string | null;
+    isIdle: boolean;
+    unsettledLive: string[] | null;
+    liveGlyphs: string[];
+    unsettledWork: string[];
+    glyphNameEntries: Array<[string, string]> | null;
+    layoutIds: string[] | null;
+    roomSession: { roomUrl: string; assetId: string } | null;
+};
+
+/**
+ * Single CSP-safe `page.evaluate` that optionally opens a target glyph/station,
+ * primes uncached overview tiles, and collects traffic-settle / room metadata.
+ * Shared by `openFuzzGlyph` and `beginTrafficMeasure` so both keep the exact
+ * same open sequence and `notifyActiveEditorGlyphRoom()` ordering (FH-22).
+ */
+export async function runFuzzWindowPrep(
+    page: Page,
+    options: {
+        openRequest?: FuzzWindowPrepOpenRequest | null;
+        paintNames?: string[] | null;
+        collectTrafficState?: boolean;
+        includeMeta?: boolean;
+    }
+): Promise<FuzzWindowPrepResult> {
+    return page.evaluate(
+        async ({
+            openRequest,
+            paintNames,
+            collectTrafficState,
+            includeMeta
+        }) => {
+            const w = window as any;
+            let openedSelected: string | null = null;
+            if (openRequest) {
+                const canvas = w.glyphCanvas;
+                const editor = canvas.textRunEditor;
+                const axes = canvas.axesManager;
+                if (
+                    editor.textBuffer === openRequest.text &&
+                    canvas.outlineEditor?.active === true &&
+                    canvas.outlineEditor?.currentGlyphName ===
+                        openRequest.name &&
+                    canvas.outlineEditor?.selectedDrawingId ===
+                        openRequest.targetStationId &&
+                    Number(axes?.variationSettings?.wght) ===
+                        openRequest.location
+                ) {
+                    openedSelected = openRequest.targetStationId;
+                } else {
+                    if (editor.textBuffer !== openRequest.text) {
+                        editor.setTextBuffer(openRequest.text);
+                        await editor.shapeText?.(true);
+                    }
+                    const index = (editor.glyphNameBuffer ?? []).indexOf(
+                        openRequest.name
+                    );
+                    if (index >= 0) {
+                        await editor.selectGlyphByIndex(index, true);
+                    }
+                    canvas.outlineEditor.active = true;
+                    canvas.outlineEditor.currentGlyphName = openRequest.name;
+                    w.fontManager?.notifyActiveEditorGlyphRoom?.();
+                    axes?.setVariation?.('wght', openRequest.location);
+                    axes?.call?.(
+                        'onSliderChange',
+                        'wght',
+                        openRequest.location
+                    );
+                    await canvas.doUIUpdateAsync?.();
+                    const beforeAutoSelect =
+                        canvas.outlineEditor.selectedDrawingId;
+                    await canvas.outlineEditor.autoSelectMatchingDrawing?.();
+                    if (
+                        canvas.outlineEditor.selectedDrawingId !==
+                            beforeAutoSelect ||
+                        canvas.outlineEditor.selectedDrawingId !==
+                            openRequest.targetStationId
+                    ) {
+                        await canvas.doUIUpdateAsync?.();
+                    }
+                    openedSelected =
+                        canvas.outlineEditor?.currentGlyphName ===
+                        openRequest.name
+                            ? canvas.outlineEditor.selectedDrawingId
+                            : null;
+                }
+            }
+            if (!collectTrafficState) {
+                return {
+                    openedSelected,
+                    isIdle: true,
+                    unsettledLive: null,
+                    liveGlyphs: [],
+                    unsettledWork: [],
+                    glyphNameEntries: null,
+                    layoutIds: null,
+                    roomSession: null
+                };
+            }
+            if (paintNames?.length) {
+                const overview = w.glyphOverviewInstance;
+                const tiles = overview?.tiles;
+                if (tiles) {
+                    const cachedNames = new Set<string>();
+                    for (const tile of tiles.values()) {
+                        if (tile?.glyphName && tile.cachedData) {
+                            cachedNames.add(tile.glyphName);
+                        }
+                    }
+                    const uncached = paintNames.filter(
+                        (name: string) => !cachedNames.has(name)
+                    );
+                    if (uncached.length) {
+                        await overview?.refreshChangedGlyphTiles?.(uncached);
+                    }
+                } else {
+                    await overview?.refreshChangedGlyphTiles?.(paintNames);
+                }
+            }
+            // FH-22: notify active editor glyph room strictly before waiting
+            // for pending commits and settling live documents.
+            w.fontManager?.notifyActiveEditorGlyphRoom?.();
+            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+            const plugin = w.cloudPlugin;
+            const assetId = plugin?.activeAssetId;
+            const isIdle =
+                !!plugin &&
+                !!assetId &&
+                plugin.connectionStatus === 'connected' &&
+                plugin.getAssetPendingSyncCount(assetId) === 0;
+            const session = plugin?._liveSession;
+            const unsettledLive = isIdle
+                ? ((await session?.settleLiveDocuments?.()) ?? [])
+                : null;
+            const bridge = w.changeBridge;
+            const liveIds: string[] = session?.liveDocumentIds?.() ?? [];
+            const liveGlyphs = liveIds
+                .filter((id) => id.startsWith('glyph:'))
+                .map(
+                    (id) =>
+                        bridge?._glyphNameById?.get(
+                            id.slice('glyph:'.length)
+                        ) ?? id
+                );
+            const preview = w.remoteCascadePreview;
+            const unsettledWork = [
+                ...[...(plugin?._glyphCatchUpInFlight ?? [])].map(
+                    (id: string) => `catch-up ${id}`
+                ),
+                ...[...(plugin?._glyphCatchUpAgain ?? [])].map(
+                    (id: string) => `catch-up again ${id}`
+                ),
+                ...[...(plugin?._glyphCatchUpRetryIds ?? [])].map(
+                    (id: string) => `catch-up retry ${id}`
+                ),
+                ...(preview?.pendingTargets ?? []).map(
+                    (target: { glyphName: string; layerId: string }) =>
+                        `preview ${target.glyphName}/${target.layerId}`
+                ),
+                ...(preview?.pendingChecks ?? []).map(
+                    (glyphName: string) => `check ${glyphName}`
+                )
+            ];
+            return {
+                openedSelected,
+                isIdle,
+                unsettledLive,
+                liveGlyphs,
+                unsettledWork,
+                glyphNameEntries: includeMeta
+                    ? ([...(bridge?._glyphNameById ?? new Map())] as Array<
+                          [string, string]
+                      >)
+                    : null,
+                layoutIds: includeMeta
+                    ? ((w.patchSyncEngine?.layoutDocumentIds?.() ??
+                          []) as string[])
+                    : null,
+                roomSession:
+                    includeMeta &&
+                    session?._roomUrl &&
+                    session?._options?.assetId
+                        ? {
+                              roomUrl: session._roomUrl as string,
+                              assetId: session._options.assetId as string
+                          }
+                        : null
+            };
+        },
+        {
+            openRequest: options.openRequest ?? null,
+            paintNames: options.paintNames ?? null,
+            collectTrafficState: options.collectTrafficState === true,
+            includeMeta: options.includeMeta === true
+        }
+    );
+}
+
 /**
  * Put the fuzz text in this window and open `glyphName` in the editor at
  * `masterId`’s location, so an edit lands in that master’s layer and its
@@ -1181,54 +1388,14 @@ export async function openFuzzGlyph(
     const wght = FUZZ_STATIONS.find(
         (station) => station.id === stationId
     )!.wght;
-    const selected = await page.evaluate(
-        async ({ text, name, location, targetStationId }) => {
-            const w = window as any;
-            const canvas = w.glyphCanvas;
-            const editor = canvas.textRunEditor;
-            const axes = canvas.axesManager;
-            if (
-                editor.textBuffer === text &&
-                canvas.outlineEditor?.active === true &&
-                canvas.outlineEditor?.currentGlyphName === name &&
-                canvas.outlineEditor?.selectedDrawingId === targetStationId &&
-                Number(axes?.variationSettings?.wght) === location
-            ) {
-                return targetStationId;
-            }
-            if (editor.textBuffer !== text) {
-                editor.setTextBuffer(text);
-                await editor.shapeText?.(true);
-            }
-            const index = (editor.glyphNameBuffer ?? []).indexOf(name);
-            if (index >= 0) {
-                await editor.selectGlyphByIndex(index, true);
-            }
-            canvas.outlineEditor.active = true;
-            canvas.outlineEditor.currentGlyphName = name;
-            w.fontManager?.notifyActiveEditorGlyphRoom?.();
-            axes?.setVariation?.('wght', location);
-            axes?.call?.('onSliderChange', 'wght', location);
-            await canvas.doUIUpdateAsync?.();
-            const beforeAutoSelect = canvas.outlineEditor.selectedDrawingId;
-            await canvas.outlineEditor.autoSelectMatchingDrawing?.();
-            if (
-                canvas.outlineEditor.selectedDrawingId !== beforeAutoSelect ||
-                canvas.outlineEditor.selectedDrawingId !== targetStationId
-            ) {
-                await canvas.doUIUpdateAsync?.();
-            }
-            return canvas.outlineEditor?.currentGlyphName === name
-                ? canvas.outlineEditor.selectedDrawingId
-                : null;
-        },
-        {
+    const { openedSelected: selected } = await runFuzzWindowPrep(page, {
+        openRequest: {
             text: FUZZ_TEXT,
             name: glyphName,
             location: wght,
             targetStationId: stationId
         }
-    );
+    });
     if (selected === stationId) {
         return;
     }

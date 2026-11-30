@@ -421,8 +421,11 @@ describe('Mega-Round 16 cloud-collab audit fixes (#1057)', () => {
         let inFlight = 0;
         let maxInFlight = 0;
         const payload = makeYUpdate();
+        const capturedSignals = [];
         global.fetch = jest.fn(async (_url, init) => {
-            expect(init.signal).toBe(session._abortSignal);
+            expect(init.signal).toBeDefined();
+            expect(init.signal.aborted).toBe(false);
+            capturedSignals.push(init.signal);
             inFlight += 1;
             maxInFlight = Math.max(maxInFlight, inFlight);
             await new Promise((r) => setTimeout(r, 20));
@@ -442,6 +445,7 @@ describe('Mega-Round 16 cloud-collab audit fixes (#1057)', () => {
         expect(maxInFlight).toBeGreaterThan(1);
         expect(appliedDocs).toEqual(['features', 'catalog:0', 'kerning:0']);
         session.disconnect();
+        expect(capturedSignals.every((sig) => sig.aborted)).toBe(true);
     });
 
     test('#1057.8: hasPendingDependencies O(1) lookup invalidates cleanly and _applyUnsentRowToBridge reads collaboration log once per batch', async () => {

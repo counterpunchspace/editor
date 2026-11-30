@@ -1,11 +1,13 @@
-// @ts-nocheck
 /** CloudPlugin openAsset / hydrate pipeline. */
 import {
+    abortSignalWithTimeout,
     CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
     rememberLoadedDocumentLogCursors,
     roomTokenExpiresAt,
-    sha256Hex
+    sha256Hex,
+    type CloudShardIoOptions
 } from '../../cloud-adapter-support';
+import type { PatchSyncEngine } from '../../patch-sync-engine';
 import { mapPool } from '../cloud-bounded-io';
 import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap';
 import { beginLoadingCursor, endLoadingCursor } from '../../loading-cursor';
@@ -50,6 +52,61 @@ function isCloudNetworkFailure(error: unknown): boolean {
     );
 }
 
+export interface CloudPluginOpenHost {
+    _websiteBaseUrl: string;
+    _activeAssetId: string | null;
+    _openGeneration: number;
+    _pendingSparseHydration: boolean;
+    _pendingOpenAsset: { assetId: string; promise: Promise<void> } | null;
+    _openRetryCancel: (() => void) | null;
+    _openRetryAssetId: string | null;
+    _openRetryInFlight: boolean;
+    _openRetryInFlightAssetIds?: Set<string>;
+    _sparsePreviewOnly: boolean;
+    _readOnlyEngine: PatchSyncEngine | null;
+    _scheduleOpenRetry(assetId: string): void;
+    _authFailureIsUnreachableBackend(error: unknown): Promise<boolean>;
+    _cancelOpenRetry(): void;
+    openAsset(assetId: string): Promise<void>;
+    _openAssetInternal(
+        assetId: string,
+        options?: {
+            awaitLiveBridge?: boolean;
+            sparseHydration?: boolean;
+            deferGlyphHydration?: boolean;
+            openGeneration?: number;
+        }
+    ): Promise<void>;
+    _ensureCloudUser(options: { allowSignInPrompt: boolean }): Promise<unknown>;
+    _ensureCloudSizePolicy(): Promise<unknown>;
+    _disconnectCurrent(): void;
+    _fetchAssetLimits(assetId: string): Promise<unknown>;
+    _fetchRoomToken(
+        assetId: string
+    ): Promise<{ token: string; roomUrl: string }>;
+    _hydrateCoreDepsConsistent(
+        hydrator: CloudAdapter,
+        token: string,
+        roomUrl: string,
+        assetId: string,
+        io?: CloudShardIoOptions
+    ): Promise<Map<string, Uint8Array>>;
+    _syncEngineReadOnly(): void;
+    _attachLiveSession(options: {
+        assetId: string;
+        token: string;
+        roomUrl: string;
+        bridge: PatchSyncEngine;
+        bootstrapMode: 'required' | 'if-present' | 'skip';
+        hydratedUrlText?: string;
+    }): Promise<void>;
+    syncCatalogGlyphCount(): void;
+    _handleBackgroundBridgeBootstrapFailure(
+        assetId: string,
+        error: unknown
+    ): void;
+}
+
 export const cloudPluginOpenMethods = {
     /**
      * The backend was unreachable at open time (typically a reload while
@@ -57,7 +114,7 @@ export const cloudPluginOpenMethods = {
      * immediately when the browser reports it is online, until the asset opens,
      * the user opens something else, or the deadline passes.
      */
-    _scheduleOpenRetry(assetId: string): void {
+    _scheduleOpenRetry(this: CloudPluginOpenHost, assetId: string): void {
         this._cancelOpenRetry();
         const deadline = Date.now() + OPEN_RETRY_DEADLINE_MS;
         let attempt = 0;
@@ -137,7 +194,10 @@ export const cloudPluginOpenMethods = {
      * "Authentication required" is also what an unreachable website looks like
      * (the session check cannot complete). Probe before deciding it is final.
      */
-    async _authFailureIsUnreachableBackend(error: unknown): Promise<boolean> {
+    async _authFailureIsUnreachableBackend(
+        this: CloudPluginOpenHost,
+        error: unknown
+    ): Promise<boolean> {
         const message = error instanceof Error ? error.message : String(error);
         if (message !== 'Authentication required') {
             return false;
@@ -146,19 +206,20 @@ export const cloudPluginOpenMethods = {
             await fetch(`${this._websiteBaseUrl}/api/auth/me`, {
                 method: 'GET',
                 credentials: 'include',
-                cache: 'no-store'
+                cache: 'no-store',
+                signal: abortSignalWithTimeout(undefined, 10_000)
             });
             return false;
         } catch {
             return true;
         }
     },
-    _cancelOpenRetry(): void {
+    _cancelOpenRetry(this: CloudPluginOpenHost): void {
         this._openRetryCancel?.();
         this._openRetryCancel = null;
         this._openRetryAssetId = null;
     },
-    async openAsset(assetId: string): Promise<void> {
+    async openAsset(this: CloudPluginOpenHost, assetId: string): Promise<void> {
         if (this._pendingOpenAsset?.assetId === assetId) {
             return this._pendingOpenAsset.promise;
         }
@@ -216,6 +277,7 @@ export const cloudPluginOpenMethods = {
         }
     },
     async _openAssetInternal(
+        this: CloudPluginOpenHost,
         assetId: string,
         options?: {
             awaitLiveBridge?: boolean;
@@ -470,7 +532,10 @@ export const cloudPluginOpenMethods = {
                         }
                         hydratedFontJson = options?.deferGlyphHydration
                             ? coreJson
-                            : documentSet.assembleFontJson();
+                            : {
+                                  ...coreJson,
+                                  glyphs: documentSet.assembleGlyphRecords()
+                              };
                         hydratedShards = [
                             {
                                 documentId: FONT_CORE_DOCUMENT_ID,
@@ -731,8 +796,12 @@ export const cloudPluginOpenMethods = {
      * Mark the currently open local font as the just-created cloud asset.
      * Save As now seeds the room with the live bridge directly, so this runs
      * only after the owner is already attached to the new room.
-     */ _finalizeCurrentFontAsSavedCloudAsset(assetId: string): void {
-        const currentFont = (window as any).fontManager?.currentFont;
+     */
+    _finalizeCurrentFontAsSavedCloudAsset(
+        this: CloudPluginOpenHost,
+        assetId: string
+    ): void {
+        const currentFont = window.fontManager?.currentFont;
         if (!currentFont) {
             return;
         }
@@ -740,7 +809,8 @@ export const cloudPluginOpenMethods = {
         // Use the bare assetId as the path so createFileUri produces
         // cloud:///assetId (no double-slash from a leading slash).
         currentFont.path = assetId;
-        currentFont.sourcePlugin = this;
+        currentFont.sourcePlugin =
+            this as unknown as typeof currentFont.sourcePlugin;
         currentFont.fileHandle = undefined;
         currentFont.directoryHandle = undefined;
         currentFont.needsRecompile = false;
@@ -751,8 +821,8 @@ export const cloudPluginOpenMethods = {
             window.stateManager.editor_file = fileUri;
         }
 
-        void (window as any).fontManager?.updateFontDisplay?.();
-        void (window as any).fontManager?.updateDirtyIndicator?.();
-        (window as any).saveButton?.updateButtonState?.();
+        void window.fontManager?.updateFontDisplay?.();
+        void window.fontManager?.updateDirtyIndicator?.();
+        window.saveButton?.updateButtonState?.();
     }
 };

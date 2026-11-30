@@ -11,6 +11,7 @@ use serde_json::Value as JsonValue;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
 pub fn interpolate_glyph_layer(
@@ -24,21 +25,27 @@ pub fn interpolate_glyph_layer(
 }
 
 /// Look up an interpolated glyph layer in `layer_cache`, or interpolate and
-/// cache it on a miss. Returns `(layer, was_cache_hit)`.
+/// cache it on a miss. Returns `(Arc<Layer>, was_cache_hit)` so callers reuse
+/// cached layers in O(1) without deep-cloning outlines or metadata.
 pub(crate) fn get_or_interpolate_cached_layer(
     font: &babelfont::Font,
     glyph_name: &str,
     design_location: &DesignLocation,
     extrapolate: bool,
-    layer_cache: &RefCell<HashMap<String, Layer>>,
-) -> Result<(Layer, bool), String> {
+    layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
+) -> Result<(Arc<Layer>, bool), String> {
     if let Some(cached) = layer_cache.borrow().get(glyph_name) {
-        return Ok((cached.clone(), true));
+        return Ok((Arc::clone(cached), true));
     }
-    let interpolated = interpolate_glyph_layer(font, glyph_name, design_location, extrapolate)?;
+    let interpolated = Arc::new(interpolate_glyph_layer(
+        font,
+        glyph_name,
+        design_location,
+        extrapolate,
+    )?);
     layer_cache
         .borrow_mut()
-        .insert(glyph_name.to_string(), interpolated.clone());
+        .insert(glyph_name.to_string(), Arc::clone(&interpolated));
     Ok((interpolated, false))
 }
 
@@ -233,7 +240,7 @@ pub fn serialize_layer_with_components_cached(
     font: &babelfont::Font,
     location: &DesignLocation,
     extrapolate: bool,
-    layer_cache: &RefCell<HashMap<String, Layer>>,
+    layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
     json_cache: &RefCell<HashMap<String, JsonValue>>,
 ) -> Result<JsonValue, String> {
     // Track visited glyphs to prevent infinite recursion in this call
@@ -256,7 +263,7 @@ fn serialize_layer_recursive_cached(
     location: &DesignLocation,
     extrapolate: bool,
     visited: &mut HashSet<String>,
-    layer_cache: &RefCell<HashMap<String, Layer>>,
+    layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
     json_cache: &RefCell<HashMap<String, JsonValue>>,
 ) -> Result<JsonValue, String> {
     // First serialize the layer to JSON

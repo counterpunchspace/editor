@@ -1,3 +1,4 @@
+import { cloneJsonValue, isDeepEqual } from './babelfont-model';
 import { isPlainObject } from './yjs-prelim';
 
 export type FontDataPatchOperation = {
@@ -12,14 +13,26 @@ export type FontDataPatchPair = {
 };
 
 function cloneValue<T>(value: T): T {
-    if (value === undefined) {
-        return value;
-    }
-    return JSON.parse(JSON.stringify(value)) as T;
+    return cloneJsonValue(value);
 }
 
 function valuesDiffer(left: unknown, right: unknown): boolean {
-    return JSON.stringify(left) !== JSON.stringify(right);
+    return !isDeepEqual(left, right);
+}
+
+function stringArraysDiffer(
+    left: readonly string[],
+    right: readonly string[]
+): boolean {
+    if (left.length !== right.length) {
+        return true;
+    }
+    for (let index = 0; index < left.length; index += 1) {
+        if (left[index] !== right[index]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function isFeatureTuple(
@@ -62,7 +75,7 @@ export function diffFontDataToPatchPairs(
     collectionKind: 'glyphs' | 'layers' | null = null,
     patchPairs: FontDataPatchPair[] = []
 ): FontDataPatchPair[] {
-    if (beforeValue === undefined && afterValue === undefined) {
+    if (beforeValue === afterValue) {
         return patchPairs;
     }
 
@@ -122,7 +135,7 @@ export function diffFontDataToPatchPairs(
 
             const beforeOrder = beforeEntries.map(([key]) => key);
             const afterOrder = afterEntries.map(([key]) => key);
-            if (valuesDiffer(beforeOrder, afterOrder)) {
+            if (stringArraysDiffer(beforeOrder, afterOrder)) {
                 const orderPath =
                     collectionKind === 'glyphs'
                         ? ['glyphOrder']

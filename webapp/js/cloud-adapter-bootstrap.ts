@@ -1,6 +1,8 @@
 import {
+    abortSignalWithTimeout,
     CloudRoomHttpError,
     cloudRefusalFromBody,
+    HYDRATE_PACK_FETCH_TIMEOUT_MS,
     readRoomErrorBody,
     shouldRetryHydrateTransport,
     waitForRetry
@@ -207,7 +209,10 @@ export async function fetchCloudShardStateResponse(options: {
             const response = await fetch(options.url, {
                 ...(options.cache ? { cache: options.cache } : {}),
                 headers,
-                ...(options.signal ? { signal: options.signal } : {})
+                signal: abortSignalWithTimeout(
+                    options.signal,
+                    HYDRATE_PACK_FETCH_TIMEOUT_MS
+                )
             });
             if (response.ok || response.status === 404) {
                 return response;

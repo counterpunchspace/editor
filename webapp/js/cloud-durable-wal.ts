@@ -750,7 +750,11 @@ export class CloudDurableWal {
                 return;
             } catch (error) {
                 this._resetDb();
-                if (attempt >= limit || isQuotaExceededError(error)) {
+                if (
+                    attempt >= limit ||
+                    this._closed ||
+                    isQuotaExceededError(error)
+                ) {
                     throw error;
                 }
                 await new Promise((resolve) =>
@@ -998,7 +1002,7 @@ export class CloudDurableWal {
                 return;
             } catch (error) {
                 this._resetDb();
-                if (attempt >= 2) {
+                if (attempt >= 2 || this._closed) {
                     throw error;
                 }
             }

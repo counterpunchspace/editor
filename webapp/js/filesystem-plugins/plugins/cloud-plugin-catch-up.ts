@@ -1,8 +1,15 @@
-// @ts-nocheck
 /**
  * CloudPlugin glyph catch-up from core revision map / committed changes.
  */
-import type { PatchSyncEngine } from '../../patch-sync-engine';
+import type {
+    CommittedChangeListener,
+    PatchSyncEngine
+} from '../../patch-sync-engine';
+import type { ChangeLogEntry } from '../../change-log';
+import type { CloudLiveSession } from '../../cloud-live-session';
+import type { CloudConnectionStatus } from '../../cloud-adapter-support';
+
+type CommittedChangeContext = Parameters<CommittedChangeListener>[1];
 import {
     CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT,
     FONT_CORE_DOCUMENT_ID,
@@ -46,8 +53,49 @@ function hasCoreGlyphTopologyEntry(entries: unknown): boolean {
     return false;
 }
 
+export interface CloudPluginCatchUpHost {
+    _liveSession: CloudLiveSession | null;
+    _activeAssetId: string | null;
+    _activeAssetSizeBridge: PatchSyncEngine | null;
+    _seenGlyphRevisions: Map<string, string>;
+    _glyphRevisionSnapshotReady: boolean;
+    _glyphCatchUpInFlight: Set<string>;
+    _glyphCatchUpAgain: Set<string>;
+    _glyphCatchUpForceBody: Set<string>;
+    _glyphCatchUpAttempts: Map<string, number>;
+    _glyphCatchUpRetryIds: Set<string>;
+    _glyphCatchUpRetryTimer: number | null;
+    _catchUpFromCoreRevisionMap(extraUnloadedIds?: string[]): void;
+    _editingSubsetGlyphIdsForCatchUp(bridge: PatchSyncEngine): string[];
+    _staleGlyphIdsForCatchUp(
+        bridge: PatchSyncEngine,
+        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
+    ): string[];
+    _glyphIdEligibleForCatchUp(
+        bridge: PatchSyncEngine,
+        glyphId: string,
+        subsetIds: ReadonlySet<string> | string[]
+    ): boolean;
+    _enqueueGlyphCatchUp(
+        glyphIds?: string[],
+        options?: { includeUnloaded?: boolean },
+        prefetchedTokenByGlyphId?: ReadonlyMap<string, string>
+    ): void;
+    _updateConnectionStatus?(
+        assetId: string,
+        status: CloudConnectionStatus,
+        detail?: string
+    ): void;
+    _scheduleResidentClosureHydration(): void;
+    _scheduleGlyphCatchUpRetry(glyphIds: string[]): void;
+}
+
 export const cloudPluginCatchUpMethods = {
-    _syncGlyphCatchUpFromCommittedChange(entries, context) {
+    _syncGlyphCatchUpFromCommittedChange(
+        this: CloudPluginCatchUpHost,
+        entries: ChangeLogEntry[],
+        context: CommittedChangeContext
+    ): void {
         if (context.origin !== 'remote') {
             return;
         }
@@ -154,7 +202,10 @@ export const cloudPluginCatchUpMethods = {
         this._enqueueGlyphCatchUp(glyphIds, { includeUnloaded: true });
     },
 
-    _catchUpFromCoreRevisionMap(extraUnloadedIds: string[] = []): void {
+    _catchUpFromCoreRevisionMap(
+        this: CloudPluginCatchUpHost,
+        extraUnloadedIds: string[] = []
+    ): void {
         const bridge = this._activeAssetSizeBridge;
         if (!bridge) {
             return;
@@ -207,7 +258,10 @@ export const cloudPluginCatchUpMethods = {
         }
     },
 
-    _missingCatalogGlyphIds(bridge: PatchSyncEngine): string[] {
+    _missingCatalogGlyphIds(
+        this: CloudPluginCatchUpHost,
+        bridge: PatchSyncEngine | null
+    ): string[] {
         if (
             !bridge ||
             bridge.hasSparseWorkingSet?.() ||
@@ -230,7 +284,7 @@ export const cloudPluginCatchUpMethods = {
      * the HTTP hydrate missed arrive only as catalog entries in the live
      * catch-up, which can land before the committed-change listeners exist.
      */
-    _catchUpMissingCatalogGlyphs(): void {
+    _catchUpMissingCatalogGlyphs(this: CloudPluginCatchUpHost): void {
         const missing = cloudPluginCatchUpMethods._missingCatalogGlyphIds.call(
             this,
             this._activeAssetSizeBridge
@@ -246,19 +300,24 @@ export const cloudPluginCatchUpMethods = {
      * deriveSubsetGlyphsFromText(compile text) close layout/components
      * across most of a Fustat catalog and fan GET /live after reconnect.
      */
-    _editingSubsetGlyphIdsForCatchUp(bridge: PatchSyncEngine): string[] {
+    _editingSubsetGlyphIdsForCatchUp(
+        this: CloudPluginCatchUpHost,
+        bridge: PatchSyncEngine
+    ): string[] {
         const fontManager = window.fontManager;
-        const names = [
-            ...activeEditorGlyphNames(fontManager),
-            ...((window as any).glyphCanvas?.textRunEditor?.glyphNameBuffer ||
-                [])
-        ];
+        const textRunNames =
+            (
+                window.glyphCanvas?.textRunEditor as
+                    { glyphNameBuffer?: string[] } | undefined
+            )?.glyphNameBuffer ?? [];
+        const names = [...activeEditorGlyphNames(fontManager), ...textRunNames];
         return liveGlyphDocumentIdsFromSubset(bridge, names)
             .filter((documentId) => documentId.startsWith('glyph:'))
             .map((documentId) => documentId.slice('glyph:'.length));
     },
 
     _staleGlyphIdsForCatchUp(
+        this: CloudPluginCatchUpHost,
         bridge: PatchSyncEngine,
         prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
     ): string[] {
@@ -269,7 +328,7 @@ export const cloudPluginCatchUpMethods = {
         }
         return tokens
             .filter(
-                (token) =>
+                (token): token is { glyphId: string; revision: string } =>
                     !!token.glyphId &&
                     !!token.revision &&
                     !bridge.glyphHasCatchUpRevision(
@@ -286,14 +345,15 @@ export const cloudPluginCatchUpMethods = {
      * still need the offline edit. Unloaded catalog glyphs stay out.
      */
     _glyphIdEligibleForCatchUp(
+        this: CloudPluginCatchUpHost,
         bridge: PatchSyncEngine,
         glyphId: string,
         subsetIds: ReadonlySet<string> | string[]
     ): boolean {
         if (
-            subsetIds instanceof Set
-                ? subsetIds.has(glyphId)
-                : subsetIds.includes(glyphId)
+            Array.isArray(subsetIds)
+                ? subsetIds.includes(glyphId)
+                : subsetIds.has(glyphId)
         ) {
             return true;
         }
@@ -303,6 +363,7 @@ export const cloudPluginCatchUpMethods = {
     },
 
     _enqueueGlyphCatchUp(
+        this: CloudPluginCatchUpHost,
         glyphIds?: string[],
         options?: {
             includeUnloaded?: boolean;
@@ -352,7 +413,10 @@ export const cloudPluginCatchUpMethods = {
         // Why each glyph is fetched or not, for the collaboration trace.
         const traceOn = isCollabTraceOn();
         const skipped: Record<string, string> | null = traceOn ? {} : null;
-        const skip = (target, reason: string): false => {
+        const skip = (
+            target: { documentId: string },
+            reason: string
+        ): false => {
             if (skipped) {
                 skipped[target.documentId] = reason;
             }
@@ -380,7 +444,9 @@ export const cloudPluginCatchUpMethods = {
                 // The open glyph’s synced socket already receives every
                 // update; fetching it again over HTTP only adds work.
                 if (
-                    this._liveSession.hasSyncedLiveDocument?.(target.documentId)
+                    this._liveSession?.hasSyncedLiveDocument?.(
+                        target.documentId
+                    )
                 ) {
                     // Only clear the awaited revision once the glyph shard
                     // actually holds it; font-core's revision stamp can arrive
@@ -438,7 +504,7 @@ export const cloudPluginCatchUpMethods = {
                 'catch-up',
                 selected
                     .map((entry) => bridge.glyphNameForId?.(entry.glyphId))
-                    .filter(Boolean),
+                    .filter((name): name is string => Boolean(name)),
                 {
                     fetch: targets.map(
                         (target) =>
@@ -558,7 +624,7 @@ export const cloudPluginCatchUpMethods = {
     },
 
     /** Show a catch-up failure on the font's cloud status; never hide it. */
-    _surfaceCatchUpFailure(error: unknown): void {
+    _surfaceCatchUpFailure(this: CloudPluginCatchUpHost, error: unknown): void {
         const detail = error instanceof Error ? error.message : String(error);
         console.error('[CloudPlugin] Glyph catch-up stopped:', error);
         const assetId = this._activeAssetId;
@@ -567,7 +633,12 @@ export const cloudPluginCatchUpMethods = {
         }
     },
 
-    _settleGlyphCatchUp(bridge, targets, reachedTail: Set<string>): void {
+    _settleGlyphCatchUp(
+        this: CloudPluginCatchUpHost,
+        bridge: PatchSyncEngine,
+        targets: Array<{ documentId: string; expectedRevision?: string }>,
+        reachedTail: Set<string>
+    ): void {
         const retryIds: string[] = [];
         const workingSetBatch =
             bridge.hasSparseWorkingSet?.() === true
@@ -616,7 +687,8 @@ export const cloudPluginCatchUpMethods = {
 
     /** Settle one caught-up glyph: mark it fetched, or retry it. */
     _settleOneGlyphCatchUp(
-        bridge,
+        this: CloudPluginCatchUpHost,
+        bridge: PatchSyncEngine,
         target: { documentId: string; expectedRevision?: string },
         reachedTail: Set<string>,
         retryIds: string[],
@@ -644,7 +716,9 @@ export const cloudPluginCatchUpMethods = {
             // never retried away.
             recordCollabTrace(
                 'catch-up-done',
-                [bridge.glyphNameForId?.(glyphId)].filter(Boolean),
+                [bridge.glyphNameForId?.(glyphId)].filter(
+                    (name): name is string => Boolean(name)
+                ),
                 {
                     document: target.documentId,
                     expected: target.expectedRevision ?? null,
@@ -684,7 +758,9 @@ export const cloudPluginCatchUpMethods = {
             ) === true;
         recordCollabTrace(
             'catch-up-done',
-            [bridge.glyphNameForId?.(glyphId)].filter(Boolean),
+            [bridge.glyphNameForId?.(glyphId)].filter((name): name is string =>
+                Boolean(name)
+            ),
             {
                 document: target.documentId,
                 expected: target.expectedRevision ?? null,
@@ -733,7 +809,9 @@ export const cloudPluginCatchUpMethods = {
             if (added) {
                 recordCollabTrace(
                     'working-set-add',
-                    [bridge.glyphNameForId?.(glyphId)].filter(Boolean),
+                    [bridge.glyphNameForId?.(glyphId)].filter(
+                        (name): name is string => Boolean(name)
+                    ),
                     { document: target.documentId, reason: 'catch-up' }
                 );
             }
@@ -772,7 +850,9 @@ export const cloudPluginCatchUpMethods = {
                     // starts the catch-up or the projection again.
                     recordCollabTrace(
                         'catch-up-waits-for-rows',
-                        [bridge.glyphNameForId?.(glyphId)].filter(Boolean),
+                        [bridge.glyphNameForId?.(glyphId)].filter(
+                            (name): name is string => Boolean(name)
+                        ),
                         {
                             document: target.documentId,
                             attempts,
@@ -795,7 +875,11 @@ export const cloudPluginCatchUpMethods = {
     },
 
     /** After a batch settles: the again-list, residency and the retries. */
-    _finishGlyphCatchUpSettle(bridge, retryIds: string[]): void {
+    _finishGlyphCatchUpSettle(
+        this: CloudPluginCatchUpHost,
+        bridge: PatchSyncEngine,
+        retryIds: string[]
+    ): void {
         for (const documentId of [...this._glyphCatchUpAgain]) {
             if (this._glyphCatchUpInFlight.has(documentId)) {
                 continue;
@@ -818,7 +902,10 @@ export const cloudPluginCatchUpMethods = {
         }
     },
 
-    _scheduleGlyphCatchUpRetry(glyphIds: string[]): void {
+    _scheduleGlyphCatchUpRetry(
+        this: CloudPluginCatchUpHost,
+        glyphIds: string[]
+    ): void {
         if (!this._liveSession) {
             return;
         }

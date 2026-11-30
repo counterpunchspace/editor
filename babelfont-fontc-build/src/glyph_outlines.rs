@@ -54,7 +54,7 @@ struct OverviewBinaryCache {
 
 struct LayerCache {
     cache_key: String,
-    layers: HashMap<String, Layer>,
+    layers: HashMap<String, Arc<Layer>>,
     order: VecDeque<String>,
 }
 
@@ -65,7 +65,7 @@ fn layer_cache_key(location_json: &str, extrapolate: bool, domain: &str) -> Stri
     )
 }
 
-fn ensure_layer_cache_for_key(cache_key: &str) -> RefCell<HashMap<String, Layer>> {
+fn ensure_layer_cache_for_key(cache_key: &str) -> RefCell<HashMap<String, Arc<Layer>>> {
     let mut cache_guard = LAYER_CACHE.lock().unwrap();
     if let Some(ref mut cache) = *cache_guard {
         if cache.cache_key == cache_key {
@@ -82,7 +82,7 @@ fn ensure_layer_cache_for_key(cache_key: &str) -> RefCell<HashMap<String, Layer>
     RefCell::new(HashMap::new())
 }
 
-fn persist_layer_cache(cache_key: &str, layer_cache: &RefCell<HashMap<String, Layer>>) {
+fn persist_layer_cache(cache_key: &str, layer_cache: &RefCell<HashMap<String, Arc<Layer>>>) {
     let incoming = std::mem::take(&mut *layer_cache.borrow_mut());
     if incoming.is_empty() {
         return;
@@ -369,7 +369,7 @@ fn invalidate_layer_cache_if_key_changed(current_key: &str) {
 
 struct LayerCacheGuard<'a> {
     cache_key: &'a str,
-    layers: RefCell<HashMap<String, Layer>>,
+    layers: RefCell<HashMap<String, Arc<Layer>>>,
 }
 
 impl Drop for LayerCacheGuard<'_> {
@@ -498,10 +498,12 @@ where
     }
     invalidate_layer_cache_if_key_changed(&current_layer_cache_key);
 
-    // Check how many glyphs are already in persistent cache
+    // Check how many glyphs are already in persistent cache (deduplicating
+    // repeated glyph names so we never interpolate/encode the same glyph twice).
     let mut glyphs_to_process: Vec<String> = Vec::new();
     {
         let cache_guard = OUTLINE_CACHE.lock().unwrap();
+        let mut seen_missing: HashSet<&str> = HashSet::new();
         if let Some(ref cache) = *cache_guard {
             // Fast path: full cache hit — borrow cached JsonValues directly and
             // serialize with zero deep clones and zero font loading.
@@ -518,12 +520,18 @@ where
                 });
             }
             for glyph_name in glyph_names {
-                if !cache.results.contains_key(glyph_name) {
+                if !cache.results.contains_key(glyph_name)
+                    && seen_missing.insert(glyph_name.as_str())
+                {
                     glyphs_to_process.push(glyph_name.clone());
                 }
             }
         } else {
-            glyphs_to_process = glyph_names.to_vec();
+            for glyph_name in glyph_names {
+                if seen_missing.insert(glyph_name.as_str()) {
+                    glyphs_to_process.push(glyph_name.clone());
+                }
+            }
         }
     }
 
@@ -689,7 +697,7 @@ fn flatten_layer_components_cached(
     font: &babelfont::Font,
     layer: &Layer,
     location: &DesignLocation,
-    layer_cache: &RefCell<HashMap<String, Layer>>,
+    layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
     visited: &mut HashSet<String>,
     depth: u8,
 ) -> Result<(Vec<Shape>, usize, usize), JsValue> {
@@ -1021,7 +1029,7 @@ fn collect_overview_binary_shapes(
     font: &babelfont::Font,
     layer: &Layer,
     location: &DesignLocation,
-    layer_cache: &RefCell<HashMap<String, Layer>>,
+    layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
     affine: Affine,
     fill_kind: u8,
     visited: &mut HashSet<String>,
@@ -1138,6 +1146,7 @@ where
     let mut glyphs_to_process: Vec<String> = Vec::new();
     {
         let cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
+        let mut seen_missing: HashSet<&str> = HashSet::new();
         if let Some(ref cache) = *cache_guard {
             // Fast path: full cache hit — assemble output packet directly from
             // OVERVIEW_BINARY_CACHE with zero per-record Vec<u8> clones and zero
@@ -1162,12 +1171,18 @@ where
                 return Ok(packet);
             }
             for glyph_name in glyph_names {
-                if !cache.records.contains_key(glyph_name) {
+                if !cache.records.contains_key(glyph_name)
+                    && seen_missing.insert(glyph_name.as_str())
+                {
                     glyphs_to_process.push(glyph_name.clone());
                 }
             }
         } else {
-            glyphs_to_process = glyph_names.to_vec();
+            for glyph_name in glyph_names {
+                if seen_missing.insert(glyph_name.as_str()) {
+                    glyphs_to_process.push(glyph_name.clone());
+                }
+            }
         }
     }
 
@@ -1276,7 +1291,7 @@ mod tests {
         {
             let mut guard = LAYER_CACHE.lock().unwrap();
             let mut layers = HashMap::new();
-            layers.insert("A".to_string(), babelfont::Layer::default());
+            layers.insert("A".to_string(), Arc::new(babelfont::Layer::default()));
             let mut order = VecDeque::new();
             order.push_back("A".to_string());
             *guard = Some(LayerCache {

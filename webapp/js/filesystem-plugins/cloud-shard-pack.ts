@@ -54,7 +54,10 @@ export function encodePackErrorFrame(
         | undefined
 ) {
     const json = JSON.stringify(error || { error: 'pack error' });
-    const payload = Uint8Array.from(Array.from(json, (ch) => ch.charCodeAt(0)));
+    const payload =
+        typeof TextEncoder === 'function'
+            ? Uint8Array.from(new TextEncoder().encode(json))
+            : Uint8Array.from(Array.from(json, (ch) => ch.charCodeAt(0)));
     return encodePackFrame({
         type: PACK_FRAME_TYPE.ERROR,
         shardId: (error && error.shardId) || '',

@@ -2175,6 +2175,9 @@ export class WindowSync {
      */
     private _packetsReadyToApply(packet: YjsUpdatePacket): YjsUpdatePacket[] {
         const documentId = packet.documentId || FONT_CORE_DOCUMENT_ID;
+        if (this._stoppedDocuments.has(documentId)) {
+            return [];
+        }
         if (documentIsLoaded(this._bridge, documentId)) {
             return this._heldUntilLoaded.has(documentId)
                 ? [...this._heldUntilLoaded.take(documentId), packet]
@@ -2395,6 +2398,7 @@ export class WindowSync {
     private _stopDocument(packetDocumentId: string, error: unknown): void {
         this._stoppedDocuments.add(packetDocumentId);
         this._refusedWhileReadOnly.delete(packetDocumentId);
+        this._heldUntilLoaded.take(packetDocumentId);
         this._bridge.markDocumentBroken(
             packetDocumentId,
             error instanceof Error ? error : new Error(String(error))

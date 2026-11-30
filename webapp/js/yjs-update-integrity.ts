@@ -217,9 +217,11 @@ export function assertUpdateIntegrates(
         structs: DecodedStruct[];
         ds: { clients: Map<number, Array<{ clock: number; len: number }>> };
     };
-    const next = new Map<number, number>(
-        Y.decodeStateVector(Y.encodeStateVector(doc))
-    );
+    const next = new Map<number, number>();
+    const getKnown = (client: number): number => {
+        const updated = next.get(client);
+        return updated !== undefined ? updated : Y.getState(doc.store, client);
+    };
     const byClient = new Map<number, DecodedStruct[]>();
     for (const struct of decoded.structs) {
         // A struct of no known kind (say from a second copy of Yjs, whose
@@ -240,7 +242,7 @@ export function assertUpdateIntegrates(
     }
     for (const [client, list] of byClient) {
         list.sort((a, b) => a.id.clock - b.id.clock);
-        const have = next.get(client) ?? 0;
+        const have = getKnown(client);
         if (list[0].id.clock > have) {
             throw new ClockGapError(
                 documentId,
@@ -266,7 +268,7 @@ export function assertUpdateIntegrates(
         next.set(client, reach);
     }
     const known = (id: { client: number; clock: number }) =>
-        id.clock < (next.get(id.client) ?? 0);
+        id.clock < getKnown(id.client);
     for (const struct of decoded.structs) {
         if (!(struct instanceof Y.Item)) continue;
         for (const dependency of [
@@ -280,13 +282,13 @@ export function assertUpdateIntegrates(
                     'a change it builds on is missing',
                     dependency.client,
                     dependency.clock + 1,
-                    next.get(dependency.client) ?? 0
+                    getKnown(dependency.client)
                 );
             }
         }
     }
     for (const [client, ranges] of decoded.ds.clients) {
-        const have = next.get(client) ?? 0;
+        const have = getKnown(client);
         for (const range of ranges) {
             if (range.clock + range.len > have) {
                 throw new ClockGapError(

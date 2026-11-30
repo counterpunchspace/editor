@@ -1,13 +1,9 @@
-// @ts-nocheck
 /**
  * CloudAdapter shard seed/hydrate (HTTP pack + per-shard).
  * Installed onto CloudAdapter.prototype from cloud-adapter.ts.
  */
 import type { EncodedShard } from './filesystem-plugins/cloud-document-set';
-import {
-    FONT_CORE_DOCUMENT_ID,
-    FONT_DEPS_DOCUMENT_ID
-} from './filesystem-plugins/cloud-document-set';
+import { FONT_CORE_DOCUMENT_ID } from './filesystem-plugins/cloud-document-set';
 import {
     mapPool,
     HYDRATE_SHARD_CONCURRENCY,
@@ -110,8 +106,89 @@ const CLIENT_PACK_CONCURRENCY = 6;
 const CLIENT_PACK_INFLIGHT_BYTES = 48 * 1024 * 1024;
 const SEED_PACK_FETCH_TIMEOUT_MS = HYDRATE_PACK_FETCH_TIMEOUT_MS;
 
+type SeedRowResult = {
+    coreCheckpointLogId: number | null;
+    attestation: CloudSeededShardAttestation | null;
+};
+
+type SeedPackSharedState = {
+    countedShards: Set<string>;
+    encodedFramesById: Map<string, Uint8Array>;
+    remaining: EncodedShard[];
+    allRows: SeedRowResult[];
+};
+
+export interface CloudAdapterShardIoHost {
+    _assetId: string;
+    _websiteBaseUrl: string;
+    _saveGrant: unknown;
+    _noteTransferActivity(activity: 'sending' | 'receiving'): void;
+    _noteHydratedLogId?(documentId: string, logId: number | null): void;
+    _ensureSaveGrant(glyphCount: number): Promise<void>;
+    _runPackSlots<T, R>(
+        batches: T[][],
+        byteLengthOf: (batch: T[]) => number,
+        run: (batch: T[], isSlotRetry?: boolean) => Promise<R>,
+        options?: { signal?: AbortSignal }
+    ): Promise<R[]>;
+    _seedPack(
+        token: string,
+        roomUrl: string,
+        shards: EncodedShard[],
+        glyphCount: number,
+        options: CloudShardIoOptions | undefined,
+        cursor: CloudShardIoProgress,
+        sharedState?: SeedPackSharedState,
+        maxAttempts?: number
+    ): Promise<SeedRowResult[]>;
+    _collectPackSeedFrame(
+        frame: PackFrame,
+        rows: SeedRowResult[],
+        onError: (message: string) => void
+    ): void;
+    _seedOneShard(
+        token: string,
+        roomUrl: string,
+        shard: EncodedShard,
+        glyphCount: number,
+        options: CloudShardIoOptions | undefined,
+        cursor: CloudShardIoProgress
+    ): Promise<SeedRowResult>;
+    _hydratePack(
+        token: string,
+        roomUrl: string,
+        documentIds: string[],
+        options: CloudShardIoOptions | undefined,
+        cursor: CloudShardIoProgress,
+        countedShards?: Set<string>,
+        maxAttempts?: number,
+        accumulated?: Map<string, Uint8Array>,
+        missingShards?: Set<string>
+    ): Promise<Map<string, Uint8Array>>;
+    _hydratePackOnce(
+        token: string,
+        roomUrl: string,
+        documentIds: string[],
+        options: CloudShardIoOptions | undefined,
+        cursor: CloudShardIoProgress,
+        countedShards?: Set<string>,
+        accumulated?: Map<string, Uint8Array>,
+        missingShards?: Set<string>
+    ): Promise<Map<string, Uint8Array>>;
+    _hydratePerShard(
+        token: string,
+        roomUrl: string,
+        documentIds: string[],
+        options: CloudShardIoOptions | undefined,
+        cursor: CloudShardIoProgress
+    ): Promise<Map<string, Uint8Array>>;
+}
+
 export const cloudAdapterShardIoMethods = {
-    async _ensureSaveGrant(glyphCount: number): Promise<void> {
+    async _ensureSaveGrant(
+        this: CloudAdapterShardIoHost,
+        glyphCount: number
+    ): Promise<void> {
         if (this._saveGrant || !this._assetId || !this._websiteBaseUrl) {
             return;
         }
@@ -131,7 +208,7 @@ export const cloudAdapterShardIoMethods = {
             if (!response.ok) {
                 return;
             }
-            const data = await response.json();
+            const data = (await response.json()) as { grant?: unknown } | null;
             if (data?.grant) {
                 this._saveGrant = data.grant;
             }
@@ -139,12 +216,12 @@ export const cloudAdapterShardIoMethods = {
             /* The room still accepts a per-pack authorize grant. */
         }
     },
-    async _runPackSlots<T>(
+    async _runPackSlots<T, R>(
         batches: T[][],
         byteLengthOf: (batch: T[]) => number,
-        run: (batch: T[], isSlotRetry?: boolean) => Promise<unknown>,
+        run: (batch: T[], isSlotRetry?: boolean) => Promise<R>,
         options?: { signal?: AbortSignal }
-    ): Promise<unknown[]> {
+    ): Promise<R[]> {
         let slots = CLIENT_PACK_CONCURRENCY;
         let inFlight = 0;
         let inFlightBytes = 0;
@@ -152,7 +229,7 @@ export const cloudAdapterShardIoMethods = {
         let firstFatalError: Error | null = null;
         const retried = new WeakSet<T[]>();
         const retryQueue: Array<{ batch: T[]; index: number }> = [];
-        const results: unknown[] = new Array(batches.length);
+        const results: Array<R | Error> = new Array(batches.length);
         const exclusive = (batch: T[]) =>
             byteLengthOf(batch) >= LARGE_SHARD_BYTES && batch.length === 1;
         await new Promise<void>((resolve, reject) => {
@@ -294,9 +371,10 @@ export const cloudAdapterShardIoMethods = {
         if (failure) {
             throw failure;
         }
-        return results;
+        return results as R[];
     },
     async seedDocumentSet(
+        this: CloudAdapterShardIoHost,
         token: string,
         roomUrl: string,
         shards: EncodedShard[],
@@ -433,28 +511,16 @@ export const cloudAdapterShardIoMethods = {
         return { coreCheckpointLogId, attestations };
     },
     async _seedPack(
+        this: CloudAdapterShardIoHost,
         token: string,
         roomUrl: string,
         shards: EncodedShard[],
         glyphCount: number,
         options: CloudShardIoOptions | undefined,
         cursor: CloudShardIoProgress,
-        sharedState?: {
-            countedShards: Set<string>;
-            encodedFramesById: Map<string, Uint8Array>;
-            remaining: EncodedShard[];
-            allRows: Array<{
-                coreCheckpointLogId: number | null;
-                attestation: CloudSeededShardAttestation | null;
-            }>;
-        },
+        sharedState?: SeedPackSharedState,
         maxAttempts = 4
-    ): Promise<
-        Array<{
-            coreCheckpointLogId: number | null;
-            attestation: CloudSeededShardAttestation | null;
-        }>
-    > {
+    ): Promise<SeedRowResult[]> {
         const bytesById = new Map(
             shards.map((shard) => [shard.documentId, shard.bytes.byteLength])
         );
@@ -757,16 +823,14 @@ export const cloudAdapterShardIoMethods = {
         });
     },
     async _seedOneShard(
+        this: CloudAdapterShardIoHost,
         token: string,
         roomUrl: string,
         shard: EncodedShard,
         glyphCount: number,
         options: CloudShardIoOptions | undefined,
         cursor: CloudShardIoProgress
-    ): Promise<{
-        coreCheckpointLogId: number | null;
-        attestation: CloudSeededShardAttestation | null;
-    }> {
+    ): Promise<SeedRowResult> {
         throwIfAborted(options?.signal);
         const httpUrl = normalizeCloudShardHttpUrl(
             roomUrl,
@@ -865,6 +929,7 @@ export const cloudAdapterShardIoMethods = {
         return { coreCheckpointLogId, attestation };
     },
     async hydrateDocumentSet(
+        this: CloudAdapterShardIoHost,
         token: string,
         roomUrl: string,
         documentIds: string[],
@@ -957,6 +1022,7 @@ export const cloudAdapterShardIoMethods = {
         return result;
     },
     async _hydratePack(
+        this: CloudAdapterShardIoHost,
         token: string,
         roomUrl: string,
         documentIds: string[],
@@ -1024,6 +1090,7 @@ export const cloudAdapterShardIoMethods = {
             : new Error(String(lastError));
     },
     async _hydratePackOnce(
+        this: CloudAdapterShardIoHost,
         token: string,
         roomUrl: string,
         documentIds: string[],
@@ -1222,6 +1289,7 @@ export const cloudAdapterShardIoMethods = {
         return accumulated ?? result;
     },
     async _hydratePerShard(
+        this: CloudAdapterShardIoHost,
         token: string,
         roomUrl: string,
         documentIds: string[],

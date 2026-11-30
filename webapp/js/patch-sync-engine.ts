@@ -58,6 +58,7 @@ import {
     type WorkerReplayTarget,
     type GlyphRename,
     buildHistoryStackItems,
+    getActiveHistoryItemsAfter,
     createLogEntry,
     deriveGlyphName,
     deriveDrawingId,
@@ -816,12 +817,10 @@ function keyedCollectionPathsOverlap(
  *   etc.) overlaps, and a numeric index overlaps a string id (while keeping
  *   same-representation distinct ids or distinct indices disjoint).
  */
-function historyPathsOverlap(left: string, right: string): boolean {
-    if (left === right) {
-        return true;
-    }
-    const leftSegments = historyPathSegments(left);
-    const rightSegments = historyPathSegments(right);
+function historyPathSegmentsOverlap(
+    leftSegments: string[],
+    rightSegments: string[]
+): boolean {
     if (!leftSegments.length || !rightSegments.length) {
         return false;
     }
@@ -911,6 +910,16 @@ function historyPathsOverlap(left: string, right: string): boolean {
     }
 
     return false;
+}
+
+function historyPathsOverlap(left: string, right: string): boolean {
+    if (left === right) {
+        return true;
+    }
+    return historyPathSegmentsOverlap(
+        historyPathSegments(left),
+        historyPathSegments(right)
+    );
 }
 
 const INDEXED_COLLABORATOR_COLLECTION_KEYS = new Set([
@@ -17547,12 +17556,21 @@ export class PatchSyncEngine {
             return true;
         }
         const paths = item.entries.flatMap(conflictTouchPathsForEntry);
+        const pathSet = new Set(paths);
+        const pathSegmentsList = paths.map(historyPathSegments);
         if (
-            this._collaboratorTouches.some(
-                (touch) =>
-                    touch.seq > item.transitionSeq &&
-                    paths.some((path) => historyPathsOverlap(path, touch.path))
-            )
+            this._collaboratorTouches.some((touch) => {
+                if (touch.seq <= item.transitionSeq) {
+                    return false;
+                }
+                if (pathSet.has(touch.path)) {
+                    return true;
+                }
+                const touchSegs = historyPathSegments(touch.path);
+                return pathSegmentsList.some((leftSegs) =>
+                    historyPathSegmentsOverlap(leftSegs, touchSegs)
+                );
+            })
         ) {
             return true;
         }
@@ -17640,29 +17658,35 @@ export class PatchSyncEngine {
         }
         const { structurallyChangedGlyphs, drawingSetChangedGlyphs } =
             this._interpolatingConflictGlyphSets(item, eligibleEntries);
-        const stack = buildHistoryStackItems(this._changeLog);
-        for (const other of stack) {
-            if (other.id === item.id || !other.isActive) {
-                continue;
-            }
-            // On undo, any active edit applied/redone after `item` sits above
-            // it. On redo, any active edit created after `item` (whether brand
-            // new or redone out of order) sits above it — an earlier item just
-            // redone in LIFO order does not.
-            const isLater =
-                direction === 'undo'
-                    ? other.transitionSeq > item.transitionSeq
-                    : other.createdSeq > item.createdSeq;
-            if (!isLater) {
-                continue;
-            }
+        // On undo, any active edit applied/redone after `item` sits above
+        // it. On redo, any active edit created after `item` (whether brand
+        // new or redone out of order) sits above it — an earlier item just
+        // redone in LIFO order does not.
+        const laterActiveItems = getActiveHistoryItemsAfter(
+            this._changeLog,
+            direction === 'undo' ? item.transitionSeq : item.createdSeq,
+            direction === 'undo' ? 'transitionSeq' : 'createdSeq',
+            item.id
+        );
+        if (!laterActiveItems.length) {
+            return false;
+        }
+        const pathSet = new Set(paths);
+        const pathSegmentsList = paths.map(historyPathSegments);
+        for (const other of laterActiveItems) {
             const otherPaths = other.entries.flatMap(
                 conflictTouchPathsForEntry
             );
             if (
-                otherPaths.some((otherPath) =>
-                    paths.some((path) => historyPathsOverlap(path, otherPath))
-                )
+                otherPaths.some((otherPath) => {
+                    if (pathSet.has(otherPath)) {
+                        return true;
+                    }
+                    const otherSegs = historyPathSegments(otherPath);
+                    return pathSegmentsList.some((leftSegs) =>
+                        historyPathSegmentsOverlap(leftSegs, otherSegs)
+                    );
+                })
             ) {
                 return true;
             }
@@ -18000,7 +18024,12 @@ export class PatchSyncEngine {
 
         for (const [key, value] of Object.entries(sanitizedRecord)) {
             if (key === 'shapes' && Array.isArray(value)) {
-                writeDrawingGeometry(drawingMap, value, toYType);
+                writeDrawingGeometry(
+                    drawingMap,
+                    value,
+                    toYType,
+                    replaceYMapContents
+                );
                 continue;
             }
             if (key === DRAWING_FORMAT_SPECIFIC_KEY) {

@@ -1718,6 +1718,34 @@ export function buildHistoryStackItems(
         .map((item) => stripMutableHistoryItem(item));
 }
 
+/**
+ * Return active history items strictly later than `afterSeq` (by `transitionSeq`
+ * or `createdSeq`) excluding `excludeId`, reading directly from the cached
+ * `computeHistoryState` without cloning every earlier item in the session.
+ */
+export function getActiveHistoryItemsAfter(
+    entries: ChangeLogEntry[],
+    afterSeq: number,
+    seqField: 'transitionSeq' | 'createdSeq',
+    excludeId: string
+): HistoryStackItem[] {
+    const state = computeHistoryState(entries);
+    const out: HistoryStackItem[] = [];
+    for (const itemId of state.orderedItemIds) {
+        if (itemId === excludeId) {
+            continue;
+        }
+        const item = state.itemsById.get(itemId);
+        if (!item || !item.isActive) {
+            continue;
+        }
+        if (item[seqField] > afterSeq) {
+            out.push(stripMutableHistoryItem(item));
+        }
+    }
+    return out;
+}
+
 export function normalizeWindowRoleLabel(
     windowRoleLabel: string | null | undefined,
     windowId: string

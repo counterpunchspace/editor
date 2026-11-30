@@ -63,7 +63,8 @@ describe('Mega-Round 12 compile-pipeline hardening regressions', () => {
             const wasm = setupWorker();
             await self.onmessage({ data: { type: 'init' } });
 
-            // 1. Drawing-only fused preview (no kerningOverlay): must clear kerning overlay.
+            // 1. Fresh drawing-only fused preview (no staged kerning overlay):
+            //    skips redundant clear_preview_kerning_overlay (#1248.8) and stages layer overlay.
             await self.onmessage({
                 data: {
                     type: 'previewOverlayAndCompile',
@@ -89,7 +90,7 @@ describe('Mega-Round 12 compile-pipeline hardening regressions', () => {
                 }
             });
 
-            expect(wasm.clear_preview_kerning_overlay).toHaveBeenCalledTimes(1);
+            expect(wasm.clear_preview_kerning_overlay).not.toHaveBeenCalled();
             expect(wasm.set_preview_kerning_overlay).not.toHaveBeenCalled();
             expect(wasm.apply_preview_layer_overlay).toHaveBeenCalledTimes(1);
             expect(wasm.clear_preview_layer_overlay).not.toHaveBeenCalled();
@@ -135,6 +136,42 @@ describe('Mega-Round 12 compile-pipeline hardening regressions', () => {
                 '[]',
                 expect.any(String)
             );
+
+            wasm.set_preview_kerning_overlay.mockClear();
+            wasm.clear_preview_kerning_overlay.mockClear();
+            wasm.apply_preview_layer_overlay.mockClear();
+
+            // 3. Drawing-only fused preview after a kerning overlay was staged:
+            //    must clear the stale kerning overlay (#925.1).
+            await self.onmessage({
+                data: {
+                    type: 'previewOverlayAndCompile',
+                    id: 3,
+                    overlayLayers: {
+                        layerUpdates: [
+                            {
+                                glyphName: 'A',
+                                layerId: 'm1',
+                                layerData: { width: 610 }
+                            }
+                        ],
+                        changedGlyphs: ['A']
+                    },
+                    compileRequest: {
+                        babelfontJson: '__incremental_drawing__',
+                        options: {},
+                        subsetKey: 'A',
+                        layoutClosureKey: 'A',
+                        subsetGlyphs: ['A'],
+                        fontRevisionKey: 'rev-1'
+                    }
+                }
+            });
+
+            expect(wasm.clear_preview_kerning_overlay).toHaveBeenCalledTimes(1);
+            expect(wasm.set_preview_kerning_overlay).not.toHaveBeenCalled();
+            expect(wasm.apply_preview_layer_overlay).toHaveBeenCalledTimes(1);
+            expect(wasm.clear_preview_layer_overlay).not.toHaveBeenCalled();
         });
 
         test('#925.2: seedYdoc and replaceYdocDocuments call reset_ydoc_set() when a shard fails mid-batch', async () => {

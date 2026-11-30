@@ -54,10 +54,14 @@ function writeVarUint(out: number[], value: number): void {
     out.push(num & 0x7f);
 }
 
-function varUintBytes(value: number): number[] {
-    const out: number[] = [];
-    writeVarUint(out, value);
-    return out;
+function varUintByteLength(value: number): number {
+    let num = value;
+    let len = 1;
+    while (num > 0x7f) {
+        len += 1;
+        num = Math.floor(num / 128);
+    }
+    return len;
 }
 
 function structLength(struct: DecodedStruct): number {
@@ -167,9 +171,9 @@ function clientHeaderBytes(
     clock: number
 ): number {
     return (
-        varUintBytes(structCount).length +
-        varUintBytes(client).length +
-        varUintBytes(clock).length
+        varUintByteLength(structCount) +
+        varUintByteLength(client) +
+        varUintByteLength(clock)
     );
 }
 
@@ -183,25 +187,6 @@ type PartBuilder = {
 
 function newPart(): PartBuilder {
     return { groups: [], bytes: PART_HEADER_RESERVE, deletes: [] };
-}
-
-function deleteSetBytes(ranges: DeleteRange[]): number {
-    const byClient = new Map<number, DeleteRange[]>();
-    for (const range of ranges) {
-        const list = byClient.get(range.client) || [];
-        list.push(range);
-        byClient.set(range.client, list);
-    }
-    let size = varUintBytes(byClient.size).length;
-    for (const [client, list] of byClient) {
-        size += varUintBytes(client).length + varUintBytes(list.length).length;
-        for (const range of list) {
-            size +=
-                varUintBytes(range.clock).length +
-                varUintBytes(range.len).length;
-        }
-    }
-    return size;
 }
 
 function encodePart(part: PartBuilder): Uint8Array {
@@ -380,17 +365,41 @@ export function splitYjsUpdate(
         }
     );
     let structBytes = part.bytes;
+    let partHasStructs = part.groups.some((group) => group.pieces.length);
+    const deleteCountsByClient = new Map<number, number>();
+    let deleteBodyBytes = 0;
     for (const range of ranges) {
-        const nonEmpty =
-            part.deletes.length > 0 ||
-            part.groups.some((group) => group.pieces.length);
-        if (
-            nonEmpty &&
-            structBytes + deleteSetBytes([...part.deletes, range]) > targetBytes
-        ) {
+        const nonEmpty = part.deletes.length > 0 || partHasStructs;
+        const prevCount = deleteCountsByClient.get(range.client) ?? 0;
+        const nextClientCount =
+            prevCount === 0
+                ? deleteCountsByClient.size + 1
+                : deleteCountsByClient.size;
+        const rangeVarintBytes =
+            varUintByteLength(range.clock) + varUintByteLength(range.len);
+        const headerDelta =
+            prevCount === 0
+                ? varUintByteLength(range.client) + varUintByteLength(1)
+                : varUintByteLength(prevCount + 1) -
+                  varUintByteLength(prevCount);
+        const nextDeleteBodyBytes =
+            deleteBodyBytes + headerDelta + rangeVarintBytes;
+        const nextDeleteSetBytes =
+            varUintByteLength(nextClientCount) + nextDeleteBodyBytes;
+        if (nonEmpty && structBytes + nextDeleteSetBytes > targetBytes) {
             parts.push(part);
             part = newPart();
             structBytes = part.bytes;
+            partHasStructs = false;
+            deleteCountsByClient.clear();
+            deleteBodyBytes =
+                varUintByteLength(range.client) +
+                varUintByteLength(1) +
+                rangeVarintBytes;
+            deleteCountsByClient.set(range.client, 1);
+        } else {
+            deleteCountsByClient.set(range.client, prevCount + 1);
+            deleteBodyBytes = nextDeleteBodyBytes;
         }
         part.deletes.push(range);
     }

@@ -868,8 +868,11 @@ async function initializeWasm(traceContext?: TimelineTraceContext) {
     return run;
 }
 
-// Handle compilation requests - supports both message protocols
-self.onmessage = async (event) => {
+let workerMessageQueue: Promise<void> | null = null;
+let workerMessageActive = false;
+
+async function handleWorkerMessage(event: MessageEvent): Promise<void> {
+    workerMessageActive = true;
     const data = event.data;
     const messageType = data?.type || 'legacy';
     const rawTraceContext = normalizeTraceContext(
@@ -2600,7 +2603,40 @@ self.onmessage = async (event) => {
             });
         }
     } finally {
+        workerMessageActive = false;
         setWasmPerfTraceContext(null);
         timelineSpanEnd(messageSpanId);
     }
+}
+
+// Handle compilation requests - supports both message protocols.
+// Serialize messages in strict FIFO order whenever an async handler (such as
+// `await initializeWasm()`) is suspended, so subsequent messages cannot race
+// `requireInitialized` or clobber `__cpPerfTraceContext`. Synchronous post-init
+// messages complete immediately with zero microtask queueing overhead.
+self.onmessage = (event) => {
+    const run = () => handleWorkerMessage(event);
+    if (!workerMessageQueue && !workerMessageActive) {
+        const next = run();
+        if (!workerMessageActive) {
+            return next;
+        }
+        const tail = next.catch(() => undefined);
+        workerMessageQueue = tail;
+        void tail.finally(() => {
+            if (workerMessageQueue === tail) {
+                workerMessageQueue = null;
+            }
+        });
+        return next;
+    }
+    const next = (workerMessageQueue ?? Promise.resolve()).then(run, run);
+    const tail = next.catch(() => undefined);
+    workerMessageQueue = tail;
+    void tail.finally(() => {
+        if (workerMessageQueue === tail) {
+            workerMessageQueue = null;
+        }
+    });
+    return next;
 };

@@ -152,11 +152,11 @@ pub fn parse_path(path: &str) -> Result<FontPath, InspectionError> {
     }
 }
 
-pub fn inspect_font_bytes(
+fn inspect_font_bytes_with_json(
     bytes: &[u8],
     font_index: u32,
     paths: &[FontPath],
-) -> Result<InspectionResult, InspectionError> {
+) -> Result<(InspectionResult, String), InspectionError> {
     if paths.len() > MAX_QUERY_COUNT {
         return Err(InspectionError::QueryLimitExceeded);
     }
@@ -171,11 +171,28 @@ pub fn inspect_font_bytes(
 
     let result = InspectionResult { values };
     let encoded =
-        serde_json::to_vec(&result).map_err(|error| InspectionError::Font(error.to_string()))?;
+        serde_json::to_string(&result).map_err(|error| InspectionError::Font(error.to_string()))?;
     if encoded.len() > MAX_OUTPUT_BYTES {
         return Err(InspectionError::OutputLimitExceeded);
     }
-    Ok(result)
+    Ok((result, encoded))
+}
+
+#[cfg(test)]
+pub fn inspect_font_bytes(
+    bytes: &[u8],
+    font_index: u32,
+    paths: &[FontPath],
+) -> Result<InspectionResult, InspectionError> {
+    inspect_font_bytes_with_json(bytes, font_index, paths).map(|(result, _)| result)
+}
+
+pub fn inspect_font_bytes_json(
+    bytes: &[u8],
+    font_index: u32,
+    paths: &[FontPath],
+) -> Result<String, InspectionError> {
+    inspect_font_bytes_with_json(bytes, font_index, paths).map(|(_, json)| json)
 }
 
 pub fn list_font_children(

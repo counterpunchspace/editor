@@ -13,7 +13,10 @@ import {
     listGlyphRecords,
     liveCatalogGlyphIds
 } from './cloud-glyph-catalog';
-import { parseMetricsKeyText } from '../metrics-key-parser';
+import {
+    parseMetricsKeyText,
+    type GlyphNameLookup
+} from '../metrics-key-parser';
 
 export type FontDepEdgeKind = 'component' | 'metrics-key' | 'both';
 
@@ -86,9 +89,9 @@ function collectMetricsKeyStrings(glyph: Record<string, unknown>): string[] {
  */
 export function parseMetricsKeyReferencedNames(
     rawKey: string,
-    namesByLength: string[]
+    glyphNames: GlyphNameLookup
 ): string[] {
-    const parsed = parseMetricsKeyText(rawKey, namesByLength);
+    const parsed = parseMetricsKeyText(rawKey, glyphNames);
     return 'error' in parsed ? [] : parsed.referencedGlyphNames;
 }
 
@@ -169,21 +172,11 @@ export function buildFontDepsIndex(
     const catalog = catalogEntriesForDepsParse(fontJson);
     const cached = catalogNameIndexFromEntries(catalog);
     const idByName = new Map(cached.idByName);
-    let namesByLength = cached.namesByLength;
-    let addedName = false;
     for (const glyph of glyphs) {
         const name = String(glyph.name || '');
         if (name) {
             idByName.set(name, ensureImmutableGlyphId(glyph));
-            if (!cached.idByName.has(name)) {
-                addedName = true;
-            }
         }
-    }
-    if (addedName) {
-        namesByLength = [...idByName.keys()].sort(
-            (left, right) => right.length - left.length
-        );
     }
     const edges: Record<string, Record<string, FontDepEdgeKind>> = {};
     const sourceRevision: Record<string, string> = {};
@@ -198,10 +191,7 @@ export function buildFontDepsIndex(
             }
         }
         for (const key of collectMetricsKeyStrings(glyph)) {
-            for (const name of parseMetricsKeyReferencedNames(
-                key,
-                namesByLength
-            )) {
+            for (const name of parseMetricsKeyReferencedNames(key, idByName)) {
                 const id = idByName.get(name);
                 if (id && id !== glyphId) {
                     targets[id] = mergeEdgeKind(targets[id], 'metrics-key');
@@ -233,7 +223,7 @@ export function buildFontDepsForGlyph(
 /** Same as buildFontDepsForGlyph, for callers patching many glyphs with one index. */
 export function buildFontDepsForGlyphWithIndex(
     glyph: Record<string, unknown>,
-    { idByName, namesByLength }: CatalogNameIndex
+    { idByName }: CatalogNameIndex
 ): Record<string, FontDepEdgeKind> {
     const sourceId = ensureImmutableGlyphId(glyph);
     const targets: Record<string, FontDepEdgeKind> = {};
@@ -244,7 +234,7 @@ export function buildFontDepsForGlyphWithIndex(
         }
     }
     for (const key of collectMetricsKeyStrings(glyph)) {
-        for (const name of parseMetricsKeyReferencedNames(key, namesByLength)) {
+        for (const name of parseMetricsKeyReferencedNames(key, idByName)) {
             const id = idByName.get(name);
             if (id && id !== sourceId) {
                 targets[id] = mergeEdgeKind(targets[id], 'metrics-key');
@@ -396,13 +386,14 @@ export function closeReverseComponentNamesFromDeps(options: {
         return [];
     }
     const edges = mergeHydrationEdges(options.edges, options.catalog);
-    const working = closeSet(seedIds, invertForwardEdges(edges, 'component'));
+    const reverseComponentAdj = invertForwardEdges(edges, 'component');
+    const working = closeSet(seedIds, reverseComponentAdj);
     const bases = encodedBaseGlyphIds({
         seedIds,
         edges,
         catalog: options.catalog
     });
-    const dependents = closeSet(bases, invertForwardEdges(edges, 'component'));
+    const dependents = closeSet(bases, reverseComponentAdj);
     return [...new Set([...working, ...dependents])]
         .map((id) => idToName.get(id))
         .filter((name): name is string => typeof name === 'string')
@@ -759,21 +750,30 @@ export function computeSparseHydrationPartition(options: {
     const seedIds = new Set(options.seedIds.filter(Boolean));
     const layoutSet = new Set(layoutIds);
     const metricsAdj = forwardAdjacencyOfKind(options.edges, 'metrics-key');
-    const isMetricsStemOf = (id: string, family: Iterable<string>): boolean => {
-        for (const source of family) {
-            if ((metricsAdj[source] || []).includes(id)) {
+    const metricsParents = new Map<string, Set<string>>();
+    for (const [source, targets] of Object.entries(metricsAdj)) {
+        for (const target of targets) {
+            let parents = metricsParents.get(target);
+            if (!parents) {
+                parents = new Set();
+                metricsParents.set(target, parents);
+            }
+            parents.add(source);
+        }
+    }
+    const isMetricsStemOf = (id: string, family: Set<string>): boolean => {
+        const parents = metricsParents.get(id);
+        if (!parents) {
+            return false;
+        }
+        for (const source of parents) {
+            if (family.has(source)) {
                 return true;
             }
         }
         return false;
     };
     const working = new Set(nestedParts);
-    for (const id of closeSet(
-        [...working],
-        forwardAdjacencyOfKind(edges, 'component', true)
-    )) {
-        working.add(id);
-    }
     for (const id of [...working]) {
         if (reverseWorking.has(id) || seedIds.has(id) || layoutSet.has(id)) {
             continue;
@@ -802,10 +802,8 @@ export function computeSparseHydrationPartition(options: {
     }
     const metricsPool = closeSet([...working], metricsAdj);
     const writeTargets = metricsWriteTargets({ editableIds: working, edges });
-    const inheritorParts = closeSet(
-        [...writeTargets],
-        forwardAdjacencyOfKind(edges, 'component')
-    );
+    const forwardComponentAdj = forwardAdjacencyOfKind(edges, 'component');
+    const inheritorParts = closeSet([...writeTargets], forwardComponentAdj);
     const hiddenSeeds = [
         ...new Set([...metricsPool, ...writeTargets, ...inheritorParts])
     ].filter((id) => !working.has(id));
@@ -814,7 +812,7 @@ export function computeSparseHydrationPartition(options: {
     const hiddenDependencies = closeSet(
         hiddenSeeds,
         mergeAdjacency(
-            forwardAdjacencyOfKind(edges, 'component'),
+            forwardComponentAdj,
             forwardAdjacencyOfKind(edges, 'metrics-key')
         )
     );

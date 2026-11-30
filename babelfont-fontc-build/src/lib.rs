@@ -499,7 +499,11 @@ fn bake_automatic_sidebearing_offsets_in_font(
     font: &mut babelfont::Font,
     skip_layers: &HashSet<LayerTarget>,
 ) {
-    let has_skips = !skip_layers.is_empty();
+    let skip_set: HashSet<(&str, &str)> = skip_layers
+        .iter()
+        .map(|target| (target.glyph_name.as_str(), target.layer_id.as_str()))
+        .collect();
+    let has_skips = !skip_set.is_empty();
     for glyph in font.glyphs.iter_mut() {
         let mut glyph_left_key: Option<Option<String>> = None;
         for layer in &mut glyph.layers {
@@ -508,9 +512,7 @@ fn bake_automatic_sidebearing_offsets_in_font(
             }
             if has_skips {
                 if let Some(layer_id) = layer.id.as_deref() {
-                    if skip_layers.iter().any(|target| {
-                        target.glyph_name == glyph.name.as_str() && target.layer_id == layer_id
-                    }) {
+                    if skip_set.contains(&(glyph.name.as_str(), layer_id)) {
                         continue;
                     }
                 }
@@ -5009,7 +5011,7 @@ pub fn boolean_op_paths(op: &str, paths_json: &str) -> Result<String, JsValue> {
 /// outline fingerprints for `glyph_name`. Does not run DropIncompatiblePaths.
 #[wasm_bindgen]
 pub fn filtered_boolean_fingerprints(glyph_name: &str) -> Result<JsValue, JsValue> {
-    let mut font = get_or_rebuild_font_cache_owned()?;
+    let mut font = generation_font_for_glyphs(&[glyph_name])?;
     Fip001Boolean
         .apply(&mut font)
         .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
@@ -9010,11 +9012,19 @@ pub fn open_font_file_sparse(filename: &str, contents: JsValue) -> Result<String
     install_native_font_cache(font);
     LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
 
-    let envelope = serde_json::json!({
-        "coreFontJson": core_font_json,
-        "glyphOrder": glyph_order,
-        "glyphCatalog": glyph_catalog,
-    });
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SparseOpenEnvelope<'a> {
+        core_font_json: &'a str,
+        glyph_order: &'a [String],
+        glyph_catalog: &'a [SparseGlyphCatalogEntry],
+    }
+
+    let envelope = SparseOpenEnvelope {
+        core_font_json: &core_font_json,
+        glyph_order: &glyph_order,
+        glyph_catalog: &glyph_catalog,
+    };
     serde_json::to_string(&envelope)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize sparse open response: {}", e)))
 }
@@ -10512,12 +10522,13 @@ fn try_fast_patch_kerning_gpos(
         &mut kerning_font,
         kerning_overlay_entries,
     );
-    let gpos_ttf = compile_filtered_with_feature_debug_context(
-        kerning_font,
-        &gpos_opts,
-        "try_fast_patch_kerning_gpos",
-    )
-    .ok()?;
+    // `can_compile_already_filtered` was verified above, and `splice_gpos_into_ttf`
+    // discards `gpos_ttf`'s `head` table (copying `head` from `base_ttf` with
+    // zeroed timestamps), so invoke `fontc::generate_font` directly without a
+    // redundant `zero_head_timestamps` checksum pass or error-context formatting.
+    prepare_features_for_compile(&mut kerning_font, &gpos_opts);
+    let source = BabelfontIrSource::new(kerning_font, gpos_opts);
+    let gpos_ttf = fontc::generate_font(Box::new(source), fontc::Options::default()).ok()?;
     fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)
 }
 
@@ -10843,10 +10854,8 @@ pub fn inspect_debug_cached_font(font_hash: &str, request_json: &str) -> Result<
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
     let bytes = get_debug_cached_font_bytes_arc(font_hash)?;
-    let result = font_introspection::inspect_font_bytes(&bytes, request.font_index, &paths)
-        .map_err(|error| JsValue::from_str(&error.to_string()))?;
-    serde_json::to_string(&result)
-        .map_err(|error| JsValue::from_str(&format!("failed to encode inspection result: {error}")))
+    font_introspection::inspect_font_bytes_json(&bytes, request.font_index, &paths)
+        .map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 /// List the immediate children beneath a supported binary-font collection path.
@@ -11054,6 +11063,11 @@ fn save_font_source_entries_for_font(
 ) -> Result<String, JsValue> {
     let request: SourceSaveRequest = serde_json::from_str(request_json)
         .map_err(|e| JsValue::from_str(&format!("Invalid save request: {}", e)))?;
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NeedsFullSaveResponse<'a> {
+        needs_full_save: &'a str,
+    }
     let result = match format {
         "ufo" => {
             let layout =
@@ -11070,10 +11084,12 @@ fn save_font_source_entries_for_font(
             .map_err(js_error("Failed to save UFO"))?;
             match save {
                 babelfont::convertors::ufo::UfoSave::Entries(entries) => {
-                    serde_json::to_value(entries)
+                    serde_json::to_string(&entries)
                 }
                 babelfont::convertors::ufo::UfoSave::NeedsFullSave(reason) => {
-                    Ok(serde_json::json!({ "needsFullSave": reason }))
+                    serde_json::to_string(&NeedsFullSaveResponse {
+                        needs_full_save: &reason,
+                    })
                 }
             }
         }
@@ -11093,15 +11109,17 @@ fn save_font_source_entries_for_font(
             .map_err(js_error("Failed to save designspace"))?;
             match save {
                 babelfont::convertors::ufo::UfoSave::Entries(entries) => {
-                    serde_json::to_value(entries)
+                    serde_json::to_string(&entries)
                 }
                 babelfont::convertors::ufo::UfoSave::NeedsFullSave(reason) => {
-                    Ok(serde_json::json!({ "needsFullSave": reason }))
+                    serde_json::to_string(&NeedsFullSaveResponse {
+                        needs_full_save: &reason,
+                    })
                 }
             }
         }
-        "glyphspackage" => serde_json::to_value(
-            babelfont::convertors::glyphs3::save_package_entries(
+        "glyphspackage" => serde_json::to_string(
+            &babelfont::convertors::glyphs3::save_package_entries(
                 font,
                 babelfont::convertors::glyphs3::PackageSaveRequest {
                     glyphs: request.glyphs.as_deref(),
@@ -11116,9 +11134,7 @@ fn save_font_source_entries_for_font(
             )))
         }
     };
-    result
-        .map(|value| value.to_string())
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize entries: {}", e)))
+    result.map_err(|e| JsValue::from_str(&format!("Failed to serialize entries: {}", e)))
 }
 
 #[wasm_bindgen]
@@ -22942,5 +22958,89 @@ mod tests {
             zero_head_timestamps(spliced_gpos.clone()),
             "splice_gpos_into_ttf must already produce zeroed head timestamps and exact checkSumAdjustment"
         );
+    }
+
+    #[test]
+    fn m25_filtered_boolean_fingerprints_scoped_matches_full_font() {
+        reset_ydoc_set();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.masters
+            .push(babelfont::Master::new("Regular", "m1", Default::default()));
+
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64, subtract: bool| -> babelfont::Shape {
+            let mut path = babelfont::Path {
+                closed: true,
+                nodes: vec![
+                    babelfont::Node {
+                        x: x0,
+                        y: y0,
+                        nodetype: babelfont::NodeType::Line,
+                        ..Default::default()
+                    },
+                    babelfont::Node {
+                        x: x1,
+                        y: y0,
+                        nodetype: babelfont::NodeType::Line,
+                        ..Default::default()
+                    },
+                    babelfont::Node {
+                        x: x1,
+                        y: y1,
+                        nodetype: babelfont::NodeType::Line,
+                        ..Default::default()
+                    },
+                    babelfont::Node {
+                        x: x0,
+                        y: y1,
+                        nodetype: babelfont::NodeType::Line,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            if subtract {
+                path.format_specific.insert(
+                    "fip001-boolean".to_string(),
+                    serde_json::Value::String("subtraction".to_string()),
+                );
+            }
+            babelfont::Shape::Path(path)
+        };
+
+        let mut base = babelfont::Glyph::new("base");
+        let mut base_layer = babelfont::Layer::new(500.0);
+        base_layer.id = Some("m1".to_string());
+        base_layer.master = LayerType::DefaultForMaster("m1".to_string());
+        base_layer.shapes.push(rect(0.0, 0.0, 400.0, 400.0, false));
+        base.layers.push(base_layer);
+        font.glyphs.push(base);
+
+        let mut comp_glyph = babelfont::Glyph::new("cut");
+        let mut cut_layer = babelfont::Layer::new(500.0);
+        cut_layer.id = Some("m1".to_string());
+        cut_layer.master = LayerType::DefaultForMaster("m1".to_string());
+        cut_layer
+            .shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("base"),
+                ..Default::default()
+            }));
+        cut_layer
+            .shapes
+            .push(rect(100.0, 100.0, 200.0, 200.0, true));
+        comp_glyph.layers.push(cut_layer);
+        font.glyphs.push(comp_glyph);
+
+        let mut full = font.clone();
+        Fip001Boolean.apply(&mut full).expect("full boolean");
+        let expected_fp = layer_outline_fingerprint(&full.glyphs.get("cut").unwrap().layers[0]);
+
+        install_native_font_cache(font);
+        let mut scoped = generation_font_for_glyphs(&["cut"]).expect("scoped font");
+        Fip001Boolean.apply(&mut scoped).expect("scoped boolean");
+        let scoped_fp = layer_outline_fingerprint(&scoped.glyphs.get("cut").unwrap().layers[0]);
+        assert_eq!(scoped_fp, expected_fp);
+        reset_ydoc_set();
     }
 }

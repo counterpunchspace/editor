@@ -1501,6 +1501,37 @@ export async function collectBinaryFacts(
                     }
                     return result;
                 };
+                const shapeSingleGid = (
+                    instance: any,
+                    text: string,
+                    features?: string
+                ): number => {
+                    const buffer = canReuseSharedBuffer
+                        ? sharedBuffer
+                        : hb.createBuffer();
+                    if (canReuseSharedBuffer) {
+                        buffer.clearContents();
+                    }
+                    buffer.addText(text);
+                    buffer.guessSegmentProperties();
+                    hb.shape(instance, buffer, features);
+                    let gid = -1;
+                    if (typeof buffer.getGlyphInfos === 'function') {
+                        const infos = buffer.getGlyphInfos();
+                        if (infos.length) {
+                            gid = Number(infos[0].codepoint);
+                        }
+                    } else {
+                        const json = buffer.json();
+                        if (json.length) {
+                            gid = Number(json[0].g);
+                        }
+                    }
+                    if (!canReuseSharedBuffer) {
+                        buffer.destroy();
+                    }
+                    return gid;
+                };
 
                 const unicodes = [...face.collectUnicodes()].map(Number);
                 const unicodeSet = new Set<number>(unicodes);
@@ -1522,13 +1553,10 @@ export async function collectBinaryFacts(
                     }
                 }
                 for (const codepoint of allCodepoints) {
-                    const shaped = shapeWithInstance(
+                    cmap[String(codepoint)] = shapeSingleGid(
                         reference,
                         String.fromCodePoint(codepoint)
                     );
-                    cmap[String(codepoint)] = shaped.length
-                        ? shaped[0].gid
-                        : -1;
                 }
 
                 const unique = (values: string[]) =>
@@ -1554,33 +1582,33 @@ export async function collectBinaryFacts(
                         if (codepoint === undefined) {
                             continue;
                         }
-                        const shaped = shapeWithInstance(
-                            reference,
-                            String.fromCodePoint(codepoint),
-                            feature.tag
-                        );
                         substitutions[`${feature.tag}:${codepoint}`] =
-                            shaped.length ? shaped[0].gid : -1;
+                            shapeSingleGid(
+                                reference,
+                                String.fromCodePoint(codepoint),
+                                feature.tag
+                            );
                     }
                 }
 
                 // Variations swap a glyph inside an axis range: sample each axis
-                // between its ends, off the range edges.
+                // between its ends, off the range edges. Reuse one hb_font_t
+                // across all sample points and invert the loop so setVariations
+                // runs once per coordinate instead of allocating 15-30 fonts.
                 const variationSamplePoints: Array<{
                     value: number;
                     locKey: string;
-                    instance: any;
+                    location: Record<string, number>;
                 }> = [];
                 for (const axis of axes) {
                     const span = axis.max - axis.min;
                     for (let step = 1; step < 16; step += 1) {
                         const value = axis.min + (span * step) / 16;
                         const location = { ...defaults, [axis.tag]: value };
-                        const locKey = key(location);
                         variationSamplePoints.push({
                             value,
-                            locKey,
-                            instance: fontAt(location, locKey)
+                            locKey: key(location),
+                            location
                         });
                     }
                 }
@@ -1588,12 +1616,16 @@ export async function collectBinaryFacts(
                     string,
                     Array<[string, number]>
                 > = {};
+                const sampleGlyphs: Array<{
+                    char: string;
+                    edges: Set<number>;
+                    samples: Array<[string, number]>;
+                }> = [];
                 for (const glyph of glyphs) {
                     const codepoint = glyph.codepoints[0];
                     if (codepoint === undefined) {
                         continue;
                     }
-                    const char = String.fromCodePoint(codepoint);
                     const edges = new Set<number>();
                     for (const variation of glyph.variations) {
                         for (const rule of variation.rules) {
@@ -1602,17 +1634,31 @@ export async function collectBinaryFacts(
                         }
                     }
                     const samples: Array<[string, number]> = [];
-                    for (const point of variationSamplePoints) {
-                        if (edges.has(point.value)) {
-                            continue;
-                        }
-                        const shaped = shapeWithInstance(point.instance, char);
-                        samples.push([
-                            point.locKey,
-                            shaped.length ? shaped[0].gid : -1
-                        ]);
-                    }
                     variationSamples[glyph.name] = samples;
+                    sampleGlyphs.push({
+                        char: String.fromCodePoint(codepoint),
+                        edges,
+                        samples
+                    });
+                }
+                if (
+                    variationSamplePoints.length > 0 &&
+                    sampleGlyphs.length > 0
+                ) {
+                    const varFont = hb.createFont(face);
+                    fonts.push(varFont);
+                    for (const point of variationSamplePoints) {
+                        varFont.setVariations(point.location);
+                        for (const entry of sampleGlyphs) {
+                            if (entry.edges.has(point.value)) {
+                                continue;
+                            }
+                            entry.samples.push([
+                                point.locKey,
+                                shapeSingleGid(varFont, entry.char)
+                            ]);
+                        }
+                    }
                 }
 
                 // Arabic text shapes right to left; it is not mixed with Latin

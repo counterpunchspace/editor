@@ -115,7 +115,10 @@ export {
     CLOUD_RECONNECT_BASE_MS,
     CLOUD_RECONNECT_MAX_MS
 } from './cloud-adapter-support';
-import { cloudAdapterShardIoMethods } from './cloud-adapter-shard-io';
+import {
+    cloudAdapterShardIoMethods,
+    type CloudAdapterShardIoHost
+} from './cloud-adapter-shard-io';
 import {
     applyUnsentRowsInOrder,
     documentInstanceOf
@@ -2248,7 +2251,11 @@ export class CloudAdapter implements FileSystemAdapter {
                 'Authorization': `Bearer ${token}`,
                 'Content-Type': 'application/octet-stream'
             },
-            body: bridgeState as unknown as BodyInit
+            body: bridgeState as unknown as BodyInit,
+            signal: abortSignalWithTimeout(
+                undefined,
+                HYDRATE_PACK_FETCH_TIMEOUT_MS
+            )
         });
 
         if (response.status === 409) {
@@ -2302,7 +2309,7 @@ export class CloudAdapter implements FileSystemAdapter {
         options?: CloudShardIoOptions
     ): Promise<CloudSeedDocumentSetResult> {
         return cloudAdapterShardIoMethods.seedDocumentSet.call(
-            this,
+            this as unknown as CloudAdapterShardIoHost,
             token,
             roomUrl,
             shards,
@@ -2318,7 +2325,7 @@ export class CloudAdapter implements FileSystemAdapter {
         options?: CloudShardIoOptions
     ): Promise<Map<string, Uint8Array>> {
         return cloudAdapterShardIoMethods.hydrateDocumentSet.call(
-            this,
+            this as unknown as CloudAdapterShardIoHost,
             token,
             roomUrl,
             documentIds,
@@ -4518,7 +4525,8 @@ export class CloudAdapter implements FileSystemAdapter {
             }),
             // This editor reads room layout 2 (features, catalog and kerning
             // rooms); the website refuses older editors for such fonts.
-            body: JSON.stringify({ roomLayout: ROOM_LAYOUT_VERSION })
+            body: JSON.stringify({ roomLayout: ROOM_LAYOUT_VERSION }),
+            signal: abortSignalWithTimeout(undefined, 15_000)
         });
 
         if (!resp.ok) {

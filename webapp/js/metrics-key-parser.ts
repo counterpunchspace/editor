@@ -29,15 +29,40 @@ export type ParsedMetricsKey =
 
 const METRICS_KEY_SUFFIX_OPERATORS = new Set(['@', '+', '-', '*', '/']);
 
+export type GlyphNameLookup =
+    ReadonlySet<string> | ReadonlyMap<string, unknown> | readonly string[];
+
 export function isPlainNumericText(value: string): boolean {
     return /^[+-]?\d+(?:\.\d+)?$/.test(value.trim());
 }
 
 export function matchGlyphNamePrefix(
-    namesByLengthDesc: readonly string[],
+    glyphNames: GlyphNameLookup,
     text: string
 ): { glyphName: string; rest: string } | null {
-    for (const glyphName of namesByLengthDesc) {
+    if (!Array.isArray(glyphNames)) {
+        const lookup = glyphNames as
+            ReadonlySet<string> | ReadonlyMap<string, unknown>;
+        if (!text) {
+            return null;
+        }
+        if (lookup.has(text)) {
+            return { glyphName: text, rest: '' };
+        }
+        // Scan right-to-left so glyph names containing operator characters
+        // (e.g. `-`, `+`) still match the longest valid glyph-name prefix.
+        for (let i = text.length - 1; i > 0; i -= 1) {
+            if (!METRICS_KEY_SUFFIX_OPERATORS.has(text[i])) {
+                continue;
+            }
+            const candidate = text.slice(0, i);
+            if (lookup.has(candidate)) {
+                return { glyphName: candidate, rest: text.slice(i) };
+            }
+        }
+        return null;
+    }
+    for (const glyphName of glyphNames) {
         if (!glyphName) {
             continue;
         }
@@ -57,7 +82,7 @@ export function matchGlyphNamePrefix(
 
 export function parseMetricsKeyText(
     rawKey: string,
-    namesByLengthDesc: readonly string[]
+    glyphNames: GlyphNameLookup
 ): ParsedMetricsKey | { error: string } {
     let input = rawKey.trim();
     if (!input) {
@@ -110,7 +135,7 @@ export function parseMetricsKeyText(
         };
     }
 
-    const prefixMatch = matchGlyphNamePrefix(namesByLengthDesc, body);
+    const prefixMatch = matchGlyphNamePrefix(glyphNames, body);
     if (!prefixMatch) {
         return { error: `Unknown glyph reference in metrics key: ${rawKey}` };
     }

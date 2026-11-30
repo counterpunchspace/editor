@@ -195,8 +195,17 @@ fn clone_glyph_doc_by_id(glyph_id: &str, name: &str) -> Result<Option<ClonedGlyp
     }
     let dormant_bytes = DORMANT_GLYPH_STATES.lock().unwrap().get(glyph_id).cloned();
     if let Some(bytes) = dormant_bytes {
-        let temp_doc = decode_glyph_doc_from_bytes(glyph_id, &bytes)?;
-        return clone_glyph_doc(glyph_id, name, &temp_doc).map(Some);
+        // `decode_glyph_doc_from_bytes` already returns a fresh, integrity-gated
+        // `yrs::Doc`; attach `EditRecorder` directly instead of re-encoding and
+        // re-decoding a second copy via `load_batch_clone`.
+        let doc = decode_glyph_doc_from_bytes(glyph_id, &bytes)?;
+        let edits = EditRecorder::attach(&doc)?;
+        return Ok(Some(ClonedGlyphDoc {
+            glyph_id: glyph_id.to_string(),
+            glyph_name: name.to_string(),
+            doc,
+            edits,
+        }));
     }
     Ok(None)
 }
@@ -213,12 +222,17 @@ fn clone_all_glyph_docs() -> Result<Vec<ClonedGlyphDoc>, JsValue> {
 }
 
 fn clone_named_glyph_docs(names: &HashSet<String>) -> Result<Vec<ClonedGlyphDoc>, JsValue> {
-    let ids = GLYPH_ID_BY_NAME.lock().unwrap().clone();
-    let mut clones = Vec::new();
-    for name in names {
-        let Some(glyph_id) = ids.get(name) else {
-            continue;
-        };
+    // CW-05: snapshot only the requested `(name, glyph_id)` pairs while holding
+    // `GLYPH_ID_BY_NAME` (O(|names|)) and drop the lock before cloning docs.
+    let targets: Vec<(String, String)> = {
+        let ids = GLYPH_ID_BY_NAME.lock().unwrap();
+        names
+            .iter()
+            .filter_map(|name| ids.get(name).map(|id| (name.clone(), id.clone())))
+            .collect()
+    };
+    let mut clones = Vec::with_capacity(targets.len());
+    for (name, glyph_id) in &targets {
         if let Some(cloned) = clone_glyph_doc_by_id(glyph_id, name)? {
             clones.push(cloned);
         }
