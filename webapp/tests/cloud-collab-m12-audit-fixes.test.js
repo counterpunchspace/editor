@@ -1,11 +1,14 @@
 /**
  * Mega-Round 12 cloud-collab audit regression tests (#924.1–#924.9).
  */
+import * as Y from 'yjs';
 import { CloudDurableWal } from '../js/cloud-durable-wal';
 import { CloudAdapter } from '../js/cloud-adapter';
 import { CloudLiveSession } from '../js/cloud-live-session';
 import { WindowSync } from '../js/window-sync';
 import { CloudPlugin } from '../js/filesystem-plugins/plugins/cloud-plugin';
+import { PatchSyncEngine } from '../js/patch-sync-engine';
+import { applyCloudOwnedData } from '../js/filesystem-plugins/cloud-glyph-catalog';
 
 function flushMicrotasks(ticks = 6) {
     let p = Promise.resolve();
@@ -422,5 +425,137 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
         expect(session._degradedBarrierTimer).toBeNull();
         jest.advanceTimersByTime(120_000);
         expect(barrierSpy).not.toHaveBeenCalled();
+    });
+
+    test('Seed 14003 (#974): in-flight catch-up of deleted old shard before catalog tombstone does not clobber newly re-added same-name glyph', () => {
+        const oldId = '4f6b08a0-9935-404d-8b9b-b302049ed7cf';
+        const newId = '5f32fb29-2ea0-4968-9649-c2c258132e0b';
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'M1', name: 'Regular', location: { wght: 400 } }],
+            glyphOrder: ['a', 'fuzz.renamed'],
+            glyphs: [
+                {
+                    id: 'id-a',
+                    name: 'a',
+                    codepoints: [97],
+                    layers: [
+                        {
+                            id: 'L1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: oldId,
+                    name: 'fuzz.renamed',
+                    codepoints: [],
+                    layers: [
+                        {
+                            id: 'L2',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 400,
+                            shapes: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+
+        const engine = new PatchSyncEngine('seed-14003');
+        engine.initFromJson(fontJson);
+
+        // Simulate peer editing oldId (width 436) then deleting oldId on a separate doc.
+        const peerOldDoc = new Y.Doc();
+        Y.applyUpdate(peerOldDoc, engine.encodeDocumentState(`glyph:${oldId}`));
+        const svBeforeEdit = Y.encodeStateVector(peerOldDoc);
+        peerOldDoc.transact(() => {
+            const layers = peerOldDoc.getMap('glyph').get('layers');
+            layers.get('L2').set('width', 436);
+        });
+        const widthUpdate = Y.encodeStateAsUpdate(peerOldDoc, svBeforeEdit);
+        const svBeforeDelete = Y.encodeStateVector(peerOldDoc);
+        peerOldDoc.transact(() => {
+            const gmap = peerOldDoc.getMap('glyph');
+            for (const key of [...gmap.keys()]) {
+                gmap.delete(key);
+            }
+        });
+        const deleteUpdate = Y.encodeStateAsUpdate(peerOldDoc, svBeforeDelete);
+        peerOldDoc.destroy();
+
+        // Park oldId in _dormantGlyphStates (as happens after 64+ live glyph docs)
+        // so waking it during catch-up inserts it AFTER newId in _glyphDocs.
+        engine._dormantGlyphStates.set(
+            oldId,
+            engine.encodeDocumentState(`glyph:${oldId}`)
+        );
+        engine._glyphDocs.get(oldId)?.destroy();
+        engine._glyphDocs.delete(oldId);
+
+        // Now simulate O2 locally re-adding fuzz.renamed under newId BEFORE oldId's
+        // catalog tombstone arrives (so both oldId and newId are non-tombstoned in
+        // glyphCatalog with name 'fuzz.renamed', while newId is live in _fontJson.glyphs).
+        const newGlyph = {
+            id: newId,
+            name: 'fuzz.renamed',
+            codepoints: [],
+            layers: [
+                {
+                    id: 'L3',
+                    master: { type: 'DefaultForMaster', master: 'M1' },
+                    width: 600,
+                    shapes: []
+                }
+            ]
+        };
+        const snap = engine.getFontJsonSnapshot();
+        snap.glyphs = snap.glyphs.filter((g) => g.id !== oldId);
+        snap.glyphs.push(newGlyph);
+        snap.glyphCatalog[newId] = {
+            glyphId: newId,
+            name: 'fuzz.renamed',
+            codepoints: [],
+            latestGlyphRevision: '0',
+            exported: true,
+            deleted: false,
+            generation: 0
+        };
+        const newDoc = new Y.Doc();
+        newDoc.transact(() => {
+            const gmap = newDoc.getMap('glyph');
+            gmap.set('id', newId);
+            gmap.set('name', 'fuzz.renamed');
+            const layers = new Y.Map();
+            const lmap = new Y.Map();
+            lmap.set('id', 'L3');
+            lmap.set('width', 600);
+            layers.set('L3', lmap);
+            gmap.set('layers', layers);
+        });
+        engine._glyphDocs.set(newId, newDoc);
+        engine._glyphIdByName.set('fuzz.renamed', newId);
+        engine._glyphNameById.set(newId, 'fuzz.renamed');
+        engine._rebuildGlyphNameIndexFromDocs();
+        expect(engine.glyphDocumentIdForName('fuzz.renamed')).toBe(
+            `glyph:${newId}`
+        );
+
+        // In-flight catch-up for oldId delivers pre-delete width update, then delete update.
+        engine.applyDocumentCatchUp(`glyph:${oldId}`, widthUpdate);
+        engine.applyDocumentCatchUp(`glyph:${oldId}`, deleteUpdate);
+
+        // Surviving newly re-added glyph must still be present in _fontJson.glyphs and indexed!
+        const liveGlyphs = engine.getFontJsonSnapshot().glyphs;
+        const found = liveGlyphs.find((g) => g.name === 'fuzz.renamed');
+        expect(found).toBeDefined();
+        expect(found.id).toBe(newId);
+        expect(engine.glyphDocumentIdForName('fuzz.renamed')).toBe(
+            `glyph:${newId}`
+        );
+        engine.destroy();
     });
 });

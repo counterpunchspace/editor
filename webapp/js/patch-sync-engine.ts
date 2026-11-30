@@ -4192,6 +4192,15 @@ export class PatchSyncEngine {
             if (!doc) {
                 doc = this._requireDocForId(documentId);
             }
+            const glyphIdBefore = documentId.startsWith('glyph:')
+                ? documentId.slice('glyph:'.length)
+                : null;
+            const glyphNameBefore = glyphIdBefore
+                ? (this._glyphNameById.get(glyphIdBefore) ??
+                  (typeof doc.getMap('glyph').get('name') === 'string'
+                      ? (doc.getMap('glyph').get('name') as string)
+                      : null))
+                : null;
             applyUpdateWithIntegrity(
                 doc,
                 state,
@@ -4232,8 +4241,25 @@ export class PatchSyncEngine {
                                 glyphName ? [glyphName] : []
                             );
                         }
+                        // If a newly re-added glyph shares `glyphNameBefore`
+                        // and was displaced before this deletion landed, make
+                        // sure the surviving glyph is materialized in the model.
+                        const replacementId = glyphNameBefore
+                            ? this._glyphIdByName.get(glyphNameBefore)
+                            : undefined;
+                        if (
+                            glyphNameBefore &&
+                            replacementId &&
+                            replacementId !== glyphId &&
+                            !glyphs.some((g) => g?.id === replacementId)
+                        ) {
+                            this._patchGlyphFromYDoc(glyphNameBefore);
+                        }
                     }
-                } else if (glyphName) {
+                } else if (
+                    glyphName &&
+                    this._glyphIdByName.get(glyphName) === glyphId
+                ) {
                     this._patchGlyphFromYDoc(glyphName);
                     repairedGlyphName = glyphName;
                 }
@@ -4378,6 +4404,17 @@ export class PatchSyncEngine {
                             this._noteGlyphModelRebuilt(
                                 glyphNameBefore ? [glyphNameBefore] : []
                             );
+                        }
+                        const replacementId = glyphNameBefore
+                            ? this._glyphIdByName.get(glyphNameBefore)
+                            : undefined;
+                        if (
+                            glyphNameBefore &&
+                            replacementId &&
+                            replacementId !== glyphId &&
+                            !glyphs.some((g) => g?.id === replacementId)
+                        ) {
+                            this._patchGlyphFromYDoc(glyphNameBefore);
                         }
                     }
                     this._emitAfterSync();
@@ -5690,6 +5727,7 @@ export class PatchSyncEngine {
                 previousDormantNames.set(glyphId, existing);
             }
         }
+        const previousGlyphIdByName = new Map(this._glyphIdByName);
         this._glyphIdByName.clear();
         this._glyphNameById.clear();
         // A deleted glyph's document can stay resident a while, still named.
@@ -5744,7 +5782,17 @@ export class PatchSyncEngine {
             const holder = this._glyphIdByName.get(name);
             if (holder && holder !== glyphId) {
                 // Two documents with one name: the catalog's glyph keeps it.
+                // When both are non-tombstoned in the catalog (e.g. an old
+                // deleted shard woken up by an in-flight catch-up before its
+                // catalog tombstone arrives vs a newly re-added glyph), keep
+                // whichever id already owned the name before this rebuild.
                 if (catalog?.[glyphId]?.name !== name) {
+                    continue;
+                }
+                if (
+                    catalog?.[holder]?.name === name &&
+                    previousGlyphIdByName.get(name) === holder
+                ) {
                     continue;
                 }
                 this._forgetGlyphNameForId(holder);
