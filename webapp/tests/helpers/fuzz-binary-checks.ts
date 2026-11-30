@@ -338,11 +338,12 @@ export async function collectBinaryFacts(
                 const overview = w.glyphOverviewInstance;
                 const outlinesAt = async (at: Record<string, number>) => {
                     const response = await w.fontCompilation.sendMessage({
-                        type: 'getAllGlyphOutlinesAtLocation',
+                        type: 'getGlyphOutlines',
                         glyphNames: names,
-                        location: at
+                        location: at,
+                        flattenComponents: false
                     });
-                    return (response?.outlines ?? []) as Array<{
+                    return JSON.parse(response.outlinesJson || '[]') as Array<{
                         name: string;
                         shapes: unknown;
                         width: unknown;
