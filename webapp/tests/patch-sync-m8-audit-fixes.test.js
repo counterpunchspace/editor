@@ -282,4 +282,59 @@ describe('Mega-Round 8 sync & Y.Doc hardening fixes', () => {
             )
         ).toThrow(RestingDrawingWriteError);
     });
+
+    test('seed 10001: emptied-shard catch-up for deleted oldId does not remove a newly re-added glyph sharing the same name', () => {
+        const engine = new PatchSyncEngine('O2');
+        engine.initFromJson(
+            makeFontJson({
+                glyphs: [
+                    {
+                        id: 'g-old',
+                        name: 'fuzz.renamed',
+                        category: 'Base',
+                        codepoints: [],
+                        layers: [makeDrawing()]
+                    }
+                ]
+            })
+        );
+
+        // Build a remote deletion update for g-old (empties the glyph map).
+        const remoteOldDoc = new Y.Doc({ gc: false });
+        Y.applyUpdate(remoteOldDoc, engine.encodeDocumentState('glyph:g-old'));
+        const svBeforeDelete = Y.encodeStateVector(remoteOldDoc);
+        remoteOldDoc.transact(() => {
+            const gMap = remoteOldDoc.getMap('glyph');
+            for (const key of [...gMap.keys()]) {
+                gMap.delete(key);
+            }
+        });
+        const deleteUpdate = Y.encodeStateAsUpdate(
+            remoteOldDoc,
+            svBeforeDelete
+        );
+        remoteOldDoc.destroy();
+
+        // Simulate O2 having re-added fuzz.renamed under a brand-new id before
+        // the catalog tombstone or emptied-shard catch-up for g-old arrives.
+        const newGlyph = {
+            id: 'g-new',
+            name: 'fuzz.renamed',
+            category: 'Base',
+            codepoints: [],
+            layers: [makeDrawing({ id: 'L-new', width: 550 })]
+        };
+        engine.recordAdd(['glyphs', 'fuzz.renamed'], newGlyph);
+        engine._fontJson.glyphs = [newGlyph];
+        engine._glyphNameById.set('g-old', 'fuzz.renamed');
+
+        engine.applyDocumentCheckpoint('glyph:g-old', deleteUpdate);
+
+        // The newly re-added glyph g-new must NOT be spliced out.
+        const surviving = engine._fontJson.glyphs.find(
+            (g) => g?.name === 'fuzz.renamed'
+        );
+        expect(surviving).toBeDefined();
+        expect(surviving.id).toBe('g-new');
+    });
 });

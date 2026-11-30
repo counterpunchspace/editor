@@ -4230,7 +4230,7 @@ export class PatchSyncEngine {
                         const idx = glyphs.findIndex(
                             (g) =>
                                 g?.id === glyphId ||
-                                (glyphName && g?.name === glyphName)
+                                (glyphName && !g?.id && g?.name === glyphName)
                         );
                         if (idx >= 0) {
                             glyphs.splice(idx, 1);
@@ -12354,8 +12354,12 @@ export class PatchSyncEngine {
 
         if (!glyphSnapshot) {
             const glyphId = this._glyphIdByName.get(glyphName) ?? null;
-            if (glyphIndex < 0 && glyphId) {
-                glyphIndex = glyphs.findIndex((glyph) => glyph?.id === glyphId);
+            if (glyphId) {
+                glyphIndex = glyphs.findIndex(
+                    (glyph) =>
+                        glyph?.id === glyphId ||
+                        (!glyph?.id && glyph?.name === glyphName)
+                );
             }
             if (glyphIndex >= 0) {
                 glyphs.splice(glyphIndex, 1);

@@ -1371,14 +1371,25 @@ test.describe('cloud collaboration fuzz', () => {
                     dy: delta(30)
                 };
             };
-            const anchorEdit = (glyph: string): FuzzEdit => ({
-                kind: 'anchor',
-                glyph,
-                master: pick(FUZZ_STATIONS).id,
-                anchor: FUZZ_MARKS.includes(glyph) ? '_top' : 'top',
-                dx: delta(40),
-                dy: delta(40)
-            });
+            const anchorEdit = (glyph: string): FuzzEdit => {
+                const master = pick(FUZZ_STATIONS).id;
+                const preferred = FUZZ_MARKS.includes(glyph) ? '_top' : 'top';
+                const names: string[] = (
+                    (snapshot.glyphs[glyph] as any)?.[master]?.anchors ?? []
+                ).map((anchor: any) => anchor[0]);
+                const anchor =
+                    names.includes(preferred) || !names.length
+                        ? preferred
+                        : pick(names);
+                return {
+                    kind: 'anchor',
+                    glyph,
+                    master,
+                    anchor,
+                    dx: delta(40),
+                    dy: delta(40)
+                };
+            };
             const widthEdit = (glyph: string): FuzzEdit => ({
                 kind: 'width',
                 glyph,
