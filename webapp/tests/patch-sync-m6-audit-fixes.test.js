@@ -586,4 +586,147 @@ describe('Mega-Round 6 sync, undo/redo, and Y.Doc audit fixes', () => {
             )
         ).toEqual(['g-2']);
     });
+
+    test('Seed 8003 step 314: kerning delete -> undo recomposes automatic ligature in the same replay transaction', () => {
+        const ALIGNMENT_KEY = 'com.schriftgestalt.Glyphs.alignment';
+        const engine = new PatchSyncEngine('main');
+        const fontJson = makeFontJson();
+        // Add a second base glyph `o` and a multi-base automatic ligature `q` = `A` + `o`
+        fontJson.masters[0].kerning = { 'A:o': -120 };
+        fontJson.glyphs.push(
+            {
+                name: 'o',
+                category: 'Base',
+                codepoints: [111],
+                layers: [
+                    {
+                        id: 'LO1',
+                        width: 500,
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        shapes: [
+                            {
+                                id: 'po1',
+                                closed: true,
+                                nodes: [
+                                    {
+                                        id: 'no1',
+                                        x: 50,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'no2',
+                                        x: 450,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'no3',
+                                        x: 250,
+                                        y: 500,
+                                        nodetype: 'Line'
+                                    }
+                                ]
+                            }
+                        ],
+                        anchors: [],
+                        guides: []
+                    }
+                ]
+            },
+            {
+                name: 'q',
+                category: 'Base',
+                codepoints: [113],
+                layers: [
+                    {
+                        id: 'LQ1',
+                        width: 1100, // 600 + 500 (no kerning -> 980 once A,o = -120 is restored)
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        shapes: [
+                            {
+                                id: 'cq1',
+                                reference: 'A',
+                                transform: {
+                                    translation: [0, 0],
+                                    rotation: 0,
+                                    scale: [1, 1],
+                                    skew: [0, 0]
+                                },
+                                format_specific: { [ALIGNMENT_KEY]: 1 }
+                            },
+                            {
+                                id: 'cq2',
+                                reference: 'o',
+                                transform: {
+                                    translation: [600, 0],
+                                    rotation: 0,
+                                    scale: [1, 1],
+                                    skew: [0, 0]
+                                },
+                                format_specific: { [ALIGNMENT_KEY]: 1 }
+                            }
+                        ],
+                        anchors: [],
+                        guides: []
+                    }
+                ]
+            }
+        );
+
+        const fontModel = Font.fromData(fontJson);
+        window.fontManager = {
+            currentFont: {
+                fontModel,
+                babelfontData: fontJson,
+                markDirty: () => {}
+            }
+        };
+        engine.initFromJson(fontJson);
+
+        // Delete the kerning pair A:o = -120 on M1 (masters.0.kerning)
+        engine.beginTransaction('Delete kerning pair', null, {
+            compileChangeSource: 'kerning',
+            compileEditType: null
+        });
+        fontJson.masters[0].kerning = {};
+        engine.recordChange(['masters', 0], 'kerning', { 'A:o': -120 }, {});
+        engine.endTransaction();
+
+        expect(
+            fromYDrawing(engine.getYValue(['glyphs', 'q', 'layers', 'LQ1']))
+                .width
+        ).toBe(1100);
+
+        const emittedDocs = [];
+        const onLocalUpdate = (_u, _env, _entries, docId) => {
+            emittedDocs.push(docId);
+        };
+        engine.onLocalUpdate(onLocalUpdate);
+
+        // Undo deleting the kerning pair: restores A,o = -120 AND recomposes q/LQ1 to 980
+        const undoResult = engine.undo();
+        engine.offLocalUpdate(onLocalUpdate);
+        expect(undoResult).not.toBeNull();
+
+        const qAfterUndo = fromYDrawing(
+            engine.getYValue(['glyphs', 'q', 'layers', 'LQ1'])
+        );
+        expect(qAfterUndo.width).toBe(980);
+        expect(qAfterUndo.shapes[1].transform.translation[0]).toBe(480);
+        expect(emittedDocs).toContain(
+            engine.documentIdForPath(['glyphs', 'q'])
+        );
+
+        // Redo deleting the kerning pair: removes A,o = -120 AND recomposes q/LQ1 back to 1100
+        const redoResult = engine.redo();
+        expect(redoResult).not.toBeNull();
+        const qAfterRedo = fromYDrawing(
+            engine.getYValue(['glyphs', 'q', 'layers', 'LQ1'])
+        );
+        expect(qAfterRedo.width).toBe(1100);
+        expect(qAfterRedo.shapes[1].transform.translation[0]).toBe(600);
+
+        engine.destroy();
+    });
 });

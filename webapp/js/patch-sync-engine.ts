@@ -80,7 +80,9 @@ import {
     resolveUndoSurfaceAffinity,
     resetLogCounter,
     isDerivedDrawingChangePath,
-    isSidebearingKeyMetadataPath
+    isKerningGroupPath,
+    isSidebearingKeyMetadataPath,
+    isStationKerningPath
 } from './change-log';
 import type { Babelfont } from './babelfont';
 import { Logger } from './logger';
@@ -15231,14 +15233,118 @@ export class PatchSyncEngine {
         const settled = resettleDerivedDrawings
             ? this._resettleDerivedDrawingsAfterOriginReplay(item)
             : this._reflowDependentsAfterReplay(item);
+        const kerningRecomposed =
+            this._recomposeAutomaticLigaturesAfterKerningReplay(item);
         const metricsRecomputed = this._recomputeMetricsKeysAfterReplay(item);
-        return recomposed.length || metricsRecomputed.length
+        return recomposed.length ||
+            kerningRecomposed.length ||
+            metricsRecomputed.length
             ? normalizeWorkerReplayTargets([
                   ...recomposed,
                   ...settled,
+                  ...kerningRecomposed,
                   ...metricsRecomputed
               ])
             : settled;
+    }
+
+    /**
+     * When undo or redo changes station kerning (`masters.<idx>.kerning*`) or
+     * kerning groups (`first_kern_groups` / `second_kern_groups`), multi-base
+     * automatic ligatures whose adjacent bases resolve through that pair must
+     * recompose in the same replay transaction so they never go stale and
+     * trigger collaborator cascade-repair storms.
+     */
+    private _recomposeAutomaticLigaturesAfterKerningReplay(
+        item: HistoryStackItem
+    ): WorkerReplayTarget[] {
+        const fontModel = this._getResettleFontModel() as Unsafe;
+        if (
+            !fontModel ||
+            typeof fontModel.rebuildAutomaticCompositesForGlyphs !== 'function'
+        ) {
+            return [];
+        }
+        let touchesStationKerning = false;
+        let touchesKerningGroups = false;
+        for (const entry of item.entries) {
+            if (isStationKerningPath(entry.path)) {
+                touchesStationKerning = true;
+            }
+            if (isKerningGroupPath(entry.path)) {
+                touchesKerningGroups = true;
+            }
+        }
+        if (!touchesStationKerning && !touchesKerningGroups) {
+            return [];
+        }
+        if (touchesStationKerning) {
+            this._syncTopLevelFontKeyFromYDoc('masters');
+        }
+        if (touchesKerningGroups) {
+            this._syncTopLevelFontKeyFromYDoc('first_kern_groups');
+            this._syncTopLevelFontKeyFromYDoc('second_kern_groups');
+        }
+        const ligatureSeeds = new Set<string>();
+        for (const glyph of fontModel.glyphs ?? []) {
+            const glyphName = typeof glyph?.name === 'string' ? glyph.name : '';
+            if (!glyphName) {
+                continue;
+            }
+            const hasMultiComponentAutoDrawing = (glyph.drawings ?? []).some(
+                (drawing: Unsafe) =>
+                    !drawing?.is_background &&
+                    drawing?.isAutomaticAlignedDrawing?.() &&
+                    (drawing?.components?.length ?? 0) >= 2
+            );
+            if (hasMultiComponentAutoDrawing) {
+                ligatureSeeds.add(glyphName);
+            }
+        }
+        if (!ligatureSeeds.size) {
+            return [];
+        }
+        const rebuiltGlyphNames: Set<string> = this.runWithoutRecording(
+            () =>
+                fontModel.rebuildAutomaticCompositesForGlyphs(ligatureSeeds) ??
+                new Set<string>()
+        );
+        if (!rebuiltGlyphNames.size) {
+            return [];
+        }
+        const metricsDeps: Set<string> =
+            typeof fontModel.recomputeMetricsKeys === 'function'
+                ? this.runWithoutRecording(
+                      () =>
+                          fontModel.recomputeMetricsKeys(rebuiltGlyphNames, {
+                              skipInitialAutomaticCompositeRebuild: true
+                          }) ?? new Set<string>()
+                  )
+                : new Set<string>();
+        const touchedGlyphNames = new Set<string>([
+            ...rebuiltGlyphNames,
+            ...metricsDeps
+        ]);
+        const written: WorkerReplayTarget[] = [];
+        for (const glyphName of touchedGlyphNames) {
+            const glyph = fontModel.findGlyph?.(glyphName);
+            for (const drawing of glyph?.drawings ?? []) {
+                const drawingId = drawing?.id;
+                if (!drawingId) {
+                    continue;
+                }
+                if (
+                    this._applySettledDrawingFromFontJson(glyphName, drawingId)
+                ) {
+                    const target = { glyphName, layerId: drawingId };
+                    written.push(target);
+                    if (!historyItemWritesDrawing(item, target)) {
+                        this._historyReplayDependentTargets.push(target);
+                    }
+                }
+            }
+        }
+        return written;
     }
 
     /**
