@@ -13,6 +13,7 @@ import fontManager from './font-manager';
     let initialCheckTimeoutId: number | null = null;
     let isStartupBlocked = false;
     let triggerQueued = false;
+    let pendingTriggerWhileCompiling = false;
     let failedCompileRequestVersion: number | null = null;
     let failedCompileFont: unknown = null;
 
@@ -65,18 +66,16 @@ import fontManager from './font-manager';
             !isCompiling &&
             !isCurrentRequestFailureLatched()
         ) {
-            // Trigger compilation immediately (non-blocking)
+            // Trigger compilation immediately (non-blocking); triggerCompilation
+            // drains any edits arriving mid-flight, so no rAF spin is needed.
+            loopRunning = false;
+            animationFrameId = null;
             triggerCompilation().catch((err) => {
                 console.error('Compilation error:', err);
                 isCompiling = false; // Reset flag on error
             });
-            // Continue loop to check again after compilation
-            animationFrameId = requestAnimationFrame(checkLoop);
-        } else if (isCompiling) {
-            // Still compiling, keep checking
-            animationFrameId = requestAnimationFrame(checkLoop);
         } else {
-            // Nothing to do - stop the loop to save CPU
+            // Nothing to do (or compilation already in flight) - stop the loop to save CPU
             loopRunning = false;
             animationFrameId = null;
         }
@@ -120,7 +119,11 @@ import fontManager from './font-manager';
      * ensuring only one compilation is in flight at a time.
      */
     async function triggerCompilation() {
-        if (!isEnabled || isCompiling || isStartupBlocked) {
+        if (!isEnabled || isStartupBlocked) {
+            return;
+        }
+        if (isCompiling) {
+            pendingTriggerWhileCompiling = true;
             return;
         }
 
@@ -129,6 +132,7 @@ import fontManager from './font-manager';
             !isCurrentRequestFailureLatched()
         ) {
             isCompiling = true;
+            pendingTriggerWhileCompiling = false;
 
             try {
                 // Keep compiling in a loop while data changes during compilation
@@ -178,6 +182,18 @@ import fontManager from './font-manager';
                 }
             } finally {
                 isCompiling = false;
+                if (
+                    pendingTriggerWhileCompiling &&
+                    isEnabled &&
+                    !isStartupBlocked &&
+                    fontManager.currentFont?.needsRecompile &&
+                    !isCurrentRequestFailureLatched()
+                ) {
+                    pendingTriggerWhileCompiling = false;
+                    queueImmediateTrigger();
+                } else {
+                    pendingTriggerWhileCompiling = false;
+                }
             }
         }
     }

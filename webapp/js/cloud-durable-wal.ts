@@ -204,6 +204,8 @@ export class CloudDurableWal {
     private _recoveryTimer: ReturnType<typeof setTimeout> | null = null;
     private _recoveryAttempts = 0;
     private _closed = false;
+    /** Bumped on `close()`/`_resetDb()` so an in-flight `indexedDB.open` never leaks its handle. */
+    private _openGeneration = 0;
     /**
      * Another tab on the same font loads the same rows. When one tab drops a
      * row, the others hear it here, so their pending count and unload prompt
@@ -455,6 +457,7 @@ export class CloudDurableWal {
         if (this._openPromise) {
             return this._openPromise;
         }
+        const openGeneration = this._openGeneration;
         this._openPromise = new Promise<IDBDatabase>((resolve, reject) => {
             if (typeof indexedDB === 'undefined') {
                 reject(new Error('IndexedDB is unavailable'));
@@ -491,8 +494,11 @@ export class CloudDurableWal {
                 }
             };
             request.onsuccess = () => {
-                if (settled) {
+                if (settled || openGeneration !== this._openGeneration) {
                     request.result.close();
+                    if (!settled) {
+                        settle(() => reject(new Error('Cloud WAL is closed')));
+                    }
                     return;
                 }
                 settle(() => {
@@ -586,6 +592,7 @@ export class CloudDurableWal {
     }
 
     private _resetDb(): void {
+        this._openGeneration += 1;
         if (this._db) {
             try {
                 this._db.close();
@@ -601,16 +608,22 @@ export class CloudDurableWal {
         rows: Array<CloudWalRecord & { key: string }>
     ): Promise<void> {
         const db = await this._ensureDb();
-        await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(STORE, 'readwrite');
-            const store = tx.objectStore(STORE);
-            for (const row of rows) {
-                store.put(row);
+        try {
+            await new Promise<void>((resolve, reject) => {
+                const tx = db.transaction(STORE, 'readwrite');
+                const store = tx.objectStore(STORE);
+                for (const row of rows) {
+                    store.put(row);
+                }
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+            });
+        } finally {
+            if (this._closed) {
+                this._resetDb();
             }
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-            tx.onabort = () => reject(tx.error);
-        });
+        }
     }
 
     private async _putRowsWithRetry(
@@ -803,16 +816,22 @@ export class CloudDurableWal {
 
     private async _deleteKeys(keys: string[]): Promise<void> {
         const db = await this._ensureDb();
-        await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(STORE, 'readwrite');
-            const store = tx.objectStore(STORE);
-            for (const key of keys) {
-                store.delete(key);
+        try {
+            await new Promise<void>((resolve, reject) => {
+                const tx = db.transaction(STORE, 'readwrite');
+                const store = tx.objectStore(STORE);
+                for (const key of keys) {
+                    store.delete(key);
+                }
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+            });
+        } finally {
+            if (this._closed) {
+                this._resetDb();
             }
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-            tx.onabort = () => reject(tx.error);
-        });
+        }
     }
 
     private async _deleteKeysWithRetry(keys: string[]): Promise<void> {
@@ -882,6 +901,7 @@ export class CloudDurableWal {
 
     close(): void {
         this._closed = true;
+        this._openGeneration += 1;
         if (this._recoveryTimer) {
             clearTimeout(this._recoveryTimer);
             this._recoveryTimer = null;

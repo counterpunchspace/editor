@@ -230,6 +230,10 @@ initBabelfontWasm.clear_font_cache = jest.fn(() => {
     storedFontJson = null;
     storedYDoc = null;
 });
+initBabelfontWasm.reset_ydoc_set = jest.fn(() => {
+    storedFontJson = null;
+    storedYDoc = null;
+});
 initBabelfontWasm.interpolate_glyph = jest.fn((glyphName, locationJson) => {
     if (!storedFontJson) {
         return JSON.stringify({});

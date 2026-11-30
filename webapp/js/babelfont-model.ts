@@ -4145,6 +4145,16 @@ function recordGranularNodesChange(
     }
 
     if (topologyEqualsForNodes(oldNodes, newNodes)) {
+        const shapesIndex = basePath.lastIndexOf('shapes');
+        if (shapesIndex < 0) {
+            recordPathChangeAndMarkDirty(
+                [...basePath, 'nodes'],
+                oldNodes,
+                newNodes
+            );
+            return;
+        }
+        const drawingPath = basePath.slice(0, shapesIndex);
         const count = Math.min(oldNodes.length, newNodes.length);
         for (let i = 0; i < count; i++) {
             const previous = oldNodes[i];
@@ -4160,7 +4170,6 @@ function recordGranularNodesChange(
             if (!next.id) {
                 next.id = nodeId;
             }
-            const drawingPath = basePath.slice(0, basePath.indexOf('shapes'));
             recordPathChangeAndMarkDirty(
                 [...drawingPath, 'nodePositionsById', nodeId],
                 `${previous.x} ${previous.y}`,
@@ -4337,10 +4346,21 @@ function withBridgeTransaction<T>(
         compileChangeSource,
         compileEditType
     });
+    let completed = false;
     try {
-        return fn();
-    } finally {
+        const result = fn();
+        completed = true;
         bridge.endTransaction();
+        return result;
+    } catch (error) {
+        if (!completed) {
+            if (typeof bridge.abortTransaction === 'function') {
+                bridge.abortTransaction();
+            } else {
+                bridge.endTransaction();
+            }
+        }
+        throw error;
     }
 }
 
@@ -5037,6 +5057,24 @@ function getPatchSyncEngine(): PatchSyncEngine | null {
         return w.patchSyncEngine ?? w.changeBridge ?? null;
     }
     return null;
+}
+
+type WorkerGeneratedUpdateBridge = PatchSyncEngine & {
+    applyLocalGeneratedYjsUpdate?: (
+        update: Uint8Array,
+        operations: TransactionBufferedOperation[],
+        label: string | null,
+        historyTarget?: TransactionHistoryTarget | null,
+        documentUpdates?: Array<{
+            documentId: string;
+            update: Uint8Array;
+        }>,
+        postApplyOperations?: TransactionBufferedOperation[]
+    ) => unknown;
+};
+
+function getWorkerUpdateBridge(): WorkerGeneratedUpdateBridge | null {
+    return getPatchSyncEngine() as WorkerGeneratedUpdateBridge | null;
 }
 
 function isDevelopmentMode(): boolean {
@@ -13475,21 +13513,7 @@ export class Station extends ArrayElementBase {
             return;
         }
 
-        const bridge = getPatchSyncEngine() as
-            | (PatchSyncEngine & {
-                  applyLocalGeneratedYjsUpdate?: (
-                      update: Uint8Array,
-                      operations: TransactionBufferedOperation[],
-                      label: string | null,
-                      historyTarget?: TransactionHistoryTarget | null,
-                      documentUpdates?: Array<{
-                          documentId: string;
-                          update: Uint8Array;
-                      }>,
-                      postApplyOperations?: TransactionBufferedOperation[]
-                  ) => unknown;
-              })
-            | null;
+        const bridge = getWorkerUpdateBridge();
         if (!bridge?.applyLocalGeneratedYjsUpdate) {
             return;
         }
@@ -16361,21 +16385,7 @@ export class Font extends ModelBase {
         if (axisExtension.changed) {
             this._data.axes = axisExtension.axes;
         }
-        const bridge = getPatchSyncEngine() as
-            | (PatchSyncEngine & {
-                  applyLocalGeneratedYjsUpdate?: (
-                      update: Uint8Array,
-                      operations: TransactionBufferedOperation[],
-                      label: string | null,
-                      historyTarget?: TransactionHistoryTarget | null,
-                      documentUpdates?: Array<{
-                          documentId: string;
-                          update: Uint8Array;
-                      }>,
-                      postApplyOperations?: TransactionBufferedOperation[]
-                  ) => unknown;
-              })
-            | null;
+        const bridge = getWorkerUpdateBridge();
 
         if (
             getCurrentWindowFontModel() === this &&
@@ -16587,21 +16597,7 @@ export class Font extends ModelBase {
         if (plan.copies.length) {
             assertStationTopologyChangeAllowed(this);
         }
-        const bridge = getPatchSyncEngine() as
-            | (PatchSyncEngine & {
-                  applyLocalGeneratedYjsUpdate?: (
-                      update: Uint8Array,
-                      operations: TransactionBufferedOperation[],
-                      label: string | null,
-                      historyTarget?: TransactionHistoryTarget | null,
-                      documentUpdates?: Array<{
-                          documentId: string;
-                          update: Uint8Array;
-                      }>,
-                      postApplyOperations?: TransactionBufferedOperation[]
-                  ) => unknown;
-              })
-            | null;
+        const bridge = getWorkerUpdateBridge();
         if (
             getCurrentWindowFontModel() !== this ||
             !bridge?.applyLocalGeneratedYjsUpdate
@@ -16665,21 +16661,7 @@ export class Font extends ModelBase {
             return false;
         }
 
-        const bridge = getPatchSyncEngine() as
-            | (PatchSyncEngine & {
-                  applyLocalGeneratedYjsUpdate?: (
-                      update: Uint8Array,
-                      operations: TransactionBufferedOperation[],
-                      label: string | null,
-                      historyTarget?: TransactionHistoryTarget | null,
-                      documentUpdates?: Array<{
-                          documentId: string;
-                          update: Uint8Array;
-                      }>,
-                      postApplyOperations?: TransactionBufferedOperation[]
-                  ) => unknown;
-              })
-            | null;
+        const bridge = getWorkerUpdateBridge();
 
         if (
             getCurrentWindowFontModel() === this &&

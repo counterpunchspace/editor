@@ -322,6 +322,7 @@ export class CloudLiveSession {
     private _readyOnce = false;
     /** First open let the user in before catch-up finished; it is retried. */
     private _degradedRetries = 0;
+    private _degradedBarrierTimer: ReturnType<typeof setTimeout> | null = null;
     private _barrierPromise: Promise<void> | null = null;
     private _httpReceivingCount = 0;
     private _coreAdapterStatus: CloudConnectionStatus | null = null;
@@ -1157,6 +1158,7 @@ export class CloudLiveSession {
         this._reportedConnected = false;
         this._readyOnce = false;
         this._degradedRetries = 0;
+        this._degradedBarrierTimer = null;
         this._barrierPromise = null;
         this._httpReceivingCount = 0;
         // Their rows stay in the WAL and go out with the next session.
@@ -1507,6 +1509,9 @@ export class CloudLiveSession {
     }
 
     private async _applyLiveDocumentIds(documentIds: string[]): Promise<void> {
+        if (this._disconnected) {
+            return;
+        }
         const desired = new Set<string>([
             FONT_CORE_DOCUMENT_ID,
             FONT_DEPS_DOCUMENT_ID,
@@ -1559,6 +1564,9 @@ export class CloudLiveSession {
         }
         if (!this._adapters.has(FONT_CORE_DOCUMENT_ID)) {
             await this._connectDocument(FONT_CORE_DOCUMENT_ID);
+            if (this._disconnected) {
+                return;
+            }
         }
         const pending: Promise<void>[] = [];
         const joinedLayoutRooms: string[] = [];
@@ -1571,7 +1579,7 @@ export class CloudLiveSession {
             }
             const joinedLayoutRoom =
                 infrastructureAlreadyLive && isLayoutDocumentId(documentId);
-            if (isLayoutDocumentId(documentId)) {
+            if (joinedLayoutRoom) {
                 joinedLayoutRooms.push(documentId);
             }
             pending.push(
@@ -1581,14 +1589,20 @@ export class CloudLiveSession {
             );
         }
         await Promise.all(pending);
+        if (this._disconnected) {
+            return;
+        }
         this._options.onSocketsReady?.();
         if (infrastructureAlreadyLive) {
             this._clearNonCoreRebaselineFlags();
             // A layout room joined mid-session (a peer upgraded the font)
             // loaded its checkpoint before its socket opened; its state over
             // HTTP brings the rest of what the room holds.
-            if (joinedLayoutRooms.length) {
-                this._catchUpJoinedLayoutRooms(joinedLayoutRooms);
+            const connectedJoinedLayoutRooms = joinedLayoutRooms.filter((id) =>
+                this._adapters.has(id)
+            );
+            if (connectedJoinedLayoutRooms.length) {
+                this._catchUpJoinedLayoutRooms(connectedJoinedLayoutRooms);
             }
             return;
         }
@@ -2411,6 +2425,9 @@ export class CloudLiveSession {
                   rejectConnected = rej;
               })
             : null;
+        // Guard against an unhandled rejection if `connectWithCredentials`
+        // emits an error status before `Promise.race` attaches below.
+        connectedPromise?.catch(() => undefined);
         const adapter = new CloudAdapter({
             assetId,
             websiteBaseUrl,
@@ -2723,6 +2740,7 @@ export class CloudLiveSession {
                 ].some(Boolean) && this._erroredDocuments.size === 0;
             const wasDegraded = this._degradedRetries > 0;
             this._degradedRetries = 0;
+            this._clearDegradedBarrierTimer();
             this._options.onCoreTransportStatus?.('connected');
             if (!stayConnected || recovered || wasDegraded) {
                 this._options.onConnectionStatus?.('connected');
@@ -2778,6 +2796,14 @@ export class CloudLiveSession {
         }
     }
 
+    private _clearDegradedBarrierTimer(): void {
+        if (this._degradedBarrierTimer !== null) {
+            clearTimeout(this._degradedBarrierTimer);
+            this._timers.delete(this._degradedBarrierTimer);
+            this._degradedBarrierTimer = null;
+        }
+    }
+
     /**
      * A degraded first open skipped part of the catch-up (shard state,
      * outbox replay). Nothing else reruns it while the core socket stays
@@ -2787,19 +2813,19 @@ export class CloudLiveSession {
         if (this._disconnected) {
             return;
         }
+        this._clearDegradedBarrierTimer();
         this._degradedRetries += 1;
         const delayMs = Math.min(
             DEGRADED_BARRIER_RETRY_BASE_MS * 2 ** (this._degradedRetries - 1),
             DEGRADED_BARRIER_RETRY_MAX_MS
         );
-        const timer = setTimeout(() => {
-            this._timers.delete(timer);
-            if (this._disconnected || this._degradedRetries === 0) {
+        this._degradedBarrierTimer = this._scheduleTimer(() => {
+            this._degradedBarrierTimer = null;
+            if (this._degradedRetries === 0) {
                 return;
             }
             void this._runSessionReadyBarrier().catch(() => undefined);
         }, delayMs);
-        this._timers.add(timer);
     }
 
     private async _replayPendingHttpWal(options?: {

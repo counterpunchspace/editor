@@ -109,9 +109,6 @@ import {
     type OfflineLevel
 } from '../offline-edit-limit';
 import { OFFLINE_LEVEL_EVENT } from '../../offline-strip';
-import './cloud-plugin-open';
-import './cloud-plugin-save-as';
-import './cloud-plugin-live';
 
 import {
     committedEntryAsApplied,

@@ -108,20 +108,65 @@ export const cloudAdapterShardIoMethods = {
         let inFlight = 0;
         let inFlightBytes = 0;
         let cursor = 0;
+        let firstFatalError: Error | null = null;
+        const retried = new WeakSet<T[]>();
         const results: unknown[] = new Array(batches.length);
         const exclusive = (batch: T[]) =>
             byteLengthOf(batch) >= LARGE_SHARD_BYTES && batch.length === 1;
         await new Promise<void>((resolve, reject) => {
+            const signal = options?.signal;
+            let settled = false;
+            const cleanup = () => {
+                signal?.removeEventListener('abort', onAbort);
+            };
+            const finishResolve = () => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanup();
+                resolve();
+            };
+            const finishReject = (error: unknown) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanup();
+                reject(error);
+            };
+            const onAbort = () => {
+                finishReject(signal?.reason || new Error('aborted'));
+            };
+            if (signal?.aborted) {
+                onAbort();
+                return;
+            }
+            signal?.addEventListener('abort', onAbort, { once: true });
             const launch = () => {
-                if (options?.signal?.aborted) {
-                    reject(options.signal.reason || new Error('aborted'));
+                if (settled) {
                     return;
                 }
-                if (cursor >= batches.length && inFlight === 0) {
-                    resolve();
+                if (signal?.aborted) {
+                    onAbort();
                     return;
                 }
-                while (cursor < batches.length && inFlight < slots) {
+                if (
+                    (cursor >= batches.length || firstFatalError) &&
+                    inFlight === 0
+                ) {
+                    if (firstFatalError) {
+                        finishReject(firstFatalError);
+                    } else {
+                        finishResolve();
+                    }
+                    return;
+                }
+                while (
+                    cursor < batches.length &&
+                    inFlight < slots &&
+                    !firstFatalError
+                ) {
                     const batch = batches[cursor];
                     const bytes = byteLengthOf(batch);
                     const alone = exclusive(batch);
@@ -159,33 +204,40 @@ export const cloudAdapterShardIoMethods = {
                                 /503|1102|10001|exceededMemory|internal error/i.test(
                                     message
                                 );
-                            const attempts = Number(
-                                (batch as { packAttempts?: number })
-                                    .packAttempts || 0
-                            );
-                            if (retryable && attempts < 1) {
+                            if (
+                                retryable &&
+                                !retried.has(batch) &&
+                                !signal?.aborted &&
+                                !firstFatalError
+                            ) {
                                 slots = Math.max(1, Math.floor(slots / 2));
                                 globalThis.console.log(
                                     '[CloudAdapter] pack slots reduced',
                                     { slots }
                                 );
-                                (
-                                    batch as { packAttempts?: number }
-                                ).packAttempts = attempts + 1;
+                                retried.add(batch);
                                 try {
                                     results[index] = await run(batch);
                                 } catch (retryError) {
-                                    results[index] =
+                                    const err =
                                         retryError instanceof Error
                                             ? retryError
                                             : new Error(String(retryError));
+                                    results[index] = err;
+                                    if (!firstFatalError) {
+                                        firstFatalError = err;
+                                    }
                                 }
                                 return;
                             }
-                            results[index] =
+                            const err =
                                 error instanceof Error
                                     ? error
                                     : new Error(message);
+                            results[index] = err;
+                            if (!firstFatalError) {
+                                firstFatalError = err;
+                            }
                         })
                         .finally(() => {
                             inFlight -= 1;

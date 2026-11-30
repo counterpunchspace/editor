@@ -874,7 +874,12 @@ function replaceYMapContentsInternal(
         if (
             !nextKeys.has(key) &&
             !YMAP_INFRASTRUCTURE_KEYS.has(key) &&
-            !(RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(key)
+            !(
+                targetIsDrawing &&
+                (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
+                    key
+                )
+            )
         ) {
             if (targetIsDrawing && key === DRAWING_FORMAT_SPECIFIC_KEY) {
                 // Emptied, never deleted (see writeDrawingFormatSpecific).

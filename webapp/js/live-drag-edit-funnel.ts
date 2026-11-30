@@ -48,6 +48,7 @@ export class LiveDragEditFunnel {
     private queuedRequest: QueuedLiveDragEditRequest | null = null;
     private commitTimer: number | null = null;
     private pendingCommit: (() => Promise<void>) | null = null;
+    private activeCommit: Promise<void> | null = null;
     private prepareChain: Promise<void> = Promise.resolve();
     private asyncPrepareCount = 0;
 
@@ -77,6 +78,7 @@ export class LiveDragEditFunnel {
             this.queuedRequest ||
             this.asyncPrepareCount > 0 ||
             this.pendingCommit ||
+            this.activeCommit ||
             this.commitTimer !== null
         );
     }
@@ -125,10 +127,29 @@ export class LiveDragEditFunnel {
 
         await this.drainAndClearQueued();
 
-        const commit = this.pendingCommit;
-        this.pendingCommit = null;
-        if (commit) {
-            await commit();
+        while (this.activeCommit || this.pendingCommit) {
+            if (this.activeCommit) {
+                await this.activeCommit;
+                continue;
+            }
+            if (this.commitTimer !== null) {
+                window.clearTimeout(this.commitTimer);
+                this.commitTimer = null;
+            }
+            const commit = this.pendingCommit;
+            this.pendingCommit = null;
+            if (!commit) {
+                break;
+            }
+            const run = Promise.resolve().then(() => commit());
+            this.activeCommit = run;
+            try {
+                await run;
+            } finally {
+                if (this.activeCommit === run) {
+                    this.activeCommit = null;
+                }
+            }
         }
     }
 

@@ -2100,36 +2100,9 @@ export class FontCompilation {
                 `📊 JSON size: ${babelfontJson.length} bytes`
             );
 
-            // Validate JSON before sending to worker
-            try {
-                const validateJsonSpanId = timelineSpanStart(
-                    'fontCompilation.compileFromJson.validateJson'
-                );
-                JSON.parse(babelfontJson);
-                timelineSpanEnd(validateJsonSpanId);
-            } catch (error: any) {
-                console.error(
-                    '[FontCompilation]',
-                    '❌ Invalid JSON before sending to worker:',
-                    error
-                );
-                const errorPos = error.message?.match(/column (\d+)/)?.[1];
-                if (errorPos) {
-                    const pos = parseInt(errorPos);
-                    console.error(
-                        '[FontCompilation]',
-                        'Context:',
-                        babelfontJson.substring(pos - 100, pos + 100)
-                    );
-                }
-                timelineMark('fontCompilation.compileFromJson.failed');
-                throw error;
-            }
-
-            // Send JSON string directly to worker only for paths that still
-            // compile from explicit JSON. Worker-authoritative editing compiles,
-            // including feature-code commits, now validate/compile from the
-            // cached Yjs-backed worker state instead.
+            // Send JSON string directly to worker without blocking the main thread
+            // with a throwaway JSON.parse; the worker parses in Rust and emits
+            // line/column + shape diagnostics on malformed input.
             timelineMark('fontCompilation.compileFromJson.posted');
             try {
                 const result = await this.sendMessage({

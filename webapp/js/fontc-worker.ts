@@ -39,7 +39,6 @@ import init, {
     interpolate_glyph,
     reinterpolate_layer_yjs,
     reinterpolate_master_layers_yjs,
-    clear_font_cache,
     open_font_file,
     open_font_file_sparse,
     get_glyphs_json_batch,
@@ -460,6 +459,63 @@ function normalizeWorkerError(error: unknown): {
     };
 }
 
+function postWorkerError(id: unknown, error: unknown): void {
+    const normalizedError = normalizeWorkerError(error);
+    self.postMessage({
+        type: 'error',
+        id,
+        error: normalizedError.message,
+        errorPayload: normalizedError.payload,
+        stack: normalizedError.stack
+    });
+}
+
+function requireInitialized(id: unknown): boolean {
+    if (initialized) {
+        return true;
+    }
+    self.postMessage({
+        type: 'error',
+        id,
+        error: 'Worker not initialized'
+    });
+    return false;
+}
+
+function postJsonParseDiagnostics(
+    label: string,
+    jsonText: string,
+    errorText: string
+): void {
+    const { line, column } = parseErrorLineColumn(errorText);
+    if (line && column) {
+        try {
+            const snippet = getJsonSnippetAtLineColumn(jsonText, line, column);
+            if (snippet) {
+                self.postMessage({
+                    type: 'debug',
+                    message: `[Worker] ${label} parse context (line ${line}, col ${column}):\n${snippet}`
+                });
+            }
+        } catch {
+            // Best-effort diagnostics only
+        }
+    }
+
+    try {
+        const parsed = JSON.parse(jsonText || '{}');
+        const shapeIssues = inspectInvalidShapes(parsed);
+        if (shapeIssues.length > 0) {
+            self.postMessage({
+                type: 'debug',
+                message: `[Worker] ${label} potential invalid shapes:\n${shapeIssues.join('\n')}`
+            });
+        }
+    } catch {
+        // Best-effort diagnostics only
+    }
+}
+
 /**
  * Convert worker `openFont` input into a WASM `open_font_file` payload.
  * Byte sources stay `Uint8Array` (copied once inside WASM). Entry maps stay
@@ -777,12 +833,7 @@ self.onmessage = async (event) => {
                 message: `[Worker] Entered type=compile handler, initialized=${initialized}`
             });
 
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
+            if (!requireInitialized(data.id)) {
                 return;
             }
 
@@ -852,46 +903,12 @@ self.onmessage = async (event) => {
                 );
                 console.error('[Fontc Worker] Error:', error);
                 const normalizedError = normalizeWorkerError(error);
-                const errorText = normalizedError.message;
-                const { line, column } = parseErrorLineColumn(errorText);
-                if (line && column) {
-                    try {
-                        const snippet = getJsonSnippetAtLineColumn(
-                            cleanedJson || data.babelfontJson || '',
-                            line,
-                            column
-                        );
-                        if (snippet) {
-                            self.postMessage({
-                                type: 'debug',
-                                message: `[Worker] JSON parse context (line ${line}, col ${column}):\n${snippet}`
-                            });
-                        }
-                    } catch (_snippetError) {
-                        // Best-effort diagnostics only
-                    }
-                }
-
-                try {
-                    const parsed = JSON.parse(data.babelfontJson || '{}');
-                    const shapeIssues = inspectInvalidShapes(parsed);
-                    if (shapeIssues.length > 0) {
-                        self.postMessage({
-                            type: 'debug',
-                            message: `[Worker] Potential invalid shapes for untagged enum Shape:\n${shapeIssues.join('\n')}`
-                        });
-                    }
-                } catch (_inspectError) {
-                    // Best-effort diagnostics only
-                }
-
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
+                postJsonParseDiagnostics(
+                    'JSON',
+                    cleanedJson || data.babelfontJson || '',
+                    normalizedError.message
+                );
+                postWorkerError(data.id, error);
             } finally {
                 timelineSpanEnd(compileSpanId);
             }
@@ -902,12 +919,7 @@ self.onmessage = async (event) => {
             data.type === 'compileEditingCached' ||
             data.type === 'previewOverlayAndCompile'
         ) {
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
+            if (!requireInitialized(data.id)) {
                 return;
             }
 
@@ -925,23 +937,39 @@ self.onmessage = async (event) => {
                 withProcess(messageTraceContext, 'worker', messageSpanId)
             );
 
+            let stagedKerningOverlay = false;
             try {
                 const kerningOverlay = Array.isArray(data.kerningOverlay)
                     ? data.kerningOverlay
                     : Array.isArray(data.overlayLayers?.kerningUpdates)
                       ? data.overlayLayers.kerningUpdates
                       : null;
-                if (isFusedPreview && kerningOverlay) {
-                    stagePreviewKerningOverlayInWorker(kerningOverlay);
-                }
+                if (isFusedPreview) {
+                    if (kerningOverlay) {
+                        stagePreviewKerningOverlayInWorker(kerningOverlay);
+                        stagedKerningOverlay = true;
+                    } else {
+                        clear_preview_kerning_overlay();
+                    }
 
-                if (
-                    isFusedPreview &&
-                    data.overlayLayers &&
-                    Array.isArray(data.overlayLayers.layerUpdates) &&
-                    data.overlayLayers.layerUpdates.length > 0
-                ) {
-                    stagePreviewDrawingOverlayInWorker(data.overlayLayers);
+                    if (
+                        data.overlayLayers &&
+                        Array.isArray(data.overlayLayers.layerUpdates) &&
+                        data.overlayLayers.layerUpdates.length > 0
+                    ) {
+                        stagePreviewDrawingOverlayInWorker(data.overlayLayers);
+                    } else {
+                        // Clear only the drawing overlay lane so a kerning-only
+                        // fused preview never inherits stale layer overrides
+                        // while preserving PREVIEW_KERNING_OVERLAY.
+                        stagePreviewDrawingOverlayInWorker({
+                            layerUpdates: [],
+                            changedGlyphs: [],
+                            nonGlyphChangeHints: [],
+                            layerTargets: [],
+                            invalidateLayoutClosure: false
+                        });
+                    }
                 }
 
                 timelineMark(
@@ -1179,10 +1207,12 @@ self.onmessage = async (event) => {
                     } catch {
                         // Preserve the primary compile error.
                     }
-                    try {
-                        clear_preview_kerning_overlay();
-                    } catch {
-                        // Preserve the primary compile error.
+                    if (stagedKerningOverlay) {
+                        try {
+                            clear_preview_kerning_overlay();
+                        } catch {
+                            // Preserve the primary compile error.
+                        }
                     }
                 }
                 timelineMark(
@@ -1193,14 +1223,7 @@ self.onmessage = async (event) => {
                         compileEditingSpanId
                     )
                 );
-                const normalizedError = normalizeWorkerError(error);
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
+                postWorkerError(data.id, error);
             } finally {
                 timelineSpanEnd(compileEditingSpanId);
             }
@@ -1208,12 +1231,7 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'compileDebugCached') {
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
+            if (!requireInitialized(data.id)) {
                 return;
             }
 
@@ -1282,14 +1300,7 @@ self.onmessage = async (event) => {
                 timelineMark('font.worker.compileDebugCached.success');
             } catch (error: unknown) {
                 timelineMark('font.worker.compileDebugCached.failed');
-                const normalizedError = normalizeWorkerError(error);
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
+                postWorkerError(data.id, error);
             } finally {
                 timelineSpanEnd(compileDebugSpanId);
             }
@@ -1297,12 +1308,7 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'compileCached') {
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
+            if (!requireInitialized(data.id)) {
                 return;
             }
 
@@ -1327,14 +1333,7 @@ self.onmessage = async (event) => {
                 timelineMark('font.worker.compileCached.success');
             } catch (error: unknown) {
                 timelineMark('font.worker.compileCached.failed');
-                const normalizedError = normalizeWorkerError(error);
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
+                postWorkerError(data.id, error);
             } finally {
                 timelineSpanEnd(compileCachedSpanId);
             }
@@ -1342,12 +1341,7 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'compileBinaryFont') {
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
+            if (!requireInitialized(data.id)) {
                 return;
             }
 
@@ -1380,14 +1374,7 @@ self.onmessage = async (event) => {
                 timelineMark('font.worker.compileBinaryFont.success');
             } catch (error: unknown) {
                 timelineMark('font.worker.compileBinaryFont.failed');
-                const normalizedError = normalizeWorkerError(error);
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
+                postWorkerError(data.id, error);
             } finally {
                 timelineSpanEnd(compileBinarySpanId);
             }
@@ -1395,12 +1382,7 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'getDebugCachedFont') {
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
+            if (!requireInitialized(data.id)) {
                 return;
             }
 
@@ -1426,14 +1408,7 @@ self.onmessage = async (event) => {
                 timelineMark('font.worker.getDebugCachedFont.success');
             } catch (error: unknown) {
                 timelineMark('font.worker.getDebugCachedFont.failed');
-                const normalizedError = normalizeWorkerError(error);
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
+                postWorkerError(data.id, error);
             } finally {
                 timelineSpanEnd(getDebugFontSpanId);
             }
@@ -1441,12 +1416,7 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'inspectDebugCachedFont') {
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
+            if (!requireInitialized(data.id)) {
                 return;
             }
 
@@ -1476,14 +1446,7 @@ self.onmessage = async (event) => {
                 timelineMark('font.worker.inspectDebugCachedFont.success');
             } catch (error: unknown) {
                 timelineMark('font.worker.inspectDebugCachedFont.failed');
-                const normalizedError = normalizeWorkerError(error);
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
+                postWorkerError(data.id, error);
             } finally {
                 timelineSpanEnd(inspectDebugFontSpanId);
             }
@@ -1491,12 +1454,7 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'listDebugCachedFontChildren') {
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
+            if (!requireInitialized(data.id)) {
                 return;
             }
 
@@ -1526,14 +1484,7 @@ self.onmessage = async (event) => {
                 timelineMark('font.worker.listDebugCachedFontChildren.success');
             } catch (error: unknown) {
                 timelineMark('font.worker.listDebugCachedFontChildren.failed');
-                const normalizedError = normalizeWorkerError(error);
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
+                postWorkerError(data.id, error);
             } finally {
                 timelineSpanEnd(listDebugFontChildrenSpanId);
             }
@@ -1596,38 +1547,11 @@ self.onmessage = async (event) => {
                 timelineMark('font.worker.storeFontJson.failed');
                 console.error(`[Fontc Worker] Error storing font JSON:`, e);
                 const errorText = e?.message || e?.toString?.() || '';
-                const { line, column } = parseErrorLineColumn(errorText);
-
-                if (line && column) {
-                    try {
-                        const snippet = getJsonSnippetAtLineColumn(
-                            babelfontJson,
-                            line,
-                            column
-                        );
-                        if (snippet) {
-                            self.postMessage({
-                                type: 'debug',
-                                message: `[Worker] storeFontJson parse context (line ${line}, col ${column}):\n${snippet}`
-                            });
-                        }
-                    } catch (_snippetError) {
-                        // Best-effort diagnostics only
-                    }
-                }
-
-                try {
-                    const parsed = JSON.parse(babelfontJson);
-                    const shapeIssues = inspectInvalidShapes(parsed);
-                    if (shapeIssues.length > 0) {
-                        self.postMessage({
-                            type: 'debug',
-                            message: `[Worker] storeFontJson potential invalid shapes:\n${shapeIssues.join('\n')}`
-                        });
-                    }
-                } catch (_inspectError) {
-                    // Best-effort diagnostics only
-                }
+                postJsonParseDiagnostics(
+                    'storeFontJson',
+                    babelfontJson,
+                    errorText
+                );
 
                 self.postMessage({
                     id,
@@ -1690,6 +1614,13 @@ self.onmessage = async (event) => {
                 }
                 self.postMessage({ id, type: 'seedYdoc', success: true });
             } catch (e: any) {
+                if (initialized) {
+                    try {
+                        reset_ydoc_set();
+                    } catch {
+                        // Preserve the primary seed error.
+                    }
+                }
                 console.error('[Fontc Worker] seedYdoc error:', e);
                 self.postMessage({
                     id,
@@ -1755,6 +1686,13 @@ self.onmessage = async (event) => {
                     success: true
                 });
             } catch (e: any) {
+                if (initialized) {
+                    try {
+                        reset_ydoc_set();
+                    } catch {
+                        // Preserve the primary replace error.
+                    }
+                }
                 console.error('[Fontc Worker] replaceYdocDocuments error:', e);
                 self.postMessage({
                     id,
@@ -2052,12 +1990,11 @@ self.onmessage = async (event) => {
                                           (location) => ({
                                               glyphName: location.glyphName,
                                               designLocation: Object.entries(
-                                                  JSON.parse(
-                                                      JSON.stringify(
-                                                          location.designLocation ??
-                                                              {}
-                                                      )
-                                                  ) as Record<string, number>
+                                                  (location.designLocation ??
+                                                      {}) as Record<
+                                                      string,
+                                                      number
+                                                  >
                                               )
                                           })
                                       )
@@ -2131,7 +2068,7 @@ self.onmessage = async (event) => {
             try {
                 timelineMark('font.worker.clearCache.started');
                 if (initialized) {
-                    clear_font_cache();
+                    reset_ydoc_set();
                 }
                 resetWorkerClosureSentinels('zero');
                 self.postMessage({
@@ -2175,9 +2112,10 @@ self.onmessage = async (event) => {
             try {
                 timelineMark('font.worker.openFont.started');
                 // Opening a new font starts a fresh worker document. Drop any
-                // cached subset/layout-closure state from the previous font so
-                // the first editing compile cannot reuse stale priming keys.
-                clear_font_cache();
+                // cached subset/layout-closure and Y.Doc state from the previous
+                // font so the first editing compile cannot reuse stale priming keys
+                // or hold old shards in WASM memory during open.
+                reset_ydoc_set();
                 resetWorkerClosureSentinels('bump');
 
                 let payload: string | Uint8Array;

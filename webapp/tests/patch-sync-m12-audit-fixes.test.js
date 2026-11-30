@@ -1,0 +1,490 @@
+/**
+ * Mega-Round 12 sync & model hardening regression tests:
+ *  1. PatchSyncEngine.abortTransaction() & nested _txAborted + withBridgeTransaction rollback on throw
+ *  2. replaceYMapContents deletes id/width/master on non-drawing Y.Maps while protecting drawing maps
+ *  3. LiveDragEditFunnel.flushPendingCommit() acts as a barrier for in-flight commits & clears re-armed timers
+ *  4. recordGranularNodesChange uses lastIndexOf('shapes') for a glyph literally named 'shapes'
+ *  5. PatchSyncEngine.canUndo()/canRedo() match replay eligibility (false for own-overlap/non-replayable, true for collaborator-edit)
+ *  6. flushCommittedUiBatch() flushes partial actionable multi-doc uiBatch and preserves PM-64 skipped semantics
+ */
+
+import * as Y from 'yjs';
+import { PatchSyncEngine } from '../js/patch-sync-engine';
+import {
+    drawingToYMap,
+    replaceYMapContents,
+    fromYType
+} from '../js/change-bridge-ydoc';
+import {
+    takeCommittedUiRefresh,
+    flushCommittedUiBatch,
+    resetCommittedUiRefreshCoalescer
+} from '../js/change-bridge-init';
+import { LiveDragEditFunnel } from '../js/live-drag-edit-funnel';
+import { Font } from '../js/babelfont-model';
+
+function makeMinimalFont(overrides = {}) {
+    return {
+        upm: 1000,
+        axes: [],
+        masters: [
+            {
+                id: 'master-regular',
+                name: { dflt: 'Regular' },
+                location: {},
+                metrics: {}
+            }
+        ],
+        instances: [],
+        features: {
+            prefixes: {},
+            classes: {},
+            features: [['liga', 'sub f i by fi;']]
+        },
+        glyphs: [
+            {
+                name: 'A',
+                id: 'glyph-A',
+                category: 'Base',
+                codepoints: [65],
+                layers: [
+                    {
+                        id: 'layer-1',
+                        width: 600,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: 'master-regular'
+                        },
+                        shapes: [
+                            {
+                                id: 'path-1',
+                                closed: true,
+                                nodes: [
+                                    { id: 'n1', x: 0, y: 0, nodetype: 'Line' },
+                                    {
+                                        id: 'n2',
+                                        x: 100,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n3',
+                                        x: 100,
+                                        y: 100,
+                                        nodetype: 'Line'
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ],
+        ...overrides
+    };
+}
+
+describe('Mega-Round 12 sync & model audit fixes', () => {
+    afterEach(() => {
+        resetCommittedUiRefreshCoalescer();
+        delete window.patchSyncEngine;
+        delete window.changeBridge;
+    });
+
+    describe('#927.1 abortTransaction and nested _txAborted', () => {
+        test('abortTransaction discards buffered operations and afterOutermostCommit callbacks', () => {
+            const engine = new PatchSyncEngine('win-m12-abort');
+            const fontJson = makeMinimalFont();
+            engine.initFromJson(fontJson);
+
+            let afterCommitRan = false;
+            engine.beginTransaction('Abort me', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.recordChange(['upm'], undefined, 1000, 2000);
+            engine.runAfterOutermostCommit(() => {
+                afterCommitRan = true;
+            });
+            engine.abortTransaction();
+
+            expect(engine.inTransaction).toBe(false);
+            expect(afterCommitRan).toBe(false);
+            expect(engine.fontMap.get('upm')).toBe(1000);
+
+            // Subsequent transaction still commits cleanly.
+            engine.beginTransaction('After abort', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.recordChange([], 'upm', 1000, 1200);
+            engine.endTransaction();
+            expect(engine.fontMap.get('upm')).toBe(1200);
+            engine.destroy();
+        });
+
+        test('nested inner abort prevents outer endTransaction from committing partial ops', () => {
+            const engine = new PatchSyncEngine('win-m12-nested-abort');
+            engine.initFromJson(makeMinimalFont());
+
+            let afterCommitRan = false;
+            engine.beginTransaction('Outer', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.recordChange([], 'upm', 1000, 1500);
+
+            engine.beginTransaction('Inner', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.recordChange([], 'upm', 1500, 1800);
+            engine.runAfterOutermostCommit(() => {
+                afterCommitRan = true;
+            });
+            // Inner throws and aborts; outer catches and calls endTransaction().
+            engine.abortTransaction();
+            const result = engine.endTransaction();
+
+            expect(result).toBeNull();
+            expect(engine.inTransaction).toBe(false);
+            expect(afterCommitRan).toBe(false);
+            expect(engine.fontMap.get('upm')).toBe(1000);
+
+            // Next transaction works normally (_txAborted was reset).
+            engine.beginTransaction('Clean follow-up', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.recordChange([], 'upm', 1000, 1100);
+            engine.endTransaction();
+            expect(engine.fontMap.get('upm')).toBe(1100);
+            engine.destroy();
+        });
+
+        test('withBridgeTransaction aborts instead of committing partial ops when model edit throws', () => {
+            const engine = new PatchSyncEngine('win-m12-model-abort');
+            const fontJson = makeMinimalFont();
+            engine.initFromJson(fontJson);
+            window.patchSyncEngine = engine;
+            const font = Font.fromData(fontJson);
+
+            // Force a throw mid-way through addGlyphs (which runs inside
+            // withBridgeTransaction) after the first glyph is recorded.
+            const origRecordAdd = engine.recordAdd.bind(engine);
+            let addCalls = 0;
+            jest.spyOn(engine, 'recordAdd').mockImplementation((path, val) => {
+                addCalls += 1;
+                if (addCalls === 2) {
+                    throw new Error('simulated mid-transaction failure');
+                }
+                return origRecordAdd(path, val);
+            });
+
+            expect(() => {
+                font.addGlyphs([
+                    { name: 'B', category: 'Base' },
+                    { name: 'C', category: 'Base' }
+                ]);
+            }).toThrow('simulated mid-transaction failure');
+
+            expect(engine.inTransaction).toBe(false);
+            expect(engine.glyphDocumentIdForName('B')).toBeNull();
+            expect(engine.glyphDocumentIdForName('C')).toBeNull();
+            engine.destroy();
+        });
+    });
+
+    describe('#927.2 replaceYMapContents deletes id/width/master on non-drawing Y.Maps', () => {
+        test('deletes id, width, and master keys on non-drawing Y.Maps when omitted', () => {
+            const doc = new Y.Doc();
+            const metaMap = doc.getMap('meta');
+            doc.transact(() => {
+                metaMap.set('id', 'custom-id');
+                metaMap.set('width', 42);
+                metaMap.set('master', 'custom-master');
+                metaMap.set('keep', true);
+            });
+
+            doc.transact(() => {
+                replaceYMapContents(metaMap, { keep: true });
+            });
+
+            expect(metaMap.has('id')).toBe(false);
+            expect(metaMap.has('width')).toBe(false);
+            expect(metaMap.has('master')).toBe(false);
+            expect(metaMap.get('keep')).toBe(true);
+            doc.destroy();
+        });
+
+        test('still protects id, width, and master on drawing Y.Maps', () => {
+            const doc = new Y.Doc();
+            const glyphMap = doc.getMap('glyph');
+            let drawingMap;
+            doc.transact(() => {
+                const layersMap = new Y.Map();
+                glyphMap.set('layers', layersMap);
+                drawingMap = drawingToYMap({
+                    id: 'layer-1',
+                    width: 600,
+                    master: {
+                        type: 'DefaultForMaster',
+                        master: 'master-regular'
+                    },
+                    name: 'Regular',
+                    shapes: []
+                });
+                layersMap.set('layer-1', drawingMap);
+            });
+
+            doc.transact(() => {
+                replaceYMapContents(drawingMap, { name: 'Updated' });
+            });
+
+            const json = fromYType(drawingMap);
+            expect(json.id).toBe('layer-1');
+            expect(json.width).toBe(600);
+            expect(json.master).toEqual({
+                type: 'DefaultForMaster',
+                master: 'master-regular'
+            });
+            expect(json.name).toBe('Updated');
+            doc.destroy();
+        });
+    });
+
+    describe('#927.3 LiveDragEditFunnel.flushPendingCommit barrier', () => {
+        test('concurrent flushPendingCommit waits for an already in-flight commit', async () => {
+            const funnel = new LiveDragEditFunnel();
+            let resolveCommit;
+            let resolveStarted;
+            const commitStarted = new Promise((resolve) => {
+                resolveStarted = resolve;
+            });
+            let commitFinished = false;
+            let commitCalls = 0;
+
+            funnel.scheduleCommit(async () => {
+                commitCalls += 1;
+                resolveStarted();
+                await new Promise((resolve) => {
+                    resolveCommit = resolve;
+                });
+                commitFinished = true;
+            });
+
+            const firstFlush = funnel.flushPendingCommit();
+            await commitStarted;
+            expect(commitCalls).toBe(1);
+            expect(commitFinished).toBe(false);
+            expect(funnel.hasPendingWork()).toBe(true);
+
+            let secondFlushResolved = false;
+            const secondFlush = funnel.flushPendingCommit().then(() => {
+                secondFlushResolved = true;
+            });
+
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(secondFlushResolved).toBe(false);
+
+            resolveCommit();
+            await Promise.all([firstFlush, secondFlush]);
+            expect(commitFinished).toBe(true);
+            expect(secondFlushResolved).toBe(true);
+            expect(commitCalls).toBe(1);
+            expect(funnel.hasPendingWork()).toBe(false);
+        });
+    });
+
+    describe('#927.5 recordGranularNodesChange with glyph named "shapes"', () => {
+        test('records nodePositionsById under glyphs.shapes.layers.<id> using lastIndexOf', () => {
+            const recorded = [];
+            window.patchSyncEngine = {
+                recordChange(path, prop, oldVal, newVal) {
+                    recorded.push({ path, prop, oldVal, newVal });
+                },
+                beginTransaction() {},
+                endTransaction() {},
+                abortTransaction() {}
+            };
+
+            const fontJson = makeMinimalFont({
+                glyphs: [
+                    {
+                        name: 'shapes',
+                        id: 'glyph-shapes',
+                        category: 'Base',
+                        codepoints: [],
+                        layers: [
+                            {
+                                id: 'layer-1',
+                                width: 600,
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'master-regular'
+                                },
+                                shapes: [
+                                    {
+                                        id: 'path-1',
+                                        closed: true,
+                                        nodes: [
+                                            {
+                                                id: 'n1',
+                                                x: 10,
+                                                y: 20,
+                                                nodetype: 'Line'
+                                            },
+                                            {
+                                                id: 'n2',
+                                                x: 100,
+                                                y: 20,
+                                                nodetype: 'Line'
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            });
+
+            const font = Font.fromData(fontJson);
+            const drawing = font.findGlyph('shapes').findDrawingById('layer-1');
+            const node = drawing.paths[0].nodes[0];
+            node.x = 50;
+
+            expect(recorded).toContainEqual({
+                path: [
+                    'glyphs',
+                    'shapes',
+                    'layers',
+                    'layer-1',
+                    'nodePositionsById'
+                ],
+                prop: 'n1',
+                oldVal: '10 20',
+                newVal: '50 20'
+            });
+        });
+    });
+
+    describe('#927.7 canUndo/canRedo replay eligibility consistency', () => {
+        test('canUndo returns false for own-overlap-blocked item, true for collaborator-edit-blocked item', () => {
+            const engine = new PatchSyncEngine('win-m12-can-undo');
+            engine.initFromJson(makeMinimalFont());
+
+            // 1. Canvas-surface whole-features edit (created first).
+            engine.beginTransaction('Whole features', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.recordChange(
+                [],
+                'features',
+                {
+                    prefixes: {},
+                    classes: {},
+                    features: [['liga', 'sub f i by fi;']]
+                },
+                {
+                    prefixes: {},
+                    classes: {},
+                    features: [['liga', 'sub f l by fl;']]
+                }
+            );
+            engine.endTransaction();
+
+            // 2. Feature-surface edit on the same feature sitting above it.
+            engine.beginTransaction(
+                'Edit liga feature',
+                { type: 'feature', key: 'feature:liga:1', label: 'liga' },
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: null
+                }
+            );
+            engine.recordChange(
+                ['features', 'features', 0],
+                'code',
+                'sub f l by fl;',
+                'sub f f by ff;'
+            );
+            engine.endTransaction();
+
+            // Canvas surface's top item is overlapped by the newer active feature edit.
+            expect(engine.canUndo(undefined, undefined, null, 'canvas')).toBe(
+                false
+            );
+            expect(
+                engine.undo(undefined, undefined, null, 'canvas')
+            ).toBeNull();
+
+            // Feature surface's top item is not overlapped and CAN undo.
+            expect(
+                engine.canUndo(
+                    undefined,
+                    undefined,
+                    'feature:liga:1',
+                    'feature'
+                )
+            ).toBe(true);
+
+            // Simulate a later collaborator touch on features: canUndo must
+            // STILL return true so invoking undo announces HistoryReplayProblem.
+            const problems = [];
+            engine.onHistoryReplayProblem((problem) => problems.push(problem));
+            engine._noteCollaboratorTouches(['features.features.0.code']);
+            expect(
+                engine.canUndo(
+                    undefined,
+                    undefined,
+                    'feature:liga:1',
+                    'feature'
+                )
+            ).toBe(true);
+            expect(
+                engine.undo(undefined, undefined, 'feature:liga:1', 'feature')
+            ).toBeNull();
+            expect(problems).toHaveLength(1);
+            expect(problems[0].reason).toBe('collaborator-edit');
+            engine.destroy();
+        });
+    });
+
+    describe('#927.8 flushCommittedUiBatch partial batch cleanup', () => {
+        test('flushes partial actionable shards and cleans up map, while honoring PM-64 skipped semantics', () => {
+            const forward1 = Promise.resolve();
+            const entry1 = { path: 'glyphs.A.layers.layer-1.width' };
+
+            const r1 = takeCommittedUiRefresh(
+                [entry1],
+                'local',
+                { id: 'batch-partial', index: 0, count: 3 },
+                forward1,
+                undefined
+            );
+            expect(r1).toBeNull();
+
+            const flushed = flushCommittedUiBatch('batch-partial');
+            expect(flushed).not.toBeNull();
+            expect(flushed.entries).toEqual([entry1]);
+            expect(flushed.workerForwards).toEqual([forward1]);
+            // Second flush is a no-op (entry deleted).
+            expect(flushCommittedUiBatch('batch-partial')).toBeNull();
+
+            // Skipped-only partial batch returns null (PM-64).
+            const rSkip = takeCommittedUiRefresh(
+                [],
+                'local',
+                { id: 'batch-skip', index: 0, count: 2 },
+                Promise.resolve(),
+                undefined,
+                { skipped: true }
+            );
+            expect(rSkip).toBeNull();
+            expect(flushCommittedUiBatch('batch-skip')).toBeNull();
+        });
+    });
+});

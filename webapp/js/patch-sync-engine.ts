@@ -1555,6 +1555,8 @@ export class PatchSyncEngine {
     private _fontJson: Record<string, Unsafe> | null = null;
     /** Transaction nesting depth */
     private _txDepth = 0;
+    /** Set when an inner or outermost transaction aborts; prevents committing partial ops. */
+    private _txAborted = false;
     /** Current transaction label (outermost) */
     private _txLabel: string | null = null;
     private _txCompileChangeSource: string | null = null;
@@ -1567,8 +1569,6 @@ export class PatchSyncEngine {
     private _nextTxId = 1;
     /** Identifies multi-document emits that belong to one UI refresh. */
     private _nextUiBatchSerial = 1;
-    /** Serializes cloud WAL-before-apply commits so callers can await them. */
-    private _cloudWalCommitChain: Promise<void> = Promise.resolve();
     /** Serializes persist-then-deliver of local cloud emits after apply. */
     private _cloudEmitPersistChain: Promise<void> = Promise.resolve();
     /** Local cloud emits whose outbox write has not finished yet. */
@@ -5574,26 +5574,30 @@ export class PatchSyncEngine {
         );
     }
 
+    private _applyEncodedShards(shards: EncodedShard[]): void {
+        for (const shard of shards) {
+            const doc = this._docForShard(shard);
+            applyUpdateWithIntegrity(
+                doc,
+                shard.bytes,
+                shard.documentId,
+                SYSTEM_REMOTE_ORIGIN,
+                this._brokenScope
+            );
+            this._noteShardCheckpoint(doc, shard);
+            this._stateLoadedDocumentIds.add(shard.documentId);
+            this._lastEncodedShardBytes.set(
+                shard.documentId,
+                shard.bytes.byteLength
+            );
+        }
+    }
+
     private _applyDocumentSetState(shards: EncodedShard[]): void {
         this._pushApplyKind(ApplyKind.Remote);
         try {
             if (!this._fontJson) this._fontJson = {};
-            for (const shard of shards) {
-                const doc = this._docForShard(shard);
-                applyUpdateWithIntegrity(
-                    doc,
-                    shard.bytes,
-                    shard.documentId,
-                    SYSTEM_REMOTE_ORIGIN,
-                    this._brokenScope
-                );
-                this._noteShardCheckpoint(doc, shard);
-                this._stateLoadedDocumentIds.add(shard.documentId);
-                this._lastEncodedShardBytes.set(
-                    shard.documentId,
-                    shard.bytes.byteLength
-                );
-            }
+            this._applyEncodedShards(shards);
             this._rebuildGlyphNameIndexFromDocs(true);
             this._rehydrateEntireFontJsonFromYDoc();
             this._canonicalizeFullStateRawFontJson();
@@ -5621,22 +5625,7 @@ export class PatchSyncEngine {
             if (!this._fontJson) {
                 this._fontJson = {};
             }
-            for (const shard of shards) {
-                const doc = this._docForShard(shard);
-                applyUpdateWithIntegrity(
-                    doc,
-                    shard.bytes,
-                    shard.documentId,
-                    SYSTEM_REMOTE_ORIGIN,
-                    this._brokenScope
-                );
-                this._noteShardCheckpoint(doc, shard);
-                this._stateLoadedDocumentIds.add(shard.documentId);
-                this._lastEncodedShardBytes.set(
-                    shard.documentId,
-                    shard.bytes.byteLength
-                );
-            }
+            this._applyEncodedShards(shards);
         } finally {
             this._popApplyKind();
         }
@@ -7669,19 +7658,16 @@ export class PatchSyncEngine {
     }
 
     /**
-     * Wait until cloud WAL-before-apply commits queued by this engine have
-     * finished applying to Yjs. UI edits return before that async path.
+     * Wait until pending cloud outbox persists and ordered cloud delivery gates
+     * queued by this engine have settled.
      */
     async waitForPendingCloudCommits(): Promise<void> {
         for (let pass = 0; pass < 16; pass += 1) {
-            const walChain = this._cloudWalCommitChain;
             const persistChain = this._cloudEmitPersistChain;
             const gates = [...this._cloudDeliveryGates.values()];
-            await walChain;
             await Promise.all(gates);
             await persistChain;
             if (
-                this._cloudWalCommitChain === walChain &&
                 this._cloudEmitPersistChain === persistChain &&
                 this._cloudDeliveryGates.size === 0
             ) {
@@ -7928,22 +7914,7 @@ export class PatchSyncEngine {
         // through Font's mutator methods. Drop cached component and metrics-key
         // dependency graphs so subsequent local/cascade recompositions see
         // remote metrics-key, component, or glyph-set changes.
-        const globalObj = globalThis as {
-            fontManager?: {
-                currentFont?: {
-                    fontModel?: {
-                        invalidateReverseComponentIndex?: () => void;
-                    };
-                };
-            };
-            currentFontModel?: {
-                invalidateReverseComponentIndex?: () => void;
-            };
-        };
-        const fontModel =
-            globalObj.fontManager?.currentFont?.fontModel ??
-            globalObj.currentFontModel;
-        fontModel?.invalidateReverseComponentIndex?.();
+        this._invalidateFontModelCaches();
 
         recordCollabTrace('model-glyph-rebuilt', event.glyphs ?? [], {
             glyphs: event.glyphs ?? 'all',
@@ -8795,6 +8766,7 @@ export class PatchSyncEngine {
                 historyMetadata?.compileEditType
             );
             this._txDepth++;
+            this._txAborted = false;
             this._txLabel = label;
             this._txCompileChangeSource = stamp.compileChangeSource;
             this._txCompileEditType = stamp.compileEditType;
@@ -8837,6 +8809,13 @@ export class PatchSyncEngine {
         this._txDepth--;
         let commitResult: TransactionCommitResult | null = null;
         if (this._txDepth === 0) {
+            // An inner or outermost transaction aborted: discard buffered ops
+            // and after-commit callbacks so partial mutations never commit.
+            if (this._txAborted) {
+                this._resetOutermostTransactionState();
+                this._afterOutermostCommit = [];
+                return null;
+            }
             // A composition rebuild can carry a ccmp intent and no model
             // edits, when the shells are already empty. That intent still
             // has to reach the feature-generator finalizer.
@@ -8875,7 +8854,23 @@ export class PatchSyncEngine {
         return commitResult;
     }
 
+    /**
+     * Abort the current batch transaction without committing buffered ops.
+     * For nested transactions, marks the enclosing transaction aborted so an
+     * outer `endTransaction()` cannot commit partial inner operations.
+     */
+    abortTransaction(): void {
+        if (this._txDepth <= 0) return;
+        this._txAborted = true;
+        this._txDepth--;
+        if (this._txDepth === 0) {
+            this._resetOutermostTransactionState();
+            this._afterOutermostCommit = [];
+        }
+    }
+
     private _resetOutermostTransactionState(): void {
+        this._txAborted = false;
         this._txBufferedOperations = [];
         this._txLabel = null;
         this._txCompileChangeSource = null;
@@ -10688,10 +10683,10 @@ export class PatchSyncEngine {
         historyTargetKey?: string | null,
         surface?: HistoryUndoSurface | null
     ): boolean {
-        return !!this._resolveUndoHistoryItem(
+        return this._canReplayHistoryAction(
+            'undo',
             glyphName,
             drawingId,
-            'undo',
             historyTargetKey,
             surface
         );
@@ -10704,13 +10699,60 @@ export class PatchSyncEngine {
         historyTargetKey?: string | null,
         surface?: HistoryUndoSurface | null
     ): boolean {
-        return !!this._resolveUndoHistoryItem(
+        return this._canReplayHistoryAction(
+            'redo',
             glyphName,
             drawingId,
-            'redo',
             historyTargetKey,
             surface
         );
+    }
+
+    private _getReplayEligibility(
+        historyItem: HistoryStackItem,
+        historyAction: 'undo' | 'redo'
+    ): 'ok' | 'collaborator-edit' | 'own-overlap' | 'not-replayable' {
+        if (this._historyItemOverlapsLaterCollaboratorEdit(historyItem)) {
+            return 'collaborator-edit';
+        }
+        if (
+            this._historyItemOverlapsLaterActiveOwnItem(
+                historyItem,
+                historyAction
+            )
+        ) {
+            return 'own-overlap';
+        }
+        if (!this._canReplayHistoryItem(historyItem, historyAction)) {
+            return 'not-replayable';
+        }
+        return 'ok';
+    }
+
+    private _canReplayHistoryAction(
+        historyAction: 'undo' | 'redo',
+        glyphName?: string,
+        drawingId?: string | null,
+        historyTargetKey?: string | null,
+        surface?: HistoryUndoSurface | null
+    ): boolean {
+        const historyItem = this._resolveUndoHistoryItem(
+            glyphName,
+            drawingId,
+            historyAction,
+            historyTargetKey,
+            surface
+        );
+        if (!historyItem) {
+            return false;
+        }
+        const eligibility = this._getReplayEligibility(
+            historyItem,
+            historyAction
+        );
+        // Collaborator-edit-blocked items stay enabled so invoking undo/redo
+        // announces HistoryReplayProblem (author-only undo).
+        return eligibility === 'ok' || eligibility === 'collaborator-edit';
     }
 
     private _replayHistoryAction(
@@ -10759,7 +10801,11 @@ export class PatchSyncEngine {
         if (!historyItem) {
             return null;
         }
-        if (this._historyItemOverlapsLaterCollaboratorEdit(historyItem)) {
+        const eligibility = this._getReplayEligibility(
+            historyItem,
+            historyAction
+        );
+        if (eligibility === 'collaborator-edit') {
             console.warn(
                 `Skipping ${historyAction}: a collaborator changed the same data after history item ${historyItem.id}`
             );
@@ -10771,18 +10817,13 @@ export class PatchSyncEngine {
             });
             return null;
         }
-        if (
-            this._historyItemOverlapsLaterActiveOwnItem(
-                historyItem,
-                historyAction
-            )
-        ) {
+        if (eligibility === 'own-overlap') {
             console.warn(
                 `Skipping ${historyAction}: a newer active edit on another surface overlaps history item ${historyItem.id}`
             );
             return null;
         }
-        if (!this._canReplayHistoryItem(historyItem, historyAction)) {
+        if (eligibility === 'not-replayable') {
             console.warn(
                 `Skipping ${historyAction}: history item ${historyItem.id} has no replayable values`
             );

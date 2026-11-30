@@ -327,6 +327,44 @@ fn clear_preview_overlay_internal() {
     *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
 }
 
+fn snapshot_active_preview_layer_overrides(
+    current_base_epoch: u64,
+) -> Vec<(LayerTarget, serde_json::Value)> {
+    let mut preview_lock = PREVIEW_OVERLAY.lock().unwrap();
+    if preview_lock
+        .as_ref()
+        .is_some_and(|overlay| overlay.base_font_cache_epoch != current_base_epoch)
+    {
+        *preview_lock = None;
+    }
+    preview_lock
+        .as_ref()
+        .map(|overlay| {
+            overlay
+                .layer_overrides
+                .iter()
+                .map(|(target, layer_json)| (target.clone(), layer_json.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn snapshot_active_preview_kerning_entries(
+    current_base_epoch: u64,
+) -> Vec<PreviewKerningOverlayEntry> {
+    let mut kern_lock = PREVIEW_KERNING_OVERLAY.lock().unwrap();
+    if kern_lock
+        .as_ref()
+        .is_some_and(|overlay| overlay.base_font_cache_epoch != current_base_epoch)
+    {
+        *kern_lock = None;
+    }
+    kern_lock
+        .as_ref()
+        .map(|overlay| overlay.entries.clone())
+        .unwrap_or_default()
+}
+
 const GLYPHS_COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignment";
 const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "metric_left";
@@ -6063,13 +6101,20 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         if !names_to_remove.is_empty() || added_new_glyph {
             *subset_guard = None;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-        } else if let Some((_, _, ref mut subset_font)) = *subset_guard {
+        } else if let Some((_, ref mut cached_epoch, ref mut subset_font)) = *subset_guard {
+            let mut patched_subset = false;
             for (_, maybe_glyph) in &decoded_shards {
                 if let Some(glyph) = maybe_glyph {
                     if let Some(subset_glyph) = subset_font.glyphs.get_mut(glyph.name.as_str()) {
                         *subset_glyph = glyph.clone();
+                        patched_subset = true;
                     }
                 }
+            }
+            if patched_subset {
+                let next_subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+                *cached_epoch = next_subset_epoch;
+                SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_subset_epoch, Ordering::Relaxed);
             }
         }
     }
@@ -7725,9 +7770,10 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         }
 
                         // Also clear outline cache for affected glyphs.
-                        // Axis map/min/max changes relocate every interpolation, so
-                        // drop the whole outline cache rather than per-glyph entries.
-                        if refresh_axes {
+                        // Axis map/min/max or master-location changes relocate every
+                        // interpolation, so drop the whole outline cache rather than
+                        // per-glyph entries.
+                        if refresh_axes || refresh_masters {
                             glyph_outlines::clear_outline_cache();
                         } else {
                             for glyph_name in
@@ -8127,7 +8173,7 @@ pub fn open_font_file(filename: &str, contents: JsValue) -> Result<String, JsVal
 #[wasm_bindgen]
 pub fn open_font_file_sparse(filename: &str, contents: JsValue) -> Result<String, JsValue> {
     web_sys::console::log_1(&format!("[Rust] Opening font file (sparse): {}", filename).into());
-    clear_font_cache();
+    reset_ydoc_set();
     let mut font = parse_font_from_file(filename, contents)?;
 
     web_sys::console::log_1(
@@ -9198,19 +9244,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
 
     let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
-    let kerning_overlay_entries: Vec<PreviewKerningOverlayEntry> = {
-        let mut kern_lock = PREVIEW_KERNING_OVERLAY.lock().unwrap();
-        if kern_lock
-            .as_ref()
-            .is_some_and(|overlay| overlay.base_font_cache_epoch != current_base_epoch)
-        {
-            *kern_lock = None;
-        }
-        kern_lock
-            .as_ref()
-            .map(|overlay| overlay.entries.clone())
-            .unwrap_or_default()
-    };
+    let kerning_overlay_entries = snapshot_active_preview_kerning_entries(current_base_epoch);
 
     let mut preview_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
     let mut gpos_mutated_by_preview = !kerning_overlay_entries.is_empty();
@@ -9577,25 +9611,9 @@ fn compile_cached_font_from_last_layout_closure_with_options(
     // clone — never into Y_DOC / CANONICAL_JSON_CACHE / SUBSET_JSON_CACHE.
     // `apply_yjs_update` clears the overlay; bake is what keeps post-commit RSB
     // correct without relying on overlay retention.
-    let overlay_layers: Vec<(LayerTarget, serde_json::Value)> = {
-        let preview_lock = PREVIEW_OVERLAY.lock().unwrap();
-        preview_lock
-            .as_ref()
-            .filter(|overlay| {
-                overlay.base_font_cache_epoch == FONT_CACHE_EPOCH.load(Ordering::Relaxed)
-            })
-            .map(|overlay| {
-                overlay
-                    .layer_overrides
-                    .iter()
-                    .map(|(target, layer_json)| (target.clone(), layer_json.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
     let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
     let current_cache_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+    let overlay_layers = snapshot_active_preview_layer_overrides(current_cache_epoch);
     let current_options_fp = options_filter_fingerprint(&compilation_options);
 
     let mut overlay_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
@@ -9922,29 +9940,23 @@ pub fn compile_cached_font(options: &JsValue) -> Result<Vec<u8>, JsValue> {
 
     let _cache_read_span = PerfSpan::start("compile_cached_font.cache_read");
     let mut font_clone = get_or_rebuild_font_cache_owned()?;
-    let overlay_layers: Vec<(LayerTarget, serde_json::Value)> =
-        if get_option(options, "apply_preview_overlay", false) {
-            let preview_lock = PREVIEW_OVERLAY.lock().unwrap();
-            preview_lock
-                .as_ref()
-                .filter(|overlay| {
-                    overlay.base_font_cache_epoch == FONT_CACHE_EPOCH.load(Ordering::Relaxed)
-                })
-                .map(|overlay| {
-                    overlay
-                        .layer_overrides
-                        .iter()
-                        .map(|(target, layer_json)| (target.clone(), layer_json.clone()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let apply_preview = get_option(options, "apply_preview_overlay", false);
+    let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+    let (overlay_layers, kerning_overlay_entries) = if apply_preview {
+        (
+            snapshot_active_preview_layer_overrides(current_base_epoch),
+            snapshot_active_preview_kerning_entries(current_base_epoch),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     // Always bake logical automatic `=+/-=` sidebearing offsets into the
     // compile-facing clone (even when no preview overlay is applied) so
     // exported TTFs and assistant analysis match the editing canvas.
     font_clone = prepare_compile_facing_font(font_clone, &overlay_layers)?;
+    if !kerning_overlay_entries.is_empty() {
+        apply_kerning_overlay_entries_to_font(&mut font_clone, &kerning_overlay_entries);
+    }
     remove_background_layers_for_generation(&mut font_clone);
     drop(_cache_read_span);
 
@@ -19445,5 +19457,149 @@ mod tests {
         );
 
         set_compile_feature_overlay("");
+    }
+
+    #[test]
+    fn m12_snapshot_active_preview_overlays_isolates_lanes_and_epochs() {
+        reset_ydoc_set();
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        apply_preview_layer_overlay(
+            r#"[{"glyphName":"A","layerId":"master-1","layerData":{"width":612}}]"#,
+            r#"{"changedGlyphs":["A"]}"#,
+        )
+        .expect("stage layer overlay");
+        set_preview_kerning_overlay(
+            r#"[{"masterId":"master-1","isRtl":false,"firstKey":"A","secondKey":"A","value":-30}]"#,
+        )
+        .expect("stage kerning overlay");
+
+        assert_eq!(snapshot_active_preview_layer_overrides(epoch).len(), 1);
+        assert_eq!(snapshot_active_preview_kerning_entries(epoch).len(), 1);
+
+        // Passing an empty layer list clears only the layer lane, preserving kerning.
+        apply_preview_layer_overlay("[]", r#"{"changedGlyphs":[]}"#)
+            .expect("clear layer overlay via empty batch");
+        assert!(snapshot_active_preview_layer_overrides(epoch).is_empty());
+        assert_eq!(
+            snapshot_active_preview_kerning_entries(epoch).len(),
+            1,
+            "clearing layer overlay must not drop PREVIEW_KERNING_OVERLAY"
+        );
+
+        // Stale epoch drops active kerning overlay.
+        assert!(snapshot_active_preview_kerning_entries(epoch + 1).is_empty());
+        assert!(PREVIEW_KERNING_OVERLAY.lock().unwrap().is_none());
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m12_patch_seeded_glyph_shards_advances_subset_cache_epoch() {
+        reset_ydoc_set();
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let first_glyph_name = font_json["glyphs"][0]["name"].as_str().unwrap().to_string();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let subset_font = get_or_rebuild_font_cache_owned().expect("font cache");
+        store_subset_font_cache(&first_glyph_name, &subset_font).expect("store subset cache");
+        let epoch_before = SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
+        assert!(epoch_before > 0);
+
+        let shard_doc = yrs::Doc::new();
+        {
+            let root = shard_doc.get_or_insert_map("glyph");
+            let mut txn = shard_doc.transact_mut();
+            root.insert(&mut txn, "name", first_glyph_name.as_str());
+            root.insert(&mut txn, "exported", true);
+            root.insert(&mut txn, "category", "Base");
+            let layers = root.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let layer = layers.insert(&mut txn, "layer-1", yrs::MapPrelim::<yrs::Any>::new());
+            layer.insert(&mut txn, "id", "layer-1");
+            layer.insert(&mut txn, "width", 680.0);
+        }
+        let shard_bytes = shard_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:id-first", &shard_bytes).expect("seed glyph shard");
+        patch_seeded_glyph_shards_into_font_cache(r#"["id-first"]"#).expect("patch shard");
+
+        let epoch_after = SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
+        assert!(
+            epoch_after > epoch_before,
+            "SUBSET_FONT_CACHE_BUILT_AT_EPOCH must advance on in-place shard patch"
+        );
+        let subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
+        let (_, cached_epoch, cached_font) = subset_guard
+            .as_ref()
+            .expect("SUBSET_FONT_CACHE must remain populated");
+        assert_eq!(*cached_epoch, epoch_after);
+        assert_eq!(
+            cached_font
+                .glyphs
+                .get(first_glyph_name.as_str())
+                .unwrap()
+                .layers[0]
+                .width,
+            680.0
+        );
+        drop(subset_guard);
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m12_masters_refresh_clears_outline_cache() {
+        reset_ydoc_set();
+        let mut font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        font_json["axes"] = serde_json::json!([]);
+        font_json["masters"][0]["location"] = serde_json::json!({});
+        let first_glyph_name = font_json["glyphs"][0]["name"].as_str().unwrap().to_string();
+        let doc = yrs::Doc::new();
+        seed_test_font_json_into_doc(&doc, &font_json);
+        let init_update = doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        init_ydoc_from_state(&init_update).expect("init_ydoc_from_state");
+        store_font_from_value(font_json.clone()).expect("store_font_from_value");
+
+        // Populate outline cache for `first_glyph_name` (A).
+        let glyph_list_json = serde_json::to_string(&[&first_glyph_name]).unwrap();
+        let _ = get_glyphs_outlines(&glyph_list_json, "{}", false).expect("populate outline cache");
+        let (_, entries_before, _, layer_entries_before) =
+            glyph_outlines::outline_cache_memory_stats();
+        assert!(
+            entries_before > 0 || layer_entries_before > 0,
+            "outline cache must be populated"
+        );
+
+        // Apply a combined glyph + masters update targeting a different glyph (B)
+        // so only `refresh_masters` calling `clear_outline_cache()` can evict A.
+        let update = {
+            let mut txn = doc.transact_mut();
+            let font_map = txn.get_map("font").unwrap();
+            if let Some(yrs::types::Value::YArray(masters)) = font_map.get(&txn, "masters") {
+                if let Some(yrs::types::Value::YMap(m0)) = masters.get(&txn, 0) {
+                    m0.insert(&mut txn, "name", "Updated Master");
+                }
+            }
+            txn.encode_update_v1()
+        };
+        let meta = serde_json::json!({
+            "changedGlyphs": ["B"],
+            "nonGlyphChangeHints": ["masters"]
+        })
+        .to_string();
+        apply_yjs_update(&update, &meta).expect("apply masters update");
+
+        let (_, entries_after, _, layer_entries_after) =
+            glyph_outlines::outline_cache_memory_stats();
+        assert_eq!(
+            entries_after + layer_entries_after,
+            0,
+            "refresh_masters must clear the entire outline cache"
+        );
+        reset_ydoc_set();
     }
 }

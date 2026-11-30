@@ -1139,9 +1139,7 @@ export class WindowSync {
             clearTimeout(this._fullStateBootstrapTimeout);
         }
         this._fullStateBootstrapTimeout = setTimeout(() => {
-            this._inboundTransferId = null;
-            this._awaitingFullState = false;
-            this._resolveFullStateBootstrap(
+            this._failFullStateTransfer(
                 new Error(
                     'Linked-window full-state transfer timed out — no part of the resident snapshot arrived for 60s'
                 )
@@ -1515,7 +1513,7 @@ export class WindowSync {
                     if (this._destroyed) {
                         return;
                     }
-                    window.patchSyncEngine?.refreshOwnedCatalogFromYDoc?.();
+                    this._bridge.refreshOwnedCatalogFromYDoc?.();
                     try {
                         lastError = null;
                         names =
@@ -1570,12 +1568,10 @@ export class WindowSync {
                             return false;
                         }
                         const documentId =
-                            window.patchSyncEngine?.glyphDocumentIdForName?.(
-                                name
-                            );
+                            this._bridge.glyphDocumentIdForName?.(name);
                         if (
                             documentId &&
-                            window.patchSyncEngine?.hasResidentGlyphDocument?.(
+                            this._bridge.hasResidentGlyphDocument?.(
                                 documentId
                             ) === true
                         ) {
@@ -1690,6 +1686,9 @@ export class WindowSync {
             const initialized = fontCompilation.isInitialized
                 ? true
                 : await fontCompilation.initialize();
+            if (this._destroyed) {
+                return;
+            }
             if (!initialized) {
                 throw new Error(
                     'Font compilation worker not initialized for linked-window bootstrap'
@@ -1714,6 +1713,9 @@ export class WindowSync {
                 throw new Error(
                     'Failed to build worker seed Yjs state for linked-window bootstrap'
                 );
+            }
+            if (this._destroyed) {
+                return;
             }
 
             fontManager?.recordFullFontCrossing?.();
@@ -1744,9 +1746,15 @@ export class WindowSync {
             }
         })()
             .then(() => {
+                if (this._destroyed) {
+                    return;
+                }
                 this._resolveFullStateBootstrap(null);
             })
             .catch((error: unknown) => {
+                if (this._destroyed) {
+                    return;
+                }
                 console.warn(
                     'Failed to bootstrap worker state from linked-window snapshot',
                     error
@@ -1827,9 +1835,13 @@ export class WindowSync {
             this._fullStateBootstrapResolve ||
             this._fullStateBootstrapTimeout
         ) {
+            this._failFullStateTransfer(destroyed);
+        } else {
             this._inboundTransferId = null;
             this._awaitingFullState = false;
-            this._resolveFullStateBootstrap(destroyed);
+            this._inboundGlyphCount = 0;
+            this._inboundSeedDocuments = [];
+            this._inboundResidency = null;
         }
         this._livePreviewThrottle.cancel();
         this._livePreviewReceiver?.destroy();

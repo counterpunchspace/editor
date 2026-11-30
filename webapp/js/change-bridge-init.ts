@@ -2432,6 +2432,28 @@ export function takeCommittedUiRefresh(
     };
 }
 
+export function flushCommittedUiBatch(batchId: string): {
+    entries: ChangeLogEntry[];
+    origin: CommittedChangeOrigin;
+    workerForwards: Promise<void>[];
+    undo?: LocalUndoRedoVisualContext;
+} | null {
+    const pending = pendingCommittedUiRefreshes.get(batchId);
+    if (!pending) {
+        return null;
+    }
+    pendingCommittedUiRefreshes.delete(batchId);
+    if (!pending.hasActionable) {
+        return null;
+    }
+    return {
+        entries: pending.entries,
+        origin: pending.origin,
+        workerForwards: pending.workerForwards,
+        ...(pending.undo ? { undo: pending.undo } : {})
+    };
+}
+
 export function resetCommittedUiRefreshCoalescer(): void {
     pendingCommittedUiRefreshes.clear();
 }
@@ -3526,6 +3548,32 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     });
 
     let latestWorkerForward: Promise<void> = Promise.resolve();
+    const dispatchCommittedUiRefresh = (refresh: {
+        entries: ChangeLogEntry[];
+        origin: CommittedChangeOrigin;
+        workerForwards: Promise<void>[];
+        undo?: LocalUndoRedoVisualContext;
+    }): void => {
+        if (
+            refresh.origin === 'remote' &&
+            isCatchUpOnlyCommittedPacket(refresh.entries)
+        ) {
+            enqueueCatchUpRefresh(refresh.entries, refresh.workerForwards);
+            return;
+        }
+        const localCompileContext =
+            refresh.origin === 'local'
+                ? resolveLocalCommittedCompileContext(refresh.entries)
+                : undefined;
+        enqueueCommittedChangeRefresh(() =>
+            handleCommittedChangeRefresh(refresh.entries, refresh.origin, {
+                awaitWorkerSync: () =>
+                    awaitWorkerReadyForRefresh(refresh.workerForwards),
+                ...(localCompileContext ? { localCompileContext } : {}),
+                ...(refresh.undo ? { localUndoRedoContext: refresh.undo } : {})
+            })
+        ).catch(logRefreshFailure);
+    };
 
     // Route committed local and remote Yjs packets through one serialized
     // post-commit reaction funnel. Local edits enter immediately after the
@@ -3546,7 +3594,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         if (!skipped) {
             markAutoQaGlyphsFromCommittedEntries(entries);
         }
+        // Consume and reset so a subsequent localOnly or rename-partial commit
+        // never inherits a stale (or previously rejected) worker forward.
         const workerForward = latestWorkerForward;
+        latestWorkerForward = Promise.resolve();
         const localUndoRedoContext =
             !skipped &&
             context.origin === 'local' &&
@@ -3565,27 +3616,21 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             { skipped }
         );
         if (!refresh) {
+            // All shards of a uiBatch emit synchronously in one loop. If a
+            // later shard throws mid-commit, flush already-emitted actionable
+            // shards on the microtask so the UI refreshes and the map never leaks.
+            const batchId = context.uiBatch?.id;
+            if (batchId) {
+                queueMicrotask(() => {
+                    const partial = flushCommittedUiBatch(batchId);
+                    if (partial) {
+                        dispatchCommittedUiRefresh(partial);
+                    }
+                });
+            }
             return;
         }
-        if (
-            refresh.origin === 'remote' &&
-            isCatchUpOnlyCommittedPacket(refresh.entries)
-        ) {
-            enqueueCatchUpRefresh(refresh.entries, refresh.workerForwards);
-            return;
-        }
-        const localCompileContext =
-            refresh.origin === 'local'
-                ? resolveLocalCommittedCompileContext(refresh.entries)
-                : undefined;
-        enqueueCommittedChangeRefresh(() =>
-            handleCommittedChangeRefresh(refresh.entries, refresh.origin, {
-                awaitWorkerSync: () =>
-                    awaitWorkerReadyForRefresh(refresh.workerForwards),
-                ...(localCompileContext ? { localCompileContext } : {}),
-                ...(refresh.undo ? { localUndoRedoContext: refresh.undo } : {})
-            })
-        ).catch(logRefreshFailure);
+        dispatchCommittedUiRefresh(refresh);
     });
 
     // Main names a fresh channel for this document; a linked window joins
@@ -3696,6 +3741,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             // so a multi-document rename commit reseeds it from the bridge once
             // all of the commit's packets exist.
             if (options?.renameBatch === 'partial') {
+                latestWorkerForward = Promise.resolve();
                 return;
             }
             if (options?.renameBatch === 'last') {

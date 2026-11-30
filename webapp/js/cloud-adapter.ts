@@ -16,8 +16,10 @@
  */
 
 import { recordCollabTrace } from './collab-trace';
-import { isLayoutDocumentId } from './filesystem-plugins/cloud-room-layout';
-import { ROOM_LAYOUT_VERSION } from './filesystem-plugins/cloud-room-layout';
+import {
+    isLayoutDocumentId,
+    ROOM_LAYOUT_VERSION
+} from './filesystem-plugins/cloud-room-layout';
 import {
     EnvelopeTooLargeError,
     fitEnvelopeForWire
@@ -59,13 +61,6 @@ import {
     sendableOutboxPrefix,
     walRecordsReadyToRestore
 } from './cloud-adapter-outbox';
-import {
-    assertEncodableDocumentState,
-    CloudProtocolError,
-    CloudRefusalError,
-    rememberLoadedDocumentLogCursor,
-    TERMINAL_REFUSAL_CODES
-} from './cloud-adapter-support';
 import { pushCollabIntegrityEvent } from './cloud-collab-integrity-debug';
 import {
     documentIsLoaded,
@@ -155,8 +150,13 @@ import {
     CLOUD_COLLAB_SERVICE_UPDATING_MESSAGE,
     DEFAULT_WEBSITE_BASE_URL,
     INITIAL_SYNC_TIMEOUT_MS,
+    TERMINAL_REFUSAL_CODES,
     TRANSFER_ACTIVITY_HOLD_MS,
+    CloudProtocolError,
+    CloudRefusalError,
     ackIsDurable,
+    assertContiguousTailFrames,
+    assertEncodableDocumentState,
     base64ToU8,
     cloudReconnectDelayMs,
     CLOUD_RECONNECT_IDLE_AFTER_ATTEMPTS,
@@ -170,6 +170,7 @@ import {
     parseRequiredJsonResponse,
     refreshEditorAfterGlyphDocumentCatchUp,
     relayGlyphStateToLinkedWindows,
+    rememberLoadedDocumentLogCursor,
     roomTokenExpiresAt,
     runCloudVisibleReconnectRebaseline,
     sha256Hex,
@@ -185,7 +186,6 @@ import {
     type CloudShardIoOptions,
     type CloudTransferActivity
 } from './cloud-adapter-support';
-import { assertContiguousTailFrames } from './cloud-adapter-support';
 
 const console = new Logger('CloudAdapter');
 

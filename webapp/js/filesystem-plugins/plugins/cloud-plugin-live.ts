@@ -25,6 +25,12 @@ export const cloudPluginLiveMethods = {
         }
 
         const { token, roomUrl } = await this._fetchRoomToken(assetId);
+        if (
+            this._activeAssetId !== assetId ||
+            window.patchSyncEngine !== bridge
+        ) {
+            return;
+        }
         console.log(`Connecting to room: ${assetId}`);
         await this._attachLiveSession({
             assetId,
