@@ -337,4 +337,46 @@ describe('Mega-Round 8 sync & Y.Doc hardening fixes', () => {
         expect(surviving).toBeDefined();
         expect(surviving.id).toBe('g-new');
     });
+
+    test('seed 10002: undoing a background drawing add is allowed after a collaborator adds a free drawing on the same glyph, while undoing a free drawing add is still refused', () => {
+        const engine = new PatchSyncEngine('O2');
+        engine.initFromJson(makeFontJson());
+
+        // 1. O2 adds a background drawing to glyph A (does not interpolate).
+        const bgDrawing = makeDrawing({
+            id: 'bg-1',
+            is_background: true,
+            master: { type: 'AssociatedWithMaster', master: 'M1' }
+        });
+        engine.recordAdd(['glyphs', 'A', 'layers', 'bg-1'], bgDrawing);
+
+        // 2. A collaborator later adds an interpolating free drawing on glyph A.
+        engine._noteCollaboratorTouches(['glyphs.A:layers.free-collab:']);
+
+        // Undoing O2's untouched background drawing must succeed.
+        const undoBg = engine.undo('A', 'bg-1');
+        expect(undoBg).not.toBeNull();
+        expect(
+            engine.getYValue(['glyphs', 'A']).get('layers').get('bg-1')
+        ).toBeUndefined();
+
+        // 3. O2 adds an interpolating free drawing to glyph A.
+        const freeDrawing = makeDrawing({
+            id: 'free-own',
+            is_background: false,
+            master: { type: 'FreeFloating' },
+            location: { wght: 500 }
+        });
+        engine.recordAdd(['glyphs', 'A', 'layers', 'free-own'], freeDrawing);
+
+        // 4. A collaborator later touches another drawing on glyph A.
+        engine._noteCollaboratorTouches(['glyphs.A:layers.L1:width']);
+
+        // Undoing O2's interpolating free drawing must still be refused.
+        const undoFree = engine.undo('A', 'free-own');
+        expect(undoFree).toBeNull();
+        expect(
+            engine.getYValue(['glyphs', 'A']).get('layers').get('free-own')
+        ).toBeDefined();
+    });
 });

@@ -1065,6 +1065,15 @@ function structureSignaturesDiffer(
  * warns), so undoing an anchor add or remove stays allowed. A glyph-level
  * entry counts as such a change.
  */
+function isBackgroundDrawingEntry(entry: ChangeLogEntry): boolean {
+    const oldValue = historyReplayValue(entry, 'undo');
+    const newValue = historyReplayValue(entry, 'redo');
+    return (
+        (isPlainRecord(newValue) && newValue.is_background === true) ||
+        (isPlainRecord(oldValue) && oldValue.is_background === true)
+    );
+}
+
 function historyEntryChangesInterpolationStructure(
     entry: ChangeLogEntry
 ): boolean {
@@ -1082,6 +1091,9 @@ function historyEntryChangesInterpolationStructure(
     const oldValue = historyReplayValue(entry, 'undo');
     const newValue = historyReplayValue(entry, 'redo');
     if (segments.length === 4) {
+        if (isBackgroundDrawingEntry(entry)) {
+            return false;
+        }
         if (addsOrRemoves || !isPlainRecord(oldValue)) {
             return true;
         }
@@ -16499,12 +16511,16 @@ export class PatchSyncEngine {
         ) {
             return true;
         }
-        // Symmetric guard: if this item added or removed a drawing of a glyph
-        // (e.g. a free or variation drawing) and a collaborator later edited
-        // drawings of that same glyph, replaying the drawing-set change would
-        // resurrect a stale pre-edit topology and break interpolation.
+        // Symmetric guard: if this item added or removed an interpolating
+        // drawing of a glyph (e.g. a free or variation drawing) and a
+        // collaborator later edited drawings of that same glyph, replaying the
+        // drawing-set change would resurrect a stale pre-edit topology and
+        // break interpolation. Background drawings do not interpolate, so they
+        // are excluded here (direct edits to the same background drawing or
+        // `background_layer_id` are already guarded by `historyPathsOverlap`).
         const drawingSetChangedGlyphs = new Set(
             item.entries
+                .filter((entry) => !isBackgroundDrawingEntry(entry))
                 .map((entry) => drawingSetChangeGlyphName(String(entry.path)))
                 .filter((name): name is string => Boolean(name))
         );
