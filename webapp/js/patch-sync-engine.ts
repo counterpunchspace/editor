@@ -14504,9 +14504,10 @@ export class PatchSyncEngine {
                 token.revision
             ])
         );
+        let renewedGlyphOrder = false;
         this._pushApplyKind(ApplyKind.ManualEmit);
         try {
-            for (const documentId of docsTouched) {
+            for (const documentId of [...docsTouched]) {
                 const doc = this._requireDocForId(documentId);
                 const opsForDoc = routedOperations.filter((operation) => {
                     const applyPath = this._toYDocPath(
@@ -14524,7 +14525,9 @@ export class PatchSyncEngine {
                     documentId,
                     () => {
                         for (const operation of geometryOps) {
-                            this._applyBufferedOperation(operation);
+                            if (this._applyBufferedOperation(operation)) {
+                                renewedGlyphOrder = true;
+                            }
                         }
                         if (stampRevision && glyphIdForDoc) {
                             const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
@@ -14547,6 +14550,9 @@ export class PatchSyncEngine {
             }
         } finally {
             this._popApplyKind();
+        }
+        if (renewedGlyphOrder) {
+            docsTouched.add(FONT_CORE_DOCUMENT_ID);
         }
 
         // Append to history only after every document transaction succeeded so
@@ -14622,6 +14628,37 @@ export class PatchSyncEngine {
                                 );
                             }
                         );
+                        const fallbackEntries =
+                            documentId === FONT_CORE_DOCUMENT_ID &&
+                            renewedGlyphOrder
+                                ? [
+                                      createLogEntry({
+                                          timestamp: Date.now(),
+                                          windowId: this.windowId,
+                                          windowRoleLabel:
+                                              this._getWindowRoleLabel(),
+                                          historyItemId:
+                                              this._createHistoryItemId(),
+                                          historyAction: 'change',
+                                          transactionLabel:
+                                              label ?? 'Document update',
+                                          transactionId: null,
+                                          op: 'set',
+                                          path: 'glyphOrder',
+                                          oldValue: undefined,
+                                          newValue: undefined,
+                                          replayOldValue: undefined,
+                                          replayNewValue: undefined,
+                                          compileChangeSource: null,
+                                          compileEditType: null
+                                      })
+                                  ]
+                                : [
+                                      this._wholeDocumentEntry(
+                                          documentId,
+                                          label ?? 'Document update'
+                                      )
+                                  ];
                         uiPackets.push({
                             update,
                             // A document that changed with no entries of
@@ -14630,12 +14667,7 @@ export class PatchSyncEngine {
                             // document's paths.
                             entries: docEntries.length
                                 ? docEntries
-                                : [
-                                      this._wholeDocumentEntry(
-                                          documentId,
-                                          label ?? 'Document update'
-                                      )
-                                  ],
+                                : fallbackEntries,
                             documentId,
                             options: { skipCollaborationLog: true }
                         });
@@ -15028,14 +15060,14 @@ export class PatchSyncEngine {
 
     private _applyBufferedOperation(
         operation: TransactionBufferedOperation
-    ): void {
+    ): boolean {
         if (operation.applyMode === 'font-snapshot') {
             this._applyFontSnapshot(
                 operation.applyNewValue === undefined
                     ? operation.newValue
                     : operation.applyNewValue
             );
-            return;
+            return false;
         }
 
         const applyPath = this._toYDocPath(
@@ -15048,7 +15080,7 @@ export class PatchSyncEngine {
 
         if (operation.op === 'remove') {
             this._deleteRoutedYPath(applyPath);
-            return;
+            return false;
         }
 
         if (
@@ -15057,9 +15089,9 @@ export class PatchSyncEngine {
         ) {
             this._applyGlyphSnapshot(String(applyPath[1]), applyValue);
             if (operation.op === 'add') {
-                this._renewGlyphOrderEntry(String(applyPath[1]));
+                return this._renewGlyphOrderEntry(String(applyPath[1]));
             }
-            return;
+            return false;
         }
 
         if (
@@ -15073,7 +15105,7 @@ export class PatchSyncEngine {
                 String(applyPath[3]),
                 applyValue
             );
-            return;
+            return false;
         }
 
         this._setRoutedYPath(
@@ -15081,6 +15113,7 @@ export class PatchSyncEngine {
             applyValue,
             operation.op === 'add' ? { insert: true } : undefined
         );
+        return false;
     }
 
     private _deriveBufferedScope(operations: TransactionBufferedOperation[]): {
@@ -17067,22 +17100,22 @@ export class PatchSyncEngine {
      * and queued no glyphOrder change; then the name goes back in at the
      * glyph's place in the model.
      */
-    private _renewGlyphOrderEntry(glyphName: string): void {
+    private _renewGlyphOrderEntry(glyphName: string): boolean {
         const glyphOrder = this.fontMap.get('glyphOrder');
         if (!(glyphOrder instanceof Y.Array)) {
-            return;
+            return false;
         }
         const names = glyphOrder.toArray().map(String);
         const index = names.indexOf(glyphName);
         if (index >= 0) {
             glyphOrder.delete(index, 1);
             glyphOrder.insert(index, [glyphName]);
-            return;
+            return true;
         }
         const modelOrder = this._glyphNamesFromFontJson();
         const modelIndex = modelOrder.indexOf(glyphName);
         if (modelIndex < 0) {
-            return;
+            return false;
         }
         let insertAt = names.length;
         for (let before = modelIndex - 1; before >= 0; before -= 1) {
@@ -17093,6 +17126,7 @@ export class PatchSyncEngine {
             }
         }
         glyphOrder.insert(insertAt, [glyphName]);
+        return true;
     }
 
     private _readYGlyphOrderNames(): string[] {

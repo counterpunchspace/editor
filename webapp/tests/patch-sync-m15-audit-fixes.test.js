@@ -304,4 +304,146 @@ describe('Mega-Round 15 sync & model audit fixes', () => {
             preview.destroy();
         });
     });
+
+    describe('#1067 _renewGlyphOrderEntry emits scoped glyphOrder packet without stranding font-core', () => {
+        test('re-adding a glyph whose name is still in font-core glyphOrder drains font-core with path glyphOrder and applies cleanly on peers', () => {
+            const o2 = new PatchSyncEngine('win-m15-o2');
+            const peer = new PatchSyncEngine('win-m15-peer');
+
+            const baseFont = makeMinimalFont({
+                glyphs: [
+                    ...makeMinimalFont().glyphs,
+                    {
+                        name: 'fuzz.renamed',
+                        id: 'glyph-old-renamed',
+                        category: 'Base',
+                        codepoints: [],
+                        layers: [
+                            {
+                                id: 'layer-1',
+                                width: 500,
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'master-regular'
+                                },
+                                shapes: []
+                            }
+                        ]
+                    }
+                ]
+            });
+
+            o2.initFromJson(JSON.parse(JSON.stringify(baseFont)));
+            // Sync peer from o2's exact Yjs state so both share the same CRDT history
+            peer.initFromJson(JSON.parse(JSON.stringify(baseFont)));
+            peer.yDoc = new Y.Doc({ gc: true });
+            peer.fontMap = peer.yDoc.getMap('font');
+            Y.applyUpdate(peer.yDoc, Y.encodeStateAsUpdate(o2.yDoc));
+
+            // Simulate remote delete on peer removing fuzz.renamed from glyphOrder
+            // BEFORE o2 receives that font-core update.
+            let remoteDeleteCoreUpdate = null;
+            peer.yDoc.on('update', (update) => {
+                remoteDeleteCoreUpdate = update;
+            });
+            peer.yDoc.transact(() => {
+                const order = peer.fontMap.get('glyphOrder');
+                const idx = order.toArray().indexOf('fuzz.renamed');
+                if (idx >= 0) {
+                    order.delete(idx, 1);
+                }
+            }, 'peer-delete');
+            expect(remoteDeleteCoreUpdate).toBeTruthy();
+
+            // On O2, glyph:glyph-old-renamed was already removed from _fontJson
+            // (e.g. via catch-up), while font-core glyphOrder still lists fuzz.renamed.
+            const o2Font = o2._fontJson;
+            o2Font.glyphs = o2Font.glyphs.filter(
+                (g) => g.name !== 'fuzz.renamed'
+            );
+
+            const emitted = [];
+            o2.onLocalUpdate((update, _msg, entries, documentId) => {
+                emitted.push({ update, entries, documentId });
+            });
+
+            // O2 adds fuzz.renamed again via glyph-snapshot op='add'
+            const newGlyph = {
+                name: 'fuzz.renamed',
+                id: 'glyph-new-renamed',
+                category: 'Base',
+                codepoints: [],
+                layers: [
+                    {
+                        id: 'layer-1',
+                        width: 600,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: 'master-regular'
+                        },
+                        shapes: []
+                    }
+                ]
+            };
+            o2Font.glyphs.push(newGlyph);
+
+            o2.beginTransaction('Add glyph fuzz.renamed', null, {
+                compileChangeSource: 'font-overview',
+                compileEditType: null
+            });
+            o2.recordAdd(['glyphs', 'fuzz.renamed'], newGlyph);
+            o2.endTransaction();
+
+            // 1. font-core must NOT be left stranded in O2's outbox
+            expect(o2.hasUnsentLocalUpdates('font-core')).toBe(false);
+
+            // 2. O2 must have emitted a font-core packet with scoped path 'glyphOrder' (never 'font')
+            const corePackets = emitted.filter(
+                (p) => p.documentId === 'font-core'
+            );
+            expect(corePackets.length).toBe(1);
+            expect(corePackets[0].entries.map((e) => e.path)).toEqual([
+                'glyphOrder'
+            ]);
+
+            // 3. Peer applies O2's font-core packet cleanly (no "scoped change metadata" rejection)
+            //    and retains fuzz.renamed in glyphOrder despite the concurrent older delete!
+            expect(() =>
+                peer.applyRemoteUpdate(
+                    corePackets[0].update,
+                    corePackets[0].entries,
+                    undefined,
+                    'font-core'
+                )
+            ).not.toThrow();
+            expect(peer.fontMap.get('glyphOrder').toArray()).toContain(
+                'fuzz.renamed'
+            );
+
+            // 4. O2 applies peer's older delete cleanly without emitting any poison 'font' packet
+            emitted.length = 0;
+            expect(() =>
+                o2.applyRemoteUpdate(
+                    remoteDeleteCoreUpdate,
+                    [
+                        {
+                            op: 'set',
+                            path: 'glyphOrder',
+                            timestamp: Date.now(),
+                            windowId: 'win-m15-peer'
+                        }
+                    ],
+                    undefined,
+                    'font-core'
+                )
+            ).not.toThrow();
+            expect(emitted).toEqual([]);
+            expect(o2.fontMap.get('glyphOrder').toArray()).toContain(
+                'fuzz.renamed'
+            );
+
+            o2.destroy();
+            peer.destroy();
+        });
+    });
 });
