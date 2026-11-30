@@ -586,7 +586,11 @@ export const cloudPluginOpenMethods = {
                         'fontModelReady',
                         onFontModelReady
                     );
-                    if (!modelReadySeen && this._activeAssetId === assetId) {
+                    if (
+                        !modelReadySeen &&
+                        this._activeAssetId === assetId &&
+                        !isSuperseded()
+                    ) {
                         clearPendingBootstrapGlobals();
                         this._disconnectCurrent();
                     }
@@ -655,7 +659,7 @@ export const cloudPluginOpenMethods = {
                             Date.now() + OPEN_TOKEN_REUSE_MIN_TTL_MS
                                 ? { token, roomUrl }
                                 : await this._fetchRoomToken(assetId);
-                        if (this._activeAssetId !== assetId) {
+                        if (this._activeAssetId !== assetId || isSuperseded()) {
                             clearPendingBootstrapGlobals();
                             resolve();
                             return;
@@ -672,7 +676,10 @@ export const cloudPluginOpenMethods = {
                         this.syncCatalogGlyphCount();
                         resolve();
                     } catch (error) {
-                        if (this._activeAssetId === assetId) {
+                        if (
+                            this._activeAssetId === assetId &&
+                            !isSuperseded()
+                        ) {
                             clearPendingBootstrapGlobals();
                             this._disconnectCurrent();
                         }

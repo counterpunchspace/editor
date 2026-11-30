@@ -361,18 +361,21 @@ export function splitShapesForYDoc(shapes: unknown[]): {
     return { topology, positions, shapeData };
 }
 
-export function reconstructShapesFromGeometry(
+function reconstructShapesFromGeometryWithLookup(
     topology: GeometryTopology,
-    positions: Record<string, unknown>,
-    shapeData: Record<string, unknown>
+    getPosition: (nodeId: string) => unknown,
+    getShapeData: (shapeId: string) => unknown,
+    skipValidate = false
 ): Unsafe[] {
-    assertValidTopology(topology);
+    if (!skipValidate) {
+        assertValidTopology(topology);
+    }
     const shapes: Unsafe[] = [];
     for (const entry of topology.shapes) {
         // Every writer stores each shape's data, a path's too (an empty
         // map when it has nothing besides its nodes). A missing entry was
         // lost and is never read as empty.
-        const storedData = shapeData[entry.id];
+        const storedData = getShapeData(entry.id);
         if (!isPlainObject(storedData)) {
             throw new DrawingGeometryIntegrityError(
                 storedData === undefined
@@ -386,7 +389,7 @@ export function reconstructShapesFromGeometry(
             // smooth flag for every node, or without a closed flag: these
             // are read as stored, never filled in.
             const nodes = entry.n.map((nodeId, index) => {
-                const packed = positions[nodeId];
+                const packed = getPosition(nodeId);
                 if (packed === undefined) {
                     throw new TypeError(`Missing position for node ${nodeId}.`);
                 }
@@ -418,6 +421,64 @@ export function reconstructShapesFromGeometry(
         }
     }
     return shapes;
+}
+
+export function reconstructShapesFromGeometry(
+    topology: GeometryTopology,
+    positions: Record<string, unknown>,
+    shapeData: Record<string, unknown>
+): Unsafe[] {
+    return reconstructShapesFromGeometryWithLookup(
+        topology,
+        (nodeId) => positions[nodeId],
+        (shapeId) => shapeData[shapeId]
+    );
+}
+
+function isDeepEqualJson(a: unknown, b: unknown): boolean {
+    if (a === b) {
+        return true;
+    }
+    if (a === null || b === null || typeof a !== typeof b) {
+        return false;
+    }
+    if (typeof a !== 'object') {
+        return false;
+    }
+    if (Array.isArray(a)) {
+        if (!Array.isArray(b) || a.length !== b.length) {
+            return false;
+        }
+        for (let i = 0; i < a.length; i += 1) {
+            if (!isDeepEqualJson(a[i], b[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (Array.isArray(b)) {
+        return false;
+    }
+    const aRec = a as Record<string, unknown>;
+    const bRec = b as Record<string, unknown>;
+    let aDefinedCount = 0;
+    for (const key of Object.keys(aRec)) {
+        const aVal = aRec[key];
+        if (aVal === undefined) {
+            continue;
+        }
+        aDefinedCount += 1;
+        if (!isDeepEqualJson(aVal, bRec[key])) {
+            return false;
+        }
+    }
+    let bDefinedCount = 0;
+    for (const key of Object.keys(bRec)) {
+        if (bRec[key] !== undefined) {
+            bDefinedCount += 1;
+        }
+    }
+    return aDefinedCount === bDefinedCount;
 }
 
 function yValueToJson(value: unknown): unknown {
@@ -564,7 +625,17 @@ function writeDrawingGeometryInTransaction(
     );
     for (const [key, value] of Object.entries(shapeData)) {
         const current = yMapGet(shapeDataMap, key);
-        if (JSON.stringify(yValueToJson(current)) === JSON.stringify(value)) {
+        if (
+            isYMap(current) &&
+            current.size === 0 &&
+            Object.keys(value).length === 0
+        ) {
+            continue;
+        }
+        if (
+            current !== undefined &&
+            isDeepEqualJson(yValueToJson(current), value)
+        ) {
             continue;
         }
         shapeDataMap.set(key, toYType(value));
@@ -633,15 +704,15 @@ export function readDrawingGeometry(
         drawingMap,
         DRAWING_SHAPE_DATA_KEY
     );
-    const positions: Record<string, unknown> = {};
-    yMapForEach(positionsMap, (value, key) => {
-        positions[key] = value;
-    });
-    const shapeData: Record<string, unknown> = {};
-    yMapForEach(shapeDataMap, (value, key) => {
-        shapeData[key] = yValueToJson(value);
-    });
-    return reconstructShapesFromGeometry(topology, positions, shapeData);
+    return reconstructShapesFromGeometryWithLookup(
+        topology,
+        (nodeId) => yMapGet(positionsMap, nodeId),
+        (shapeId) => {
+            const raw = yMapGet(shapeDataMap, shapeId);
+            return raw === undefined ? undefined : yValueToJson(raw);
+        },
+        true
+    );
 }
 
 export function writeNodePosition(

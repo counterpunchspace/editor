@@ -1326,11 +1326,16 @@ export class FontCompilation {
             const activeWorker = this.worker;
             const ready = await new Promise<boolean>((resolve, reject) => {
                 let checkReady: ((e: MessageEvent) => void) | null = null;
+                let checkError: ((e: ErrorEvent) => void) | null = null;
                 const cleanup = () => {
                     clearTimeout(timeout);
                     if (checkReady) {
                         activeWorker.removeEventListener('message', checkReady);
                         checkReady = null;
+                    }
+                    if (checkError) {
+                        activeWorker.removeEventListener('error', checkError);
+                        checkError = null;
                     }
                 };
                 const timeout = setTimeout(() => {
@@ -1367,7 +1372,17 @@ export class FontCompilation {
                     }
                 };
 
+                checkError = (e: ErrorEvent) => {
+                    cleanup();
+                    reject(
+                        new Error(
+                            `Worker initialization failed: ${e.message || 'unknown error'}`
+                        )
+                    );
+                };
+
                 activeWorker.addEventListener('message', checkReady);
+                activeWorker.addEventListener('error', checkError);
 
                 console.log(
                     '[FontCompilation]',

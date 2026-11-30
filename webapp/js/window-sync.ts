@@ -1601,49 +1601,65 @@ export class WindowSync {
                         lastError = err;
                         names = [];
                     }
-                    const snapshot = this._bridge.getFontJsonSnapshot?.();
-                    const catalog = snapshot
-                        ? catalogFromCoreJson(snapshot)?.glyphCatalog
-                        : undefined;
-                    const glyphs = snapshot ? listGlyphRecords(snapshot) : [];
-                    const hasFontInventory = Boolean(
-                        Array.isArray(snapshot?.glyphOrder) ||
-                        Array.isArray(snapshot?.glyphs) ||
-                        (snapshot?.glyphs &&
-                            typeof snapshot.glyphs === 'object') ||
-                        catalog
-                    );
                     let existingNames: Set<string> | null = null;
+                    let inventoryChecked = false;
+                    let hasFontInventory = false;
                     const glyphExistsInFont = (name: string): boolean => {
+                        if (!inventoryChecked) {
+                            inventoryChecked = true;
+                            const snapshot =
+                                this._bridge.getFontJsonSnapshot?.();
+                            const catalog = snapshot
+                                ? catalogFromCoreJson(snapshot)?.glyphCatalog
+                                : undefined;
+                            hasFontInventory = Boolean(
+                                Array.isArray(snapshot?.glyphOrder) ||
+                                Array.isArray(snapshot?.glyphs) ||
+                                (snapshot?.glyphs &&
+                                    typeof snapshot.glyphs === 'object') ||
+                                catalog
+                            );
+                            if (hasFontInventory) {
+                                existingNames = new Set<string>();
+                                if (Array.isArray(snapshot?.glyphOrder)) {
+                                    for (const entry of snapshot.glyphOrder) {
+                                        if (
+                                            typeof entry === 'string' &&
+                                            entry
+                                        ) {
+                                            existingNames.add(entry);
+                                        }
+                                    }
+                                }
+                                const glyphs = snapshot
+                                    ? listGlyphRecords(snapshot)
+                                    : [];
+                                for (const glyph of glyphs) {
+                                    if (
+                                        typeof glyph.name === 'string' &&
+                                        glyph.name
+                                    ) {
+                                        existingNames.add(glyph.name);
+                                    }
+                                }
+                                if (catalog) {
+                                    for (const entry of Object.values(
+                                        catalog
+                                    )) {
+                                        if (
+                                            entry.name &&
+                                            entry.deleted !== true
+                                        ) {
+                                            existingNames.add(entry.name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (!hasFontInventory) {
                             return true;
                         }
-                        if (!existingNames) {
-                            existingNames = new Set<string>();
-                            if (Array.isArray(snapshot?.glyphOrder)) {
-                                for (const entry of snapshot.glyphOrder) {
-                                    if (typeof entry === 'string' && entry) {
-                                        existingNames.add(entry);
-                                    }
-                                }
-                            }
-                            for (const glyph of glyphs) {
-                                if (
-                                    typeof glyph.name === 'string' &&
-                                    glyph.name
-                                ) {
-                                    existingNames.add(glyph.name);
-                                }
-                            }
-                            if (catalog) {
-                                for (const entry of Object.values(catalog)) {
-                                    if (entry.name && entry.deleted !== true) {
-                                        existingNames.add(entry.name);
-                                    }
-                                }
-                            }
-                        }
-                        return existingNames.has(name);
+                        return existingNames!.has(name);
                     };
                     const hydratedNameSet = new Set(names);
                     const unresolved = requested.filter((name) => {

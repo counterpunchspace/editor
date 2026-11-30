@@ -227,12 +227,15 @@ describe('fontc-worker layout closure retry predicates', () => {
             expect(wasmMock.apply_preview_layer_overlay).toHaveBeenCalledTimes(
                 1
             );
+            // `clear_preview_layer_overlay` clears both PREVIEW_OVERLAY and
+            // PREVIEW_KERNING_OVERLAY in Rust; `clear_preview_kerning_overlay`
+            // is skipped when no kerning overlay was staged.
             expect(wasmMock.clear_preview_layer_overlay).toHaveBeenCalledTimes(
                 1
             );
             expect(
                 wasmMock.clear_preview_kerning_overlay
-            ).toHaveBeenCalledTimes(1);
+            ).not.toHaveBeenCalled();
             expect(posted).toEqual(
                 expect.arrayContaining([
                     expect.objectContaining({

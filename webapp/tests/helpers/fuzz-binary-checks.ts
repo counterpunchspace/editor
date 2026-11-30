@@ -171,6 +171,8 @@ export type CollectBinaryFactsOptions = {
      * `waitForEditingCompile`) before reading `composites` and `editingFont`.
      */
     awaitCompileReady?: boolean;
+    /** Only compute and return `tiles` (`staleNames` + `outlinesHash`). */
+    onlyTiles?: boolean;
     /**
      * When provided, also compute the initial overview tile digest
      * (`staleNames` + `outlinesHash`) in the same Playwright evaluate.
@@ -178,6 +180,8 @@ export type CollectBinaryFactsOptions = {
     readTiles?: {
         glyphNames: string[];
         fixedLocation: Record<string, number>;
+        skipFixedOutlines?: boolean;
+        onlyFixedOutlines?: boolean;
     };
 };
 
@@ -203,6 +207,7 @@ export async function collectBinaryFacts(
             skipSeedHash,
             onlySeedHash,
             onlyComposites,
+            onlyTiles,
             skipReadIfNotCompileReady,
             awaitCompileReady,
             readTiles
@@ -334,7 +339,12 @@ export async function collectBinaryFacts(
                 if (!readTiles) {
                     return undefined;
                 }
-                const { glyphNames: names, fixedLocation } = readTiles;
+                const {
+                    glyphNames: names,
+                    fixedLocation,
+                    skipFixedOutlines,
+                    onlyFixedOutlines
+                } = readTiles;
                 const overview = w.glyphOverviewInstance;
                 const outlinesAt = async (at: Record<string, number>) => {
                     const response = await w.fontCompilation.sendMessage({
@@ -423,6 +433,25 @@ export async function collectBinaryFacts(
                                       : v
                           )
                         : null;
+                if (onlyFixedOutlines) {
+                    const atFixed = await outlinesAt(fixedLocation);
+                    const atFixedByName = new Map(
+                        atFixed.map(
+                            (outline) => [outline.name, outline] as const
+                        )
+                    );
+                    const canonical = JSON.stringify(
+                        names.map((name) => ({
+                            name,
+                            outline: drawable(atFixedByName.get(name))
+                        }))
+                    );
+                    const encoded = new TextEncoder().encode(canonical);
+                    return {
+                        staleNames: [],
+                        outlinesHash: await hashBytes(encoded)
+                    };
+                }
                 const tileLocation = overview?.currentLocation ?? {};
                 const tilesList = Array.from(
                     overview?.tiles?.values?.() ?? []
@@ -442,7 +471,7 @@ export async function collectBinaryFacts(
                     tilesList.map((entry) => [entry.glyphName, entry])
                 );
                 const needsLegacyTileOutlines =
-                    sameLocation ||
+                    (sameLocation && !skipFixedOutlines) ||
                     names.some((name) => {
                         const cached = tileByName.get(name)?.cachedData;
                         return !!cached && !cached.__compiledTileGlyph;
@@ -451,14 +480,21 @@ export async function collectBinaryFacts(
                     (name) =>
                         !!tileByName.get(name)?.cachedData?.__compiledTileGlyph
                 );
-                const [atTileOrNull, atTileBinaryDigests] = await Promise.all([
-                    needsLegacyTileOutlines
-                        ? outlinesAt(tileLocation)
-                        : Promise.resolve(null),
-                    needsBinaryTileDigests
-                        ? binaryDigestsAt(tileLocation)
-                        : Promise.resolve(new Map<string, string>())
-                ]);
+                const pipelineFixedOutlines =
+                    !skipFixedOutlines &&
+                    !(sameLocation && needsLegacyTileOutlines);
+                const [atTileOrNull, atTileBinaryDigests, atFixedOrNull] =
+                    await Promise.all([
+                        needsLegacyTileOutlines
+                            ? outlinesAt(tileLocation)
+                            : Promise.resolve(null),
+                        needsBinaryTileDigests
+                            ? binaryDigestsAt(tileLocation)
+                            : Promise.resolve(new Map<string, string>()),
+                        pipelineFixedOutlines
+                            ? outlinesAt(fixedLocation)
+                            : Promise.resolve(null)
+                    ]);
                 const atTile = atTileOrNull ?? [];
                 const atTileByName = new Map(
                     atTile.map((outline) => [outline.name, outline] as const)
@@ -481,13 +517,14 @@ export async function collectBinaryFacts(
                         staleNames.push(name);
                     }
                 }
-                if (staleNames.length > 0) {
+                if (staleNames.length > 0 || skipFixedOutlines) {
                     return { staleNames, outlinesHash: null };
                 }
                 const atFixed =
-                    sameLocation && atTileOrNull
+                    atFixedOrNull ??
+                    (sameLocation && atTileOrNull
                         ? atTileOrNull
-                        : await outlinesAt(fixedLocation);
+                        : await outlinesAt(fixedLocation));
                 const atFixedByName = new Map(
                     atFixed.map((outline) => [outline.name, outline] as const)
                 );
@@ -611,6 +648,13 @@ export async function collectBinaryFacts(
                     tables: {}
                 }
             };
+            if (onlyTiles) {
+                const tiles = await readOverviewTiles();
+                return {
+                    ...empty,
+                    ...(tiles ? { tiles } : {})
+                };
+            }
             if (onlySeedHash) {
                 const documents =
                     w.fontManager?.buildWorkerSeedDocumentSet?.() ?? null;
@@ -1155,6 +1199,9 @@ export async function collectBinaryFacts(
             const face = hb.createFace(blob, 0);
             const fonts: any[] = [];
             const fontCache = new Map<string, any>();
+            const sharedBuffer = hb.createBuffer();
+            const canReuseSharedBuffer =
+                typeof sharedBuffer?.clearContents === 'function';
             const fontAt = (
                 location: Record<string, number>,
                 precomputedKey?: string
@@ -1227,7 +1274,12 @@ export async function collectBinaryFacts(
                     includeAdvance = false,
                     outlineRow?: Array<[string, number]>
                 ) => {
-                    const buffer = hb.createBuffer();
+                    const buffer = canReuseSharedBuffer
+                        ? sharedBuffer
+                        : hb.createBuffer();
+                    if (canReuseSharedBuffer) {
+                        buffer.clearContents();
+                    }
                     buffer.addText(text);
                     buffer.guessSegmentProperties();
                     hb.shape(instance, buffer, features);
@@ -1277,7 +1329,9 @@ export async function collectBinaryFacts(
                                 : 0
                         }));
                     }
-                    buffer.destroy();
+                    if (!canReuseSharedBuffer) {
+                        buffer.destroy();
+                    }
                     return result;
                 };
 
@@ -1518,10 +1572,13 @@ export async function collectBinaryFacts(
                             error: 'not compiled'
                         };
                     } else {
-                        const shapeWithFace = (targetFace: any) => {
-                            const f = hb.createFont(targetFace);
-                            f.setVariations?.(readOutlines.location);
-                            const buf = hb.createBuffer();
+                        const shapeOutlinesWithFont = (f: any) => {
+                            const buf = canReuseSharedBuffer
+                                ? sharedBuffer
+                                : hb.createBuffer();
+                            if (canReuseSharedBuffer) {
+                                buf.clearContents();
+                            }
                             buf.addText(readOutlines.text);
                             buf.guessSegmentProperties();
                             hb.shape(f, buf);
@@ -1529,25 +1586,32 @@ export async function collectBinaryFacts(
                                 path: String(f.glyphToPath(g.g)),
                                 advance: Math.round(Number(g.ax))
                             }));
-                            buf.destroy();
-                            f.destroy();
+                            if (!canReuseSharedBuffer) {
+                                buf.destroy();
+                            }
                             return shaped;
                         };
                         const editingBlob = hb.createBlob(
                             new Uint8Array(editingBytes)
                         );
                         const editingFace = hb.createFace(editingBlob, 0);
+                        const editingFont = hb.createFont(editingFace);
                         let editingOutlines: Array<{
                             path: string;
                             advance: number;
                         }>;
                         try {
-                            editingOutlines = shapeWithFace(editingFace);
+                            editingFont.setVariations?.(readOutlines.location);
+                            editingOutlines =
+                                shapeOutlinesWithFont(editingFont);
                         } finally {
+                            editingFont.destroy();
                             editingFace.destroy();
                             editingBlob.destroy();
                         }
-                        const freshOutlines = shapeWithFace(face);
+                        const freshOutlines = shapeOutlinesWithFont(
+                            fontAt(full(readOutlines.location))
+                        );
                         compiledOutlines = {
                             editing: editingOutlines,
                             fresh: freshOutlines,
@@ -1615,6 +1679,7 @@ export async function collectBinaryFacts(
                     ...(tiles ? { tiles } : {})
                 };
             } finally {
+                sharedBuffer?.destroy?.();
                 for (const instance of fonts) {
                     instance.destroy();
                 }
@@ -1632,6 +1697,7 @@ export async function collectBinaryFacts(
             skipSeedHash: options?.skipSeedHash === true,
             onlySeedHash: options?.onlySeedHash === true,
             onlyComposites: options?.onlyComposites === true,
+            onlyTiles: options?.onlyTiles === true,
             skipReadIfNotCompileReady:
                 options?.skipReadIfNotCompileReady === true,
             awaitCompileReady: options?.awaitCompileReady === true,

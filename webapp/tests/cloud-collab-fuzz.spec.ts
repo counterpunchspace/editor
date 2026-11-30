@@ -3062,13 +3062,88 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                 )
                                 .toEqual([]);
-                            liveGlyphs = await liveGlyphNames(fuzzWindow.page);
-                            unsettledWork = await unsettledCollabWork([
-                                fuzzWindow.page
-                            ]);
+                            const postSettle = await fuzzWindow.page.evaluate(
+                                (wantMainMeta) => {
+                                    const w = window as any;
+                                    const plugin = w.cloudPlugin;
+                                    const preview = w.remoteCascadePreview;
+                                    const session = plugin?._liveSession;
+                                    const bridge = w.patchSyncEngine;
+                                    const liveGlyphs = [
+                                        ...new Set(
+                                            (
+                                                (session?.liveGlyphDocumentIds?.() ??
+                                                    []) as string[]
+                                            )
+                                                .map(
+                                                    (id) =>
+                                                        bridge?._glyphNameById?.get?.(
+                                                            id.replace(
+                                                                /^glyph:/,
+                                                                ''
+                                                            )
+                                                        ) as string | undefined
+                                                )
+                                                .filter(
+                                                    (name): name is string =>
+                                                        Boolean(name)
+                                                )
+                                        )
+                                    ].sort();
+                                    const unsettledWork = [
+                                        ...[
+                                            ...(plugin?._glyphCatchUpInFlight ??
+                                                [])
+                                        ].map((id: string) => `catch-up ${id}`),
+                                        ...[
+                                            ...(plugin?._glyphCatchUpAgain ??
+                                                [])
+                                        ].map(
+                                            (id: string) =>
+                                                `catch-up again ${id}`
+                                        ),
+                                        ...[
+                                            ...(plugin?._glyphCatchUpRetryIds ??
+                                                [])
+                                        ].map(
+                                            (id: string) =>
+                                                `catch-up retry ${id}`
+                                        ),
+                                        ...(preview?.pendingTargets ?? []).map(
+                                            (target: {
+                                                glyphName: string;
+                                                layerId: string;
+                                            }) =>
+                                                `preview ${target.glyphName}/${target.layerId}`
+                                        ),
+                                        ...(preview?.pendingChecks ?? []).map(
+                                            (glyphName: string) =>
+                                                `check ${glyphName}`
+                                        )
+                                    ];
+                                    return {
+                                        liveGlyphs,
+                                        unsettledWork,
+                                        glyphNameEntries: wantMainMeta
+                                            ? ([
+                                                  ...(w.changeBridge
+                                                      ?._glyphNameById ??
+                                                      new Map())
+                                              ] as Array<[string, string]>)
+                                            : null,
+                                        layoutIds: wantMainMeta
+                                            ? ((bridge?.layoutDocumentIds?.() ??
+                                                  []) as string[])
+                                            : null
+                                    };
+                                },
+                                isMain
+                            );
+                            liveGlyphs = postSettle.liveGlyphs;
+                            unsettledWork = postSettle.unsettledWork;
                             if (isMain) {
-                                glyphNameEntries = null;
-                                layoutIds = null;
+                                glyphNameEntries = postSettle.glyphNameEntries;
+                                layoutIds = postSettle.layoutIds;
                             }
                         }
                         return {

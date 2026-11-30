@@ -3,7 +3,7 @@
  * The WebSocket transport + outbox class lives in cloud-adapter.ts.
  */
 
-import { recordCollabTrace } from './collab-trace';
+import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
 import {
@@ -1039,12 +1039,14 @@ export async function catchUpCloudDocument(options: {
     setAfterLogId(
         resident ? glyphLogCursorFor(options.bridge, options.documentId) : 0
     );
-    recordCollabTrace('log-fetch', [], {
-        document: options.documentId,
-        after: afterLogId,
-        resident,
-        caller: new Error().stack?.split('\n').slice(2, 6) ?? []
-    });
+    if (isCollabTraceOn()) {
+        recordCollabTrace('log-fetch', [], {
+            document: options.documentId,
+            after: afterLogId,
+            resident,
+            caller: new Error().stack?.split('\n').slice(2, 6) ?? []
+        });
+    }
     /**
      * True when the document the cursor was read from is gone or replaced.
      * The cursor then restarts from the current instance (0, the folded

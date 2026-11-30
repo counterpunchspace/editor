@@ -255,30 +255,41 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     const previewAllowedIds = previewOnly
         ? new Set([...requiredIds, ...previousWorkingIds])
         : null;
+    let catalogGlyphs: Array<{
+        id: string;
+        name: string;
+        layers: never[];
+    }> | null = null;
     const planFromLiveEdges = () => {
         if (session.isCurrent?.() === false) {
             throw new Error('Sparse hydration session changed');
         }
-        const fontJson = session.assembleFontJson();
-        const loadedGlyphs = listGlyphRecords(fontJson).filter((glyph) =>
-            loadedIds.has(ensureImmutableGlyphId(glyph))
-        );
-        const catalogGlyphs = hydrationCatalog.map((entry) => ({
-            id: entry.glyphId,
-            name: entry.name,
-            layers: []
-        }));
-        const bodyEdges = buildFontDepsIndex({
-            glyphs: [...catalogGlyphs, ...loadedGlyphs]
-        }).edges;
         const publishedEdges = readFontDepsIndex(depsMap).edges;
-        // Loaded glyph bodies are authoritative. Replace only their source rows
-        // locally so stale projection entries cannot complete a sparse open.
-        for (const glyph of loadedGlyphs) {
-            const glyphId = ensureImmutableGlyphId(glyph);
-            delete publishedEdges[glyphId];
-            if (bodyEdges[glyphId]) {
-                publishedEdges[glyphId] = bodyEdges[glyphId];
+        if (loadedIds.size > 0) {
+            const fontJson = session.assembleFontJson();
+            const loadedGlyphs = listGlyphRecords(fontJson).filter((glyph) =>
+                loadedIds.has(ensureImmutableGlyphId(glyph))
+            );
+            if (loadedGlyphs.length > 0) {
+                if (!catalogGlyphs) {
+                    catalogGlyphs = hydrationCatalog.map((entry) => ({
+                        id: entry.glyphId,
+                        name: entry.name,
+                        layers: []
+                    }));
+                }
+                const bodyEdges = buildFontDepsIndex({
+                    glyphs: [...catalogGlyphs, ...loadedGlyphs]
+                }).edges;
+                // Loaded glyph bodies are authoritative. Replace only their source rows
+                // locally so stale projection entries cannot complete a sparse open.
+                for (const glyph of loadedGlyphs) {
+                    const glyphId = ensureImmutableGlyphId(glyph);
+                    delete publishedEdges[glyphId];
+                    if (bodyEdges[glyphId]) {
+                        publishedEdges[glyphId] = bodyEdges[glyphId];
+                    }
+                }
             }
         }
         if (options.planner === 'compile') {
@@ -388,13 +399,15 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     }
     session.persistWorkingIds?.(liveWorkingIds);
 
+    const knownCatalogIdSet = previewOnly
+        ? new Set([...liveCatalogIds, ...catalogIds])
+        : null;
     return {
         loadedIds: filterLive([...loadedIds]),
         workingIds: previewOnly
             ? filterLive(
                   [...new Set([...requiredIds, ...previousWorkingIds])].filter(
-                      (id) =>
-                          liveCatalogIds.includes(id) || catalogIds.includes(id)
+                      (id) => knownCatalogIdSet!.has(id)
                   )
               )
             : liveWorkingIds,

@@ -118,10 +118,28 @@ let cachedClosureGlyphCount: number | null = null;
 let cachedPreviewBaseSubsetKey: string | null = null;
 let cachedPreviewClosureGlyphCount: number | null = null;
 let hasStagedPreviewDrawingOverlay = false;
+let hasStagedPreviewKerningOverlay = false;
 let fontCacheEpoch = 0;
 let lastAppliedCompileFeatureOverlay = '';
 const PERF_TRACE_CONTEXT_GLOBAL_KEY = '__cpPerfTraceContext';
 const MAX_DUMP_DRAWING_TARGETS = 256;
+
+const SOURCE_WASM_OPS: Record<string, (...opArgs: string[]) => string> = {
+    save_font_as_glyphs: (a) => save_font_as_glyphs(a),
+    save_cached_font_as_glyphs: () => save_cached_font_as_glyphs(),
+    export_cached_font_as_babelfont_json: () =>
+        export_cached_font_as_babelfont_json(),
+    save_font_source_entries: (a, b, c) => save_font_source_entries(a, b, c),
+    save_cached_font_source_entries: (a, b) =>
+        save_cached_font_source_entries(a, b),
+    designspace_source_files: (a) => designspace_source_files(a),
+    ufo_glyph_files_for_paths: (a, b) => ufo_glyph_files_for_paths(a, b),
+    load_ufo_glyphs: (a, b, c, d) => load_ufo_glyphs(a, b, c, d),
+    load_glyphspackage_glyphs: (a, b) => load_glyphspackage_glyphs(a, b),
+    designspace_glyph_files_for_paths: (a, b, c) =>
+        designspace_glyph_files_for_paths(a, b, c),
+    load_designspace_glyphs: (a, b, c, d) => load_designspace_glyphs(a, b, c, d)
+};
 
 function resetWorkerClosureSentinels(
     epochAction: 'bump' | 'zero' | 'keep'
@@ -132,6 +150,7 @@ function resetWorkerClosureSentinels(
     cachedPreviewBaseSubsetKey = null;
     cachedPreviewClosureGlyphCount = null;
     hasStagedPreviewDrawingOverlay = false;
+    hasStagedPreviewKerningOverlay = false;
     if (epochAction === 'bump') {
         fontCacheEpoch += 1;
     } else if (epochAction === 'zero') {
@@ -198,13 +217,13 @@ function applyCompileFeatureOverlay(data: { featureOverlay?: unknown }): void {
 }
 
 function stagePreviewKerningOverlayInWorker(kerningOverlay: unknown): string {
-    const resultJson = set_preview_kerning_overlay(
-        JSON.stringify(Array.isArray(kerningOverlay) ? kerningOverlay : [])
-    );
+    const entries = Array.isArray(kerningOverlay) ? kerningOverlay : [];
+    const resultJson = set_preview_kerning_overlay(JSON.stringify(entries));
     parseRustResultJson<{ count?: number } | null>(
         resultJson,
         'set_preview_kerning_overlay'
     );
+    hasStagedPreviewKerningOverlay = entries.length > 0;
     return resultJson;
 }
 
@@ -1022,8 +1041,9 @@ self.onmessage = async (event) => {
                 if (isFusedPreview) {
                     if (kerningOverlay) {
                         stagePreviewKerningOverlayInWorker(kerningOverlay);
-                    } else {
+                    } else if (hasStagedPreviewKerningOverlay) {
                         clear_preview_kerning_overlay();
+                        hasStagedPreviewKerningOverlay = false;
                     }
 
                     if (
@@ -1278,6 +1298,7 @@ self.onmessage = async (event) => {
                     cachedPreviewBaseSubsetKey = null;
                     cachedPreviewClosureGlyphCount = null;
                     hasStagedPreviewDrawingOverlay = false;
+                    hasStagedPreviewKerningOverlay = false;
                     try {
                         // Clears both PREVIEW_OVERLAY and PREVIEW_KERNING_OVERLAY in Rust.
                         clear_preview_layer_overlay();
@@ -1671,6 +1692,7 @@ self.onmessage = async (event) => {
                     cachedPreviewBaseSubsetKey = null;
                     cachedPreviewClosureGlyphCount = null;
                     hasStagedPreviewDrawingOverlay = false;
+                    hasStagedPreviewKerningOverlay = false;
                 }
                 for (const document of documents) {
                     const raw =
@@ -1775,6 +1797,7 @@ self.onmessage = async (event) => {
                     cachedPreviewBaseSubsetKey = null;
                     cachedPreviewClosureGlyphCount = null;
                     hasStagedPreviewDrawingOverlay = false;
+                    hasStagedPreviewKerningOverlay = false;
                     // Rust clears the primed layout-closure cache for any
                     // successful no-glyph update because it rebuilds top-level
                     // feature caches from the Y.Doc, and may also clear it
@@ -1879,6 +1902,7 @@ self.onmessage = async (event) => {
                 cachedPreviewBaseSubsetKey = null;
                 cachedPreviewClosureGlyphCount = null;
                 hasStagedPreviewDrawingOverlay = false;
+                hasStagedPreviewKerningOverlay = false;
                 self.postMessage({
                     id,
                     type: 'clearPreviewDrawingOverlay',
@@ -2545,33 +2569,7 @@ self.onmessage = async (event) => {
                 args: string[];
             };
             try {
-                const sourceOps: Record<
-                    string,
-                    (...opArgs: string[]) => string
-                > = {
-                    save_font_as_glyphs: (a) => save_font_as_glyphs(a),
-                    save_cached_font_as_glyphs: () =>
-                        save_cached_font_as_glyphs(),
-                    export_cached_font_as_babelfont_json: () =>
-                        export_cached_font_as_babelfont_json(),
-                    save_font_source_entries: (a, b, c) =>
-                        save_font_source_entries(a, b, c),
-                    save_cached_font_source_entries: (a, b) =>
-                        save_cached_font_source_entries(a, b),
-                    designspace_source_files: (a) =>
-                        designspace_source_files(a),
-                    ufo_glyph_files_for_paths: (a, b) =>
-                        ufo_glyph_files_for_paths(a, b),
-                    load_ufo_glyphs: (a, b, c, d) =>
-                        load_ufo_glyphs(a, b, c, d),
-                    load_glyphspackage_glyphs: (a, b) =>
-                        load_glyphspackage_glyphs(a, b),
-                    designspace_glyph_files_for_paths: (a, b, c) =>
-                        designspace_glyph_files_for_paths(a, b, c),
-                    load_designspace_glyphs: (a, b, c, d) =>
-                        load_designspace_glyphs(a, b, c, d)
-                };
-                const fn = sourceOps[op];
+                const fn = SOURCE_WASM_OPS[op];
                 if (!fn) {
                     throw new Error(`Unknown sourceWasmOp: ${op}`);
                 }

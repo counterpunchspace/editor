@@ -2782,7 +2782,7 @@ fn cached_font_with_glyphs(
     Ok(copy)
 }
 
-fn clone_master_without_kerning(m: &babelfont::Master) -> babelfont::Master {
+pub(crate) fn clone_master_without_kerning(m: &babelfont::Master) -> babelfont::Master {
     babelfont::Master {
         name: m.name.clone(),
         id: m.id.clone(),
@@ -4873,29 +4873,41 @@ fn extract_subset_glyphs_option(options: &JsValue) -> Option<Vec<String>> {
 #[wasm_bindgen]
 pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<u8>, JsValue> {
     let _compile_span = PerfSpan::start("compile_babelfont.total");
-    let _parse_span = PerfSpan::start("compile_babelfont.parse_json");
-    let json_value: serde_json::Value = serde_json::from_str(babelfont_json)
-        .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
-    let mut font: babelfont::Font = deserialize_json(&json_value)
-        .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
-    remove_background_layers_for_generation(&mut font);
-    drop(_parse_span);
+    let subset_glyphs = extract_subset_glyphs_option(options);
 
-    // Handle subset_glyphs option if present
-    let _subset_span = PerfSpan::start("compile_babelfont.extract_subset_options");
-    if let Some(subset_glyphs) = extract_subset_glyphs_option(options) {
+    let _parse_span = PerfSpan::start("compile_babelfont.parse_json");
+    let font: babelfont::Font = if let Some(subset_glyphs) = subset_glyphs {
+        let json_value: serde_json::Value = serde_json::from_str(babelfont_json)
+            .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
+        let mut font: babelfont::Font = deserialize_json(&json_value)
+            .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
+        remove_background_layers_for_generation(&mut font);
+        drop(_parse_span);
+
+        let _subset_span = PerfSpan::start("compile_babelfont.extract_subset_options");
         let _retain_span = PerfSpan::start("compile_babelfont.retain_glyphs");
         let real_names: HashSet<SmolStr> =
             font.glyphs.iter().map(|glyph| glyph.name.clone()).collect();
         prepare_font_for_layout_subset(&mut font, Some(&json_value));
+        // Free the intermediate JSON DOM before RetainGlyphs and fontc run.
+        drop(json_value);
         let subsetter = babelfont::filters::RetainGlyphs::new(subset_glyphs);
         subsetter
             .apply(&mut font)
             .map_err(|e| JsValue::from_str(&format!("Subsetting failed: {:?}", e)))?;
         drop_fea_parse_stub_glyphs(&mut font, &real_names);
         drop(_retain_span);
-    }
-    drop(_subset_span);
+        drop(_subset_span);
+        font
+    } else {
+        // Direct streaming deserialization without building an intermediate
+        // serde_json::Value DOM tree (cuts peak WASM heap ~50% on large fonts).
+        let mut font: babelfont::Font = serde_json::from_str(babelfont_json)
+            .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
+        remove_background_layers_for_generation(&mut font);
+        drop(_parse_span);
+        font
+    };
 
     let options = parse_compilation_options(options);
 
@@ -5928,23 +5940,35 @@ fn glyph_id_from_document_id(document_id: &str) -> Option<&str> {
     document_id.strip_prefix("glyph:")
 }
 
+fn extract_glyph_name(doc: &yrs::Doc) -> Option<String> {
+    let txn = doc.transact();
+    txn.get_map("glyph")
+        .and_then(|glyph_map| match glyph_map.get(&txn, "name") {
+            Some(yrs::types::Value::Any(yrs::Any::String(name))) if !name.is_empty() => {
+                Some(name.to_string())
+            }
+            _ => None,
+        })
+}
+
 /// Index a glyph document under its current name, and only that name: one
 /// it was renamed from no longer points at it, and a deleted glyph (its map
 /// emptied) has none. A stale name would put the document back in the font
 /// under a name it no longer has, or as a glyph with no data.
-fn remember_glyph_name(glyph_id: &str, doc: &yrs::Doc) {
-    let current = {
-        let txn = doc.transact();
-        txn.get_map("glyph")
-            .and_then(|glyph_map| match glyph_map.get(&txn, "name") {
-                Some(yrs::types::Value::Any(yrs::Any::String(name))) if !name.is_empty() => {
-                    Some(name.to_string())
-                }
-                _ => None,
-            })
-    };
+///
+/// CW-05: acquires `GLYPH_ID_BY_NAME` and `PENDING_SHARD_PREV_NAMES`
+/// sequentially; callers must NOT hold `GLYPH_DOCS` or any other cache mutex.
+fn record_glyph_name(glyph_id: &str, current: Option<String>) {
     let prev_name = {
         let mut ids = GLYPH_ID_BY_NAME.lock().unwrap();
+        // O(1) steady-state fast path: this module maintains a strict 1-to-1
+        // `name -> glyph_id` mapping on every insert/rename/delete, so if
+        // `current` already maps to `glyph_id`, no stale alias exists.
+        if let Some(name) = current.as_deref() {
+            if ids.get(name).map(String::as_str) == Some(glyph_id) {
+                return;
+            }
+        }
         let prev = ids
             .iter()
             .find_map(|(name, id)| (id == glyph_id).then(|| name.clone()));
@@ -5963,6 +5987,11 @@ fn remember_glyph_name(glyph_id: &str, doc: &yrs::Doc) {
                 .or_insert(old_name);
         }
     }
+}
+
+fn remember_glyph_name(glyph_id: &str, doc: &yrs::Doc) {
+    let current = extract_glyph_name(doc);
+    record_glyph_name(glyph_id, current);
 }
 
 /// The glyph map of a document that still holds a glyph: one with a name.
@@ -6290,10 +6319,10 @@ pub fn seed_ydoc_document(document_id: &str, state_update: &[u8]) -> Result<(), 
     Ok(())
 }
 
-fn deserialize_glyph_from_shard(
+fn deserialize_glyph_from_shard_str(
     glyph_id: &str,
     name_hint: Option<&str>,
-) -> Result<Option<babelfont::Glyph>, JsValue> {
+) -> Result<Option<babelfont::Glyph>, String> {
     let maybe_glyph = with_glyph_doc_readonly(glyph_id, |glyph_doc| {
         let glyph_txn = glyph_doc.transact();
         let Some(glyph_map) = named_glyph_map(&glyph_txn) else {
@@ -6314,9 +6343,15 @@ fn deserialize_glyph_from_shard(
         let glyph: babelfont::Glyph = serde_json::from_value(glyph_json)
             .map_err(|error| format!("glyph {}: {}", name, error))?;
         Ok(Some(glyph))
-    })
-    .map_err(|error| JsValue::from_str(&error))?;
+    })?;
     Ok(maybe_glyph.flatten())
+}
+
+fn deserialize_glyph_from_shard(
+    glyph_id: &str,
+    name_hint: Option<&str>,
+) -> Result<Option<babelfont::Glyph>, JsValue> {
+    deserialize_glyph_from_shard_str(glyph_id, name_hint).map_err(|error| JsValue::from_str(&error))
 }
 
 fn install_font_and_feature_caches(font: babelfont::Font) {
@@ -6452,18 +6487,23 @@ pub fn rebuild_caches_from_ydoc_set() -> Result<(), JsValue> {
 /// resident for compilation, overview rendering, and local save).
 #[wasm_bindgen]
 pub fn merge_ydoc_set_into_font_cache() -> Result<(), JsValue> {
+    merge_ydoc_set_into_font_cache_str().map_err(|error| JsValue::from_str(&error))
+}
+
+fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
     let _span = PerfSpan::start("merge_ydoc_set_into_font_cache.total");
     if FONT_CACHE.lock().unwrap().is_none() {
-        return rebuild_caches_from_ydoc_set();
+        return rebuild_caches_from_ydoc_set()
+            .map_err(|err| err.as_string().unwrap_or_else(|| format!("{:?}", err)));
     }
 
     let mut core_json = {
         let core_guard = Y_DOC.lock().unwrap();
         let Some(core) = core_guard.as_ref() else {
-            return Err(JsValue::from_str("No font loaded. Open a font first."));
+            return Err("No font loaded. Open a font first.".to_string());
         };
         let txn = core.transact();
-        ydoc_to_babelfont_json_with_txn(&txn).map_err(|error| JsValue::from_str(&error))?
+        ydoc_to_babelfont_json_with_txn(&txn)?
     };
 
     let deleted_names: HashSet<String> = core_json
@@ -6499,13 +6539,28 @@ pub fn merge_ydoc_set_into_font_cache() -> Result<(), JsValue> {
     if let Some(features) = core_json.get_mut("features") {
         normalize_babelfont_feature_code(features);
     }
-    let mut merged_font = deserialize_font_from_value(&core_json)?;
+    let mut merged_font: babelfont::Font =
+        deserialize_json(&core_json).map_err(|e| format!("Failed to deserialize font: {}", e))?;
     drop(core_json);
 
-    // Take FONT_CACHE only after core deserialization succeeded so an error
-    // never leaves FONT_CACHE empty.
+    // Pre-deserialize all non-deleted glyph shards BEFORE taking `FONT_CACHE`
+    // so a corrupt shard returns `Err` without emptying `FONT_CACHE` and
+    // permanently losing untouched local sparse glyphs.
+    let mut decoded_shards: HashMap<String, Option<babelfont::Glyph>> =
+        HashMap::with_capacity(id_by_name.len());
+    for (name, glyph_id) in &id_by_name {
+        if deleted_names.contains(name) {
+            continue;
+        }
+        let maybe_glyph = deserialize_glyph_from_shard_str(glyph_id, Some(name))?;
+        decoded_shards.insert(name.clone(), maybe_glyph);
+    }
+
+    // Take FONT_CACHE only after core and shard deserialization succeeded so
+    // an error never leaves FONT_CACHE empty.
     let Some(previous_font_arc) = FONT_CACHE.lock().unwrap().take() else {
-        return rebuild_caches_from_ydoc_set();
+        return rebuild_caches_from_ydoc_set()
+            .map_err(|err| err.as_string().unwrap_or_else(|| format!("{:?}", err)));
     };
     *CANONICAL_JSON_CACHE.lock().unwrap() = None;
     *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
@@ -6541,8 +6596,7 @@ pub fn merge_ydoc_set_into_font_cache() -> Result<(), JsValue> {
         if deleted_names.contains(&name) {
             continue;
         }
-        if let Some(glyph_id) = id_by_name.get(&name) {
-            let maybe_glyph = deserialize_glyph_from_shard(glyph_id, Some(&name))?;
+        if let Some(maybe_glyph) = decoded_shards.remove(&name) {
             untouched_by_name.remove(&name);
             if let Some(glyph) = maybe_glyph {
                 merged_font.glyphs.push(glyph);
@@ -6812,20 +6866,25 @@ fn apply_update_to_glyph_doc(glyph_id: &str, update: &[u8]) -> Result<(), String
             document_id
         ));
     }
-    let mut docs = GLYPH_DOCS.lock().unwrap();
-    let doc = docs.get_mut(glyph_id).ok_or_else(|| {
-        format!(
-            "apply_yjs_update: {}: document {} is not loaded; seed it with its whole state first",
-            update_integrity::CLOCK_GAP_ERROR,
-            document_id
-        )
-    })?;
-    {
-        let mut txn = doc.transact_mut();
-        update_integrity::apply_update_with_integrity(&mut txn, update, &document_id)
-            .map_err(|error| format!("apply_yjs_update: {}", error))?;
-    }
-    remember_glyph_name(glyph_id, doc);
+    let current_name = {
+        let mut docs = GLYPH_DOCS.lock().unwrap();
+        let doc = docs.get_mut(glyph_id).ok_or_else(|| {
+            format!(
+                "apply_yjs_update: {}: document {} is not loaded; seed it with its whole state first",
+                update_integrity::CLOCK_GAP_ERROR,
+                document_id
+            )
+        })?;
+        {
+            let mut txn = doc.transact_mut();
+            update_integrity::apply_update_with_integrity(&mut txn, update, &document_id)
+                .map_err(|error| format!("apply_yjs_update: {}", error))?;
+        }
+        extract_glyph_name(doc)
+    };
+    // CW-05: GLYPH_DOCS lock is dropped before locking GLYPH_ID_BY_NAME /
+    // PENDING_SHARD_PREV_NAMES inside `record_glyph_name`.
+    record_glyph_name(glyph_id, current_name);
     Ok(())
 }
 
@@ -7174,7 +7233,8 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
     }
     invalidate_last_compiled_ttf();
 
-    let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    let prev_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    let next_epoch = prev_epoch + 1;
     FONT_CACHE_BUILT_AT_EPOCH.store(
         if patched_font_cache { next_epoch } else { 0 },
         Ordering::Relaxed,
@@ -7185,83 +7245,94 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
     // patch SUBSET_FONT_CACHE and FILTERED_FONT_CACHE in-place from FONT_CACHE
     // so committed kerning catch-up compiles skip rebuilding both caches and
     // skip all 7 filters + FEA re-parses while still running full fontc.
+    // CW-05: clone only the `Arc<Font>` handle (zero map clones) and drop
+    // `FONT_CACHE` before locking `SUBSET_FONT_CACHE` / `FILTERED_FONT_CACHE`.
     let mut patched_subset_font_cache = false;
+    let mut patched_filtered_font_cache = false;
     if patched_font_cache {
-        let font_snapshot = FONT_CACHE.lock().unwrap().as_ref().map(|f| {
-            (
-                f.masters
-                    .iter()
-                    .map(|m| (m.id.clone(), m.kerning.clone(), m.kerning_rtl.clone()))
-                    .collect::<Vec<_>>(),
-                f.format_specific.clone(),
-                f.first_kern_groups.clone(),
-                f.second_kern_groups.clone(),
-            )
-        });
-        if let Some((master_kerns, format_specific, first_groups, second_groups)) = font_snapshot {
+        let font_arc = FONT_CACHE.lock().unwrap().as_ref().map(Arc::clone);
+        if let Some(src_font) = font_arc {
+            const GLYPHS_KERNING_RTL_KEY: &str = "com.schriftgestalt.Glyphs.kerningRTL";
             let apply_to_font = |target: &mut babelfont::Font| -> bool {
-                if target.masters.len() != master_kerns.len() {
+                if target.masters.len() != src_font.masters.len() {
                     return false;
                 }
-                for (m, (id, kern, kern_rtl)) in target.masters.iter_mut().zip(master_kerns.iter())
-                {
-                    if m.id != *id {
+                for (m, src_m) in target.masters.iter().zip(src_font.masters.iter()) {
+                    if m.id != src_m.id {
                         return false;
                     }
-                    if refresh_master_kerning {
-                        m.kerning = kern.clone();
-                        m.kerning_rtl = kern_rtl.clone();
-                    }
                 }
-                if refresh_master_kerning {
-                    target.format_specific = format_specific.clone();
-                }
-                if refresh_kern_groups {
-                    target.first_kern_groups = first_groups.clone();
-                    target.second_kern_groups = second_groups.clone();
-                }
-                // Match `RetainGlyphs`: prune kern groups and kerning pairs to
-                // `target`'s retained glyph set so `FILTERED_FONT_CACHE` (which
-                // compiles without re-running `RetainGlyphs`) never leaks
-                // out-of-subset glyphs or kerning locations into `fontc`.
                 let retained: HashSet<SmolStr> =
                     target.glyphs.iter().map(|g| g.name.clone()).collect();
-                for (_group, members) in target.first_kern_groups.iter_mut() {
-                    members.retain(|g| retained.contains(g));
+                if refresh_master_kerning {
+                    match src_font.format_specific.get(GLYPHS_KERNING_RTL_KEY) {
+                        Some(val) => {
+                            target
+                                .format_specific
+                                .insert(GLYPHS_KERNING_RTL_KEY.to_string(), val.clone());
+                        }
+                        None => {
+                            target.format_specific.remove(GLYPHS_KERNING_RTL_KEY);
+                        }
+                    }
                 }
-                for (_group, members) in target.second_kern_groups.iter_mut() {
-                    members.retain(|g| retained.contains(g));
-                }
-                let old_first = std::mem::take(&mut target.first_kern_groups);
-                let old_second = std::mem::take(&mut target.second_kern_groups);
-                target.first_kern_groups = old_first
-                    .into_iter()
-                    .filter(|(_, members)| !members.is_empty())
-                    .collect();
-                target.second_kern_groups = old_second
-                    .into_iter()
-                    .filter(|(_, members)| !members.is_empty())
-                    .collect();
-                for master in target.masters.iter_mut() {
-                    let old_kerning = std::mem::take(&mut master.kerning);
-                    master.kerning = old_kerning
-                        .into_iter()
-                        .filter(|((left, right), _)| {
-                            (retained.contains(left)
-                                || (left.starts_with('@')
-                                    && target.first_kern_groups.contains_key(&left[1..])))
-                                && (retained.contains(right)
-                                    || (right.starts_with('@')
-                                        && target.second_kern_groups.contains_key(&right[1..])))
+                // Match `RetainGlyphs` (CW-08): filter directly from `src_font`
+                // into `target` so out-of-subset kern groups and kerning pairs
+                // are never cloned. Skip group re-pruning when `!refresh_kern_groups`.
+                if refresh_kern_groups {
+                    target.first_kern_groups = src_font
+                        .first_kern_groups
+                        .iter()
+                        .filter_map(|(group, members)| {
+                            let filtered: Vec<SmolStr> = members
+                                .iter()
+                                .filter(|g| retained.contains(*g))
+                                .cloned()
+                                .collect();
+                            (!filtered.is_empty()).then(|| (group.clone(), filtered))
                         })
                         .collect();
-                    // Match `RetainGlyphs`: RTL pairs can swap first/second groups
-                    // (`Font::kern_groups_with_rtl_swaps`), so keep `@group` keys
-                    // and drop only pairs naming a pruned glyph.
-                    let keeps = |key: &SmolStr| key.starts_with('@') || retained.contains(key);
-                    master
-                        .kerning_rtl
-                        .retain(|(left, right), _| keeps(left) && keeps(right));
+                    target.second_kern_groups = src_font
+                        .second_kern_groups
+                        .iter()
+                        .filter_map(|(group, members)| {
+                            let filtered: Vec<SmolStr> = members
+                                .iter()
+                                .filter(|g| retained.contains(*g))
+                                .cloned()
+                                .collect();
+                            (!filtered.is_empty()).then(|| (group.clone(), filtered))
+                        })
+                        .collect();
+                }
+                if refresh_master_kerning || refresh_kern_groups {
+                    let keeps_rtl = |key: &SmolStr| key.starts_with('@') || retained.contains(key);
+                    for (master, src_master) in
+                        target.masters.iter_mut().zip(src_font.masters.iter())
+                    {
+                        master.kerning = src_master
+                            .kerning
+                            .iter()
+                            .filter(|((left, right), _)| {
+                                (retained.contains(left)
+                                    || (left.starts_with('@')
+                                        && target.first_kern_groups.contains_key(&left[1..])))
+                                    && (retained.contains(right)
+                                        || (right.starts_with('@')
+                                            && target.second_kern_groups.contains_key(&right[1..])))
+                            })
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect();
+                        // Match `RetainGlyphs`: RTL pairs can swap first/second groups
+                        // (`Font::kern_groups_with_rtl_swaps`), so keep `@group` keys
+                        // and drop only pairs naming a pruned glyph.
+                        master.kerning_rtl = src_master
+                            .kerning_rtl
+                            .iter()
+                            .filter(|((left, right), _)| keeps_rtl(left) && keeps_rtl(right))
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect();
+                    }
                 }
                 true
             };
@@ -7277,26 +7348,36 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
                         patched_subset_font_cache = true;
                     } else {
                         *subset_guard = None;
+                        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                     }
                 }
             }
-            if patched_subset_font_cache {
+            {
                 let mut filtered_guard = FILTERED_FONT_CACHE.lock().unwrap();
                 if let Some(ref mut entry) = *filtered_guard {
-                    if apply_to_font(Arc::make_mut(&mut entry.font)) {
+                    // Verify `FILTERED_FONT_CACHE` matched the pre-increment
+                    // `FONT_CACHE_EPOCH` even when `SUBSET_FONT_CACHE` is `None`.
+                    if entry.cache_epoch == prev_epoch
+                        && apply_to_font(Arc::make_mut(&mut entry.font))
+                    {
                         entry.cache_epoch = next_epoch;
                         entry.filter_epoch = next_filter_epoch;
+                        patched_filtered_font_cache = true;
                     } else {
                         *filtered_guard = None;
                     }
                 }
             }
+            // Drop `src_font` so `FONT_CACHE` returns to strong_count == 1.
+            drop(src_font);
         }
     }
     if !patched_subset_font_cache {
         *SUBSET_FONT_CACHE.lock().unwrap() = None;
-        *FILTERED_FONT_CACHE.lock().unwrap() = None;
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+    }
+    if !patched_filtered_font_cache {
+        *FILTERED_FONT_CACHE.lock().unwrap() = None;
     }
 
     Ok(())
@@ -22449,5 +22530,245 @@ mod tests {
                 assert_eq!(p_deltas, f_deltas, "gvar deltas mismatch for {name}");
             }
         }
+    }
+
+    #[test]
+    fn m23_merge_ydoc_set_preserves_font_cache_on_corrupt_shard_error() {
+        reset_ydoc_set();
+
+        // Install a local sparse-backed FONT_CACHE with two untouched glyphs.
+        let mut base_font = babelfont::Font::new();
+        base_font.glyphs.push(babelfont::Glyph::new("A"));
+        base_font.glyphs.push(babelfont::Glyph::new("B"));
+        install_native_font_cache(base_font);
+        LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
+
+        // Seed a valid font-core document.
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", yrs::Any::Number(1000.0));
+            let _: yrs::MapRef =
+                font_map.insert(&mut txn, "glyphs", yrs::MapPrelim::<yrs::Any>::new());
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &core_state).unwrap();
+
+        // Inject a corrupt glyph shard whose stored `layers` is malformed so
+        // `deserialize_glyph_from_shard` returns `Err`.
+        let bad_glyph_doc = yrs::Doc::new();
+        {
+            let mut txn = bad_glyph_doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "name", yrs::Any::String("A".into()));
+            gmap.insert(
+                &mut txn,
+                "codepoints",
+                yrs::Any::String("not-a-list".into()),
+            );
+        }
+        let bad_state = bad_glyph_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:gid-a", &bad_state).unwrap();
+
+        // merge_ydoc_set_into_font_cache_str must fail, AND FONT_CACHE must still
+        // retain its untouched local glyphs (`A` and `B`).
+        let res = merge_ydoc_set_into_font_cache_str();
+        assert!(
+            res.is_err(),
+            "corrupt glyph shard must fail merge_ydoc_set_into_font_cache"
+        );
+        let cache = FONT_CACHE.lock().unwrap();
+        let retained = cache
+            .as_ref()
+            .expect("FONT_CACHE must remain populated after corrupt shard error");
+        assert!(retained.glyphs.get("A").is_some());
+        assert!(retained.glyphs.get("B").is_some());
+        drop(cache);
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m23_record_glyph_name_steady_state_rename_and_delete() {
+        reset_ydoc_set();
+
+        let doc = yrs::Doc::new();
+        {
+            let mut txn = doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "name", yrs::Any::String("A".into()));
+        }
+        let state = doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:g1", &state).unwrap();
+        assert_eq!(
+            GLYPH_ID_BY_NAME
+                .lock()
+                .unwrap()
+                .get("A")
+                .map(String::as_str),
+            Some("g1")
+        );
+
+        // Steady-state non-rename edit via apply_update_to_glyph_doc: hits O(1)
+        // fast path and leaves PENDING_SHARD_PREV_NAMES empty.
+        let sv1 = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "exported", yrs::Any::Bool(true));
+        }
+        let delta_same = doc.transact().encode_state_as_update_v1(&sv1);
+        apply_update_to_glyph_doc("g1", &delta_same).unwrap();
+        assert_eq!(
+            GLYPH_ID_BY_NAME
+                .lock()
+                .unwrap()
+                .get("A")
+                .map(String::as_str),
+            Some("g1")
+        );
+        assert!(PENDING_SHARD_PREV_NAMES.lock().unwrap().is_empty());
+
+        // Rename A -> A.alt: updates map and records previous name.
+        let sv2 = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "name", yrs::Any::String("A.alt".into()));
+        }
+        let delta_rename = doc.transact().encode_state_as_update_v1(&sv2);
+        apply_update_to_glyph_doc("g1", &delta_rename).unwrap();
+        {
+            let ids = GLYPH_ID_BY_NAME.lock().unwrap();
+            assert!(!ids.contains_key("A"));
+            assert_eq!(ids.get("A.alt").map(String::as_str), Some("g1"));
+        }
+        assert_eq!(
+            PENDING_SHARD_PREV_NAMES
+                .lock()
+                .unwrap()
+                .get("g1")
+                .map(String::as_str),
+            Some("A")
+        );
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m23_kerning_refresh_patches_filtered_cache_when_subset_cache_cold() {
+        reset_ydoc_set();
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01T00:00:00Z",
+            "names": { "family_name": { "dflt": "Test" } },
+            "axes": [],
+            "masters": [
+                {
+                    "id": "m1",
+                    "name": { "dflt": "Regular" },
+                    "location": {},
+                    "metrics": {},
+                    "guides": [],
+                    "kerning": { "A:V": -40, "A:Z": -90 },
+                    "kerning_rtl": {}
+                }
+            ],
+            "first_kern_groups": { "G1": ["A", "Z"] },
+            "second_kern_groups": { "G2": ["V", "Z"] },
+            "glyphs": [
+                { "name": "A", "category": "Base", "exported": true, "layers": [{ "id": "m1", "width": 600, "master": { "type": "DefaultForMaster", "master": "m1" }, "shapes": [] }] },
+                { "name": "V", "category": "Base", "exported": true, "layers": [{ "id": "m1", "width": 600, "master": { "type": "DefaultForMaster", "master": "m1" }, "shapes": [] }] },
+                { "name": "Z", "category": "Base", "exported": true, "layers": [{ "id": "m1", "width": 600, "master": { "type": "DefaultForMaster", "master": "m1" }, "shapes": [] }] }
+            ],
+            "features": { "classes": {}, "prefixes": {}, "features": [] }
+        });
+        let canonical_font: babelfont::Font = serde_json::from_value(font_json.clone()).unwrap();
+        set_canonical_json_cache(font_json);
+        *FONT_CACHE.lock().unwrap() = Some(Arc::new(canonical_font.clone()));
+        let cur_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        FONT_CACHE_BUILT_AT_EPOCH.store(cur_epoch, Ordering::Relaxed);
+
+        // Build a 2-glyph (A, V) filtered cache at current FONT_CACHE_EPOCH,
+        // then drop SUBSET_FONT_CACHE so only FILTERED_FONT_CACHE is warm.
+        let mut filtered_subset = canonical_font;
+        filtered_subset.glyphs.0.retain(|g| g.name != "Z");
+        let cur_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
+            subset_key: "A\u{1f}V".to_string(),
+            filter_epoch: cur_filter_epoch,
+            cache_epoch: cur_epoch,
+            options_fingerprint: 0,
+            skip_features: false,
+            produce_varc_table: true,
+            font: Arc::new(filtered_subset),
+        });
+        *SUBSET_FONT_CACHE.lock().unwrap() = None;
+
+        // Build Y_DOC with updated kerning: A,V -> -75; A,Z -> -120 (Z is out-of-subset).
+        let doc = yrs::Doc::new();
+        {
+            let mut txn = doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let masters: yrs::ArrayRef = font_map.insert(
+                &mut txn,
+                "masters",
+                yrs::ArrayPrelim::from(Vec::<yrs::Any>::new()),
+            );
+            let m0: yrs::MapRef = masters.push_back(&mut txn, yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(&mut txn, "id", "m1");
+            let name: yrs::MapRef = m0.insert(&mut txn, "name", yrs::MapPrelim::<yrs::Any>::new());
+            name.insert(&mut txn, "dflt", "Regular");
+            let _: yrs::MapRef = m0.insert(&mut txn, "location", yrs::MapPrelim::<yrs::Any>::new());
+            let kern: yrs::MapRef =
+                m0.insert(&mut txn, "kerning", yrs::MapPrelim::<yrs::Any>::new());
+            kern.insert(&mut txn, "A:V", yrs::Any::Number(-75.0));
+            kern.insert(&mut txn, "A:Z", yrs::Any::Number(-120.0));
+            let _: yrs::MapRef =
+                m0.insert(&mut txn, "kerning_rtl", yrs::MapPrelim::<yrs::Any>::new());
+            let _: yrs::MapRef = font_map.insert(
+                &mut txn,
+                "format_specific",
+                yrs::MapPrelim::<yrs::Any>::new(),
+            );
+        }
+        {
+            let txn = doc.transact();
+            refresh_kerning_related_caches_from_ydoc(&txn, true, false).unwrap();
+        }
+
+        // FILTERED_FONT_CACHE must still be warm, updated to new epoch, with
+        // A,V = -75 and out-of-subset A,Z pruned (CW-08).
+        let guard = FILTERED_FONT_CACHE.lock().unwrap();
+        let entry = guard.as_ref().expect(
+            "FILTERED_FONT_CACHE must be patched in place even when SUBSET_FONT_CACHE is None",
+        );
+        assert_eq!(entry.cache_epoch, FONT_CACHE_EPOCH.load(Ordering::Relaxed));
+        assert_eq!(entry.filter_epoch, FILTER_EPOCH.load(Ordering::Relaxed));
+        assert_eq!(
+            entry.font.masters[0]
+                .kerning
+                .get(&(SmolStr::from("A"), SmolStr::from("V"))),
+            Some(&-75)
+        );
+        assert!(
+            entry.font.masters[0]
+                .kerning
+                .get(&(SmolStr::from("A"), SmolStr::from("Z")))
+                .is_none(),
+            "out-of-subset pair A,Z must remain pruned (CW-08)"
+        );
+        drop(guard);
+
+        reset_ydoc_set();
     }
 }

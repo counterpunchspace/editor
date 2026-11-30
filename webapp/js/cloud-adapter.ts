@@ -121,7 +121,10 @@ import {
     documentInstanceOf
 } from './cloud-adapter-wal-restore';
 import { cloudAdapterFsMethods } from './cloud-adapter-fs';
-import { cloudAdapterLivenessMethods } from './cloud-adapter-liveness';
+import {
+    cloudAdapterLivenessMethods,
+    type CloudAdapterLivenessHost
+} from './cloud-adapter-liveness';
 import {
     cloudAdapterTimeoutMethods,
     teardownSocketForReconnect
@@ -172,6 +175,7 @@ import {
     isSignedOutCloudCredentialError,
     CLOUD_SIGNED_OUT_MESSAGE,
     isForbiddenCloudCredentialError,
+    isTerminalDocumentError,
     parseRequiredJsonResponse,
     refreshEditorAfterGlyphDocumentCatchUp,
     relayGlyphStateToLinkedWindows,
@@ -1225,7 +1229,7 @@ export class CloudAdapter implements FileSystemAdapter {
 
         const detail = 'Browser is offline';
         this._connectGeneration += 1;
-        teardownSocketForReconnect(this, {
+        teardownSocketForReconnect(this._asLivenessHost(), {
             reason: 'browser-offline',
             clearReconnectTimer: true
         });
@@ -1245,7 +1249,7 @@ export class CloudAdapter implements FileSystemAdapter {
 
         const detail = 'Browser is online; reconnecting';
         this._lastReconnectReason = 'browser-online';
-        teardownSocketForReconnect(this, {
+        teardownSocketForReconnect(this._asLivenessHost(), {
             reason: 'browser-online',
             clearReconnectTimer: true,
             status: { status: 'connecting', detail }
@@ -1745,6 +1749,11 @@ export class CloudAdapter implements FileSystemAdapter {
         this._clearAuthenticationTimeout();
         this._clearInitialSyncTimeout();
         this._clearOutboundAckTimeout();
+        this._clearTransientHold();
+        if (this._partedOutbound?.retryTimer) {
+            clearTimeout(this._partedOutbound.retryTimer);
+        }
+        this._partedOutbound = null;
         this._inboundHaltedUntilReconnect = true;
         this._pendingInboundUpdates = [];
         this._terminalCloseDetail = error.message;
@@ -1969,6 +1978,13 @@ export class CloudAdapter implements FileSystemAdapter {
             await this._openWebSocket(token, normalizedWsUrl);
         } catch (err) {
             if (this._destroyed || generation !== this._connectGeneration) {
+                return;
+            }
+            if (isTerminalDocumentError(err)) {
+                this._failDocument(
+                    err instanceof Error ? err : new Error(String(err)),
+                    'reconnect-bootstrap-failed'
+                );
                 return;
             }
             const msg = err instanceof Error ? err.message : String(err);
@@ -4062,7 +4078,13 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _sendNextOutboundPart(): void {
-        if (this._unsentKeptWhileReadOnly || this._outboundHalt) {
+        if (
+            this._destroyed ||
+            this._reconnectForbidden ||
+            this._terminalCloseDetail ||
+            this._unsentKeptWhileReadOnly ||
+            this._outboundHalt
+        ) {
             return;
         }
         const state = this._activePartedOutbound();
@@ -4722,38 +4744,51 @@ export class CloudAdapter implements FileSystemAdapter {
         this._outboundAckSentAtBySeq.clear();
     }
 
+    private _asLivenessHost(): CloudAdapterLivenessHost {
+        return this as unknown as CloudAdapterLivenessHost;
+    }
+
     private _armInitialSyncTimeout(
         startedAt = Date.now(),
         delayOverrideMs = INITIAL_SYNC_TIMEOUT_MS
     ): void {
         cloudAdapterTimeoutMethods._armInitialSyncTimeout.call(
-            this,
+            this._asLivenessHost(),
             startedAt,
             delayOverrideMs
         );
     }
 
     private _clearInitialSyncTimeout(): void {
-        cloudAdapterTimeoutMethods._clearInitialSyncTimeout.call(this);
+        cloudAdapterTimeoutMethods._clearInitialSyncTimeout.call(
+            this._asLivenessHost()
+        );
     }
 
     private _armOutboundAckTimeout(delayOverrideMs?: number): void {
         cloudAdapterTimeoutMethods._armOutboundAckTimeout.call(
-            this,
+            this._asLivenessHost(),
             delayOverrideMs
         );
     }
 
     private _clearOutboundAckTimeout(): void {
-        cloudAdapterTimeoutMethods._clearOutboundAckTimeout.call(this);
+        cloudAdapterTimeoutMethods._clearOutboundAckTimeout.call(
+            this._asLivenessHost()
+        );
     }
 
     private _handleInitialSyncTimeout(): void {
-        cloudAdapterTimeoutMethods._handleInitialSyncTimeout.call(this);
+        cloudAdapterTimeoutMethods._handleInitialSyncTimeout.call(
+            this._asLivenessHost()
+        );
     }
 
     private _handleOutboundAckTimeout(seq: number): void {
-        cloudAdapterTimeoutMethods._handleOutboundAckTimeout.call(this, seq);
+        cloudAdapterTimeoutMethods._handleOutboundAckTimeout.call(
+            this._asLivenessHost(),
+            seq
+        );
     }
 
     private _armAuthenticationTimeout(
@@ -4762,7 +4797,7 @@ export class CloudAdapter implements FileSystemAdapter {
         delayOverrideMs = AUTHENTICATION_TIMEOUT_MS
     ): void {
         cloudAdapterTimeoutMethods._armAuthenticationTimeout.call(
-            this,
+            this._asLivenessHost(),
             ws,
             startedAt,
             delayOverrideMs
@@ -4770,7 +4805,9 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _clearAuthenticationTimeout(): void {
-        cloudAdapterTimeoutMethods._clearAuthenticationTimeout.call(this);
+        cloudAdapterTimeoutMethods._clearAuthenticationTimeout.call(
+            this._asLivenessHost()
+        );
     }
 
     private _getTerminalCloseDetail(
@@ -4901,6 +4938,13 @@ export class CloudAdapter implements FileSystemAdapter {
             ) {
                 return;
             }
+            if (isTerminalDocumentError(error)) {
+                this._failDocument(
+                    error instanceof Error ? error : new Error(String(error)),
+                    'reconnect-bootstrap-failed'
+                );
+                return;
+            }
             const msg = error instanceof Error ? error.message : String(error);
             console.warn(
                 `CloudAdapter: reconnect bootstrap failed (${msg}); scheduling retry`
@@ -4996,23 +5040,25 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _startLiveness(): void {
-        cloudAdapterLivenessMethods._startLiveness.call(this);
+        cloudAdapterLivenessMethods._startLiveness.call(this._asLivenessHost());
     }
 
     private _stopLiveness(): void {
-        cloudAdapterLivenessMethods._stopLiveness.call(this);
+        cloudAdapterLivenessMethods._stopLiveness.call(this._asLivenessHost());
     }
 
     private _sendPing(): void {
-        cloudAdapterLivenessMethods._sendPing.call(this);
+        cloudAdapterLivenessMethods._sendPing.call(this._asLivenessHost());
     }
 
     private _checkLiveness(): void {
-        cloudAdapterLivenessMethods._checkLiveness.call(this);
+        cloudAdapterLivenessMethods._checkLiveness.call(this._asLivenessHost());
     }
 
     private _clearReconnectTimer(): void {
-        cloudAdapterLivenessMethods._clearReconnectTimer.call(this);
+        cloudAdapterLivenessMethods._clearReconnectTimer.call(
+            this._asLivenessHost()
+        );
     }
 }
 

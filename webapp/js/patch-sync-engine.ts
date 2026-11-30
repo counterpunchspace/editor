@@ -9625,12 +9625,14 @@ export class PatchSyncEngine {
                 continue;
             }
             const yDrawingForHistory = drawingsMap.get(drawingId);
+            const yDrawingJson =
+                yDrawingForHistory instanceof Y.Map
+                    ? fromYDrawing(yDrawingForHistory)
+                    : null;
             const storageDrawingJson = this._prepareDrawingSnapshotForHistory(
                 drawingId,
                 drawingJson,
-                yDrawingForHistory instanceof Y.Map
-                    ? fromYDrawing(yDrawingForHistory)
-                    : null,
+                yDrawingJson,
                 yDrawingForHistory instanceof Y.Map ? yDrawingForHistory : null
             );
             operations.push(
@@ -9649,7 +9651,8 @@ export class PatchSyncEngine {
                         visualAnchorSide,
                         workerReplayTargets,
                         preserveOmittedFields: true
-                    }
+                    },
+                    yDrawingJson
                 )
             );
         }
@@ -9807,7 +9810,8 @@ export class PatchSyncEngine {
                         compileEditType,
                         visualAnchorSide,
                         workerReplayTargets
-                    }
+                    },
+                    yDrawingJson
                 )
             );
         }
@@ -9974,10 +9978,16 @@ export class PatchSyncEngine {
         label: string,
         oldValue: string | undefined,
         newValue: string | undefined,
-        metadata: DrawingSyncMetadata
+        metadata: DrawingSyncMetadata,
+        predecodedYDrawingJson?: unknown
     ): TransactionBufferedOperation[] {
-        const yDrawingMap = drawingsMap.get(drawingId);
-        const yDrawingJson = yDrawingMap ? fromYDrawing(yDrawingMap) : null;
+        const yDrawingJson =
+            predecodedYDrawingJson !== undefined
+                ? predecodedYDrawingJson
+                : (() => {
+                      const yDrawingMap = drawingsMap.get(drawingId);
+                      return yDrawingMap ? fromYDrawing(yDrawingMap) : null;
+                  })();
         if (!yDrawingJson) {
             return [
                 {
@@ -11112,12 +11122,14 @@ export class PatchSyncEngine {
         );
         if (!drawingJson) return false;
         const existingYDrawing = drawingsMap.get(drawingId);
+        const yDrawingJson =
+            existingYDrawing instanceof Y.Map
+                ? fromYDrawing(existingYDrawing)
+                : null;
         const storageDrawingJson = this._prepareDrawingSnapshotForHistory(
             drawingId,
             drawingJson,
-            existingYDrawing instanceof Y.Map
-                ? fromYType(existingYDrawing)
-                : null,
+            yDrawingJson,
             existingYDrawing instanceof Y.Map ? existingYDrawing : null
         );
         const operations = this._buildDrawingSyncOperations(
@@ -11135,7 +11147,8 @@ export class PatchSyncEngine {
                 visualAnchorSide,
                 workerReplayTargets,
                 preserveOmittedFields
-            }
+            },
+            yDrawingJson
         );
         if (!operations.length) {
             return true;
@@ -17449,6 +17462,29 @@ export class PatchSyncEngine {
         return false;
     }
 
+    private _interpolatingConflictGlyphSets(
+        item: HistoryStackItem,
+        entries: ChangeLogEntry[] = item.entries
+    ): {
+        structurallyChangedGlyphs: Set<string>;
+        drawingSetChangedGlyphs: Set<string>;
+    } {
+        const interpolatingEntries = entries.filter(
+            (entry) => !this._isEntryOnBackgroundDrawing(entry, item)
+        );
+        const structurallyChangedGlyphs = new Set(
+            interpolatingEntries
+                .filter(historyEntryChangesInterpolationStructure)
+                .map((entry) => historyPathSegments(String(entry.path))[1])
+        );
+        const drawingSetChangedGlyphs = new Set(
+            interpolatingEntries
+                .map((entry) => entryChangesDrawingSet(entry))
+                .filter((name): name is string => Boolean(name))
+        );
+        return { structurallyChangedGlyphs, drawingSetChangedGlyphs };
+    }
+
     private _historyItemOverlapsLaterCollaboratorEdit(
         item: HistoryStackItem
     ): boolean {
@@ -17486,14 +17522,8 @@ export class PatchSyncEngine {
         // it, and the glyph would no longer interpolate. Background drawings
         // never interpolate, so entries on a background drawing (including
         // contour/shape sub-paths like `layers.<bgId>.shapes.0`) are excluded.
-        const interpolatingEntries = item.entries.filter(
-            (entry) => !this._isEntryOnBackgroundDrawing(entry, item)
-        );
-        const structurallyChangedGlyphs = new Set(
-            interpolatingEntries
-                .filter(historyEntryChangesInterpolationStructure)
-                .map((entry) => historyPathSegments(String(entry.path))[1])
-        );
+        const { structurallyChangedGlyphs, drawingSetChangedGlyphs } =
+            this._interpolatingConflictGlyphSets(item);
         if (
             structurallyChangedGlyphs.size > 0 &&
             this._collaboratorDrawingSetTouches.some(
@@ -17511,11 +17541,6 @@ export class PatchSyncEngine {
         // break interpolation. Background drawings do not interpolate, so they
         // are excluded here (direct edits to the same background drawing or
         // `background_layer_id` are already guarded by `historyPathsOverlap`).
-        const drawingSetChangedGlyphs = new Set(
-            interpolatingEntries
-                .map((entry) => entryChangesDrawingSet(entry))
-                .filter((name): name is string => Boolean(name))
-        );
         if (drawingSetChangedGlyphs.size > 0) {
             return this._collaboratorTouches.some((touch) => {
                 if (touch.seq <= item.transitionSeq) {
@@ -17547,7 +17572,8 @@ export class PatchSyncEngine {
      * Multi-surface undo/redo may skip disjoint edits on other surfaces, but
      * must never jump over a newer active own edit whose touched paths overlap
      * `item` (e.g. a `'feature'`-surface edit to `features.features.0.1.code`
-     * sitting above a `'canvas'`-surface whole-`features` edit).
+     * sitting above a `'canvas'`-surface whole-`features` edit) or whose
+     * interpolating drawing-set / structural edits conflict on the same glyph.
      */
     private _historyItemOverlapsLaterActiveOwnItem(
         item: HistoryStackItem,
@@ -17558,21 +17584,22 @@ export class PatchSyncEngine {
                 item,
                 !!this._getResettleFontModel()
             );
-        const paths = item.entries
-            .filter(
-                (entry) =>
-                    !(
-                        resettleDerivedDrawings &&
-                        isDerivedDrawingChangePath(
-                            entry.path,
-                            item.originatingGlyphName
-                        )
+        const eligibleEntries = item.entries.filter(
+            (entry) =>
+                !(
+                    resettleDerivedDrawings &&
+                    isDerivedDrawingChangePath(
+                        entry.path,
+                        item.originatingGlyphName
                     )
-            )
-            .flatMap(conflictTouchPathsForEntry);
+                )
+        );
+        const paths = eligibleEntries.flatMap(conflictTouchPathsForEntry);
         if (!paths.length) {
             return false;
         }
+        const { structurallyChangedGlyphs, drawingSetChangedGlyphs } =
+            this._interpolatingConflictGlyphSets(item, eligibleEntries);
         const stack = buildHistoryStackItems(this._changeLog);
         for (const other of stack) {
             if (other.id === item.id || !other.isActive) {
@@ -17598,6 +17625,48 @@ export class PatchSyncEngine {
                 )
             ) {
                 return true;
+            }
+            if (structurallyChangedGlyphs.size > 0) {
+                const otherAddsOrRemovesDrawing = other.entries.some(
+                    (otherEntry) => {
+                        if (
+                            this._isEntryOnBackgroundDrawing(otherEntry, other)
+                        ) {
+                            return false;
+                        }
+                        const glyphName = entryChangesDrawingSet(otherEntry);
+                        return Boolean(
+                            glyphName &&
+                            structurallyChangedGlyphs.has(glyphName)
+                        );
+                    }
+                );
+                if (otherAddsOrRemovesDrawing) {
+                    return true;
+                }
+            }
+            if (drawingSetChangedGlyphs.size > 0) {
+                const otherEditsInterpolatingDrawing = other.entries.some(
+                    (otherEntry) => {
+                        if (
+                            this._isEntryOnBackgroundDrawing(otherEntry, other)
+                        ) {
+                            return false;
+                        }
+                        const segs = historyPathSegments(
+                            String(otherEntry.path || '')
+                        );
+                        return (
+                            segs.length >= 3 &&
+                            segs[0] === 'glyphs' &&
+                            segs[2] === 'layers' &&
+                            drawingSetChangedGlyphs.has(segs[1])
+                        );
+                    }
+                );
+                if (otherEditsInterpolatingDrawing) {
+                    return true;
+                }
             }
         }
         return false;

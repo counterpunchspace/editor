@@ -1,4 +1,4 @@
-import { recordCollabTrace } from './collab-trace';
+import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
 import { subscribeDocumentLoaded } from './cloud-adapter-held-deltas';
 import {
     applyUnsentRowsInOrder,
@@ -630,10 +630,13 @@ export class CloudLiveSession {
         );
         return {
             adapters,
-            accessRevoked: adapters.some((snapshot) => snapshot.accessRevoked),
-            reconnectForbidden: adapters.some(
-                (snapshot) => snapshot.reconnectForbidden
-            ),
+            accessRevoked:
+                this._accessRevoked ||
+                adapters.some((snapshot) => snapshot.accessRevoked),
+            reconnectForbidden:
+                this._accessRevoked ||
+                this._signedOut ||
+                adapters.some((snapshot) => snapshot.reconnectForbidden),
             lastClose: withClose?.lastClose ?? null,
             lastServerError: withError?.lastServerError ?? null,
             roomToken: core?.roomToken ?? adapters[0]?.roomToken ?? null,
@@ -2881,10 +2884,12 @@ export class CloudLiveSession {
 
     private async _completeSessionReadyBarrier(): Promise<void> {
         const stayConnected = this._readyOnce;
-        recordCollabTrace('session-ready-barrier', [], {
-            reconnect: stayConnected,
-            caller: new Error().stack?.split('\n').slice(2, 6) ?? []
-        });
+        if (isCollabTraceOn()) {
+            recordCollabTrace('session-ready-barrier', [], {
+                reconnect: stayConnected,
+                caller: new Error().stack?.split('\n').slice(2, 6) ?? []
+            });
+        }
         if (!stayConnected) {
             this._options.onConnectionStatus?.('syncing', 'Catching up');
         }

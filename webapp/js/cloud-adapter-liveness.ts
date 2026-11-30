@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * CloudAdapter ping / liveness / reconnect-timer helpers.
  * Installed onto CloudAdapter.prototype from cloud-adapter.ts.
@@ -8,10 +7,25 @@ import {
     CLOUD_LIVENESS_STALE_MS,
     CLOUD_PING_INTERVAL_MS
 } from './cloud-adapter-support';
-import { reconnectAfterTimeout } from './cloud-adapter-timeouts';
+import {
+    reconnectAfterTimeout,
+    type CloudAdapterTimeoutHost
+} from './cloud-adapter-timeouts';
+import { Logger } from './logger';
+
+const console = new Logger('CloudAdapter');
+
+export interface CloudAdapterLivenessHost extends CloudAdapterTimeoutHost {
+    _livenessTimer: ReturnType<typeof setInterval> | null;
+    _reconnectTimer: ReturnType<typeof setTimeout> | null;
+    _livenessTimeoutCount: number;
+    _startLiveness(): void;
+    _sendPing(): void;
+    _checkLiveness(): void;
+}
 
 export const cloudAdapterLivenessMethods = {
-    _startLiveness(): void {
+    _startLiveness(this: CloudAdapterLivenessHost): void {
         this._stopLiveness();
         if (this._destroyed || !this._ws) {
             return;
@@ -24,14 +38,14 @@ export const cloudAdapterLivenessMethods = {
         }, CLOUD_PING_INTERVAL_MS);
     },
 
-    _stopLiveness(): void {
+    _stopLiveness(this: CloudAdapterLivenessHost): void {
         if (this._livenessTimer !== null) {
             clearInterval(this._livenessTimer);
             this._livenessTimer = null;
         }
     },
 
-    _sendPing(): void {
+    _sendPing(this: CloudAdapterLivenessHost): void {
         const ws = this._ws;
         const openReadyState =
             typeof WebSocket !== 'undefined' &&
@@ -50,7 +64,7 @@ export const cloudAdapterLivenessMethods = {
         }
     },
 
-    _checkLiveness(): void {
+    _checkLiveness(this: CloudAdapterLivenessHost): void {
         if (this._destroyed || !this._ws || !this._lastInboundMessageAt) {
             return;
         }
@@ -68,7 +82,7 @@ export const cloudAdapterLivenessMethods = {
         });
     },
 
-    _clearReconnectTimer(): void {
+    _clearReconnectTimer(this: CloudAdapterLivenessHost): void {
         if (this._reconnectTimer !== null) {
             clearTimeout(this._reconnectTimer);
             this._reconnectTimer = null;

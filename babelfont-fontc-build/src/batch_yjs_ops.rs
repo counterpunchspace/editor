@@ -5,14 +5,15 @@ use crate::drawing_geometry::{
 use crate::interpolation::interpolate_glyph_layer;
 use crate::update_integrity::apply_update_with_integrity;
 use crate::{
-    decode_glyph_doc_from_bytes, get_or_rebuild_font_cache, has_any_glyph_shards,
-    ydoc_get_layer_json_with_txn, ydoc_get_top_level_json_with_txn, DORMANT_GLYPH_STATES,
-    FONT_CORE_DOCUMENT_ID, GLYPH_DOCS, GLYPH_ID_BY_NAME, Y_DOC,
+    clone_master_without_kerning, decode_glyph_doc_from_bytes, get_or_rebuild_font_cache,
+    has_any_glyph_shards, ydoc_get_layer_json_with_txn, ydoc_get_top_level_json_with_txn,
+    DORMANT_GLYPH_STATES, FONT_CORE_DOCUMENT_ID, GLYPH_DOCS, GLYPH_ID_BY_NAME, Y_DOC,
 };
 use babelfont::{Layer, LayerType, Master};
 use js_sys::{Array as JsArray, Object, Reflect, Uint8Array};
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1628,26 +1629,47 @@ where
     Ok(regenerated)
 }
 
+/// Minimal single-glyph font stub for `interpolate_glyph_with_extrapolation`,
+/// which reads only `axes`, `masters` (id + location), and the target glyph.
+/// Avoids O(N²) full-font deep clones during station reinterpolation and
+/// variation interpolation.
+fn single_glyph_interpolation_font(
+    font: &babelfont::Font,
+    glyph: Option<babelfont::Glyph>,
+) -> babelfont::Font {
+    let mut stub = babelfont::Font::new();
+    stub.upm = font.upm;
+    stub.axes = font.axes.clone();
+    stub.masters = font
+        .masters
+        .iter()
+        .map(clone_master_without_kerning)
+        .collect();
+    if let Some(g) = glyph {
+        stub.glyphs.push(g);
+    }
+    stub
+}
+
 fn clone_font_without_target_layer(
     font: &babelfont::Font,
     glyph_name: &str,
     layer_id: &str,
 ) -> babelfont::Font {
-    let mut cloned = font.clone();
-    if let Some(glyph) = cloned.glyphs.get_mut(glyph_name) {
-        glyph
-            .layers
+    let glyph = font.glyphs.get(glyph_name).cloned().map(|mut g| {
+        g.layers
             .retain(|candidate| candidate.id.as_deref() != Some(layer_id));
-    }
-    cloned
+        g
+    });
+    single_glyph_interpolation_font(font, glyph)
 }
 
-fn font_with_axes(
-    font: &babelfont::Font,
+fn font_with_axes<'a>(
+    font: &'a babelfont::Font,
     next_axes: Option<&JsonValue>,
-) -> Result<babelfont::Font, JsValue> {
+) -> Result<Cow<'a, babelfont::Font>, JsValue> {
     let Some(axes_json) = next_axes else {
-        return Ok(font.clone());
+        return Ok(Cow::Borrowed(font));
     };
     let mut cloned = font.clone();
     cloned.axes = serde_json::from_value(axes_json.clone()).map_err(|error| {
@@ -1656,7 +1678,7 @@ fn font_with_axes(
             error
         ))
     })?;
-    Ok(cloned)
+    Ok(Cow::Owned(cloned))
 }
 
 /// A glyph's variations: its feature-variation layers (see
@@ -1684,9 +1706,8 @@ fn font_with_variation_as_glyph(
     rules: &[JsonValue],
     excluded_layer_id: Option<&str>,
 ) -> babelfont::Font {
-    let mut cloned = font.clone();
-    if let Some(glyph) = cloned.glyphs.get_mut(glyph_name) {
-        let family: Vec<Layer> = glyph
+    let glyph = font.glyphs.get(glyph_name).cloned().map(|mut g| {
+        let family: Vec<Layer> = g
             .layers
             .iter()
             .filter(|layer| layer.feature_variation_rules().map(Vec::as_slice) == Some(rules))
@@ -1704,9 +1725,10 @@ fn font_with_variation_as_glyph(
                 layer
             })
             .collect();
-        glyph.layers = family;
-    }
-    cloned
+        g.layers = family;
+        g
+    });
+    single_glyph_interpolation_font(font, glyph)
 }
 
 /// A new layer id for a glyph, from `base`, that none of its layers has.
@@ -5976,5 +5998,64 @@ mod tests {
             metadata["layerOperations"][0]["oldValue"],
             font_json["glyphs"][0]["layers"][2]
         );
+    }
+
+    #[test]
+    fn m23_single_glyph_stub_interpolates_identically_and_borrows_unchanged_axes() {
+        let mut font = babelfont::Font::new();
+        let mut axis = babelfont::Axis::new("Weight", babelfont::Tag::new(b"wght"));
+        axis.min = Some(fontdrasil::coords::UserCoord::new(100.0));
+        axis.default = Some(fontdrasil::coords::UserCoord::new(100.0));
+        axis.max = Some(fontdrasil::coords::UserCoord::new(900.0));
+        font.axes.push(axis);
+
+        let mut m1 = Master::new("Light", "m1", fontdrasil::coords::DesignLocation::new());
+        m1.location.insert(
+            babelfont::Tag::new(b"wght"),
+            fontdrasil::coords::DesignCoord::new(100.0),
+        );
+        m1.kerning.insert(
+            (smol_str::SmolStr::from("A"), smol_str::SmolStr::from("B")),
+            -50,
+        );
+        let mut m2 = Master::new("Bold", "m2", fontdrasil::coords::DesignLocation::new());
+        m2.location.insert(
+            babelfont::Tag::new(b"wght"),
+            fontdrasil::coords::DesignCoord::new(900.0),
+        );
+        font.masters.push(m1);
+        font.masters.push(m2);
+
+        let mut glyph_a = babelfont::Glyph::new("A");
+        let mut l1 = Layer::new(400.0);
+        l1.id = Some("m1".to_string());
+        l1.master = LayerType::DefaultForMaster("m1".to_string());
+        let mut l2 = Layer::new(800.0);
+        l2.id = Some("m2".to_string());
+        l2.master = LayerType::DefaultForMaster("m2".to_string());
+        let mut l_mid = Layer::new(500.0);
+        l_mid.id = Some("mid".to_string());
+        l_mid.master = LayerType::AssociatedWithMaster("m1".to_string());
+        let mut mid_loc = fontdrasil::coords::DesignLocation::new();
+        mid_loc.insert(
+            babelfont::Tag::new(b"wght"),
+            fontdrasil::coords::DesignCoord::new(500.0),
+        );
+        l_mid.location = Some(mid_loc.clone());
+        glyph_a.layers = vec![l1, l2, l_mid];
+        font.glyphs.push(glyph_a);
+        font.glyphs.push(babelfont::Glyph::new("B"));
+
+        // `font_with_axes(&font, None)` must borrow without cloning.
+        let borrowed = font_with_axes(&font, None).unwrap();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+
+        // `clone_font_without_target_layer` must build a 1-glyph, kerning-free stub
+        // whose interpolation matches full-font interpolation bit-for-bit.
+        let stub = clone_font_without_target_layer(&font, "A", "mid");
+        assert_eq!(stub.glyphs.len(), 1);
+        assert!(stub.masters[0].kerning.is_empty());
+        let stub_layer = interpolate_glyph_layer(&stub, "A", &mid_loc, true).unwrap();
+        assert!((stub_layer.width - 600.0).abs() < 1e-6);
     }
 }

@@ -34,6 +34,7 @@ export async function ensureWasmInitialized(): Promise<void> {
                     '✅ Babelfont WASM module initialized successfully'
                 );
             } catch (error) {
+                wasmInitPromise = null;
                 console.error(
                     '[WasmInit]',
                     '❌ Failed to initialize WASM:',

@@ -229,7 +229,10 @@ async function compileFullFont(): Promise<{
     await awaitStableWorkerState(
         {
             awaitWorkerDocumentSync: () =>
-                fontCompilation.awaitWorkerDocumentSync(),
+                typeof fontCompilation.awaitWorkerDocumentReadyForCompile ===
+                'function'
+                    ? fontCompilation.awaitWorkerDocumentReadyForCompile()
+                    : fontCompilation.awaitWorkerDocumentSync(),
             hasWorkerCacheDocument: () =>
                 fontCompilation.hasWorkerCacheDocument(),
             getWorkerCacheUpdatePromise: () =>
@@ -362,7 +365,13 @@ async function runBinaryFontExport(
         const compiled = await compileFullFont();
         try {
             const writable = await handle.createWritable();
-            await writable.write(new Uint8Array(compiled.bytes).buffer);
+            const writeBuffer =
+                compiled.bytes.buffer instanceof ArrayBuffer &&
+                compiled.bytes.byteOffset === 0 &&
+                compiled.bytes.byteLength === compiled.bytes.buffer.byteLength
+                    ? compiled.bytes.buffer
+                    : compiled.bytes.slice().buffer;
+            await writable.write(writeBuffer);
             await writable.close();
         } catch (error: unknown) {
             if (previousDestination) {

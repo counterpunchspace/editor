@@ -20,7 +20,7 @@ import {
     catchUpBatchOutcome,
     liveGlyphDocumentIdsFromSubset
 } from '../../cloud-live-session';
-import { recordCollabTrace } from '../../collab-trace';
+import { isCollabTraceOn, recordCollabTrace } from '../../collab-trace';
 import { isTerminalDocumentError } from '../../cloud-adapter-support';
 
 function hasCoreGlyphTopologyEntry(entries: unknown): boolean {
@@ -350,9 +350,12 @@ export const cloudPluginCatchUpMethods = {
                 : tokenByGlyphId.get(glyphId)
         }));
         // Why each glyph is fetched or not, for the collaboration trace.
-        const skipped: Record<string, string> = {};
+        const traceOn = isCollabTraceOn();
+        const skipped: Record<string, string> | null = traceOn ? {} : null;
         const skip = (target, reason: string): false => {
-            skipped[target.documentId] = reason;
+            if (skipped) {
+                skipped[target.documentId] = reason;
+            }
             return false;
         };
         const targets = selected
@@ -430,19 +433,21 @@ export const cloudPluginCatchUpMethods = {
                 }
                 return true;
             });
-        recordCollabTrace(
-            'catch-up',
-            selected
-                .map((entry) => bridge.glyphNameForId?.(entry.glyphId))
-                .filter(Boolean),
-            {
-                fetch: targets.map(
-                    (target) =>
-                        `${target.documentId} ${target.expectedRevision ?? '-'}`
-                ),
-                skipped
-            }
-        );
+        if (traceOn) {
+            recordCollabTrace(
+                'catch-up',
+                selected
+                    .map((entry) => bridge.glyphNameForId?.(entry.glyphId))
+                    .filter(Boolean),
+                {
+                    fetch: targets.map(
+                        (target) =>
+                            `${target.documentId} ${target.expectedRevision ?? '-'}`
+                    ),
+                    skipped: skipped ?? {}
+                }
+            );
+        }
         if (!targets.length) {
             return;
         }

@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * CloudAdapter auth / initial-sync / outbound-ACK timeout arms and handlers.
  */
@@ -9,10 +8,55 @@ import {
     INITIAL_SYNC_MAX_WAIT_MS,
     INITIAL_SYNC_TIMEOUT_MS,
     OUTBOUND_ACK_MAX_WAIT_MS,
-    OUTBOUND_ACK_TIMEOUT_MS
+    OUTBOUND_ACK_TIMEOUT_MS,
+    type CloudConnectionStatus
 } from './cloud-adapter-support';
+import { Logger } from './logger';
 
-function isInitialSyncStillPending(adapter): boolean {
+const console = new Logger('CloudAdapter');
+
+export interface CloudAdapterTimeoutHost {
+    _destroyed: boolean;
+    _status: CloudConnectionStatus;
+    _ws: WebSocket | null;
+    _clientId: string | null;
+    _hasSynced: boolean;
+    _initialServerStateApplied: boolean;
+    _initialSyncDurable: boolean;
+    _lastInboundMessageAt: number;
+    _lastReconnectReason: string | null;
+    _initialSyncTimer: ReturnType<typeof setTimeout> | null;
+    _outboundAckTimer: ReturnType<typeof setTimeout> | null;
+    _authenticationTimer: ReturnType<typeof setTimeout> | null;
+    _authenticationStartedAt: number;
+    _outboundAckSentAtBySeq: Map<number, number>;
+    _clearReconnectTimer?(): void;
+    _stopLiveness(): void;
+    _clearAuthenticationTimeout(): void;
+    _clearInitialSyncTimeout(): void;
+    _clearOutboundAckTimeout(): void;
+    _setStatus(status: CloudConnectionStatus, detail?: string): void;
+    _markVisibleRebaselineNeeded(): void;
+    _resetBootstrapStateForReconnect(): void;
+    _abandonSocketState(): void;
+    _requestSocketClose(
+        ws: WebSocket | null | undefined,
+        code: number,
+        reason: string
+    ): void;
+    _scheduleReconnect(): void;
+    _armInitialSyncTimeout(startedAt?: number, delayOverrideMs?: number): void;
+    _handleInitialSyncTimeout(): void;
+    _armOutboundAckTimeout(delayOverrideMs?: number): void;
+    _handleOutboundAckTimeout(seq: number): void;
+    _armAuthenticationTimeout(
+        ws: WebSocket,
+        startedAt?: number,
+        delayOverrideMs?: number
+    ): void;
+}
+
+function isInitialSyncStillPending(adapter: CloudAdapterTimeoutHost): boolean {
     if (
         adapter._destroyed ||
         adapter._status !== 'syncing' ||
@@ -30,12 +74,12 @@ function isInitialSyncStillPending(adapter): boolean {
 }
 
 export function teardownSocketForReconnect(
-    adapter,
+    adapter: CloudAdapterTimeoutHost,
     options: {
         reason: string;
         ws?: WebSocket;
         clearReconnectTimer?: boolean;
-        status?: { status: string; detail: string };
+        status?: { status: CloudConnectionStatus; detail: string };
     }
 ): void {
     if (options.clearReconnectTimer) {
@@ -69,7 +113,7 @@ export function teardownSocketForReconnect(
 }
 
 export function reconnectAfterTimeout(
-    adapter,
+    adapter: CloudAdapterTimeoutHost,
     options: {
         reason: string;
         detail: string;
@@ -88,6 +132,7 @@ export function reconnectAfterTimeout(
 
 export const cloudAdapterTimeoutMethods = {
     _armInitialSyncTimeout(
+        this: CloudAdapterTimeoutHost,
         startedAt = Date.now(),
         delayOverrideMs = INITIAL_SYNC_TIMEOUT_MS
     ): void {
@@ -115,14 +160,17 @@ export const cloudAdapterTimeoutMethods = {
         }, delayOverrideMs);
     },
 
-    _clearInitialSyncTimeout(): void {
+    _clearInitialSyncTimeout(this: CloudAdapterTimeoutHost): void {
         if (this._initialSyncTimer !== null) {
             clearTimeout(this._initialSyncTimer);
             this._initialSyncTimer = null;
         }
     },
 
-    _armOutboundAckTimeout(delayOverrideMs?: number): void {
+    _armOutboundAckTimeout(
+        this: CloudAdapterTimeoutHost,
+        delayOverrideMs?: number
+    ): void {
         this._clearOutboundAckTimeout();
         const oldestPendingEntry = this._outboundAckSentAtBySeq
             .entries()
@@ -146,14 +194,14 @@ export const cloudAdapterTimeoutMethods = {
         }, delayMs);
     },
 
-    _clearOutboundAckTimeout(): void {
+    _clearOutboundAckTimeout(this: CloudAdapterTimeoutHost): void {
         if (this._outboundAckTimer !== null) {
             clearTimeout(this._outboundAckTimer);
             this._outboundAckTimer = null;
         }
     },
 
-    _handleInitialSyncTimeout(): void {
+    _handleInitialSyncTimeout(this: CloudAdapterTimeoutHost): void {
         if (!isInitialSyncStillPending(this)) {
             return;
         }
@@ -169,7 +217,10 @@ export const cloudAdapterTimeoutMethods = {
         });
     },
 
-    _handleOutboundAckTimeout(seq: number): void {
+    _handleOutboundAckTimeout(
+        this: CloudAdapterTimeoutHost,
+        seq: number
+    ): void {
         if (
             this._destroyed ||
             (this._status !== 'connected' && this._status !== 'syncing')
@@ -212,6 +263,7 @@ export const cloudAdapterTimeoutMethods = {
     },
 
     _armAuthenticationTimeout(
+        this: CloudAdapterTimeoutHost,
         ws: WebSocket,
         startedAt = Date.now(),
         delayOverrideMs = AUTHENTICATION_TIMEOUT_MS
@@ -248,7 +300,7 @@ export const cloudAdapterTimeoutMethods = {
         }, delayOverrideMs);
     },
 
-    _clearAuthenticationTimeout(): void {
+    _clearAuthenticationTimeout(this: CloudAdapterTimeoutHost): void {
         if (this._authenticationTimer !== null) {
             clearTimeout(this._authenticationTimer);
             this._authenticationTimer = null;

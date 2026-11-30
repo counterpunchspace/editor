@@ -39,6 +39,7 @@ import {
 } from './cloud-adapter-bootstrap';
 import {
     emitShardIoProgress,
+    getCloudRequestHeaders,
     shardIoConcurrency,
     shardIoTotals,
     sha256Digest,
@@ -121,7 +122,9 @@ export const cloudAdapterShardIoMethods = {
                     method: 'POST',
                     credentials: 'include',
                     cache: 'no-store',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: getCloudRequestHeaders({
+                        'Content-Type': 'application/json'
+                    }),
                     body: JSON.stringify({ glyphCount })
                 }
             );
