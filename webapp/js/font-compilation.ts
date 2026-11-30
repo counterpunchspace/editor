@@ -1294,7 +1294,7 @@ export class FontCompilation {
             return false;
         }
 
-        let createdWorker: Worker | null = null;
+        let activeWorkerRef: Worker | null = null;
         try {
             timelineMark('fontCompilation.initialize.createWorker');
             const prestartedWorker =
@@ -1307,14 +1307,15 @@ export class FontCompilation {
                     : null;
 
             if (prestartedWorker) {
+                activeWorkerRef = prestartedWorker;
                 this.worker = prestartedWorker;
                 window.__fontcWorker = undefined;
                 timelineMark(
                     'fontCompilation.initialize.adoptedPrestartedWorker'
                 );
             } else {
-                createdWorker = new Worker('js/fontc-worker.js');
-                this.worker = createdWorker;
+                activeWorkerRef = new Worker('js/fontc-worker.js');
+                this.worker = activeWorkerRef;
             }
             this.lastEditingSubsetKey = null;
 
@@ -1397,9 +1398,11 @@ export class FontCompilation {
 
             return true;
         } catch (error: any) {
-            if (createdWorker) {
+            if (activeWorkerRef) {
                 try {
-                    createdWorker.terminate();
+                    activeWorkerRef.onmessage = null;
+                    activeWorkerRef.onerror = null;
+                    activeWorkerRef.terminate();
                 } catch {
                     // Best-effort worker cleanup
                 }
@@ -2453,16 +2456,10 @@ export class FontCompilation {
                 new Set((subsetGlyphs || []).filter((glyph) => !!glyph))
             ).sort();
             const subsetKey = normalizedSubsetGlyphs.join('\u001f');
-            const selectedFeaturesKey = Array.from(
-                new Set(
-                    (requestMeta?.selectedFeatures || []).filter(
-                        (feature) => !!feature
-                    )
-                )
-            )
-                .sort()
-                .join('\u001f');
-            const layoutClosureKey = `${subsetKey}\u001e${selectedFeaturesKey}`;
+            // Rust GSUB layout closure closes over all GSUB rules independent of
+            // UI-toggled `selectedFeatures`; keep the trailing separator format
+            // without poisoning the closure key on feature toggles.
+            const layoutClosureKey = `${subsetKey}\u001e`;
 
             await this.awaitWorkerDocumentReadyForCompile();
 

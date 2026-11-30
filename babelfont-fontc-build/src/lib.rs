@@ -706,8 +706,18 @@ where
         // `base_arc` in `FILTERED_FONT_CACHE` is already baked for every untouched
         // layer. Bake ONLY newly deserialized resting layers (not in
         // `skip_bake_targets`) so untouched automatic `=+/-=` composites are never
-        // shifted cumulatively.
+        // shifted cumulatively. If a sparse update omits `"shapes"` on an
+        // automatic-aligned layer, `incoming_layer.shapes` still holds the
+        // already-baked transforms from `existing_layer`, so bail out to a clean
+        // filter pass from unbaked `SUBSET_FONT_CACHE` instead of double-baking.
         if skip_bake_targets.map_or(true, |skip| !skip.contains(target)) {
+            if layer_is_automatic_aligned(&incoming_layer)
+                && layer_json
+                    .as_object()
+                    .is_some_and(|fields| !fields.contains_key("shapes"))
+            {
+                return Ok(None);
+            }
             let glyph_left_key =
                 format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
             bake_automatic_sidebearing_offset_on_layer(&mut incoming_layer, &glyph_left_key);
@@ -2493,33 +2503,91 @@ fn collect_fea_parse_universe_names_from_json(
     }
 }
 
+fn collect_catalog_entry_name_from_yrs<T: ReadTxn>(
+    entry: yrs::types::Value,
+    txn: &T,
+    names: &mut HashSet<String>,
+) {
+    match entry {
+        yrs::types::Value::YMap(map) => {
+            if matches!(
+                map.get(txn, "deleted"),
+                Some(yrs::types::Value::Any(yrs::Any::Bool(true)))
+            ) {
+                return;
+            }
+            match map.get(txn, "name") {
+                Some(yrs::types::Value::Any(yrs::Any::String(name))) => {
+                    names.insert(name.to_string());
+                }
+                Some(yrs::types::Value::YText(text)) => {
+                    names.insert(text.get_string(txn));
+                }
+                _ => {}
+            }
+        }
+        yrs::types::Value::Any(yrs::Any::Map(map)) => {
+            if matches!(map.get("deleted"), Some(yrs::Any::Bool(true))) {
+                return;
+            }
+            if let Some(yrs::Any::String(name)) = map.get("name") {
+                names.insert(name.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_fea_parse_universe_names_from_ydoc(names: &mut HashSet<String>) {
     if let Ok(core_guard) = Y_DOC.lock() {
         if let Some(core) = core_guard.as_ref() {
             let txn = core.transact();
             if let Some(font_map) = txn.get_map("font") {
                 if let Some(order_val) = font_map.get(&txn, "glyphOrder") {
-                    if let Ok(serde_json::Value::Array(order)) = yrs_value_to_json(order_val, &txn)
-                    {
-                        for name in order {
-                            if let Some(name) = name.as_str() {
-                                names.insert(name.to_string());
+                    match order_val {
+                        yrs::types::Value::YArray(order) => {
+                            for item in order.iter(&txn) {
+                                match item {
+                                    yrs::types::Value::Any(yrs::Any::String(name)) => {
+                                        names.insert(name.to_string());
+                                    }
+                                    yrs::types::Value::YText(text) => {
+                                        names.insert(text.get_string(&txn));
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
+                        yrs::types::Value::Any(yrs::Any::Array(order)) => {
+                            for item in order.iter() {
+                                if let yrs::Any::String(name) = item {
+                                    names.insert(name.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(catalog_val) = font_map.get(&txn, "glyphCatalog") {
-                    if let Ok(serde_json::Value::Object(catalog)) =
-                        yrs_value_to_json(catalog_val, &txn)
-                    {
-                        for entry in catalog.values() {
-                            if entry.get("deleted").and_then(|v| v.as_bool()) == Some(true) {
-                                continue;
-                            }
-                            if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
-                                names.insert(name.to_string());
+                    match catalog_val {
+                        yrs::types::Value::YMap(catalog) => {
+                            for (_, entry) in catalog.iter(&txn) {
+                                collect_catalog_entry_name_from_yrs(entry, &txn, names);
                             }
                         }
+                        yrs::types::Value::Any(yrs::Any::Map(catalog)) => {
+                            for entry in catalog.values() {
+                                if let yrs::Any::Map(map) = entry {
+                                    if matches!(map.get("deleted"), Some(yrs::Any::Bool(true))) {
+                                        continue;
+                                    }
+                                    if let Some(yrs::Any::String(name)) = map.get("name") {
+                                        names.insert(name.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -4219,6 +4287,25 @@ fn cached_fea_text_for_error_context(options: &CompilationOptions) -> String {
     stub.features.to_fea()
 }
 
+fn finalize_cached_compile_result(
+    result: Result<Vec<u8>, BabelfontError>,
+    options: &CompilationOptions,
+    context: &str,
+) -> Result<Vec<u8>, JsValue> {
+    match result {
+        Ok(compiled) => Ok(zero_head_timestamps(compiled)),
+        Err(err) => {
+            let fea_text = cached_fea_text_for_error_context(options);
+            Err(feature_debug_error_from_babelfont_error(
+                "Compilation failed",
+                &err,
+                &fea_text,
+                context,
+            ))
+        }
+    }
+}
+
 fn compile_filtered_with_feature_debug_context(
     mut font: babelfont::Font,
     options: &CompilationOptions,
@@ -4234,18 +4321,7 @@ fn compile_filtered_with_feature_debug_context(
         // delegate to BabelfontIrSource::compile.
         BabelfontIrSource::compile(font, options.clone())
     };
-    match result {
-        Ok(compiled) => Ok(zero_head_timestamps(compiled)),
-        Err(err) => {
-            let fea_text = cached_fea_text_for_error_context(options);
-            Err(feature_debug_error_from_babelfont_error(
-                "Compilation failed",
-                &err,
-                &fea_text,
-                context,
-            ))
-        }
-    }
+    finalize_cached_compile_result(result, options, context)
 }
 
 fn compile_with_feature_debug_context(
@@ -4273,18 +4349,8 @@ fn compile_cached_with_feature_debug_context(
     context: &str,
 ) -> Result<Vec<u8>, JsValue> {
     prepare_features_for_compile(&mut font, options);
-    match BabelfontIrSource::compile(font, options.clone()) {
-        Ok(compiled) => Ok(zero_head_timestamps(compiled)),
-        Err(err) => {
-            let fea_text = cached_fea_text_for_error_context(options);
-            Err(feature_debug_error_from_babelfont_error(
-                "Compilation failed",
-                &err,
-                &fea_text,
-                context,
-            ))
-        }
-    }
+    let result = BabelfontIrSource::compile(font, options.clone());
+    finalize_cached_compile_result(result, options, context)
 }
 
 /// OpenType checksum: the sum of big-endian u32 words, zero-padded.
@@ -8803,19 +8869,26 @@ pub fn get_glyphs_json_batch(glyph_names_json: &str) -> Result<String, JsValue> 
         return Ok("[]".to_string());
     }
     let font = get_or_rebuild_font_cache()?;
-    let index_guard = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
-    let mut matched: Vec<&babelfont::Glyph> = Vec::with_capacity(glyph_names.len());
-    for name in &glyph_names {
-        if let Some(idx) = index_guard.as_ref().and_then(|map| map.get(name)).copied() {
-            if let Some(glyph) = font.glyphs.get_by_index(idx) {
-                matched.push(glyph);
-                continue;
+    let matched: Vec<&babelfont::Glyph> = {
+        let index_guard = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
+        let mut out = Vec::with_capacity(glyph_names.len());
+        for name in &glyph_names {
+            if let Some(idx) = index_guard.as_ref().and_then(|map| map.get(name)).copied() {
+                if let Some(glyph) = font
+                    .glyphs
+                    .get_by_index(idx)
+                    .filter(|glyph| glyph.name.as_str() == name.as_str())
+                {
+                    out.push(glyph);
+                    continue;
+                }
+            }
+            if let Some(glyph) = font.glyphs.get(name.as_str()) {
+                out.push(glyph);
             }
         }
-        if let Some(glyph) = font.glyphs.get(name.as_str()) {
-            matched.push(glyph);
-        }
-    }
+        out
+    };
     serde_json::to_string(&matched)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize glyph batch: {}", e)))
 }
@@ -8837,13 +8910,13 @@ pub fn interpolate_glyph(
     extrapolate: bool,
     root_layer_ids_json: &str,
 ) -> Result<String, JsValue> {
-    let mut interpolation_font = generation_font_for_glyphs(&[glyph_name])?;
     let mut root_layer_ids: Vec<String> = serde_json::from_str(root_layer_ids_json)
         .map_err(|e| JsValue::from_str(&format!("Root layer IDs parse error: {}", e)))?;
     root_layer_ids.sort();
     root_layer_ids.dedup();
 
     if !root_layer_ids.is_empty() {
+        let mut interpolation_font = generation_font_for_glyphs(&[glyph_name])?;
         let domain = root_layer_ids.join(",");
         let root_layer_ids = root_layer_ids.into_iter().collect::<HashSet<_>>();
         let root_glyph = interpolation_font
@@ -8882,12 +8955,8 @@ pub fn interpolate_glyph(
         );
     }
 
-    glyph_outlines::interpolate_glyph_json_cached(
-        &interpolation_font,
-        glyph_name,
-        location_json,
-        extrapolate,
-    )
+    let font = get_or_rebuild_font_cache()?;
+    glyph_outlines::interpolate_glyph_json_cached(&font, glyph_name, location_json, extrapolate)
 }
 
 /// Get outlines for multiple glyphs with optional component flattening
@@ -8913,7 +8982,7 @@ pub fn get_glyphs_outlines(
         &glyph_names,
         location_json,
         flatten_components,
-        |missing| generation_font_for_glyphs(missing),
+        |_| get_or_rebuild_font_cache(),
     )
 }
 
@@ -8926,8 +8995,8 @@ pub fn get_glyphs_overview_binary(
 ) -> Result<Vec<u8>, JsValue> {
     let glyph_names: Vec<String> = serde_json::from_str(glyph_names_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse glyph names: {}", e)))?;
-    glyph_outlines::get_glyphs_overview_binary_lazy(&glyph_names, location_json, |missing| {
-        generation_font_for_glyphs(missing)
+    glyph_outlines::get_glyphs_overview_binary_lazy(&glyph_names, location_json, |_| {
+        get_or_rebuild_font_cache()
     })
 }
 
@@ -10467,6 +10536,40 @@ pub fn set_debug_font_cache_max_bytes(max_bytes: u32) {
         .set_max_bytes(max_bytes as usize);
 }
 
+/// CW-05: non-nested debug cache lookup (drop settings lock before bytes lock).
+fn lookup_debug_cached_font_hash(settings_key: &str) -> Option<String> {
+    let font_hash = DEBUG_SETTINGS_TO_FONT_HASH_CACHE
+        .lock()
+        .unwrap()
+        .get(settings_key)
+        .cloned()?;
+    if DEBUG_FONT_BYTES_CACHE
+        .lock()
+        .unwrap()
+        .touch_if_present(&font_hash)
+    {
+        Some(font_hash)
+    } else {
+        None
+    }
+}
+
+/// CW-05: non-nested debug cache insert (drop bytes lock before settings lock).
+fn store_debug_cached_font(settings_key: Option<String>, compiled_font: Vec<u8>) -> String {
+    let font_hash = stable_hash_bytes(&compiled_font);
+    DEBUG_FONT_BYTES_CACHE
+        .lock()
+        .unwrap()
+        .insert(font_hash.clone(), compiled_font);
+    if let Some(key) = settings_key {
+        DEBUG_SETTINGS_TO_FONT_HASH_CACHE
+            .lock()
+            .unwrap()
+            .insert(key, font_hash.clone());
+    }
+    font_hash
+}
+
 /// Compile the committed-state debug cached font using the last primed debug
 /// layout closure subset. Returns a stable hash key for retrieving the cached
 /// font bytes via get_debug_cached_font_bytes().
@@ -10499,19 +10602,8 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
         &compilation_options,
     );
 
-    if let Some(font_hash) = DEBUG_SETTINGS_TO_FONT_HASH_CACHE
-        .lock()
-        .unwrap()
-        .get(&settings_key)
-        .cloned()
-    {
-        if DEBUG_FONT_BYTES_CACHE
-            .lock()
-            .unwrap()
-            .touch_if_present(&font_hash)
-        {
-            return Ok(font_hash);
-        }
+    if let Some(font_hash) = lookup_debug_cached_font_hash(&settings_key) {
+        return Ok(font_hash);
     }
 
     let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
@@ -10528,18 +10620,7 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
         &compilation_options,
         "compile_debug_cached_font_from_last_layout_closure",
     )?;
-    let font_hash = stable_hash_bytes(&compiled_font);
-
-    DEBUG_FONT_BYTES_CACHE
-        .lock()
-        .unwrap()
-        .insert(font_hash.clone(), compiled_font);
-    DEBUG_SETTINGS_TO_FONT_HASH_CACHE
-        .lock()
-        .unwrap()
-        .insert(settings_key, font_hash.clone());
-
-    Ok(font_hash)
+    Ok(store_debug_cached_font(Some(settings_key), compiled_font))
 }
 
 fn get_debug_cached_font_bytes_arc(font_hash: &str) -> Result<Arc<Vec<u8>>, JsValue> {
@@ -10658,20 +10739,8 @@ pub fn compile_cached_font_to_debug_hash(options: &JsValue) -> Result<String, Js
             &subset_key,
             &compilation_options,
         );
-        // CW-05: non-nested debug cache lookups (drop settings lock before bytes lock).
-        if let Some(font_hash) = DEBUG_SETTINGS_TO_FONT_HASH_CACHE
-            .lock()
-            .unwrap()
-            .get(&key)
-            .cloned()
-        {
-            if DEBUG_FONT_BYTES_CACHE
-                .lock()
-                .unwrap()
-                .touch_if_present(&font_hash)
-            {
-                return Ok(font_hash);
-            }
+        if let Some(font_hash) = lookup_debug_cached_font_hash(&key) {
+            return Ok(font_hash);
         }
         Some(key)
     } else {
@@ -10679,18 +10748,7 @@ pub fn compile_cached_font_to_debug_hash(options: &JsValue) -> Result<String, Js
     };
 
     let compiled_font = compile_cached_font(options)?;
-    let font_hash = stable_hash_bytes(&compiled_font);
-    DEBUG_FONT_BYTES_CACHE
-        .lock()
-        .unwrap()
-        .insert(font_hash.clone(), compiled_font);
-    if let Some(key) = settings_key {
-        DEBUG_SETTINGS_TO_FONT_HASH_CACHE
-            .lock()
-            .unwrap()
-            .insert(key, font_hash.clone());
-    }
-    Ok(font_hash)
+    Ok(store_debug_cached_font(settings_key, compiled_font))
 }
 
 /// Compile the cached font to TTF
@@ -22004,5 +22062,106 @@ mod tests {
         assert!(!glyph_name_has_var_suffix("a.VAR", "a"));
         assert!(!glyph_name_has_var_suffix("a.alt.VAR.0", "a"));
         assert!(!glyph_name_has_var_suffix("a", "a"));
+    }
+
+    #[test]
+    fn m21_sparse_layer_commit_without_shapes_bails_instead_of_double_baking_auto_offset() {
+        let mut font = babelfont::Font::new();
+        let mut glyph = babelfont::Glyph::new("Aacute");
+        let mut layer = babelfont::Layer::new(600.0);
+        layer.id = Some("layer-1".to_string());
+        layer.format_specific.insert(
+            GLYPHS_LAYER_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("=+20"),
+        );
+        let mut comp = babelfont::Component {
+            reference: "A".into(),
+            ..Default::default()
+        };
+        comp.format_specific.insert(
+            GLYPHS_COMPONENT_ALIGNMENT_KEY.to_string(),
+            serde_json::json!(1),
+        );
+        // Simulate an already-baked layer inside FILTERED_FONT_CACHE (+20 applied).
+        comp.transform.translation.0 = 20.0;
+        layer.shapes.push(babelfont::Shape::Component(comp));
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph);
+        let base_arc = Arc::new(font);
+
+        let target = LayerTarget {
+            glyph_name: "Aacute".to_string(),
+            layer_id: "layer-1".to_string(),
+        };
+        // Sparse commit omitting "shapes" (e.g. width-only update) with skip_bake_targets=None.
+        let sparse_width_only = serde_json::json!({ "width": 620.0 });
+        let result = parse_and_validate_filtered_layer_patches(
+            &base_arc,
+            std::iter::once((&target, &sparse_width_only)),
+            None,
+        )
+        .expect("parse_and_validate_filtered_layer_patches should not error");
+        assert!(
+            result.is_none(),
+            "sparse commit omitting shapes on an automatic-aligned layer must bail to clean filter pass instead of double-baking"
+        );
+    }
+
+    #[test]
+    fn m21_get_glyphs_json_batch_guards_against_stale_index_cache() {
+        reset_ydoc_set();
+
+        let mut font = babelfont::Font::new();
+        font.glyphs.push(babelfont::Glyph::new("alpha"));
+        font.glyphs.push(babelfont::Glyph::new("beta"));
+        install_native_font_cache(font);
+
+        // Corrupt CANONICAL_GLYPH_INDEX_CACHE so "alpha" points at index 1 ("beta").
+        {
+            let mut idx_guard = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
+            let map = idx_guard.get_or_insert_with(HashMap::new);
+            map.insert("alpha".to_string(), 1);
+            map.insert("beta".to_string(), 0);
+        }
+
+        let batch_json = get_glyphs_json_batch(r#"["alpha"]"#).expect("get_glyphs_json_batch");
+        let parsed: serde_json::Value = serde_json::from_str(&batch_json).unwrap();
+        assert_eq!(
+            parsed[0]["name"].as_str(),
+            Some("alpha"),
+            "get_glyphs_json_batch must verify glyph.name and fall back when index cache is stale"
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m21_collect_fea_parse_universe_names_from_ydoc_reads_directly_without_deleted() {
+        reset_ydoc_set();
+
+        let doc = yrs::Doc::new();
+        {
+            let font_map = doc.get_or_insert_map("font");
+            let mut txn = doc.transact_mut();
+            let order = font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::from(["a", "b"]));
+            let _ = order;
+            let catalog =
+                font_map.insert(&mut txn, "glyphCatalog", yrs::MapPrelim::<yrs::Any>::new());
+            let alive = catalog.insert(&mut txn, "g1", yrs::MapPrelim::<yrs::Any>::new());
+            alive.insert(&mut txn, "name", "c.alt");
+            alive.insert(&mut txn, "deleted", false);
+            let removed = catalog.insert(&mut txn, "g2", yrs::MapPrelim::<yrs::Any>::new());
+            removed.insert(&mut txn, "name", "ghost");
+            removed.insert(&mut txn, "deleted", true);
+        }
+        *Y_DOC.lock().unwrap() = Some(doc);
+
+        let mut names = HashSet::new();
+        collect_fea_parse_universe_names_from_ydoc(&mut names);
+        assert!(names.contains("a"));
+        assert!(names.contains("b"));
+        assert!(names.contains("c.alt"));
+        assert!(!names.contains("ghost"));
+
+        reset_ydoc_set();
     }
 }

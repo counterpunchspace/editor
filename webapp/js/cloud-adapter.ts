@@ -152,11 +152,13 @@ import {
     CLOUD_COLLAB_RELOAD_MESSAGE,
     CLOUD_COLLAB_SERVICE_UPDATING_MESSAGE,
     DEFAULT_WEBSITE_BASE_URL,
+    HYDRATE_PACK_FETCH_TIMEOUT_MS,
     INITIAL_SYNC_TIMEOUT_MS,
     TERMINAL_REFUSAL_CODES,
     TRANSFER_ACTIVITY_HOLD_MS,
     CloudProtocolError,
     CloudRefusalError,
+    abortSignalWithTimeout,
     ackIsDurable,
     assertContiguousTailFrames,
     assertEncodableDocumentState,
@@ -931,7 +933,7 @@ export class CloudAdapter implements FileSystemAdapter {
             // its socket replays every row. Any other failure would leave
             // this document without the checkpoint the room's tail builds on.
             try {
-                await this._bootstrapFromR2(token, roomUrl);
+                await this._bootstrapFromR2(token, roomUrl, generation);
             } catch (error) {
                 const msg =
                     error instanceof Error ? error.message : String(error);
@@ -943,7 +945,7 @@ export class CloudAdapter implements FileSystemAdapter {
             }
             this._bootstrappedRoomState = true;
         } else if (options?.bootstrapMode !== 'skip') {
-            await this._bootstrapFromR2(token, roomUrl);
+            await this._bootstrapFromR2(token, roomUrl, generation);
             this._bootstrappedRoomState = true;
         }
         if (this._destroyed || generation !== this._connectGeneration) {
@@ -1890,7 +1892,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 // subsequent sync-request. Falls back to WebSocket-only on
                 // 404 (no checkpoint) or 503 (R2 failure).
                 try {
-                    await this._bootstrapFromR2(token, roomUrl);
+                    await this._bootstrapFromR2(token, roomUrl, generation);
                 } catch (err) {
                     const msg =
                         err instanceof Error ? err.message : String(err);
@@ -2058,13 +2060,24 @@ export class CloudAdapter implements FileSystemAdapter {
      */
     private async _bootstrapFromR2(
         token: string,
-        roomUrl: string
+        roomUrl: string,
+        generation = this._connectGeneration
     ): Promise<void> {
+        const isStale = (): boolean =>
+            this._destroyed || generation !== this._connectGeneration;
         const httpUrl = this._shardHttpUrl(roomUrl);
         this._noteTransferActivity('receiving');
         const response = await fetch(httpUrl, {
-            headers: { Authorization: `Bearer ${token}` }
+            cache: 'no-store',
+            headers: { Authorization: `Bearer ${token}` },
+            signal: abortSignalWithTimeout(
+                undefined,
+                HYDRATE_PACK_FETCH_TIMEOUT_MS
+            )
         });
+        if (isStale()) {
+            return;
+        }
 
         if (response.status === 404) {
             throw new Error('no checkpoint available (room may be new)');
@@ -2076,6 +2089,9 @@ export class CloudAdapter implements FileSystemAdapter {
 
         const checkpointLogId = response.headers.get('X-Checkpoint-Log-Id');
         const stateBytes = new Uint8Array(await response.arrayBuffer());
+        if (isStale()) {
+            return;
+        }
 
         if (stateBytes.length === 0) {
             throw new Error('empty checkpoint response');
@@ -2091,6 +2107,9 @@ export class CloudAdapter implements FileSystemAdapter {
         const expectedSha = response.headers.get('X-Snapshot-Sha256');
         if (expectedSha) {
             const actualSha = await sha256Hex(stateBytes);
+            if (isStale()) {
+                return;
+            }
             if (actualSha !== expectedSha.toLowerCase()) {
                 throw new Error('checkpoint digest mismatch');
             }
@@ -2109,6 +2128,9 @@ export class CloudAdapter implements FileSystemAdapter {
                 await this._reseedEditingWorkerFromBridgeAfterCheckpoint(
                     'R2 checkpoint bootstrap'
                 );
+                if (isStale()) {
+                    return;
+                }
             }
         }
 

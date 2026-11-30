@@ -1839,9 +1839,10 @@ export class PatchSyncEngine {
     private _sparseSession = false;
     private _sparseWorkingGlyphIds: Set<string> = new Set();
     private _depsVersion = 0;
-    private _sparseWriteClosureCache: {
-        key: string;
-        ids: string[];
+    private _sparseWriteDepsCache: {
+        version: number;
+        edges: ReturnType<typeof readFontDepsIndex>['edges'];
+        closures: Map<string, string[]>;
     } | null = null;
     /** Callback to trigger dirty marking on the font manager side */
     private _onDirty: (() => void) | null = null;
@@ -4158,19 +4159,26 @@ export class PatchSyncEngine {
             return [];
         }
         // The closure depends only on font-deps; residency is checked live.
-        const key = `${this._depsVersion}\0${sourceIds.join('\0')}`;
-        if (this._sparseWriteClosureCache?.key !== key) {
-            this._sparseWriteClosureCache = {
-                key,
-                ids: sparseWriteClosureIds({
-                    sourceIds,
-                    edges: readFontDepsIndex(this.depsDoc.getMap('deps')).edges
-                })
+        // Cache both the parsed font-deps edge map and per-source closures for
+        // the current `_depsVersion` so multi-glyph cascades do not thrash a
+        // single-entry cache and re-read the entire Y.Doc deps map per glyph.
+        if (this._sparseWriteDepsCache?.version !== this._depsVersion) {
+            this._sparseWriteDepsCache = {
+                version: this._depsVersion,
+                edges: readFontDepsIndex(this.depsDoc.getMap('deps')).edges,
+                closures: new Map()
             };
         }
-        const missing = this._sparseWriteClosureCache.ids.filter(
-            (id) => !this._hasHeldGlyphDoc(id)
-        );
+        const sourceKey = sourceIds.join('\0');
+        let closureIds = this._sparseWriteDepsCache.closures.get(sourceKey);
+        if (!closureIds) {
+            closureIds = sparseWriteClosureIds({
+                sourceIds,
+                edges: this._sparseWriteDepsCache.edges
+            });
+            this._sparseWriteDepsCache.closures.set(sourceKey, closureIds);
+        }
+        const missing = closureIds.filter((id) => !this._hasHeldGlyphDoc(id));
         if (!missing.length) {
             return [];
         }
@@ -4348,21 +4356,22 @@ export class PatchSyncEngine {
         documentId: string,
         state: YjsUpdate,
         options?: { skipRebuildIfUnchanged?: boolean }
-    ): void {
+    ): { didChange: boolean } {
         if (!state?.length) {
-            return;
+            return { didChange: false };
         }
         if (this._retiredLayoutDocs.has(documentId)) {
-            this._applyRetiredLayoutUpdate(documentId, state);
-            return;
+            const applied = this._applyRetiredLayoutUpdate(documentId, state);
+            return { didChange: applied };
         }
         if (this._isReleasedLayoutRoom(documentId)) {
-            return;
+            return { didChange: false };
         }
         if (this._isTombstonedGlyphDocument(documentId)) {
-            return;
+            return { didChange: false };
         }
         let repairedGlyphName: string | null = null;
+        let didChange = false;
         const hadFontJsonBefore = this._fontJson !== null;
         const wasStateLoadedBefore =
             this._stateLoadedDocumentIds.has(documentId);
@@ -4405,7 +4414,6 @@ export class PatchSyncEngine {
                       ? (doc.getMap('glyph').get('name') as string)
                       : null))
                 : null;
-            let didChange = false;
             const observeCheckpointTransaction = (
                 transaction: Y.Transaction
             ) => {
@@ -4514,6 +4522,7 @@ export class PatchSyncEngine {
         }
         this._assertGeometryCompleteAfterConvergedState(documentId);
         this._flushStrandedOutboxes();
+        return { didChange };
     }
 
     applyDocumentCatchUp(
@@ -4671,33 +4680,35 @@ export class PatchSyncEngine {
             ? this._readCatchUpDescription(documentId)
             : null;
         this.beginDeferredAfterSync();
+        let checkpointResult: { didChange: boolean };
         try {
-            this._applyDocumentCheckpoint(documentId, update, {
-                skipRebuildIfUnchanged: true
-            });
+            checkpointResult = this._applyDocumentCheckpoint(
+                documentId,
+                update,
+                {
+                    skipRebuildIfUnchanged: true
+                }
+            );
         } finally {
             this.endDeferredAfterSync();
         }
-        const stateAfter = wasResidentBefore
-            ? this.encodeDocumentStateVector(documentId)
-            : null;
-        const stateUnchanged = !!(
-            wasResidentBefore &&
-            stateBefore &&
-            stateAfter &&
-            stateVectorsEqual(stateBefore, stateAfter)
-        );
+        // Rely on `_applyDocumentCheckpoint`'s `afterTransaction` observer
+        // (which checks `changed`, `deleteSet`, and `afterState`) rather than
+        // comparing state vectors: Yjs delete-only updates do not advance the
+        // state vector, so comparing state vectors alone would silently skip
+        // worker sync, UI refresh, and undo conflict guards on deletions.
+        const stateUnchanged = wasResidentBefore && !checkpointResult.didChange;
         // When an already-resident (and, for glyphs, already-modeled) document
-        // did not advance its Yjs state vector, the catch-up was a no-op: skip
-        // redundant full-document worker replacement and snapshot diffing while
-        // still running the expectedRevision check below.
+        // had no Yjs transaction changes (neither structs nor deletes), the
+        // catch-up was a no-op: skip redundant full-document worker replacement
+        // and snapshot diffing while still running the expectedRevision check.
         const canSkipNoOpCatchUp =
             stateUnchanged && (!isGlyphDoc || glyphModeledBefore);
         if (!canSkipNoOpCatchUp) {
             // Catch-up brings in other people’s edits of a glyph that has no live
             // socket here; undo must not overwrite them.
             const touchedGlyphName =
-                isGlyphDoc && stateBefore && !stateUnchanged
+                isGlyphDoc && wasResidentBefore && checkpointResult.didChange
                     ? (this._glyphNameById.get(
                           documentId.slice('glyph:'.length)
                       ) ?? null)
@@ -4810,7 +4821,8 @@ export class PatchSyncEngine {
 
     /** Specific core keys of the font JSON, for scoped layout-room catch-ups. */
     private _readCoreKeysCatchUpSnapshot(
-        keys: string[]
+        keys: string[],
+        clone = true
     ): Record<string, unknown> | null {
         if (!this._fontJson) {
             return null;
@@ -4822,13 +4834,18 @@ export class PatchSyncEngine {
                 snapshot[key] = fontRecord[key];
             }
         }
-        return Object.keys(snapshot).length
+        if (!Object.keys(snapshot).length) {
+            return {};
+        }
+        return clone
             ? (cloneHistoryValue(snapshot) as Record<string, unknown>)
-            : {};
+            : snapshot;
     }
 
     /** Core keys of the font JSON; glyphs live in their own shards. */
-    private _readCoreCatchUpSnapshot(): Record<string, unknown> | null {
+    private _readCoreCatchUpSnapshot(
+        clone = true
+    ): Record<string, unknown> | null {
         if (!this._fontJson) {
             return null;
         }
@@ -4838,9 +4855,12 @@ export class PatchSyncEngine {
                 snapshot[key] = value;
             }
         }
-        return Object.keys(snapshot).length
+        if (!Object.keys(snapshot).length) {
+            return null;
+        }
+        return clone
             ? (cloneHistoryValue(snapshot) as Record<string, unknown>)
-            : null;
+            : snapshot;
     }
 
     /**
@@ -4868,10 +4888,11 @@ export class PatchSyncEngine {
             afterRoot = { glyphs: after ? [after] : [] };
         } else if (before.kind === 'layout') {
             beforeRoot = before.snapshot;
-            afterRoot = this._readCoreKeysCatchUpSnapshot(before.keys) ?? {};
+            afterRoot =
+                this._readCoreKeysCatchUpSnapshot(before.keys, false) ?? {};
         } else {
             beforeRoot = before.snapshot;
-            afterRoot = this._readCoreCatchUpSnapshot() ?? {};
+            afterRoot = this._readCoreCatchUpSnapshot(false) ?? {};
         }
         const timestamp = Date.now();
         const historyItemId = `catch-up-${documentId}-${timestamp}`;
@@ -12494,24 +12515,42 @@ export class PatchSyncEngine {
         drawingTargets: Array<{ glyphName: string; layerId: string }>
     ): DrawingFingerprintTarget[] | undefined {
         const targets = normalizeWorkerReplayTargets(drawingTargets);
-        for (const glyphName of glyphNames) {
-            this._appendGlyphDrawingFingerprintTargets(glyphName, targets);
+        if (glyphNames.size > 0) {
+            const seen = new Set(
+                targets.map((target) =>
+                    getDrawingFingerprintTargetKey(
+                        target.glyphName,
+                        target.layerId
+                    )
+                )
+            );
+            for (const glyphName of glyphNames) {
+                this._appendGlyphDrawingFingerprintTargets(
+                    glyphName,
+                    targets,
+                    seen
+                );
+            }
         }
 
-        return targets.length > 0
-            ? normalizeWorkerReplayTargets(targets)
-            : undefined;
+        return targets.length > 0 ? targets : undefined;
     }
 
     private _appendGlyphDrawingFingerprintTargets(
         glyphName: string,
-        targets: DrawingFingerprintTarget[]
+        targets: DrawingFingerprintTarget[],
+        seen?: Set<string>
     ): void {
-        const seen = new Set(
-            targets.map((target) =>
-                getDrawingFingerprintTargetKey(target.glyphName, target.layerId)
-            )
-        );
+        const seenKeys =
+            seen ??
+            new Set(
+                targets.map((target) =>
+                    getDrawingFingerprintTargetKey(
+                        target.glyphName,
+                        target.layerId
+                    )
+                )
+            );
         const pushTarget = (drawingId: string | null) => {
             if (!drawingId) {
                 return;
@@ -12520,10 +12559,10 @@ export class PatchSyncEngine {
                 glyphName,
                 drawingId
             );
-            if (seen.has(targetKey)) {
+            if (seenKeys.has(targetKey)) {
                 return;
             }
-            seen.add(targetKey);
+            seenKeys.add(targetKey);
             targets.push({ glyphName, layerId: drawingId });
         };
 
@@ -15296,7 +15335,14 @@ export class PatchSyncEngine {
             const applyPath = this._toYDocPath(
                 operation.applyPath ?? operation.path
             );
-            const pathKey = JSON.stringify(applyPath);
+            let pathKey = '';
+            for (let i = 0; i < applyPath.length; i += 1) {
+                const seg = applyPath[i];
+                if (i > 0) {
+                    pathKey += '\u0000';
+                }
+                pathKey += typeof seg === 'number' ? `#${seg}` : `$${seg}`;
+            }
             const finalValue =
                 operation.op === 'remove'
                     ? undefined
@@ -15387,19 +15433,19 @@ export class PatchSyncEngine {
                     : first.op === 'add'
                       ? ('add' as const)
                       : last.op;
+            const clonedOldValue = cloneHistoryValue(entry.originalValue);
+            const clonedFinalValue =
+                last.op === 'remove'
+                    ? undefined
+                    : cloneHistoryValue(entry.finalValue);
             collapsed.push({
                 ...last,
                 op: collapsedOp,
-                oldValue: cloneHistoryValue(entry.originalValue),
+                oldValue: clonedOldValue,
                 newValue:
-                    last.op === 'remove'
-                        ? last.newValue
-                        : cloneHistoryValue(entry.finalValue),
-                applyOldValue: cloneHistoryValue(entry.originalValue),
-                applyNewValue:
-                    last.op === 'remove'
-                        ? undefined
-                        : cloneHistoryValue(entry.finalValue)
+                    last.op === 'remove' ? last.newValue : clonedFinalValue,
+                applyOldValue: clonedOldValue,
+                applyNewValue: clonedFinalValue
             });
         }
         return collapsed;
@@ -17060,23 +17106,33 @@ export class PatchSyncEngine {
         if (doc) {
             assertDocumentWritable(doc, documentId, this._brokenScope);
         }
-        const before = doc ? Y.encodeStateVector(doc) : null;
         const baselined = this._noteHistoryReplayDocument(documentId);
+        let didChange = !doc;
         if (doc) {
-            this._transactOrMarkBroken(
-                doc,
-                documentId,
-                () => this._applyDrawingDelta(glyphName, drawingId, delta),
-                HISTORY_REPLAY_ORIGIN
-            );
+            const observeReplayTransaction = (transaction: Y.Transaction) => {
+                didChange ||=
+                    transaction.changed.size > 0 ||
+                    transaction.deleteSet.clients.size > 0 ||
+                    [...transaction.afterState].some(
+                        ([client, clock]) =>
+                            clock > (transaction.beforeState.get(client) ?? 0)
+                    );
+            };
+            doc.on('afterTransaction', observeReplayTransaction);
+            try {
+                this._transactOrMarkBroken(
+                    doc,
+                    documentId,
+                    () => this._applyDrawingDelta(glyphName, drawingId, delta),
+                    HISTORY_REPLAY_ORIGIN
+                );
+            } finally {
+                doc.off('afterTransaction', observeReplayTransaction);
+            }
         } else {
             this._applyDrawingDelta(glyphName, drawingId, delta);
         }
-        if (
-            doc &&
-            before &&
-            stateVectorsEqual(before, Y.encodeStateVector(doc))
-        ) {
+        if (doc && !didChange) {
             if (baselined) {
                 this._historyReplayBaselines?.delete(documentId);
             }
@@ -17410,12 +17466,22 @@ export class PatchSyncEngine {
                     return false;
                 }
                 const segs = historyPathSegments(touch.path);
-                return (
-                    segs.length >= 3 &&
-                    segs[0] === 'glyphs' &&
-                    segs[2] === 'layers' &&
-                    drawingSetChangedGlyphs.has(segs[1])
-                );
+                if (
+                    segs.length < 3 ||
+                    segs[0] !== 'glyphs' ||
+                    segs[2] !== 'layers' ||
+                    !drawingSetChangedGlyphs.has(segs[1])
+                ) {
+                    return false;
+                }
+                if (
+                    segs.length >= 4 &&
+                    segs[3] &&
+                    this._isBackgroundDrawing(segs[1], segs[3])
+                ) {
+                    return false;
+                }
+                return true;
             });
         }
         return false;

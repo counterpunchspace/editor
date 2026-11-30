@@ -89,8 +89,6 @@ export const cloudPluginSaveAsMethods = {
             seeder?.disconnect();
         }
 
-        this._disconnectCurrent();
-
         let attachMs = 0;
         let finalizeMs = 0;
         try {

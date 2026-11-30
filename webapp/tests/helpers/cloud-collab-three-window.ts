@@ -495,7 +495,7 @@ async function evaluateOverviewTiles<T>(
     page: Page,
     glyphNames: string[],
     location: Record<string, number>,
-    mode: 'state' | 'describe',
+    mode: 'state' | 'digest' | 'describe',
     options?: { skipFixedOutlines?: boolean; onlyFixedOutlines?: boolean }
 ): Promise<T> {
     return page.evaluate(
@@ -587,7 +587,7 @@ async function evaluateOverviewTiles<T>(
                     width?: unknown;
                 };
             }>;
-            if (evalMode === 'state') {
+            if (evalMode === 'state' || evalMode === 'digest') {
                 // Anchor order is not drawn and may differ between windows.
                 const drawable = (outline?: {
                     shapes: unknown;
@@ -606,6 +606,26 @@ async function evaluateOverviewTiles<T>(
                                       : value
                           )
                         : null;
+                const hashCanonical = async (
+                    canonical: string
+                ): Promise<string> => {
+                    const encoded = new TextEncoder().encode(canonical);
+                    if (crypto?.subtle?.digest) {
+                        const digest = await crypto.subtle.digest(
+                            'SHA-256',
+                            encoded
+                        );
+                        return Array.from(new Uint8Array(digest))
+                            .map((b) => b.toString(16).padStart(2, '0'))
+                            .join('');
+                    }
+                    let hash = 2166136261;
+                    for (let i = 0; i < encoded.length; i += 1) {
+                        hash ^= encoded[i];
+                        hash = Math.imul(hash, 16777619);
+                    }
+                    return `fnv32:${encoded.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+                };
                 if (onlyFixedOutlines) {
                     const atFixed = await outlinesAt(fixedLocation);
                     const atFixedByName = new Map(
@@ -613,6 +633,18 @@ async function evaluateOverviewTiles<T>(
                             (outline) => [outline.name, outline] as const
                         )
                     );
+                    if (evalMode === 'digest') {
+                        const canonical = JSON.stringify(
+                            names.map((name) => ({
+                                name,
+                                outline: drawable(atFixedByName.get(name))
+                            }))
+                        );
+                        return {
+                            staleNames: [],
+                            outlinesHash: await hashCanonical(canonical)
+                        };
+                    }
                     return names.map((name) => ({
                         name,
                         tileStale: false,
@@ -626,7 +658,8 @@ async function evaluateOverviewTiles<T>(
                     tiles.map((entry) => [entry.glyphName, entry])
                 );
                 const needsLegacyTileOutlines =
-                    sameLocation ||
+                    (sameLocation && evalMode === 'state') ||
+                    (sameLocation && !skipFixedOutlines) ||
                     names.some((name) => {
                         const cached = tileByName.get(name)?.cachedData;
                         return !!cached && !cached.__compiledTileGlyph;
@@ -635,6 +668,65 @@ async function evaluateOverviewTiles<T>(
                     (name) =>
                         !!tileByName.get(name)?.cachedData?.__compiledTileGlyph
                 );
+                if (evalMode === 'digest') {
+                    // Check tile staleness first so we never wastefully fetch
+                    // `outlinesAt(fixedLocation)` when any tile is still stale.
+                    const [atTileOrNull, atTileBinaryDigests] =
+                        await Promise.all([
+                            needsLegacyTileOutlines
+                                ? outlinesAt(tileLocation)
+                                : Promise.resolve(null),
+                            needsBinaryTileDigests
+                                ? binaryDigestsAt(tileLocation)
+                                : Promise.resolve(new Map<string, string>())
+                        ]);
+                    const atTile = atTileOrNull ?? [];
+                    const atTileByName = new Map(
+                        atTile.map(
+                            (outline) => [outline.name, outline] as const
+                        )
+                    );
+                    const staleNames: string[] = [];
+                    for (const name of names) {
+                        const cached = tileByName.get(name)?.cachedData;
+                        const tileStale = cached?.__compiledTileGlyph
+                            ? typeof cached.geometryDigest === 'string' &&
+                              atTileBinaryDigests.has(name)
+                                ? cached.geometryDigest !==
+                                  atTileBinaryDigests.get(name)
+                                : false
+                            : !!cached &&
+                              drawable({
+                                  shapes: cached.shapes,
+                                  width: cached.width
+                              }) !== drawable(atTileByName.get(name));
+                        if (tileStale) {
+                            staleNames.push(name);
+                        }
+                    }
+                    if (staleNames.length > 0 || skipFixedOutlines) {
+                        return { staleNames, outlinesHash: null };
+                    }
+                    const atFixed =
+                        sameLocation && atTileOrNull
+                            ? atTileOrNull
+                            : await outlinesAt(fixedLocation);
+                    const atFixedByName = new Map(
+                        atFixed.map(
+                            (outline) => [outline.name, outline] as const
+                        )
+                    );
+                    const canonical = JSON.stringify(
+                        names.map((name) => ({
+                            name,
+                            outline: drawable(atFixedByName.get(name))
+                        }))
+                    );
+                    return {
+                        staleNames,
+                        outlinesHash: await hashCanonical(canonical)
+                    };
+                }
                 const [atTileOrNull, atTileBinaryDigests, atFixedOrNull] =
                     await Promise.all([
                         needsLegacyTileOutlines
@@ -790,6 +882,21 @@ export async function overviewTileState(
     Array<{ name: string; tileStale: boolean; outline: string | null }>
 > {
     return evaluateOverviewTiles(page, glyphNames, location, 'state', options);
+}
+
+/**
+ * Digest-only variant of `overviewTileState`: returns stale tile names and a
+ * SHA-256 hash of the canonical fixed-location outlines payload without
+ * transferring full serialized outlines over CDP, and skips fetching
+ * fixed-location outlines whenever any tile is still stale.
+ */
+export async function overviewTileDigest(
+    page: Page,
+    glyphNames: string[],
+    location: Record<string, number>,
+    options?: { skipFixedOutlines?: boolean; onlyFixedOutlines?: boolean }
+): Promise<{ staleNames: string[]; outlinesHash: string | null }> {
+    return evaluateOverviewTiles(page, glyphNames, location, 'digest', options);
 }
 
 /**
@@ -1188,37 +1295,49 @@ async function readRoomStatuses(
     const out: Record<string, any> = {};
     if (process.env.CLOUD_COLLAB_REMOTE === '1') {
         // Staging: the website reads the rooms with the status token, for
-        // the operator token.
+        // the operator token. Dispatch batches concurrently with bounded
+        // concurrency so fonts with >40 rooms don't pay serial relay RTTs.
+        const batches: string[][] = [];
         for (
             let start = 0;
             start < documentIds.length;
             start += ROOM_STATUS_RELAY_BATCH
         ) {
-            const batch = documentIds.slice(
-                start,
-                start + ROOM_STATUS_RELAY_BATCH
+            batches.push(
+                documentIds.slice(start, start + ROOM_STATUS_RELAY_BATCH)
             );
-            const response = await fetch(
-                `${LOCAL_WEBSITE_ORIGIN}/api/dev/room-status`,
-                {
-                    method: 'POST',
-                    headers: {
-                        ...cloudCollabOperatorHeaders(),
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        assetId: session.assetId,
-                        documentIds: batch
-                    })
-                }
+        }
+        const RELAY_CONCURRENCY = 4;
+        for (let i = 0; i < batches.length; i += RELAY_CONCURRENCY) {
+            const group = batches.slice(i, i + RELAY_CONCURRENCY);
+            const bodies = await Promise.all(
+                group.map(async (batch) => {
+                    const response = await fetch(
+                        `${LOCAL_WEBSITE_ORIGIN}/api/dev/room-status`,
+                        {
+                            method: 'POST',
+                            headers: {
+                                ...cloudCollabOperatorHeaders(),
+                                'Content-Type': 'application/json'
+                            },
+                            body: JSON.stringify({
+                                assetId: session.assetId,
+                                documentIds: batch
+                            })
+                        }
+                    );
+                    const body: any = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        throw new Error(
+                            `room status relay: ${response.status} ${JSON.stringify(body).slice(0, 200)}`
+                        );
+                    }
+                    return body.rooms as Record<string, any>;
+                })
             );
-            const body: any = await response.json().catch(() => ({}));
-            if (!response.ok) {
-                throw new Error(
-                    `room status relay: ${response.status} ${JSON.stringify(body).slice(0, 200)}`
-                );
+            for (const rooms of bodies) {
+                Object.assign(out, rooms);
             }
-            Object.assign(out, body.rooms);
         }
         return out;
     }

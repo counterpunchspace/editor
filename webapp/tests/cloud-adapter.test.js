@@ -4621,14 +4621,15 @@ describe('R2 bootstrap (GET /state before WebSocket)', () => {
             expect(
                 window.fontManager.acknowledgeWorkerBridgeReseed
             ).toHaveBeenCalledTimes(1);
-            expect(stateRequests).toEqual([
-                {
-                    url: 'https://rooms.example.com/room/asset-123/shards/font-core/state',
-                    opts: {
-                        headers: { Authorization: 'Bearer room-token' }
-                    }
-                }
-            ]);
+            expect(stateRequests).toHaveLength(1);
+            expect(stateRequests[0].url).toBe(
+                'https://rooms.example.com/room/asset-123/shards/font-core/state'
+            );
+            expect(stateRequests[0].opts.cache).toBe('no-store');
+            expect(stateRequests[0].opts.headers).toEqual({
+                Authorization: 'Bearer room-token'
+            });
+            expect(stateRequests[0].opts.signal).toBeDefined();
 
             adapter._handleMessage(
                 JSON.stringify({

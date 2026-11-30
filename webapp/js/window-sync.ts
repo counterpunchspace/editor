@@ -1493,26 +1493,7 @@ export class WindowSync {
         if (bridgeDocId?.startsWith('glyph:')) {
             return bridgeDocId.slice('glyph:'.length);
         }
-        const fontJson = this._bridge.getFontJsonSnapshot?.();
-        if (!fontJson) {
-            return null;
-        }
-        const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
-        if (catalog) {
-            for (const entry of Object.values(catalog)) {
-                if (
-                    entry.name === glyphName &&
-                    entry.deleted !== true &&
-                    entry.glyphId
-                ) {
-                    return entry.glyphId;
-                }
-            }
-        }
-        const match = listGlyphRecords(fontJson).find(
-            (glyph) => glyph.name === glyphName
-        );
-        return typeof match?.id === 'string' && match.id ? match.id : null;
+        return this._buildGlyphIdByNameMap().get(glyphName) ?? null;
     }
 
     private _buildGlyphIdByNameMap(): Map<string, string> {
@@ -1664,8 +1645,9 @@ export class WindowSync {
                         }
                         return existingNames.has(name);
                     };
+                    const hydratedNameSet = new Set(names);
                     const unresolved = requested.filter((name) => {
-                        if (names.includes(name)) {
+                        if (hydratedNameSet.has(name)) {
                             return false;
                         }
                         const documentId =

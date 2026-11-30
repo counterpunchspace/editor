@@ -2557,8 +2557,13 @@ export class CloudPlugin extends FilesystemPlugin {
                 glyphNames,
                 purpose: 'ui'
             });
-            this._residentClosureAttempt = 0;
+            if (this._activeAssetId && window.patchSyncEngine === bridge) {
+                this._residentClosureAttempt = 0;
+            }
         } catch (error) {
+            if (!this._activeAssetId || window.patchSyncEngine !== bridge) {
+                return;
+            }
             console.warn(
                 'CloudPlugin: resident closure hydration failed',
                 error
@@ -3735,7 +3740,11 @@ export class CloudPlugin extends FilesystemPlugin {
 
     syncCatalogGlyphCount(): void {
         const assetId = this.getCurrentAssetIdForSharing();
-        if (!assetId) {
+        if (
+            !assetId ||
+            this.getCachedAssetRole(assetId) === 'viewer' ||
+            this._liveSession?.readOnly === true
+        ) {
             return;
         }
         this._postCatalogGlyphCount(assetId);
@@ -3942,21 +3951,32 @@ export class CloudPlugin extends FilesystemPlugin {
             this._catalogGlyphCountTarget = null;
             let stillActive =
                 this._catalogSyncEpoch === syncEpoch &&
-                this._isAssetStillActiveForCatalogSync(assetId);
+                this._isAssetStillActiveForCatalogSync(assetId) &&
+                this.getCachedAssetRole(assetId) !== 'viewer' &&
+                this._liveSession?.readOnly !== true;
+            let offline = false;
             for (let wait = 0; stillActive && wait < 120; wait += 1) {
                 const durability = await this.waitForCloudGlyphDurability();
                 stillActive =
                     this._catalogSyncEpoch === syncEpoch &&
-                    this._isAssetStillActiveForCatalogSync(assetId);
+                    this._isAssetStillActiveForCatalogSync(assetId) &&
+                    this.getCachedAssetRole(assetId) !== 'viewer' &&
+                    this._liveSession?.readOnly !== true;
                 if (!stillActive || durability.durable) {
+                    break;
+                }
+                if (durability.reason === 'offline') {
+                    offline = true;
                     break;
                 }
                 await new Promise((resolve) => setTimeout(resolve, 250));
                 stillActive =
                     this._catalogSyncEpoch === syncEpoch &&
-                    this._isAssetStillActiveForCatalogSync(assetId);
+                    this._isAssetStillActiveForCatalogSync(assetId) &&
+                    this.getCachedAssetRole(assetId) !== 'viewer' &&
+                    this._liveSession?.readOnly !== true;
             }
-            if (!stillActive) {
+            if (!stillActive || offline) {
                 continue;
             }
             await this._syncGlyphOrphans(assetId);
@@ -4156,6 +4176,7 @@ export class CloudPlugin extends FilesystemPlugin {
         checkpointLogId?: number | null;
         connectedTimeoutMs?: number;
         reportConnectionStatus?: boolean;
+        hydratedUrlText?: string;
     }): Promise<void> {
         window.windowSync?.notifyCloudBootstrapPending?.();
         this.clearAssetNotice(options.assetId, WRITE_ACCESS_LOST_NOTICE);
@@ -4308,7 +4329,7 @@ export class CloudPlugin extends FilesystemPlugin {
         this._startEditingSubsetSync(options.bridge);
         if (options.bridge.hasSparseWorkingSet?.()) {
             const text = readUrlState().text || '';
-            if (text) {
+            if (text && text !== options.hydratedUrlText) {
                 await this.ensureSparseHydration({ text });
                 if (this._liveSession !== session) {
                     return;
@@ -4350,10 +4371,16 @@ export class CloudPlugin extends FilesystemPlugin {
                 // window's own included).
                 void (async () => {
                     await joined;
+                    if (this._liveSession !== session) {
+                        return;
+                    }
                     if (!options.bridge.retiredLayoutDocumentIds?.().length) {
                         return;
                     }
                     await session.catchUpRetiredLayoutRooms();
+                    if (this._liveSession !== session) {
+                        return;
+                    }
                     options.bridge.forwardRetiredLayoutEdits?.();
                     this._scheduleRetiredRoomsRelease(options.bridge, session);
                 })().catch(warn);

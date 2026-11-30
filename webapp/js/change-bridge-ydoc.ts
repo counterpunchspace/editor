@@ -53,6 +53,12 @@ const MEMBERSHIP_DICT_KEYS = new Set([
     'second_kern_groups',
     'codepointIndex'
 ]);
+const RESTING_DRAWING_IDENTITY_KEY_SET = new Set<string>(
+    RESTING_DRAWING_IDENTITY_KEYS
+);
+const RESTING_DRAWING_RUNTIME_KEY_SET = new Set<string>(
+    RESTING_DRAWING_RUNTIME_KEYS
+);
 
 function writeMembershipMap(target: Y.Map<unknown>, keys: string[]): void {
     const next = new Set(keys);
@@ -605,9 +611,7 @@ export function mergeDrawingDeltaIntoYMap(
     for (const [key, value] of Object.entries(deltaRecord)) {
         if (value === null || value === undefined) {
             if (
-                (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
-                    key
-                ) ||
+                RESTING_DRAWING_IDENTITY_KEY_SET.has(key) ||
                 YMAP_INFRASTRUCTURE_KEYS.has(key)
             ) {
                 continue;
@@ -686,7 +690,7 @@ export function buildDrawingDiffDeltaWithOldValues(
     const includeOldValues = options?.includeOldValues !== false;
     let hasChanges = false;
     const isSkippedKey = (key: string) =>
-        (RESTING_DRAWING_RUNTIME_KEYS as readonly string[]).includes(key) ||
+        RESTING_DRAWING_RUNTIME_KEY_SET.has(key) ||
         YMAP_INFRASTRUCTURE_KEYS.has(key);
     const valuesEqual = options?.isEqual ?? isDeepEqual;
 
@@ -702,11 +706,7 @@ export function buildDrawingDiffDeltaWithOldValues(
         if (includeOldValues) {
             if (baseVal !== undefined) {
                 oldValues[key] = cloneValue(baseVal);
-            } else if (
-                !(RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
-                    key
-                )
-            ) {
+            } else if (!RESTING_DRAWING_IDENTITY_KEY_SET.has(key)) {
                 oldValues[key] =
                     key === 'shapes' || key === 'anchors' || key === 'guides'
                         ? []
@@ -721,9 +721,7 @@ export function buildDrawingDiffDeltaWithOldValues(
             if (
                 key === 'id' ||
                 isSkippedKey(key) ||
-                (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
-                    key
-                ) ||
+                RESTING_DRAWING_IDENTITY_KEY_SET.has(key) ||
                 key in drawingJson
             ) {
                 continue;
@@ -903,12 +901,7 @@ function replaceYMapContentsInternal(
         if (
             !nextKeys.has(key) &&
             !YMAP_INFRASTRUCTURE_KEYS.has(key) &&
-            !(
-                targetIsDrawing &&
-                (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
-                    key
-                )
-            )
+            !(targetIsDrawing && RESTING_DRAWING_IDENTITY_KEY_SET.has(key))
         ) {
             if (targetIsDrawing && key === DRAWING_FORMAT_SPECIFIC_KEY) {
                 // Emptied, never deleted (see writeDrawingFormatSpecific).
@@ -957,11 +950,8 @@ function replaceYMapContentsInternal(
             );
         } else if (isYArray(current) && Array.isArray(value)) {
             diffYArray(current, value);
-        } else {
-            const currentVal = yMapGet(targetMap, key);
-            if (currentVal !== value) {
-                targetMap.set(key, toYType(value));
-            }
+        } else if (current !== value) {
+            targetMap.set(key, toYType(value));
         }
     }
 }
@@ -2983,9 +2973,7 @@ export function setYPath(
     if (located && located.rest.length === 1) {
         const key = String(located.rest[0]);
         if (
-            (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
-                key
-            ) &&
+            RESTING_DRAWING_IDENTITY_KEY_SET.has(key) &&
             checkDrawingIdentityLeafWrite(
                 located.drawingMap,
                 String(path[path.length - 2]),
@@ -3678,9 +3666,7 @@ export function deleteYPath(
     if (
         located &&
         located.rest.length === 1 &&
-        (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
-            String(located.rest[0])
-        )
+        RESTING_DRAWING_IDENTITY_KEY_SET.has(String(located.rest[0]))
     ) {
         // A drawing never loses its width, id or station link.
         throw new RestingDrawingWriteError(

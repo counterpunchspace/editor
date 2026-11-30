@@ -244,6 +244,7 @@ export const cloudPluginOpenMethods = {
         let hydratedFontJson: Record<string, unknown> | null = null;
         let sparseWorkingGlyphIds: string[] = [];
         let usedSparseHydration = options?.sparseHydration === true;
+        let hydratedUrlText: string | null = null;
         // The log id each loaded room state holds every row through (null
         // when its load path named none), recorded as the document's
         // catch-up cursor once the bridge holds the state.
@@ -446,6 +447,9 @@ export const cloudPluginOpenMethods = {
                                     hydrateResult.workingIds;
                                 this._sparsePreviewOnly =
                                     hydrateResult.previewOnly === true;
+                                if (urlText) {
+                                    hydratedUrlText = urlText;
+                                }
                             }
                         }
                         hydratedFontJson = documentSet.assembleFontJson();
@@ -637,7 +641,8 @@ export const cloudPluginOpenMethods = {
                             token: liveTokenResponse.token,
                             roomUrl: liveTokenResponse.roomUrl,
                             bridge: liveBridge,
-                            bootstrapMode: 'skip'
+                            bootstrapMode: 'skip',
+                            ...(hydratedUrlText ? { hydratedUrlText } : {})
                         });
                         // Reconcile glyph rooms deleted in an earlier session.
                         this.syncCatalogGlyphCount();

@@ -8,10 +8,10 @@ use babelfont::{Layer, Node, Shape};
 use fontdrasil::coords::DesignLocation;
 use kurbo::{Affine, PathEl, Point, Shape as KurboShape};
 use serde_json::Value as JsonValue;
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
 use wasm_bindgen::prelude::*;
 
 use crate::interpolation::{
@@ -159,8 +159,13 @@ fn record_component_dependencies(font: &babelfont::Font, layer: &Layer, glyph_na
                 continue;
             }
             if let Some(glyph) = font.glyphs.get(&reference) {
-                let nested =
-                    component_references(glyph.layers.iter().flat_map(|layer| layer.shapes.iter()));
+                let nested = component_references(
+                    glyph
+                        .layers
+                        .iter()
+                        .filter(|layer| !layer.is_background)
+                        .flat_map(|layer| layer.shapes.iter()),
+                );
                 if !nested.is_empty() {
                     pending.push((reference, nested));
                 }
@@ -450,9 +455,7 @@ pub fn get_glyphs_outlines(
     location_json: &str,
     flatten_components: bool,
 ) -> Result<String, JsValue> {
-    get_glyphs_outlines_with_loader(glyph_names, location_json, flatten_components, |_| {
-        Ok(Cow::Borrowed(font))
-    })
+    get_glyphs_outlines_with_loader(glyph_names, location_json, flatten_components, |_| Ok(font))
 }
 
 pub fn get_glyphs_outlines_lazy<F>(
@@ -462,21 +465,20 @@ pub fn get_glyphs_outlines_lazy<F>(
     load_font: F,
 ) -> Result<String, JsValue>
 where
-    F: FnOnce(&[String]) -> Result<babelfont::Font, JsValue>,
+    F: FnOnce(&[String]) -> Result<Arc<babelfont::Font>, JsValue>,
 {
-    get_glyphs_outlines_with_loader(glyph_names, location_json, flatten_components, |missing| {
-        load_font(missing).map(Cow::Owned)
-    })
+    get_glyphs_outlines_with_loader(glyph_names, location_json, flatten_components, load_font)
 }
 
-fn get_glyphs_outlines_with_loader<'a, F>(
+fn get_glyphs_outlines_with_loader<R, F>(
     glyph_names: &[String],
     location_json: &str,
     flatten_components: bool,
     load_font: F,
 ) -> Result<String, JsValue>
 where
-    F: FnOnce(&[String]) -> Result<Cow<'a, babelfont::Font>, JsValue>,
+    R: Deref<Target = babelfont::Font>,
+    F: FnOnce(&[String]) -> Result<R, JsValue>,
 {
     // Normalize location for cache key comparison
     let normalized_location = normalize_location_json(location_json);
@@ -520,8 +522,8 @@ where
             .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)));
     }
 
-    let font_cow = load_font(&glyphs_to_process)?;
-    let font: &babelfont::Font = font_cow.as_ref();
+    let font_ref = load_font(&glyphs_to_process)?;
+    let font: &babelfont::Font = &font_ref;
 
     // Parse user-space location and convert to design space via axis maps.
     // Empty/"{}" leaves DesignLocation empty so babelfont uses font.default_location()
@@ -542,15 +544,8 @@ where
     let mut new_results: Vec<(String, JsonValue)> = Vec::with_capacity(glyphs_to_process.len());
 
     for glyph_name in &glyphs_to_process {
-        // Get glyph
-        let _glyph = match font.glyphs.get(glyph_name) {
-            Some(g) => g,
-            None => {
-                continue; // Skip missing glyphs
-            }
-        };
-
-        // Check cache first, then interpolate
+        // Check cache first, then interpolate (skips missing glyphs without a
+        // redundant O(N) `font.glyphs.get` pre-scan).
         let (layer, _) = match get_or_interpolate_cached_layer(
             font,
             glyph_name,
@@ -560,10 +555,12 @@ where
         ) {
             Ok(pair) => pair,
             Err(e) => {
-                web_sys::console::warn_1(&JsValue::from_str(&format!(
-                    "Interpolation failed for '{}': {}",
-                    glyph_name, e
-                )));
+                if !e.contains("GlyphNotFound") {
+                    web_sys::console::warn_1(&JsValue::from_str(&format!(
+                        "Interpolation failed for '{}': {}",
+                        glyph_name, e
+                    )));
+                }
                 continue;
             }
         };
@@ -1108,7 +1105,7 @@ pub fn get_glyphs_overview_binary(
     glyph_names: &[String],
     location_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    get_glyphs_overview_binary_with_loader(glyph_names, location_json, |_| Ok(Cow::Borrowed(font)))
+    get_glyphs_overview_binary_with_loader(glyph_names, location_json, |_| Ok(font))
 }
 
 pub fn get_glyphs_overview_binary_lazy<F>(
@@ -1117,20 +1114,19 @@ pub fn get_glyphs_overview_binary_lazy<F>(
     load_font: F,
 ) -> Result<Vec<u8>, JsValue>
 where
-    F: FnOnce(&[String]) -> Result<babelfont::Font, JsValue>,
+    F: FnOnce(&[String]) -> Result<Arc<babelfont::Font>, JsValue>,
 {
-    get_glyphs_overview_binary_with_loader(glyph_names, location_json, |missing| {
-        load_font(missing).map(Cow::Owned)
-    })
+    get_glyphs_overview_binary_with_loader(glyph_names, location_json, load_font)
 }
 
-fn get_glyphs_overview_binary_with_loader<'a, F>(
+fn get_glyphs_overview_binary_with_loader<R, F>(
     glyph_names: &[String],
     location_json: &str,
     load_font: F,
 ) -> Result<Vec<u8>, JsValue>
 where
-    F: FnOnce(&[String]) -> Result<Cow<'a, babelfont::Font>, JsValue>,
+    R: Deref<Target = babelfont::Font>,
+    F: FnOnce(&[String]) -> Result<R, JsValue>,
 {
     let normalized_location = normalize_location_json(location_json);
     let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
@@ -1183,8 +1179,8 @@ where
 
     let mut newly_encoded: Vec<(String, Vec<u8>)> = Vec::new();
     if !glyphs_to_process.is_empty() {
-        let font_cow = load_font(&glyphs_to_process)?;
-        let font: &babelfont::Font = font_cow.as_ref();
+        let font_ref = load_font(&glyphs_to_process)?;
+        let font: &babelfont::Font = &font_ref;
         let (_, design_location) = parse_userspace_location(font, normalized_location)?;
         let layer_cache_guard = LayerCacheGuard {
             cache_key: &current_layer_cache_key,
@@ -1194,9 +1190,6 @@ where
         newly_encoded.reserve(glyphs_to_process.len());
 
         for glyph_name in &glyphs_to_process {
-            if font.glyphs.get(glyph_name).is_none() {
-                continue;
-            }
             let Ok((layer, _)) = get_or_interpolate_cached_layer(
                 font,
                 glyph_name,
@@ -1530,7 +1523,7 @@ mod tests {
         let mut loads = 0usize;
         let first = get_glyphs_overview_binary_lazy(&["A".to_string()], "{}", |_| {
             loads += 1;
-            Ok(font.clone())
+            Ok(Arc::new(font.clone()))
         })
         .unwrap();
         assert_eq!(loads, 1);
@@ -1758,5 +1751,52 @@ mod tests {
         assert_eq!(metrics["Descender"].as_f64(), Some(-220.0));
         assert_eq!(metrics["WinDescent"].as_f64(), Some(-220.0));
         assert_eq!(metrics["CustomMetric"].as_f64(), Some(100.0));
+    }
+
+    #[test]
+    fn m21_record_component_dependencies_ignores_background_layers() {
+        clear_outline_cache();
+
+        let mut font = babelfont::Font::new();
+        let mut nested = babelfont::Glyph::new("Nested");
+        let mut nested_bg = babelfont::Layer::new(500.0);
+        nested_bg.is_background = true;
+        nested_bg
+            .shapes
+            .push(Shape::Component(babelfont::Component {
+                reference: "BgOnly".into(),
+                ..Default::default()
+            }));
+        let mut nested_fg = babelfont::Layer::new(500.0);
+        nested_fg
+            .shapes
+            .push(Shape::Component(babelfont::Component {
+                reference: "FgBase".into(),
+                ..Default::default()
+            }));
+        nested.layers.push(nested_bg);
+        nested.layers.push(nested_fg);
+        font.glyphs.push(nested);
+
+        let mut root_layer = babelfont::Layer::new(500.0);
+        root_layer
+            .shapes
+            .push(Shape::Component(babelfont::Component {
+                reference: "Nested".into(),
+                ..Default::default()
+            }));
+
+        record_component_dependencies(&font, &root_layer, "Root");
+
+        let deps = COMPONENT_DEPENDENTS.lock().unwrap();
+        let dep_map = deps.as_ref().expect("COMPONENT_DEPENDENTS populated");
+        assert!(dep_map.contains_key("Nested"));
+        assert!(dep_map.contains_key("FgBase"));
+        assert!(
+            !dep_map.contains_key("BgOnly"),
+            "background-layer components must not register reverse dependencies"
+        );
+        drop(deps);
+        clear_outline_cache();
     }
 }

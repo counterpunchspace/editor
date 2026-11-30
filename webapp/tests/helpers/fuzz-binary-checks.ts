@@ -728,18 +728,52 @@ export async function collectBinaryFacts(
                     buffer.addText(text);
                     buffer.guessSegmentProperties();
                     hb.shape(instance, buffer, features);
-                    const result = buffer.json().map((glyph: any) => ({
-                        gid: Number(glyph.g),
-                        cluster: Number(glyph.cl),
-                        ax: Number(glyph.ax),
-                        dx: Number(glyph.dx),
-                        dy: Number(glyph.dy),
-                        advance: includeAdvance
-                            ? outlineRow && outlineRow[glyph.g]
-                                ? outlineRow[glyph.g][1]
-                                : Number(instance.glyphHAdvance(glyph.g))
-                            : 0
-                    }));
+                    let result: Array<{
+                        gid: number;
+                        cluster: number;
+                        ax: number;
+                        dx: number;
+                        dy: number;
+                        advance: number;
+                    }>;
+                    if (
+                        typeof buffer.getGlyphInfos === 'function' &&
+                        typeof buffer.getGlyphPositions === 'function'
+                    ) {
+                        const infos = buffer.getGlyphInfos();
+                        const positions = buffer.getGlyphPositions();
+                        const len = infos.length;
+                        result = new Array(len);
+                        for (let i = 0; i < len; i += 1) {
+                            const gid = Number(infos[i].codepoint);
+                            const pos = positions[i];
+                            result[i] = {
+                                gid,
+                                cluster: Number(infos[i].cluster),
+                                ax: Number(pos?.x_advance ?? 0),
+                                dx: Number(pos?.x_offset ?? 0),
+                                dy: Number(pos?.y_offset ?? 0),
+                                advance: includeAdvance
+                                    ? outlineRow && outlineRow[gid]
+                                        ? outlineRow[gid][1]
+                                        : Number(instance.glyphHAdvance(gid))
+                                    : 0
+                            };
+                        }
+                    } else {
+                        result = buffer.json().map((glyph: any) => ({
+                            gid: Number(glyph.g),
+                            cluster: Number(glyph.cl),
+                            ax: Number(glyph.ax),
+                            dx: Number(glyph.dx),
+                            dy: Number(glyph.dy),
+                            advance: includeAdvance
+                                ? outlineRow && outlineRow[glyph.g]
+                                    ? outlineRow[glyph.g][1]
+                                    : Number(instance.glyphHAdvance(glyph.g))
+                                : 0
+                        }));
+                    }
                     buffer.destroy();
                     return result;
                 };

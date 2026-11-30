@@ -286,6 +286,75 @@ describe('FontCompilation worker document readiness', () => {
         );
     });
 
+    test('layoutClosureKey does not change when selectedFeatures toggles', async () => {
+        const { fontCompilation } = createReadyFontCompilation();
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({
+                result: new Uint8Array([1, 2, 3]),
+                filename: 'editing-font.ttf',
+                time_taken: 1,
+                fontRevisionKey: '7'
+            });
+
+        await fontCompilation.compileEditingFromJsonCached('7', ['a', 'b'], {
+            selectedFeatures: ['ss01', 'liga']
+        });
+        await fontCompilation.compileEditingFromJsonCached('7', ['a', 'b'], {
+            selectedFeatures: ['smcp']
+        });
+
+        expect(sendMessageSpy.mock.calls[0][0].layoutClosureKey).toBe(
+            'a\u001fb\u001e'
+        );
+        expect(sendMessageSpy.mock.calls[1][0].layoutClosureKey).toBe(
+            'a\u001fb\u001e'
+        );
+    });
+
+    test('terminates and detaches an adopted prestartedWorker when initialize fails', async () => {
+        const { FontCompilation } = require('../js/font-compilation');
+        const fontCompilation = new FontCompilation({
+            connectInterpolation: true
+        });
+        const terminate = jest.fn();
+        const prestartedWorker = {
+            onmessage: null,
+            onerror: null,
+            addEventListener: jest.fn(),
+            removeEventListener: jest.fn(),
+            postMessage: jest.fn(),
+            terminate
+        };
+        const originalPrestarted = window.__fontcWorker;
+        const originalReadyPromise = window.__fontcWorkerReadyPromise;
+        const originalSab = global.SharedArrayBuffer;
+        const errorSpy = jest
+            .spyOn(console, 'error')
+            .mockImplementation(() => undefined);
+        try {
+            if (typeof global.SharedArrayBuffer === 'undefined') {
+                global.SharedArrayBuffer = ArrayBuffer;
+            }
+            window.__fontcWorker = prestartedWorker;
+            window.__fontcWorkerReadyPromise = Promise.reject(
+                new Error('WASM init failed')
+            );
+
+            const ok = await fontCompilation.initialize();
+            expect(ok).toBe(false);
+            expect(terminate).toHaveBeenCalledTimes(1);
+            expect(prestartedWorker.onmessage).toBeNull();
+            expect(prestartedWorker.onerror).toBeNull();
+            expect(fontCompilation.worker).toBeNull();
+        } finally {
+            window.__fontcWorker = originalPrestarted;
+            window.__fontcWorkerReadyPromise = originalReadyPromise;
+            global.SharedArrayBuffer = originalSab;
+            errorSpy.mockRestore();
+        }
+    });
+
     test('cached editing compiles forward the preview layer overlay flag', async () => {
         const { fontCompilation } = createReadyFontCompilation();
         const sendMessageSpy = jest

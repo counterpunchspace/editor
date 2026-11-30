@@ -1644,21 +1644,9 @@ self.onmessage = async (event) => {
                         'replaceYdocDocuments requires at least one shard'
                     );
                 }
-                // Clear JS-side closure sentinels BEFORE mutating Rust state so
-                // a mid-way failure never leaves stale priming keys behind.
-                resetWorkerClosureSentinels('bump');
                 const seededGlyphIds: string[] = [];
                 let hasNonGlyphShard = false;
                 for (const document of documents) {
-                    const raw =
-                        document.state instanceof Uint8Array
-                            ? document.state
-                            : new Uint8Array(document.state);
-                    const bytes =
-                        document.documentId === 'font-core'
-                            ? ensureCoreUpdateHasGlyphsMap(raw)
-                            : raw;
-                    seed_ydoc_document(document.documentId, bytes);
                     if (
                         typeof document.documentId === 'string' &&
                         document.documentId.startsWith('glyph:')
@@ -1669,6 +1657,34 @@ self.onmessage = async (event) => {
                     } else {
                         hasNonGlyphShard = true;
                     }
+                }
+                // Clear JS-side closure sentinels BEFORE mutating Rust state so
+                // a mid-way failure never leaves stale priming keys behind.
+                // For glyph-only shard replaces, Rust's
+                // `patch_seeded_glyph_shards_into_font_cache` preserves
+                // `LAYOUT_CLOSURE_CACHE` / `LAST_LAYOUT_CLOSURE_CACHE_KEY` when
+                // membership and components did not change; keep the main
+                // subset sentinel warm and rely on
+                // `compileFromLastLayoutClosureWithReprime` when Rust did clear
+                // it (glyph add/delete/rename or component change).
+                if (hasNonGlyphShard) {
+                    resetWorkerClosureSentinels('bump');
+                } else {
+                    cachedBabelfontJson = null;
+                    cachedPreviewBaseSubsetKey = null;
+                    cachedPreviewClosureGlyphCount = null;
+                    hasStagedPreviewDrawingOverlay = false;
+                }
+                for (const document of documents) {
+                    const raw =
+                        document.state instanceof Uint8Array
+                            ? document.state
+                            : new Uint8Array(document.state);
+                    const bytes =
+                        document.documentId === 'font-core'
+                            ? ensureCoreUpdateHasGlyphsMap(raw)
+                            : raw;
+                    seed_ydoc_document(document.documentId, bytes);
                 }
                 if (hasNonGlyphShard) {
                     if (preserveLocalFont === true) {
@@ -1687,6 +1703,7 @@ self.onmessage = async (event) => {
                     success: true
                 });
             } catch (e: any) {
+                resetWorkerClosureSentinels('bump');
                 if (initialized) {
                     try {
                         reset_ydoc_set();

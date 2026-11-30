@@ -56,6 +56,7 @@ import {
     collectPageErrors,
     editorHrefWithTestMode,
     gotoEditorPage,
+    overviewTileDigest,
     overviewTileState,
     paintOverviewTiles,
     saveCurrentFontToCloud,
@@ -1462,8 +1463,8 @@ test.describe('cloud collaboration fuzz', () => {
                         };
                         const readTiles = async () => {
                             const tTiles = performance.now();
-                            let tiles = await withinTime(
-                                overviewTileState(
+                            let tileDigest = await withinTime(
+                                overviewTileDigest(
                                     window.page,
                                     FUZZ_GLYPHS,
                                     FUZZ_COMPARE_LOCATION
@@ -1471,22 +1472,19 @@ test.describe('cloud collaboration fuzz', () => {
                                 60000,
                                 `${window.name}: reading its overview tiles`
                             );
-                            const staleTileNames = (list: typeof tiles) =>
-                                list
-                                    .filter((tile) => tile.tileStale)
-                                    .map((tile) => tile.name);
-                            if (staleTileNames(tiles).length > 0) {
+                            if (tileDigest.staleNames.length > 0) {
                                 await expect
                                     .poll(
                                         async () => {
                                             tilePolls++;
-                                            tiles = await overviewTileState(
-                                                window.page,
-                                                FUZZ_GLYPHS,
-                                                FUZZ_COMPARE_LOCATION,
-                                                { skipFixedOutlines: true }
-                                            );
-                                            return staleTileNames(tiles);
+                                            tileDigest =
+                                                await overviewTileDigest(
+                                                    window.page,
+                                                    FUZZ_GLYPHS,
+                                                    FUZZ_COMPARE_LOCATION,
+                                                    { skipFixedOutlines: true }
+                                                );
+                                            return tileDigest.staleNames;
                                         },
                                         {
                                             timeout: 30000,
@@ -1496,24 +1494,21 @@ test.describe('cloud collaboration fuzz', () => {
                                     )
                                     .toEqual([])
                                     .catch(async (error) => {
-                                        const stale = staleTileNames(tiles);
                                         throw new Error(
                                             `${error instanceof Error ? error.message : String(error)}\n${(
                                                 await describeStaleTiles(
                                                     window.page,
-                                                    stale
+                                                    tileDigest.staleNames
                                                 )
                                             ).join('\n')}`
                                         );
                                     });
-                                // Fetch the fixed-location outlines once after
-                                // stale tiles settle (skipped during retries),
+                                // Fetch the fixed-location outline digest once
+                                // after stale tiles settle (skipped while stale),
                                 // without re-running binaryDigestsAt(tileLocation).
-                                if (
-                                    tiles.some((tile) => tile.outline === null)
-                                ) {
-                                    tiles = await withinTime(
-                                        overviewTileState(
+                                if (tileDigest.outlinesHash === null) {
+                                    tileDigest = await withinTime(
+                                        overviewTileDigest(
                                             window.page,
                                             FUZZ_GLYPHS,
                                             FUZZ_COMPARE_LOCATION,
@@ -1525,9 +1520,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                             }
                             tilesMs = performance.now() - tTiles;
-                            return tiles;
+                            return tileDigest;
                         };
-                        const [{ compiled, rawBinary }, tiles] =
+                        const [{ compiled, rawBinary }, tileDigest] =
                             await Promise.all([
                                 readOutlinesAndBinary(),
                                 readTiles()
@@ -1544,17 +1539,12 @@ test.describe('cloud collaboration fuzz', () => {
                             tilesMs,
                             tilePolls,
                             run: JSON.stringify(compiled.editing),
-                            outlines: JSON.stringify(
-                                tiles.map(({ name, outline }) => ({
-                                    name,
-                                    outline
-                                }))
-                            )
+                            outlinesHash: tileDigest.outlinesHash
                         };
                     })
                 );
                 const referenceRun = results[0].run;
-                const referenceTiles = results[0].outlines;
+                const referenceTilesHash = results[0].outlinesHash;
                 const referenceSeedHash = results[0].compiled.seedHash;
                 await checkBinaryForWindow(windows[0], results[0].rawBinary);
                 // If a peer's async editing compile was still catching up when
@@ -1632,10 +1622,49 @@ test.describe('cloud collaboration fuzz', () => {
                         entry.run,
                         `${label}: compiled font in ${entry.window.name} differs from M`
                     ).toBe(referenceRun);
-                    expect(
-                        entry.outlines,
-                        `${label}: overview outlines in ${entry.window.name} differ from M`
-                    ).toBe(referenceTiles);
+                    if (
+                        !referenceTilesHash ||
+                        entry.outlinesHash !== referenceTilesHash
+                    ) {
+                        // Fetch full serialized outlines on hash mismatch so
+                        // failure diagnostics keep the exact per-glyph diff.
+                        const [refFull, peerFull] = await Promise.all([
+                            overviewTileState(
+                                windows[0].page,
+                                FUZZ_GLYPHS,
+                                FUZZ_COMPARE_LOCATION,
+                                { onlyFixedOutlines: true }
+                            ),
+                            overviewTileState(
+                                entry.window.page,
+                                FUZZ_GLYPHS,
+                                FUZZ_COMPARE_LOCATION,
+                                { onlyFixedOutlines: true }
+                            )
+                        ]);
+                        const formatOutlines = (
+                            list: Array<{
+                                name: string;
+                                outline: string | null;
+                            }>
+                        ) =>
+                            JSON.stringify(
+                                list.map(({ name, outline }) => ({
+                                    name,
+                                    outline
+                                }))
+                            );
+                        expect(
+                            formatOutlines(peerFull),
+                            `${label}: overview outlines in ${entry.window.name} differ from M`
+                        ).toBe(formatOutlines(refFull));
+                        // If full outlines somehow matched despite differing
+                        // hashes, still assert hash equality.
+                        expect(
+                            entry.outlinesHash,
+                            `${label}: overview outline hash in ${entry.window.name} differs from M`
+                        ).toBe(referenceTilesHash);
+                    }
                 }
                 // Skip 4x redundant peer full WASM compiles + HarfBuzz analysis
                 // when a peer's worker-seed document SHA-256 matches M's exact
@@ -2617,75 +2646,6 @@ test.describe('cloud collaboration fuzz', () => {
                             )
                     )
                     .sort((a, b) => (a.undoneAt ?? 0) - (b.undoneAt ?? 0));
-            /**
-             * Where this window filed its latest edit, and whether it also
-             * changed data outside glyphs, in one `page.evaluate`.
-             */
-            const readLatestEditHistoryMeta = (
-                page: Page,
-                edit: FuzzEdit,
-                observeGlyph: boolean
-            ): Promise<{
-                historyGlyph: string | null;
-                fontWide: boolean;
-                glyphWide: boolean;
-            }> =>
-                page.evaluate(
-                    ({ glyph, shouldObserveGlyph }) => {
-                        const log: any[] =
-                            (window as any).patchSyncEngine?._changeLog ?? [];
-                        const isUserHistoryEntry = (entry: any) =>
-                            entry.historyAction === 'change' &&
-                            entry.transactionLabel !== 'Glyph revision' &&
-                            entry.transactionLabel !== 'Update cloud catalog' &&
-                            entry.path !== 'fontDeps' &&
-                            !String(entry.path || '').startsWith(
-                                'glyphRevisions.'
-                            ) &&
-                            !String(entry.path || '').startsWith(
-                                'glyphCatalog.'
-                            );
-                        const own = log.filter(isUserHistoryEntry);
-                        const last = own.at(-1);
-                        if (!last) {
-                            return {
-                                historyGlyph: null,
-                                fontWide: false,
-                                glyphWide: false
-                            };
-                        }
-                        const lastEntries = own.filter(
-                            (entry) =>
-                                entry.historyItemId === last.historyItemId
-                        );
-                        const hasNonGlyphPath = lastEntries.some(
-                            (entry) =>
-                                !String(entry.path || '').startsWith('glyphs.')
-                        );
-                        const glyphWide = lastEntries.some(
-                            (entry) => entry.undoScope === 'glyph'
-                        );
-                        let historyGlyph: string | null = null;
-                        if (shouldObserveGlyph) {
-                            const fontScoped =
-                                hasNonGlyphPath ||
-                                lastEntries.some(
-                                    (entry) => entry.undoScope === 'font'
-                                );
-                            historyGlyph = !glyph || fontScoped ? null : glyph;
-                        }
-                        return {
-                            historyGlyph,
-                            fontWide: hasNonGlyphPath,
-                            glyphWide
-                        };
-                    },
-                    {
-                        glyph: 'glyph' in edit ? edit.glyph : null,
-                        shouldObserveGlyph: observeGlyph
-                    }
-                );
-
             // ── Traffic: each step costs the minimum the rooms prove ─────
             // One update per changed room; the sender’s main window posts
             // each changed glyph once (or sends it on the socket it holds
@@ -3447,7 +3407,11 @@ test.describe('cloud collaboration fuzz', () => {
                         performance.now() - tBegin
                     );
                 const tApply = performance.now();
-                await applyFuzzEdit(window.page, edit, { skipOpen: true });
+                const appliedHistoryMeta = await applyFuzzEdit(
+                    window.page,
+                    edit,
+                    { skipOpen: true }
+                );
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCheck = performance.now();
                 snapshot = await checkAll(`step ${step} (${description})`);
@@ -3825,19 +3789,14 @@ test.describe('cloud collaboration fuzz', () => {
                     const staticHistoryGlyph = extended
                         ? null
                         : historyGlyphOf(edit);
-                    const needsMetaEval =
-                        extended || staticHistoryGlyph !== null;
-                    const historyMeta = needsMetaEval
-                        ? await readLatestEditHistoryMeta(
-                              window.page,
-                              edit,
-                              extended
-                          )
-                        : {
-                              historyGlyph: null,
-                              fontWide: false,
-                              glyphWide: false
-                          };
+                    const historyMeta =
+                        extended || staticHistoryGlyph !== null
+                            ? appliedHistoryMeta
+                            : {
+                                  historyGlyph: null,
+                                  fontWide: false,
+                                  glyphWide: false
+                              };
                     const historyGlyph = extended
                         ? historyMeta.historyGlyph
                         : staticHistoryGlyph;

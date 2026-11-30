@@ -1653,13 +1653,19 @@ export function describeFuzzEdit(edit: FuzzEdit): string {
  * canvas anchor-drag commit (with automatic recomposition) for anchors, and
  * the Undo command for undo and redo. Resolves once the edit is committed.
  */
+export type FuzzEditHistoryMeta = {
+    historyGlyph: string | null;
+    fontWide: boolean;
+    glyphWide: boolean;
+};
+
 export async function applyFuzzEdit(
     page: Page,
     edit: FuzzEdit,
     options: { awaitCloud?: boolean; skipOpen?: boolean } = {}
-) {
+): Promise<FuzzEditHistoryMeta> {
     try {
-        await applyFuzzEditUnguarded(page, edit, options);
+        return await applyFuzzEditUnguarded(page, edit, options);
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (!message.includes('read-only')) {
@@ -1692,15 +1698,14 @@ async function applyFuzzEditUnguarded(
     page: Page,
     edit: FuzzEdit,
     options: { awaitCloud?: boolean; skipOpen?: boolean } = {}
-) {
+): Promise<FuzzEditHistoryMeta> {
     if (options.skipOpen !== true) {
         await openFuzzGlyph(page, fuzzEditOpenGlyph(edit), edit.master);
     }
     if (isExtendedFuzzEdit(edit)) {
-        await applyExtendedFuzzEdit(page, edit, options.awaitCloud !== false);
-        return;
+        return applyExtendedFuzzEdit(page, edit, options.awaitCloud !== false);
     }
-    await page.evaluate(
+    return page.evaluate(
         async (step) => {
             const w = window as any;
             const bridge = w.patchSyncEngine;
@@ -1954,6 +1959,44 @@ async function applyFuzzEditUnguarded(
             if (step.awaitCloud) {
                 await bridge.waitForPendingCloudCommits?.();
             }
+            if (step.kind === 'undo' || step.kind === 'redo') {
+                return {
+                    historyGlyph: null,
+                    fontWide: false,
+                    glyphWide: false
+                };
+            }
+            const log: any[] = bridge?._changeLog ?? [];
+            const isUserHistoryEntry = (entry: any) =>
+                entry.historyAction === 'change' &&
+                entry.transactionLabel !== 'Glyph revision' &&
+                entry.transactionLabel !== 'Update cloud catalog' &&
+                entry.path !== 'fontDeps' &&
+                !String(entry.path || '').startsWith('glyphRevisions.') &&
+                !String(entry.path || '').startsWith('glyphCatalog.');
+            const own = log.filter(isUserHistoryEntry);
+            const last = own.at(-1);
+            if (!last) {
+                return {
+                    historyGlyph: null,
+                    fontWide: false,
+                    glyphWide: false
+                };
+            }
+            const lastEntries = own.filter(
+                (entry) => entry.historyItemId === last.historyItemId
+            );
+            const hasNonGlyphPath = lastEntries.some(
+                (entry) => !String(entry.path || '').startsWith('glyphs.')
+            );
+            const glyphWide = lastEntries.some(
+                (entry) => entry.undoScope === 'glyph'
+            );
+            return {
+                historyGlyph: null,
+                fontWide: hasNonGlyphPath,
+                glyphWide
+            };
         },
         {
             ...edit,
@@ -1974,8 +2017,8 @@ async function applyExtendedFuzzEdit(
     page: Page,
     edit: ExtendedFuzzEdit,
     awaitCloud: boolean
-) {
-    await page.evaluate(
+): Promise<FuzzEditHistoryMeta> {
+    return page.evaluate(
         async ({
             step,
             awaitCloud: wait,
@@ -2659,6 +2702,43 @@ async function applyExtendedFuzzEdit(
             if (wait) {
                 await bridge.waitForPendingCloudCommits?.();
             }
+            const log: any[] = bridge?._changeLog ?? [];
+            const isUserHistoryEntry = (entry: any) =>
+                entry.historyAction === 'change' &&
+                entry.transactionLabel !== 'Glyph revision' &&
+                entry.transactionLabel !== 'Update cloud catalog' &&
+                entry.path !== 'fontDeps' &&
+                !String(entry.path || '').startsWith('glyphRevisions.') &&
+                !String(entry.path || '').startsWith('glyphCatalog.');
+            const own = log.filter(isUserHistoryEntry);
+            const last = own.at(-1);
+            if (!last) {
+                return {
+                    historyGlyph: null,
+                    fontWide: false,
+                    glyphWide: false
+                };
+            }
+            const lastEntries = own.filter(
+                (entry) => entry.historyItemId === last.historyItemId
+            );
+            const hasNonGlyphPath = lastEntries.some(
+                (entry) => !String(entry.path || '').startsWith('glyphs.')
+            );
+            const glyphWide = lastEntries.some(
+                (entry) => entry.undoScope === 'glyph'
+            );
+            const glyph =
+                'glyph' in step ? (step as { glyph?: string }).glyph : null;
+            const fontScoped =
+                hasNonGlyphPath ||
+                lastEntries.some((entry) => entry.undoScope === 'font');
+            const historyGlyph = !glyph || fontScoped ? null : glyph;
+            return {
+                historyGlyph,
+                fontWide: hasNonGlyphPath,
+                glyphWide
+            };
         },
         {
             step: edit,

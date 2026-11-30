@@ -111,6 +111,7 @@ export const cloudAdapterShardIoMethods = {
         let cursor = 0;
         let firstFatalError: Error | null = null;
         const retried = new WeakSet<T[]>();
+        const retryQueue: Array<{ batch: T[]; index: number }> = [];
         const results: unknown[] = new Array(batches.length);
         const exclusive = (batch: T[]) =>
             byteLengthOf(batch) >= LARGE_SHARD_BYTES && batch.length === 1;
@@ -153,7 +154,8 @@ export const cloudAdapterShardIoMethods = {
                     return;
                 }
                 if (
-                    (cursor >= batches.length || firstFatalError) &&
+                    ((cursor >= batches.length && retryQueue.length === 0) ||
+                        firstFatalError) &&
                     inFlight === 0
                 ) {
                     if (firstFatalError) {
@@ -164,11 +166,15 @@ export const cloudAdapterShardIoMethods = {
                     return;
                 }
                 while (
-                    cursor < batches.length &&
+                    (retryQueue.length > 0 || cursor < batches.length) &&
                     inFlight < slots &&
                     !firstFatalError
                 ) {
-                    const batch = batches[cursor];
+                    const fromRetry = retryQueue.length > 0;
+                    const batch = fromRetry
+                        ? retryQueue[0].batch
+                        : batches[cursor];
+                    const index = fromRetry ? retryQueue[0].index : cursor;
                     const bytes = byteLengthOf(batch);
                     const alone = exclusive(batch);
                     if (alone && inFlight > 0) {
@@ -181,8 +187,11 @@ export const cloudAdapterShardIoMethods = {
                     ) {
                         break;
                     }
-                    const index = cursor;
-                    cursor += 1;
+                    if (fromRetry) {
+                        retryQueue.shift();
+                    } else {
+                        cursor += 1;
+                    }
                     inFlight += 1;
                     inFlightBytes += bytes;
                     globalThis.console.log('[CloudAdapter] pack in flight', {
@@ -192,11 +201,11 @@ export const cloudAdapterShardIoMethods = {
                         slots
                     });
                     Promise.resolve()
-                        .then(() => run(batch, false))
+                        .then(() => run(batch, fromRetry))
                         .then((value) => {
                             results[index] = value;
                         })
-                        .catch(async (error) => {
+                        .catch((error) => {
                             const message =
                                 error instanceof Error
                                     ? error.message
@@ -217,18 +226,7 @@ export const cloudAdapterShardIoMethods = {
                                     { slots }
                                 );
                                 retried.add(batch);
-                                try {
-                                    results[index] = await run(batch, true);
-                                } catch (retryError) {
-                                    const err =
-                                        retryError instanceof Error
-                                            ? retryError
-                                            : new Error(String(retryError));
-                                    results[index] = err;
-                                    if (!firstFatalError) {
-                                        firstFatalError = err;
-                                    }
-                                }
+                                retryQueue.push({ batch, index });
                                 return;
                             }
                             const err =
@@ -893,6 +891,7 @@ export const cloudAdapterShardIoMethods = {
                 {
                     accumulated: Map<string, Uint8Array>;
                     countedShards: Set<string>;
+                    missingShards: Set<string>;
                 }
             >();
             const packed = await this._runPackSlots(
@@ -905,7 +904,8 @@ export const cloudAdapterShardIoMethods = {
                     if (!state) {
                         state = {
                             accumulated: new Map<string, Uint8Array>(),
-                            countedShards: new Set<string>()
+                            countedShards: new Set<string>(),
+                            missingShards: new Set<string>()
                         };
                         packStates.set(batch, state);
                     }
@@ -917,7 +917,8 @@ export const cloudAdapterShardIoMethods = {
                         cursor,
                         state.countedShards,
                         isSlotRetry ? 1 : 4,
-                        state.accumulated
+                        state.accumulated,
+                        state.missingShards
                     );
                 },
                 { signal: options?.signal }
@@ -955,13 +956,16 @@ export const cloudAdapterShardIoMethods = {
         cursor: CloudShardIoProgress,
         countedShards: Set<string> = new Set<string>(),
         maxAttempts = 4,
-        accumulated: Map<string, Uint8Array> = new Map<string, Uint8Array>()
+        accumulated: Map<string, Uint8Array> = new Map<string, Uint8Array>(),
+        missingShards: Set<string> = new Set<string>()
     ): Promise<Map<string, Uint8Array>> {
         let lastError: unknown = null;
         const attempts = Math.max(1, maxAttempts);
         for (let attempt = 0; attempt < attempts; attempt += 1) {
             const unreceived = documentIds.filter(
-                (documentId) => !accumulated.has(documentId)
+                (documentId) =>
+                    !accumulated.has(documentId) &&
+                    !missingShards.has(documentId)
             );
             // If every shard was already received on a prior attempt that
             // errored mid-stream before `done`, re-request the batch so
@@ -975,7 +979,8 @@ export const cloudAdapterShardIoMethods = {
                     options,
                     cursor,
                     countedShards,
-                    accumulated
+                    accumulated,
+                    missingShards
                 );
                 if (batchResult && batchResult !== accumulated) {
                     for (const [documentId, bytes] of batchResult) {
@@ -1017,7 +1022,8 @@ export const cloudAdapterShardIoMethods = {
         options: CloudShardIoOptions | undefined,
         cursor: CloudShardIoProgress,
         countedShards: Set<string> = new Set<string>(),
-        accumulated?: Map<string, Uint8Array>
+        accumulated?: Map<string, Uint8Array>,
+        missingShards?: Set<string>
     ): Promise<Map<string, Uint8Array>> {
         this._noteTransferActivity('receiving');
         const response = await fetch(
@@ -1117,6 +1123,11 @@ export const cloudAdapterShardIoMethods = {
                             }
                         } else if (
                             frame.type === PACK_FRAME_TYPE.SHARD &&
+                            frame.missing
+                        ) {
+                            missingShards?.add(frame.shardId);
+                        } else if (
+                            frame.type === PACK_FRAME_TYPE.SHARD &&
                             !frame.missing
                         ) {
                             if (frame.payload.byteLength) {
@@ -1178,7 +1189,8 @@ export const cloudAdapterShardIoMethods = {
                 cursor,
                 countedShards,
                 4,
-                accumulated
+                accumulated,
+                missingShards
             );
             if (!accumulated) {
                 for (const [documentId, bytes] of rest) {

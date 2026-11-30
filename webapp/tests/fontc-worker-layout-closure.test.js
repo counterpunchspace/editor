@@ -1,6 +1,15 @@
-jest.mock('../wasm-dist/babelfont_fontc_web.js', () =>
-    require('./__mocks__/babelfontWasmMock')
-);
+jest.mock('../wasm-dist/babelfont_fontc_web.js', () => {
+    const base = require('./__mocks__/babelfontWasmMock');
+    base.seed_ydoc_document = base.seed_ydoc_document || jest.fn();
+    base.patch_seeded_glyph_shards_into_font_cache =
+        base.patch_seeded_glyph_shards_into_font_cache || jest.fn();
+    base.rebuild_caches_from_ydoc_set =
+        base.rebuild_caches_from_ydoc_set || jest.fn();
+    base.merge_ydoc_set_into_font_cache =
+        base.merge_ydoc_set_into_font_cache || jest.fn();
+    base.reset_ydoc_set = base.reset_ydoc_set || jest.fn();
+    return base;
+});
 
 const {
     compileFromLastLayoutClosureWithReprime,
@@ -473,6 +482,132 @@ describe('fontc-worker layout closure retry predicates', () => {
             expect(
                 wasmMock.compile_cached_font_from_last_layout_closure
             ).toHaveBeenCalledTimes(1);
+        } finally {
+            global.self.postMessage = originalPostMessage;
+        }
+    });
+
+    test('glyph-only replaceYdocDocuments keeps main layout closure sentinel warm and auto-reprimes only if Rust cleared it', async () => {
+        const wasmMock = require('../wasm-dist/babelfont_fontc_web.js');
+        const originalPostMessage = global.self.postMessage;
+        global.self.postMessage = jest.fn();
+        wasmMock.prime_layout_closure_cache.mockClear();
+        wasmMock.prime_layout_closure_cache.mockReturnValue(2);
+        wasmMock.compile_cached_font_from_last_layout_closure.mockClear();
+        wasmMock.compile_cached_font_from_last_layout_closure.mockReturnValue(
+            new Uint8Array([0, 1, 0, 0])
+        );
+        wasmMock.seed_ydoc_document.mockClear();
+        wasmMock.patch_seeded_glyph_shards_into_font_cache.mockClear();
+        wasmMock.rebuild_caches_from_ydoc_set.mockClear();
+
+        try {
+            await global.self.onmessage({ data: { type: 'init', id: 40 } });
+
+            // 1. Prime and compile for subset ['x', 'y'].
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 41,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['x', 'y'],
+                    subsetKey: 'x\u001fy',
+                    layoutClosureKey: 'x\u001fy\u001e',
+                    fontRevisionKey: '1'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).toHaveBeenCalledTimes(
+                1
+            );
+
+            // 2. Glyph-only replaceYdocDocuments (Rust keeps closure warm).
+            await global.self.onmessage({
+                data: {
+                    type: 'replaceYdocDocuments',
+                    id: 42,
+                    documents: [
+                        {
+                            documentId: 'glyph:id-x',
+                            state: new Uint8Array([1, 2, 3])
+                        }
+                    ]
+                }
+            });
+            expect(
+                wasmMock.patch_seeded_glyph_shards_into_font_cache
+            ).toHaveBeenCalledTimes(1);
+
+            // 3. Next compile for same subset hits warm closure without re-priming.
+            wasmMock.prime_layout_closure_cache.mockClear();
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 43,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['x', 'y'],
+                    subsetKey: 'x\u001fy',
+                    layoutClosureKey: 'x\u001fy\u001e',
+                    fontRevisionKey: '2'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).not.toHaveBeenCalled();
+
+            // 4. If Rust did clear LAST_LAYOUT_CLOSURE_CACHE_KEY (e.g. component
+            // change), compileFromLastLayoutClosureWithReprime recovers cleanly.
+            wasmMock.compile_cached_font_from_last_layout_closure
+                .mockImplementationOnce(() => {
+                    throw new Error(
+                        'No primed layout closure. Call prime_layout_closure_cache() first.'
+                    );
+                })
+                .mockReturnValueOnce(new Uint8Array([0, 1, 0, 0]));
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 44,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['x', 'y'],
+                    subsetKey: 'x\u001fy',
+                    layoutClosureKey: 'x\u001fy\u001e',
+                    fontRevisionKey: '3'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).toHaveBeenCalledTimes(
+                1
+            );
+
+            // 5. Non-glyph shard replace bumps epoch and forces proactive re-prime.
+            wasmMock.prime_layout_closure_cache.mockClear();
+            await global.self.onmessage({
+                data: {
+                    type: 'replaceYdocDocuments',
+                    id: 45,
+                    documents: [
+                        {
+                            documentId: 'features',
+                            state: new Uint8Array([4, 5, 6])
+                        }
+                    ]
+                }
+            });
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 46,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['x', 'y'],
+                    subsetKey: 'x\u001fy',
+                    layoutClosureKey: 'x\u001fy\u001e',
+                    fontRevisionKey: '4'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).toHaveBeenCalledTimes(
+                1
+            );
         } finally {
             global.self.postMessage = originalPostMessage;
         }
