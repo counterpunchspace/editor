@@ -8,7 +8,7 @@ import {
 } from './collaboration-message';
 import {
     CloudDurableWal,
-    walUpdateBytes,
+    walUpdateByteLength,
     type CloudWalRecord
 } from './cloud-durable-wal';
 import { allocateClientTransactionId } from './generated/collab-protocol-durability-contract';
@@ -194,7 +194,7 @@ export function walRecordsReadyToRestore(
             (record) =>
                 record.assetId === assetId &&
                 !!record.clientTransactionId &&
-                walUpdateBytes(record).byteLength > 0 &&
+                walUpdateByteLength(record) > 0 &&
                 !!record.collaborationMessage &&
                 !wal.isHeldStaged(record)
         );

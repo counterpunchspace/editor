@@ -51,10 +51,11 @@ pub fn get_glyph_order(font_bytes: &[u8]) -> Result<Vec<String>, JsValue> {
         .num_glyphs();
 
     let mut glyph_order = Vec::with_capacity(glyph_count as usize);
+    let post = font.post().ok();
 
     for gid in 0..glyph_count {
-        if let Ok(post) = font.post() {
-            if let Some(name) = post.glyph_name(read_fonts::types::GlyphId16::new(gid)) {
+        if let Some(ref post_table) = post {
+            if let Some(name) = post_table.glyph_name(read_fonts::types::GlyphId16::new(gid)) {
                 glyph_order.push(name.to_string());
                 continue;
             }

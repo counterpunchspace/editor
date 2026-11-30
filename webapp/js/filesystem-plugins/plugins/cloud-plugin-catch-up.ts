@@ -41,12 +41,13 @@ export const cloudPluginCatchUpMethods = {
                 const bridge = this._activeAssetSizeBridge;
                 const glyphId = glyphIdFromDocumentId(context.documentId);
                 if (bridge && glyphId) {
-                    const token = (
-                        bridge.listGlyphRevisionTokens?.() ?? []
-                    ).find(
-                        (entry) => entry?.glyphId === glyphId && entry.revision
-                    );
-                    if (token?.revision) {
+                    const expectedRevision =
+                        this._seenGlyphRevisions?.get(glyphId) ||
+                        (bridge.listGlyphRevisionTokens?.() ?? []).find(
+                            (entry) =>
+                                entry?.glyphId === glyphId && entry.revision
+                        )?.revision;
+                    if (expectedRevision) {
                         const docRevision = bridge
                             .getDocumentInstance?.(context.documentId)
                             ?.getMap?.(GLYPH_SYNC_MAP_KEY)
@@ -54,13 +55,13 @@ export const cloudPluginCatchUpMethods = {
                         if (
                             bridge.glyphHasCatchUpRevision?.(
                                 context.documentId,
-                                token.revision
+                                expectedRevision
                             ) === true ||
-                            docRevision === token.revision
+                            docRevision === expectedRevision
                         ) {
                             bridge.noteGlyphRevisionFetched?.(
                                 glyphId,
-                                token.revision
+                                expectedRevision
                             );
                         }
                     }

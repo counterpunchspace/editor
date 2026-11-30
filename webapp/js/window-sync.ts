@@ -1420,12 +1420,20 @@ export class WindowSync {
     }
 
     private _glyphNameForId(glyphId: string): string | null {
+        const bridgeName = this._bridge.glyphNameForId?.(glyphId);
+        if (bridgeName) {
+            return bridgeName;
+        }
         const fontJson = this._bridge.getFontJsonSnapshot?.();
         if (!fontJson) {
             return null;
         }
         const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
         if (catalog) {
+            const direct = catalog[glyphId];
+            if (direct && direct.deleted !== true && direct.name) {
+                return direct.name;
+            }
             for (const entry of Object.values(catalog)) {
                 if (
                     entry.glyphId === glyphId &&
@@ -1445,6 +1453,10 @@ export class WindowSync {
     }
 
     private _glyphIdForName(glyphName: string): string | null {
+        const bridgeDocId = this._bridge.glyphDocumentIdForName?.(glyphName);
+        if (bridgeDocId?.startsWith('glyph:')) {
+            return bridgeDocId.slice('glyph:'.length);
+        }
         const fontJson = this._bridge.getFontJsonSnapshot?.();
         if (!fontJson) {
             return null;
@@ -1467,12 +1479,54 @@ export class WindowSync {
         return typeof match?.id === 'string' && match.id ? match.id : null;
     }
 
+    private _buildGlyphIdByNameMap(): Map<string, string> {
+        const map = new Map<string, string>();
+        const fontJson = this._bridge.getFontJsonSnapshot?.();
+        if (!fontJson) {
+            return map;
+        }
+        const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
+        if (catalog) {
+            for (const entry of Object.values(catalog)) {
+                if (
+                    entry.name &&
+                    entry.deleted !== true &&
+                    entry.glyphId &&
+                    !map.has(entry.name)
+                ) {
+                    map.set(entry.name, entry.glyphId);
+                }
+            }
+        }
+        for (const glyph of listGlyphRecords(fontJson)) {
+            if (
+                typeof glyph.name === 'string' &&
+                glyph.name &&
+                typeof glyph.id === 'string' &&
+                glyph.id &&
+                !map.has(glyph.name)
+            ) {
+                map.set(glyph.name, glyph.id);
+            }
+        }
+        return map;
+    }
+
     private _relayResidentGlyphs(glyphNames: string[]): void {
         if (window.windowRole?.isMainWindow?.() !== true) {
             return;
         }
+        let fallbackIdByName: Map<string, string> | null = null;
         for (const glyphName of glyphNames) {
-            const glyphId = this._glyphIdForName(glyphName);
+            let glyphId: string | null = null;
+            const bridgeDocId =
+                this._bridge.glyphDocumentIdForName?.(glyphName);
+            if (bridgeDocId?.startsWith('glyph:')) {
+                glyphId = bridgeDocId.slice('glyph:'.length);
+            } else {
+                fallbackIdByName ??= this._buildGlyphIdByNameMap();
+                glyphId = fallbackIdByName.get(glyphName) ?? null;
+            }
             if (!glyphId) {
                 continue;
             }

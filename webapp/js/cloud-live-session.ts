@@ -40,6 +40,7 @@ import {
 import {
     CloudDurableWal,
     CloudWalPersistError,
+    walUpdateByteLength,
     walUpdateBytes,
     type CloudWalHealth,
     type CloudWalRecord
@@ -759,8 +760,8 @@ export class CloudLiveSession {
             walHealth: this._wal.health,
             walRecords: this._wal.recordsFor().map((record) => ({
                 documentId: record.documentId,
-                hasUpdate: walUpdateBytes(record).byteLength > 0,
-                updateBytes: walUpdateBytes(record).byteLength,
+                hasUpdate: walUpdateByteLength(record) > 0,
+                updateBytes: walUpdateByteLength(record),
                 source: record.collaborationMessage?.source ?? null,
                 createdAt: record.createdAt
             })),
@@ -2941,7 +2942,7 @@ export class CloudLiveSession {
             includeLiveAdapters,
             records: records.map((record) => ({
                 documentId: record.documentId,
-                hasUpdate: walUpdateBytes(record).byteLength > 0,
+                hasUpdate: walUpdateByteLength(record) > 0,
                 state: record.state
             }))
         });

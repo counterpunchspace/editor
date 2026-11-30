@@ -1217,6 +1217,9 @@ function getOrderedMapEntries(
     if (orderValue instanceof Y.Array) {
         for (const value of orderValue.toArray()) {
             const id = String(value);
+            if (included.has(id)) {
+                continue;
+            }
             const entry = map.get(id);
             if (entry !== undefined) {
                 entries.push([id, entry]);

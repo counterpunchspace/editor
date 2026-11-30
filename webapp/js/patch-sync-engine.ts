@@ -1423,21 +1423,6 @@ function getComponentReferenceFromShape(shape: Unsafe): string {
     return String(shape.reference || '');
 }
 
-/**
- * Catalog entries often set optional fields to undefined. Yjs omits those
- * keys, so a later projection must not treat the missing key as a change.
- */
-function normalizeCloudOwnedValue(value: unknown): unknown {
-    if (value === undefined) {
-        return undefined;
-    }
-    try {
-        return cloneJsonValue(value);
-    } catch {
-        return value;
-    }
-}
-
 /** Yjs stores glyph codepoints as a membership map (`{ "65": true }`). */
 function codepointsAsSortedNumbers(value: unknown): number[] {
     if (Array.isArray(value)) {
@@ -1456,26 +1441,41 @@ function codepointsAsSortedNumbers(value: unknown): number[] {
     return [];
 }
 
-/** Key-order independent compare for catalog and cmap projections. */
+/**
+ * Key-order independent compare for catalog and cmap projections.
+ * Omits undefined-valued object keys (which Yjs omits) and normalizes
+ * non-finite numbers to null in a single pass with no JSON round-trip clones.
+ */
 function stableCloudOwnedJson(value: unknown): string {
-    const normalized = normalizeCloudOwnedValue(value);
-    if (Array.isArray(normalized)) {
-        return `[${normalized.map((item) => stableCloudOwnedJson(item)).join(',')}]`;
+    if (value === null || value === undefined) {
+        return 'null';
     }
-    if (normalized && typeof normalized === 'object') {
-        const record = normalized as Record<string, unknown>;
-        return `{${Object.keys(record)
-            .sort()
-            .map((key) => {
-                const item =
-                    key === 'codepoints'
-                        ? codepointsAsSortedNumbers(record[key])
-                        : record[key];
-                return `${JSON.stringify(key)}:${stableCloudOwnedJson(item)}`;
-            })
-            .join(',')}}`;
+    if (typeof value === 'number') {
+        return Number.isFinite(value) ? JSON.stringify(value) : 'null';
     }
-    return JSON.stringify(normalized) ?? 'null';
+    if (typeof value !== 'object') {
+        return JSON.stringify(value) ?? 'null';
+    }
+    if (Array.isArray(value)) {
+        return `[${value.map((item) => stableCloudOwnedJson(item)).join(',')}]`;
+    }
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const parts: string[] = [];
+    for (const key of keys) {
+        const raw = record[key];
+        if (
+            raw === undefined ||
+            typeof raw === 'function' ||
+            typeof raw === 'symbol'
+        ) {
+            continue;
+        }
+        const item =
+            key === 'codepoints' ? codepointsAsSortedNumbers(raw) : raw;
+        parts.push(`${JSON.stringify(key)}:${stableCloudOwnedJson(item)}`);
+    }
+    return `{${parts.join(',')}}`;
 }
 
 /**
@@ -2181,6 +2181,20 @@ export class PatchSyncEngine {
             this._removedGlyphNameById.set(glyphId, glyphName);
         }
         this._glyphNameById.delete(glyphId);
+    }
+
+    /**
+     * Remove `glyphName` from `_glyphIdByName` only when it still points to
+     * `glyphId`, so unloading or flushing a retired/renamed glyph never wipes
+     * a live glyph that has since taken over the same name.
+     */
+    private _deleteGlyphNameIfOwned(
+        glyphName: string | undefined,
+        glyphId: string
+    ): void {
+        if (glyphName && this._glyphIdByName.get(glyphName) === glyphId) {
+            this._glyphIdByName.delete(glyphName);
+        }
     }
 
     private _wholeDocumentEntry(
@@ -3827,12 +3841,8 @@ export class PatchSyncEngine {
             return;
         }
         const previousName = this._glyphNameById.get(glyphId);
-        if (
-            previousName &&
-            previousName !== glyphName &&
-            this._glyphIdByName.get(previousName) === glyphId
-        ) {
-            this._glyphIdByName.delete(previousName);
+        if (previousName && previousName !== glyphName) {
+            this._deleteGlyphNameIfOwned(previousName, glyphId);
         }
         this._glyphIdByName.set(glyphName, glyphId);
         this._glyphNameById.set(glyphId, glyphName);
@@ -5610,9 +5620,7 @@ export class PatchSyncEngine {
             this._dormantGlyphStates.delete(glyphId);
             this._dormantDocumentCheckpoints.delete(documentId);
             this._forgetGlyphNameForId(glyphId);
-            if (name) {
-                this._glyphIdByName.delete(name);
-            }
+            this._deleteGlyphNameIfOwned(name, glyphId);
             this._lastEncodedShardBytes.delete(documentId);
             this._stateLoadedDocumentIds.delete(documentId);
             unloaded.push(glyphId);
@@ -5928,9 +5936,7 @@ export class PatchSyncEngine {
         const name = docName ?? catalogName ?? glyphId;
         const previousName = this._glyphNameById.get(glyphId);
         if (previousName && previousName !== name) {
-            if (this._glyphIdByName.get(previousName) === glyphId) {
-                this._glyphIdByName.delete(previousName);
-            }
+            this._deleteGlyphNameIfOwned(previousName, glyphId);
         }
         const holder = this._glyphIdByName.get(name);
         if (holder && holder !== glyphId) {
@@ -6224,9 +6230,7 @@ export class PatchSyncEngine {
     private _flushDestroyedGlyphDocs(): void {
         for (const glyphId of this._pendingDestroyedGlyphIds) {
             const glyphName = this._glyphNameById.get(glyphId);
-            if (glyphName) {
-                this._glyphIdByName.delete(glyphName);
-            }
+            this._deleteGlyphNameIfOwned(glyphName, glyphId);
             this._forgetGlyphNameForId(glyphId);
         }
         this._pendingDestroyedGlyphIds.clear();
@@ -12271,7 +12275,7 @@ export class PatchSyncEngine {
                 ? glyphOrder.toArray().map(String)
                 : [];
         const orderedGlyphNames = fromOrder.length
-            ? fromOrder
+            ? [...new Set(fromOrder)]
             : [...this._glyphIdByName.keys()];
         const glyphs: Unsafe[] = [];
         for (const glyphName of orderedGlyphNames) {
@@ -12439,7 +12443,7 @@ export class PatchSyncEngine {
                 ? glyphOrder.toArray().map(String)
                 : [];
         const orderedGlyphNames = fromOrder.length
-            ? fromOrder
+            ? [...new Set(fromOrder)]
             : [...this._glyphIdByName.keys()];
         const reconstructed: Array<{
             glyphName: string;
@@ -13783,16 +13787,28 @@ export class PatchSyncEngine {
             return;
         }
 
+        const glyphsByName =
+            scopeHints.length > 1
+                ? new Map<string, Unsafe>(
+                      glyphs
+                          .filter((glyph) => typeof glyph?.name === 'string')
+                          .map((glyph) => [glyph.name as string, glyph])
+                  )
+                : null;
+
         withSuppressedModelRecording(() => {
             for (const scopeHint of scopeHints) {
                 const modelDrawing = fontModel
                     .findGlyph?.(scopeHint.glyphName)
                     ?.findDrawingById?.(scopeHint.layerId);
-                const storedDrawing = glyphs
-                    .find((glyph) => glyph?.name === scopeHint.glyphName)
-                    ?.layers?.find(
-                        (drawing: Unsafe) => drawing?.id === scopeHint.layerId
-                    );
+                const storedGlyph = glyphsByName
+                    ? glyphsByName.get(scopeHint.glyphName)
+                    : glyphs.find(
+                          (glyph) => glyph?.name === scopeHint.glyphName
+                      );
+                const storedDrawing = storedGlyph?.layers?.find(
+                    (drawing: Unsafe) => drawing?.id === scopeHint.layerId
+                );
                 if (!modelDrawing || !storedDrawing) {
                     continue;
                 }

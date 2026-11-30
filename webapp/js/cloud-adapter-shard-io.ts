@@ -851,38 +851,46 @@ export const cloudAdapterShardIoMethods = {
             bytesCompleted: cursor.bytesCompleted,
             bytesTotal: cursor.bytesTotal
         });
-        const packed = await this._runPackSlots(
-            batches,
-            (batch: string[]) =>
-                batch.length * SPARSE_ESTIMATED_BYTES_PER_GLYPH,
-            async (batch: string[], isSlotRetry?: boolean) => {
+        if (usePack) {
+            const packed = await this._runPackSlots(
+                batches,
+                (batch: string[]) =>
+                    batch.length * SPARSE_ESTIMATED_BYTES_PER_GLYPH,
+                async (batch: string[], isSlotRetry?: boolean) => {
+                    throwIfAborted(options?.signal);
+                    return await this._hydratePack(
+                        token,
+                        roomUrl,
+                        batch,
+                        options,
+                        cursor,
+                        undefined,
+                        isSlotRetry ? 1 : 4
+                    );
+                },
+                { signal: options?.signal }
+            );
+            for (const batchResult of packed) {
+                for (const [documentId, bytes] of batchResult as Map<
+                    string,
+                    Uint8Array
+                >) {
+                    result.set(documentId, bytes);
+                }
+            }
+        } else {
+            for (const batch of batches) {
                 throwIfAborted(options?.signal);
-                return usePack
-                    ? await this._hydratePack(
-                          token,
-                          roomUrl,
-                          batch,
-                          options,
-                          cursor,
-                          undefined,
-                          isSlotRetry ? 1 : 4
-                      )
-                    : await this._hydratePerShard(
-                          token,
-                          roomUrl,
-                          batch,
-                          options,
-                          cursor
-                      );
-            },
-            { signal: options?.signal }
-        );
-        for (const batchResult of packed) {
-            for (const [documentId, bytes] of batchResult as Map<
-                string,
-                Uint8Array
-            >) {
-                result.set(documentId, bytes);
+                const batchResult = await this._hydratePerShard(
+                    token,
+                    roomUrl,
+                    batch,
+                    options,
+                    cursor
+                );
+                for (const [documentId, bytes] of batchResult) {
+                    result.set(documentId, bytes);
+                }
             }
         }
         return result;
@@ -1055,10 +1063,15 @@ export const cloudAdapterShardIoMethods = {
                                 cursor.bytesCompleted +=
                                     frame.payload.byteLength;
                             }
-                            await emitShardIoProgress(options, {
+                            throwIfAborted(options?.signal);
+                            await options?.onProgress?.({
                                 ...cursor,
                                 shardId: frame.shardId
                             });
+                            if (cursor.completed % 64 === 0) {
+                                await yieldToUi();
+                            }
+                            throwIfAborted(options?.signal);
                         }
                     }
                 }
@@ -1067,6 +1080,9 @@ export const cloudAdapterShardIoMethods = {
                 }
             }
             parser.finish();
+        } catch (streamError) {
+            await reader.cancel?.(streamError)?.catch?.(() => undefined);
+            throw streamError;
         } finally {
             reader.releaseLock();
         }

@@ -1181,7 +1181,9 @@ async function readRoomStatuses(
     }
     const base = new URL(session.roomUrl);
     base.protocol = base.protocol === 'wss:' ? 'https:' : 'http:';
-    const LOCAL_STATUS_BATCH = 16;
+    const isLocalhost =
+        base.hostname === 'localhost' || base.hostname === '127.0.0.1';
+    const LOCAL_STATUS_BATCH = isLocalhost ? 64 : 16;
     for (
         let start = 0;
         start < documentIds.length;

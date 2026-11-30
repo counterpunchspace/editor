@@ -29,6 +29,7 @@ import {
     isExactDurableAck
 } from './generated/collab-protocol-durability-contract';
 import {
+    checkpointLogIdFromHeaders,
     normalizeCloudShardHttpUrl,
     normalizeCloudShardLiveHttpUrl
 } from './cloud-adapter-bootstrap';
@@ -1125,15 +1126,15 @@ export async function catchUpCloudDocument(options: {
             }
             return false;
         }
-        const through = Number(response.headers.get('X-Checkpoint-Log-Id'));
+        const through = checkpointLogIdFromHeaders(response.headers);
         const bytes = new Uint8Array(await response.arrayBuffer());
         const ok = applyCatchUpBytes(bytes);
-        if (bytes.byteLength) {
+        if (bytes.byteLength && through !== null) {
             // The state is the checkpoint folded with the live tail through
             // this log id; later catch-ups start after it.
             noteCursorInstance();
             rememberGlyphLogCursor(options.bridge, options.documentId, through);
-            if (Number.isInteger(through) && through > afterLogId) {
+            if (through > afterLogId) {
                 setAfterLogId(through);
             }
         }
@@ -1338,16 +1339,19 @@ export async function catchUpCloudDocument(options: {
             // Parts apply strictly in log order; a part that does not
             // integrate throws (the integrity gate), so the cursor below only
             // moves once every part is in the document.
+            let historyPassed = false;
             for (const part of updatesToApply) {
                 if (!part.byteLength) {
                     continue;
                 }
                 if (typeof options.bridge.applyDocumentCatchUp === 'function') {
-                    applied = options.bridge.applyDocumentCatchUp(
+                    const partApplied = options.bridge.applyDocumentCatchUp(
                         options.documentId,
                         part,
-                        collaborationMessageHistory
+                        historyPassed ? undefined : collaborationMessageHistory
                     );
+                    historyPassed = true;
+                    applied = partApplied || applied;
                 } else {
                     options.bridge.applyDocumentCheckpoint?.(
                         options.documentId,

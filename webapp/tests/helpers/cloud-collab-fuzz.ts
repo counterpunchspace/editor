@@ -733,22 +733,33 @@ export async function loadCatalogGlyphs(page: Page): Promise<string[]> {
     }, FUZZ_TEXT);
 }
 
+export type FuzzConvergeRoomMeta = {
+    glyphNameEntries: Array<[string, string]>;
+    layoutIds: string[];
+    roomUrl: string;
+    assetId: string;
+};
+
 export type FuzzConvergeState = {
     snapshot: FuzzSnapshot;
     broken: string[];
     pendingTargets: string[];
     pendingChecks: string[];
+    hasCatchUpInFlight: boolean;
+    roomMeta: FuzzConvergeRoomMeta | null;
 };
 
 /**
- * Snapshot + broken-document + cascade-preview state in a single `page.evaluate`,
- * avoiding 4 serial CDP round-trips per window during `converge`.
+ * Snapshot + broken-document + cascade-preview + catch-up state (and optional
+ * room meta on M) in a single `page.evaluate`, avoiding redundant serial CDP
+ * round-trips per window during `converge`.
  */
 export async function readFuzzConvergeState(
-    page: Page
+    page: Page,
+    options?: { includeRoomMeta?: boolean }
 ): Promise<FuzzConvergeState> {
     return page.evaluate(
-        ({ names, featureTag, newPrefix }) => {
+        ({ names, featureTag, newPrefix, includeRoomMeta }) => {
             const w = window as any;
             const round = (value: unknown) =>
                 typeof value === 'number'
@@ -996,6 +1007,23 @@ export async function readFuzzConvergeState(
             const pendingChecks: string[] = [
                 ...(w.remoteCascadePreview?.pendingChecks ?? [])
             ];
+            const plugin = w.cloudPlugin;
+            const hasCatchUpInFlight =
+                (plugin?._glyphCatchUpInFlight?.size ?? 0) > 0 ||
+                (plugin?._glyphCatchUpAgain?.size ?? 0) > 0 ||
+                (plugin?._glyphCatchUpRetryIds?.size ?? 0) > 0;
+            const session = plugin?._liveSession;
+            const roomMeta = includeRoomMeta
+                ? {
+                      glyphNameEntries: [
+                          ...(w.changeBridge?._glyphNameById ?? new Map())
+                      ] as Array<[string, string]>,
+                      layoutIds: (bridge?.layoutDocumentIds?.() ??
+                          []) as string[],
+                      roomUrl: (session?._roomUrl as string) || '',
+                      assetId: (session?._options?.assetId as string) || ''
+                  }
+                : null;
             return {
                 snapshot: {
                     glyphs,
@@ -1010,13 +1038,16 @@ export async function readFuzzConvergeState(
                 },
                 broken,
                 pendingTargets,
-                pendingChecks
+                pendingChecks,
+                hasCatchUpInFlight,
+                roomMeta
             };
         },
         {
             names: FUZZ_GLYPHS,
             featureTag: FUZZ_FEATURE_TAG,
-            newPrefix: FUZZ_NEW_GLYPH_PREFIX
+            newPrefix: FUZZ_NEW_GLYPH_PREFIX,
+            includeRoomMeta: options?.includeRoomMeta === true
         }
     );
 }
@@ -2542,7 +2573,7 @@ export function fuzzEditOpenGlyph(edit: FuzzEdit): string {
  */
 export async function readCompiledOutlines(
     page: Page,
-    options?: { skipFreshCompile?: boolean }
+    options?: { skipFreshCompile?: boolean; skipSeedHash?: boolean }
 ): Promise<{
     editing: Array<{ path: string; advance: number }> | null;
     fresh: Array<{ path: string; advance: number }> | null;
@@ -2551,7 +2582,13 @@ export async function readCompiledOutlines(
     error?: string;
 }> {
     return page.evaluate(
-        async ({ text, location, cacheKey, skipFreshCompile }) => {
+        async ({
+            text,
+            location,
+            cacheKey,
+            skipFreshCompile,
+            skipSeedHash
+        }) => {
             const w = window as any;
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const editingBytes: Uint8Array | null = w.fontManager?.editingFont;
@@ -2642,6 +2679,14 @@ export async function readCompiledOutlines(
                 return glyphs;
             };
             try {
+                if (skipFreshCompile && skipSeedHash) {
+                    return {
+                        editing: shape(new Uint8Array(editingBytes)),
+                        fresh: null,
+                        freshHash: null,
+                        seedHash: null
+                    };
+                }
                 const documents = w.fontManager.buildWorkerSeedDocumentSet();
                 const seedHash = await hashDocumentSet(documents);
                 if (skipFreshCompile) {
@@ -2683,7 +2728,8 @@ export async function readCompiledOutlines(
             text: FUZZ_TEXT,
             location: FUZZ_COMPARE_LOCATION,
             cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY,
-            skipFreshCompile: options?.skipFreshCompile === true
+            skipFreshCompile: options?.skipFreshCompile === true,
+            skipSeedHash: options?.skipSeedHash === true
         }
     );
 }

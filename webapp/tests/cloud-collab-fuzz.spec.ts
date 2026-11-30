@@ -762,6 +762,27 @@ test.describe('cloud collaboration fuzz', () => {
                 );
             };
             let lastConvergedAt = 0;
+            let lastConvergedTrafficSig: string | null = null;
+            let lastConvergedMainRoomMeta: {
+                glyphNameEntries: Array<[string, string]>;
+                layoutIds: string[];
+                roomUrl: string;
+                assetId: string;
+            } | null = null;
+            const readPendingCascadePreviews = async (
+                page: Page
+            ): Promise<string[]> =>
+                page
+                    .evaluate(() =>
+                        (
+                            (window as any).remoteCascadePreview
+                                ?.pendingTargets ?? []
+                        ).map(
+                            (target: { glyphName: string; layerId: string }) =>
+                                `${target.glyphName}/${target.layerId}`
+                        )
+                    )
+                    .catch(() => []);
             const converge = async (label: string, timeout = 90000) => {
                 const convergeStarted = performance.now();
                 const reference = windows[0];
@@ -771,7 +792,9 @@ test.describe('cloud collaboration fuzz', () => {
                     const states = await Promise.all(
                         windows.map((window) =>
                             withinTime(
-                                readFuzzConvergeState(window.page),
+                                readFuzzConvergeState(window.page, {
+                                    includeRoomMeta: window === reference
+                                }),
                                 60000,
                                 `${window.name}: reading its font`
                             )
@@ -820,26 +843,20 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     if (
                         !differences.length &&
-                        windowsWithPendingChecks.length > 0
+                        windowsWithPendingChecks.length > 0 &&
+                        !states.some((state) => state.hasCatchUpInFlight)
                     ) {
-                        const catchUps = (
-                            await unsettledCollabWork(
-                                windows.map((w) => w.page)
-                            )
-                        ).filter((item) => item.includes('catch-up'));
-                        if (catchUps.length === 0) {
-                            await Promise.all(
-                                windowsWithPendingChecks.map((w) =>
-                                    w.page.evaluate(() =>
-                                        (
-                                            window as any
-                                        ).remoteCascadePreview?.flushPendingChecks?.()
-                                    )
+                        await Promise.all(
+                            windowsWithPendingChecks.map((w) =>
+                                w.page.evaluate(() =>
+                                    (
+                                        window as any
+                                    ).remoteCascadePreview?.flushPendingChecks?.()
                                 )
-                            );
-                            attempt++;
-                            continue;
-                        }
+                            )
+                        );
+                        attempt++;
+                        continue;
                     }
                     for (let index = 0; index < windows.length; index++) {
                         const window = windows[index];
@@ -853,6 +870,9 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     if (!differences.length) {
                         lastConvergedAt = Date.now();
+                        lastConvergedTrafficSig =
+                            roomTrafficQuietSignature(roomTraffic);
+                        lastConvergedMainRoomMeta = states[0].roomMeta ?? null;
                         if (activeProfile) {
                             activeProfile.convergeMs = Math.round(
                                 performance.now() - convergeStarted
@@ -1073,13 +1093,31 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 const results = await Promise.all(
                     windows.map(async (window, index) => {
-                        const tComp = performance.now();
-                        const compositeMismatches = await withinTime(
-                            readCompositionMismatches(window.page),
-                            60000,
-                            `${window.name}: checking composites`
-                        );
-                        const compMs = performance.now() - tComp;
+                        let compMs = 0;
+                        let waitCMs = 0;
+                        const [compositeMismatches] = await Promise.all([
+                            (async () => {
+                                const tComp = performance.now();
+                                const mismatches = await withinTime(
+                                    readCompositionMismatches(window.page),
+                                    60000,
+                                    `${window.name}: checking composites`
+                                );
+                                compMs = performance.now() - tComp;
+                                return mismatches;
+                            })(),
+                            (async () => {
+                                const tWaitC = performance.now();
+                                await withinTime(
+                                    waitForEditingCompile(window.page, {
+                                        settleMs: 0
+                                    }),
+                                    180000,
+                                    `${window.name}: its editing compile`
+                                );
+                                waitCMs = performance.now() - tWaitC;
+                            })()
+                        ]);
                         if (compositeMismatches.length) {
                             // Stale in the model only, or in this window's
                             // documents too (a missed update)?
@@ -1105,15 +1143,6 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toEqual([]);
                         // The binary: what this window compiled for editing
                         // must match a fresh compile of its current data.
-                        const tWaitC = performance.now();
-                        await withinTime(
-                            waitForEditingCompile(window.page, {
-                                settleMs: 0
-                            }),
-                            180000,
-                            `${window.name}: its editing compile`
-                        );
-                        const waitCMs = performance.now() - tWaitC;
                         const tOut = performance.now();
                         let outlinePolls = 0;
                         const isReference = index === 0;
@@ -1152,21 +1181,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 .catch(async (error) => {
                                     // A preview overlay compiles what no document
                                     // holds; name any still pending.
-                                    const previews = await window.page
-                                        .evaluate(() =>
-                                            (
-                                                (window as any)
-                                                    .remoteCascadePreview
-                                                    ?.pendingTargets ?? []
-                                            ).map(
-                                                (target: {
-                                                    glyphName: string;
-                                                    layerId: string;
-                                                }) =>
-                                                    `${target.glyphName}/${target.layerId}`
-                                            )
-                                        )
-                                        .catch(() => []);
+                                    const previews =
+                                        await readPendingCascadePreviews(
+                                            window.page
+                                        );
                                     const why = `${await diagnoseStaleCompile(window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
                                     record(
                                         `${label}: ${window.name} stale compile: ${why}`
@@ -1199,70 +1217,78 @@ test.describe('cloud collaboration fuzz', () => {
                                 });
                         }
                         const outMs = performance.now() - tOut;
-                        // Run M's binary facts check reusing the fresh compile
-                        // from readCompiledOutlines, overlapped with peers.
-                        const tBin = performance.now();
-                        const rawBinary =
-                            index === 0
-                                ? await withinTime(
-                                      collectBinaryFacts(window.page, {
-                                          reuseFreshCompile: true
-                                      }),
-                                      60000,
-                                      `${window.name}: reading its compiled font`
-                                  )
-                                : undefined;
-                        const binMs =
-                            index === 0 ? performance.now() - tBin : 0;
-                        // Tiles repaint asynchronously after the worker takes
-                        // an update, like the compile above.
-                        const tTiles = performance.now();
+                        // Run M's binary facts check (reusing the fresh compile
+                        // from readCompiledOutlines) concurrently with overview
+                        // tile verification.
+                        let binMs = 0;
+                        let tilesMs = 0;
                         let tilePolls = 0;
-                        let tiles = await withinTime(
-                            overviewTileState(
-                                window.page,
-                                FUZZ_GLYPHS,
-                                FUZZ_COMPARE_LOCATION
-                            ),
-                            60000,
-                            `${window.name}: reading its overview tiles`
-                        );
-                        const staleTileNames = (list: typeof tiles) =>
-                            list
-                                .filter((tile) => tile.tileStale)
-                                .map((tile) => tile.name);
-                        if (staleTileNames(tiles).length > 0) {
-                            await expect
-                                .poll(
-                                    async () => {
-                                        tilePolls++;
-                                        tiles = await overviewTileState(
-                                            window.page,
-                                            FUZZ_GLYPHS,
-                                            FUZZ_COMPARE_LOCATION
-                                        );
-                                        return staleTileNames(tiles);
-                                    },
-                                    {
-                                        timeout: 30000,
-                                        intervals: [100, 200, 500, 1000],
-                                        message: `${label}: stale overview tiles in ${window.name}`
-                                    }
-                                )
-                                .toEqual([])
-                                .catch(async (error) => {
-                                    const stale = staleTileNames(tiles);
-                                    throw new Error(
-                                        `${error instanceof Error ? error.message : String(error)}\n${(
-                                            await describeStaleTiles(
+                        const readTiles = async () => {
+                            const tTiles = performance.now();
+                            let tiles = await withinTime(
+                                overviewTileState(
+                                    window.page,
+                                    FUZZ_GLYPHS,
+                                    FUZZ_COMPARE_LOCATION
+                                ),
+                                60000,
+                                `${window.name}: reading its overview tiles`
+                            );
+                            const staleTileNames = (list: typeof tiles) =>
+                                list
+                                    .filter((tile) => tile.tileStale)
+                                    .map((tile) => tile.name);
+                            if (staleTileNames(tiles).length > 0) {
+                                await expect
+                                    .poll(
+                                        async () => {
+                                            tilePolls++;
+                                            tiles = await overviewTileState(
                                                 window.page,
-                                                stale
-                                            )
-                                        ).join('\n')}`
-                                    );
-                                });
-                        }
-                        const tilesMs = performance.now() - tTiles;
+                                                FUZZ_GLYPHS,
+                                                FUZZ_COMPARE_LOCATION
+                                            );
+                                            return staleTileNames(tiles);
+                                        },
+                                        {
+                                            timeout: 30000,
+                                            intervals: [100, 200, 500, 1000],
+                                            message: `${label}: stale overview tiles in ${window.name}`
+                                        }
+                                    )
+                                    .toEqual([])
+                                    .catch(async (error) => {
+                                        const stale = staleTileNames(tiles);
+                                        throw new Error(
+                                            `${error instanceof Error ? error.message : String(error)}\n${(
+                                                await describeStaleTiles(
+                                                    window.page,
+                                                    stale
+                                                )
+                                            ).join('\n')}`
+                                        );
+                                    });
+                            }
+                            tilesMs = performance.now() - tTiles;
+                            return tiles;
+                        };
+                        const [rawBinary, tiles] = await Promise.all([
+                            index === 0
+                                ? (async () => {
+                                      const tBin = performance.now();
+                                      const facts = await withinTime(
+                                          collectBinaryFacts(window.page, {
+                                              reuseFreshCompile: true
+                                          }),
+                                          60000,
+                                          `${window.name}: reading its compiled font`
+                                      );
+                                      binMs = performance.now() - tBin;
+                                      return facts;
+                                  })()
+                                : Promise.resolve(undefined),
+                            readTiles()
+                        ]);
                         return {
                             window,
                             compiled,
@@ -1306,10 +1332,13 @@ test.describe('cloud collaboration fuzz', () => {
                                     entry.compiled = await withinTime(
                                         readCompiledOutlines(
                                             entry.window.page,
-                                            { skipFreshCompile: true }
+                                            {
+                                                skipFreshCompile: true,
+                                                skipSeedHash: true
+                                            }
                                         ),
                                         180000,
-                                        `${entry.window.name}: reading its editing font & seed hash`
+                                        `${entry.window.name}: reading its editing font`
                                     );
                                     entry.run = JSON.stringify(
                                         entry.compiled.editing
@@ -1327,20 +1356,10 @@ test.describe('cloud collaboration fuzz', () => {
                             )
                             .toBe(true)
                             .catch(async (error) => {
-                                const previews = await entry.window.page
-                                    .evaluate(() =>
-                                        (
-                                            (window as any).remoteCascadePreview
-                                                ?.pendingTargets ?? []
-                                        ).map(
-                                            (target: {
-                                                glyphName: string;
-                                                layerId: string;
-                                            }) =>
-                                                `${target.glyphName}/${target.layerId}`
-                                        )
-                                    )
-                                    .catch(() => []);
+                                const previews =
+                                    await readPendingCascadePreviews(
+                                        entry.window.page
+                                    );
                                 const why = `${await diagnoseStaleCompile(entry.window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
                                 record(
                                     `${label}: ${entry.window.name} stale compile: ${why}`
@@ -1349,6 +1368,17 @@ test.describe('cloud collaboration fuzz', () => {
                                     `${error instanceof Error ? error.message : String(error)}\n${why}\n${entry.compiled.error ?? ''}\nediting ${entry.run}\nref     ${referenceRun}`
                                 );
                             });
+                        // Now that editing outlines match M, compute the peer's
+                        // exact worker-seed hash once so the seed-hash check
+                        // below verifies parity (or falls back to full compile).
+                        entry.compiled = await withinTime(
+                            readCompiledOutlines(entry.window.page, {
+                                skipFreshCompile: true
+                            }),
+                            180000,
+                            `${entry.window.name}: reading its editing font & seed hash`
+                        );
+                        entry.run = JSON.stringify(entry.compiled.editing);
                     })
                 );
                 for (let index = 1; index < results.length; index++) {
@@ -2780,8 +2810,36 @@ test.describe('cloud collaboration fuzz', () => {
                 // Query every glyph room known before or after the step: added
                 // glyphs have a new room, and deleted glyphs keep their room
                 // until whole-font purge (their delete/undo update lands there).
-                const { names: namesAfter, layoutIds: layoutIdsAfter } =
-                    await readMainRoomMeta();
+                // Reuse M's room meta captured at convergence whenever zero
+                // room traffic arrived after convergence.
+                let namesAfter: Map<string, string>;
+                let layoutIdsAfter: string[];
+                if (
+                    lastConvergedMainRoomMeta &&
+                    roomTrafficQuietSignature(roomTraffic) ===
+                        lastConvergedTrafficSig
+                ) {
+                    for (const [
+                        id,
+                        name
+                    ] of lastConvergedMainRoomMeta.glyphNameEntries) {
+                        knownGlyphNamesById.set(id, name);
+                    }
+                    if (
+                        lastConvergedMainRoomMeta.roomUrl &&
+                        lastConvergedMainRoomMeta.assetId
+                    ) {
+                        cachedMainRoomSession = {
+                            roomUrl: lastConvergedMainRoomMeta.roomUrl,
+                            assetId: lastConvergedMainRoomMeta.assetId
+                        };
+                    }
+                    namesAfter = new Map(knownGlyphNamesById);
+                    layoutIdsAfter = lastConvergedMainRoomMeta.layoutIds;
+                } else {
+                    ({ names: namesAfter, layoutIds: layoutIdsAfter } =
+                        await readMainRoomMeta());
+                }
                 for (const [id, name] of namesAfter) {
                     if (!measured.names.has(id)) {
                         measured.names.set(id, name);

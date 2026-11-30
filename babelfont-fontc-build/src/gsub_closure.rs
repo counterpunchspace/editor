@@ -235,22 +235,11 @@ impl<'a> GraphBuilder<'a> {
                 Vec::new()
             }
             GlyphContainer::GlyphRange(range) => {
-                let start = self
-                    .name_to_id
-                    .get(&range.start)
-                    .map(|&id| id as usize)
-                    .filter(|&id| id < self.font.glyphs.len());
-                let end = self
-                    .name_to_id
-                    .get(&range.end)
-                    .map(|&id| id as usize)
-                    .filter(|&id| id < self.font.glyphs.len());
+                let start = self.name_to_id.get(&range.start).map(|&id| id as usize);
+                let end = self.name_to_id.get(&range.end).map(|&id| id as usize);
                 if let (Some(s), Some(e)) = (start, end) {
-                    if s <= e {
-                        return self.font.glyphs.0[s..=e]
-                            .iter()
-                            .map(|g| g.name.clone())
-                            .collect();
+                    if s <= e && e < self.names.len() {
+                        return self.names[s..=e].to_vec();
                     }
                 }
                 Vec::new()
@@ -446,5 +435,41 @@ impl LayoutVisitor for GraphBuilder<'_> {
             _ => {}
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m15_glyph_range_expands_unloaded_universe_names_in_sparse_font() {
+        let mut font = Font::new();
+        // Hydrated working set only contains `a` (sparse cloud font).
+        font.glyphs.push(babelfont::Glyph::new("a"));
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["features"] = serde_json::json!([
+            ["ss01", { "code": "sub [a - c] by [a.ss01 - c.ss01];", "automatic": false }]
+        ]);
+        let font: Font = serde_json::from_value(font_val).unwrap();
+
+        let universe = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "a.ss01".to_string(),
+            "b.ss01".to_string(),
+            "c.ss01".to_string(),
+        ];
+        let graph = GsubClosureGraph::build_with_universe(&font, &universe)
+            .expect("build_with_universe should parse range over sparse universe");
+
+        let seeds: HashSet<SmolStr> = [SmolStr::from("b")].into_iter().collect();
+        let closed = graph.close(&seeds);
+        assert!(
+            closed.contains(&SmolStr::from("b.ss01")),
+            "sparse GlyphRange must expand unloaded glyphs in universe (got {:?})",
+            closed
+        );
     }
 }

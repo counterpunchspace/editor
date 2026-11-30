@@ -2502,9 +2502,13 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'booleanOpPaths') {
-            const { id, op, pathsJson } = data;
+            const { id, op, pathSets: rawPathSets, pathsJson } = data;
             try {
-                const pathSets = JSON.parse(pathsJson);
+                const pathSets = Array.isArray(rawPathSets)
+                    ? rawPathSets
+                    : typeof pathsJson === 'string'
+                      ? JSON.parse(pathsJson)
+                      : null;
                 if (!Array.isArray(pathSets)) {
                     throw new Error(
                         'Boolean operation expected a path-set list'
@@ -2516,7 +2520,7 @@ self.onmessage = async (event) => {
                 self.postMessage({
                     id,
                     type: 'booleanOpPaths',
-                    paths: JSON.stringify(results)
+                    paths: results
                 });
             } catch (e: any) {
                 console.error('[Fontc Worker] booleanOpPaths error:', e);

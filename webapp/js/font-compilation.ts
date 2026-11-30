@@ -53,6 +53,20 @@ function takeTransferableArrayBuffer(bytes: Uint8Array): ArrayBuffer {
     return bytes.slice().buffer;
 }
 
+function adoptUniqueTransferableBytes(
+    bytes: Uint8Array,
+    seenBuffers: Set<Transferable>,
+    transferList: Transferable[]
+): Uint8Array {
+    let buffer = takeTransferableArrayBuffer(bytes);
+    if (seenBuffers.has(buffer)) {
+        buffer = bytes.slice().buffer;
+    }
+    seenBuffers.add(buffer);
+    transferList.push(buffer);
+    return new Uint8Array(buffer);
+}
+
 interface CompilationOptions {
     skip_kerning: boolean;
     skip_features: boolean;
@@ -445,7 +459,7 @@ function getDebugFontCacheBudgetBytes(): number {
     return DEFAULT_DEBUG_FONT_CACHE_BYTES;
 }
 
-import { get_glyph_name } from './opentype-table-reader';
+import { get_glyph_name, get_glyph_order } from './opentype-table-reader';
 
 async function shapeTextWithFontDetailed(
     fontBytes: Uint8Array,
@@ -489,17 +503,33 @@ async function shapeTextWithFontDetailed(
         const offsetsY: number[] = [];
         const clusters: number[] = [];
 
+        let glyphOrder: string[] | null = null;
+        try {
+            glyphOrder = get_glyph_order(fontBytes);
+        } catch {
+            glyphOrder = null;
+        }
+
         for (const shapedGlyph of shapedGlyphs) {
             const glyphId = Number(shapedGlyph.g || 0);
             let glyphName = '.notdef';
-            try {
-                glyphName = get_glyph_name(fontBytes, glyphId) || '.notdef';
-            } catch (error) {
-                console.warn(
-                    '[FontCompilation] Failed to get name for glyph',
-                    glyphId,
-                    error
-                );
+            if (
+                glyphOrder &&
+                glyphId >= 0 &&
+                glyphId < glyphOrder.length &&
+                glyphOrder[glyphId]
+            ) {
+                glyphName = glyphOrder[glyphId];
+            } else {
+                try {
+                    glyphName = get_glyph_name(fontBytes, glyphId) || '.notdef';
+                } catch (error) {
+                    console.warn(
+                        '[FontCompilation] Failed to get name for glyph',
+                        glyphId,
+                        error
+                    );
+                }
             }
 
             glyphs.push(glyphName);
@@ -1903,15 +1933,13 @@ export class FontCompilation {
                             ) {
                                 return doc;
                             }
-                            let buffer = takeTransferableArrayBuffer(doc.state);
-                            if (seenBuffers.has(buffer)) {
-                                buffer = doc.state.slice().buffer;
-                            }
-                            seenBuffers.add(buffer);
-                            transferList.push(buffer);
                             return {
                                 ...doc,
-                                state: new Uint8Array(buffer)
+                                state: adoptUniqueTransferableBytes(
+                                    doc.state,
+                                    seenBuffers,
+                                    transferList
+                                )
                             };
                         }
                     );
@@ -2007,21 +2035,27 @@ export class FontCompilation {
         const result = await this.sendMessage({
             type: 'booleanOpPaths',
             op,
-            pathsJson: JSON.stringify(pathSets)
+            pathSets
         });
         if (result?.error) {
             throw new Error(String(result.error));
         }
         const raw = result?.paths;
-        if (typeof raw !== 'string') {
-            throw new Error('Boolean operation returned no paths');
-        }
-        const parsed = JSON.parse(raw) as Array<
+        const parsed = (
+            Array.isArray(raw)
+                ? raw
+                : typeof raw === 'string'
+                  ? JSON.parse(raw)
+                  : null
+        ) as Array<
             Array<{
                 closed: boolean;
                 nodes: Array<{ x: number; y: number; nodetype: string }>;
             }>
-        >;
+        > | null;
+        if (!parsed) {
+            throw new Error('Boolean operation returned no paths');
+        }
         if (
             !Array.isArray(parsed) ||
             parsed.length !== pathSets.length ||
@@ -2649,13 +2683,11 @@ async function requestWorkerFontOpen<T>(
                 if (!(value instanceof Uint8Array)) {
                     return value;
                 }
-                let buffer = takeTransferableArrayBuffer(value);
-                if (seenBuffers.has(buffer)) {
-                    buffer = value.slice().buffer;
-                }
-                seenBuffers.add(buffer);
-                transferList.push(buffer);
-                return new Uint8Array(buffer);
+                return adoptUniqueTransferableBytes(
+                    value,
+                    seenBuffers,
+                    transferList
+                );
             };
             const adoptEntryMap = (
                 entries?: Record<string, Uint8Array>

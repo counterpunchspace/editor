@@ -1938,12 +1938,15 @@ export function recomposeStaleComposites(
             ) {
                 continue;
             }
+            let mutated = false;
             withSuppressedModelRecording(() => {
                 drawing.invalidateContentCaches?.();
                 drawing.invalidateLayoutCache?.();
-                drawing.rebuildAutomaticComposition?.();
+                mutated = drawing.rebuildAutomaticComposition?.() === true;
             });
-            rebuilt.push(target);
+            if (mutated) {
+                rebuilt.push(target);
+            }
         }
     }
     const stale = rebuilt.filter((target) =>

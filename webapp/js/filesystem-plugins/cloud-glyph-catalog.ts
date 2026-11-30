@@ -418,69 +418,114 @@ export function applyCloudOwnedData(
     return owned;
 }
 
+export type CloudOwnedGlyphPatch = {
+    glyphName: string;
+    addedGlyphId?: string;
+    fallbackAddedGlyph?: Record<string, unknown>;
+};
+
+export function patchCloudOwnedGlyphs(
+    fontJson: Record<string, unknown>,
+    updates: readonly CloudOwnedGlyphPatch[]
+): CloudOwnedFontData {
+    const existing = catalogFromCoreJson(fontJson);
+    if (!existing) {
+        return applyCloudOwnedData(fontJson);
+    }
+    if (!updates.length) {
+        return existing;
+    }
+    const glyphCatalog = { ...existing.glyphCatalog };
+    const codepointIndex = { ...existing.codepointIndex };
+    const records = listGlyphRecords(fontJson);
+    const recordById = new Map<string, Record<string, unknown>>();
+    const recordByName = new Map<string, Record<string, unknown>>();
+    for (const entry of records) {
+        const id = ensureImmutableGlyphId(entry);
+        if (!recordById.has(id)) {
+            recordById.set(id, entry);
+        }
+        const name = String(entry.name || '');
+        if (name && !recordByName.has(name)) {
+            recordByName.set(name, entry);
+        }
+    }
+    const idByName = new Map<string, string>();
+    for (const entry of Object.values(glyphCatalog)) {
+        if (entry.name && entry.deleted !== true) {
+            idByName.set(entry.name, entry.glyphId);
+        }
+    }
+    let changed = false;
+    for (const update of updates) {
+        const { glyphName, addedGlyphId, fallbackAddedGlyph } = update;
+        // An added glyph is matched strictly by its own id: an in-flight catch-up
+        // for an earlier glyph deleted under the same name can temporarily replace
+        // the body record during an async catalog-defer window, so never fall back
+        // to a different id by name when `addedGlyphId` was given.
+        const glyph = addedGlyphId
+            ? (recordById.get(addedGlyphId) ??
+              (fallbackAddedGlyph &&
+              ensureImmutableGlyphId(fallbackAddedGlyph) === addedGlyphId
+                  ? fallbackAddedGlyph
+                  : undefined))
+            : recordByName.get(glyphName);
+        if (!glyph) {
+            // A catalog-dirty path for a glyph the body does not list yet is not
+            // a delete. Deletes arrive as explicit glyph-root removes.
+            continue;
+        }
+        changed = true;
+        const glyphId = ensureImmutableGlyphId(glyph);
+        const previous = glyphCatalog[glyphId];
+        for (const codepoint of Array.isArray(previous?.codepoints)
+            ? previous.codepoints
+            : []) {
+            const key = String(codepoint);
+            const members = Array.isArray(codepointIndex[key])
+                ? codepointIndex[key].filter((id) => id !== glyphId)
+                : [];
+            if (members.length) codepointIndex[key] = members;
+            else delete codepointIndex[key];
+        }
+        const generation = previous?.deleted
+            ? (previous.generation || 0) + 1
+            : previous?.generation || 0;
+        const entry = buildGlyphCatalogEntry(glyphId, glyph, generation);
+        if (
+            previous?.name &&
+            previous.name !== entry.name &&
+            idByName.get(previous.name) === glyphId
+        ) {
+            idByName.delete(previous.name);
+        }
+        if (entry.name) {
+            idByName.set(entry.name, glyphId);
+        }
+        const componentIds = componentIdsForGlyph(glyph, idByName);
+        if (componentIds) {
+            entry.componentIds = componentIds;
+        }
+        glyphCatalog[glyphId] = entry;
+        indexGlyphCodepoints(codepointIndex, glyphId, entry.codepoints);
+    }
+    if (!changed) {
+        return existing;
+    }
+    const owned = { glyphCatalog, codepointIndex };
+    writeOwnedToCoreJson(fontJson, owned);
+    return owned;
+}
+
 export function patchCloudOwnedGlyph(
     fontJson: Record<string, unknown>,
     glyphName: string,
     addedGlyphId?: string,
     fallbackAddedGlyph?: Record<string, unknown>
 ): CloudOwnedFontData {
-    const existing = catalogFromCoreJson(fontJson);
-    if (!existing) {
-        return applyCloudOwnedData(fontJson);
-    }
-    const glyphCatalog = { ...existing.glyphCatalog };
-    const codepointIndex = { ...existing.codepointIndex };
-    const records = listGlyphRecords(fontJson);
-    // An added glyph is matched strictly by its own id: an in-flight catch-up
-    // for an earlier glyph deleted under the same name can temporarily replace
-    // the body record during an async catalog-defer window, so never fall back
-    // to a different id by name when `addedGlyphId` was given.
-    const glyph = addedGlyphId
-        ? (records.find(
-              (entry) => ensureImmutableGlyphId(entry) === addedGlyphId
-          ) ??
-          (fallbackAddedGlyph &&
-          ensureImmutableGlyphId(fallbackAddedGlyph) === addedGlyphId
-              ? fallbackAddedGlyph
-              : undefined))
-        : records.find((entry) => String(entry.name || '') === glyphName);
-    if (!glyph) {
-        // A catalog-dirty path for a glyph the body does not list yet is not
-        // a delete. Deletes arrive as explicit glyph-root removes.
-        return existing;
-    }
-    const glyphId = ensureImmutableGlyphId(glyph);
-    const previous = glyphCatalog[glyphId];
-    for (const codepoint of Array.isArray(previous?.codepoints)
-        ? previous.codepoints
-        : []) {
-        const key = String(codepoint);
-        const members = Array.isArray(codepointIndex[key])
-            ? codepointIndex[key].filter((id) => id !== glyphId)
-            : [];
-        if (members.length) codepointIndex[key] = members;
-        else delete codepointIndex[key];
-    }
-    const generation = previous?.deleted
-        ? (previous.generation || 0) + 1
-        : previous?.generation || 0;
-    const entry = buildGlyphCatalogEntry(glyphId, glyph, generation);
-    const idByName = new Map<string, string>();
-    for (const existing of Object.values(glyphCatalog)) {
-        if (existing.name && existing.deleted !== true) {
-            idByName.set(existing.name, existing.glyphId);
-        }
-    }
-    idByName.set(entry.name, glyphId);
-    const componentIds = componentIdsForGlyph(glyph, idByName);
-    if (componentIds) {
-        entry.componentIds = componentIds;
-    }
-    glyphCatalog[glyphId] = entry;
-    indexGlyphCodepoints(codepointIndex, glyphId, entry.codepoints);
-    const owned = { glyphCatalog, codepointIndex };
-    writeOwnedToCoreJson(fontJson, owned);
-    return owned;
+    return patchCloudOwnedGlyphs(fontJson, [
+        { glyphName, addedGlyphId, fallbackAddedGlyph }
+    ]);
 }
 
 export function buildLeanGlyphCatalog(fontJson: Record<string, unknown>): {

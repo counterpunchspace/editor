@@ -101,4 +101,40 @@ describe('shapeTextWithFontDetailed HarfBuzz compatibility', () => {
             })
         );
     });
+
+    test('resolves glyph names in one get_glyph_order pass without per-glyph get_glyph_name calls', async () => {
+        const reader = require('../js/opentype-table-reader');
+        const orderSpy = jest
+            .spyOn(reader, 'get_glyph_order')
+            .mockReturnValue(['.notdef', 'A', 'B', 'C']);
+        reader.get_glyph_name.mockClear();
+
+        const rawApi = makeApi();
+        rawApi.createBuffer = jest.fn(() => ({
+            addText: jest.fn(),
+            guessSegmentProperties: jest.fn(),
+            json: jest.fn(() => [
+                { g: 1, ax: 600, ay: 0, dx: 0, dy: 0, cl: 0 },
+                { g: 2, ax: 620, ay: 0, dx: 0, dy: 0, cl: 1 },
+                { g: 3, ax: 640, ay: 0, dx: 0, dy: 0, cl: 2 }
+            ]),
+            destroy: jest.fn()
+        }));
+
+        window.createHarfBuzz = jest.fn(async () => rawApi);
+        window.hbjs = jest.fn(() => rawApi);
+
+        try {
+            const result = await shapeTextWithFontDetailed(
+                new Uint8Array([1, 2, 3]),
+                'ABC'
+            );
+            expect(orderSpy).toHaveBeenCalledTimes(1);
+            expect(reader.get_glyph_name).not.toHaveBeenCalled();
+            expect(result.glyphs).toEqual(['A', 'B', 'C']);
+            expect(result.gids).toEqual([1, 2, 3]);
+        } finally {
+            orderSpy.mockRestore();
+        }
+    });
 });

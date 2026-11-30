@@ -76,6 +76,7 @@ import {
     liveCatalogGlyphIds,
     listGlyphRecords,
     patchCloudOwnedGlyph,
+    patchCloudOwnedGlyphs,
     stripOwnedFontData
 } from '../cloud-glyph-catalog';
 import { missingRequiredCloudCapabilities } from '../cloud-collab-capabilities';
@@ -294,6 +295,7 @@ export class CloudPlugin extends FilesystemPlugin {
     private _eligibility: CloudEligibility | null = null;
     private _assetLimits: CloudAssetLimits | null = null;
     private _assetLimitsEpoch = 0;
+    private _assetLimitsRefreshTimer: number | null = null;
     private _catalogSyncEpoch = 0;
     private _catalogGlyphCountTarget: { assetId: string } | null = null;
     private _catalogGlyphCountDrain: Promise<void> | null = null;
@@ -1618,6 +1620,10 @@ export class CloudPlugin extends FilesystemPlugin {
             window.clearTimeout(this._glyphCatchUpRetryTimer);
             this._glyphCatchUpRetryTimer = null;
         }
+        if (this._assetLimitsRefreshTimer !== null) {
+            window.clearTimeout(this._assetLimitsRefreshTimer);
+            this._assetLimitsRefreshTimer = null;
+        }
         this._pendingCatalogProjection = null;
         this._isSyncingCatalog = false;
         this._coreHydratedListener = null;
@@ -2749,6 +2755,24 @@ export class CloudPlugin extends FilesystemPlugin {
         const loadedWithoutLogId: string[] = [];
         // Glyphs deleted while the hydrate ran; nothing was made for them.
         const deletedDuringHydrate = new Set<string>();
+        let cachedRevisionMap: Map<string, string> | null = null;
+        const resolveHydrateGlyphRevision = (
+            glyphId: string
+        ): string | undefined => {
+            if (!cachedRevisionMap) {
+                const map = new Map<string, string>();
+                for (const token of bridge.listGlyphRevisionTokens?.() ?? []) {
+                    if (token?.glyphId && token.revision) {
+                        map.set(token.glyphId, token.revision);
+                    }
+                }
+                cachedRevisionMap = map;
+                queueMicrotask(() => {
+                    cachedRevisionMap = null;
+                });
+            }
+            return cachedRevisionMap.get(glyphId);
+        };
         bridge.beginDeferredAfterSync?.();
         try {
             const result = await hydrateSparseGlyphsToFixedPoint({
@@ -2806,11 +2830,8 @@ export class CloudPlugin extends FilesystemPlugin {
                         isDeletedOrEmptied(documentId),
                     depsMap: () => bridge.depsDoc.getMap('deps'),
                     isCurrent,
-                    glyphRevision: (glyphId) => {
-                        const tokens = bridge.listGlyphRevisionTokens?.() ?? [];
-                        return tokens.find((token) => token.glyphId === glyphId)
-                            ?.revision;
-                    },
+                    glyphRevision: (glyphId) =>
+                        resolveHydrateGlyphRevision(glyphId),
                     persistWorkingIds: rememberWorkingIds,
                     afterFetchedGlyphs: (glyphIds) => {
                         if (!isCurrent()) {
@@ -3242,16 +3263,32 @@ export class CloudPlugin extends FilesystemPlugin {
                             owned = applyCloudOwnedData(fontJson, {
                                 deletedGlyphIds: pending.deletedGlyphIds
                             });
-                            for (const name of added) {
-                                const addedId = pending.addedGlyphIds[name];
-                                if (addedId && !owned.glyphCatalog[addedId]) {
-                                    owned = patchCloudOwnedGlyph(
-                                        fontJson,
-                                        name,
-                                        addedId,
-                                        pending.addedGlyphRecords[addedId]
-                                    );
-                                }
+                            const missingAdded = added
+                                .map((name) => {
+                                    const addedId = pending.addedGlyphIds[name];
+                                    return addedId &&
+                                        !owned!.glyphCatalog[addedId]
+                                        ? {
+                                              glyphName: name,
+                                              addedGlyphId: addedId,
+                                              fallbackAddedGlyph:
+                                                  pending.addedGlyphRecords[
+                                                      addedId
+                                                  ]
+                                          }
+                                        : null;
+                                })
+                                .filter(
+                                    (
+                                        entry
+                                    ): entry is NonNullable<typeof entry> =>
+                                        Boolean(entry)
+                                );
+                            if (missingAdded.length) {
+                                owned = patchCloudOwnedGlyphs(
+                                    fontJson,
+                                    missingAdded
+                                );
                             }
                         } else {
                             const addedId = pending.addedGlyphIds[only];
@@ -3276,16 +3313,18 @@ export class CloudPlugin extends FilesystemPlugin {
                                 toPatch.add(name);
                             }
                         }
-                        for (const name of toPatch) {
+                        const patchBatch = [...toPatch].map((name) => {
                             const addedId = pending.addedGlyphIds[name];
-                            owned = patchCloudOwnedGlyph(
-                                fontJson,
-                                name,
-                                addedId,
-                                addedId
+                            return {
+                                glyphName: name,
+                                addedGlyphId: addedId,
+                                fallbackAddedGlyph: addedId
                                     ? pending.addedGlyphRecords[addedId]
                                     : undefined
-                            );
+                            };
+                        });
+                        if (patchBatch.length) {
+                            owned = patchCloudOwnedGlyphs(fontJson, patchBatch);
                         }
                     }
                     window.patchSyncEngine?.syncCloudOwnedProjection?.(owned);
@@ -3323,7 +3362,13 @@ export class CloudPlugin extends FilesystemPlugin {
                         [...pending.depsGlyphs]
                     );
                 }
-                void this._refreshAssetLimitsAfterCatalogChange();
+                if (
+                    pending.catalogDirty &&
+                    (pending.deletedGlyphIds.length > 0 ||
+                        Object.keys(pending.addedGlyphIds).length > 0)
+                ) {
+                    void this._refreshAssetLimitsAfterCatalogChange();
+                }
             } finally {
                 this._isSyncingCatalog = false;
             }
@@ -3360,17 +3405,21 @@ export class CloudPlugin extends FilesystemPlugin {
         );
     }
 
-    private _staleGlyphIdsForCatchUp(bridge: PatchSyncEngine): string[] {
+    private _staleGlyphIdsForCatchUp(
+        bridge: PatchSyncEngine,
+        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
+    ): string[] {
         return cloudPluginCatchUpMethods._staleGlyphIdsForCatchUp.call(
             this,
-            bridge
+            bridge,
+            prefetchedTokens
         );
     }
 
     private _glyphIdEligibleForCatchUp(
         bridge: PatchSyncEngine,
         glyphId: string,
-        subsetIds: string[]
+        subsetIds: ReadonlySet<string> | string[]
     ): boolean {
         return cloudPluginCatchUpMethods._glyphIdEligibleForCatchUp.call(
             this,
@@ -3382,12 +3431,14 @@ export class CloudPlugin extends FilesystemPlugin {
 
     private _enqueueGlyphCatchUp(
         glyphIds?: string[],
-        options?: { includeUnloaded?: boolean }
+        options?: { includeUnloaded?: boolean },
+        prefetchedTokenByGlyphId?: ReadonlyMap<string, string>
     ): void {
         cloudPluginCatchUpMethods._enqueueGlyphCatchUp.call(
             this,
             glyphIds,
-            options
+            options,
+            prefetchedTokenByGlyphId
         );
     }
 
@@ -3398,11 +3449,21 @@ export class CloudPlugin extends FilesystemPlugin {
         );
     }
 
-    private async _refreshAssetLimitsAfterCatalogChange(): Promise<void> {
+    private _refreshAssetLimitsAfterCatalogChange(): void {
         const assetId = this.getCurrentAssetIdForSharing();
-        if (assetId) {
-            await this._fetchAssetLimits(assetId);
+        if (!assetId) {
+            return;
         }
+        if (this._assetLimitsRefreshTimer !== null) {
+            window.clearTimeout(this._assetLimitsRefreshTimer);
+        }
+        this._assetLimitsRefreshTimer = window.setTimeout(() => {
+            this._assetLimitsRefreshTimer = null;
+            const currentAssetId = this.getCurrentAssetIdForSharing();
+            if (currentAssetId === assetId) {
+                void this._fetchAssetLimits(assetId);
+            }
+        }, 500);
     }
 
     // ── Asset listing ────────────────────────────────────────────

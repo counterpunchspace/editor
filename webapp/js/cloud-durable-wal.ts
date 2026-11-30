@@ -63,6 +63,21 @@ export function base64ToBytes(encoded: string | undefined): Uint8Array {
     return bytes;
 }
 
+export function walUpdateByteLength(record: CloudWalRecord): number {
+    const raw = record.updateBytes as unknown;
+    if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
+        return raw.byteLength;
+    }
+    if (
+        raw &&
+        typeof raw === 'object' &&
+        (raw as { buffer?: unknown }).buffer instanceof ArrayBuffer
+    ) {
+        return (raw as ArrayBufferView).byteLength;
+    }
+    return 0;
+}
+
 export function walUpdateBytes(record: CloudWalRecord): Uint8Array {
     const raw = record.updateBytes as unknown;
     if (raw instanceof Uint8Array) {
@@ -306,8 +321,7 @@ export class CloudDurableWal {
 
     private _isPending(record: CloudWalRecord): boolean {
         return (
-            record.state !== 'acknowledged' &&
-            (record.updateBytes?.byteLength ?? 0) > 0
+            record.state !== 'acknowledged' && walUpdateByteLength(record) > 0
         );
     }
 

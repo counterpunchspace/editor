@@ -272,6 +272,16 @@ export class RemoteCascadePreview {
             if (!target) {
                 continue;
             }
+            if (!isGlyphRootPath(path) && target.layerId) {
+                const key = targetKey({
+                    glyphName: target.glyphName,
+                    layerId: target.layerId
+                });
+                if (this.pending.delete(key)) {
+                    replaced.push(readableKey(key));
+                }
+                continue;
+            }
             for (const [key, pendingEntry] of this.pending) {
                 if (
                     pendingEntry.target.glyphName === target.glyphName &&

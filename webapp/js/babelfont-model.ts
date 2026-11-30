@@ -16445,20 +16445,17 @@ export class Font extends ModelBase {
                 layer: Babelfont.Layer;
             }> = [];
             for (const target of ordered) {
-                const beforeJson = JSON.stringify(target.drawing.toJSON());
                 const changed =
                     target.drawing.rebuildAutomaticComposition(sourceDataCache);
                 if (!changed) {
                     continue;
                 }
-                const afterJson = JSON.stringify(target.drawing.toJSON());
-                if (afterJson === beforeJson) {
-                    continue;
-                }
                 overrides.push({
                     glyphName: target.glyphName,
                     layerId: target.drawingId,
-                    layer: JSON.parse(afterJson) as Babelfont.Layer
+                    layer: cloneJsonValue(
+                        target.drawing.toJSON()
+                    ) as Babelfont.Layer
                 });
             }
             return overrides;

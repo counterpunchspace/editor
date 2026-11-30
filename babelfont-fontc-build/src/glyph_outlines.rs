@@ -41,6 +41,7 @@ const MAX_LAYER_CACHE_ENTRIES: usize = 300;
 
 struct OutlineCache {
     location_json: String,
+    flatten_components: bool,
     results: HashMap<String, JsonValue>,
     order: VecDeque<String>,
 }
@@ -450,12 +451,14 @@ pub fn get_glyphs_outlines(
     let normalized_location = normalize_location_json(location_json);
     let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
 
-    // Check if location changed - clear both caches if so
+    // Check if location or flatten mode changed - clear cache if so
     {
         let mut cache_guard = OUTLINE_CACHE.lock().unwrap();
         if let Some(ref cache) = *cache_guard {
-            if cache.location_json != normalized_location {
-                // Location changed, clear cache
+            if cache.location_json != normalized_location
+                || cache.flatten_components != flatten_components
+            {
+                // Location or flatten mode changed, clear cache
                 *cache_guard = None;
             }
         }
@@ -537,10 +540,13 @@ pub fn get_glyphs_outlines(
             .collect()
     };
 
-    // Get or create persistent layer cache
-    // This cache persists across requests for the same location
-    let layer_cache: RefCell<HashMap<String, Layer>> =
-        ensure_layer_cache_for_key(&current_layer_cache_key);
+    // Get or create persistent layer cache wrapped in RAII guard so early `?`
+    // errors never drop the taken cache (CW-36).
+    let layer_cache_guard = LayerCacheGuard {
+        cache_key: &current_layer_cache_key,
+        layers: ensure_layer_cache_for_key(&current_layer_cache_key),
+    };
+    let layer_cache = &layer_cache_guard.layers;
 
     // Per-request JSON cache (not persisted, just for this batch)
     let json_cache: RefCell<HashMap<String, JsonValue>> = RefCell::new(HashMap::new());
@@ -562,7 +568,7 @@ pub fn get_glyphs_outlines(
             glyph_name,
             &design_location,
             false,
-            &layer_cache,
+            layer_cache,
         ) {
             Ok(layer) => layer,
             Err(e) => {
@@ -575,9 +581,17 @@ pub fn get_glyphs_outlines(
         };
 
         let (shapes, shapes_json) = if flatten_components {
-            // For flattened mode, use cached flattening
-            let (flattened, _, _) =
-                flatten_layer_components_cached(font, &layer, &design_location, &layer_cache)?;
+            // For flattened mode, use cached flattening with cycle detection
+            let mut visited = HashSet::new();
+            visited.insert(glyph_name.clone());
+            let (flattened, _, _) = flatten_layer_components_cached(
+                font,
+                &layer,
+                &design_location,
+                layer_cache,
+                &mut visited,
+                0,
+            )?;
             let json = serde_json::to_value(&flattened)
                 .map_err(|e| JsValue::from_str(&format!("Serialization failed: {}", e)))?;
             (flattened, json)
@@ -588,7 +602,7 @@ pub fn get_glyphs_outlines(
                 font,
                 &design_location,
                 false,
-                &layer_cache,
+                layer_cache,
                 &json_cache,
             )
             .map_err(|e| JsValue::from_str(&e))?;
@@ -600,8 +614,16 @@ pub fn get_glyphs_outlines(
                 .unwrap_or_else(|| serde_json::json!([]));
 
             // For bounds calculation, we need flattened shapes
-            let (flattened_for_bounds, _, _) =
-                flatten_layer_components_cached(font, &layer, &design_location, &layer_cache)?;
+            let mut visited = HashSet::new();
+            visited.insert(glyph_name.clone());
+            let (flattened_for_bounds, _, _) = flatten_layer_components_cached(
+                font,
+                &layer,
+                &design_location,
+                layer_cache,
+                &mut visited,
+                0,
+            )?;
 
             (flattened_for_bounds, shapes_json)
         };
@@ -639,6 +661,7 @@ pub fn get_glyphs_outlines(
         if cache_guard.is_none() {
             *cache_guard = Some(OutlineCache {
                 location_json: normalized_location.to_string(),
+                flatten_components,
                 results: HashMap::new(),
                 order: VecDeque::new(),
             });
@@ -660,7 +683,7 @@ pub fn get_glyphs_outlines(
         }
     }
 
-    persist_layer_cache(&current_layer_cache_key, &layer_cache);
+    drop(layer_cache_guard);
 
     // Combine cached results with new results in original order
     let mut final_results = Vec::with_capacity(glyph_names.len());
@@ -677,13 +700,19 @@ pub fn get_glyphs_outlines(
 }
 
 /// Flatten all components in a layer into paths, using a cache for interpolated layers
+/// and cycle/depth guards so cyclic component references never overflow the stack.
 /// Returns (flattened_shapes, component_cache_hits, component_cache_misses)
 fn flatten_layer_components_cached(
     font: &babelfont::Font,
     layer: &Layer,
     location: &DesignLocation,
     layer_cache: &RefCell<HashMap<String, Layer>>,
+    visited: &mut HashSet<String>,
+    depth: u8,
 ) -> Result<(Vec<Shape>, usize, usize), JsValue> {
+    if depth > 16 {
+        return Ok((Vec::new(), 0, 0));
+    }
     let mut flattened_shapes = Vec::new();
     let mut comp_hits = 0usize;
     let mut comp_misses = 0usize;
@@ -698,6 +727,9 @@ fn flatten_layer_components_cached(
             Shape::Component(component) => {
                 // Check cache first (convert SmolStr to String for cache key)
                 let ref_key = component.reference.to_string();
+                if !visited.insert(ref_key.clone()) {
+                    continue;
+                }
                 let ref_layer = {
                     let cache = layer_cache.borrow();
                     if let Some(cached) = cache.get(&ref_key) {
@@ -714,6 +746,7 @@ fn flatten_layer_components_cached(
                         ) {
                             Ok(layer) => layer,
                             Err(e) => {
+                                visited.remove(&ref_key);
                                 web_sys::console::warn_1(&JsValue::from_str(&format!(
                                     "Failed to interpolate component '{}': {}",
                                     component.reference, e
@@ -729,8 +762,16 @@ fn flatten_layer_components_cached(
                 };
 
                 // Recursively flatten components in the referenced glyph
-                let (ref_shapes, sub_hits, sub_misses) =
-                    flatten_layer_components_cached(font, &ref_layer, location, layer_cache)?;
+                let flatten_res = flatten_layer_components_cached(
+                    font,
+                    &ref_layer,
+                    location,
+                    layer_cache,
+                    visited,
+                    depth + 1,
+                );
+                visited.remove(&ref_key);
+                let (ref_shapes, sub_hits, sub_misses) = flatten_res?;
                 comp_hits += sub_hits;
                 comp_misses += sub_misses;
 
@@ -1127,7 +1168,11 @@ pub fn get_glyphs_overview_binary(
 
     if !glyphs_to_process.is_empty() {
         let (_, design_location) = parse_userspace_location(font, normalized_location)?;
-        let layer_cache = ensure_layer_cache_for_key(&current_layer_cache_key);
+        let layer_cache_guard = LayerCacheGuard {
+            cache_key: &current_layer_cache_key,
+            layers: ensure_layer_cache_for_key(&current_layer_cache_key),
+        };
+        let layer_cache = &layer_cache_guard.layers;
         let mut newly_encoded: Vec<(String, Vec<u8>)> = Vec::with_capacity(glyphs_to_process.len());
 
         for glyph_name in &glyphs_to_process {
@@ -1139,7 +1184,7 @@ pub fn get_glyphs_overview_binary(
                 glyph_name,
                 &design_location,
                 false,
-                &layer_cache,
+                layer_cache,
             ) else {
                 continue;
             };
@@ -1149,7 +1194,7 @@ pub fn get_glyphs_overview_binary(
                 font,
                 &layer,
                 &design_location,
-                &layer_cache,
+                layer_cache,
                 Affine::IDENTITY,
                 OVERVIEW_FILL_PATH,
                 0,
@@ -1186,7 +1231,7 @@ pub fn get_glyphs_overview_binary(
             }
         }
 
-        persist_layer_cache(&current_layer_cache_key, &layer_cache);
+        drop(layer_cache_guard);
     }
 
     let mut total_bytes = 4usize;
@@ -1251,6 +1296,123 @@ mod tests {
             "existing LAYER_CACHE entry 'A' must not be dropped when another glyph fails"
         );
         drop(guard);
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m15_flatten_cyclic_components_terminates_without_stack_overflow() {
+        let mut font = babelfont::Font::new();
+        font.masters.push(babelfont::Master::new(
+            "Regular",
+            "m0",
+            DesignLocation::new(),
+        ));
+
+        let mut g_a = babelfont::Glyph::new("A");
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        l_a.shapes.push(Shape::Component(babelfont::Component {
+            reference: "B".into(),
+            ..Default::default()
+        }));
+        g_a.layers.push(l_a.clone());
+
+        let mut g_b = babelfont::Glyph::new("B");
+        let mut l_b = babelfont::Layer::new(500.0);
+        l_b.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        l_b.shapes.push(Shape::Component(babelfont::Component {
+            reference: "A".into(),
+            ..Default::default()
+        }));
+        g_b.layers.push(l_b);
+
+        font.glyphs.push(g_a);
+        font.glyphs.push(g_b);
+
+        let layer_cache = RefCell::new(HashMap::new());
+        let mut visited = HashSet::new();
+        visited.insert("A".to_string());
+        let (shapes, _, _) = flatten_layer_components_cached(
+            &font,
+            &l_a,
+            &DesignLocation::new(),
+            &layer_cache,
+            &mut visited,
+            0,
+        )
+        .expect("cyclic components must terminate cleanly");
+        assert!(shapes.is_empty());
+    }
+
+    #[test]
+    fn m15_outline_cache_keys_on_flatten_components_flag() {
+        clear_outline_cache();
+
+        let mut font = babelfont::Font::new();
+        let master = babelfont::Master::new("Regular", "m0", DesignLocation::new());
+        font.masters.push(master);
+
+        let mut base = babelfont::Glyph::new("base");
+        let mut base_layer = babelfont::Layer::new(500.0);
+        base_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        base_layer.shapes.push(Shape::Path(babelfont::Path {
+            closed: true,
+            nodes: vec![
+                Node {
+                    x: 0.0,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+                Node {
+                    x: 100.0,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+                Node {
+                    x: 50.0,
+                    y: 100.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+        base.layers.push(base_layer);
+
+        let mut comp = babelfont::Glyph::new("comp");
+        let mut comp_layer = babelfont::Layer::new(500.0);
+        comp_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        comp_layer
+            .shapes
+            .push(Shape::Component(babelfont::Component {
+                reference: "base".into(),
+                ..Default::default()
+            }));
+        comp.layers.push(comp_layer);
+
+        font.glyphs.push(base);
+        font.glyphs.push(comp);
+
+        let flattened_json = get_glyphs_outlines(&font, &["comp".to_string()], "{}", true).unwrap();
+        let flattened: Vec<JsonValue> = serde_json::from_str(&flattened_json).unwrap();
+        assert!(
+            flattened[0]["shapes"][0].get("nodes").is_some(),
+            "flattened mode must return path nodes"
+        );
+
+        let unflattened_json =
+            get_glyphs_outlines(&font, &["comp".to_string()], "{}", false).unwrap();
+        let unflattened: Vec<JsonValue> = serde_json::from_str(&unflattened_json).unwrap();
+        assert_eq!(
+            unflattened[0]["shapes"][0]
+                .get("reference")
+                .and_then(|v| v.as_str()),
+            Some("base"),
+            "non-flattened mode must not receive cached flattened shapes"
+        );
+
         clear_outline_cache();
     }
 }
