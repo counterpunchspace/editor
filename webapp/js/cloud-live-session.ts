@@ -585,6 +585,27 @@ export class CloudLiveSession {
         return this._adapters.size;
     }
 
+    get accessRevoked(): boolean {
+        if (this._accessRevoked) {
+            return true;
+        }
+        for (const adapter of this._adapters.values()) {
+            if (adapter.accessRevoked) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    get reconnectForbidden(): boolean {
+        for (const adapter of this._adapters.values()) {
+            if (adapter.reconnectForbidden) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     getAccessSnapshot(): {
         adapters: CloudAdapterAccessSnapshot[];
         accessRevoked: boolean;
@@ -1995,9 +2016,26 @@ export class CloudLiveSession {
         if (!packet) {
             return false;
         }
-        const durable = await this._inWalOrder(documentId, undefined, () =>
-            this._writeHttpOutboxRow(documentId, packet)
-        );
+        let durable: boolean;
+        try {
+            durable = await this._inWalOrder(documentId, undefined, () =>
+                this._writeHttpOutboxRow(documentId, packet)
+            );
+        } catch (error) {
+            if (!packet.written && !this._disconnected) {
+                const outbox = this._httpOutboxes.get(documentId);
+                if (outbox && !outbox.halted) {
+                    this._haltHttpOutbox(
+                        documentId,
+                        outbox,
+                        error instanceof Error
+                            ? error
+                            : new Error(String(error))
+                    );
+                }
+            }
+            throw error;
+        }
         this._pumpHttpPublishQueue();
         return durable;
     }
@@ -2986,6 +3024,7 @@ export class CloudLiveSession {
                 shownIds.add(item.id);
             }
         }
+        const restoredDocuments = new Set<string>();
         for (const record of records) {
             if (!record.documentId.startsWith('glyph:')) {
                 continue;
@@ -3007,13 +3046,18 @@ export class CloudLiveSession {
             if (!update.length) {
                 continue;
             }
-            this._restoreWalRecordIntoBridge(record, update, shownIds);
+            if (this._queueWalRecordForBridgeRestore(record, update)) {
+                restoredDocuments.add(record.documentId);
+            }
             this._queueHttpPacket(
                 record.documentId,
                 update,
                 record.collaborationMessage,
                 record
             );
+        }
+        for (const documentId of restoredDocuments) {
+            this._flushWalRowsAwaitingStateForReplay(documentId, shownIds);
         }
         this._pumpHttpPublishQueue();
     }
@@ -3182,20 +3226,20 @@ export class CloudLiveSession {
     /**
      * After a reload the font comes from the room, which does not have the
      * unsent edits yet. Glyphs with a socket restore theirs in the adapter;
-     * this does the same for glyphs that publish over HTTP.
+     * this queues a glyph's HTTP WAL row so `_flushWalRowsAwaitingStateForReplay`
+     * applies all of that glyph's rows in one pass.
      */
-    private _restoreWalRecordIntoBridge(
+    private _queueWalRecordForBridgeRestore(
         record: CloudWalRecord,
-        update: Uint8Array,
-        shownIds: Set<string>
-    ): void {
+        update: Uint8Array
+    ): boolean {
         const bridge = this._options.bridge;
         if (
             this._adapters.has(record.documentId) ||
             typeof bridge.applyRemoteUpdate !== 'function' ||
             !update.byteLength
         ) {
-            return;
+            return false;
         }
         // The glyph may lack the room's state this row builds on (this
         // window's own acknowledged edit, say): the row waits behind any
@@ -3209,14 +3253,20 @@ export class CloudLiveSession {
             waiting.push(record);
         }
         this._walRowsAwaitingState.set(record.documentId, waiting);
+        return true;
+    }
+
+    private _flushWalRowsAwaitingStateForReplay(
+        documentId: string,
+        shownIds: Set<string>
+    ): void {
         // Caught up from the room moments ago in this barrier: the glyph
         // holds the room's complete state, so a row that still does not fit
         // is a real gap (the gate marks the glyph broken). Otherwise the
         // row waits for the glyph's next catch-up.
-        const final =
-            this._caughtUpForWalReplay?.has(record.documentId) === true;
+        const final = this._caughtUpForWalReplay?.has(documentId) === true;
         try {
-            this._applyWalRowsAwaitingState(record.documentId, {
+            this._applyWalRowsAwaitingState(documentId, {
                 final,
                 stage: final ? 'replay-after-catch-up' : 'replay',
                 shownIds
@@ -3229,7 +3279,7 @@ export class CloudLiveSession {
             // stays in the WAL and is still sent. The other glyphs' rows
             // replay on.
             console.error(
-                `CloudLiveSession: unsent edit of ${record.documentId} does not fit on the room’s state:`,
+                `CloudLiveSession: unsent edit of ${documentId} does not fit on the room’s state:`,
                 error
             );
         }
@@ -3278,9 +3328,9 @@ export class CloudLiveSession {
                 }
             }
         }
-        const apply = (record: CloudWalRecord): void => {
+        const apply = (record: CloudWalRecord, update?: Uint8Array): void => {
             bridge.applyRemoteUpdate(
-                walUpdateBytes(record),
+                update ?? walUpdateBytes(record),
                 undefined,
                 record.collaborationMessage &&
                     !shownIds.has(record.clientTransactionId)

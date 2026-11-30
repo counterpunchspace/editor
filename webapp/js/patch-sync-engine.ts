@@ -4311,11 +4311,16 @@ export class PatchSyncEngine {
         const glyphs = fontRecord.glyphs as Unsafe[];
         // Match strictly by glyphId (or legacy id-less entry by name)
         // so a newly re-added glyph sharing the same name is never spliced.
-        const idx = glyphs.findIndex(
-            (g) =>
-                g?.id === glyphId ||
-                (glyphNameBefore && !g?.id && g?.name === glyphNameBefore)
-        );
+        let idx = this._findFontJsonGlyphIndexById(glyphs, glyphId);
+        if (idx < 0 && glyphNameBefore) {
+            const byNameIdx = this._findFontJsonGlyphIndexByName(
+                glyphs,
+                glyphNameBefore
+            );
+            if (byNameIdx >= 0 && !glyphs[byNameIdx]?.id) {
+                idx = byNameIdx;
+            }
+        }
         if (idx >= 0) {
             glyphs.splice(idx, 1);
             this._invalidateFontJsonGlyphIndex();
@@ -4608,12 +4613,21 @@ export class PatchSyncEngine {
                         workerState
                     );
                 }
-                if (describedBefore) {
-                    this._emitCatchUpCommittedChange(
-                        documentId,
-                        update,
-                        describedBefore
+                const described = describedBefore
+                    ? this._emitCatchUpCommittedChange(
+                          documentId,
+                          update,
+                          describedBefore
+                      )
+                    : null;
+                if (described && described.length) {
+                    this._noteCollaboratorTouches(
+                        described.flatMap(conflictTouchPathsForEntry)
                     );
+                } else if (glyphNameBefore) {
+                    this._noteCollaboratorTouches([
+                        joinPathWithGlyphSeparator(['glyphs', glyphNameBefore])
+                    ]);
                 }
             }
             return !hasGlyphDataAfter;
@@ -4638,7 +4652,24 @@ export class PatchSyncEngine {
         const stateBefore = wasResidentBefore
             ? this.encodeDocumentStateVector(documentId)
             : null;
-        const describedBefore = this._readCatchUpDescription(documentId);
+        // Skip cloning the pre-catch-up snapshot when the incoming update
+        // carries neither new structs nor deletes relative to `stateBefore`.
+        let updateAddsState = true;
+        if (
+            wasResidentBefore &&
+            stateBefore &&
+            (!isGlyphDoc || glyphModeledBefore)
+        ) {
+            try {
+                updateAddsState =
+                    Y.diffUpdate(update, stateBefore).byteLength > 2;
+            } catch {
+                updateAddsState = true;
+            }
+        }
+        const describedBefore = updateAddsState
+            ? this._readCatchUpDescription(documentId)
+            : null;
         this.beginDeferredAfterSync();
         try {
             this._applyDocumentCheckpoint(documentId, update, {
@@ -9496,8 +9527,9 @@ export class PatchSyncEngine {
         const operations: TransactionBufferedOperation[] = [];
 
         for (const { glyphName, layerId: drawingId } of uniqueTargets) {
-            const glyphJson = glyphs.find(
-                (g: Record<string, unknown>) => g.name === glyphName
+            const glyphJson = this._findFontJsonGlyphByName(
+                glyphs,
+                glyphName
             ) as Record<string, unknown> | undefined;
             if (!glyphJson) {
                 continue;
@@ -10817,8 +10849,9 @@ export class PatchSyncEngine {
         }> = [];
 
         for (const glyphName of uniqueGlyphNames) {
-            const glyphJson = glyphs.find(
-                (g: Record<string, unknown>) => g.name === glyphName
+            const glyphJson = this._findFontJsonGlyphByName(
+                glyphs,
+                glyphName
             ) as Record<string, unknown> | undefined;
             if (!glyphJson) {
                 continue;
@@ -10990,9 +11023,8 @@ export class PatchSyncEngine {
         const glyphs = (this._fontJson as Unsafe).glyphs;
         if (!Array.isArray(glyphs)) return false;
 
-        const glyphJson = glyphs.find(
-            (g: Record<string, unknown>) => g.name === glyphName
-        ) as Record<string, unknown> | undefined;
+        const glyphJson = this._findFontJsonGlyphByName(glyphs, glyphName) as
+            Record<string, unknown> | undefined;
         if (!glyphJson) return false;
 
         const glyphMap = this._glyphMapForName(glyphName);
@@ -11469,9 +11501,7 @@ export class PatchSyncEngine {
             });
         }
         const value = this.getYValue(path);
-        return value instanceof Y.Map
-            ? cloneHistoryValue(fromYType(value))
-            : null;
+        return value instanceof Y.Map ? fromYType(value) : null;
     }
 
     /**
@@ -12533,7 +12563,7 @@ export class PatchSyncEngine {
             if (key === 'glyphs' || key === 'glyphOrder') {
                 return;
             }
-            snapshot[key] = cloneHistoryValue(fromYType(value));
+            snapshot[key] = fromYType(value);
         });
         const glyphOrder = this.fontMap.get('glyphOrder');
         const fromOrder =
@@ -12978,6 +13008,14 @@ export class PatchSyncEngine {
             }
         }
         return false;
+    }
+
+    private _findFontJsonGlyphByName(
+        glyphs: Unsafe[],
+        glyphName: string
+    ): Unsafe | undefined {
+        const index = this._findFontJsonGlyphIndexByName(glyphs, glyphName);
+        return index >= 0 ? glyphs[index] : undefined;
     }
 
     private _findFontJsonGlyphIndexByName(
@@ -13770,9 +13808,10 @@ export class PatchSyncEngine {
         const glyphMap = this._glyphMapForName(scopeHint.glyphName);
         const drawingsMap =
             glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
-        const glyph = (this._fontJson as Unsafe)?.glyphs?.find(
-            (candidate: Unsafe) => candidate?.name === scopeHint.glyphName
-        );
+        const glyphs = (this._fontJson as Unsafe)?.glyphs;
+        const glyph = Array.isArray(glyphs)
+            ? this._findFontJsonGlyphByName(glyphs, scopeHint.glyphName)
+            : undefined;
         return (
             drawingsMap instanceof Y.Map &&
             drawingsMap.get(scopeHint.layerId) instanceof Y.Map &&
@@ -13814,9 +13853,9 @@ export class PatchSyncEngine {
 
         const glyphs = (this._fontJson as Unsafe).glyphs as
             Unsafe[] | undefined;
-        const glyphIdx =
-            glyphs?.findIndex((g: Unsafe) => g.name === scopeHint.glyphName) ??
-            -1;
+        const glyphIdx = glyphs
+            ? this._findFontJsonGlyphIndexByName(glyphs, scopeHint.glyphName)
+            : -1;
         if (glyphIdx < 0 || !glyphs) {
             return false;
         }
@@ -13829,17 +13868,14 @@ export class PatchSyncEngine {
             return false;
         }
 
-        const patchedDrawing = cloneHistoryValue(
-            // The stored drawing alone: a key it no longer has leaves the
-            // font JSON drawing too (see `fromStore`).
-            this._normalizeDrawingSnapshot(
-                scopeHint.layerId,
-                fromYDrawing(drawingMap),
-                undefined,
-                false,
-                undefined,
-                true
-            )
+        const patchedDrawing = this._normalizeDrawingSnapshot(
+            scopeHint.layerId,
+            fromYDrawing(drawingMap),
+            undefined,
+            false,
+            undefined,
+            true,
+            true
         ) as Unsafe;
 
         if (
@@ -14240,8 +14276,9 @@ export class PatchSyncEngine {
                     ?.findDrawingById?.(scopeHint.layerId);
                 const storedGlyph = glyphsByName
                     ? glyphsByName.get(scopeHint.glyphName)
-                    : glyphs.find(
-                          (glyph) => glyph?.name === scopeHint.glyphName
+                    : this._findFontJsonGlyphByName(
+                          glyphs,
+                          scopeHint.glyphName
                       );
                 const storedDrawing = storedGlyph?.layers?.find(
                     (drawing: Unsafe) => drawing?.id === scopeHint.layerId
@@ -16901,7 +16938,7 @@ export class PatchSyncEngine {
         const glyphs = Array.isArray(this._fontJson?.glyphs)
             ? (this._fontJson.glyphs as Unsafe[])
             : [];
-        const glyphJson = glyphs.find((glyph) => glyph?.name === glyphName);
+        const glyphJson = this._findFontJsonGlyphByName(glyphs, glyphName);
         const drawingJson = Array.isArray(glyphJson?.layers)
             ? (glyphJson.layers as Unsafe[]).find(
                   (drawing) => drawing?.id === drawingId
@@ -17196,7 +17233,7 @@ export class PatchSyncEngine {
             );
         };
 
-        return stripEditorIds(cloneHistoryValue(value));
+        return stripEditorIds(value);
     }
 
     private _noteCollaboratorTouches(paths: string[]): void {
@@ -17802,11 +17839,12 @@ export class PatchSyncEngine {
             createGlyphDrawingsMap(glyphMap);
         }
 
+        const fontGlyphs = (this._fontJson as Unsafe)?.glyphs;
         const existingGlyphSnapshot =
             fromYType(glyphMap) ??
-            (this._fontJson as Unsafe)?.glyphs?.find(
-                (glyph: Record<string, unknown>) => glyph?.name === glyphName
-            );
+            (Array.isArray(fontGlyphs)
+                ? this._findFontJsonGlyphByName(fontGlyphs, glyphName)
+                : undefined);
         const glyphJson = this._normalizeGlyphSnapshot(
             glyphSnapshot,
             existingGlyphSnapshot
@@ -18496,7 +18534,8 @@ export class PatchSyncEngine {
         existingDrawingSnapshot?: unknown,
         preserveMissingKeys = true,
         isExistingFresh?: boolean,
-        fromStore = false
+        fromStore = false,
+        isIncomingFresh = false
     ): unknown {
         if (
             !drawingSnapshot ||
@@ -18521,9 +18560,9 @@ export class PatchSyncEngine {
                           unknown
                       >)
                 : {};
-        const incomingDrawingRecord = cloneHistoryValue(
-            drawingSnapshot
-        ) as Record<string, unknown>;
+        const incomingDrawingRecord = isIncomingFresh
+            ? (drawingSnapshot as Record<string, unknown>)
+            : (cloneHistoryValue(drawingSnapshot) as Record<string, unknown>);
         const mergedDrawingRecord = preserveMissingKeys
             ? {
                   ...existingDrawingRecord,

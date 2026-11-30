@@ -128,7 +128,9 @@ import {
     formatCloudStatusTooltipHtml,
     getCloudFontJsonFromBridge,
     captureCloudSaveSeedState,
+    flushPendingCloudSaveMutations,
     waitForCloudSaveReady,
+    type CloudPreparedSeedShards,
     type CloudAssetRole,
     type CloudLiveShardStats,
     type CloudAsset,
@@ -386,6 +388,7 @@ export class CloudPlugin extends FilesystemPlugin {
     private _activeAssetSizeBridge: PatchSyncEngine | null = null;
     private _activeAssetSizeListener: CommittedChangeListener | null = null;
     private _activeAssetSizeRecomputeTimer: number | null = null;
+    private _lastPreparedSeed: CloudPreparedSeedShards | null = null;
 
     private _getDeletedAssetRecoveryPath(): string {
         const currentFont = window.fontManager?.currentFont;
@@ -1060,12 +1063,20 @@ export class CloudPlugin extends FilesystemPlugin {
         if (this._offlineEditLimit.paused) {
             return false;
         }
-        const sessionSnapshot = this._liveSession?.getAccessSnapshot();
-        if (
-            sessionSnapshot?.accessRevoked === true ||
-            sessionSnapshot?.reconnectForbidden === true
-        ) {
-            return false;
+        const session = this._liveSession;
+        if (session) {
+            const accessRevoked =
+                typeof session.accessRevoked === 'boolean'
+                    ? session.accessRevoked
+                    : session.getAccessSnapshot?.()?.accessRevoked === true;
+            const reconnectForbidden =
+                typeof session.reconnectForbidden === 'boolean'
+                    ? session.reconnectForbidden
+                    : session.getAccessSnapshot?.()?.reconnectForbidden ===
+                      true;
+            if (accessRevoked || reconnectForbidden) {
+                return false;
+            }
         }
         const connectionDetail = this._activeAssetId
             ? this.getAssetConnectionDetail(this._activeAssetId)
@@ -1482,7 +1493,14 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _updatePendingSyncCount(assetId: string, count: number): void {
-        this._pendingSyncCountByAssetId.set(assetId, Math.max(0, count));
+        const normalized = Math.max(0, count);
+        if (
+            this._pendingSyncCountByAssetId.has(assetId) &&
+            this._pendingSyncCountByAssetId.get(assetId) === normalized
+        ) {
+            return;
+        }
+        this._pendingSyncCountByAssetId.set(assetId, normalized);
         this._emitConnectionStatus(assetId);
     }
 
@@ -1521,11 +1539,14 @@ export class CloudPlugin extends FilesystemPlugin {
         assetId: string,
         activity: CloudTransferActivity
     ): void {
+        if (
+            this._transferActivityByAssetId.has(assetId) &&
+            this._transferActivityByAssetId.get(assetId) === activity
+        ) {
+            return;
+        }
         this._transferActivityByAssetId.set(assetId, activity);
-        this._updatePendingSyncCount(
-            assetId,
-            this.getAssetPendingSyncCount(assetId)
-        );
+        this._emitConnectionStatus(assetId);
     }
 
     private _getCloudAssetSizePolicy(): {
@@ -2171,7 +2192,15 @@ export class CloudPlugin extends FilesystemPlugin {
         return null;
     }
 
+    private _consumePreparedSeed(): CloudPreparedSeedShards | null {
+        const prepared = this._lastPreparedSeed;
+        this._lastPreparedSeed = null;
+        return prepared;
+    }
+
     async prepareToSeed(): Promise<void> {
+        this._lastPreparedSeed = null;
+        await flushPendingCloudSaveMutations();
         const fontJson = this._currentFontJson();
         if (!fontJson) {
             return;
@@ -2208,14 +2237,21 @@ export class CloudPlugin extends FilesystemPlugin {
             { seedsWholeAsset: true }
         );
         // Every part must fit what the cloud can store and compact.
-        const shards =
-            window.patchSyncEngine?.encodeDocumentSetForSeed?.() ?? [];
+        const bridge = window.patchSyncEngine;
+        const shards = bridge?.encodeDocumentSetForSeed?.() ?? [];
         const problems = findRoomsThatDoNotFit(shards, {
             glyphName: (documentId) =>
                 glyphNameForCloudDocument(fontJson, documentId)
         });
         if (problems.length) {
             throw new Error(roomFitRefusalMessage(problems));
+        }
+        if (bridge && shards.length) {
+            this._lastPreparedSeed = {
+                bridge,
+                shards,
+                changeVersion: window.fontManager?.currentFont?.changeVersion
+            };
         }
     }
 
@@ -4063,6 +4099,7 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _disconnectCurrent(): void {
+        this._lastPreparedSeed = null;
         this._assetLimitsEpoch += 1;
         this._catalogSyncEpoch += 1;
         this._catalogGlyphCountTarget = null;

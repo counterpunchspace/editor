@@ -34,6 +34,7 @@ import { isGlyphRevisionPath } from './filesystem-plugins/cloud-document-set';
 import {
     cloneJsonValue,
     Font,
+    isDeepEqual,
     withSuppressedModelRecording
 } from './babelfont-model';
 import {
@@ -1631,21 +1632,15 @@ export function recomposeCollaboratorCascade(
         const documentId = bridge.glyphDocumentIdForName(glyphName);
         return !!documentId && bridge.hasResidentGlyphDocument(documentId);
     };
-    const fingerprint = (
-        glyphName: string,
-        drawingId: string
-    ): string | null => {
-        const drawing = fontModel
-            .findGlyph?.(glyphName)
-            ?.findDrawingById?.(drawingId);
+    const readDrawingData = (drawing: any): unknown => {
         if (!drawing) {
             return null;
         }
         // A drawing that cannot be read throws; reading it as absent would
         // hide a cascade change.
-        return JSON.stringify(
-            typeof drawing.toJSON === 'function' ? drawing.toJSON() : drawing
-        );
+        return typeof drawing.toJSON === 'function'
+            ? drawing.toJSON()
+            : drawing;
     };
 
     // What the cascade may change, as it is now.
@@ -1675,7 +1670,7 @@ export function recomposeCollaboratorCascade(
             hasUnscopedSource = true;
         }
     }
-    const before = new Map<string, string | null>();
+    const before = new Map<string, unknown>();
     for (const glyphName of candidates) {
         if (sourceGlyphNames.has(glyphName) || !isResident(glyphName)) {
             continue;
@@ -1701,7 +1696,7 @@ export function recomposeCollaboratorCascade(
             }
             before.set(
                 cascadeTargetKey({ glyphName, layerId: drawingId }),
-                fingerprint(glyphName, drawingId)
+                cloneJsonValue(readDrawingData(drawing))
             );
         }
     }
@@ -1747,11 +1742,14 @@ export function recomposeCollaboratorCascade(
             return false;
         }
         const key = cascadeTargetKey(target);
+        const afterDrawing = fontModel
+            .findGlyph?.(target.glyphName)
+            ?.findDrawingById?.(target.layerId);
         // A drawing the snapshot missed is kept: better a preview that
         // reverts to the documents than a change nobody tracks.
         return (
             !before.has(key) ||
-            before.get(key) !== fingerprint(target.glyphName, target.layerId)
+            !isDeepEqual(before.get(key), readDrawingData(afterDrawing))
         );
     });
     if (sourceDrawingsBefore) {

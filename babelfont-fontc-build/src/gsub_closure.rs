@@ -171,34 +171,19 @@ struct GraphBuilder {
     direct_edges: Vec<Vec<u32>>,
     contextual_single_rules: Vec<ContextualSingleRule>,
     trigger_rules: Vec<TriggerRule>,
-    class_definitions: HashMap<SmolStr, Vec<SmolStr>>,
+    class_definitions: HashMap<SmolStr, Vec<u32>>,
 }
 
 impl GraphBuilder {
     fn new(font: &Font, universe_names: &[String]) -> Self {
         let cap = font.glyphs.len() + universe_names.len();
-        // Pre-expand font-level feature classes once so repeated `@class`
-        // references in FEA statements do not re-split `class.code` and
-        // allocate fresh `Vec<SmolStr>` on every lookup. Inline FEA
-        // `GlyphClassDefinition` statements still override these entries.
-        let mut class_definitions: HashMap<SmolStr, Vec<SmolStr>> =
-            HashMap::with_capacity(font.features.classes.len());
-        for (name, class) in &font.features.classes {
-            let members: Vec<SmolStr> = class
-                .code
-                .split_whitespace()
-                .filter(|tok| !tok.is_empty())
-                .map(SmolStr::from)
-                .collect();
-            class_definitions.insert(SmolStr::from(name.as_str()), members);
-        }
         let mut builder = Self {
             names: Vec::with_capacity(cap),
             name_to_id: HashMap::with_capacity(cap),
             direct_edges: Vec::with_capacity(cap),
             contextual_single_rules: Vec::new(),
             trigger_rules: Vec::new(),
-            class_definitions,
+            class_definitions: HashMap::with_capacity(font.features.classes.len()),
         };
         // Intern `universe_names` first so GlyphRange indices follow the full
         // canonical universe rather than arbitrary sparse hydration order.
@@ -208,6 +193,24 @@ impl GraphBuilder {
         }
         for glyph in font.glyphs.iter() {
             builder.intern(&glyph.name);
+        }
+        // Pre-intern font-level feature classes once into `Vec<u32>` so
+        // repeated `@class` references in FEA statements copy integer IDs
+        // without cloning `Vec<SmolStr>` or re-hashing glyph names. Inline FEA
+        // `GlyphClassDefinition` statements still override these entries.
+        for (name, class) in &font.features.classes {
+            let members: Vec<u32> = class
+                .code
+                .split_whitespace()
+                .filter(|tok| !tok.is_empty())
+                .map(|tok| {
+                    let smol = SmolStr::from(tok);
+                    builder.intern(&smol)
+                })
+                .collect();
+            builder
+                .class_definitions
+                .insert(SmolStr::from(name.as_str()), members);
         }
         builder
     }
@@ -223,41 +226,41 @@ impl GraphBuilder {
         id
     }
 
-    fn expand_container(&self, gc: &GlyphContainer) -> Vec<SmolStr> {
+    fn expand_container_ids(&mut self, gc: &GlyphContainer, out: &mut Vec<u32>) {
         match gc {
-            GlyphContainer::GlyphName(gn) => vec![gn.name.clone()],
-            GlyphContainer::GlyphClass(class) => class
-                .glyphs
-                .iter()
-                .flat_map(|item| self.expand_container(item))
-                .collect(),
+            GlyphContainer::GlyphName(gn) => {
+                let id = self.intern(&gn.name);
+                out.push(id);
+            }
+            GlyphContainer::GlyphClass(class) => {
+                for item in &class.glyphs {
+                    self.expand_container_ids(item, out);
+                }
+            }
             GlyphContainer::GlyphClassName(name) => {
                 let key = name.trim_start_matches('@');
                 if let Some(members) = self.class_definitions.get(key) {
-                    return members.clone();
+                    out.extend_from_slice(members);
+                } else if let Some(members) = self.class_definitions.get(name.as_str()) {
+                    out.extend_from_slice(members);
                 }
-                if let Some(members) = self.class_definitions.get(name.as_str()) {
-                    return members.clone();
-                }
-                Vec::new()
             }
             GlyphContainer::GlyphRange(range) => {
-                let start = self.name_to_id.get(&range.start).map(|&id| id as usize);
-                let end = self.name_to_id.get(&range.end).map(|&id| id as usize);
+                let start = self.name_to_id.get(&range.start).copied();
+                let end = self.name_to_id.get(&range.end).copied();
                 if let (Some(s), Some(e)) = (start, end) {
-                    if s <= e && e < self.names.len() {
-                        return self.names[s..=e].to_vec();
+                    if s <= e && (e as usize) < self.names.len() {
+                        out.extend(s..=e);
                     }
                 }
-                Vec::new()
             }
-            _ => Vec::new(),
+            _ => {}
         }
     }
 
     fn intern_container(&mut self, gc: &GlyphContainer) -> Vec<u32> {
-        let names = self.expand_container(gc);
-        let mut ids: Vec<u32> = names.iter().map(|n| self.intern(n)).collect();
+        let mut ids = Vec::new();
+        self.expand_container_ids(gc, &mut ids);
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -279,35 +282,26 @@ impl GraphBuilder {
         if from == to {
             return;
         }
-        let edges = &mut self.direct_edges[from as usize];
-        if !edges.contains(&to) {
-            edges.push(to);
-        }
+        self.direct_edges[from as usize].push(to);
     }
 
     fn handle_single_subst(&mut self, stmt: &fea_rs_ast::SingleSubstStatement) {
-        let mapping_from: Vec<SmolStr> = stmt
-            .glyphs
-            .iter()
-            .flat_map(|gc| self.expand_container(gc))
-            .collect();
-        let mapping_to: Vec<SmolStr> = stmt
-            .replacement
-            .iter()
-            .flat_map(|gc| self.expand_container(gc))
-            .collect();
+        let mut mapping_from = Vec::with_capacity(stmt.glyphs.len());
+        for gc in &stmt.glyphs {
+            self.expand_container_ids(gc, &mut mapping_from);
+        }
+        let mut mapping_to = Vec::with_capacity(stmt.replacement.len());
+        for gc in &stmt.replacement {
+            self.expand_container_ids(gc, &mut mapping_to);
+        }
 
         let pairs: Vec<(u32, u32)> = if mapping_from.len() == mapping_to.len() {
-            mapping_from
-                .iter()
-                .zip(mapping_to.iter())
-                .map(|(f, t)| (self.intern(f), self.intern(t)))
-                .collect()
+            mapping_from.into_iter().zip(mapping_to).collect()
         } else if mapping_to.len() == 1 && !mapping_from.is_empty() {
-            let to_id = self.intern(&mapping_to[0]);
+            let to_id = mapping_to[0];
             mapping_from
-                .iter()
-                .map(|f| (self.intern(f), to_id))
+                .into_iter()
+                .map(|from_id| (from_id, to_id))
                 .collect()
         } else {
             return;
@@ -406,16 +400,20 @@ impl GraphBuilder {
 
     fn handle_glyph_class_def(&mut self, stmt: &fea_rs_ast::GlyphClassDefinition) {
         let name: SmolStr = stmt.name.clone().into();
-        let members: Vec<SmolStr> = stmt
-            .glyphs
-            .glyphs
-            .iter()
-            .flat_map(|gc| self.expand_container(gc))
-            .collect();
+        let mut members = Vec::with_capacity(stmt.glyphs.glyphs.len());
+        for gc in &stmt.glyphs.glyphs {
+            self.expand_container_ids(gc, &mut members);
+        }
         self.class_definitions.insert(name, members);
     }
 
-    fn finish(self) -> GsubClosureGraph {
+    fn finish(mut self) -> GsubClosureGraph {
+        for edges in &mut self.direct_edges {
+            if edges.len() > 1 {
+                edges.sort_unstable();
+                edges.dedup();
+            }
+        }
         GsubClosureGraph {
             names: self.names,
             name_to_id: self.name_to_id,
@@ -537,5 +535,40 @@ mod tests {
         let closed = graph.close(&seeds);
         assert!(closed.contains(&SmolStr::from("a.alt")));
         assert!(closed.contains(&SmolStr::from("c.alt")));
+    }
+
+    #[test]
+    fn m20_preinterned_class_preserves_order_and_dedups_direct_edges() {
+        let mut font = Font::new();
+        for name in ["a", "b", "c", "a.sc", "b.sc", "c.sc"] {
+            font.glyphs.push(babelfont::Glyph::new(name));
+        }
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["classes"] = serde_json::json!({
+            "lc": { "code": "c a b", "automatic": false },
+            "sc": { "code": "c.sc a.sc b.sc", "automatic": false }
+        });
+        font_val["features"]["features"] = serde_json::json!([
+            [
+                "smcp",
+                {
+                    "code": "sub @lc by @sc;\nsub a by a.sc;\nsub a by a.sc;",
+                    "automatic": false
+                }
+            ]
+        ]);
+        let font: Font = serde_json::from_value(font_val).unwrap();
+
+        let graph = GsubClosureGraph::build(&font).expect("graph build should succeed");
+        let a_id = graph.name_to_id[&SmolStr::from("a")] as usize;
+        assert_eq!(
+            graph.direct_edges[a_id].len(),
+            1,
+            "duplicate direct edges should be deduplicated in finish()"
+        );
+        let closed_b = graph.close(&[SmolStr::from("b")].into_iter().collect());
+        assert!(closed_b.contains(&SmolStr::from("b.sc")));
+        assert!(!closed_b.contains(&SmolStr::from("a.sc")));
+        assert!(!closed_b.contains(&SmolStr::from("c.sc")));
     }
 }

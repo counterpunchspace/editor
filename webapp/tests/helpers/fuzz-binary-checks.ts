@@ -393,10 +393,41 @@ export async function collectBinaryFacts(
                     ...(composites ? { composites } : {})
                 };
             }
-            const plain = (value: unknown) =>
-                value === undefined
-                    ? undefined
-                    : JSON.parse(JSON.stringify(value));
+            const plain = (value: unknown): any => {
+                if (value === undefined || value === null) {
+                    return value;
+                }
+                const valueType = typeof value;
+                if (valueType === 'number') {
+                    return Number.isFinite(value) ? value : null;
+                }
+                if (valueType !== 'object') {
+                    return value;
+                }
+                if (
+                    typeof (value as { toJSON?: unknown }).toJSON === 'function'
+                ) {
+                    return plain((value as { toJSON: () => unknown }).toJSON());
+                }
+                if (Array.isArray(value)) {
+                    const len = value.length;
+                    const out = new Array(len);
+                    for (let i = 0; i < len; i += 1) {
+                        const item = value[i];
+                        out[i] = item === undefined ? null : plain(item);
+                    }
+                    return out;
+                }
+                const out: Record<string, unknown> = {};
+                for (const [k, v] of Object.entries(
+                    value as Record<string, unknown>
+                )) {
+                    if (v !== undefined) {
+                        out[k] = plain(v);
+                    }
+                }
+                return out;
+            };
             const key = (location: Record<string, number>) =>
                 Object.keys(location)
                     .sort()

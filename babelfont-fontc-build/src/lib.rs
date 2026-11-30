@@ -856,12 +856,19 @@ fn layer_json_is_feature_variation(layer: &serde_json::Value) -> bool {
             .is_some_and(|rules| rules.is_array())
 }
 
+/// Zero-allocation check for whether `entry` is a feature-variation glyph
+/// generated from `base_glyph_name` (`<base_glyph_name>.VAR.<n>`).
+fn glyph_name_has_var_suffix(entry: &str, base_glyph_name: &str) -> bool {
+    entry
+        .strip_prefix(base_glyph_name)
+        .is_some_and(|rest| rest.starts_with(".VAR."))
+}
+
 /// The filtered font holds a variation glyph (`name.VAR.n`) made from this glyph.
 fn glyph_has_variation_glyphs(font: &babelfont::Font, glyph_name: &str) -> bool {
-    let prefix = format!("{glyph_name}.VAR.");
     font.glyphs
         .iter()
-        .any(|glyph| glyph.name.starts_with(&prefix))
+        .any(|glyph| glyph_name_has_var_suffix(glyph.name.as_str(), glyph_name))
 }
 
 fn reset_debug_font_caches_with_fingerprint(committed_font_fingerprint: Option<String>) {
@@ -3954,7 +3961,6 @@ fn collect_fast_patch_mini_font_from_source(
 }
 
 fn glyph_eligible_for_fast_patch(glyph: &babelfont::Glyph, base_glyph_order: &[SmolStr]) -> bool {
-    let var_prefix = format!("{}.VAR.", glyph.name);
     glyph.exported
         && !glyph_has_subtraction_or_smart_composite(glyph)
         && !glyph_has_incompatible_components(glyph)
@@ -3964,7 +3970,7 @@ fn glyph_eligible_for_fast_patch(glyph: &babelfont::Glyph, base_glyph_order: &[S
             .any(|layer| layer.is_feature_variation())
         && !base_glyph_order
             .iter()
-            .any(|entry| entry.starts_with(var_prefix.as_str()))
+            .any(|entry| glyph_name_has_var_suffix(entry.as_str(), glyph.name.as_str()))
 }
 
 fn compile_and_splice_mini_font(
@@ -4248,10 +4254,37 @@ fn compile_with_feature_debug_context(
     context: &str,
 ) -> Result<Vec<u8>, JsValue> {
     prepare_features_for_compile(&mut font, options);
-    // Kept to explain a failure; the font itself moves into the compiler.
-    let features = font.features.clone();
+    // Kept to explain a failure; skip cloning when features are skipped.
+    let features = if options.skip_features {
+        babelfont::Features::default()
+    } else {
+        font.features.clone()
+    };
     let result = BabelfontIrSource::compile(font, options.clone());
     finalize_compile_result(result, &features, context)
+}
+
+/// Compile a cached font without cloning `font.features` on the happy path;
+/// on error, reconstruct FEA text lazily from the worker cache (matching
+/// `compile_filtered_with_feature_debug_context`).
+fn compile_cached_with_feature_debug_context(
+    mut font: babelfont::Font,
+    options: &CompilationOptions,
+    context: &str,
+) -> Result<Vec<u8>, JsValue> {
+    prepare_features_for_compile(&mut font, options);
+    match BabelfontIrSource::compile(font, options.clone()) {
+        Ok(compiled) => Ok(zero_head_timestamps(compiled)),
+        Err(err) => {
+            let fea_text = cached_fea_text_for_error_context(options);
+            Err(feature_debug_error_from_babelfont_error(
+                "Compilation failed",
+                &err,
+                &fea_text,
+                context,
+            ))
+        }
+    }
 }
 
 /// OpenType checksum: the sum of big-endian u32 words, zero-padded.
@@ -6507,7 +6540,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     // CW-05: take CANONICAL_GLYPH_INDEX_CACHE before locking FONT_CACHE so the
     // two mutexes are never nested.
     let mut taken_index = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap().take();
-    let (added_new_glyph, components_changed) = {
+    let (added_new_glyph, components_changed, exported_changed) = {
         let mut font_guard = FONT_CACHE.lock().unwrap();
         let Some(font_arc) = font_guard.as_mut() else {
             drop(font_guard);
@@ -6541,6 +6574,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
 
         let mut added_new_glyph = false;
         let mut components_changed = false;
+        let mut exported_changed = false;
         let collect_component_refs = |glyph: &babelfont::Glyph| -> Vec<SmolStr> {
             let mut refs: Vec<SmolStr> = glyph
                 .layers
@@ -6561,6 +6595,9 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                 let name = glyph.name.to_string();
                 if let Some(&idx) = index_map.get(&name) {
                     if let Some(slot) = font.glyphs.get_by_index_mut(idx) {
+                        if slot.exported != glyph.exported {
+                            exported_changed = true;
+                        }
                         if !components_changed
                             && collect_component_refs(slot) != collect_component_refs(glyph)
                         {
@@ -6576,12 +6613,13 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                 }
             }
         }
-        (added_new_glyph, components_changed)
+        (added_new_glyph, components_changed, exported_changed)
     };
     *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = taken_index;
 
     // Keep SUBSET_FONT_CACHE coherent in-place after dropping FONT_CACHE.
-    // Deletions, renames, newly inserted glyphs, component-graph changes, or a
+    // Deletions, renames, newly inserted glyphs, component-graph changes,
+    // `exported` toggles (which change `RetainGlyphs` feature pruning), or a
     // drawing at a station previously pruned from `subset_font.masters` all
     // require rebuilding the subset rather than patching in place.
     {
@@ -6606,6 +6644,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         if !names_to_remove.is_empty()
             || added_new_glyph
             || components_changed
+            || exported_changed
             || subset_lacks_patched_station
         {
             *subset_guard = None;
@@ -10712,7 +10751,7 @@ pub fn compile_cached_font(options: &JsValue) -> Result<Vec<u8>, JsValue> {
     let compilation_options = parse_compilation_options(options);
 
     let _ir_compile_span = PerfSpan::start("compile_cached_font.ir_compile");
-    let compiled_font = compile_with_feature_debug_context(
+    let compiled_font = compile_cached_with_feature_debug_context(
         font_clone,
         &compilation_options,
         "compile_cached_font",
@@ -21913,5 +21952,57 @@ mod tests {
         );
 
         clear_font_cache();
+    }
+
+    #[test]
+    fn m20_patch_seeded_glyph_shards_clears_subset_cache_on_exported_toggle() {
+        reset_ydoc_set();
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let first_glyph_name = font_json["glyphs"][0]["name"].as_str().unwrap().to_string();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let subset_font = get_or_rebuild_font_cache_owned().expect("font cache");
+        store_subset_font_cache(&first_glyph_name, &subset_font).expect("store subset cache");
+        assert!(SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed) > 0);
+        assert!(SUBSET_FONT_CACHE.lock().unwrap().is_some());
+
+        // Seed a replacement shard that toggles `exported` from true -> false.
+        let shard_doc = yrs::Doc::new();
+        {
+            let root = shard_doc.get_or_insert_map("glyph");
+            let mut txn = shard_doc.transact_mut();
+            root.insert(&mut txn, "name", first_glyph_name.as_str());
+            root.insert(&mut txn, "exported", false);
+            root.insert(&mut txn, "category", "Base");
+            let layers = root.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let layer = layers.insert(&mut txn, "layer-1", yrs::MapPrelim::<yrs::Any>::new());
+            layer.insert(&mut txn, "id", "layer-1");
+            layer.insert(&mut txn, "width", 600.0);
+        }
+        let shard_bytes = shard_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:id-export-toggle", &shard_bytes).expect("seed glyph shard");
+        patch_seeded_glyph_shards_into_font_cache(r#"["id-export-toggle"]"#).expect("patch shard");
+
+        assert!(
+            SUBSET_FONT_CACHE.lock().unwrap().is_none(),
+            "SUBSET_FONT_CACHE must be cleared when a patched glyph shard toggles exported"
+        );
+        assert_eq!(
+            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
+            0,
+            "SUBSET_FONT_CACHE_BUILT_AT_EPOCH must reset to 0 on exported toggle"
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m20_glyph_name_has_var_suffix_matches_exact_base_only() {
+        assert!(glyph_name_has_var_suffix("a.VAR.0", "a"));
+        assert!(glyph_name_has_var_suffix("dollar.VAR.12", "dollar"));
+        assert!(!glyph_name_has_var_suffix("a.VAR", "a"));
+        assert!(!glyph_name_has_var_suffix("a.alt.VAR.0", "a"));
+        assert!(!glyph_name_has_var_suffix("a", "a"));
     }
 }

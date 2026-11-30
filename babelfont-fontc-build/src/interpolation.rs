@@ -23,6 +23,25 @@ pub fn interpolate_glyph_layer(
         .map_err(|e| format!("{:?}", e))
 }
 
+/// Look up an interpolated glyph layer in `layer_cache`, or interpolate and
+/// cache it on a miss. Returns `(layer, was_cache_hit)`.
+pub(crate) fn get_or_interpolate_cached_layer(
+    font: &babelfont::Font,
+    glyph_name: &str,
+    design_location: &DesignLocation,
+    extrapolate: bool,
+    layer_cache: &RefCell<HashMap<String, Layer>>,
+) -> Result<(Layer, bool), String> {
+    if let Some(cached) = layer_cache.borrow().get(glyph_name) {
+        return Ok((cached.clone(), true));
+    }
+    let interpolated = interpolate_glyph_layer(font, glyph_name, design_location, extrapolate)?;
+    layer_cache
+        .borrow_mut()
+        .insert(glyph_name.to_string(), interpolated.clone());
+    Ok((interpolated, false))
+}
+
 fn normalize_vertical_metric_value(metric_name: &str, metric_value: f64) -> f64 {
     if metric_name == "WinDescent" && metric_value > 0.0 {
         -metric_value
@@ -275,29 +294,17 @@ fn serialize_layer_recursive_cached(
                         visited.insert(reference.clone());
 
                         // Get interpolated layer from cache or interpolate
-                        let component_layer = {
-                            let cache = layer_cache.borrow();
-                            if let Some(cached) = cache.get(&reference) {
-                                cached.clone()
-                            } else {
-                                drop(cache);
-                                match interpolate_glyph_layer(
-                                    font,
-                                    &reference,
-                                    location,
-                                    extrapolate,
-                                ) {
-                                    Ok(interpolated) => {
-                                        layer_cache
-                                            .borrow_mut()
-                                            .insert(reference.clone(), interpolated.clone());
-                                        interpolated
-                                    }
-                                    Err(_) => {
-                                        visited.remove(&reference);
-                                        continue;
-                                    }
-                                }
+                        let component_layer = match get_or_interpolate_cached_layer(
+                            font,
+                            &reference,
+                            location,
+                            extrapolate,
+                            layer_cache,
+                        ) {
+                            Ok((layer, _)) => layer,
+                            Err(_) => {
+                                visited.remove(&reference);
+                                continue;
                             }
                         };
 

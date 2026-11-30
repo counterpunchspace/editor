@@ -23,7 +23,8 @@ export const cloudPluginSaveAsMethods = {
         }
 
         await this.prepareToSeed();
-        let seed = await captureCloudSaveSeedState();
+        const preEncoded = this._consumePreparedSeed?.() ?? null;
+        let seed = await captureCloudSaveSeedState(undefined, preEncoded);
         const sizePolicy = await this._ensureCloudSizePolicy();
         if (sizePolicy && seed.byteLength > sizePolicy.maxCloudAssetBytes) {
             throw new Error(

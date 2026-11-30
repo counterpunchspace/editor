@@ -1295,5 +1295,116 @@ describe('FontCompilation worker document readiness', () => {
             await fontCompilation.awaitWorkerDocumentSync();
             expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(0);
         });
+
+        test('mirrorYjsUpdate drops stale update if font switches and re-seeds while queued', async () => {
+            const fontCompilation = new FontCompilation({
+                connectInterpolation: false
+            });
+            const posted = [];
+            fontCompilation.worker = {
+                postMessage: jest.fn((message) => posted.push(message))
+            };
+            fontCompilation.isInitialized = true;
+            const settle = () =>
+                new Promise((resolve) => setTimeout(resolve, 0));
+
+            // Font A starts seeding.
+            const seedA = fontCompilation.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([0, 0]) }
+            ]);
+            await settle();
+            expect(posted).toHaveLength(1);
+
+            // Queue a mirrored update for Font A while Font A's seed is in flight.
+            const staleUpdateA = fontCompilation.mirrorYjsUpdate({
+                documentId: 'font-core',
+                update: new Uint8Array([9, 9, 9])
+            });
+
+            // Switch to Font B: reset tracking (bumps epoch) and seed Font B.
+            fontCompilation.resetWorkerDocumentTracking();
+            const seedB = fontCompilation.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([0, 0]) }
+            ]);
+            await settle();
+            expect(posted).toHaveLength(2);
+
+            // Resolve Font A's seed, then Font B's seed.
+            fontCompilation.handleWorkerMessage({
+                data: { id: posted[0].id, type: 'seedYdoc', success: true }
+            });
+            fontCompilation.handleWorkerMessage({
+                data: { id: posted[1].id, type: 'seedYdoc', success: true }
+            });
+            await Promise.all([seedA, seedB, staleUpdateA]);
+            await settle();
+
+            // Font A's stale update must NOT be forwarded to Font B.
+            expect(posted.map((m) => m.type)).toEqual(['seedYdoc', 'seedYdoc']);
+        });
+
+        test('stale replace flush failure from previous font epoch does not clear new font readiness', async () => {
+            const fontCompilation = new FontCompilation({
+                connectInterpolation: false
+            });
+            const posted = [];
+            fontCompilation.worker = {
+                postMessage: jest.fn((message) => posted.push(message))
+            };
+            fontCompilation.isInitialized = true;
+            fontCompilation.workerDocumentsSeeded = true;
+            fontCompilation.setWorkerCacheDocumentReady(true);
+
+            const originalBridge = window.patchSyncEngine;
+            const markDocumentBroken = jest.fn();
+            window.patchSyncEngine = { markDocumentBroken };
+            const errorSpy = jest
+                .spyOn(console, 'error')
+                .mockImplementation(() => undefined);
+            try {
+                // Schedule a replace for Font A and let it post to the worker.
+                fontCompilation.scheduleReplaceWorkerDocument(
+                    'glyph:a',
+                    new Uint8Array([1, 2, 3])
+                );
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                expect(posted).toHaveLength(1);
+                expect(posted[0].type).toBe('replaceYdocDocuments');
+
+                // Switch to Font B before Font A's replace settles.
+                fontCompilation.resetWorkerDocumentTracking();
+                const seedB = fontCompilation.seedWorkerDocumentSet([
+                    { documentId: 'font-core', bytes: new Uint8Array([0, 0]) }
+                ]);
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                expect(posted).toHaveLength(2);
+
+                // Worker is FIFO: Font A's old replace fails first with a
+                // terminal error while Font B's seed is in flight.
+                fontCompilation.handleWorkerMessage({
+                    data: {
+                        id: posted[0].id,
+                        type: 'replaceYdocDocuments',
+                        error: 'seed_ydoc_document: BrokenDocumentError: document glyph:a is broken: gap'
+                    }
+                });
+                await new Promise((resolve) => setTimeout(resolve, 0));
+
+                // Then Font B's seed succeeds.
+                fontCompilation.handleWorkerMessage({
+                    data: { id: posted[1].id, type: 'seedYdoc', success: true }
+                });
+                await seedB;
+                await new Promise((resolve) => setTimeout(resolve, 0));
+
+                // Font B's readiness, seeded flag, and bridge state must remain intact.
+                expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
+                expect(fontCompilation.hasSeededWorkerDocuments()).toBe(true);
+                expect(markDocumentBroken).not.toHaveBeenCalled();
+            } finally {
+                window.patchSyncEngine = originalBridge;
+                errorSpy.mockRestore();
+            }
+        });
     });
 });

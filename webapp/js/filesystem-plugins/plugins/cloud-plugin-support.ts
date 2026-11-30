@@ -747,8 +747,15 @@ export async function waitForCloudSaveBridge(
     });
 }
 
+export type CloudPreparedSeedShards = {
+    bridge: PatchSyncEngine;
+    shards: EncodedShard[];
+    changeVersion: number | undefined;
+};
+
 export async function captureCloudSaveSeedState(
-    preferredBridge?: PatchSyncEngine | null
+    preferredBridge?: PatchSyncEngine | null,
+    preEncoded?: CloudPreparedSeedShards | null
 ): Promise<CloudSaveSeedCapture> {
     const captureStartedAt =
         typeof performance !== 'undefined' && performance.now
@@ -766,10 +773,17 @@ export async function captureCloudSaveSeedState(
     }
     validateCloudExportForFontOpen(snapshot, 'save');
     const fontJson = cloneCloudFontJson(snapshot);
-    const shards =
-        typeof bridge.encodeDocumentSetForSeed === 'function'
-            ? (bridge.encodeDocumentSetForSeed() ?? [])
-            : cloneEncodedShards(bridge.encodeDocumentSet?.() ?? []);
+    const currentChangeVersion = window.fontManager?.currentFont?.changeVersion;
+    const canReusePreEncoded =
+        !!preEncoded &&
+        preEncoded.bridge === bridge &&
+        preEncoded.shards.length > 0 &&
+        preEncoded.changeVersion === currentChangeVersion;
+    const shards = canReusePreEncoded
+        ? preEncoded.shards
+        : typeof bridge.encodeDocumentSetForSeed === 'function'
+          ? (bridge.encodeDocumentSetForSeed() ?? [])
+          : cloneEncodedShards(bridge.encodeDocumentSet?.() ?? []);
     if (!shards.length) {
         throw new Error('No live document set to seed to cloud');
     }

@@ -540,6 +540,12 @@ export const cloudPluginOpenMethods = {
                     __pendingSparseSession?: boolean;
                     __pendingSparseWorkingGlyphIds?: string[];
                 };
+                if (
+                    win.__pendingCloudBridgeBootstrapDocuments &&
+                    win.__pendingCloudBridgeBootstrapDocuments !== openedShards
+                ) {
+                    return;
+                }
                 delete win.__pendingCloudBridgeBootstrapDocuments;
                 delete win.__skipCloudBridgeRebindMerge;
                 delete win.__pendingSparseSession;
@@ -567,6 +573,7 @@ export const cloudPluginOpenMethods = {
                         onFontModelReady
                     );
                     if (this._activeAssetId !== assetId) {
+                        clearPendingBootstrapGlobals();
                         resolve();
                         return;
                     }
@@ -590,6 +597,7 @@ export const cloudPluginOpenMethods = {
                             );
                         }
                         if (window.windowRole?.isLinkedWindow()) {
+                            clearPendingBootstrapGlobals();
                             resolve();
                             return;
                         }
@@ -620,6 +628,7 @@ export const cloudPluginOpenMethods = {
                                 ? { token, roomUrl }
                                 : await this._fetchRoomToken(assetId);
                         if (this._activeAssetId !== assetId) {
+                            clearPendingBootstrapGlobals();
                             resolve();
                             return;
                         }

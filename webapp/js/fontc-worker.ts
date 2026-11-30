@@ -138,6 +138,54 @@ function resetWorkerClosureSentinels(
     }
 }
 
+function applyDebugMemoryBudget(memoryBudgetBytes: unknown): void {
+    if (
+        typeof memoryBudgetBytes === 'number' &&
+        Number.isFinite(memoryBudgetBytes) &&
+        memoryBudgetBytes > 0
+    ) {
+        set_debug_font_cache_max_bytes(
+            Math.max(1, Math.floor(memoryBudgetBytes))
+        );
+    }
+}
+
+function handleDebugFontQuery(
+    data: { id?: unknown; fontHash?: unknown; requestJson?: unknown },
+    messageType: 'inspectDebugCachedFont' | 'listDebugCachedFontChildren',
+    responseType: 'inspected' | 'listed',
+    runQuery: (fontHash: string, requestJson: string) => string
+): void {
+    if (!requireInitialized(data.id)) {
+        return;
+    }
+
+    const spanId = timelineSpanStart(`font.worker.${messageType}`);
+    try {
+        const fontHash = String(data.fontHash || '').trim();
+        if (!fontHash) {
+            throw new Error('fontHash is required.');
+        }
+        if (typeof data.requestJson !== 'string') {
+            throw new Error('requestJson is required.');
+        }
+
+        const result = runQuery(fontHash, data.requestJson);
+        self.postMessage({
+            type: responseType,
+            id: data.id,
+            result,
+            workerPostedAtMs: performance.timeOrigin + performance.now()
+        });
+        timelineMark(`font.worker.${messageType}.success`);
+    } catch (error: unknown) {
+        timelineMark(`font.worker.${messageType}.failed`);
+        postWorkerError(data.id, error);
+    } finally {
+        timelineSpanEnd(spanId);
+    }
+}
+
 function applyCompileFeatureOverlay(data: { featureOverlay?: unknown }): void {
     const text =
         typeof data.featureOverlay === 'string' ? data.featureOverlay : '';
@@ -1284,15 +1332,7 @@ self.onmessage = async (event) => {
                     );
                 }
 
-                if (
-                    typeof memoryBudgetBytes === 'number' &&
-                    Number.isFinite(memoryBudgetBytes) &&
-                    memoryBudgetBytes > 0
-                ) {
-                    set_debug_font_cache_max_bytes(
-                        Math.max(1, Math.floor(memoryBudgetBytes))
-                    );
-                }
+                applyDebugMemoryBudget(memoryBudgetBytes);
 
                 let closureGlyphCount = prime_debug_layout_closure_cache(
                     JSON.stringify(baseSubsetGlyphs)
@@ -1377,15 +1417,7 @@ self.onmessage = async (event) => {
             try {
                 const startTime = performance.now();
                 applyCompileFeatureOverlay(data);
-                if (
-                    typeof data.memoryBudgetBytes === 'number' &&
-                    Number.isFinite(data.memoryBudgetBytes) &&
-                    data.memoryBudgetBytes > 0
-                ) {
-                    set_debug_font_cache_max_bytes(
-                        Math.max(1, Math.floor(data.memoryBudgetBytes))
-                    );
-                }
+                applyDebugMemoryBudget(data.memoryBudgetBytes);
                 const fontHash = compile_cached_font_to_debug_hash(
                     data.options || {}
                 );
@@ -1441,78 +1473,22 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'inspectDebugCachedFont') {
-            if (!requireInitialized(data.id)) {
-                return;
-            }
-
-            const inspectDebugFontSpanId = timelineSpanStart(
-                'font.worker.inspectDebugCachedFont'
+            handleDebugFontQuery(
+                data,
+                'inspectDebugCachedFont',
+                'inspected',
+                inspect_debug_cached_font
             );
-
-            try {
-                const fontHash = String(data.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error('fontHash is required.');
-                }
-                if (typeof data.requestJson !== 'string') {
-                    throw new Error('requestJson is required.');
-                }
-
-                const result = inspect_debug_cached_font(
-                    fontHash,
-                    data.requestJson
-                );
-                self.postMessage({
-                    type: 'inspected',
-                    id: data.id,
-                    result,
-                    workerPostedAtMs: performance.timeOrigin + performance.now()
-                });
-                timelineMark('font.worker.inspectDebugCachedFont.success');
-            } catch (error: unknown) {
-                timelineMark('font.worker.inspectDebugCachedFont.failed');
-                postWorkerError(data.id, error);
-            } finally {
-                timelineSpanEnd(inspectDebugFontSpanId);
-            }
             return;
         }
 
         if (data.type === 'listDebugCachedFontChildren') {
-            if (!requireInitialized(data.id)) {
-                return;
-            }
-
-            const listDebugFontChildrenSpanId = timelineSpanStart(
-                'font.worker.listDebugCachedFontChildren'
+            handleDebugFontQuery(
+                data,
+                'listDebugCachedFontChildren',
+                'listed',
+                list_debug_cached_font_children
             );
-
-            try {
-                const fontHash = String(data.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error('fontHash is required.');
-                }
-                if (typeof data.requestJson !== 'string') {
-                    throw new Error('requestJson is required.');
-                }
-
-                const result = list_debug_cached_font_children(
-                    fontHash,
-                    data.requestJson
-                );
-                self.postMessage({
-                    type: 'listed',
-                    id: data.id,
-                    result,
-                    workerPostedAtMs: performance.timeOrigin + performance.now()
-                });
-                timelineMark('font.worker.listDebugCachedFontChildren.success');
-            } catch (error: unknown) {
-                timelineMark('font.worker.listDebugCachedFontChildren.failed');
-                postWorkerError(data.id, error);
-            } finally {
-                timelineSpanEnd(listDebugFontChildrenSpanId);
-            }
             return;
         }
 

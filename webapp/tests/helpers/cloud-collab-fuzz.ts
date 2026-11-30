@@ -742,6 +742,7 @@ export type FuzzConvergeRoomMeta = {
 
 export type FuzzConvergeState = {
     snapshot: FuzzSnapshot;
+    snapshotHash: string;
     broken: string[];
     pendingTargets: string[];
     pendingChecks: string[];
@@ -749,17 +750,36 @@ export type FuzzConvergeState = {
     roomMeta: FuzzConvergeRoomMeta | null;
 };
 
+export type FuzzConvergeDigestState = Omit<FuzzConvergeState, 'snapshot'> & {
+    snapshot: FuzzSnapshot | null;
+};
+
 /**
- * Snapshot + broken-document + cascade-preview + catch-up state (and optional
+ * Snapshot (or exact canonical flattened SHA-256 digest when `digestOnly` is
+ * true) + broken-document + cascade-preview + catch-up state (and optional
  * room meta on M) in a single `page.evaluate`, avoiding redundant serial CDP
  * round-trips per window during `converge`.
  */
 export async function readFuzzConvergeState(
     page: Page,
-    options?: { includeRoomMeta?: boolean }
-): Promise<FuzzConvergeState> {
+    options?: { includeRoomMeta?: boolean; digestOnly?: false }
+): Promise<FuzzConvergeState>;
+export async function readFuzzConvergeState(
+    page: Page,
+    options: { includeRoomMeta?: boolean; digestOnly: true }
+): Promise<FuzzConvergeDigestState>;
+export async function readFuzzConvergeState(
+    page: Page,
+    options?: { includeRoomMeta?: boolean; digestOnly?: boolean }
+): Promise<FuzzConvergeDigestState> {
     return page.evaluate(
-        ({ names, featureTag, newPrefix, includeRoomMeta }) => {
+        async ({
+            names,
+            featureTag,
+            newPrefix,
+            includeRoomMeta,
+            digestOnly
+        }) => {
             const w = window as any;
             const round = (value: unknown) =>
                 typeof value === 'number'
@@ -1049,18 +1069,85 @@ export async function readFuzzConvergeState(
                       assetId: (session?._options?.assetId as string) || ''
                   }
                 : null;
+            const snapshot = {
+                glyphs,
+                props,
+                kerning,
+                kerningRtl,
+                features,
+                featureSet,
+                groups,
+                catalog,
+                font: fontData
+            };
+            // Canonical flattened key→value map matching Node's `flatten()`
+            // bit-for-bit, sorted by key and SHA-256 hashed so peer windows
+            // can prove exact convergence without transferring full snapshots
+            // over CDP on every poll.
+            const flattened: Record<string, string> = {};
+            for (const [name, layers] of Object.entries(snapshot.glyphs)) {
+                flattened[`glyph:${name}`] = JSON.stringify(layers !== null);
+                for (const [id, drawing] of Object.entries(
+                    (layers ?? {}) as Record<string, unknown>
+                )) {
+                    flattened[`${name}/${id}`] = JSON.stringify(drawing);
+                }
+                const glyphProps = snapshot.props[name] as
+                    { layers?: Record<string, unknown> } | null | undefined;
+                flattened[`props:${name}`] = JSON.stringify(
+                    glyphProps
+                        ? {
+                              ...glyphProps,
+                              layers: Object.fromEntries(
+                                  Object.entries(glyphProps.layers ?? {}).sort(
+                                      ([left], [right]) =>
+                                          left.localeCompare(right)
+                                  )
+                              )
+                          }
+                        : null
+                );
+            }
+            for (const id of Object.keys(snapshot.kerning)) {
+                flattened[`kern:${id}`] = JSON.stringify(
+                    snapshot.kerning[id] ?? {}
+                );
+                flattened[`kernrtl:${id}`] = JSON.stringify(
+                    snapshot.kerningRtl[id] ?? {}
+                );
+            }
+            for (const [name, codepoints] of Object.entries(snapshot.catalog)) {
+                flattened[`cp:${name}`] = JSON.stringify(codepoints ?? []);
+            }
+            flattened.groups = JSON.stringify(snapshot.groups);
+            flattened.features = JSON.stringify(snapshot.features);
+            flattened.featureset = JSON.stringify(snapshot.featureSet);
+            for (const [part, value] of Object.entries(snapshot.font)) {
+                flattened[`font:${part}`] = JSON.stringify(value);
+            }
+            const canonical = JSON.stringify(
+                Object.keys(flattened)
+                    .sort()
+                    .map((k) => [k, flattened[k]])
+            );
+            const encoded = new TextEncoder().encode(canonical);
+            let snapshotHash: string;
+            if (crypto?.subtle?.digest) {
+                const digest = await crypto.subtle.digest('SHA-256', encoded);
+                snapshotHash = Array.from(new Uint8Array(digest))
+                    .map((b) => b.toString(16).padStart(2, '0'))
+                    .join('');
+            } else {
+                let hash = 2166136261;
+                for (let i = 0; i < encoded.length; i += 1) {
+                    hash ^= encoded[i];
+                    hash = Math.imul(hash, 16777619);
+                }
+                snapshotHash = `fnv32:${encoded.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+            }
             return {
-                snapshot: {
-                    glyphs,
-                    props,
-                    kerning,
-                    kerningRtl,
-                    features,
-                    featureSet,
-                    groups,
-                    catalog,
-                    font: fontData
-                },
+                snapshot: digestOnly ? null : snapshot,
+                snapshotHash,
                 broken,
                 pendingTargets,
                 pendingChecks,
@@ -1072,7 +1159,8 @@ export async function readFuzzConvergeState(
             names: FUZZ_GLYPHS,
             featureTag: FUZZ_FEATURE_TAG,
             newPrefix: FUZZ_NEW_GLYPH_PREFIX,
-            includeRoomMeta: options?.includeRoomMeta === true
+            includeRoomMeta: options?.includeRoomMeta === true,
+            digestOnly: options?.digestOnly === true
         }
     );
 }
@@ -2608,6 +2696,9 @@ export async function readCompiledOutlines(
         skipFreshCompile?: boolean;
         skipSeedHash?: boolean;
         checkComposites?: boolean;
+        skipReadIfNotCompileReady?: boolean;
+        onlySeedHash?: boolean;
+        onlyComposites?: boolean;
     }
 ): Promise<{
     editing: Array<{ path: string; advance: number }> | null;
@@ -2624,7 +2715,10 @@ export async function readCompiledOutlines(
             cacheKey,
             skipFreshCompile,
             skipSeedHash,
-            compositeNames
+            compositeNames,
+            skipReadIfNotCompileReady,
+            onlySeedHash,
+            onlyComposites
         }) => {
             const w = window as any;
             const hb = w.glyphCanvas?.textRunEditor?.hb;
@@ -2687,8 +2781,20 @@ export async function readCompiledOutlines(
                     (!fm.currentFont.needsRecompile ||
                         (!!fm.editingFont && !autoCompileStatus?.isCompiling));
                 composites = { mismatches, compileReady };
+                if (
+                    onlyComposites ||
+                    (skipReadIfNotCompileReady && !compileReady)
+                ) {
+                    return {
+                        editing: null,
+                        fresh: null,
+                        freshHash: null,
+                        seedHash: null,
+                        composites
+                    };
+                }
             }
-            if (!hb || !editingBytes) {
+            if (!onlySeedHash && (!hb || !editingBytes)) {
                 return {
                     editing: null,
                     fresh: null,
@@ -2787,9 +2893,20 @@ export async function readCompiledOutlines(
                 return glyphs;
             };
             try {
+                if (onlySeedHash) {
+                    const documents =
+                        w.fontManager?.buildWorkerSeedDocumentSet?.() ?? null;
+                    const seedHash = await hashDocumentSet(documents);
+                    return {
+                        editing: null,
+                        fresh: null,
+                        freshHash: null,
+                        seedHash
+                    };
+                }
                 if (skipFreshCompile && skipSeedHash) {
                     return {
-                        editing: shape(new Uint8Array(editingBytes)),
+                        editing: shape(new Uint8Array(editingBytes!)),
                         fresh: null,
                         freshHash: null,
                         seedHash: null,
@@ -2800,7 +2917,7 @@ export async function readCompiledOutlines(
                 const seedHash = await hashDocumentSet(documents);
                 if (skipFreshCompile) {
                     return {
-                        editing: shape(new Uint8Array(editingBytes)),
+                        editing: shape(new Uint8Array(editingBytes!)),
                         fresh: null,
                         freshHash: null,
                         seedHash,
@@ -2817,7 +2934,7 @@ export async function readCompiledOutlines(
                 const freshHash = await hashBytes(freshBytes);
                 w[cacheKey] = { bytes: freshBytes, hash: freshHash };
                 return {
-                    editing: shape(new Uint8Array(editingBytes)),
+                    editing: shape(new Uint8Array(editingBytes!)),
                     fresh: shape(freshBytes),
                     freshHash,
                     seedHash,
@@ -2842,6 +2959,10 @@ export async function readCompiledOutlines(
             cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY,
             skipFreshCompile: options?.skipFreshCompile === true,
             skipSeedHash: options?.skipSeedHash === true,
+            skipReadIfNotCompileReady:
+                options?.skipReadIfNotCompileReady === true,
+            onlySeedHash: options?.onlySeedHash === true,
+            onlyComposites: options?.onlyComposites === true,
             compositeNames:
                 options?.checkComposites === true
                     ? FUZZ_COMPOSITES.concat(['adieresis.ss01'])
@@ -2851,58 +2972,14 @@ export async function readCompiledOutlines(
 }
 
 export async function readWorkerSeedHash(page: Page): Promise<string | null> {
-    return page.evaluate(async () => {
-        const w = window as any;
-        const docs: Array<{ documentId: string; bytes: Uint8Array }> | null =
-            w.fontManager?.buildWorkerSeedDocumentSet?.() ?? null;
-        if (!Array.isArray(docs) || docs.length === 0) {
-            return null;
-        }
-        const sorted = [...docs].sort((a, b) =>
-            a.documentId < b.documentId
-                ? -1
-                : a.documentId > b.documentId
-                  ? 1
-                  : 0
-        );
-        const encoder = new TextEncoder();
-        const encodedIds = sorted.map((doc) => encoder.encode(doc.documentId));
-        let totalLen = 0;
-        for (let i = 0; i < sorted.length; i++) {
-            totalLen +=
-                4 + encodedIds[i].byteLength + 4 + sorted[i].bytes.byteLength;
-        }
-        const combined = new Uint8Array(totalLen);
-        const view = new DataView(combined.buffer);
-        let offset = 0;
-        for (let i = 0; i < sorted.length; i++) {
-            const idBytes = encodedIds[i];
-            const docBytes = sorted[i].bytes;
-            view.setUint32(offset, idBytes.byteLength, true);
-            offset += 4;
-            combined.set(idBytes, offset);
-            offset += idBytes.byteLength;
-            view.setUint32(offset, docBytes.byteLength, true);
-            offset += 4;
-            combined.set(docBytes, offset);
-            offset += docBytes.byteLength;
-        }
-        if (crypto?.subtle?.digest) {
-            const digest = await crypto.subtle.digest(
-                'SHA-256',
-                combined as BufferSource
-            );
-            return Array.from(new Uint8Array(digest))
-                .map((b) => b.toString(16).padStart(2, '0'))
-                .join('');
-        }
-        let hash = 2166136261;
-        for (let i = 0; i < combined.length; i++) {
-            hash ^= combined[i];
-            hash = Math.imul(hash, 16777619);
-        }
-        return `fnv32:${combined.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
-    });
+    return (
+        (
+            await readCompiledOutlines(page, {
+                skipFreshCompile: true,
+                onlySeedHash: true
+            })
+        ).seedHash ?? null
+    );
 }
 
 /**
@@ -2915,63 +2992,13 @@ export async function readCompositesAndCompileReady(page: Page): Promise<{
     mismatches: string[];
     compileReady: boolean;
 }> {
-    return page.evaluate(
-        (names) => {
-            const w = window as any;
-            const font = w.currentFontModel;
-            const mismatches: string[] = [];
-            for (const name of names) {
-                for (const drawing of font?.findGlyph?.(name)?.drawings ?? []) {
-                    if (!drawing.isAutomaticAlignedDrawing?.()) {
-                        continue;
-                    }
-                    drawing.invalidateLayoutCache?.();
-                    const layout = drawing.getAutomaticCompositionLayout?.();
-                    if (!layout) {
-                        continue;
-                    }
-                    drawing.components.forEach(
-                        (component: any, index: number) => {
-                            const placement = layout.placements?.[index];
-                            if (!placement) {
-                                return;
-                            }
-                            const [x, y] = component.transform?.translation ?? [
-                                0, 0
-                            ];
-                            if (
-                                Math.abs(x - placement.translationX) > 0.5 ||
-                                Math.abs(y - placement.translationY) > 0.5
-                            ) {
-                                mismatches.push(
-                                    `${name}/${drawing.id} component ${index} at (${x}, ${y}), recomposes to (${placement.translationX}, ${placement.translationY})`
-                                );
-                            }
-                        }
-                    );
-                    const width =
-                        drawing.getAutomaticCompositionDerivedWidth?.(layout);
-                    if (
-                        typeof width === 'number' &&
-                        Math.abs(drawing.width - width) > 0.5
-                    ) {
-                        mismatches.push(
-                            `${name}/${drawing.id} width ${drawing.width}, recomposes to ${width}`
-                        );
-                    }
-                }
-            }
-            const fm = w.fontManager;
-            const autoCompileStatus =
-                w.autoCompileManager?.getStatus?.() || null;
-            const compileReady =
-                !!fm?.currentFont &&
-                (!fm.currentFont.needsRecompile ||
-                    (!!fm.editingFont && !autoCompileStatus?.isCompiling));
-            return { mismatches, compileReady };
-        },
-        FUZZ_COMPOSITES.concat(['adieresis.ss01'])
-    );
+    const result = await readCompiledOutlines(page, {
+        skipFreshCompile: true,
+        skipSeedHash: true,
+        checkComposites: true,
+        onlyComposites: true
+    });
+    return result.composites ?? { mismatches: [], compileReady: false };
 }
 
 export async function readCompositionMismatches(page: Page): Promise<string[]> {

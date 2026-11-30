@@ -96,12 +96,18 @@ export class LiveDragEditFunnel {
     }
 
     async drainAndClearQueued(): Promise<void> {
-        await this.prepareChain.catch(() => undefined);
-        if (this.queuedRequest && !this.queuedRequest.finishOnDrain) {
-            this.queuedRequest = null;
-        }
-
-        while (this.runningRequest || this.queuedRequest) {
+        while (
+            this.asyncPrepareCount > 0 ||
+            this.runningRequest ||
+            this.queuedRequest
+        ) {
+            if (this.asyncPrepareCount > 0) {
+                await this.prepareChain.catch(() => undefined);
+                continue;
+            }
+            if (this.queuedRequest && !this.queuedRequest.finishOnDrain) {
+                this.queuedRequest = null;
+            }
             if (!this.runningRequest && this.queuedRequest) {
                 this.startNextRequest();
             }

@@ -799,23 +799,27 @@ test.describe('cloud collaboration fuzz', () => {
                     const states = await Promise.all(
                         windows.map((window) =>
                             withinTime(
-                                readFuzzConvergeState(window.page, {
-                                    includeRoomMeta: window === reference
-                                }),
+                                window === reference
+                                    ? readFuzzConvergeState(window.page, {
+                                          includeRoomMeta: true
+                                      })
+                                    : readFuzzConvergeState(window.page, {
+                                          digestOnly: true
+                                      }),
                                 60000,
                                 `${window.name}: reading its font`
                             )
                         )
                     );
-                    const snapshot = states[0].snapshot;
-                    const expected = flatten(snapshot);
+                    const snapshot = states[0].snapshot!;
+                    const referenceHash = states[0].snapshotHash;
                     const differences: string[] = [];
+                    const mismatchedPeerIndices: number[] = [];
                     for (let index = 1; index < windows.length; index++) {
-                        const window = windows[index];
-                        const actual = flatten(states[index].snapshot);
-                        for (const key of changedKeys(expected, actual)) {
+                        if (states[index].snapshotHash !== referenceHash) {
+                            mismatchedPeerIndices.push(index);
                             differences.push(
-                                `${window.name} ${key}: ${actual[key]} vs ${reference.name} ${expected[key]}`
+                                `${windows[index].name} state-hash: ${states[index].snapshotHash} vs ${reference.name} ${referenceHash}`
                             );
                         }
                     }
@@ -911,6 +915,44 @@ test.describe('cloud collaboration fuzz', () => {
                         return snapshot;
                     }
                     if (Date.now() > deadline) {
+                        // Expand digest-only peer mismatches into full per-key
+                        // diffs so timeout diagnostics stay 100% detailed.
+                        if (mismatchedPeerIndices.length) {
+                            const expected = flatten(snapshot);
+                            const fullPeers = await Promise.all(
+                                mismatchedPeerIndices.map((index) =>
+                                    withinTime(
+                                        readFuzzConvergeState(
+                                            windows[index].page
+                                        ),
+                                        60000,
+                                        `${windows[index].name}: reading full snapshot for timeout diagnostics`
+                                    )
+                                )
+                            );
+                            const detailedDifferences = differences.filter(
+                                (line) => !line.includes(' state-hash: ')
+                            );
+                            for (
+                                let i = 0;
+                                i < mismatchedPeerIndices.length;
+                                i++
+                            ) {
+                                const peerWindow =
+                                    windows[mismatchedPeerIndices[i]];
+                                const actual = flatten(fullPeers[i].snapshot);
+                                for (const key of changedKeys(
+                                    expected,
+                                    actual
+                                )) {
+                                    detailedDifferences.push(
+                                        `${peerWindow.name} ${key}: ${actual[key]} vs ${reference.name} ${expected[key]}`
+                                    );
+                                }
+                            }
+                            differences.length = 0;
+                            differences.push(...detailedDifferences);
+                        }
                         const logs: string[] = [];
                         const differing = [
                             ...new Set(
@@ -1026,8 +1068,9 @@ test.describe('cloud collaboration fuzz', () => {
                             `${label}: windows did not converge\n${differences.join('\n')}\n${logs.join('\n')}`
                         );
                     }
-                    const pollDelay =
-                        attempt === 0 ? 100 : attempt === 1 ? 200 : 500;
+                    const pollDelay = [50, 100, 150, 250, 500][
+                        Math.min(attempt, 4)
+                    ];
                     attempt++;
                     await mainPage.waitForTimeout(pollDelay);
                 }
@@ -1221,7 +1264,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 compiled = await withinTime(
                                     readCompiledOutlines(window.page, {
                                         skipFreshCompile: true,
-                                        checkComposites: true
+                                        checkComposites: true,
+                                        skipReadIfNotCompileReady: true
                                     }),
                                     180000,
                                     `${window.name}: reading its editing font & seed hash`
@@ -1524,6 +1568,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ) {
                             return;
                         }
+                        const prevSeedHash = entry.compiled.seedHash ?? null;
                         await expect
                             .poll(
                                 async () => {
@@ -1567,15 +1612,17 @@ test.describe('cloud collaboration fuzz', () => {
                                     `${error instanceof Error ? error.message : String(error)}\n${why}\n${entry.compiled.error ?? ''}\nediting ${entry.run}\nref     ${referenceRun}`
                                 );
                             });
-                        // Now that editing outlines match M, compute the peer's
-                        // exact worker-seed hash once (without re-shaping
-                        // editingBytes) so the seed-hash check below verifies
-                        // parity (or falls back to full compile).
-                        const seedHash = await withinTime(
-                            readWorkerSeedHash(entry.window.page),
-                            60000,
-                            `${entry.window.name}: reading its worker seed hash`
-                        );
+                        // Reuse the seedHash already computed on the converged
+                        // model (saving a Playwright IPC + buildWorkerSeedDocumentSet
+                        // + SHA-256), or compute it once if the initial read
+                        // skipped it because compileReady was false.
+                        const seedHash =
+                            prevSeedHash ??
+                            (await withinTime(
+                                readWorkerSeedHash(entry.window.page),
+                                60000,
+                                `${entry.window.name}: reading its worker seed hash`
+                            ));
                         entry.compiled = { ...entry.compiled, seedHash };
                     })
                 );

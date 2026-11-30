@@ -30,7 +30,8 @@ export const cloudPluginMeasureMethods = {
         }
 
         await this.prepareToSeed();
-        const seed = await captureCloudSaveSeedState();
+        const preEncoded = this._consumePreparedSeed?.() ?? null;
+        const seed = await captureCloudSaveSeedState(undefined, preEncoded);
         const ioOptions: CloudShardIoOptions = {
             concurrency,
             transport: options?.transport

@@ -6,6 +6,7 @@
 //! 1–4 dirty glyphs' `glyf`, `loca`, `gvar`, and `hmtx` records from a tiny mini-TTF
 //! into the cached full-subset TTF while copying all other tables verbatim.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use read_fonts::{tables::variations::DeltaSetIndex, types::Tag, FontRef, TableProvider};
@@ -315,16 +316,16 @@ fn parse_loca_offsets(font: &FontRef<'_>, num_glyphs: usize) -> Option<Vec<usize
     Some(offsets)
 }
 
-fn remap_composite_glyf_record(
-    record: &[u8],
+fn remap_composite_glyf_record<'a>(
+    record: &'a [u8],
     mini_to_base_gid: &HashMap<u16, u16>,
-) -> Option<Vec<u8>> {
+) -> Option<Cow<'a, [u8]>> {
     if record.len() < 10 {
-        return Some(record.to_vec());
+        return Some(Cow::Borrowed(record));
     }
     let num_contours = read_i16_be(record, 0)?;
     if num_contours >= 0 {
-        return Some(record.to_vec());
+        return Some(Cow::Borrowed(record));
     }
     // Composite glyph: walk component records starting at offset 10.
     let mut out = record.to_vec();
@@ -354,7 +355,7 @@ fn remap_composite_glyf_record(
             break;
         }
     }
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 fn splice_glyf_and_loca(
@@ -779,13 +780,19 @@ pub fn splice_gpos_into_ttf(
     base_glyph_order: &[SmolStr],
     gpos_ttf: &[u8],
 ) -> Option<Vec<u8>> {
-    let gpos_glyph_order = extract_ttf_glyph_order(gpos_ttf)?;
-    if gpos_glyph_order.as_slice() != base_glyph_order {
-        return None;
-    }
-
     let base_font = FontRef::new(base_ttf).ok()?;
     let gpos_font = FontRef::new(gpos_ttf).ok()?;
+    let gpos_num_glyphs = gpos_font.maxp().ok()?.num_glyphs() as usize;
+    if gpos_num_glyphs != base_glyph_order.len() {
+        return None;
+    }
+    let gpos_post = gpos_font.post().ok()?;
+    for (gid, expected_name) in base_glyph_order.iter().enumerate() {
+        let name = gpos_post.glyph_name(read_fonts::types::GlyphId16::new(gid as u16))?;
+        if name != expected_name.as_str() {
+            return None;
+        }
+    }
 
     let mut builder = FontBuilder::new();
     let gpos_has_gdef = gpos_font.table_data(TAG_GDEF).is_some();

@@ -710,6 +710,7 @@ export class FontCompilation {
         if (!this.hasSeededWorkerDocuments()) {
             return Promise.resolve();
         }
+        const startEpoch = this.documentTrackingEpoch;
         const previous = this.pendingWorkerDocumentSync;
         const documentId =
             typeof message.documentId === 'string'
@@ -717,12 +718,21 @@ export class FontCompilation {
                 : undefined;
         const work = (async () => {
             await previous.catch(() => undefined);
-            if (!this.hasSeededWorkerDocuments()) {
+            if (
+                this.documentTrackingEpoch !== startEpoch ||
+                !this.hasSeededWorkerDocuments()
+            ) {
                 return;
             }
             await this.ensureWorkerHoldsDocument(documentId, undefined, {
                 skipSyncTracking: true
             });
+            if (
+                this.documentTrackingEpoch !== startEpoch ||
+                !this.hasSeededWorkerDocuments()
+            ) {
+                return;
+            }
             let result;
             try {
                 result = await this.sendMessage(
@@ -1097,6 +1107,7 @@ export class FontCompilation {
         if (this.workerDocumentReplaceFlush) {
             return;
         }
+        const flushEpoch = this.documentTrackingEpoch;
         const flush = (async () => {
             await Promise.resolve();
             try {
@@ -1105,7 +1116,13 @@ export class FontCompilation {
                 // so it still goes: waiting on a failed sync would hold every
                 // later replace back, and rerunning on it would never end.
                 await this.awaitWorkerDocumentSync().catch(() => undefined);
+                if (this.documentTrackingEpoch !== flushEpoch) {
+                    return;
+                }
                 while (this.pendingWorkerDocumentReplaces.size > 0) {
+                    if (this.documentTrackingEpoch !== flushEpoch) {
+                        return;
+                    }
                     // Take the batch before reading it: an entry left queued
                     // after a failure would make the `finally` below rerun
                     // this flush on it forever.
@@ -1154,6 +1171,9 @@ export class FontCompilation {
                             bytes: current?.length ? current : bytes
                         });
                     }
+                    if (this.documentTrackingEpoch !== flushEpoch) {
+                        return;
+                    }
                     if (documents.length) {
                         await this.replaceWorkerDocuments(documents);
                     }
@@ -1170,12 +1190,14 @@ export class FontCompilation {
         })();
         this.workerDocumentReplaceFlush = flush;
         void flush.catch((error) => {
-            // The worker kept its old documents: compiles stop on them
-            // (awaitWorkerDocumentReadyForCompile rethrows this failure, and
-            // readiness stays off). Nothing reseeds behind the failure.
-            this.setWorkerCacheDocumentReady(false);
-            if (isTerminalWorkerDocumentError(error)) {
-                markTerminalWorkerDocumentError(error, 'font-core');
+            if (this.documentTrackingEpoch === flushEpoch) {
+                // The worker kept its old documents: compiles stop on them
+                // (awaitWorkerDocumentReadyForCompile rethrows this failure, and
+                // readiness stays off). Nothing reseeds behind the failure.
+                this.setWorkerCacheDocumentReady(false);
+                if (isTerminalWorkerDocumentError(error)) {
+                    markTerminalWorkerDocumentError(error, 'font-core');
+                }
             }
             console.error(
                 'Failed to replace worker Yjs documents after catch-up',

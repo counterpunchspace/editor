@@ -749,6 +749,14 @@ export class CloudAdapter implements FileSystemAdapter {
         }
     }
 
+    get accessRevoked(): boolean {
+        return this._accessRevoked;
+    }
+
+    get reconnectForbidden(): boolean {
+        return this._reconnectForbidden;
+    }
+
     getAccessSnapshot(): CloudAdapterAccessSnapshot {
         return {
             documentId: this._documentId,
@@ -1828,6 +1836,14 @@ export class CloudAdapter implements FileSystemAdapter {
             // reconnects do not re-send them.
         }
         const durableTransactionIds = new Set(clientTransactionIds);
+        for (const id of durableTransactionIds) {
+            this._seqByTransactionId.delete(id);
+        }
+        this._inFlightPackets = this._inFlightPackets.filter(
+            (packet) =>
+                !packet.clientTransactionId ||
+                !durableTransactionIds.has(packet.clientTransactionId)
+        );
         this._pendingOutboundPackets = this._pendingOutboundPackets.filter(
             (packet) =>
                 !packet.clientTransactionId ||
@@ -3539,7 +3555,9 @@ export class CloudAdapter implements FileSystemAdapter {
             this._canSkipBootstrapOnReconnect = true;
             this._reconnectAttempt = 0;
             this._setStatus('connected');
-            void this._refreshCompactStatus();
+            if (this._documentId === FONT_CORE_DOCUMENT_ID) {
+                void this._refreshCompactStatus();
+            }
         }
     }
 

@@ -252,7 +252,12 @@ export class CloudDurableWal {
                 }
                 let changed = false;
                 for (const key of keys) {
-                    if (typeof key === 'string' && this._records.delete(key)) {
+                    if (typeof key !== 'string') {
+                        continue;
+                    }
+                    const deletedRecord = this._records.delete(key);
+                    const deletedPending = this._pendingDeletes.delete(key);
+                    if (deletedRecord || deletedPending) {
                         this._unpersisted.delete(key);
                         this._heldStaged.delete(key);
                         this._rememberAcknowledged(key);
@@ -261,6 +266,13 @@ export class CloudDurableWal {
                 }
                 if (changed) {
                     this._pendingTxIds = null;
+                    if (
+                        this._unpersisted.size === 0 &&
+                        this._pendingDeletes.size === 0 &&
+                        this._health === 'unavailable'
+                    ) {
+                        this._markPersisted();
+                    }
                     this._emitChange();
                 }
             };

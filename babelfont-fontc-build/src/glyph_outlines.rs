@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use wasm_bindgen::prelude::*;
 
 use crate::interpolation::{
-    interpolate_glyph_layer, interpolate_vertical_metrics, parse_userspace_location,
+    get_or_interpolate_cached_layer, interpolate_vertical_metrics, parse_userspace_location,
     serialize_layer_with_components_cached,
 };
 
@@ -362,23 +362,6 @@ fn invalidate_layer_cache_if_key_changed(current_key: &str) {
     }
 }
 
-fn get_or_interpolate_cached_layer(
-    font: &babelfont::Font,
-    glyph_name: &str,
-    design_location: &fontdrasil::coords::Location<fontdrasil::coords::DesignSpace>,
-    extrapolate: bool,
-    layer_cache: &RefCell<HashMap<String, babelfont::Layer>>,
-) -> Result<babelfont::Layer, String> {
-    if let Some(cached) = layer_cache.borrow().get(glyph_name) {
-        return Ok(cached.clone());
-    }
-    let interpolated = interpolate_glyph_layer(font, glyph_name, design_location, extrapolate)?;
-    layer_cache
-        .borrow_mut()
-        .insert(glyph_name.to_string(), interpolated.clone());
-    Ok(interpolated)
-}
-
 struct LayerCacheGuard<'a> {
     cache_key: &'a str,
     layers: RefCell<HashMap<String, Layer>>,
@@ -406,7 +389,7 @@ fn interpolate_glyph_json_cached_for_domain_inner(
         layers: ensure_layer_cache_for_key(&cache_key),
     };
 
-    let layer = get_or_interpolate_cached_layer(
+    let (layer, _) = get_or_interpolate_cached_layer(
         font,
         glyph_name,
         &design_location,
@@ -568,14 +551,14 @@ where
         };
 
         // Check cache first, then interpolate
-        let layer = match get_or_interpolate_cached_layer(
+        let (layer, _) = match get_or_interpolate_cached_layer(
             font,
             glyph_name,
             &design_location,
             false,
             layer_cache,
         ) {
-            Ok(layer) => layer,
+            Ok(pair) => pair,
             Err(e) => {
                 web_sys::console::warn_1(&JsValue::from_str(&format!(
                     "Interpolation failed for '{}': {}",
@@ -690,11 +673,12 @@ where
 
     drop(layer_cache_guard);
 
-    // Combine cached results with new results in original order
-    let mut final_results = Vec::with_capacity(glyph_names.len());
+    // Combine cached results with new results in original order (borrowing from
+    // `response_by_name` avoids deep-cloning every `JsonValue` before serialization).
+    let mut final_results: Vec<&JsonValue> = Vec::with_capacity(glyph_names.len());
     for glyph_name in glyph_names {
         if let Some(result) = response_by_name.get(glyph_name) {
-            final_results.push(result.clone());
+            final_results.push(result);
         }
     }
 
@@ -735,34 +719,29 @@ fn flatten_layer_components_cached(
                 if !visited.insert(ref_key.clone()) {
                     continue;
                 }
-                let ref_layer = {
-                    let cache = layer_cache.borrow();
-                    if let Some(cached) = cache.get(&ref_key) {
-                        comp_hits += 1;
-                        cached.clone()
-                    } else {
-                        drop(cache);
+                let ref_layer = match get_or_interpolate_cached_layer(
+                    font,
+                    &ref_key,
+                    location,
+                    false,
+                    layer_cache,
+                ) {
+                    Ok((layer, was_hit)) => {
+                        if was_hit {
+                            comp_hits += 1;
+                        } else {
+                            comp_misses += 1;
+                        }
+                        layer
+                    }
+                    Err(e) => {
                         comp_misses += 1;
-                        let interpolated = match interpolate_glyph_layer(
-                            font,
-                            &component.reference,
-                            location,
-                            false,
-                        ) {
-                            Ok(layer) => layer,
-                            Err(e) => {
-                                visited.remove(&ref_key);
-                                web_sys::console::warn_1(&JsValue::from_str(&format!(
-                                    "Failed to interpolate component '{}': {}",
-                                    component.reference, e
-                                )));
-                                continue;
-                            }
-                        };
-                        layer_cache
-                            .borrow_mut()
-                            .insert(ref_key.clone(), interpolated.clone());
-                        interpolated
+                        visited.remove(&ref_key);
+                        web_sys::console::warn_1(&JsValue::from_str(&format!(
+                            "Failed to interpolate component '{}': {}",
+                            component.reference, e
+                        )));
+                        continue;
                     }
                 };
 
@@ -780,11 +759,12 @@ fn flatten_layer_components_cached(
                 comp_hits += sub_hits;
                 comp_misses += sub_misses;
 
-                // Apply component transformation to each shape
+                // Apply component transformation to each shape in place (avoids
+                // reallocating `Vec<Node>` and cloning every `node.id` / `format_specific`).
+                let comp_affine = component.transform.as_affine();
                 for ref_shape in ref_shapes {
                     if let Shape::Path(mut path) = ref_shape {
-                        // Apply transformation to path nodes
-                        path.nodes = transform_nodes(&path.nodes, &component.transform.as_affine());
+                        transform_nodes_in_place(&mut path.nodes, &comp_affine);
                         flattened_shapes.push(Shape::Path(path));
                     }
                 }
@@ -795,23 +775,13 @@ fn flatten_layer_components_cached(
     Ok((flattened_shapes, comp_hits, comp_misses))
 }
 
-/// Transform path nodes by a transformation matrix
-fn transform_nodes(nodes: &[Node], transform: &Affine) -> Vec<Node> {
-    nodes
-        .iter()
-        .map(|node| {
-            let point = Point::new(node.x, node.y);
-            let transformed = *transform * point;
-            Node {
-                id: node.id.clone(),
-                x: transformed.x,
-                y: transformed.y,
-                nodetype: node.nodetype,
-                smooth: node.smooth,
-                format_specific: node.format_specific.clone(),
-            }
-        })
-        .collect()
+/// Transform path nodes in place by a transformation matrix.
+fn transform_nodes_in_place(nodes: &mut [Node], transform: &Affine) {
+    for node in nodes {
+        let transformed = *transform * Point::new(node.x, node.y);
+        node.x = transformed.x;
+        node.y = transformed.y;
+    }
 }
 
 /// Calculate bounding box for shapes
@@ -1093,23 +1063,10 @@ fn collect_overview_binary_shapes(
                 if !visited.insert(ref_key.clone()) {
                     continue;
                 }
-                let ref_layer = {
-                    let cache = layer_cache.borrow();
-                    if let Some(cached) = cache.get(&ref_key) {
-                        Some(cached.clone())
-                    } else {
-                        drop(cache);
-                        match interpolate_glyph_layer(font, &component.reference, location, false) {
-                            Ok(interpolated) => {
-                                layer_cache
-                                    .borrow_mut()
-                                    .insert(ref_key.clone(), interpolated.clone());
-                                Some(interpolated)
-                            }
-                            Err(_) => None,
-                        }
-                    }
-                };
+                let ref_layer =
+                    get_or_interpolate_cached_layer(font, &ref_key, location, false, layer_cache)
+                        .ok()
+                        .map(|(layer, _)| layer);
                 let Some(ref_layer) = ref_layer else {
                     visited.remove(&ref_key);
                     builder.has_empty_component = true;
@@ -1240,7 +1197,7 @@ where
             if font.glyphs.get(glyph_name).is_none() {
                 continue;
             }
-            let Ok(layer) = get_or_interpolate_cached_layer(
+            let Ok((layer, _)) = get_or_interpolate_cached_layer(
                 font,
                 glyph_name,
                 &design_location,

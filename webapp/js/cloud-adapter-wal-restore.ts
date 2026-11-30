@@ -127,7 +127,7 @@ export function applyUnsentRowsInOrder<T>(
          */
         inspectable?: boolean;
         update: (row: T) => Uint8Array;
-        apply: (row: T) => void;
+        apply: (row: T, update: Uint8Array) => void;
     }
 ): UnsentRowsResult<T> {
     const result: UnsentRowsResult<T> = {
@@ -143,7 +143,7 @@ export function applyUnsentRowsInOrder<T>(
             continue;
         }
         if (options.inspectable === false) {
-            options.apply(row);
+            options.apply(row, update);
             result.applied.push(row);
             continue;
         }
@@ -161,7 +161,7 @@ export function applyUnsentRowsInOrder<T>(
             result.gap = gap;
             return result;
         }
-        options.apply(row);
+        options.apply(row, update);
         result.applied.push(row);
     }
     return result;
