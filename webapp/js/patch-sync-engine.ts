@@ -16467,6 +16467,57 @@ export class PatchSyncEngine {
         }
     }
 
+    private _isBackgroundDrawing(
+        glyphName: string,
+        drawingId: string,
+        item?: HistoryStackItem
+    ): boolean {
+        if (item) {
+            for (const entry of item.entries) {
+                const segs = historyPathSegments(String(entry.path || ''));
+                if (
+                    segs.length === 4 &&
+                    segs[0] === 'glyphs' &&
+                    segs[1] === glyphName &&
+                    segs[2] === 'layers' &&
+                    segs[3] === drawingId &&
+                    isBackgroundDrawingEntry(entry)
+                ) {
+                    return true;
+                }
+            }
+        }
+        const glyphMap = this._glyphMapForName(glyphName);
+        const drawingsMap =
+            glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
+        const drawingMap =
+            drawingsMap instanceof Y.Map ? drawingsMap.get(drawingId) : null;
+        return (
+            drawingMap instanceof Y.Map &&
+            drawingMap.get('is_background') === true
+        );
+    }
+
+    private _isEntryOnBackgroundDrawing(
+        entry: ChangeLogEntry,
+        item: HistoryStackItem
+    ): boolean {
+        if (isBackgroundDrawingEntry(entry)) {
+            return true;
+        }
+        const segs = historyPathSegments(String(entry.path || ''));
+        if (
+            segs.length >= 4 &&
+            segs[0] === 'glyphs' &&
+            segs[2] === 'layers' &&
+            segs[1] &&
+            segs[3]
+        ) {
+            return this._isBackgroundDrawing(segs[1], segs[3], item);
+        }
+        return false;
+    }
+
     private _historyItemOverlapsLaterCollaboratorEdit(
         item: HistoryStackItem
     ): boolean {
@@ -16495,9 +16546,14 @@ export class PatchSyncEngine {
         // A drawing a collaborator added, removed or replaced later was made
         // to match this glyph’s drawings as they were then. Replaying a
         // structural edit of the other drawings would change them but not
-        // it, and the glyph would no longer interpolate.
+        // it, and the glyph would no longer interpolate. Background drawings
+        // never interpolate, so entries on a background drawing (including
+        // contour/shape sub-paths like `layers.<bgId>.shapes.0`) are excluded.
+        const interpolatingEntries = item.entries.filter(
+            (entry) => !this._isEntryOnBackgroundDrawing(entry, item)
+        );
         const structurallyChangedGlyphs = new Set(
-            item.entries
+            interpolatingEntries
                 .filter(historyEntryChangesInterpolationStructure)
                 .map((entry) => historyPathSegments(String(entry.path))[1])
         );
@@ -16519,8 +16575,7 @@ export class PatchSyncEngine {
         // are excluded here (direct edits to the same background drawing or
         // `background_layer_id` are already guarded by `historyPathsOverlap`).
         const drawingSetChangedGlyphs = new Set(
-            item.entries
-                .filter((entry) => !isBackgroundDrawingEntry(entry))
+            interpolatingEntries
                 .map((entry) => drawingSetChangeGlyphName(String(entry.path)))
                 .filter((name): name is string => Boolean(name))
         );

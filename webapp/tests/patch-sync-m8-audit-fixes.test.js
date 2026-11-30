@@ -342,19 +342,45 @@ describe('Mega-Round 8 sync & Y.Doc hardening fixes', () => {
         const engine = new PatchSyncEngine('O2');
         engine.initFromJson(makeFontJson());
 
-        // 1. O2 adds a background drawing to glyph A (does not interpolate).
+        // 1. O2 adds a background drawing + contour in one transaction
+        // (exact shape of `O2 background add p/M1`: drawing add, M1
+        // background_layer_id link, and background shape sub-path).
         const bgDrawing = makeDrawing({
             id: 'bg-1',
             is_background: true,
+            shapes: [],
             master: { type: 'AssociatedWithMaster', master: 'M1' }
         });
+        engine.beginTransaction('Add background contour', null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
         engine.recordAdd(['glyphs', 'A', 'layers', 'bg-1'], bgDrawing);
+        engine.recordChange(
+            ['glyphs', 'A', 'layers', 'L1'],
+            'background_layer_id',
+            undefined,
+            'bg-1'
+        );
+        engine.recordAdd(['glyphs', 'A', 'layers', 'bg-1', 'shapes', 0], {
+            id: 'bg-s1',
+            closed: true,
+            nodes: [
+                { id: 'bg-n1', x: 30, y: -120, nodetype: 'Line' },
+                { id: 'bg-n2', x: 260, y: -120, nodetype: 'Line' },
+                { id: 'bg-n3', x: 260, y: 80, nodetype: 'Line' }
+            ]
+        });
+        engine.endTransaction();
 
-        // 2. A collaborator later adds an interpolating free drawing on glyph A.
-        engine._noteCollaboratorTouches(['glyphs.A:layers.free-collab:']);
+        // 2. Collaborators later remove/add interpolating free drawings on glyph A.
+        engine._noteCollaboratorTouches([
+            'glyphs.A:layers.free-removed:',
+            'glyphs.A:layers.free-added:'
+        ]);
 
-        // Undoing O2's untouched background drawing must succeed.
-        const undoBg = engine.undo('A', 'bg-1');
+        // Undoing O2's untouched background drawing transaction must succeed.
+        const undoBg = engine.undo('A', 'L1');
         expect(undoBg).not.toBeNull();
         expect(
             engine.getYValue(['glyphs', 'A']).get('layers').get('bg-1')
