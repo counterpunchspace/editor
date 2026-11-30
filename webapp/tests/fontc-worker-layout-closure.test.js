@@ -27,6 +27,35 @@ describe('fontc-worker layout closure retry predicates', () => {
         expect(
             isMissingPrimedLayoutClosureError('No primed layout closure')
         ).toBe(true);
+        expect(
+            isMissingPrimedLayoutClosureError(
+                new Error(
+                    'No primed preview layout closure. Call prime_preview_layout_closure_cache() first.'
+                )
+            )
+        ).toBe(true);
+        expect(
+            isMissingPrimedLayoutClosureError(
+                new Error(
+                    'No primed debug layout closure. Call prime_debug_layout_closure_cache() first.'
+                )
+            )
+        ).toBe(true);
+        expect(
+            isMissingPrimedLayoutClosureError(
+                'Primed layout closure key not found in cache.'
+            )
+        ).toBe(true);
+        expect(
+            isMissingPrimedLayoutClosureError(
+                'Primed preview layout closure key not found in cache.'
+            )
+        ).toBe(true);
+        expect(
+            isMissingPrimedLayoutClosureError(
+                'Primed debug layout closure key not found in cache.'
+            )
+        ).toBe(true);
     });
 
     test('does not classify unrelated compile errors as stale closure metadata', () => {

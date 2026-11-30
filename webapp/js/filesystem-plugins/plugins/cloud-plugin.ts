@@ -269,7 +269,9 @@ export class CloudPlugin extends FilesystemPlugin {
     } | null = null;
     private _activeAssetId: string | null = null;
     private _openRetryCancel: (() => void) | null = null;
+    private _openRetryAssetId: string | null = null;
     private _openRetryInFlight = false;
+    private _openRetryInFlightAssetIds = new Set<string>();
     private _relayedAssetId: string | null = null;
     private _relayedConnectionStatus: CloudConnectionStatus = 'disconnected';
     private _relayedConnectionDetail: string | undefined;

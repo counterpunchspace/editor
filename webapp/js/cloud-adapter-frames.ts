@@ -229,9 +229,7 @@ export function decodeLiveUpdatePayload(payload: Uint8Array): {
             `live update clientId claims ${clientIdLen} bytes, ${payload.byteLength - 8} arrived`
         );
     }
-    const clientId = new TextDecoder().decode(
-        payload.subarray(8, updateLenOff)
-    );
+    const clientId = utf8Decode(payload.subarray(8, updateLenOff));
     const updateLen = view.getUint32(updateLenOff, false);
     const updateStart = updateLenOff + 4;
     if (updateStart + updateLen + 4 > payload.byteLength) {
@@ -251,12 +249,23 @@ export function decodeLiveUpdatePayload(payload: Uint8Array): {
         extraLenOff + 4,
         extraLenOff + 4 + extraLen
     );
-    const extra = extraLen
-        ? (JSON.parse(new TextDecoder().decode(extraBytes)) as Record<
-              string,
-              unknown
-          >)
-        : {};
+    let extra: Record<string, unknown> = {};
+    if (extraLen) {
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(utf8Decode(extraBytes));
+        } catch (error) {
+            throw new CollabFrameError(
+                `live update metadata is not JSON (${error instanceof Error ? error.message : String(error)})`
+            );
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new CollabFrameError(
+                'live update metadata is not a JSON object'
+            );
+        }
+        extra = parsed as Record<string, unknown>;
+    }
     return {
         type: 'update',
         clientId,

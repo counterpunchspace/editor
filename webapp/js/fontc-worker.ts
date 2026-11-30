@@ -563,6 +563,9 @@ function postFontHashResult(payload: {
     });
 }
 
+const MISSING_PRIMED_LAYOUT_CLOSURE_RE =
+    /(?:No primed (?:preview |debug )?layout closure|Primed (?:preview |debug )?layout closure key not found in cache)/;
+
 export function isMissingPrimedLayoutClosureError(error: unknown): boolean {
     const message =
         error instanceof Error
@@ -572,7 +575,7 @@ export function isMissingPrimedLayoutClosureError(error: unknown): boolean {
               : error && typeof error === 'object' && 'message' in error
                 ? String((error as { message?: unknown }).message || '')
                 : '';
-    return message.includes('No primed layout closure');
+    return MISSING_PRIMED_LAYOUT_CLOSURE_RE.test(message);
 }
 
 export function shouldReprimeMissingLayoutClosure(
@@ -769,11 +772,6 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'compile') {
-            const compileSpanId = timelineSpanStart(
-                'font.worker.compile',
-                undefined,
-                withProcess(messageTraceContext, 'worker', messageSpanId)
-            );
             self.postMessage({
                 type: 'debug',
                 message: `[Worker] Entered type=compile handler, initialized=${initialized}`
@@ -787,6 +785,12 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const compileSpanId = timelineSpanStart(
+                'font.worker.compile',
+                undefined,
+                withProcess(messageTraceContext, 'worker', messageSpanId)
+            );
 
             let cleanedJson = '';
             try {
@@ -898,6 +902,15 @@ self.onmessage = async (event) => {
             data.type === 'compileEditingCached' ||
             data.type === 'previewOverlayAndCompile'
         ) {
+            if (!initialized) {
+                self.postMessage({
+                    type: 'error',
+                    id: data.id,
+                    error: 'Worker not initialized'
+                });
+                return;
+            }
+
             const isFusedPreview = data.type === 'previewOverlayAndCompile';
             const compilePayload = isFusedPreview
                 ? {
@@ -911,15 +924,6 @@ self.onmessage = async (event) => {
                 undefined,
                 withProcess(messageTraceContext, 'worker', messageSpanId)
             );
-
-            if (!initialized) {
-                self.postMessage({
-                    type: 'error',
-                    id: data.id,
-                    error: 'Worker not initialized'
-                });
-                return;
-            }
 
             try {
                 const kerningOverlay = Array.isArray(data.kerningOverlay)
@@ -1204,10 +1208,6 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'compileDebugCached') {
-            const compileDebugSpanId = timelineSpanStart(
-                'font.worker.compileDebugCached'
-            );
-
             if (!initialized) {
                 self.postMessage({
                     type: 'error',
@@ -1216,6 +1216,10 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const compileDebugSpanId = timelineSpanStart(
+                'font.worker.compileDebugCached'
+            );
 
             try {
                 const startTime = performance.now();
@@ -1307,10 +1311,6 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'compileCached') {
-            const compileCachedSpanId = timelineSpanStart(
-                'font.worker.compileCached'
-            );
-
             if (!initialized) {
                 self.postMessage({
                     type: 'error',
@@ -1319,6 +1319,10 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const compileCachedSpanId = timelineSpanStart(
+                'font.worker.compileCached'
+            );
 
             try {
                 const startTime = performance.now();
@@ -1352,10 +1356,6 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'compileBinaryFont') {
-            const compileBinarySpanId = timelineSpanStart(
-                'font.worker.compileBinaryFont'
-            );
-
             if (!initialized) {
                 self.postMessage({
                     type: 'error',
@@ -1364,6 +1364,10 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const compileBinarySpanId = timelineSpanStart(
+                'font.worker.compileBinaryFont'
+            );
 
             try {
                 const startTime = performance.now();
@@ -1405,10 +1409,6 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'getDebugCachedFont') {
-            const getDebugFontSpanId = timelineSpanStart(
-                'font.worker.getDebugCachedFont'
-            );
-
             if (!initialized) {
                 self.postMessage({
                     type: 'error',
@@ -1417,6 +1417,10 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const getDebugFontSpanId = timelineSpanStart(
+                'font.worker.getDebugCachedFont'
+            );
 
             try {
                 const fontHash = String(data.fontHash || '').trim();
@@ -1451,10 +1455,6 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'inspectDebugCachedFont') {
-            const inspectDebugFontSpanId = timelineSpanStart(
-                'font.worker.inspectDebugCachedFont'
-            );
-
             if (!initialized) {
                 self.postMessage({
                     type: 'error',
@@ -1463,6 +1463,10 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const inspectDebugFontSpanId = timelineSpanStart(
+                'font.worker.inspectDebugCachedFont'
+            );
 
             try {
                 const fontHash = String(data.fontHash || '').trim();
@@ -1501,10 +1505,6 @@ self.onmessage = async (event) => {
         }
 
         if (data.type === 'listDebugCachedFontChildren') {
-            const listDebugFontChildrenSpanId = timelineSpanStart(
-                'font.worker.listDebugCachedFontChildren'
-            );
-
             if (!initialized) {
                 self.postMessage({
                     type: 'error',
@@ -1513,6 +1513,10 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const listDebugFontChildrenSpanId = timelineSpanStart(
+                'font.worker.listDebugCachedFontChildren'
+            );
 
             try {
                 const fontHash = String(data.fontHash || '').trim();
@@ -1553,7 +1557,6 @@ self.onmessage = async (event) => {
         // Bootstrap/rebaseline compatibility path. Steady-state editor commits
         // must use applyYjsUpdate rather than sending a full JSON document.
         if (data.type === 'storeFontJson') {
-            const storeSpanId = timelineSpanStart('font.worker.storeFontJson');
             const { id, babelfontJson } = data;
 
             if (!babelfontJson) {
@@ -1564,6 +1567,8 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const storeSpanId = timelineSpanStart('font.worker.storeFontJson');
 
             try {
                 timelineMark('font.worker.storeFontJson.started');
@@ -2163,7 +2168,6 @@ self.onmessage = async (event) => {
 
         // Handle open font file request
         if (data.type === 'openFont') {
-            const openFontSpanId = timelineSpanStart('font.worker.openFont');
             const { id, filename, contents, packageEntries, projectEntries } =
                 data;
             const entryMap = packageEntries || projectEntries;
@@ -2177,6 +2181,8 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const openFontSpanId = timelineSpanStart('font.worker.openFont');
 
             try {
                 timelineMark('font.worker.openFont.started');
@@ -2238,9 +2244,6 @@ self.onmessage = async (event) => {
 
         // Handle local sparse open (zero monolithic JSON crossing)
         if (data.type === 'openFontSparse') {
-            const openFontSpanId = timelineSpanStart(
-                'font.worker.openFontSparse'
-            );
             const { id, filename, contents, packageEntries, projectEntries } =
                 data;
             const entryMap = packageEntries || projectEntries;
@@ -2253,6 +2256,10 @@ self.onmessage = async (event) => {
                 });
                 return;
             }
+
+            const openFontSpanId = timelineSpanStart(
+                'font.worker.openFontSparse'
+            );
 
             try {
                 timelineMark('font.worker.openFontSparse.started');
@@ -2312,9 +2319,6 @@ self.onmessage = async (event) => {
                 glyphNames: string[];
             };
             try {
-                if (!initialized) {
-                    await initializeWasm();
-                }
                 const glyphsJson = get_glyphs_json_batch(
                     JSON.stringify(Array.isArray(glyphNames) ? glyphNames : [])
                 );
@@ -2407,18 +2411,16 @@ self.onmessage = async (event) => {
                     glyphNamesJson,
                     locationJson
                 );
-                // Copy into a tight standalone ArrayBuffer if the Uint8Array is a view into WASM memory
-                const owned = new Uint8Array(bytes.byteLength);
-                owned.set(bytes);
+                const buffer = toTransferableBuffer(bytes);
                 self.postMessage(
                     {
                         id,
                         type: 'getGlyphOutlinesBinary',
-                        buffer: owned.buffer,
+                        buffer,
                         byteOffset: 0,
-                        byteLength: owned.byteLength
+                        byteLength: buffer.byteLength
                     },
-                    { transfer: [owned.buffer] }
+                    { transfer: [buffer] }
                 );
             } catch (e: unknown) {
                 const error = normalizeWorkerError(e).message;
@@ -2446,10 +2448,6 @@ self.onmessage = async (event) => {
             const { id, layerTargets: drawingTargets } = data;
 
             try {
-                if (!initialized) {
-                    await initializeWasm();
-                }
-
                 const sanitizedDrawingTargets =
                     sanitizeDumpLayerTargets(drawingTargets);
 
@@ -2528,10 +2526,6 @@ self.onmessage = async (event) => {
             const { id } = data;
 
             try {
-                if (!initialized) {
-                    await initializeWasm();
-                }
-
                 self.postMessage({
                     id,
                     type: 'dumpWorkerCacheState',
@@ -2553,9 +2547,6 @@ self.onmessage = async (event) => {
         if (data.type === 'booleanOpPaths') {
             const { id, op, pathsJson } = data;
             try {
-                if (!initialized) {
-                    await initializeWasm();
-                }
                 const pathSets = JSON.parse(pathsJson);
                 if (!Array.isArray(pathSets)) {
                     throw new Error(
@@ -2584,9 +2575,6 @@ self.onmessage = async (event) => {
         if (data.type === 'filteredBooleanFingerprints') {
             const { id, glyphName } = data;
             try {
-                if (!initialized) {
-                    await initializeWasm();
-                }
                 const fingerprints = filtered_boolean_fingerprints(glyphName);
                 self.postMessage({
                     id,
@@ -2614,9 +2602,6 @@ self.onmessage = async (event) => {
                 args: string[];
             };
             try {
-                if (!initialized) {
-                    await initializeWasm();
-                }
                 const sourceOps: Record<
                     string,
                     (...opArgs: string[]) => string

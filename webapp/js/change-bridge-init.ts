@@ -1888,12 +1888,19 @@ export function recomposeStaleComposites(
         residentClosure.set(glyphName, result);
         return result;
     };
-    const pendingKeys = new Set(stillPending.map(cascadeTargetKey));
+    const skippedKeys = new Set(stillPending.map(cascadeTargetKey));
     const rebuilt: CascadeDrawingTarget[] = [];
     for (const glyphName of candidates) {
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
             const target = { glyphName, layerId: String(drawing?.id ?? '') };
+            if (!target.layerId) {
+                continue;
+            }
+            const key = cascadeTargetKey(target);
+            if (skippedKeys.has(key)) {
+                continue;
+            }
             // Each component drawing as composition resolves it: by
             // location, else the glyph's first drawing.
             const componentDrawings = references(drawing).map((reference) => ({
@@ -1902,25 +1909,29 @@ export function recomposeStaleComposites(
                     drawing.getMatchingDrawingOnGlyph?.(reference) ??
                     fontModel.findGlyph?.(reference)?.drawings?.[0]
             }));
+            // Not from a component the model only previews (directly or
+            // transitively): once that settles, its stored change brings this
+            // composite back here.
             if (
-                !target.layerId ||
-                pendingKeys.has(cascadeTargetKey(target)) ||
-                !drawing.isAutomaticAlignedDrawing?.() ||
-                // Only from glyphs whose documents this window holds, at
-                // every level of nesting.
-                !builtFromResident(glyphName) ||
-                // Not from a component the model only previews: once that
-                // settles, its stored change brings this composite back here.
                 componentDrawings.some(
                     ({ reference, drawing: componentDrawing }) =>
                         !componentDrawing ||
-                        pendingKeys.has(
+                        skippedKeys.has(
                             cascadeTargetKey({
                                 glyphName: reference,
                                 layerId: String(componentDrawing.id ?? '')
                             })
                         )
                 )
+            ) {
+                skippedKeys.add(key);
+                continue;
+            }
+            if (
+                !drawing.isAutomaticAlignedDrawing?.() ||
+                // Only from glyphs whose documents this window holds, at
+                // every level of nesting.
+                !builtFromResident(glyphName)
             ) {
                 continue;
             }
@@ -2078,7 +2089,6 @@ export function createRemoteCascadePreviewHost(
                 editType: 'anchor'
             }),
         repaint: notifyGlyphs,
-        revert,
         settle: (targets, sources, stillPending) => {
             if (window.cloudPlugin?.canMutateCurrentAsset?.() === false) {
                 revert(targets);
@@ -2930,15 +2940,6 @@ export async function handleCommittedChangeRefresh(
             changeSource: string,
             editType?: CommittedCompileEditType
         ) => Promise<void>;
-        queueCacheRefresh?: (
-            rootGlyphName?: string,
-            editedGlyphName?: string,
-            options?: {
-                skipDeferredCanvasRepaint?: boolean;
-                workerReplayTargets?: WorkerReplayTarget[];
-                allowSelectedDrawingFallback?: boolean;
-            }
-        ) => Promise<void>;
         awaitWorkerSync?: () => Promise<void>;
         localCompileContext?: LocalCommittedCompileContext;
         localUndoRedoContext?: LocalUndoRedoVisualContext;
@@ -2973,6 +2974,9 @@ export async function handleCommittedChangeRefresh(
             ? (dependencies?.localCompileContext ??
               resolveLocalCommittedCompileContext(entries))
             : null;
+    const awaitWorkerSync =
+        dependencies?.awaitWorkerSync ??
+        (() => fontCompilation.awaitWorkerDocumentReadyForCompile());
     let postCommitUiRefreshed = false;
     const refreshPostCommitUi = async () => {
         if (postCommitUiRefreshed) {
@@ -2991,24 +2995,35 @@ export async function handleCommittedChangeRefresh(
     // The overview and filters follow the change even when the canvas
     // refresh or the compile fails; a tile otherwise keeps the old outline.
     try {
-        if (origin === 'remote') {
-            const awaitWorkerSync =
-                dependencies?.awaitWorkerSync ??
-                (() => fontCompilation.awaitWorkerDocumentReadyForCompile());
-            await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
+        const localUndoRedoVisualSync =
+            origin === 'local'
+                ? applyLocalUndoRedoVisualSync(
+                      entries,
+                      dependencies?.localUndoRedoContext,
+                      localCompileContext
+                  )
+                : null;
+        await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
 
-            const replayTargets = collectReplayTargetsFromEntries(entries);
-            const { editType, changeSource } = readStampForOrigin(
+        const replayTargets = collectReplayTargetsFromEntries(entries);
+        const selectedDrawingId =
+            window.glyphCanvas?.outlineEditor?.selectedDrawingId;
+        const selectedGlyphName = getActiveEditedGlyphName();
+        let editType: CommittedCompileEditType;
+        let changeSource: string;
+
+        if (origin === 'remote') {
+            ({ editType, changeSource } = readStampForOrigin(
                 entries,
                 'remote'
-            );
+            ));
             const liveAdvanceDeltas = shouldApplyCommittedLiveAdvanceRefresh(
                 editType
             )
                 ? collectLiveAdvanceDeltas(
                       entries,
-                      window.glyphCanvas?.outlineEditor?.selectedDrawingId,
-                      getActiveEditedGlyphName()
+                      selectedDrawingId,
+                      selectedGlyphName
                   )
                 : {};
             await refreshCanvasFromCommittedModelSync(undefined, undefined, {
@@ -3020,43 +3035,14 @@ export async function handleCommittedChangeRefresh(
                     ? { workerReplayTargets: replayTargets }
                     : {})
             });
-            reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
-
-            if (
-                !(await awaitCommittedEditingCompileReady(
-                    isUndoRedoPacket,
-                    awaitWorkerSync
-                ))
-            ) {
-                window.glyphCanvas?.clearIdleViewLock?.();
-                await refreshPostCommitUi();
-                return;
-            }
-            await requestCompile(changeSource, editType);
         } else {
-            const localUndoRedoVisualSync = applyLocalUndoRedoVisualSync(
-                entries,
-                dependencies?.localUndoRedoContext,
-                localCompileContext
-            );
             const isSidebearingCommit = hasSidebearingVisualAnchor(entries);
-
-            const awaitWorkerSync =
-                dependencies?.awaitWorkerSync ??
-                (() => fontCompilation.awaitWorkerDocumentReadyForCompile());
-            await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
-
             if (window.fontManager) {
                 window.fontManager.pendingCommittedKeyboardDriftCheckAfterDrag = false;
             }
-
-            const replayTargets = collectReplayTargetsFromEntries(entries);
-            const selectedDrawingId =
-                window.glyphCanvas?.outlineEditor?.selectedDrawingId;
-            const selectedGlyphName = getActiveEditedGlyphName();
-            const { editType, changeSource } =
+            ({ editType, changeSource } =
                 localCompileContext ??
-                resolveLocalCommittedCompileContext(entries);
+                resolveLocalCommittedCompileContext(entries));
             const liveAdvanceDeltas =
                 shouldApplyCommittedLiveAdvanceRefresh(editType) &&
                 !isSidebearingCommit
@@ -3089,8 +3075,9 @@ export async function handleCommittedChangeRefresh(
                         isUndoRedoPacket ||
                         isSidebearingCommit) &&
                     !requiresBackgroundDrawingRefresh &&
-                    !localUndoRedoVisualSync.deferAdvanceRefreshUntilCommittedCanvas,
-                skipLayerDataFetch: localUndoRedoVisualSync.skipLayerDataFetch,
+                    !localUndoRedoVisualSync!
+                        .deferAdvanceRefreshUntilCommittedCanvas,
+                skipLayerDataFetch: localUndoRedoVisualSync!.skipLayerDataFetch,
                 preferExactDrawingDataRefresh: canPreferExactLocalVisualRefresh,
                 // A sidebearing packet's raw drawing-width entries are not shaped
                 // advances. Its committed font result reshapes authoritatively;
@@ -3099,7 +3086,8 @@ export async function handleCommittedChangeRefresh(
                 // outline/structural commits: wait for the kerning-preserving reshape.
                 ...(!hasLiveAdvancePreview &&
                 (!isUndoRedoPacket ||
-                    localUndoRedoVisualSync.deferAdvanceRefreshUntilCommittedCanvas) &&
+                    localUndoRedoVisualSync!
+                        .deferAdvanceRefreshUntilCommittedCanvas) &&
                 Object.keys(liveAdvanceDeltas).length > 0
                     ? { liveAdvanceDeltas }
                     : {}),
@@ -3107,21 +3095,20 @@ export async function handleCommittedChangeRefresh(
                     ? { workerReplayTargets: replayTargets }
                     : {})
             });
-
-            reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
-
-            if (
-                !(await awaitCommittedEditingCompileReady(
-                    isUndoRedoPacket,
-                    awaitWorkerSync
-                ))
-            ) {
-                window.glyphCanvas?.clearIdleViewLock?.();
-                await refreshPostCommitUi();
-                return;
-            }
-            await requestCompile(changeSource, editType);
         }
+
+        reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
+
+        if (
+            !(await awaitCommittedEditingCompileReady(
+                isUndoRedoPacket,
+                awaitWorkerSync
+            ))
+        ) {
+            window.glyphCanvas?.clearIdleViewLock?.();
+            return;
+        }
+        await requestCompile(changeSource, editType);
     } finally {
         await refreshPostCommitUi();
     }
@@ -3133,15 +3120,6 @@ export async function handleRemoteChangeRefresh(
         requestCompile?: (
             changeSource: string,
             editType?: CommittedCompileEditType
-        ) => Promise<void>;
-        queueCacheRefresh?: (
-            rootGlyphName?: string,
-            editedGlyphName?: string,
-            options?: {
-                skipDeferredCanvasRepaint?: boolean;
-                workerReplayTargets?: WorkerReplayTarget[];
-                allowSelectedDrawingFallback?: boolean;
-            }
         ) => Promise<void>;
         awaitWorkerSync?: () => Promise<void>;
     }

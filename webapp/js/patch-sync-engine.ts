@@ -1531,6 +1531,13 @@ export class PatchSyncEngine {
         seq: number;
         glyphName: string;
     }> = [];
+    /**
+     * Highest change-log sequence number of any collaborator touch evicted by
+     * `MAX_COLLABORATOR_TOUCHES` capping. Any history item at or before this
+     * watermark fails closed on undo/redo overlap checks so cap eviction can
+     * never silently bypass author-only undo.
+     */
+    private _droppedCollaboratorTouchMaxSeq: number | null = null;
     /** Room baselines of the undo or redo being replayed, so rooms it reaches through dependent composites are sent too. */
     private _historyReplayBaselines: Map<string, Uint8Array> | null = null;
     /** Dependent composite drawings the current replay recomposed outside the item's own entries. */
@@ -2382,12 +2389,20 @@ export class PatchSyncEngine {
     }
 
     private _scheduleRetiredForward(): void {
-        if (!this._retiredForwardReady || this._retiredForwardScheduled) {
+        if (
+            this._destroyed ||
+            this._readOnlyReason !== null ||
+            !this._retiredForwardReady ||
+            this._retiredForwardScheduled
+        ) {
             return;
         }
         this._retiredForwardScheduled = true;
         queueMicrotask(() => {
             this._retiredForwardScheduled = false;
+            if (this._destroyed || this._readOnlyReason !== null) {
+                return;
+            }
             this.forwardRetiredLayoutEdits();
         });
     }
@@ -2404,6 +2419,9 @@ export class PatchSyncEngine {
      * of keys written.
      */
     forwardRetiredLayoutEdits(): number {
+        if (this._destroyed || this._readOnlyReason !== null) {
+            return 0;
+        }
         this._retiredForwardReady = true;
         const layout = this.roomLayout;
         if (!layout || !this._retiredLayoutDocs.size) {
@@ -2484,16 +2502,21 @@ export class PatchSyncEngine {
                 continue;
             }
             assertDocumentWritable(doc, target, this._brokenScope);
-            doc.transact(() => {
-                for (const [key, value] of writes) {
-                    if (value === undefined) {
-                        map.delete(key);
-                    } else {
-                        map.set(key, toYType(value));
+            this._transactOrMarkBroken(
+                doc,
+                target,
+                () => {
+                    for (const [key, value] of writes) {
+                        if (value === undefined) {
+                            map.delete(key);
+                        } else {
+                            map.set(key, toYType(value));
+                        }
+                        forwarded.set(key, forwardedValueOf(value));
                     }
-                    forwarded.set(key, forwardedValueOf(value));
-                }
-            }, LAYOUT_FORWARD_ORIGIN);
+                },
+                LAYOUT_FORWARD_ORIGIN
+            );
             written += writes.length;
             const topKey = layoutTopLevelKey(target);
             touchedKeys.add(topKey);
@@ -8167,6 +8190,7 @@ export class PatchSyncEngine {
         this._changeLog = [];
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
+        this._droppedCollaboratorTouchMaxSeq = null;
         this._collaborationLog = [];
         this._onRemoteChange = null;
         this._localUpdateListeners.clear();
@@ -12436,10 +12460,6 @@ export class PatchSyncEngine {
         return Y.encodeStateAsUpdate(this.yDoc);
     }
 
-    getDocumentSetState(): EncodedShard[] {
-        return this.encodeDocumentSet();
-    }
-
     /**
      * Apply a full state snapshot (for new window bootstrap).
      * The receiving window should NOT call initFromJson() before this —
@@ -12897,6 +12917,7 @@ export class PatchSyncEngine {
         this._changeLog = [];
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
+        this._droppedCollaboratorTouchMaxSeq = null;
         this._collaborationLog = [];
         this._lastBroadcastLogIndex = 0;
         this._lastLocalUpdateLogIndex = 0;
@@ -13533,6 +13554,7 @@ export class PatchSyncEngine {
         this._changeLog = [];
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
+        this._droppedCollaboratorTouchMaxSeq = null;
         this._historyGlyphNames = null;
         this._lastLocalUpdateLogIndex = 0;
         this._lastBroadcastLogIndex = 0;
@@ -15855,6 +15877,15 @@ export class PatchSyncEngine {
                     touch.seq -= 1;
                 }
             }
+            if (
+                this._droppedCollaboratorTouchMaxSeq !== null &&
+                this._droppedCollaboratorTouchMaxSeq > index
+            ) {
+                this._droppedCollaboratorTouchMaxSeq = Math.max(
+                    0,
+                    this._droppedCollaboratorTouchMaxSeq - 1
+                );
+            }
         }
         invalidateHistoryStateCache(this._changeLog);
         this._historyGlyphNames = null;
@@ -16425,20 +16456,38 @@ export class PatchSyncEngine {
             }
         }
         if (this._collaboratorTouches.length > MAX_COLLABORATOR_TOUCHES) {
-            this._collaboratorTouches.splice(
+            const dropped = this._collaboratorTouches.splice(
                 0,
                 this._collaboratorTouches.length - MAX_COLLABORATOR_TOUCHES
             );
+            for (const touch of dropped) {
+                this._droppedCollaboratorTouchMaxSeq =
+                    this._droppedCollaboratorTouchMaxSeq === null
+                        ? touch.seq
+                        : Math.max(
+                              this._droppedCollaboratorTouchMaxSeq,
+                              touch.seq
+                          );
+            }
         }
         if (
             this._collaboratorDrawingSetTouches.length >
             MAX_COLLABORATOR_TOUCHES
         ) {
-            this._collaboratorDrawingSetTouches.splice(
+            const dropped = this._collaboratorDrawingSetTouches.splice(
                 0,
                 this._collaboratorDrawingSetTouches.length -
                     MAX_COLLABORATOR_TOUCHES
             );
+            for (const touch of dropped) {
+                this._droppedCollaboratorTouchMaxSeq =
+                    this._droppedCollaboratorTouchMaxSeq === null
+                        ? touch.seq
+                        : Math.max(
+                              this._droppedCollaboratorTouchMaxSeq,
+                              touch.seq
+                          );
+            }
         }
     }
 
@@ -16496,6 +16545,12 @@ export class PatchSyncEngine {
     private _historyItemOverlapsLaterCollaboratorEdit(
         item: HistoryStackItem
     ): boolean {
+        if (
+            this._droppedCollaboratorTouchMaxSeq !== null &&
+            this._droppedCollaboratorTouchMaxSeq > item.transitionSeq
+        ) {
+            return true;
+        }
         if (!this._collaboratorTouches.length) {
             return false;
         }
@@ -18033,6 +18088,10 @@ export class PatchSyncEngine {
                 }
             }
             this._collaboratorDrawingSetTouches = shifted;
+        }
+        if (this._droppedCollaboratorTouchMaxSeq !== null) {
+            const nextSeq = this._droppedCollaboratorTouchMaxSeq - cut;
+            this._droppedCollaboratorTouchMaxSeq = nextSeq > 0 ? nextSeq : null;
         }
     }
 

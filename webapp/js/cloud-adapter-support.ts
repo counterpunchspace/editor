@@ -1465,7 +1465,7 @@ const MAX_HTTP_PART_PROGRESS_ENTRIES = 200;
 /** Delays before sending a part again while the room’s tail is full. */
 export const HTTP_PART_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 
-function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+export function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
         if (signal?.aborted) {
             reject(signal.reason ?? new Error('aborted'));

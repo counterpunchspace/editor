@@ -59,6 +59,7 @@ export const cloudPluginOpenMethods = {
         let attempt = 0;
         let timer: ReturnType<typeof setTimeout> | null = null;
         let cancelled = false;
+        let inFlight = false;
         const onOnline = (): void => {
             void run();
         };
@@ -91,13 +92,18 @@ export const cloudPluginOpenMethods = {
             timer = setTimeout(() => void run(), delay);
         };
         const run = async (): Promise<void> => {
-            if (cancelled || this._openRetryInFlight) {
+            if (cancelled || inFlight) {
                 return;
             }
             if (timer) {
                 clearTimeout(timer);
                 timer = null;
             }
+            inFlight = true;
+            if (!this._openRetryInFlightAssetIds) {
+                this._openRetryInFlightAssetIds = new Set();
+            }
+            this._openRetryInFlightAssetIds.add(assetId);
             this._openRetryInFlight = true;
             try {
                 await this.openAsset(assetId);
@@ -112,7 +118,10 @@ export const cloudPluginOpenMethods = {
                     cleanup();
                 }
             } finally {
-                this._openRetryInFlight = false;
+                inFlight = false;
+                this._openRetryInFlightAssetIds?.delete(assetId);
+                this._openRetryInFlight =
+                    (this._openRetryInFlightAssetIds?.size ?? 0) > 0;
             }
         };
         this._openRetryCancel = cleanup;
@@ -149,7 +158,14 @@ export const cloudPluginOpenMethods = {
         if (this._pendingOpenAsset?.assetId === assetId) {
             return this._pendingOpenAsset.promise;
         }
-        if (!this._openRetryInFlight || this._openRetryAssetId !== assetId) {
+        const isRetryInFlightForAsset = (): boolean =>
+            this._openRetryInFlightAssetIds
+                ? this._openRetryInFlightAssetIds.has(assetId)
+                : Boolean(
+                      this._openRetryInFlight &&
+                      this._openRetryAssetId === assetId
+                  );
+        if (!isRetryInFlightForAsset() || this._openRetryAssetId !== assetId) {
             this._cancelOpenRetry();
         }
 
@@ -178,7 +194,7 @@ export const cloudPluginOpenMethods = {
             ).__cloudOpenError =
                 error instanceof Error ? error.message : String(error);
             if (
-                !this._openRetryInFlight &&
+                !isRetryInFlightForAsset() &&
                 (isCloudNetworkFailure(error) ||
                     (await this._authFailureIsUnreachableBackend(error)))
             ) {
@@ -305,7 +321,8 @@ export const cloudPluginOpenMethods = {
                                         roomUrl,
                                         websiteBaseUrl: this._websiteBaseUrl,
                                         assetId,
-                                        documentId
+                                        documentId,
+                                        signal: session.signal
                                     });
                                 if (state) {
                                     console.warn(
@@ -655,15 +672,4 @@ export const cloudPluginOpenMethods = {
         void (window as any).fontManager?.updateDirtyIndicator?.();
         (window as any).saveButton?.updateButtonState?.();
     }
-
-    /**
-     * Save the current font as a new cloud asset with the given name.
-     *
-     * Flow:
-     *  1. Create a new asset via POST /api/cloud/assets.
-     *  2. Fetch room token for the new asset.
-     *  3. Connect the current live bridge to the new room.
-     *     The auto-sync protocol seeds the empty DO and attaches the owner in
-     *     the same handshake, so Save As does not need a second bridge handoff.
-     */
 };

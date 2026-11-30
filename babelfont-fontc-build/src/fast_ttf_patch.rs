@@ -127,6 +127,7 @@ pub fn splice_glyphs_into_ttf(
     // 3. Rebuild hmtx + hhea.
     let (new_hmtx, new_hhea) = splice_hmtx_and_hhea(
         &base_font,
+        &mini_font,
         base_hmtx_raw,
         base_num_h_metrics,
         mini_hmtx_raw,
@@ -168,13 +169,21 @@ pub fn splice_glyphs_into_ttf(
         _ => return None,
     };
 
-    // 5. Patch head (indexToLocFormat = 1, checkSumAdjustment = 0 for FontBuilder) and maxp.
+    // 5. Patch head (indexToLocFormat = 1, checkSumAdjustment = 0 for FontBuilder,
+    //    monotonic bbox merge) and maxp.
     let mut new_head = base_font.table_data(TAG_HEAD)?.as_bytes().to_vec();
-    if new_head.len() < 54 {
+    let mini_head = mini_font.table_data(TAG_HEAD)?.as_bytes();
+    if new_head.len() < 54 || mini_head.len() < 54 {
         return None;
     }
     new_head[8..12].copy_from_slice(&0u32.to_be_bytes());
     new_head[50..52].copy_from_slice(&1u16.to_be_bytes());
+    for (offset, is_max) in [(36usize, false), (38, false), (40, true), (42, true)] {
+        let b = read_i16_be(&new_head, offset)?;
+        let m = read_i16_be(mini_head, offset)?;
+        let merged = if is_max { b.max(m) } else { b.min(m) };
+        new_head[offset..offset + 2].copy_from_slice(&merged.to_be_bytes());
+    }
 
     let new_maxp = merge_maxp(
         base_font.table_data(TAG_MAXP)?.as_bytes(),
@@ -231,6 +240,7 @@ fn read_hmtx_entry(hmtx: &[u8], num_h_metrics: usize, gid: u16) -> Option<(u16, 
 
 fn splice_hmtx_and_hhea(
     base_font: &FontRef<'_>,
+    mini_font: &FontRef<'_>,
     base_hmtx: &[u8],
     base_num_h_metrics: usize,
     mini_hmtx: &[u8],
@@ -239,6 +249,7 @@ fn splice_hmtx_and_hhea(
     dirty_base_to_mini: &HashMap<u16, u16>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut new_hmtx = Vec::with_capacity(num_glyphs * 4);
+    let mut max_adv = 0u16;
     for gid in 0..num_glyphs {
         let gid16 = gid as u16;
         let (adv, lsb) = if let Some(&mini_gid) = dirty_base_to_mini.get(&gid16) {
@@ -246,14 +257,22 @@ fn splice_hmtx_and_hhea(
         } else {
             read_hmtx_entry(base_hmtx, base_num_h_metrics, gid16)?
         };
+        if adv > max_adv {
+            max_adv = adv;
+        }
         new_hmtx.extend_from_slice(&adv.to_be_bytes());
         new_hmtx.extend_from_slice(&lsb.to_be_bytes());
     }
 
     let mut new_hhea = base_font.table_data(TAG_HHEA)?.as_bytes().to_vec();
-    if new_hhea.len() < 36 {
+    let mini_hhea = mini_font.table_data(TAG_HHEA)?.as_bytes();
+    if new_hhea.len() < 36 || mini_hhea.len() < 36 {
         return None;
     }
+    let merged_adv_max = read_u16_be(&new_hhea, 10)?
+        .max(read_u16_be(mini_hhea, 10)?)
+        .max(max_adv);
+    new_hhea[10..12].copy_from_slice(&merged_adv_max.to_be_bytes());
     new_hhea[34..36].copy_from_slice(&(num_glyphs as u16).to_be_bytes());
     Some((new_hmtx, new_hhea))
 }

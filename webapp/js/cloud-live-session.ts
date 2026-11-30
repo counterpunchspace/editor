@@ -527,9 +527,6 @@ export class CloudLiveSession {
                 receiving = true;
             }
         }
-        if (sending && receiving) {
-            return 'receiving';
-        }
         if (receiving) {
             return 'receiving';
         }
@@ -688,19 +685,7 @@ export class CloudLiveSession {
             // Packets still being written finish their WAL rows first.
             await Promise.allSettled([...this._httpEnqueueInFlight]);
             await this._ensureWalLoaded();
-            const countByDocument = new Map<string, number>();
-            for (const record of this._wal.replayableRecords({
-                includeHeld: true
-            })) {
-                countByDocument.set(
-                    record.documentId,
-                    (countByDocument.get(record.documentId) ?? 0) + 1
-                );
-            }
-            let kept = 0;
-            for (const count of countByDocument.values()) {
-                kept += count;
-            }
+            const kept = this._keptEditCount();
             this._httpOutboxes.clear();
             this._emitPendingSyncCount();
             this._emitTransferActivity();
@@ -2228,6 +2213,9 @@ export class CloudLiveSession {
             }
             // Anything else is transient: the head is sent again, later,
             // and nothing behind it moves first.
+            if (status !== 401 && status !== 403) {
+                outbox.refreshed = false;
+            }
             outbox.attempts += 1;
             if (head.walRecord) {
                 head.walRecord.attempts =
@@ -2256,6 +2244,7 @@ export class CloudLiveSession {
             });
             outbox.retryTimer = this._scheduleTimer(() => {
                 outbox.retryTimer = null;
+                outbox.refreshed = false;
                 this._pumpHttpPublishQueue();
             }, delay);
         }

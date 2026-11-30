@@ -97,4 +97,8 @@ export class HeldDocumentDeltas<T> {
         this._held.delete(documentId);
         return queue;
     }
+
+    clear(): void {
+        this._held.clear();
+    }
 }

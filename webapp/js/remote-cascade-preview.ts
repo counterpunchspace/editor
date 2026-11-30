@@ -64,8 +64,6 @@ export type RemoteCascadePreviewHost = {
     requestCompile(): void;
     /** Redraw what shows these glyphs from the model. */
     repaint(glyphNames: string[]): void;
-    /** Put the model drawings back to what the documents hold, and recompile. */
-    revert(targets: CascadeDrawingTarget[]): void;
     /**
      * Write these previewed drawings to the documents, or revert them when
      * this window may not edit. `sources` are the collaborator's edits that
@@ -171,6 +169,7 @@ export class RemoteCascadePreview {
     private checkDueAt = Number.POSITIVE_INFINITY;
     private firstUncheckedAt = Number.POSITIVE_INFINITY;
     private refreshQueued = false;
+    private stageGeneration = 0;
     private timer: ReturnType<typeof setTimeout> | null = null;
     private timerDueAt = Number.POSITIVE_INFINITY;
     private destroyed = false;
@@ -299,6 +298,7 @@ export class RemoteCascadePreview {
 
     destroy(): void {
         this.destroyed = true;
+        this.stageGeneration += 1;
         this.sources.clear();
         this.pending.clear();
         this.toCheck.clear();
@@ -377,18 +377,33 @@ export class RemoteCascadePreview {
         const targets = this.pendingTargets;
         const glyphNames = [...new Set(targets.map((t) => t.glyphName))];
         this.host.repaint(glyphNames);
-        void this.host.stageOverlay(targets).then((staged) => {
-            recordCollabTrace('cascade-staged', glyphNames, {
-                staged,
-                targets: targets.map((t) => `${t.glyphName}/${t.layerId}`)
+        const gen = ++this.stageGeneration;
+        void this.host
+            .stageOverlay(targets)
+            .then((staged) => {
+                recordCollabTrace('cascade-staged', glyphNames, {
+                    staged,
+                    targets: targets.map((t) => `${t.glyphName}/${t.layerId}`)
+                });
+                if (
+                    staged &&
+                    gen === this.stageGeneration &&
+                    !this.destroyed &&
+                    !this.host.isBusyLocally() &&
+                    this.pending.size
+                ) {
+                    // Views that read the worker (overview tiles) may have
+                    // fetched while the overlay waited for worker updates.
+                    this.host.repaint(glyphNames);
+                    this.host.requestCompile();
+                }
+            })
+            .catch((error) => {
+                console.error(
+                    '[RemoteCascadePreview] Failed to stage preview overlay:',
+                    error
+                );
             });
-            if (staged && !this.destroyed && this.pending.size) {
-                // Views that read the worker (overview tiles) may have
-                // fetched while the overlay waited for worker updates.
-                this.host.repaint(glyphNames);
-                this.host.requestCompile();
-            }
-        });
     }
 
     private armTimer(): void {

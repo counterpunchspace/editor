@@ -807,8 +807,9 @@ export function applyIndexedMapArray(
         }
     }
 
-    // Remove ids no longer present
-    for (const oldId of currentOrder) {
+    // Remove ids no longer present (iterate actual map keys so orphan entries
+    // absent from orderArr or left in a detached map are also cleaned up).
+    for (const oldId of yMapKeys(byIdMap)) {
         if (!seenIds.has(oldId)) {
             byIdMap.delete(oldId);
         }

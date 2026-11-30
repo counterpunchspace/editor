@@ -2072,7 +2072,7 @@ export class CloudAdapter implements FileSystemAdapter {
         if (this._bridge) {
             this._lastAppliedServerUpdate = stateBytes;
             stateApplied = this._applyServerStateToBridge(stateBytes);
-            if (this._shouldReseedWorkerAfterServerState(stateBytes)) {
+            if (this._shouldReseedWorkerAfterServerState()) {
                 await this._reseedEditingWorkerFromBridgeAfterCheckpoint(
                     'R2 checkpoint bootstrap'
                 );
@@ -3192,7 +3192,7 @@ export class CloudAdapter implements FileSystemAdapter {
         return true;
     }
 
-    private _shouldReseedWorkerAfterServerState(update: Uint8Array): boolean {
+    private _shouldReseedWorkerAfterServerState(): boolean {
         // Framed sync pages apply tails via `_finishFramedSyncPage` and reseed
         // at most once per page. Empty JSON sync-response still reseeds so the
         // Rust worker matches the bridge before we mark connected.
@@ -3205,7 +3205,7 @@ export class CloudAdapter implements FileSystemAdapter {
     /** Apply a full-state snapshot received from the server. */
     private _applyServerState(update: Uint8Array): boolean {
         if (update.length === 0) {
-            if (this._shouldReseedWorkerAfterServerState(update)) {
+            if (this._shouldReseedWorkerAfterServerState()) {
                 if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
                     return false;
                 }
@@ -3219,7 +3219,7 @@ export class CloudAdapter implements FileSystemAdapter {
         try {
             this._applyServerStateToBridge(update);
             this._lastAppliedServerUpdate = update;
-            if (this._shouldReseedWorkerAfterServerState(update)) {
+            if (this._shouldReseedWorkerAfterServerState()) {
                 if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
                     return false;
                 }

@@ -44,6 +44,10 @@ import {
     FONT_DEPS_DOCUMENT_ID,
     glyphDocumentId
 } from './filesystem-plugins/cloud-document-set';
+import {
+    catalogFromCoreJson,
+    listGlyphRecords
+} from './filesystem-plugins/cloud-glyph-catalog';
 
 /**
  * True when this URL should take the main window's resident font, not reopen
@@ -697,7 +701,7 @@ export class WindowSync {
 
     /** Take back relayed history entries once the packets before them applied. */
     private _applyHistoryTakeBacks(): void {
-        if (!this._pendingHistoryTakeBacks.length) {
+        if (this._destroyed || !this._pendingHistoryTakeBacks.length) {
             return;
         }
         const takeBacks = this._pendingHistoryTakeBacks;
@@ -919,6 +923,9 @@ export class WindowSync {
             reject?.(error);
         } else {
             resolve?.();
+        }
+        if (this._destroyed) {
+            return;
         }
 
         if (
@@ -1415,20 +1422,15 @@ export class WindowSync {
     }
 
     private _glyphNameForId(glyphId: string): string | null {
-        const fontJson = this._bridge.getFontJsonSnapshot?.() as
-            | {
-                  glyphs?: Array<{ id?: string; name?: string }>;
-                  glyphCatalog?: Record<
-                      string,
-                      { glyphId?: string; name?: string; deleted?: unknown }
-                  >;
-              }
-            | undefined;
-        const catalog = fontJson?.glyphCatalog;
-        if (catalog && typeof catalog === 'object') {
+        const fontJson = this._bridge.getFontJsonSnapshot?.();
+        if (!fontJson) {
+            return null;
+        }
+        const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
+        if (catalog) {
             for (const entry of Object.values(catalog)) {
                 if (
-                    entry?.glyphId === glyphId &&
+                    entry.glyphId === glyphId &&
                     entry.deleted !== true &&
                     entry.name
                 ) {
@@ -1436,26 +1438,24 @@ export class WindowSync {
                 }
             }
         }
-        const glyphs = Array.isArray(fontJson?.glyphs) ? fontJson.glyphs : [];
-        const match = glyphs.find((glyph) => glyph?.id === glyphId);
-        return match?.name || null;
+        const match = listGlyphRecords(fontJson).find(
+            (glyph) => glyph.id === glyphId
+        );
+        return typeof match?.name === 'string' && match.name
+            ? match.name
+            : null;
     }
 
     private _glyphIdForName(glyphName: string): string | null {
-        const fontJson = this._bridge.getFontJsonSnapshot?.() as
-            | {
-                  glyphs?: Array<{ id?: string; name?: string }>;
-                  glyphCatalog?: Record<
-                      string,
-                      { glyphId?: string; name?: string; deleted?: unknown }
-                  >;
-              }
-            | undefined;
-        const catalog = fontJson?.glyphCatalog;
-        if (catalog && typeof catalog === 'object') {
+        const fontJson = this._bridge.getFontJsonSnapshot?.();
+        if (!fontJson) {
+            return null;
+        }
+        const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
+        if (catalog) {
             for (const entry of Object.values(catalog)) {
                 if (
-                    entry?.name === glyphName &&
+                    entry.name === glyphName &&
                     entry.deleted !== true &&
                     entry.glyphId
                 ) {
@@ -1463,9 +1463,10 @@ export class WindowSync {
                 }
             }
         }
-        const glyphs = Array.isArray(fontJson?.glyphs) ? fontJson.glyphs : [];
-        const match = glyphs.find((glyph) => glyph?.name === glyphName);
-        return match?.id || null;
+        const match = listGlyphRecords(fontJson).find(
+            (glyph) => glyph.name === glyphName
+        );
+        return typeof match?.id === 'string' && match.id ? match.id : null;
     }
 
     private _relayResidentGlyphs(glyphNames: string[]): void {
@@ -1527,34 +1528,17 @@ export class WindowSync {
                         lastError = err;
                         names = [];
                     }
-                    const snapshot = this._bridge.getFontJsonSnapshot?.() as
-                        | {
-                              glyphOrder?: unknown;
-                              glyphs?: Array<{ name?: unknown }>;
-                              glyphCatalog?: Record<
-                                  string,
-                                  { name?: unknown; deleted?: unknown }
-                              >;
-                              format_specific?: Record<string, unknown>;
-                          }
-                        | null
-                        | undefined;
-                    const cloudOwned = snapshot?.format_specific?.[
-                        'com.counterpunch.cloud'
-                    ] as
-                        | {
-                              glyphCatalog?: Record<
-                                  string,
-                                  { name?: unknown; deleted?: unknown }
-                              >;
-                          }
-                        | undefined;
-                    const catalog =
-                        snapshot?.glyphCatalog ?? cloudOwned?.glyphCatalog;
+                    const snapshot = this._bridge.getFontJsonSnapshot?.();
+                    const catalog = snapshot
+                        ? catalogFromCoreJson(snapshot)?.glyphCatalog
+                        : undefined;
+                    const glyphs = snapshot ? listGlyphRecords(snapshot) : [];
                     const hasFontInventory = Boolean(
                         Array.isArray(snapshot?.glyphOrder) ||
                         Array.isArray(snapshot?.glyphs) ||
-                        (catalog && typeof catalog === 'object')
+                        (snapshot?.glyphs &&
+                            typeof snapshot.glyphs === 'object') ||
+                        catalog
                     );
                     const glyphExistsInFont = (name: string): boolean => {
                         if (!hasFontInventory) {
@@ -1566,16 +1550,13 @@ export class WindowSync {
                         ) {
                             return true;
                         }
-                        if (
-                            Array.isArray(snapshot?.glyphs) &&
-                            snapshot.glyphs.some((g) => g?.name === name)
-                        ) {
+                        if (glyphs.some((g) => g.name === name)) {
                             return true;
                         }
-                        if (catalog && typeof catalog === 'object') {
+                        if (catalog) {
                             for (const entry of Object.values(catalog)) {
                                 if (
-                                    entry?.name === name &&
+                                    entry.name === name &&
                                     entry.deleted !== true
                                 ) {
                                     return true;
@@ -1839,6 +1820,8 @@ export class WindowSync {
         this._inFlightHydrationByKey.clear();
         this._pendingYjsMessages = [];
         this._pendingResidency = null;
+        this._pendingHistoryTakeBacks = [];
+        this._heldUntilLoaded.clear();
         this._inboundFlushScheduled = false;
         if (
             this._fullStateBootstrapResolve ||
@@ -2023,7 +2006,7 @@ export class WindowSync {
     }
 
     private _flushPendingYjsUpdates(): void {
-        if (!this._inboundFlushScheduled) {
+        if (this._destroyed || !this._inboundFlushScheduled) {
             return;
         }
         this._inboundFlushScheduled = false;

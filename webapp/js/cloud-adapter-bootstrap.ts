@@ -2,7 +2,8 @@ import {
     CloudRoomHttpError,
     cloudRefusalFromBody,
     readRoomErrorBody,
-    shouldRetryHydrateTransport
+    shouldRetryHydrateTransport,
+    waitForRetry
 } from './cloud-adapter-support';
 
 export function withCloudAccessToken(wsUrl: string, token: string): string {
@@ -238,9 +239,7 @@ export async function fetchCloudShardStateResponse(options: {
             ) {
                 throw error;
             }
-            await new Promise((resolve) =>
-                setTimeout(resolve, 100 * 2 ** attempt)
-            );
+            await waitForRetry(100 * 2 ** attempt, options.signal);
         }
     }
 }
@@ -255,6 +254,7 @@ export async function fetchCloudDocumentStateWithLogId(options: {
     websiteBaseUrl: string;
     assetId: string;
     documentId: string;
+    signal?: AbortSignal;
 }): Promise<{ bytes: Uint8Array; logId: number | null } | null> {
     const url = normalizeCloudShardHttpUrl(
         options.roomUrl,
@@ -267,6 +267,7 @@ export async function fetchCloudDocumentStateWithLogId(options: {
         token: options.token,
         documentId: options.documentId,
         errorPrefix: `loading ${options.documentId} failed`,
+        signal: options.signal,
         cache: 'no-store',
         accept: 'application/octet-stream'
     });

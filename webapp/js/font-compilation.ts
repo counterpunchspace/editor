@@ -718,13 +718,19 @@ export class FontCompilation {
             if (!this.hasSeededWorkerDocuments()) {
                 return;
             }
-            await this.ensureWorkerHoldsDocument(documentId);
+            await this.ensureWorkerHoldsDocument(documentId, undefined, {
+                skipSyncTracking: true
+            });
             let result;
             try {
-                result = await this.sendMessage({
-                    ...message,
-                    type: 'applyYjsUpdate'
-                });
+                result = await this.sendMessage(
+                    {
+                        ...message,
+                        type: 'applyYjsUpdate'
+                    },
+                    undefined,
+                    { skipSyncTracking: true }
+                );
             } catch (error) {
                 if (isTerminalWorkerDocumentError(error)) {
                     throw markTerminalWorkerDocumentError(
@@ -764,7 +770,8 @@ export class FontCompilation {
         ) => Uint8Array | null | undefined = (id) =>
             typeof window !== 'undefined'
                 ? window.patchSyncEngine?.encodeDocumentState(id)
-                : undefined
+                : undefined,
+        options?: { skipSyncTracking?: boolean }
     ): Promise<void> {
         if (
             !documentId ||
@@ -779,7 +786,7 @@ export class FontCompilation {
                 `Cannot send an update for ${documentId} to the compile worker: it does not hold that document, and the editor has no state to send it first.`
             );
         }
-        await this.replaceWorkerDocuments([{ documentId, bytes }]);
+        await this.replaceWorkerDocuments([{ documentId, bytes }], options);
     }
 
     /** Return whether the worker already holds a document suitable for editing compiles. */
@@ -920,16 +927,20 @@ export class FontCompilation {
             const preserveLocalFont =
                 options?.preserveLocalFont ??
                 window.fontManager?.isLocalSparseFont?.() === true;
-            const seedResult = await this.sendMessage({
-                type: 'seedYdoc',
-                ...(preserveLocalFont
-                    ? { preserveLocalFont: true }
-                    : undefined),
-                documents: seededDocuments.map((document) => ({
-                    documentId: document.documentId,
-                    state: document.bytes
-                }))
-            });
+            const seedResult = await this.sendMessage(
+                {
+                    type: 'seedYdoc',
+                    ...(preserveLocalFont
+                        ? { preserveLocalFont: true }
+                        : undefined),
+                    documents: seededDocuments.map((document) => ({
+                        documentId: document.documentId,
+                        state: document.bytes
+                    }))
+                },
+                undefined,
+                { skipSyncTracking: true }
+            );
 
             if (seedResult?.error) {
                 this.setWorkerCacheDocumentReady(false);
@@ -948,7 +959,7 @@ export class FontCompilation {
      */
     async replaceWorkerDocuments(
         documents: Array<{ documentId: string; bytes: Uint8Array }>,
-        options?: { preserveLocalFont?: boolean }
+        options?: { preserveLocalFont?: boolean; skipSyncTracking?: boolean }
     ): Promise<void> {
         if (!documents.length) {
             return;
@@ -968,14 +979,20 @@ export class FontCompilation {
         const preserveLocalFont =
             options?.preserveLocalFont ??
             window.fontManager?.isLocalSparseFont?.() === true;
-        const result = await this.sendMessage({
-            type: 'replaceYdocDocuments',
-            ...(preserveLocalFont ? { preserveLocalFont: true } : undefined),
-            documents: shards.map((document) => ({
-                documentId: document.documentId,
-                state: document.bytes
-            }))
-        });
+        const result = await this.sendMessage(
+            {
+                type: 'replaceYdocDocuments',
+                ...(preserveLocalFont
+                    ? { preserveLocalFont: true }
+                    : undefined),
+                documents: shards.map((document) => ({
+                    documentId: document.documentId,
+                    state: document.bytes
+                }))
+            },
+            undefined,
+            { skipSyncTracking: options?.skipSyncTracking }
+        );
         if (result?.error) {
             this.workerCacheDocumentReady = false;
             throw new Error(
@@ -1136,9 +1153,7 @@ export class FontCompilation {
                         });
                     }
                     if (documents.length) {
-                        const work = this.replaceWorkerDocuments(documents);
-                        this.trackWorkerDocumentSync(work);
-                        await work;
+                        await this.replaceWorkerDocuments(documents);
                     }
                     if (readFailure) {
                         throw readFailure;
@@ -1619,7 +1634,11 @@ export class FontCompilation {
         this.compileFeatureOverlay = text || '';
     }
 
-    async sendMessage(data: any, transfer?: Transferable[]): Promise<any> {
+    async sendMessage(
+        data: any,
+        transfer?: Transferable[],
+        options?: { skipSyncTracking?: boolean }
+    ): Promise<any> {
         if (!this.worker) {
             throw new Error('Worker not initialized');
         }
@@ -1859,7 +1878,8 @@ export class FontCompilation {
                     transferList
                 );
                 if (
-                    messageType === 'seedYdoc' &&
+                    (messageType === 'seedYdoc' ||
+                        messageType === 'replaceYdocDocuments') &&
                     Array.isArray(message.documents)
                 ) {
                     const seenBuffers = new Set<Transferable>(transferList);
@@ -1908,7 +1928,7 @@ export class FontCompilation {
             }
         });
 
-        if (isDocumentMutation) {
+        if (isDocumentMutation && !options?.skipSyncTracking) {
             this.trackWorkerDocumentSync(requestPromise);
         }
 

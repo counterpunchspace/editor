@@ -1226,5 +1226,74 @@ describe('FontCompilation worker document readiness', () => {
             expect(fontCompilation.workerCacheDocumentReady).toBe(true);
             expect(fontCompilation.workerHoldsDocument('font-core')).toBe(true);
         });
+
+        test('tracks each logical document sync once and transfers replaceYdocDocuments buffers', async () => {
+            const Y = require('yjs');
+            const { fontCompilation } = createReadyFontCompilation();
+            const worker = fontCompilation.worker;
+
+            const doc = new Y.Doc();
+            doc.getMap('font').set('upm', 1000);
+            const seedBytes = Y.encodeStateAsUpdate(doc);
+            const seedPromise = fontCompilation.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: seedBytes }
+            ]);
+            await Promise.resolve();
+            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(1);
+            const seedCall = worker.postMessage.mock.calls.at(-1);
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: seedCall[0].id,
+                    type: 'seedYdoc',
+                    success: true
+                }
+            });
+            await seedPromise;
+            await fontCompilation.awaitWorkerDocumentSync();
+            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(0);
+
+            const replaceBytes = new Uint8Array([10, 20, 30, 40]);
+            const replaceBuffer = replaceBytes.buffer;
+            const replacePromise = fontCompilation.replaceWorkerDocuments([
+                { documentId: 'glyph:a', bytes: replaceBytes }
+            ]);
+            await Promise.resolve();
+            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(1);
+            const replaceCall = worker.postMessage.mock.calls.at(-1);
+            expect(replaceCall[0].type).toBe('replaceYdocDocuments');
+            expect(replaceCall[1]).toContain(replaceBuffer);
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: replaceCall[0].id,
+                    type: 'replaceYdocDocuments',
+                    success: true
+                }
+            });
+            await replacePromise;
+            await fontCompilation.awaitWorkerDocumentSync();
+            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(0);
+
+            const mirrorPromise = fontCompilation.mirrorYjsUpdate({
+                documentId: 'font-core',
+                update: new Uint8Array([7, 8, 9])
+            });
+            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(1);
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+            const mirrorCall = worker.postMessage.mock.calls.at(-1);
+            expect(mirrorCall[0].type).toBe('applyYjsUpdate');
+            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(1);
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: mirrorCall[0].id,
+                    type: 'applyYjsUpdate',
+                    success: true
+                }
+            });
+            await mirrorPromise;
+            await fontCompilation.awaitWorkerDocumentSync();
+            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(0);
+        });
     });
 });

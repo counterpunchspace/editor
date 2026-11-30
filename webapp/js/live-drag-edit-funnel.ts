@@ -34,6 +34,10 @@ function isThenable(
     );
 }
 
+type QueuedLiveDragEditRequest = LiveDragEditRequest & {
+    finishOnDrain: boolean;
+};
+
 /**
  * One serializer for pointer-drag and keyboard live previews.
  * Mouse-up drops a queued drag frame. Keyboard commit waits for the
@@ -41,7 +45,7 @@ function isThenable(
  */
 export class LiveDragEditFunnel {
     private runningRequest: Promise<void> | null = null;
-    private queuedRequest: LiveDragEditRequest | null = null;
+    private queuedRequest: QueuedLiveDragEditRequest | null = null;
     private commitTimer: number | null = null;
     private pendingCommit: (() => Promise<void>) | null = null;
     private prepareChain: Promise<void> = Promise.resolve();
@@ -52,7 +56,7 @@ export class LiveDragEditFunnel {
             this.queueKeyboardPreview(request);
             return;
         }
-        this.queuedRequest = request;
+        this.queuedRequest = { ...request, finishOnDrain: false };
         this.startNextRequest();
     }
 
@@ -91,10 +95,7 @@ export class LiveDragEditFunnel {
 
     async drainAndClearQueued(): Promise<void> {
         await this.prepareChain.catch(() => undefined);
-        const finishQueued = this.queuedRequest
-            ? this.queuedRequest.render != null ||
-              this.queuedRequest.prepare != null
-            : false;
+        const finishQueued = this.queuedRequest?.finishOnDrain ?? false;
         if (!finishQueued) {
             this.queuedRequest = null;
         }
@@ -202,7 +203,8 @@ export class LiveDragEditFunnel {
         request.render?.();
         this.queuedRequest = {
             ...request,
-            prepare: undefined
+            prepare: undefined,
+            finishOnDrain: true
         };
         this.startNextRequest();
     }

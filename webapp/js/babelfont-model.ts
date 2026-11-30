@@ -4209,7 +4209,11 @@ function recordDrawingShapesGeometryChange(
         } else if (
             Boolean(oldNodes) !== Boolean(newNodes) ||
             oldShape?.id !== newShape?.id ||
-            oldShape?.reference !== newShape?.reference
+            oldShape?.reference !== newShape?.reference ||
+            JSON.stringify(oldShape?.location) !==
+                JSON.stringify(newShape?.location) ||
+            JSON.stringify(oldShape?.format_specific) !==
+                JSON.stringify(newShape?.format_specific)
         ) {
             topologyChanged = true;
             break;
@@ -4236,11 +4240,14 @@ function recordDrawingShapesGeometryChange(
             );
             continue;
         }
-        if (newShape?.transform) {
+        if (
+            JSON.stringify(oldShape?.transform) !==
+            JSON.stringify(newShape?.transform)
+        ) {
             recordPathChangeAndMarkDirty(
                 [...drawingPath, 'shapes', i, 'transform'],
                 oldShape?.transform,
-                newShape.transform
+                newShape?.transform
             );
         }
     }
@@ -7564,35 +7571,7 @@ export class Drawing extends ArrayElementBase {
 
             withSuppressedMetricsKeyRecompute(() => {
                 withSuppressedModelRecording(() => {
-                    translateDrawingContentsX(
-                        {
-                            shapes: this.shapes || [],
-                            anchors: this.anchors || [],
-                            getPathNodes: (shape) =>
-                                shape.isPath() ? shape.asPath().nodes : null,
-                            getOrCreateComponentTransform: (shape) => {
-                                if (!shape.isComponent()) {
-                                    return null;
-                                }
-
-                                const component = shape.asComponent();
-                                if (!component.transform) {
-                                    component.transform =
-                                        DecomposedAffineTransform.identity();
-                                } else if (Array.isArray(component.transform)) {
-                                    component.transform =
-                                        DecomposedAffineTransform.fromAffine(
-                                            component.transform
-                                        );
-                                }
-                                return component.transform;
-                            },
-                            shiftAnchor: (anchor, deltaX) => {
-                                anchor.x += deltaX;
-                            }
-                        },
-                        offset
-                    );
+                    this._translateContentsX(offset);
 
                     const bbox = this.getBoundingBox(false);
                     this.width = bbox
@@ -7634,6 +7613,38 @@ export class Drawing extends ArrayElementBase {
         recordAndMarkDirty(this, 'width', oldWidth, this.data.width);
     }
 
+    private _translateContentsX(deltaX: number): void {
+        translateDrawingContentsX(
+            {
+                shapes: this.shapes || [],
+                anchors: this.anchors || [],
+                getPathNodes: (shape) =>
+                    shape.isPath() ? shape.asPath().nodes : null,
+                getOrCreateComponentTransform: (shape) => {
+                    if (!shape.isComponent()) {
+                        return null;
+                    }
+
+                    const component = shape.asComponent();
+                    if (!component.transform) {
+                        component.transform =
+                            DecomposedAffineTransform.identity();
+                    } else if (Array.isArray(component.transform)) {
+                        component.transform =
+                            DecomposedAffineTransform.fromAffine(
+                                component.transform
+                            );
+                    }
+                    return component.transform;
+                },
+                shiftAnchor: (anchor, offset) => {
+                    anchor.x += offset;
+                }
+            },
+            deltaX
+        );
+    }
+
     /**
      * Keep an existing background drawing aligned with a foreground X shift.
      * Virtual empty backgrounds remain unmaterialized and are intentionally ignored.
@@ -7659,35 +7670,7 @@ export class Drawing extends ArrayElementBase {
         const oldAnchors = cloneForHistory(backgroundData.anchors || []);
 
         withSuppressedModelRecording(() => {
-            translateDrawingContentsX(
-                {
-                    shapes: background.shapes || [],
-                    anchors: background.anchors || [],
-                    getPathNodes: (shape) =>
-                        shape.isPath() ? shape.asPath().nodes : null,
-                    getOrCreateComponentTransform: (shape) => {
-                        if (!shape.isComponent()) {
-                            return null;
-                        }
-
-                        const component = shape.asComponent();
-                        if (!component.transform) {
-                            component.transform =
-                                DecomposedAffineTransform.identity();
-                        } else if (Array.isArray(component.transform)) {
-                            component.transform =
-                                DecomposedAffineTransform.fromAffine(
-                                    component.transform
-                                );
-                        }
-                        return component.transform;
-                    },
-                    shiftAnchor: (anchor, offset) => {
-                        anchor.x += offset;
-                    }
-                },
-                deltaX
-            );
+            background._translateContentsX(deltaX);
         });
 
         recordDrawingShapesGeometryChange(

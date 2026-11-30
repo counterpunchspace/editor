@@ -44,19 +44,19 @@ export const cloudPluginMeasureMethods = {
         });
         const assetId = asset.id;
         this._eligibility = null;
-        const { token, roomUrl } = await this._fetchRoomToken(assetId);
-        const seeder = new CloudAdapter({
-            assetId,
-            websiteBaseUrl: this._websiteBaseUrl
-        });
-        const startedAt = performance.now();
+        let seeder: CloudAdapter | null = null;
         try {
+            const { token, roomUrl } = await this._fetchRoomToken(assetId);
+            seeder = new CloudAdapter({
+                assetId,
+                websiteBaseUrl: this._websiteBaseUrl
+            });
+            const startedAt = performance.now();
             const seeded = await seeder.seedDocumentSet(
                 token,
                 roomUrl,
                 seed.shards,
                 seed.glyphCount,
-                undefined,
                 ioOptions
             );
             const seedMs = performance.now() - startedAt;
@@ -77,7 +77,7 @@ export const cloudPluginMeasureMethods = {
             await this._abortPendingAsset(assetId).catch(() => undefined);
             throw error;
         } finally {
-            seeder.disconnect();
+            seeder?.disconnect();
         }
     },
 

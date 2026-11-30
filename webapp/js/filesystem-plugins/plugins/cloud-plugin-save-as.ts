@@ -42,16 +42,19 @@ export const cloudPluginSaveAsMethods = {
         // The account now owns one more font.
         this._eligibility = null;
 
-        const { token, roomUrl } = await this._fetchRoomToken(assetId);
-        this._disconnectCurrent();
-        seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);
-        const seeder = new CloudAdapter({
-            assetId,
-            websiteBaseUrl: this._websiteBaseUrl
-        });
+        let token: string;
+        let roomUrl: string;
+        let seeder: CloudAdapter | null = null;
         let seededCheckpointLogId: number | null = null;
         let seedReceipts: CloudSeededShardAttestation[] = [];
         try {
+            ({ token, roomUrl } = await this._fetchRoomToken(assetId));
+            this._disconnectCurrent();
+            seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);
+            seeder = new CloudAdapter({
+                assetId,
+                websiteBaseUrl: this._websiteBaseUrl
+            });
             const seeded = await seedDocumentSetWithProgress({
                 seeder,
                 token,
@@ -82,7 +85,7 @@ export const cloudPluginSaveAsMethods = {
             });
             throw error;
         } finally {
-            seeder.disconnect();
+            seeder?.disconnect();
         }
 
         this._disconnectCurrent();
@@ -138,10 +141,4 @@ export const cloudPluginSaveAsMethods = {
 
         return assetId;
     }
-
-    /**
-     * Seed the current in-memory font to a new pending asset using the same
-     * HTTP path as Save As, with an explicit shard POST concurrency.
-     * Does not attach a live WebSocket. Used by the shard-I/O bench.
-     */
 };
