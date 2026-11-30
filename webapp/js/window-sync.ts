@@ -543,6 +543,7 @@ export class WindowSync {
     private _hydrationServeChain: Promise<void> = Promise.resolve();
     private _missingGlyphHydrationTimer: ReturnType<typeof setTimeout> | null =
         null;
+    private _pendingMissingWorkingGlyphIds = new Set<string>();
     private _missingGlyphHydrationNames = new Set<string>();
     private _hydrationRequests = new Map<
         string,
@@ -1339,17 +1340,17 @@ export class WindowSync {
         if (window.windowRole?.isLinkedWindow?.() !== true) {
             return;
         }
-        const names = workingGlyphIds
-            .filter(
-                (glyphId) =>
-                    !this._bridge.hasResidentGlyphDocument?.(
-                        glyphDocumentId(glyphId)
-                    )
-            )
-            .map((glyphId) => this._glyphNameForId(glyphId))
-            .filter((name): name is string => !!name)
-            .filter((name) => !this._missingGlyphHydrationNames.has(name));
-        if (!names.length) {
+        for (const glyphId of workingGlyphIds) {
+            if (
+                glyphId &&
+                !this._bridge.hasResidentGlyphDocument?.(
+                    glyphDocumentId(glyphId)
+                )
+            ) {
+                this._pendingMissingWorkingGlyphIds.add(glyphId);
+            }
+        }
+        if (!this._pendingMissingWorkingGlyphIds.size) {
             return;
         }
         if (this._missingGlyphHydrationTimer !== null) {
@@ -1357,9 +1358,28 @@ export class WindowSync {
         }
         this._missingGlyphHydrationTimer = setTimeout(() => {
             this._missingGlyphHydrationTimer = null;
-            const requested = names.filter(
-                (name) => !this._missingGlyphHydrationNames.has(name)
-            );
+            if (this._destroyed) {
+                return;
+            }
+            const candidateIds = [...this._pendingMissingWorkingGlyphIds];
+            this._pendingMissingWorkingGlyphIds.clear();
+            const requested = [
+                ...new Set(
+                    candidateIds
+                        .filter(
+                            (glyphId) =>
+                                !this._bridge.hasResidentGlyphDocument?.(
+                                    glyphDocumentId(glyphId)
+                                )
+                        )
+                        .map((glyphId) => this._glyphNameForId(glyphId))
+                        .filter((name): name is string => !!name)
+                        .filter(
+                            (name) =>
+                                !this._missingGlyphHydrationNames.has(name)
+                        )
+                )
+            ];
             if (!requested.length) {
                 return;
             }
@@ -1800,6 +1820,7 @@ export class WindowSync {
             clearTimeout(this._missingGlyphHydrationTimer);
             this._missingGlyphHydrationTimer = null;
         }
+        this._pendingMissingWorkingGlyphIds.clear();
         if (this._mainPingTimer !== null) {
             clearInterval(this._mainPingTimer);
             this._mainPingTimer = null;

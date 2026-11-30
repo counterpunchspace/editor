@@ -131,7 +131,6 @@ export type CloudLiveSessionOptions = {
     onTransferActivityChange?: (activity: CloudTransferActivity) => void;
     refreshCredentials?: () => Promise<{ token: string; roomUrl: string }>;
     keepRequestedGlyphSockets?: boolean;
-    generationId?: string | null;
     /** Fired once the shard sockets exist, before the ready barrier. */
     onSocketsReady?: () => void;
     /**
@@ -1036,17 +1035,6 @@ export class CloudLiveSession {
         if (!collaborationMessage) {
             return Promise.reject(new MissingEnvelopeError(resolvedId));
         }
-        // Glyphs without a socket write their own row in their HTTP outbox;
-        // every other document writes its row under its own id.
-        const socketDocumentId =
-            resolvedId.startsWith('glyph:') &&
-            !(
-                (this._adapters.has(resolvedId) ||
-                    this._connectingAdapters.has(resolvedId)) &&
-                !this._hasHttpBacklog(resolvedId)
-            )
-                ? null
-                : resolvedId;
         if (this._isReadOnly()) {
             // A linked window's edit crossed the lock (it was made before
             // main's read-only verdict reached that window). It can't be
@@ -1082,10 +1070,10 @@ export class CloudLiveSession {
         } catch (error) {
             return Promise.reject(error);
         }
-        if (!socketDocumentId) {
+        if (httpRow !== null) {
             // The glyph's HTTP outbox writes its row; the relay is durable
             // only once that row is, never when it is merely queued.
-            return (httpRow ?? Promise.resolve(false)).then((durable) => {
+            return httpRow.then((durable) => {
                 recordCollabTrace('relay-sent', [], {
                     document: resolvedId,
                     socket: false,
@@ -1096,13 +1084,13 @@ export class CloudLiveSession {
         }
         // The row takes its place in the document's write chain now, among
         // this window's own rows, so the WAL keeps arrival order.
-        return this._inWalOrder(socketDocumentId, dependsOn, async () => {
+        return this._inWalOrder(resolvedId, dependsOn, async () => {
             let durable = true;
             try {
                 durable = await this._writeOutgoingRow(
                     update,
                     collaborationMessage,
-                    socketDocumentId,
+                    resolvedId,
                     dependsOn,
                     { handToHttpIfSocketClosed: true }
                 );
@@ -1425,22 +1413,7 @@ export class CloudLiveSession {
                 );
                 throw tooLarge;
             }
-            if (!options.staged) {
-                // A staged row waits for its burst; nothing is sent yet.
-                const adapter = this._adapters.get(resolvedDocumentId);
-                if (adapter) {
-                    adapter.noteOutboundWalReady?.();
-                } else if (
-                    options.handToHttpIfSocketClosed &&
-                    !this._disconnected &&
-                    resolvedDocumentId.startsWith('glyph:') &&
-                    !this._connectingAdapters.has(resolvedDocumentId)
-                ) {
-                    // The glyph's socket closed while this WAL write was in
-                    // flight: hand its unsent rows to HTTP so none strand.
-                    this._queueWalRowsForHttp(new Set([resolvedDocumentId]));
-                }
-            }
+            this._notifyOutgoingRowWritten(resolvedDocumentId, options);
             pushCollabIntegrityEvent('persist-outgoing', {
                 documentId: documentId || FONT_CORE_DOCUMENT_ID,
                 bytes: update.length,
@@ -1468,21 +1441,33 @@ export class CloudLiveSession {
                     });
                 }
                 this._emitPendingSyncCount();
-                const adapter = this._adapters.get(resolvedDocumentId);
-                if (adapter) {
-                    adapter.noteOutboundWalReady?.();
-                } else if (
-                    options.handToHttpIfSocketClosed &&
-                    !options.staged &&
-                    !this._disconnected &&
-                    resolvedDocumentId.startsWith('glyph:') &&
-                    !this._connectingAdapters.has(resolvedDocumentId)
-                ) {
-                    this._queueWalRowsForHttp(new Set([resolvedDocumentId]));
-                }
+                this._notifyOutgoingRowWritten(resolvedDocumentId, options);
                 throw error;
             }
             throw error;
+        }
+    }
+
+    private _notifyOutgoingRowWritten(
+        resolvedDocumentId: string,
+        options: { staged?: boolean; handToHttpIfSocketClosed?: boolean }
+    ): void {
+        if (options.staged) {
+            // A staged row waits for its burst; nothing is sent yet.
+            return;
+        }
+        const adapter = this._adapters.get(resolvedDocumentId);
+        if (adapter) {
+            adapter.noteOutboundWalReady?.();
+        } else if (
+            options.handToHttpIfSocketClosed &&
+            !this._disconnected &&
+            resolvedDocumentId.startsWith('glyph:') &&
+            !this._connectingAdapters.has(resolvedDocumentId)
+        ) {
+            // The glyph's socket closed while this WAL write was in flight:
+            // hand its unsent rows to HTTP so none strand.
+            this._queueWalRowsForHttp(new Set([resolvedDocumentId]));
         }
     }
 
@@ -1503,12 +1488,6 @@ export class CloudLiveSession {
             );
             return false;
         }
-    }
-
-    async applyConfirmedGeneration(
-        _generationId: string | null
-    ): Promise<void> {
-        // Generation quarantine removed; live rooms are the sole content truth.
     }
 
     async waitForGlyphAndDepsDurability(): Promise<{
@@ -2036,6 +2015,11 @@ export class CloudLiveSession {
                         packet.clientTransactionId
                 );
             if (existing) {
+                this._wal.releaseStaged({
+                    assetId: this._options.assetId,
+                    documentId,
+                    clientTransactionId: packet.clientTransactionId
+                });
                 packet.walRecord = existing;
                 packet.written = true;
                 return this._wal.health === 'ready';
@@ -2492,7 +2476,10 @@ export class CloudLiveSession {
                 this._reportKeptEdits(this._keptEditCount());
             },
             refreshCredentials: async (options) => {
-                await this._refreshCredentialsOnce(options);
+                const refreshed = await this._refreshCredentialsOnce(options);
+                if (!refreshed) {
+                    throw new Error('Cloud credential refresh failed');
+                }
                 return {
                     token: this._token,
                     roomUrl: normalizeCloudShardWebSocketUrl(

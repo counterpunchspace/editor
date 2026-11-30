@@ -358,26 +358,41 @@ fn get_or_interpolate_cached_layer(
     Ok(interpolated)
 }
 
-pub fn interpolate_glyph_json_cached_for_domain(
+struct LayerCacheGuard<'a> {
+    cache_key: &'a str,
+    layers: RefCell<HashMap<String, Layer>>,
+}
+
+impl Drop for LayerCacheGuard<'_> {
+    fn drop(&mut self) {
+        persist_layer_cache(self.cache_key, &self.layers);
+    }
+}
+
+fn interpolate_glyph_json_cached_for_domain_inner(
     font: &babelfont::Font,
     glyph_name: &str,
     location_json: &str,
     extrapolate: bool,
     domain: &str,
-) -> Result<String, JsValue> {
+) -> Result<String, String> {
     let normalized_location = normalize_location_json(location_json);
     let cache_key = layer_cache_key(normalized_location, extrapolate, domain);
-    let (location_map, design_location) = parse_userspace_location(font, normalized_location)?;
-    let layer_cache = ensure_layer_cache_for_key(&cache_key);
+    let (location_map, design_location) =
+        parse_userspace_location(font, normalized_location).map_err(|e| format!("{e:?}"))?;
+    let layer_cache_guard = LayerCacheGuard {
+        cache_key: &cache_key,
+        layers: ensure_layer_cache_for_key(&cache_key),
+    };
 
     let layer = get_or_interpolate_cached_layer(
         font,
         glyph_name,
         &design_location,
         extrapolate,
-        &layer_cache,
+        &layer_cache_guard.layers,
     )
-    .map_err(|e| JsValue::from_str(&format!("Interpolation failed: {}", e)))?;
+    .map_err(|e| format!("Interpolation failed: {}", e))?;
 
     let json_cache: RefCell<HashMap<String, JsonValue>> = RefCell::new(HashMap::new());
     let mut result = serialize_layer_with_components_cached(
@@ -385,28 +400,44 @@ pub fn interpolate_glyph_json_cached_for_domain(
         font,
         &design_location,
         extrapolate,
-        &layer_cache,
+        &layer_cache_guard.layers,
         &json_cache,
     )
-    .map_err(|e| JsValue::from_str(&format!("Serialization error: {}", e)))?;
+    .map_err(|e| format!("Serialization error: {}", e))?;
 
     let vertical_metrics = interpolate_vertical_metrics(font, &design_location, extrapolate)
-        .map_err(|e| JsValue::from_str(&format!("Vertical metrics interpolation error: {}", e)))?;
+        .map_err(|e| format!("Vertical metrics interpolation error: {}", e))?;
 
     if let Some(obj) = result.as_object_mut() {
         obj.insert(
             "_interpolationLocation".to_string(),
             serde_json::to_value(&location_map)
-                .map_err(|e| JsValue::from_str(&format!("Failed to serialize location: {}", e)))?,
+                .map_err(|e| format!("Failed to serialize location: {}", e))?,
         );
         obj.insert("_verticalMetrics".to_string(), vertical_metrics);
     }
 
     record_component_dependencies(font, &layer, glyph_name);
-    persist_layer_cache(&cache_key, &layer_cache);
+    drop(layer_cache_guard);
 
-    serde_json::to_string(&result)
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize result: {}", e)))
+    serde_json::to_string(&result).map_err(|e| format!("Failed to serialize result: {}", e))
+}
+
+pub fn interpolate_glyph_json_cached_for_domain(
+    font: &babelfont::Font,
+    glyph_name: &str,
+    location_json: &str,
+    extrapolate: bool,
+    domain: &str,
+) -> Result<String, JsValue> {
+    interpolate_glyph_json_cached_for_domain_inner(
+        font,
+        glyph_name,
+        location_json,
+        extrapolate,
+        domain,
+    )
+    .map_err(|e| JsValue::from_str(&e))
 }
 
 pub fn get_glyphs_outlines(
@@ -1175,4 +1206,51 @@ pub fn get_glyphs_overview_binary(
         }
     }
     Ok(packet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m8_interpolate_error_preserves_existing_layer_cache() {
+        clear_outline_cache();
+
+        let location_json = "{}";
+        let cache_key = layer_cache_key(location_json, false, "");
+        {
+            let mut guard = LAYER_CACHE.lock().unwrap();
+            let mut layers = HashMap::new();
+            layers.insert("A".to_string(), babelfont::Layer::default());
+            let mut order = VecDeque::new();
+            order.push_back("A".to_string());
+            *guard = Some(LayerCache {
+                cache_key: cache_key.clone(),
+                layers,
+                order,
+            });
+        }
+
+        // Empty font: interpolating "missing_glyph" returns Err.
+        let empty_font = babelfont::Font::new();
+        let result = interpolate_glyph_json_cached_for_domain_inner(
+            &empty_font,
+            "missing_glyph",
+            location_json,
+            false,
+            "",
+        );
+        assert!(result.is_err(), "missing glyph should return Err");
+
+        let guard = LAYER_CACHE.lock().unwrap();
+        let cached = guard
+            .as_ref()
+            .expect("LAYER_CACHE must remain populated after error");
+        assert!(
+            cached.layers.contains_key("A"),
+            "existing LAYER_CACHE entry 'A' must not be dropped when another glyph fails"
+        );
+        drop(guard);
+        clear_outline_cache();
+    }
 }

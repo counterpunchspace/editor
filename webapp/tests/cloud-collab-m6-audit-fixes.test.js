@@ -160,10 +160,6 @@ describe('Mega-Round 6 cloud collab audit fixes', () => {
             CloudLiveSession.prototype,
             'syncLiveDocumentIds'
         ).mockResolvedValue(undefined);
-        jest.spyOn(
-            CloudLiveSession.prototype,
-            'applyConfirmedGeneration'
-        ).mockResolvedValue(undefined);
         jest.spyOn(plugin, '_upgradeRoomLayoutOnOpen').mockImplementation(
             async () => {
                 plugin._disconnectCurrent();

@@ -950,10 +950,12 @@ export function fillGlyphYMap(
     glyphJson: Record<string, unknown>,
     glyphMap: Y.Map<unknown>
 ): void {
+    let wroteLayers = false;
     for (const [gk, gv] of Object.entries(glyphJson)) {
         if (gk === 'layers' && Array.isArray(gv)) {
             const drawingsMap = new Y.Map();
             const drawingOrder = new Y.Array<unknown>();
+            const seenIds = new Set<string>();
             for (const drawingJson of gv as Record<string, unknown>[]) {
                 const drawingId = drawingJson?.id;
                 if (typeof drawingId !== 'string' || !drawingId.length) {
@@ -962,11 +964,19 @@ export function fillGlyphYMap(
                         'glyph creation'
                     );
                 }
+                if (seenIds.has(drawingId)) {
+                    throw new RestingDrawingWriteError(
+                        `drawing “${drawingId}” appears twice`,
+                        'glyph creation'
+                    );
+                }
+                seenIds.add(drawingId);
                 drawingsMap.set(drawingId, drawingToYMap(drawingJson));
                 drawingOrder.push([drawingId]);
             }
             glyphMap.set('layers', drawingsMap);
             glyphMap.set('layerOrder', drawingOrder);
+            wroteLayers = true;
         } else if (
             gk === 'layers' &&
             gv &&
@@ -996,11 +1006,16 @@ export function fillGlyphYMap(
             }
             glyphMap.set('layers', drawingsMap);
             glyphMap.set('layerOrder', drawingOrder);
+            wroteLayers = true;
         } else if (gk === 'codepoints' && Array.isArray(gv)) {
             glyphMap.set('codepoints', createMembershipMap(gv.map(String)));
         } else {
             glyphMap.set(gk, toYType(gv));
         }
+    }
+    if (!wroteLayers) {
+        glyphMap.set('layers', new Y.Map<unknown>());
+        glyphMap.set('layerOrder', new Y.Array<unknown>());
     }
 }
 
@@ -2544,6 +2559,10 @@ function deleteNormalizedShapePath(
     if (!geometryHasNormalizedStorage(drawingMap)) {
         return false;
     }
+    if (rest.length === 1) {
+        writeDrawingGeometry(drawingMap, [], toYType);
+        return true;
+    }
     const shapes = readDrawingGeometry(drawingMap);
     if (!shapes) {
         return false;
@@ -3207,12 +3226,14 @@ export function setYPath(
     if (
         current instanceof Y.Map &&
         typeof lastSeg === 'number' &&
-        path.length >= 3 &&
-        MEMBERSHIP_DICT_KEYS.has(String(path[path.length - 3]))
+        ((path.length >= 2 && path[path.length - 2] === 'codepoints') ||
+            (path.length >= 3 &&
+                MEMBERSHIP_DICT_KEYS.has(String(path[path.length - 3]))))
     ) {
-        const names = membershipMapToArray(current, false).map(String);
-        const next = [...names];
-        if (lastSeg < next.length) {
+        const isCodepoints = path[path.length - 2] === 'codepoints';
+        const items = membershipMapToArray(current, isCodepoints).map(String);
+        const next = [...items];
+        if (lastSeg >= 0 && lastSeg < next.length) {
             next[lastSeg] = String(value);
         } else if (lastSeg === next.length) {
             next.push(String(value));
@@ -3234,18 +3255,22 @@ export function setYPath(
         return;
     }
 
+    const isMonolithicDrawingPath =
+        path.length === 4 && path[0] === 'glyphs' && path[2] === 'layers';
+    const isShardedDrawingPath = path.length === 2 && path[0] === 'layers';
     if (
         current instanceof Y.Map &&
-        path.length === 4 &&
-        path[0] === 'glyphs' &&
-        path[2] === 'layers' &&
+        (isMonolithicDrawingPath || isShardedDrawingPath) &&
         isPlainObject(value)
     ) {
         const existingDrawing = current.get(lastSegStr);
         if (isYMap(existingDrawing)) {
+            const glyphName = isMonolithicDrawingPath
+                ? String(path[1])
+                : String(yMapGet(root, 'name') ?? '');
             applyDrawingDelta(
                 root,
-                String(path[1]),
+                glyphName,
                 lastSegStr,
                 value as Record<string, unknown>
             );

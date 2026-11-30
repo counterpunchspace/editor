@@ -3337,8 +3337,11 @@ export class CloudPlugin extends FilesystemPlugin {
             context
         );
 
-    private _catchUpFromCoreRevisionMap(): void {
-        cloudPluginCatchUpMethods._catchUpFromCoreRevisionMap.call(this);
+    private _catchUpFromCoreRevisionMap(extraUnloadedIds?: string[]): void {
+        cloudPluginCatchUpMethods._catchUpFromCoreRevisionMap.call(
+            this,
+            extraUnloadedIds
+        );
     }
 
     private _catchUpMissingCatalogGlyphs(): void {
@@ -3949,7 +3952,6 @@ export class CloudPlugin extends FilesystemPlugin {
         checkpointLogId?: number | null;
         connectedTimeoutMs?: number;
         reportConnectionStatus?: boolean;
-        generationId?: string;
     }): Promise<void> {
         window.windowSync?.notifyCloudBootstrapPending?.();
         this.clearAssetNotice(options.assetId, WRITE_ACCESS_LOST_NOTICE);
@@ -3960,7 +3962,6 @@ export class CloudPlugin extends FilesystemPlugin {
             roomUrl: options.roomUrl,
             bridge: options.bridge,
             bootstrapMode: options.bootstrapMode ?? 'skip',
-            generationId: options.generationId,
             ...(options.checkpointLogId !== undefined
                 ? { checkpointLogId: options.checkpointLogId }
                 : {}),
@@ -4013,9 +4014,6 @@ export class CloudPlugin extends FilesystemPlugin {
             },
             refreshCredentials: async () => {
                 const next = await this._fetchRoomToken(options.assetId);
-                await session.applyConfirmedGeneration(
-                    next.generationId || null
-                );
                 return { token: next.token, roomUrl: next.roomUrl };
             },
             // Viewers hold one glyph socket like editors. Edits to the other
@@ -4094,7 +4092,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         this._attachingSession = null;
         this._liveSession = session;
-        await session.applyConfirmedGeneration(options.generationId || null);
         this._cloudAdapter = session.coreAdapter;
         this._startTrackingActiveAssetSize(options.assetId, options.bridge);
         this._startEditingSubsetSync(options.bridge);
@@ -4555,7 +4552,6 @@ export class CloudPlugin extends FilesystemPlugin {
     private async _fetchRoomToken(assetId: string): Promise<{
         token: string;
         roomUrl: string;
-        generationId?: string;
     }> {
         const url = `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(assetId)}/room-token`;
         const resp = await fetch(url, {
@@ -4575,7 +4571,6 @@ export class CloudPlugin extends FilesystemPlugin {
             roomUrl?: string;
             code?: string;
             error?: string;
-            generationId?: string;
             subscriptionLapse?: { state?: string; message?: string };
         } = {};
         try {
@@ -4627,8 +4622,7 @@ export class CloudPlugin extends FilesystemPlugin {
         this._cacheAssetRole(assetId, extractRoleFromRoomToken(data.token));
         return {
             token: data.token,
-            roomUrl: data.roomUrl,
-            generationId: data.generationId
+            roomUrl: data.roomUrl
         };
     }
 

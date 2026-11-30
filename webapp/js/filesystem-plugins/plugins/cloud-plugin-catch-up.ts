@@ -99,28 +99,22 @@ export const cloudPluginCatchUpMethods = {
                 knownRevisions.has(glyphId)
             );
         }
+        const isCoreChange =
+            !context.documentId || context.documentId === FONT_CORE_DOCUMENT_ID;
+        if (isCoreChange) {
+            this._catchUpFromCoreRevisionMap(glyphIds);
+            return;
+        }
         if (!glyphIds.length) {
-            if (
-                !context.documentId ||
-                context.documentId === FONT_CORE_DOCUMENT_ID
-            ) {
-                this._catchUpFromCoreRevisionMap();
-            }
             return;
         }
         // Catalog additions and revision stamps name glyphs this window may
         // never have opened. Fetch those shards and materialize them; a sparse
         // working-set filter would leave the peer without the owner's new glyph.
         this._enqueueGlyphCatchUp(glyphIds, { includeUnloaded: true });
-        if (
-            !context.documentId ||
-            context.documentId === FONT_CORE_DOCUMENT_ID
-        ) {
-            this._catchUpFromCoreRevisionMap();
-        }
     },
 
-    _catchUpFromCoreRevisionMap(): void {
+    _catchUpFromCoreRevisionMap(extraUnloadedIds: string[] = []): void {
         const bridge = this._activeAssetSizeBridge;
         if (!bridge) {
             return;
@@ -144,16 +138,45 @@ export const cloudPluginCatchUpMethods = {
         }
         this._glyphRevisionSnapshotReady = true;
         this._seenGlyphRevisions = next;
-        if (changed.length) {
-            this._enqueueGlyphCatchUp(changed, { includeUnloaded: true });
+        const unloaded = [...new Set([...extraUnloadedIds, ...changed])];
+        if (unloaded.length) {
+            this._enqueueGlyphCatchUp(unloaded, { includeUnloaded: true });
         }
+        const alreadyEnqueued = new Set(unloaded);
         const subsetIds = this._editingSubsetGlyphIdsForCatchUp(bridge);
         const staleIds = this._staleGlyphIdsForCatchUp(bridge).filter(
             (glyphId) =>
                 this._glyphIdEligibleForCatchUp(bridge, glyphId, subsetIds)
         );
-        this._enqueueGlyphCatchUp([...new Set([...subsetIds, ...staleIds])]);
-        this._catchUpMissingCatalogGlyphs();
+        const missingCatalogIds =
+            cloudPluginCatchUpMethods._missingCatalogGlyphIds.call(
+                this,
+                bridge
+            );
+        const remaining = [
+            ...new Set([...subsetIds, ...staleIds, ...missingCatalogIds])
+        ].filter((glyphId) => !alreadyEnqueued.has(glyphId));
+        if (remaining.length) {
+            this._enqueueGlyphCatchUp(remaining, { includeUnloaded: true });
+        }
+    },
+
+    _missingCatalogGlyphIds(bridge: PatchSyncEngine): string[] {
+        if (
+            !bridge ||
+            bridge.hasSparseWorkingSet?.() ||
+            window.windowRole?.isLinkedWindow?.() ||
+            typeof bridge.listLiveCatalogGlyphIds !== 'function' ||
+            typeof bridge.hasResidentGlyphDocument !== 'function'
+        ) {
+            return [];
+        }
+        return bridge
+            .listLiveCatalogGlyphIds()
+            .filter(
+                (glyphId) =>
+                    !bridge.hasResidentGlyphDocument(glyphDocumentId(glyphId))
+            );
     },
 
     /**
@@ -162,22 +185,10 @@ export const cloudPluginCatchUpMethods = {
      * catch-up, which can land before the committed-change listeners exist.
      */
     _catchUpMissingCatalogGlyphs(): void {
-        const bridge = this._activeAssetSizeBridge;
-        if (
-            !bridge ||
-            bridge.hasSparseWorkingSet?.() ||
-            window.windowRole?.isLinkedWindow?.() ||
-            typeof bridge.listLiveCatalogGlyphIds !== 'function' ||
-            typeof bridge.hasResidentGlyphDocument !== 'function'
-        ) {
-            return;
-        }
-        const missing = bridge
-            .listLiveCatalogGlyphIds()
-            .filter(
-                (glyphId) =>
-                    !bridge.hasResidentGlyphDocument(glyphDocumentId(glyphId))
-            );
+        const missing = cloudPluginCatchUpMethods._missingCatalogGlyphIds.call(
+            this,
+            this._activeAssetSizeBridge
+        );
         if (missing.length) {
             this._enqueueGlyphCatchUp(missing, { includeUnloaded: true });
         }
@@ -558,6 +569,8 @@ export const cloudPluginCatchUpMethods = {
             );
             this._glyphCatchUpAttempts.delete(target.documentId);
             this._glyphCatchUpForceBody.delete(glyphId);
+            this._glyphCatchUpAgain.delete(target.documentId);
+            bridge.noteGlyphCatchUpPending?.(target.documentId, false);
             bridge.markDocumentBroken?.(target.documentId, materializeError);
             cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
                 this,
@@ -703,6 +716,9 @@ export const cloudPluginCatchUpMethods = {
     },
 
     _scheduleGlyphCatchUpRetry(glyphIds: string[]): void {
+        if (!this._liveSession) {
+            return;
+        }
         const bridge = this._activeAssetSizeBridge ?? window.patchSyncEngine;
         for (const glyphId of glyphIds) {
             if (glyphId) {
@@ -713,7 +729,7 @@ export const cloudPluginCatchUpMethods = {
                 );
             }
         }
-        if (this._glyphCatchUpRetryTimer !== null || !this._liveSession) {
+        if (this._glyphCatchUpRetryTimer !== null) {
             return;
         }
         this._glyphCatchUpRetryTimer = window.setTimeout(() => {

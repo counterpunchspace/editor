@@ -6677,18 +6677,26 @@ class FontManager {
                 });
             });
         this.workerYjsSendQueue = queuedReseed.catch(() => undefined);
-        const cacheUpdatePromise = queuedReseed.then(() => undefined);
-        this.workerCacheUpdatePromise = cacheUpdatePromise;
-        // The failure reaches the caller through the promise returned
-        // below; this bookkeeping chain only clears the slot.
-        void cacheUpdatePromise
+        this.trackWorkerCacheUpdate(queuedReseed);
+        return queuedReseed;
+    }
+
+    private trackWorkerCacheUpdate(work: Promise<unknown>): Promise<void> {
+        const previous = this.workerCacheUpdatePromise;
+        const tracked = (
+            previous ? previous.catch(() => undefined).then(() => work) : work
+        ).then(() => undefined);
+        this.workerCacheUpdatePromise = tracked;
+        // The failure reaches the caller through `work`; this bookkeeping chain
+        // only clears the tail slot when no newer update has chained behind it.
+        void tracked
             .finally(() => {
-                if (this.workerCacheUpdatePromise === cacheUpdatePromise) {
+                if (this.workerCacheUpdatePromise === tracked) {
                     this.workerCacheUpdatePromise = null;
                 }
             })
             .catch(() => undefined);
-        return queuedReseed;
+        return tracked;
     }
 
     private enqueueWorkerPreviewSend<T>(runSend: () => Promise<T>): Promise<T> {
@@ -7014,28 +7022,12 @@ class FontManager {
         // apply_yjs_update, which clears PREVIEW_OVERLAY on every committed
         // document mutation.
         this.pendingFusedPreviewOverlay = null;
-        const previousWorkerCacheUpdatePromise = this.workerCacheUpdatePromise;
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
             update,
             changedGlyphs,
             options
         );
-        const cacheUpdatePromise = previousWorkerCacheUpdatePromise
-            ? previousWorkerCacheUpdatePromise
-                  .catch(() => undefined)
-                  .then(() => forwardedUpdatePromise)
-                  .then(() => undefined)
-            : forwardedUpdatePromise.then(() => undefined);
-        this.workerCacheUpdatePromise = cacheUpdatePromise;
-        // The failure reaches the caller through the promise returned
-        // below; this bookkeeping chain only clears the slot.
-        void cacheUpdatePromise
-            .finally(() => {
-                if (this.workerCacheUpdatePromise === cacheUpdatePromise) {
-                    this.workerCacheUpdatePromise = null;
-                }
-            })
-            .catch(() => undefined);
+        this.trackWorkerCacheUpdate(forwardedUpdatePromise);
 
         return await forwardedUpdatePromise;
     }
@@ -7880,14 +7872,8 @@ class FontManager {
         };
 
         const cacheUpdatePromise = run();
-        this.workerCacheUpdatePromise = cacheUpdatePromise;
-        try {
-            await cacheUpdatePromise;
-        } finally {
-            if (this.workerCacheUpdatePromise === cacheUpdatePromise) {
-                this.workerCacheUpdatePromise = null;
-            }
-        }
+        this.trackWorkerCacheUpdate(cacheUpdatePromise);
+        await cacheUpdatePromise;
     }
 
     /**
@@ -7906,14 +7892,8 @@ class FontManager {
             );
         })();
 
-        this.workerCacheUpdatePromise = cacheUpdatePromise;
-        try {
-            await cacheUpdatePromise;
-        } finally {
-            if (this.workerCacheUpdatePromise === cacheUpdatePromise) {
-                this.workerCacheUpdatePromise = null;
-            }
-        }
+        this.trackWorkerCacheUpdate(cacheUpdatePromise);
+        await cacheUpdatePromise;
     }
 
     async awaitWorkerCacheUpdate(): Promise<void> {
@@ -7973,14 +7953,8 @@ class FontManager {
             );
         })();
 
-        this.workerCacheUpdatePromise = refreshPromise;
-        try {
-            await refreshPromise;
-        } finally {
-            if (this.workerCacheUpdatePromise === refreshPromise) {
-                this.workerCacheUpdatePromise = null;
-            }
-        }
+        this.trackWorkerCacheUpdate(refreshPromise);
+        await refreshPromise;
     }
 
     async stageLiveDragPreviewFromModel(
@@ -8144,14 +8118,8 @@ class FontManager {
             };
         })();
 
-        this.workerCacheUpdatePromise = previewPromise;
-        try {
-            await previewPromise;
-        } finally {
-            if (this.workerCacheUpdatePromise === previewPromise) {
-                this.workerCacheUpdatePromise = null;
-            }
-        }
+        this.trackWorkerCacheUpdate(previewPromise);
+        await previewPromise;
 
         if (options?.dispatchGlyphChanged === false) {
             return;

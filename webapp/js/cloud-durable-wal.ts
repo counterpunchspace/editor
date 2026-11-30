@@ -179,7 +179,6 @@ function persistableRecord(record: CloudWalRecord): CloudWalRecord & {
 export class CloudDurableWal {
     private _health: CloudWalHealth = 'initializing';
     private _records = new Map<string, CloudWalRecord>();
-    private _loadedAssetId: string | null = null;
     private _db: IDBDatabase | null = null;
     private _openPromise: Promise<IDBDatabase> | null = null;
     private _changeListeners = new Set<() => void>();
@@ -574,7 +573,6 @@ export class CloudDurableWal {
                     this._unpersisted.delete(key);
                 }
             }
-            this._loadedAssetId = assetId;
             this._loaded = true;
             this._ensurePeerChannel();
             this._health = this._unpersisted.size ? 'unavailable' : 'ready';
@@ -748,7 +746,6 @@ export class CloudDurableWal {
             }
             this._records.set(stored.key, stored);
             this._unpersisted.add(stored.key);
-            this._loadedAssetId = record.assetId;
             this._health = 'unavailable';
             this._scheduleRecovery();
             this._emitChange();
@@ -766,7 +763,6 @@ export class CloudDurableWal {
             return;
         }
         this._records.set(stored.key, stored);
-        this._loadedAssetId = record.assetId;
         this._markPersisted(writtenKeys);
         this._emitChange();
     }
@@ -845,6 +841,8 @@ export class CloudDurableWal {
         for (const key of keys) {
             this._rememberAcknowledged(key);
             this._heldStaged.delete(key);
+            this._records.delete(key);
+            this._unpersisted.delete(key);
         }
         let deleteError: unknown = null;
         if (persistedKeys.length) {
@@ -860,10 +858,6 @@ export class CloudDurableWal {
                 }
                 this._scheduleRecovery();
             }
-        }
-        for (const key of keys) {
-            this._records.delete(key);
-            this._unpersisted.delete(key);
         }
         this._announceDropped(keys);
         this._emitChange();

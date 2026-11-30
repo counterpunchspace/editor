@@ -559,8 +559,7 @@ export const cloudPluginOpenMethods = {
                             token: liveTokenResponse.token,
                             roomUrl: liveTokenResponse.roomUrl,
                             bridge: liveBridge,
-                            bootstrapMode: 'skip',
-                            generationId: liveTokenResponse.generationId
+                            bootstrapMode: 'skip'
                         });
                         // Reconcile glyph rooms deleted in an earlier session.
                         this.syncCatalogGlyphCount();

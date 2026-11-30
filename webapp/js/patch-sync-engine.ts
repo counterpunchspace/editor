@@ -1289,18 +1289,20 @@ type DrawingSyncMetadata = {
 const GRANULAR_DRAWING_ARRAY_KEYS = new Set(['anchors', 'guides']);
 
 function getDrawingManagerKey(glyphName: string, drawingId: string): string {
-    return `${glyphName}@@${drawingId}`;
+    return (
+        getDrawingTouchKey(glyphName, drawingId) ?? `${glyphName}@@${drawingId}`
+    );
 }
 
 function getDrawingEditOrigin(glyphName: string, drawingId: string): string {
-    return `${DRAWING_EDIT_ORIGIN_PREFIX}${glyphName}@@${drawingId}`;
+    return `${DRAWING_EDIT_ORIGIN_PREFIX}${getDrawingManagerKey(glyphName, drawingId)}`;
 }
 
 function getDrawingFingerprintTargetKey(
     glyphName: string,
     drawingId: string
 ): string {
-    return `${glyphName}@@${drawingId}`;
+    return getDrawingManagerKey(glyphName, drawingId);
 }
 
 function normalizeDrawingSignatureNodeType(nodeType: unknown): string {
@@ -4467,7 +4469,7 @@ export class PatchSyncEngine {
                 typeof storedName === 'string' &&
                 storedName
             ) {
-                snapshot = this._cloneRuntimeValue(
+                snapshot = cloneHistoryValue(
                     this._normalizeGlyphSnapshot(
                         fromYType(glyphMap),
                         undefined,
@@ -4494,7 +4496,7 @@ export class PatchSyncEngine {
             }
         }
         return Object.keys(snapshot).length
-            ? (this._cloneRuntimeValue(snapshot) as Record<string, unknown>)
+            ? (cloneHistoryValue(snapshot) as Record<string, unknown>)
             : null;
     }
 
@@ -8725,12 +8727,12 @@ export class PatchSyncEngine {
             compileEditType?: string | null;
         }
     ): void {
-        this._txDepth++;
-        if (this._txDepth === 1) {
+        if (this._txDepth === 0) {
             const stamp = assertCompileStamp(
                 historyMetadata?.compileChangeSource,
                 historyMetadata?.compileEditType
             );
+            this._txDepth++;
             this._txLabel = label;
             this._txCompileChangeSource = stamp.compileChangeSource;
             this._txCompileEditType = stamp.compileEditType;
@@ -8745,7 +8747,9 @@ export class PatchSyncEngine {
             this._txPromptGroupId = historyMetadata?.promptGroupId ?? null;
             this._txHistorySummary = historyMetadata?.historySummary ?? null;
             this._txHistoryTarget = historyTarget ?? null;
+            return;
         }
+        this._txDepth++;
     }
 
     /** Update presentation metadata for the current outermost transaction. */
@@ -9122,7 +9126,9 @@ export class PatchSyncEngine {
             if (!target.glyphName || !target.layerId || !target.drawingJson) {
                 continue;
             }
-            const key = `${target.glyphName}@@${target.layerId}`;
+            const key =
+                getDrawingTouchKey(target.glyphName, target.layerId) ??
+                `${target.glyphName}@@${target.layerId}`;
             if (seenTargets.has(key)) {
                 continue;
             }
@@ -11968,9 +11974,7 @@ export class PatchSyncEngine {
             if (key === 'glyphs' || key === 'glyphOrder') {
                 return;
             }
-            snapshot[key] = this._cloneRuntimeValue(
-                cloneHistoryValue(fromYType(value))
-            );
+            snapshot[key] = cloneHistoryValue(fromYType(value));
         });
         const glyphOrder = this.fontMap.get('glyphOrder');
         const fromOrder =
@@ -12273,7 +12277,7 @@ export class PatchSyncEngine {
             return;
         }
 
-        fontRecord[key] = this._cloneRuntimeValue(cloneHistoryValue(value));
+        fontRecord[key] = cloneHistoryValue(value);
         if (key === CORE_GLYPH_CATALOG_KEY && this.roomLayout) {
             // The index is derived from the catalog under layout 2.
             fontRecord[CORE_CODEPOINT_INDEX_KEY] = codepointIndexFromCatalog(
@@ -12308,7 +12312,7 @@ export class PatchSyncEngine {
             return null;
         }
 
-        const glyphSnapshot = this._cloneRuntimeValue(
+        const glyphSnapshot = cloneHistoryValue(
             this._normalizeGlyphSnapshot(
                 fromYType(glyphMap),
                 readOptions?.existingGlyph,
@@ -13087,7 +13091,7 @@ export class PatchSyncEngine {
             return false;
         }
 
-        const patchedDrawing = this._cloneRuntimeValue(
+        const patchedDrawing = cloneHistoryValue(
             // The stored drawing alone: a key it no longer has leaves the
             // font JSON drawing too (see `fromStore`).
             this._normalizeDrawingSnapshot(
@@ -14123,12 +14127,12 @@ export class PatchSyncEngine {
                     operation.compileEditType !== undefined
                         ? operation.compileEditType
                         : this._txCompileEditType,
-                replayOldValue: this._cloneReplayValue(
+                replayOldValue: cloneHistoryValue(
                     operation.applyOldValue === undefined
                         ? operation.oldValue
                         : operation.applyOldValue
                 ),
-                replayNewValue: this._cloneReplayValue(
+                replayNewValue: cloneHistoryValue(
                     operation.applyNewValue === undefined
                         ? operation.newValue
                         : operation.applyNewValue
@@ -14525,9 +14529,19 @@ export class PatchSyncEngine {
                     : operation.applyOldValue
             );
 
-            // Never coalesce add/remove across operations (e.g. removing two
-            // elements at index 0 in one transaction must stay two removes).
-            if (operation.op === 'add' || operation.op === 'remove') {
+            // Never coalesce add/remove or snapshot-mode operations: removing
+            // two elements at index 0 must stay two removes, and two sparse
+            // drawing-snapshot deltas on the same drawing carry different
+            // changed keys that would be lost if the second overwrote the first.
+            const isSnapshotOp =
+                operation.applyMode === 'drawing-snapshot' ||
+                operation.applyMode === 'glyph-snapshot' ||
+                operation.applyMode === 'font-snapshot';
+            if (
+                operation.op === 'add' ||
+                operation.op === 'remove' ||
+                isSnapshotOp
+            ) {
                 slots.push({
                     pathKey,
                     applyPath,
@@ -14578,6 +14592,10 @@ export class PatchSyncEngine {
             }
             const last = entry.last;
             const first = entry.first;
+            if (first === last) {
+                collapsed.push(last);
+                continue;
+            }
             const collapsedOp =
                 last.op === 'remove'
                     ? ('remove' as const)
@@ -16327,10 +16345,6 @@ export class PatchSyncEngine {
         return historyReplayValue(entry, direction);
     }
 
-    private _cloneReplayValue(value: unknown): unknown {
-        return value === undefined ? undefined : cloneHistoryValue(value);
-    }
-
     private _prepareDrawingSnapshotForHistory(
         drawingId: string,
         drawingJson: unknown,
@@ -16403,10 +16417,6 @@ export class PatchSyncEngine {
         };
 
         return stripEditorIds(cloneHistoryValue(value));
-    }
-
-    private _cloneRuntimeValue(value: unknown): unknown {
-        return cloneHistoryValue(value);
     }
 
     private _noteCollaboratorTouches(paths: string[]): void {
@@ -16755,24 +16765,6 @@ export class PatchSyncEngine {
      * to produce smaller Yjs deltas for length-changing edits to
      * features.features, kern-group lists, and codepoints.
      */
-    private _replaceYArrayContents(
-        targetArray: Y.Array<unknown>,
-        nextValues: unknown[]
-    ): void {
-        diffYArray(targetArray, nextValues);
-    }
-
-    /**
-     * Replace a Y.Map's entries in place, deleting keys absent from the
-     * incoming snapshot and recursively reusing nested shared containers.
-     */
-    private _replaceYMapContents(
-        targetMap: Y.Map<unknown>,
-        nextRecord: Record<string, unknown>
-    ): void {
-        replaceYMapContents(targetMap, nextRecord);
-    }
-
     /**
      * Replace one Y.Map entry while preserving nested Y.Map/YArray objects
      * when the incoming value has the same container shape.
@@ -16794,7 +16786,7 @@ export class PatchSyncEngine {
 
         if (Array.isArray(nextValue)) {
             if (currentValue instanceof Y.Array) {
-                this._replaceYArrayContents(currentValue, nextValue);
+                diffYArray(currentValue, nextValue);
             } else {
                 targetMap.set(key, toYType(nextValue));
             }
@@ -16808,11 +16800,11 @@ export class PatchSyncEngine {
         ) {
             const nextRecord = nextValue as Record<string, unknown>;
             if (currentValue instanceof Y.Map) {
-                this._replaceYMapContents(currentValue, nextRecord);
+                replaceYMapContents(currentValue, nextRecord);
             } else {
                 const nestedMap = new Y.Map<unknown>();
                 targetMap.set(key, nestedMap);
-                this._replaceYMapContents(nestedMap, nextRecord);
+                replaceYMapContents(nestedMap, nextRecord);
             }
             return;
         }
@@ -17026,6 +17018,12 @@ export class PatchSyncEngine {
                 setYPath(glyphMap, ['layerOrder'], Array.from(nextDrawingIds));
                 continue;
             }
+            if (gk === 'codepoints' && Array.isArray(gv)) {
+                // Keep codepoints stored as a CRDT membership Y.Map rather
+                // than replacing it with a Y.Array via _replaceYMapEntry.
+                setYPath(glyphMap, ['codepoints'], gv);
+                continue;
+            }
 
             this._replaceYMapEntry(glyphMap, gk, gv);
         }
@@ -17087,6 +17085,16 @@ export class PatchSyncEngine {
                 continue;
             }
             if (this._layoutSetPath([key], value)) {
+                continue;
+            }
+            if (
+                (key === 'first_kern_groups' || key === 'second_kern_groups') &&
+                value &&
+                typeof value === 'object' &&
+                !Array.isArray(value)
+            ) {
+                // Keep kerning groups stored as nested CRDT membership Y.Maps.
+                setYPath(this.fontMap, [key], value);
                 continue;
             }
             this._replaceYMapEntry(this.fontMap, key, value);

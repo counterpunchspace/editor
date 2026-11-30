@@ -5615,9 +5615,6 @@ describe('CloudPlugin Phase B hardening', () => {
         const syncSpy = jest
             .spyOn(CloudLiveSession.prototype, 'syncLiveDocumentIds')
             .mockResolvedValue(undefined);
-        const genSpy = jest
-            .spyOn(CloudLiveSession.prototype, 'applyConfirmedGeneration')
-            .mockResolvedValue(undefined);
         const upgradeSpy = jest
             .spyOn(plugin, '_upgradeRoomLayoutOnOpen')
             .mockResolvedValue(undefined);
@@ -5648,7 +5645,6 @@ describe('CloudPlugin Phase B hardening', () => {
             expect(broadcasted).toEqual([]);
         } finally {
             syncSpy.mockRestore();
-            genSpy.mockRestore();
             upgradeSpy.mockRestore();
             window.windowRole = prevRole;
             window.windowSync = prevSync;

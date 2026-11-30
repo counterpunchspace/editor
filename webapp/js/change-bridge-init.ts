@@ -74,6 +74,7 @@ import {
     deriveGlyphName,
     deriveDrawingId,
     deriveDrawingIdFromPath,
+    getDrawingTouchKey,
     getPathSegments,
     isKerningGroupPath,
     isSidebearingKeyMetadataPath,
@@ -865,12 +866,13 @@ function operationsIncludeSnapshotsForClaimedCascade(
 
     const sourceTargetKeys = new Set(
         collectCascadeTriggerSourceTargets(operations).map(
-            ({ glyphName, layerId: drawingId }) => `${glyphName}@@${drawingId}`
+            ({ glyphName, layerId: drawingId }) =>
+                getDrawingTouchKey(glyphName, drawingId)
         )
     );
     const replayTargetKeys = new Set(
-        replayTargets.map(
-            ({ glyphName, layerId: drawingId }) => `${glyphName}@@${drawingId}`
+        replayTargets.map(({ glyphName, layerId: drawingId }) =>
+            getDrawingTouchKey(glyphName, drawingId)
         )
     );
 
@@ -882,9 +884,11 @@ function operationsIncludeSnapshotsForClaimedCascade(
             return false;
         }
 
-        const targetKey = `${glyphName}@@${drawingId}`;
+        const targetKey = getDrawingTouchKey(glyphName, drawingId);
         return (
-            replayTargetKeys.has(targetKey) && !sourceTargetKeys.has(targetKey)
+            !!targetKey &&
+            replayTargetKeys.has(targetKey) &&
+            !sourceTargetKeys.has(targetKey)
         );
     });
 }
@@ -912,9 +916,13 @@ export function buildCascadingRecompositionOperations(
             applyPath[0] === 'glyphs' &&
             applyPath[2] === 'layers'
         ) {
-            snapshotCoveredDrawings.add(
-                `${String(applyPath[1])}@@${String(applyPath[3])}`
+            const touchKey = getDrawingTouchKey(
+                String(applyPath[1]),
+                String(applyPath[3])
             );
+            if (touchKey) {
+                snapshotCoveredDrawings.add(touchKey);
+            }
         }
     }
 
@@ -935,11 +943,8 @@ export function buildCascadingRecompositionOperations(
         ) {
             const glyphName = deriveGlyphName(applyPath);
             const drawingId = deriveDrawingId(applyPath);
-            if (
-                glyphName &&
-                drawingId &&
-                snapshotCoveredDrawings.has(`${glyphName}@@${drawingId}`)
-            ) {
+            const touchKey = getDrawingTouchKey(glyphName, drawingId);
+            if (touchKey && snapshotCoveredDrawings.has(touchKey)) {
                 return true;
             }
         }

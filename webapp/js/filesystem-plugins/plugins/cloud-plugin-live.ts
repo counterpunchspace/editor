@@ -24,16 +24,14 @@ export const cloudPluginLiveMethods = {
             return;
         }
 
-        const { token, roomUrl, generationId } =
-            await this._fetchRoomToken(assetId);
+        const { token, roomUrl } = await this._fetchRoomToken(assetId);
         console.log(`Connecting to room: ${assetId}`);
         await this._attachLiveSession({
             assetId,
             token,
             roomUrl,
             bridge,
-            bootstrapMode: 'required',
-            generationId
+            bootstrapMode: 'required'
         });
     },
 

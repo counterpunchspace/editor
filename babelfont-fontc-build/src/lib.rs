@@ -6146,7 +6146,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             (None, None) => {}
         }
     }
-    {
+    let added_new_glyph = {
         let mut font_guard = FONT_CACHE.lock().unwrap();
         let Some(font_arc) = font_guard.as_mut() else {
             drop(font_guard);
@@ -6178,6 +6178,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                 .collect()
         });
 
+        let mut added_new_glyph = false;
         for (_, maybe_glyph) in &decoded_shards {
             if let Some(glyph) = maybe_glyph {
                 let name = glyph.name.to_string();
@@ -6189,21 +6190,22 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                     let idx = font.glyphs.len();
                     font.glyphs.push(glyph.clone());
                     index_map.insert(name, idx);
+                    added_new_glyph = true;
                 }
             }
         }
-    }
+        added_new_glyph
+    };
 
     // Keep SUBSET_FONT_CACHE coherent in-place after dropping FONT_CACHE.
+    // Deletions, renames, or newly inserted glyphs change the glyph universe,
+    // so drop SUBSET_FONT_CACHE rather than mutating it under a stale subset_key.
     {
         let mut subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
-        if let Some((_, _, ref mut subset_font)) = *subset_guard {
-            if !names_to_remove.is_empty() {
-                subset_font
-                    .glyphs
-                    .0
-                    .retain(|g| !names_to_remove.contains(g.name.as_str()));
-            }
+        if !names_to_remove.is_empty() || added_new_glyph {
+            *subset_guard = None;
+            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+        } else if let Some((_, _, ref mut subset_font)) = *subset_guard {
             for (_, maybe_glyph) in &decoded_shards {
                 if let Some(glyph) = maybe_glyph {
                     if let Some(subset_glyph) = subset_font.glyphs.get_mut(glyph.name.as_str()) {
@@ -6233,30 +6235,71 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
 
 /// Apply a delta to a loaded glyph document. A glyph document is only ever
 /// created from its whole state by `seed_ydoc_document`, never from a delta.
-fn apply_update_to_glyph_doc(glyph_id: &str, update: &[u8]) -> Result<(), JsValue> {
+fn apply_update_to_glyph_doc(glyph_id: &str, update: &[u8]) -> Result<(), String> {
     let document_id = format!("glyph:{}", glyph_id);
-    if !wake_glyph_doc_into_live(glyph_id)? {
-        return Err(JsValue::from_str(&format!(
+    if !wake_glyph_doc_into_live(glyph_id).map_err(|e| format!("{e:?}"))? {
+        return Err(format!(
             "apply_yjs_update: {}: document {} is not loaded; seed it with its whole state first",
             update_integrity::CLOCK_GAP_ERROR,
             document_id
-        )));
+        ));
     }
     let mut docs = GLYPH_DOCS.lock().unwrap();
     let doc = docs.get_mut(glyph_id).ok_or_else(|| {
-        JsValue::from_str(&format!(
+        format!(
             "apply_yjs_update: {}: document {} is not loaded; seed it with its whole state first",
             update_integrity::CLOCK_GAP_ERROR,
             document_id
-        ))
+        )
     })?;
     {
         let mut txn = doc.transact_mut();
         update_integrity::apply_update_with_integrity(&mut txn, update, &document_id)
-            .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
+            .map_err(|error| format!("apply_yjs_update: {}", error))?;
     }
     remember_glyph_name(glyph_id, doc);
     Ok(())
+}
+
+fn apply_yjs_update_shard(document_id: &str, update: &[u8]) -> Result<bool, String> {
+    let gated_apply = |txn: &mut yrs::TransactionMut, doc_id: &str| {
+        update_integrity::apply_update_with_integrity(txn, update, doc_id)
+            .map_err(|error| format!("apply_yjs_update: {}", error))
+    };
+    if let Some(glyph_id) = glyph_id_from_document_id(document_id) {
+        apply_update_to_glyph_doc(glyph_id, update)?;
+        return Ok(true);
+    } else if document_id == FONT_FEATURES_DOCUMENT_ID {
+        let mut guard = FEATURES_DOC.lock().unwrap();
+        let doc = guard.get_or_insert_with(yrs::Doc::new);
+        gated_apply(&mut doc.transact_mut(), document_id)?;
+        return Ok(true);
+    } else if let Some(bucket) = layout_bucket(document_id, KERNING_DOCUMENT_PREFIX) {
+        let mut docs = KERNING_DOCS.lock().unwrap();
+        let doc = docs.entry(bucket).or_insert_with(yrs::Doc::new);
+        gated_apply(&mut doc.transact_mut(), document_id)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn finalize_apply_yjs_update<T, E>(
+    result: Result<T, E>,
+    format_error: impl FnOnce(&E) -> String,
+) -> Result<T, E> {
+    if let Err(error) = &result {
+        // Log the full diagnostic before discarding the worker mirror. Yrs
+        // cannot roll back an applied update, so a rejected packet drops the
+        // entire Y.Doc set (core + shards) and all derived caches.
+        let _message = format_error(error);
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::error_1(
+            &format!("[Rust] apply_yjs_update rejected; discarding worker Y.Doc: {_message}")
+                .into(),
+        );
+        reset_ydoc_set();
+    }
+    result
 }
 
 fn with_named_glyph_shard_readonly<T>(
@@ -7307,34 +7350,22 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         return serde_json::to_string(&result)
             .map_err(|e| JsValue::from_str(&format!("apply_yjs_update: result serialize: {}", e)));
     }
-    let gated_apply = |txn: &mut yrs::TransactionMut, document_id: &str| {
-        update_integrity::apply_update_with_integrity(txn, update, document_id)
-            .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))
-    };
-    let mut pending_core_update = Some(update);
-    if let Some(glyph_id) = glyph_id_from_document_id(&document_id) {
-        if let Some(update) = pending_core_update.take() {
-            apply_update_to_glyph_doc(glyph_id, update)?;
-        }
-    } else if document_id == FONT_FEATURES_DOCUMENT_ID {
-        if pending_core_update.take().is_some() {
-            let mut guard = FEATURES_DOC.lock().unwrap();
-            let doc = guard.get_or_insert_with(yrs::Doc::new);
-            gated_apply(&mut doc.transact_mut(), &document_id)?;
-        }
-    } else if let Some(bucket) = layout_bucket(&document_id, KERNING_DOCUMENT_PREFIX) {
-        if pending_core_update.take().is_some() {
-            let mut docs = KERNING_DOCS.lock().unwrap();
-            let doc = docs.entry(bucket).or_insert_with(yrs::Doc::new);
-            gated_apply(&mut doc.transact_mut(), &document_id)?;
-        }
-    }
-
     // Keep the worker doc installed in Y_DOC while mutating it. In wasm, a trap
     // inside apply_update can bypass our normal Result flow; if the doc has been
     // taken out of the global slot, the worker is stranded in
     // ydoc_not_initialized afterward.
-    let result = {
+    // Shard mutations run inside this closure BEFORE locking Y_DOC so any shard
+    // error drops all mutex guards first and still runs reset_ydoc_set() below.
+    let result = (|| -> Result<String, JsValue> {
+        let mut pending_core_update = Some(update);
+        if apply_yjs_update_shard(&document_id, update).map_err(|e| JsValue::from_str(&e))? {
+            pending_core_update = None;
+        }
+        let gated_apply = |txn: &mut yrs::TransactionMut, document_id: &str| {
+            update_integrity::apply_update_with_integrity(txn, update, document_id)
+                .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))
+        };
+
         let ydoc_lock = Y_DOC.lock().unwrap();
         let doc = match ydoc_lock.as_ref() {
             Some(doc) => doc,
@@ -7354,335 +7385,348 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             }
         };
 
-        let result = (|| -> Result<String, JsValue> {
-            let _apply_span = PerfSpan::start("apply_yjs_update.decode_apply");
-            let mut txn = doc.transact_mut();
-            if pending_core_update.take().is_some() {
-                gated_apply(&mut txn, FONT_CORE_DOCUMENT_ID)?;
-            }
-            let document_epoch = Y_DOC_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        let _apply_span = PerfSpan::start("apply_yjs_update.decode_apply");
+        let mut txn = doc.transact_mut();
+        if pending_core_update.take().is_some() {
+            gated_apply(&mut txn, FONT_CORE_DOCUMENT_ID)?;
+        }
+        let document_epoch = Y_DOC_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
 
-            // -- 2. Parse JS-supplied update metadata -----------------------------
-            let (
-                mut changed_glyphs,
-                non_glyph_change_hints,
-                layer_targets,
-                mut glyph_renames,
-                invalidate_layout_closure,
-            ) = parse_apply_yjs_update_metadata(update_metadata_json);
-            // A rename can reach the worker after the glyph was deleted (a
-            // catch-up snapshot or a later delta already removed it). The Y.Doc
-            // is the truth: treat both names as changed glyphs, and the missing
-            // snapshots then remove them from the native caches.
-            let mut rename_target_error: Option<String> = None;
-            glyph_renames.retain(|rename| {
-                if rename_target_error.is_some() {
+        // -- 2. Parse JS-supplied update metadata -----------------------------
+        let (
+            mut changed_glyphs,
+            non_glyph_change_hints,
+            layer_targets,
+            mut glyph_renames,
+            invalidate_layout_closure,
+        ) = parse_apply_yjs_update_metadata(update_metadata_json);
+        // A rename can reach the worker after the glyph was deleted (a
+        // catch-up snapshot or a later delta already removed it). The Y.Doc
+        // is the truth: treat both names as changed glyphs, and the missing
+        // snapshots then remove them from the native caches.
+        let mut rename_target_error: Option<String> = None;
+        glyph_renames.retain(|rename| {
+            if rename_target_error.is_some() {
+                return true;
+            }
+            match ydoc_get_glyph_json_with_txn(&rename.new_name, &txn) {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
+                Err(error) => {
+                    rename_target_error = Some(error);
                     return true;
                 }
-                match ydoc_get_glyph_json_with_txn(&rename.new_name, &txn) {
-                    Ok(Some(_)) => return true,
-                    Ok(None) => {}
-                    Err(error) => {
-                        rename_target_error = Some(error);
-                        return true;
-                    }
+            }
+            for name in [&rename.old_name, &rename.new_name] {
+                if !changed_glyphs.contains(name) {
+                    changed_glyphs.push(name.clone());
                 }
-                for name in [&rename.old_name, &rename.new_name] {
-                    if !changed_glyphs.contains(name) {
-                        changed_glyphs.push(name.clone());
-                    }
-                }
-                false
-            });
-            if let Some(error) = rename_target_error {
-                return Err(JsValue::from_str(&format!("apply_yjs_update: {}", error)));
             }
-            let refresh_feature_caches = non_glyph_change_hints
-                .iter()
-                .any(|hint| hint == "feature-code");
-            let refresh_masters = non_glyph_change_hints.iter().any(|hint| hint == "masters");
-            let refresh_master_kerning = non_glyph_change_hints
-                .iter()
-                .any(|hint| hint == "kerning-value");
-            let refresh_kern_groups = non_glyph_change_hints
-                .iter()
-                .any(|hint| hint == "kerning-groups");
-            let top_level_keys: Vec<&str> = non_glyph_change_hints
-                .iter()
-                .filter_map(|hint| hint.strip_prefix("top-level:"))
-                .filter(|key| !key.is_empty())
-                .collect();
-            let refresh_axes = top_level_keys.iter().any(|key| *key == "axes");
-            let masters_json = if refresh_masters {
-                top_level_json_or_js("masters", &txn)?
-            } else {
-                None
-            };
-            let axes_json = if refresh_axes {
-                top_level_json_or_js("axes", &txn)?
-            } else {
-                None
-            };
-            let renamed_glyph_names: HashSet<String> = glyph_renames
-                .iter()
-                .flat_map(|rename| [rename.old_name.clone(), rename.new_name.clone()])
-                .collect();
-            let mut changed_layer_snapshots: Vec<(LayerTarget, Option<serde_json::Value>)> =
-                Vec::new();
-            for target in layer_targets
-                .iter()
-                // Component/metrics edits are recorded under the pre-rename glyph
-                // name before identity remove/add. Those stale targets are covered
-                // by the renamed glyph snapshot and must not hard-fail the rename.
-                .filter(|target| !renamed_glyph_names.contains(&target.glyph_name))
-            {
-                let raw = ydoc_get_layer_json_with_txn(&target.glyph_name, &target.layer_id, &txn)
-                    .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
-                let layer_json = match raw {
-                    Some(json) => Some(
-                        materialize_ydoc_layer_json_for_native_cache(
-                            &target.glyph_name,
-                            &target.layer_id,
-                            &json,
-                        )
-                        .map_err(|error| JsValue::from_str(&error))?,
-                    ),
-                    None => None,
-                };
-                changed_layer_snapshots.push((target.clone(), layer_json));
-            }
-            let renamed_glyph_snapshots: HashMap<String, serde_json::Value> = glyph_renames
-                .iter()
-                .map(|rename| {
-                    ydoc_get_glyph_json_with_txn(&rename.new_name, &txn).map(|glyph_json| {
-                        glyph_json.map(|glyph_json| (rename.new_name.clone(), glyph_json))
-                    })
-                })
-                .filter_map(Result::transpose)
-                .collect::<Result<_, String>>()
+            false
+        });
+        if let Some(error) = rename_target_error {
+            return Err(JsValue::from_str(&format!("apply_yjs_update: {}", error)));
+        }
+        let refresh_feature_caches = non_glyph_change_hints
+            .iter()
+            .any(|hint| hint == "feature-code");
+        let refresh_masters = non_glyph_change_hints.iter().any(|hint| hint == "masters");
+        let refresh_master_kerning = non_glyph_change_hints
+            .iter()
+            .any(|hint| hint == "kerning-value");
+        let refresh_kern_groups = non_glyph_change_hints
+            .iter()
+            .any(|hint| hint == "kerning-groups");
+        let top_level_keys: Vec<&str> = non_glyph_change_hints
+            .iter()
+            .filter_map(|hint| hint.strip_prefix("top-level:"))
+            .filter(|key| !key.is_empty())
+            .collect();
+        let refresh_axes = top_level_keys.iter().any(|key| *key == "axes");
+        let masters_json = if refresh_masters {
+            top_level_json_or_js("masters", &txn)?
+        } else {
+            None
+        };
+        let axes_json = if refresh_axes {
+            top_level_json_or_js("axes", &txn)?
+        } else {
+            None
+        };
+        let renamed_glyph_names: HashSet<String> = glyph_renames
+            .iter()
+            .flat_map(|rename| [rename.old_name.clone(), rename.new_name.clone()])
+            .collect();
+        let mut changed_layer_snapshots: Vec<(LayerTarget, Option<serde_json::Value>)> = Vec::new();
+        for target in layer_targets
+            .iter()
+            // Component/metrics edits are recorded under the pre-rename glyph
+            // name before identity remove/add. Those stale targets are covered
+            // by the renamed glyph snapshot and must not hard-fail the rename.
+            .filter(|target| !renamed_glyph_names.contains(&target.glyph_name))
+        {
+            let raw = ydoc_get_layer_json_with_txn(&target.glyph_name, &target.layer_id, &txn)
                 .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
-            if glyph_renames
-                .iter()
-                .any(|rename| !renamed_glyph_snapshots.contains_key(&rename.new_name))
-            {
-                return Err(JsValue::from_str(
-                    "apply_yjs_update: glyph rename metadata did not resolve to Y.Doc snapshots",
-                ));
-            }
-            let layer_target_glyphs: HashSet<String> = changed_layer_snapshots
-                .iter()
-                .map(|(target, _)| target.glyph_name.clone())
-                .collect();
-            // A brand-new glyph can arrive with both a glyph-root add and layer
-            // targets (anchors on a supporting glyph). Layer-only patching then
-            // skips the snapshot, so the glyph never enters the font the feature
-            // parser sees. Names such as a-lat fail with "neither a known glyph".
-            let known_glyph_names: HashSet<String> = CANONICAL_GLYPH_INDEX_CACHE
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|index| index.keys().cloned().collect())
-                .unwrap_or_default();
-            let changed_glyph_snapshots: Vec<(String, Option<serde_json::Value>)> = changed_glyphs
-                .iter()
-                .filter(|glyph_name| {
-                    !renamed_glyph_names.contains(*glyph_name)
-                        && (!layer_target_glyphs.contains(*glyph_name)
-                            || !known_glyph_names.contains(*glyph_name))
-                })
-                .map(|glyph_name| {
-                    ydoc_get_glyph_json_with_txn(glyph_name, &txn)
-                        .map(|glyph_json| (glyph_name.clone(), glyph_json))
-                })
-                .collect::<Result<_, String>>()
-                .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
-
-            for (target, layer_json) in &changed_layer_snapshots {
-                if let Some(layer_json) = layer_json {
-                    validate_layer_json_for_native_cache(
+            let layer_json = match raw {
+                Some(json) => Some(
+                    materialize_ydoc_layer_json_for_native_cache(
                         &target.glyph_name,
                         &target.layer_id,
-                        layer_json,
+                        &json,
                     )
-                    .map_err(|error| JsValue::from_str(&error))?;
-                }
+                    .map_err(|error| JsValue::from_str(&error))?,
+                ),
+                None => None,
+            };
+            changed_layer_snapshots.push((target.clone(), layer_json));
+        }
+        let renamed_glyph_snapshots: HashMap<String, serde_json::Value> = glyph_renames
+            .iter()
+            .map(|rename| {
+                ydoc_get_glyph_json_with_txn(&rename.new_name, &txn).map(|glyph_json| {
+                    glyph_json.map(|glyph_json| (rename.new_name.clone(), glyph_json))
+                })
+            })
+            .filter_map(Result::transpose)
+            .collect::<Result<_, String>>()
+            .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
+        if glyph_renames
+            .iter()
+            .any(|rename| !renamed_glyph_snapshots.contains_key(&rename.new_name))
+        {
+            return Err(JsValue::from_str(
+                "apply_yjs_update: glyph rename metadata did not resolve to Y.Doc snapshots",
+            ));
+        }
+        let layer_target_glyphs: HashSet<String> = changed_layer_snapshots
+            .iter()
+            .map(|(target, _)| target.glyph_name.clone())
+            .collect();
+        // A brand-new glyph can arrive with both a glyph-root add and layer
+        // targets (anchors on a supporting glyph). Layer-only patching then
+        // skips the snapshot, so the glyph never enters the font the feature
+        // parser sees. Names such as a-lat fail with "neither a known glyph".
+        let known_glyph_names: HashSet<String> = CANONICAL_GLYPH_INDEX_CACHE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|index| index.keys().cloned().collect())
+            .unwrap_or_default();
+        let changed_glyph_snapshots: Vec<(String, Option<serde_json::Value>)> = changed_glyphs
+            .iter()
+            .filter(|glyph_name| {
+                !renamed_glyph_names.contains(*glyph_name)
+                    && (!layer_target_glyphs.contains(*glyph_name)
+                        || !known_glyph_names.contains(*glyph_name))
+            })
+            .map(|glyph_name| {
+                ydoc_get_glyph_json_with_txn(glyph_name, &txn)
+                    .map(|glyph_json| (glyph_name.clone(), glyph_json))
+            })
+            .collect::<Result<_, String>>()
+            .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
+
+        for (target, layer_json) in &changed_layer_snapshots {
+            if let Some(layer_json) = layer_json {
+                validate_layer_json_for_native_cache(
+                    &target.glyph_name,
+                    &target.layer_id,
+                    layer_json,
+                )
+                .map_err(|error| JsValue::from_str(&error))?;
             }
-            for (glyph_name, glyph_json) in &changed_glyph_snapshots {
-                if let Some(glyph_json) = glyph_json {
-                    validate_glyph_json_for_native_cache(glyph_name, glyph_json)
-                        .map_err(|error| JsValue::from_str(&error))?;
-                }
-            }
-            for (glyph_name, glyph_json) in &renamed_glyph_snapshots {
+        }
+        for (glyph_name, glyph_json) in &changed_glyph_snapshots {
+            if let Some(glyph_json) = glyph_json {
                 validate_glyph_json_for_native_cache(glyph_name, glyph_json)
                     .map_err(|error| JsValue::from_str(&error))?;
             }
-            // Packet-affected snapshots above are the native-cache gate (policy 13).
-            // Do not walk/deserialize every active-subset Y.Doc layer here — that
-            // cloned the whole editing subset on every outline commit.
+        }
+        for (glyph_name, glyph_json) in &renamed_glyph_snapshots {
+            validate_glyph_json_for_native_cache(glyph_name, glyph_json)
+                .map_err(|error| JsValue::from_str(&error))?;
+        }
+        // Packet-affected snapshots above are the native-cache gate (policy 13).
+        // Do not walk/deserialize every active-subset Y.Doc layer here — that
+        // cloned the whole editing subset on every outline commit.
 
-            // -- 3. Update CANONICAL_JSON_CACHE -----------------------------------
-            if changed_glyphs.is_empty()
-                && changed_layer_snapshots.is_empty()
-                && glyph_renames.is_empty()
-            {
-                if refresh_feature_caches {
-                    let _rebuild_span = PerfSpan::start("apply_yjs_update.feature_refresh");
-                    refresh_feature_related_caches_from_ydoc(&txn)?;
+        // -- 3. Update CANONICAL_JSON_CACHE -----------------------------------
+        if changed_glyphs.is_empty()
+            && changed_layer_snapshots.is_empty()
+            && glyph_renames.is_empty()
+        {
+            if refresh_feature_caches {
+                let _rebuild_span = PerfSpan::start("apply_yjs_update.feature_refresh");
+                refresh_feature_related_caches_from_ydoc(&txn)?;
+            }
+            if refresh_masters || refresh_master_kerning || refresh_kern_groups {
+                if refresh_masters {
+                    let _rebuild_span = PerfSpan::start("apply_yjs_update.masters_refresh");
+                    refresh_masters_related_caches_from_ydoc(&txn)?;
                 }
-                if refresh_masters || refresh_master_kerning || refresh_kern_groups {
-                    if refresh_masters {
-                        let _rebuild_span = PerfSpan::start("apply_yjs_update.masters_refresh");
-                        refresh_masters_related_caches_from_ydoc(&txn)?;
-                    }
-                    if refresh_master_kerning || refresh_kern_groups {
-                        let _rebuild_span = PerfSpan::start("apply_yjs_update.kerning_refresh");
-                        refresh_kerning_related_caches_from_ydoc(
-                            &txn,
-                            refresh_master_kerning,
-                            refresh_kern_groups,
-                        )?;
-                    }
-                }
-                if !top_level_keys.is_empty() {
-                    let _patch_span = PerfSpan::start("apply_yjs_update.top_level_refresh");
-                    refresh_top_level_caches_from_ydoc(&txn, &top_level_keys)?;
-                }
-                // A packet of keys no compile cache reads (revision stamps,
-                // font dependencies) says so explicitly; it is applied above so
-                // the worker's copy has no gap. Anything else without metadata
-                // is a sender that failed to describe its change.
-                let cache_neutral = non_glyph_change_hints
-                    .iter()
-                    .any(|hint| hint == "cache-neutral");
-                if !refresh_feature_caches
-                    && !refresh_masters
-                    && !refresh_master_kerning
-                    && !refresh_kern_groups
-                    && top_level_keys.is_empty()
-                    && !cache_neutral
-                {
-                    return Err(JsValue::from_str(
-                        "apply_yjs_update: missing cache metadata for non-glyph update",
-                    ));
-                }
-            } else {
-                // Partial update. Prefer sparse layer patches when JS supplied
-                // layerTargets; fall back to whole-glyph snapshots only for changed
-                // glyphs that are not represented by a layer target.
-                if !glyph_renames.is_empty() {
-                    let features_json = if refresh_feature_caches {
-                        top_level_json_or_js("features", &txn)?
-                    } else {
-                        None
-                    };
-                    apply_glyph_rename_transaction(
+                if refresh_master_kerning || refresh_kern_groups {
+                    let _rebuild_span = PerfSpan::start("apply_yjs_update.kerning_refresh");
+                    refresh_kerning_related_caches_from_ydoc(
                         &txn,
-                        &glyph_renames,
-                        &renamed_glyph_snapshots,
-                        &changed_glyph_snapshots,
-                        &changed_layer_snapshots,
-                        masters_json,
-                        features_json,
-                        axes_json,
-                        refresh_masters,
-                        refresh_feature_caches,
                         refresh_master_kerning,
                         refresh_kern_groups,
-                        refresh_axes,
-                        &top_level_keys,
                     )?;
+                }
+            }
+            if !top_level_keys.is_empty() {
+                let _patch_span = PerfSpan::start("apply_yjs_update.top_level_refresh");
+                refresh_top_level_caches_from_ydoc(&txn, &top_level_keys)?;
+            }
+            // A packet of keys no compile cache reads (revision stamps,
+            // font dependencies) says so explicitly; it is applied above so
+            // the worker's copy has no gap. Anything else without metadata
+            // is a sender that failed to describe its change.
+            let cache_neutral = non_glyph_change_hints
+                .iter()
+                .any(|hint| hint == "cache-neutral");
+            if !refresh_feature_caches
+                && !refresh_masters
+                && !refresh_master_kerning
+                && !refresh_kern_groups
+                && top_level_keys.is_empty()
+                && !cache_neutral
+            {
+                return Err(JsValue::from_str(
+                    "apply_yjs_update: missing cache metadata for non-glyph update",
+                ));
+            }
+        } else {
+            // Partial update. Prefer sparse layer patches when JS supplied
+            // layerTargets; fall back to whole-glyph snapshots only for changed
+            // glyphs that are not represented by a layer target.
+            if !glyph_renames.is_empty() {
+                let features_json = if refresh_feature_caches {
+                    top_level_json_or_js("features", &txn)?
                 } else {
-                    let _partial_span = PerfSpan::start("apply_yjs_update.partial_update");
-                    {
-                        let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
-                        let had_canonical_json = canonical_lock.is_some();
-                        let has_native_font = FONT_CACHE.lock().unwrap().is_some();
-                        if had_canonical_json || has_native_font {
-                            if let Some(ref mut canonical) = *canonical_lock {
-                                let mut canonical_index_lock =
-                                    CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
-                                let glyph_index = canonical_index_lock
-                                    .get_or_insert_with(|| build_glyph_index(canonical));
+                    None
+                };
+                apply_glyph_rename_transaction(
+                    &txn,
+                    &glyph_renames,
+                    &renamed_glyph_snapshots,
+                    &changed_glyph_snapshots,
+                    &changed_layer_snapshots,
+                    masters_json,
+                    features_json,
+                    axes_json,
+                    refresh_masters,
+                    refresh_feature_caches,
+                    refresh_master_kerning,
+                    refresh_kern_groups,
+                    refresh_axes,
+                    &top_level_keys,
+                )?;
+            } else {
+                let _partial_span = PerfSpan::start("apply_yjs_update.partial_update");
+                {
+                    let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
+                    let had_canonical_json = canonical_lock.is_some();
+                    let has_native_font = FONT_CACHE.lock().unwrap().is_some();
+                    if had_canonical_json || has_native_font {
+                        if let Some(ref mut canonical) = *canonical_lock {
+                            let mut canonical_index_lock =
+                                CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
+                            let glyph_index = canonical_index_lock
+                                .get_or_insert_with(|| build_glyph_index(canonical));
 
-                                if refresh_masters {
-                                    replace_top_level_json_entry(
-                                        canonical,
-                                        "masters",
-                                        masters_json.clone(),
-                                    );
-                                }
-
-                                if refresh_axes {
-                                    replace_top_level_json_entry(
-                                        canonical,
-                                        "axes",
-                                        axes_json.clone(),
-                                    );
-                                }
-
-                                for (target, layer_json) in &changed_layer_snapshots {
-                                    replace_layer_json_entry(
-                                        canonical,
-                                        glyph_index,
-                                        &target.glyph_name,
-                                        &target.layer_id,
-                                        layer_json.clone(),
-                                    )
-                                    .map_err(|error| {
-                                        JsValue::from_str(&format!("apply_yjs_update: {}", error))
-                                    })?;
-                                }
-
-                                for (glyph_name, glyph_json) in &changed_glyph_snapshots {
-                                    replace_glyph_json_entry(
-                                        canonical,
-                                        glyph_index,
-                                        glyph_name,
-                                        glyph_json.clone(),
-                                    );
-                                }
+                            if refresh_masters {
+                                replace_top_level_json_entry(
+                                    canonical,
+                                    "masters",
+                                    masters_json.clone(),
+                                );
                             }
 
-                            // Feature refresh re-locks the canonical cache. The renamed
-                            // glyph must be visible there first, but this guard cannot span
-                            // feature parsing because parking_lot mutexes are not reentrant.
-                            drop(canonical_lock);
+                            if refresh_axes {
+                                replace_top_level_json_entry(canonical, "axes", axes_json.clone());
+                            }
 
-                            let mut subset_cache_refresh: Option<(String, u64, Vec<String>)> = None;
-                            // Component-graph (and other closure-affecting) changes must not
-                            // leave an in-place-patched subset that references glyphs outside
-                            // the previously closed set. Drop the active subset so the next
-                            // primed compile rebuilds from the full font + new closure.
-                            // Building the subset drops a station no retained glyph has
-                            // a drawing at yet. A station's drawings can arrive after
-                            // its station (cloud packets are per document), so a
-                            // retained glyph's drawing at a station the subset lacks
-                            // needs the subset built again; the rebuilt subset keeps
-                            // that station, so this does not repeat.
-                            let subset_lacks_layer_station = {
-                                let subset_lock = SUBSET_JSON_CACHE.lock().unwrap();
-                                if let Some((_, _, subset_json)) = subset_lock.as_ref() {
-                                    let ids = |key: &str, field: &str| -> HashSet<String> {
-                                        subset_json
-                                            .get(key)
-                                            .and_then(|items| items.as_array())
-                                            .map(|items| {
-                                                items
-                                                    .iter()
-                                                    .filter_map(|item| {
-                                                        item.get(field)
-                                                            .and_then(|value| value.as_str())
-                                                            .map(str::to_string)
-                                                    })
-                                                    .collect()
+                            for (target, layer_json) in &changed_layer_snapshots {
+                                replace_layer_json_entry(
+                                    canonical,
+                                    glyph_index,
+                                    &target.glyph_name,
+                                    &target.layer_id,
+                                    layer_json.clone(),
+                                )
+                                .map_err(|error| {
+                                    JsValue::from_str(&format!("apply_yjs_update: {}", error))
+                                })?;
+                            }
+
+                            for (glyph_name, glyph_json) in &changed_glyph_snapshots {
+                                replace_glyph_json_entry(
+                                    canonical,
+                                    glyph_index,
+                                    glyph_name,
+                                    glyph_json.clone(),
+                                );
+                            }
+                        }
+
+                        // Feature refresh re-locks the canonical cache. The renamed
+                        // glyph must be visible there first, but this guard cannot span
+                        // feature parsing because parking_lot mutexes are not reentrant.
+                        drop(canonical_lock);
+
+                        let mut subset_cache_refresh: Option<(String, u64, Vec<String>)> = None;
+                        // Component-graph (and other closure-affecting) changes must not
+                        // leave an in-place-patched subset that references glyphs outside
+                        // the previously closed set. Drop the active subset so the next
+                        // primed compile rebuilds from the full font + new closure.
+                        // Building the subset drops a station no retained glyph has
+                        // a drawing at yet. A station's drawings can arrive after
+                        // its station (cloud packets are per document), so a
+                        // retained glyph's drawing at a station the subset lacks
+                        // needs the subset built again; the rebuilt subset keeps
+                        // that station, so this does not repeat.
+                        let subset_lacks_layer_station = {
+                            let subset_lock = SUBSET_JSON_CACHE.lock().unwrap();
+                            if let Some((_, _, subset_json)) = subset_lock.as_ref() {
+                                let ids = |key: &str, field: &str| -> HashSet<String> {
+                                    subset_json
+                                        .get(key)
+                                        .and_then(|items| items.as_array())
+                                        .map(|items| {
+                                            items
+                                                .iter()
+                                                .filter_map(|item| {
+                                                    item.get(field)
+                                                        .and_then(|value| value.as_str())
+                                                        .map(str::to_string)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                };
+                                let stations = ids("masters", "id");
+                                let retained = ids("glyphs", "name");
+                                changed_layer_snapshots.iter().any(|(target, layer_json)| {
+                                    retained.contains(&target.glyph_name)
+                                        && layer_json
+                                            .as_ref()
+                                            .and_then(|layer| layer.get("master"))
+                                            .filter(|master| {
+                                                master.get("type").and_then(|kind| kind.as_str())
+                                                    == Some("DefaultForMaster")
                                             })
-                                            .unwrap_or_default()
-                                    };
-                                    let stations = ids("masters", "id");
-                                    let retained = ids("glyphs", "name");
+                                            .and_then(|master| master.get("master"))
+                                            .and_then(|id| id.as_str())
+                                            .is_some_and(|id| !stations.contains(id))
+                                })
+                            } else {
+                                drop(subset_lock);
+                                let native_subset = SUBSET_FONT_CACHE.lock().unwrap();
+                                native_subset.as_ref().is_some_and(|(_, _, subset_font)| {
+                                    let stations: HashSet<&str> =
+                                        subset_font.masters.iter().map(|m| m.id.as_str()).collect();
                                     changed_layer_snapshots.iter().any(|(target, layer_json)| {
-                                        retained.contains(&target.glyph_name)
+                                        subset_font.glyphs.get(target.glyph_name.as_str()).is_some()
                                             && layer_json
                                                 .as_ref()
                                                 .and_then(|layer| layer.get("master"))
@@ -7696,353 +7740,311 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                                 .and_then(|id| id.as_str())
                                                 .is_some_and(|id| !stations.contains(id))
                                     })
-                                } else {
-                                    drop(subset_lock);
-                                    let native_subset = SUBSET_FONT_CACHE.lock().unwrap();
-                                    native_subset.as_ref().is_some_and(|(_, _, subset_font)| {
-                                        let stations: HashSet<&str> = subset_font
-                                            .masters
-                                            .iter()
-                                            .map(|m| m.id.as_str())
-                                            .collect();
-                                        changed_layer_snapshots.iter().any(
-                                            |(target, layer_json)| {
-                                                subset_font
-                                                    .glyphs
-                                                    .get(target.glyph_name.as_str())
-                                                    .is_some()
-                                                    && layer_json
-                                                        .as_ref()
-                                                        .and_then(|layer| layer.get("master"))
-                                                        .filter(|master| {
-                                                            master
-                                                                .get("type")
-                                                                .and_then(|kind| kind.as_str())
-                                                                == Some("DefaultForMaster")
-                                                        })
-                                                        .and_then(|master| master.get("master"))
-                                                        .and_then(|id| id.as_str())
-                                                        .is_some_and(|id| !stations.contains(id))
-                                            },
-                                        )
-                                    })
+                                })
+                            }
+                        };
+                        if invalidate_layout_closure || subset_lacks_layer_station {
+                            clear_active_subset_caches_for_closure_invalidation();
+                        } else {
+                            let mut subset_lock = SUBSET_JSON_CACHE.lock().unwrap();
+                            if let Some((
+                                ref subset_key,
+                                ref mut subset_epoch,
+                                ref mut subset_json,
+                            )) = *subset_lock
+                            {
+                                let mut subset_changed = false;
+                                let mut subset_index_lock =
+                                    SUBSET_GLYPH_INDEX_CACHE.lock().unwrap();
+                                let needs_subset_index_rebuild = !matches!(
+                                    subset_index_lock.as_ref(),
+                                    Some((cached_key, _)) if *cached_key == *subset_key
+                                );
+                                if needs_subset_index_rebuild {
+                                    *subset_index_lock =
+                                        Some((subset_key.clone(), build_glyph_index(subset_json)));
                                 }
-                            };
-                            if invalidate_layout_closure || subset_lacks_layer_station {
-                                clear_active_subset_caches_for_closure_invalidation();
-                            } else {
-                                let mut subset_lock = SUBSET_JSON_CACHE.lock().unwrap();
-                                if let Some((
-                                    ref subset_key,
-                                    ref mut subset_epoch,
-                                    ref mut subset_json,
-                                )) = *subset_lock
-                                {
-                                    let mut subset_changed = false;
-                                    let mut subset_index_lock =
-                                        SUBSET_GLYPH_INDEX_CACHE.lock().unwrap();
-                                    let needs_subset_index_rebuild = !matches!(
-                                        subset_index_lock.as_ref(),
-                                        Some((cached_key, _)) if *cached_key == *subset_key
-                                    );
-                                    if needs_subset_index_rebuild {
-                                        *subset_index_lock = Some((
-                                            subset_key.clone(),
-                                            build_glyph_index(subset_json),
-                                        ));
-                                    }
-                                    let subset_index = subset_index_lock
-                                        .as_mut()
-                                        .map(|(_, index)| index)
-                                        .ok_or_else(|| {
-                                            JsValue::from_str(
+                                let subset_index = subset_index_lock
+                                    .as_mut()
+                                    .map(|(_, index)| index)
+                                    .ok_or_else(|| {
+                                        JsValue::from_str(
                                     "apply_yjs_update: subset glyph index missing after rebuild",
                                 )
-                                        })?;
+                                    })?;
 
-                                    if refresh_masters {
-                                        subset_changed |= replace_top_level_json_entry(
-                                            subset_json,
-                                            "masters",
-                                            masters_json.clone(),
-                                        );
+                                if refresh_masters {
+                                    subset_changed |= replace_top_level_json_entry(
+                                        subset_json,
+                                        "masters",
+                                        masters_json.clone(),
+                                    );
+                                }
+
+                                if refresh_axes {
+                                    subset_changed |= replace_top_level_json_entry(
+                                        subset_json,
+                                        "axes",
+                                        axes_json.clone(),
+                                    );
+                                }
+
+                                let mut touched_subset_glyphs: Vec<String> = Vec::new();
+                                for (target, layer_json) in &changed_layer_snapshots {
+                                    let touches_subset =
+                                        subset_index.contains_key(&target.glyph_name);
+                                    if !touches_subset {
+                                        continue;
                                     }
 
-                                    if refresh_axes {
-                                        subset_changed |= replace_top_level_json_entry(
-                                            subset_json,
-                                            "axes",
-                                            axes_json.clone(),
-                                        );
+                                    let changed = replace_layer_json_entry(
+                                        subset_json,
+                                        subset_index,
+                                        &target.glyph_name,
+                                        &target.layer_id,
+                                        layer_json.clone(),
+                                    )
+                                    .map_err(|error| {
+                                        JsValue::from_str(&format!("apply_yjs_update: {}", error))
+                                    })?;
+                                    // Always mark touched-subset layers for cache refresh,
+                                    // even when the layer JSON is byte-equal.  Composite-
+                                    // dependent glyphs (adieresis referencing a) are included
+                                    // as layer targets via JS recomposition-closure logic,
+                                    // but their own layer data may not have changed — the
+                                    // subset font cache must still be refreshed so fontc
+                                    // recompiles them from current data.
+                                    if changed || touches_subset {
+                                        touched_subset_glyphs.push(target.glyph_name.clone());
+                                    }
+                                }
+
+                                for (glyph_name, glyph_json) in &changed_glyph_snapshots {
+                                    let touches_subset = subset_index.contains_key(glyph_name);
+                                    if !touches_subset {
+                                        continue;
                                     }
 
+                                    let changed = replace_glyph_json_entry(
+                                        subset_json,
+                                        subset_index,
+                                        glyph_name,
+                                        glyph_json.clone(),
+                                    );
+                                    if changed || touches_subset {
+                                        touched_subset_glyphs.push(glyph_name.clone());
+                                    }
+                                }
+
+                                if subset_changed || !touched_subset_glyphs.is_empty() {
+                                    *subset_epoch = subset_epoch.saturating_add(1);
+                                    subset_cache_refresh = Some((
+                                        subset_key.clone(),
+                                        *subset_epoch,
+                                        touched_subset_glyphs,
+                                    ));
+                                }
+                            } else {
+                                drop(subset_lock);
+                                // Native-first path (SUBSET_JSON_CACHE retired): detect
+                                // touched glyphs directly against SUBSET_FONT_CACHE.
+                                let native_subset = SUBSET_FONT_CACHE.lock().unwrap();
+                                if let Some((ref subset_key, _, ref subset_font)) = *native_subset {
                                     let mut touched_subset_glyphs: Vec<String> = Vec::new();
-                                    for (target, layer_json) in &changed_layer_snapshots {
-                                        let touches_subset =
-                                            subset_index.contains_key(&target.glyph_name);
-                                        if !touches_subset {
-                                            continue;
-                                        }
-
-                                        let changed = replace_layer_json_entry(
-                                            subset_json,
-                                            subset_index,
-                                            &target.glyph_name,
-                                            &target.layer_id,
-                                            layer_json.clone(),
-                                        )
-                                        .map_err(|error| {
-                                            JsValue::from_str(&format!(
-                                                "apply_yjs_update: {}",
-                                                error
-                                            ))
-                                        })?;
-                                        // Always mark touched-subset layers for cache refresh,
-                                        // even when the layer JSON is byte-equal.  Composite-
-                                        // dependent glyphs (adieresis referencing a) are included
-                                        // as layer targets via JS recomposition-closure logic,
-                                        // but their own layer data may not have changed — the
-                                        // subset font cache must still be refreshed so fontc
-                                        // recompiles them from current data.
-                                        if changed || touches_subset {
+                                    for (target, _) in &changed_layer_snapshots {
+                                        if subset_font
+                                            .glyphs
+                                            .get(target.glyph_name.as_str())
+                                            .is_some()
+                                        {
                                             touched_subset_glyphs.push(target.glyph_name.clone());
                                         }
                                     }
-
-                                    for (glyph_name, glyph_json) in &changed_glyph_snapshots {
-                                        let touches_subset = subset_index.contains_key(glyph_name);
-                                        if !touches_subset {
-                                            continue;
-                                        }
-
-                                        let changed = replace_glyph_json_entry(
-                                            subset_json,
-                                            subset_index,
-                                            glyph_name,
-                                            glyph_json.clone(),
-                                        );
-                                        if changed || touches_subset {
+                                    for (glyph_name, _) in &changed_glyph_snapshots {
+                                        if subset_font.glyphs.get(glyph_name.as_str()).is_some() {
                                             touched_subset_glyphs.push(glyph_name.clone());
                                         }
                                     }
-
-                                    if subset_changed || !touched_subset_glyphs.is_empty() {
-                                        *subset_epoch = subset_epoch.saturating_add(1);
+                                    if refresh_masters
+                                        || refresh_axes
+                                        || !touched_subset_glyphs.is_empty()
+                                    {
+                                        let next_epoch =
+                                            SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
                                         subset_cache_refresh = Some((
                                             subset_key.clone(),
-                                            *subset_epoch,
+                                            next_epoch,
                                             touched_subset_glyphs,
                                         ));
                                     }
-                                } else {
-                                    drop(subset_lock);
-                                    // Native-first path (SUBSET_JSON_CACHE retired): detect
-                                    // touched glyphs directly against SUBSET_FONT_CACHE.
-                                    let native_subset = SUBSET_FONT_CACHE.lock().unwrap();
-                                    if let Some((ref subset_key, _, ref subset_font)) =
-                                        *native_subset
+                                }
+                            }
+                        }
+
+                        let mut rebuilt_native_glyph_index: Option<HashMap<String, usize>> = None;
+                        {
+                            let mut font_cache_guard = FONT_CACHE.lock().unwrap();
+                            if let Some(ref mut font_cache_arc) = *font_cache_guard {
+                                let font_cache = Arc::make_mut(font_cache_arc);
+                                if refresh_masters {
+                                    replace_masters_in_font_cache(
+                                        font_cache,
+                                        masters_json.as_ref(),
+                                    )?;
+                                }
+                                if refresh_axes {
+                                    replace_axes_in_font_cache(font_cache, axes_json.as_ref())?;
+                                }
+                                let mut native_glyph_membership_changed = false;
+                                for (glyph_name, glyph_json) in &changed_glyph_snapshots {
+                                    // Existing glyphs keep the sparse layer patch below.
+                                    // Glyphs absent from the cache must be inserted whole,
+                                    // even when this packet also carries layer targets.
+                                    if layer_target_glyphs.contains(glyph_name)
+                                        && known_glyph_names.contains(glyph_name)
                                     {
-                                        let mut touched_subset_glyphs: Vec<String> = Vec::new();
-                                        for (target, _) in &changed_layer_snapshots {
-                                            if subset_font
+                                        continue;
+                                    }
+                                    let removed_or_added = glyph_json.is_none()
+                                        || !known_glyph_names.contains(glyph_name);
+                                    if replace_glyph_in_font_cache(
+                                        font_cache,
+                                        glyph_name,
+                                        glyph_json.as_ref(),
+                                    )? && removed_or_added
+                                    {
+                                        native_glyph_membership_changed = true;
+                                    }
+                                }
+                                for (target, layer_json) in &changed_layer_snapshots {
+                                    replace_stored_layer_in_font_cache(
+                                        font_cache,
+                                        &target.glyph_name,
+                                        &target.layer_id,
+                                        layer_json.as_ref(),
+                                    )?;
+                                }
+                                if !had_canonical_json && native_glyph_membership_changed {
+                                    rebuilt_native_glyph_index = Some(
+                                        font_cache
+                                            .glyphs
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(idx, g)| (g.name.to_string(), idx))
+                                            .collect(),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(rebuilt_index) = rebuilt_native_glyph_index {
+                            *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = Some(rebuilt_index);
+                        }
+
+                        // Feature parsing resolves glyph names through the native font
+                        // cache. Apply and validate rename records before rebuilding it.
+                        if refresh_feature_caches {
+                            let _rebuild_span = PerfSpan::start("apply_yjs_update.feature_refresh");
+                            refresh_feature_related_caches_from_ydoc(&txn)?;
+                        }
+
+                        let has_glyph_or_layer_updates = !changed_layer_snapshots.is_empty()
+                            || !changed_glyph_snapshots.is_empty();
+                        let subset_cache_absent = SUBSET_FONT_CACHE.lock().unwrap().is_none()
+                            && SUBSET_JSON_CACHE.lock().unwrap().is_none();
+                        let filtered_cache_directly_touched = subset_cache_refresh.is_none()
+                            && has_glyph_or_layer_updates
+                            && (subset_cache_absent
+                                || FILTERED_FONT_CACHE.lock().unwrap().as_ref().is_some_and(
+                                    |entry| {
+                                        changed_layer_snapshots.iter().any(|(target, _)| {
+                                            entry
+                                                .font
                                                 .glyphs
                                                 .get(target.glyph_name.as_str())
                                                 .is_some()
-                                            {
-                                                touched_subset_glyphs
-                                                    .push(target.glyph_name.clone());
-                                            }
-                                        }
-                                        for (glyph_name, _) in &changed_glyph_snapshots {
-                                            if subset_font.glyphs.get(glyph_name.as_str()).is_some()
-                                            {
-                                                touched_subset_glyphs.push(glyph_name.clone());
-                                            }
-                                        }
-                                        if refresh_masters
-                                            || refresh_axes
-                                            || !touched_subset_glyphs.is_empty()
-                                        {
-                                            let next_epoch = SUBSET_CACHE_EPOCH
-                                                .fetch_add(1, Ordering::Relaxed)
-                                                + 1;
-                                            subset_cache_refresh = Some((
-                                                subset_key.clone(),
-                                                next_epoch,
-                                                touched_subset_glyphs,
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
+                                        }) || changed_glyph_snapshots.iter().any(|(name, _)| {
+                                            entry.font.glyphs.get(name.as_str()).is_some()
+                                        })
+                                    },
+                                ));
+                        let filtered_cache_source_changed = refresh_masters
+                            || refresh_axes
+                            || subset_cache_refresh.is_some()
+                            || filtered_cache_directly_touched
+                            || invalidate_layout_closure;
 
-                            let mut rebuilt_native_glyph_index: Option<HashMap<String, usize>> =
-                                None;
+                        if let Some((subset_key, subset_epoch, subset_glyphs)) =
+                            subset_cache_refresh.as_ref()
+                        {
+                            if let Some((
+                                ref cached_key,
+                                ref mut cached_epoch,
+                                ref mut subset_font,
+                            )) = *SUBSET_FONT_CACHE.lock().unwrap()
                             {
-                                let mut font_cache_guard = FONT_CACHE.lock().unwrap();
-                                if let Some(ref mut font_cache_arc) = *font_cache_guard {
-                                    let font_cache = Arc::make_mut(font_cache_arc);
+                                if cached_key == subset_key {
                                     if refresh_masters {
                                         replace_masters_in_font_cache(
-                                            font_cache,
+                                            subset_font,
                                             masters_json.as_ref(),
                                         )?;
                                     }
                                     if refresh_axes {
-                                        replace_axes_in_font_cache(font_cache, axes_json.as_ref())?;
-                                    }
-                                    let mut native_glyph_membership_changed = false;
-                                    for (glyph_name, glyph_json) in &changed_glyph_snapshots {
-                                        // Existing glyphs keep the sparse layer patch below.
-                                        // Glyphs absent from the cache must be inserted whole,
-                                        // even when this packet also carries layer targets.
-                                        if layer_target_glyphs.contains(glyph_name)
-                                            && known_glyph_names.contains(glyph_name)
-                                        {
-                                            continue;
-                                        }
-                                        let removed_or_added = glyph_json.is_none()
-                                            || !known_glyph_names.contains(glyph_name);
-                                        if replace_glyph_in_font_cache(
-                                            font_cache,
-                                            glyph_name,
-                                            glyph_json.as_ref(),
-                                        )? && removed_or_added
-                                        {
-                                            native_glyph_membership_changed = true;
-                                        }
+                                        replace_axes_in_font_cache(
+                                            subset_font,
+                                            axes_json.as_ref(),
+                                        )?;
                                     }
                                     for (target, layer_json) in &changed_layer_snapshots {
                                         replace_stored_layer_in_font_cache(
-                                            font_cache,
+                                            subset_font,
                                             &target.glyph_name,
                                             &target.layer_id,
                                             layer_json.as_ref(),
                                         )?;
                                     }
-                                    if !had_canonical_json && native_glyph_membership_changed {
-                                        rebuilt_native_glyph_index = Some(
-                                            font_cache
-                                                .glyphs
-                                                .iter()
-                                                .enumerate()
-                                                .map(|(idx, g)| (g.name.to_string(), idx))
-                                                .collect(),
-                                        );
+                                    for glyph_name in subset_glyphs {
+                                        if layer_target_glyphs.contains(glyph_name)
+                                            && known_glyph_names.contains(glyph_name)
+                                        {
+                                            continue;
+                                        }
+                                        let Some((_, glyph_json)) = changed_glyph_snapshots
+                                            .iter()
+                                            .find(|(name, _)| name == glyph_name)
+                                        else {
+                                            continue;
+                                        };
+                                        replace_glyph_in_font_cache(
+                                            subset_font,
+                                            glyph_name,
+                                            glyph_json.as_ref(),
+                                        )?;
                                     }
+
+                                    *cached_epoch = *subset_epoch;
+                                    SUBSET_FONT_CACHE_BUILT_AT_EPOCH
+                                        .store(*subset_epoch, Ordering::Relaxed);
                                 }
                             }
-                            if let Some(rebuilt_index) = rebuilt_native_glyph_index {
-                                *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = Some(rebuilt_index);
-                            }
+                        }
 
-                            // Feature parsing resolves glyph names through the native font
-                            // cache. Apply and validate rename records before rebuilding it.
-                            if refresh_feature_caches {
-                                let _rebuild_span =
-                                    PerfSpan::start("apply_yjs_update.feature_refresh");
-                                refresh_feature_related_caches_from_ydoc(&txn)?;
-                            }
+                        if filtered_cache_source_changed {
+                            // Committed Yjs edits invalidate the cached compiled TTF so a
+                            // subsequent live preview on another glyph or kerning pair cannot
+                            // splice into pre-commit outlines. Authoritative post-commit
+                            // compiles always run full fontc and repopulate this cache.
+                            invalidate_last_compiled_ttf();
+                        }
 
-                            let has_glyph_or_layer_updates = !changed_layer_snapshots.is_empty()
-                                || !changed_glyph_snapshots.is_empty();
-                            let subset_cache_absent = SUBSET_FONT_CACHE.lock().unwrap().is_none()
-                                && SUBSET_JSON_CACHE.lock().unwrap().is_none();
-                            let filtered_cache_directly_touched = subset_cache_refresh.is_none()
-                                && has_glyph_or_layer_updates
-                                && (subset_cache_absent
-                                    || FILTERED_FONT_CACHE.lock().unwrap().as_ref().is_some_and(
-                                        |entry| {
-                                            changed_layer_snapshots.iter().any(|(target, _)| {
-                                                entry
-                                                    .font
-                                                    .glyphs
-                                                    .get(target.glyph_name.as_str())
-                                                    .is_some()
-                                            }) || changed_glyph_snapshots.iter().any(|(name, _)| {
-                                                entry.font.glyphs.get(name.as_str()).is_some()
-                                            })
-                                        },
-                                    ));
-                            let filtered_cache_source_changed = refresh_masters
-                                || refresh_axes
-                                || subset_cache_refresh.is_some()
-                                || filtered_cache_directly_touched
-                                || invalidate_layout_closure;
-
-                            if let Some((subset_key, subset_epoch, subset_glyphs)) =
-                                subset_cache_refresh.as_ref()
-                            {
-                                if let Some((
-                                    ref cached_key,
-                                    ref mut cached_epoch,
-                                    ref mut subset_font,
-                                )) = *SUBSET_FONT_CACHE.lock().unwrap()
-                                {
-                                    if cached_key == subset_key {
-                                        if refresh_masters {
-                                            replace_masters_in_font_cache(
-                                                subset_font,
-                                                masters_json.as_ref(),
-                                            )?;
-                                        }
-                                        if refresh_axes {
-                                            replace_axes_in_font_cache(
-                                                subset_font,
-                                                axes_json.as_ref(),
-                                            )?;
-                                        }
-                                        for (target, layer_json) in &changed_layer_snapshots {
-                                            replace_stored_layer_in_font_cache(
-                                                subset_font,
-                                                &target.glyph_name,
-                                                &target.layer_id,
-                                                layer_json.as_ref(),
-                                            )?;
-                                        }
-                                        for glyph_name in subset_glyphs {
-                                            if layer_target_glyphs.contains(glyph_name)
-                                                && known_glyph_names.contains(glyph_name)
-                                            {
-                                                continue;
-                                            }
-                                            let Some((_, glyph_json)) = changed_glyph_snapshots
-                                                .iter()
-                                                .find(|(name, _)| name == glyph_name)
-                                            else {
-                                                continue;
-                                            };
-                                            replace_glyph_in_font_cache(
-                                                subset_font,
-                                                glyph_name,
-                                                glyph_json.as_ref(),
-                                            )?;
-                                        }
-
-                                        *cached_epoch = *subset_epoch;
-                                        SUBSET_FONT_CACHE_BUILT_AT_EPOCH
-                                            .store(*subset_epoch, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-
-                            if filtered_cache_source_changed {
-                                // Committed Yjs edits invalidate the cached compiled TTF so a
-                                // subsequent live preview on another glyph or kerning pair cannot
-                                // splice into pre-commit outlines. Authoritative post-commit
-                                // compiles always run full fontc and repopulate this cache.
-                                invalidate_last_compiled_ttf();
-                            }
-
-                            if filtered_cache_source_changed
-                                && !invalidate_layout_closure
-                                && !refresh_feature_caches
-                                && !refresh_masters
-                                && !refresh_axes
-                            {
-                                let patched = if let Some((subset_key, _, _)) =
-                                    subset_cache_refresh.as_ref()
-                                {
+                        if filtered_cache_source_changed
+                            && !invalidate_layout_closure
+                            && !refresh_feature_caches
+                            && !refresh_masters
+                            && !refresh_axes
+                        {
+                            let patched =
+                                if let Some((subset_key, _, _)) = subset_cache_refresh.as_ref() {
                                     patch_filtered_font_cache_for_visual_commit(
                                         subset_key,
                                         &changed_layer_snapshots,
@@ -8053,162 +8055,149 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                 } else {
                                     false
                                 };
-                                if !patched {
-                                    *FILTERED_FONT_CACHE.lock().unwrap() = None;
-                                    FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
-                                }
-                            } else if filtered_cache_source_changed && !invalidate_layout_closure {
+                            if !patched {
                                 *FILTERED_FONT_CACHE.lock().unwrap() = None;
                                 FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
                             }
-
-                            // Also clear outline cache for affected glyphs.
-                            // Axis map/min/max changes relocate every interpolation, so
-                            // drop the whole outline cache rather than per-glyph entries.
-                            if refresh_axes {
-                                glyph_outlines::clear_outline_cache();
-                            } else {
-                                for glyph_name in
-                                    changed_glyphs.iter().chain(layer_target_glyphs.iter())
-                                {
-                                    glyph_outlines::clear_outline_cache_for_glyph(glyph_name);
-                                }
-                            }
-                        } else if LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
-                            // Local sparse font: keep FONT_CACHE intact (with all untouched
-                            // local glyphs) and advance FONT_CACHE_EPOCH so the next compile
-                            // merges Y.Doc changes into FONT_CACHE.
-                            *SUBSET_JSON_CACHE.lock().unwrap() = None;
-                            *SUBSET_GLYPH_INDEX_CACHE.lock().unwrap() = None;
-                            *SUBSET_FONT_CACHE.lock().unwrap() = None;
+                        } else if filtered_cache_source_changed && !invalidate_layout_closure {
                             *FILTERED_FONT_CACHE.lock().unwrap() = None;
-                            invalidate_last_compiled_ttf();
-                            glyph_outlines::clear_outline_cache();
-                            FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
                             FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
-                            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-                        } else if has_any_glyph_shards() {
-                            // Sharded cloud font: `Y_DOC` (`&txn`) is `font-core` only
-                            // and holds zero glyphs (glyphs live in `GLYPH_DOCS` /
-                            // `DORMANT_GLYPH_STATES`). Never populate `CANONICAL_JSON_CACHE`
-                            // from `font-core`; invalidate caches so the next
-                            // `get_or_rebuild_font_cache()` streams the full sharded font
-                            // via `stream_native_font_from_ydoc_set()`.
-                            *canonical_lock = None;
-                            *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
-                            *FONT_CACHE.lock().unwrap() = None;
-                            *SUBSET_JSON_CACHE.lock().unwrap() = None;
-                            *SUBSET_GLYPH_INDEX_CACHE.lock().unwrap() = None;
-                            *SUBSET_FONT_CACHE.lock().unwrap() = None;
-                            *FILTERED_FONT_CACHE.lock().unwrap() = None;
-                            invalidate_last_compiled_ttf();
-                            glyph_outlines::clear_outline_cache();
-                            FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
-                            FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-                            FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
-                            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-                        } else {
-                            // No canonical cache yet — fall back to full rebuild
-                            let json_value = ydoc_to_babelfont_json_with_txn(&txn)
-                                .map_err(|error| JsValue::from_str(&error))?;
-                            *canonical_lock = Some(json_value.clone());
-                            *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() =
-                                Some(build_glyph_index(&json_value));
-                            *FONT_CACHE.lock().unwrap() = None;
-                            *SUBSET_JSON_CACHE.lock().unwrap() = None;
-                            *SUBSET_GLYPH_INDEX_CACHE.lock().unwrap() = None;
-                            *SUBSET_FONT_CACHE.lock().unwrap() = None;
-                            *FILTERED_FONT_CACHE.lock().unwrap() = None;
-                            invalidate_last_compiled_ttf();
-                            glyph_outlines::clear_outline_cache();
-                            FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
-                            FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-                            FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
-                            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                         }
-                    }
 
-                    // Layer/glyph packets can also carry kerning-group or
-                    // kerning-value edits (enabling automatic alignment).
-                    // The dedicated non-glyph branch is skipped when layer
-                    // targets are present. Refresh after dropping
-                    // CANONICAL_JSON_CACHE — that mutex is not reentrant.
-                    if refresh_master_kerning || refresh_kern_groups {
-                        let _rebuild_span = PerfSpan::start("apply_yjs_update.kerning_refresh");
-                        refresh_kerning_related_caches_from_ydoc(
-                            &txn,
-                            refresh_master_kerning,
-                            refresh_kern_groups,
-                        )?;
+                        // Also clear outline cache for affected glyphs.
+                        // Axis map/min/max changes relocate every interpolation, so
+                        // drop the whole outline cache rather than per-glyph entries.
+                        if refresh_axes {
+                            glyph_outlines::clear_outline_cache();
+                        } else {
+                            for glyph_name in
+                                changed_glyphs.iter().chain(layer_target_glyphs.iter())
+                            {
+                                glyph_outlines::clear_outline_cache_for_glyph(glyph_name);
+                            }
+                        }
+                    } else if LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
+                        // Local sparse font: keep FONT_CACHE intact (with all untouched
+                        // local glyphs) and advance FONT_CACHE_EPOCH so the next compile
+                        // merges Y.Doc changes into FONT_CACHE.
+                        *SUBSET_JSON_CACHE.lock().unwrap() = None;
+                        *SUBSET_GLYPH_INDEX_CACHE.lock().unwrap() = None;
+                        *SUBSET_FONT_CACHE.lock().unwrap() = None;
+                        *FILTERED_FONT_CACHE.lock().unwrap() = None;
+                        invalidate_last_compiled_ttf();
+                        glyph_outlines::clear_outline_cache();
+                        FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+                        FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+                        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                    } else if has_any_glyph_shards() {
+                        // Sharded cloud font: `Y_DOC` (`&txn`) is `font-core` only
+                        // and holds zero glyphs (glyphs live in `GLYPH_DOCS` /
+                        // `DORMANT_GLYPH_STATES`). Never populate `CANONICAL_JSON_CACHE`
+                        // from `font-core`; invalidate caches so the next
+                        // `get_or_rebuild_font_cache()` streams the full sharded font
+                        // via `stream_native_font_from_ydoc_set()`.
+                        *canonical_lock = None;
+                        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
+                        *FONT_CACHE.lock().unwrap() = None;
+                        *SUBSET_JSON_CACHE.lock().unwrap() = None;
+                        *SUBSET_GLYPH_INDEX_CACHE.lock().unwrap() = None;
+                        *SUBSET_FONT_CACHE.lock().unwrap() = None;
+                        *FILTERED_FONT_CACHE.lock().unwrap() = None;
+                        invalidate_last_compiled_ttf();
+                        glyph_outlines::clear_outline_cache();
+                        FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+                        FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                        FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+                        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                    } else {
+                        // No canonical cache yet — fall back to full rebuild
+                        let json_value = ydoc_to_babelfont_json_with_txn(&txn)
+                            .map_err(|error| JsValue::from_str(&error))?;
+                        *canonical_lock = Some(json_value.clone());
+                        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() =
+                            Some(build_glyph_index(&json_value));
+                        *FONT_CACHE.lock().unwrap() = None;
+                        *SUBSET_JSON_CACHE.lock().unwrap() = None;
+                        *SUBSET_GLYPH_INDEX_CACHE.lock().unwrap() = None;
+                        *SUBSET_FONT_CACHE.lock().unwrap() = None;
+                        *FILTERED_FONT_CACHE.lock().unwrap() = None;
+                        invalidate_last_compiled_ttf();
+                        glyph_outlines::clear_outline_cache();
+                        FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+                        FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                        FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+                        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                     }
-                    // Refresh any other top-level font fields (upm, names, instances,
-                    // format_specific, glyphOrder, etc.) that traveled in the same
-                    // transaction as glyph/layer edits.
-                    let extra_top_level_keys: Vec<&str> = top_level_keys
-                        .iter()
-                        .copied()
-                        .filter(|key| *key != "axes")
-                        .collect();
-                    if !extra_top_level_keys.is_empty() {
-                        let _patch_span =
-                            PerfSpan::start("apply_yjs_update.partial_top_level_refresh");
-                        refresh_top_level_caches_from_ydoc(&txn, &extra_top_level_keys)?;
-                    }
+                }
+
+                // Layer/glyph packets can also carry kerning-group or
+                // kerning-value edits (enabling automatic alignment).
+                // The dedicated non-glyph branch is skipped when layer
+                // targets are present. Refresh after dropping
+                // CANONICAL_JSON_CACHE — that mutex is not reentrant.
+                if refresh_master_kerning || refresh_kern_groups {
+                    let _rebuild_span = PerfSpan::start("apply_yjs_update.kerning_refresh");
+                    refresh_kerning_related_caches_from_ydoc(
+                        &txn,
+                        refresh_master_kerning,
+                        refresh_kern_groups,
+                    )?;
+                }
+                // Refresh any other top-level font fields (upm, names, instances,
+                // format_specific, glyphOrder, etc.) that traveled in the same
+                // transaction as glyph/layer edits.
+                let extra_top_level_keys: Vec<&str> = top_level_keys
+                    .iter()
+                    .copied()
+                    .filter(|key| *key != "axes")
+                    .collect();
+                if !extra_top_level_keys.is_empty() {
+                    let _patch_span = PerfSpan::start("apply_yjs_update.partial_top_level_refresh");
+                    refresh_top_level_caches_from_ydoc(&txn, &extra_top_level_keys)?;
                 }
             }
+        }
 
-            drop(txn);
-            rotate_debug_font_caches_for_document_epoch(document_epoch);
+        drop(txn);
+        rotate_debug_font_caches_for_document_epoch(document_epoch);
 
-            // -- 5. Return changed-glyph list for JS subset-cache replay ------------
-            let result = serde_json::json!({
-                "changedGlyphs": changed_glyphs,
-                "changedLayerIds": layer_targets
-                    .iter()
-                    .map(|target| target.layer_id.clone())
-                    .collect::<Vec<String>>(),
-                "workerCacheStatus": {
-                    "coherent": true,
-                    "documentEpoch": document_epoch,
-                    "fontCacheEpoch": FONT_CACHE_EPOCH.load(Ordering::Relaxed),
-                    "filterEpoch": FILTER_EPOCH.load(Ordering::Relaxed),
-                    "subsetCacheEpoch": SUBSET_JSON_CACHE
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map(|(_, epoch, _)| *epoch)
-                        .or_else(|| {
-                            SUBSET_FONT_CACHE
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .map(|(_, epoch, _)| *epoch)
-                        })
-                }
-            });
-            serde_json::to_string(&result).map_err(|e| {
-                JsValue::from_str(&format!(
-                    "apply_yjs_update: result serialisation failed: {}",
-                    e
-                ))
-            })
-        })();
+        // -- 5. Return changed-glyph list for JS subset-cache replay ------------
+        let result = serde_json::json!({
+            "changedGlyphs": changed_glyphs,
+            "changedLayerIds": layer_targets
+                .iter()
+                .map(|target| target.layer_id.clone())
+                .collect::<Vec<String>>(),
+            "workerCacheStatus": {
+                "coherent": true,
+                "documentEpoch": document_epoch,
+                "fontCacheEpoch": FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+                "filterEpoch": FILTER_EPOCH.load(Ordering::Relaxed),
+                "subsetCacheEpoch": SUBSET_JSON_CACHE
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(_, epoch, _)| *epoch)
+                    .or_else(|| {
+                        SUBSET_FONT_CACHE
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|(_, epoch, _)| *epoch)
+                    })
+            }
+        });
+        serde_json::to_string(&result).map_err(|e| {
+            JsValue::from_str(&format!(
+                "apply_yjs_update: result serialisation failed: {}",
+                e
+            ))
+        })
+    })();
 
-        result
-    };
-
-    if let Err(error) = &result {
-        // Log the full diagnostic before discarding the worker mirror. Yrs
-        // cannot roll back an applied update, so a rejected packet drops the
-        // entire Y.Doc set (core + shards) and all derived caches.
-        let message = error.as_string().unwrap_or_else(|| format!("{error:?}"));
-        web_sys::console::error_1(
-            &format!("[Rust] apply_yjs_update rejected; discarding worker Y.Doc: {message}").into(),
-        );
-        reset_ydoc_set();
-    }
-
-    result
+    finalize_apply_yjs_update(result, |error| {
+        error.as_string().unwrap_or_else(|| format!("{error:?}"))
+    })
 }
 
 /// Clear the cached font from memory
@@ -9987,6 +9976,12 @@ pub fn clear_preview_layer_overlay() {
 /// Compile cached font using the last primed layout closure subset.
 #[wasm_bindgen]
 pub fn compile_cached_font_from_last_layout_closure(options: &JsValue) -> Result<Vec<u8>, JsValue> {
+    compile_cached_font_from_last_layout_closure_with_options(parse_compilation_options(options))
+}
+
+fn compile_cached_font_from_last_layout_closure_with_options(
+    compilation_options: CompilationOptions,
+) -> Result<Vec<u8>, JsValue> {
     let _compile_span = PerfSpan::start("compile_cached_font_from_last_layout_closure.total");
 
     let _closure_fetch_span =
@@ -10032,8 +10027,6 @@ pub fn compile_cached_font_from_last_layout_closure(options: &JsValue) -> Result
     };
     drop(_prepared_span);
 
-    let compilation_options = parse_compilation_options(options);
-
     // Preview overlay layers are already physical (`Layer.toCompileJSON`).
     // Remaining logical automatic `=+/-=` layers are baked only into this local
     // clone — never into Y_DOC / CANONICAL_JSON_CACHE / SUBSET_JSON_CACHE.
@@ -10061,12 +10054,15 @@ pub fn compile_cached_font_from_last_layout_closure(options: &JsValue) -> Result
     let current_options_fp = options_filter_fingerprint(&compilation_options);
 
     let mut overlay_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
+    let mut overlay_mutates_anchors = false;
     let _filter_cache_span =
         PerfSpan::start("compile_cached_font_from_last_layout_closure.filter_cache");
     let filtered_font = if !overlay_layers.is_empty() {
         // Authoritative/committed compiles (e.g. linked compile-filter
         // drawing updates) MUST NEVER splice via `fast_ttf_patch` — direct TTF
         // splicing is strictly live-preview only (`compile_preview_*`).
+        overlay_mutates_anchors =
+            overlay_layers_change_anchors_in_subset_cache(&prepared_subset_key, &overlay_layers);
         let compile_font = prepare_compile_facing_font(subset_font, &overlay_layers)?;
         let skip_layers: HashSet<LayerTarget> = overlay_layers
             .iter()
@@ -10154,14 +10150,16 @@ pub fn compile_cached_font_from_last_layout_closure(options: &JsValue) -> Result
             &compilation_options,
             &compiled_font,
         );
-    } else if let Some(dirty_glyphs) = overlay_dirty_glyphs_for_cache {
-        store_preview_compiled_ttf_if_needed(
-            &prepared_subset_key,
-            current_cache_epoch,
-            &compilation_options,
-            &compiled_font,
-            dirty_glyphs,
-        );
+    } else if !overlay_mutates_anchors {
+        if let Some(dirty_glyphs) = overlay_dirty_glyphs_for_cache {
+            store_preview_compiled_ttf_if_needed(
+                &prepared_subset_key,
+                current_cache_epoch,
+                &compilation_options,
+                &compiled_font,
+                dirty_glyphs,
+            );
+        }
     }
     drop(_ir_compile_span);
 
@@ -19272,6 +19270,168 @@ mod tests {
             "unretained kern group grpB must be pruned"
         );
 
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m8_shard_apply_yjs_update_error_resets_ydoc_set_without_deadlock() {
+        reset_ydoc_set();
+
+        let core_doc = yrs::Doc::new();
+        {
+            let font_map = core_doc.get_or_insert_map("font");
+            let mut txn = core_doc.transact_mut();
+            font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::from(["A"]));
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("font-core", &core_state).expect("seed font-core");
+        assert!(Y_DOC.lock().unwrap().is_some(), "font-core must be seeded");
+
+        // Send a glyph shard update for an unloaded shard (`glyph:missing-id`).
+        // This fails inside apply_yjs_update_shard and must trigger
+        // reset_ydoc_set() cleanly via finalize_apply_yjs_update with zero mutexes held (CW-05).
+        let err =
+            finalize_apply_yjs_update(apply_yjs_update_shard("glyph:missing-id", &[0, 0]), |e| {
+                e.clone()
+            });
+        assert!(
+            err.is_err(),
+            "update for unloaded glyph shard must be rejected"
+        );
+        assert!(
+            Y_DOC.lock().unwrap().is_none(),
+            "rejected shard apply_yjs_update must tear down Y_DOC via reset_ydoc_set()"
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m8_patch_seeded_glyph_shards_clears_subset_cache_on_new_or_removed_glyph() {
+        reset_ydoc_set();
+
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let first_glyph_name = font_json["glyphs"][0]["name"].as_str().unwrap().to_string();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let subset_font = FONT_CACHE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .unwrap()
+            .as_ref()
+            .clone();
+        store_subset_font_cache(&first_glyph_name, &subset_font).expect("store_subset_font_cache");
+        assert!(SUBSET_FONT_CACHE.lock().unwrap().is_some());
+
+        // Seed a brand-new glyph shard `glyph:new-id` for glyph "Z" not in FONT_CACHE.
+        let new_glyph_doc = yrs::Doc::new();
+        {
+            let root = new_glyph_doc.get_or_insert_map("glyph");
+            let mut txn = new_glyph_doc.transact_mut();
+            root.insert(&mut txn, "name", "Z");
+            root.insert(&mut txn, "exported", true);
+            root.insert(&mut txn, "category", "Base");
+        }
+        let shard_bytes = new_glyph_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:new-id", &shard_bytes).expect("seed new glyph shard");
+
+        patch_seeded_glyph_shards_into_font_cache(r#"["new-id"]"#)
+            .expect("patch_seeded_glyph_shards_into_font_cache");
+
+        assert!(
+            SUBSET_FONT_CACHE.lock().unwrap().is_none(),
+            "inserting a new glyph shard must clear SUBSET_FONT_CACHE instead of keeping stale subset_key"
+        );
+        assert_eq!(
+            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
+            0,
+            "SUBSET_FONT_CACHE_BUILT_AT_EPOCH must reset to 0"
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m8_compile_cached_with_anchor_overlay_does_not_cache_ttf() {
+        reset_ydoc_set();
+
+        let mut font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let master_id = font_json["masters"][0]["id"].as_str().unwrap().to_string();
+        let layer_id = font_json["glyphs"][0]["layers"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let base_name = font_json["glyphs"][0]["name"].as_str().unwrap().to_string();
+        font_json["glyphs"][0]["layers"][0]["anchors"] = serde_json::json!([
+            { "name": "top", "x": 100.0, "y": 500.0 }
+        ]);
+        font_json["glyphs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "acutecomb",
+                "production_name": null,
+                "category": "Mark",
+                "codepoints": [769],
+                "layers": [{
+                    "width": 0.0,
+                    "name": "Regular",
+                    "id": "layer-mark",
+                    "master": { "type": "DefaultForMaster", "master": master_id },
+                    "shapes": [],
+                    "anchors": [{ "name": "_top", "x": 0.0, "y": 500.0 }],
+                    "guides": []
+                }],
+                "exported": true
+            }));
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let subset_json = serde_json::json!([base_name, "acutecomb"]).to_string();
+        prime_layout_closure_cache("rev-m8", &subset_json).expect("prime_layout_closure_cache");
+        // Populate SUBSET_FONT_CACHE via an initial clean compile, then clear LAST_COMPILED_TTF_CACHE.
+        let clean = compile_cached_font_from_last_layout_closure_with_options(
+            CompilationOptions::default(),
+        )
+        .expect("initial compile");
+        assert!(!clean.is_empty());
+        invalidate_last_compiled_ttf();
+        assert!(LAST_COMPILED_TTF_CACHE.lock().unwrap().is_none());
+
+        // Stage a preview drawing overlay that moves the "top" anchor (partner "_top" is in subset).
+        let overlay_updates = serde_json::json!([{
+            "glyphName": base_name,
+            "layerId": layer_id,
+            "layerData": {
+                "width": 500.0,
+                "name": "Regular",
+                "id": layer_id,
+                "master": { "type": "DefaultForMaster", "master": master_id },
+                "shapes": [],
+                "anchors": [{ "name": "top", "x": 150.0, "y": 550.0 }],
+                "guides": []
+            }
+        }]);
+        let metadata = serde_json::json!({
+            "changedGlyphs": [base_name],
+            "layerTargets": [{ "glyphName": base_name, "layerId": layer_id }]
+        })
+        .to_string();
+        apply_preview_layer_overlay(&overlay_updates.to_string(), &metadata)
+            .expect("apply_preview_layer_overlay");
+
+        let with_anchor_overlay = compile_cached_font_from_last_layout_closure_with_options(
+            CompilationOptions::default(),
+        )
+        .expect("compile with anchor overlay");
+        assert!(!with_anchor_overlay.is_empty());
+        assert!(
+            LAST_COMPILED_TTF_CACHE.lock().unwrap().is_none(),
+            "anchor-mutating overlay compile must not populate LAST_COMPILED_TTF_CACHE"
+        );
         reset_ydoc_set();
     }
 }

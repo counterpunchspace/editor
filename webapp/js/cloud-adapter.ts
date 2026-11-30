@@ -159,6 +159,7 @@ import {
     base64ToU8,
     cloudReconnectDelayMs,
     CLOUD_RECONNECT_IDLE_AFTER_ATTEMPTS,
+    decodeBase64UrlJson,
     dedupeCollaborationMessages,
     getCloudRequestHeaders,
     getDefaultRoomWorkerUrl,
@@ -268,6 +269,23 @@ function finiteNumberOrNull(value: unknown): number | null {
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function isRoomTokenExpired(token: string | null | undefined): boolean {
+    const payload = String(token || '').split('.')[1];
+    if (!payload) {
+        return false;
+    }
+    const json = decodeBase64UrlJson<{ exp?: unknown }>(payload);
+    if (!json) {
+        return false;
+    }
+    const exp = Number(json.exp);
+    if (!Number.isFinite(exp) || exp <= 0) {
+        return false;
+    }
+    const expMs = exp < 1e12 ? exp * 1000 : exp;
+    return expMs <= Date.now();
+}
+
 /**
  * Refusals that say the room could not take a row right now, while the
  * socket stays open: the queue holds at that seq and resends from it. The
@@ -351,6 +369,8 @@ export class CloudAdapter implements FileSystemAdapter {
     private _lastStatusDetail: string | undefined;
     private _lastClose: CloudAccessCloseEvent | null = null;
     private _lastServerError: CloudAccessServerError | null = null;
+    /** One-shot flag set on `Access epoch is stale`; cleared once consumed. */
+    private _staleAccessPending = false;
     private _accessRevoked = false;
     private _reconnectForbidden = false;
     private _assetRoles = new Map<string, CloudAssetRole>();
@@ -950,6 +970,8 @@ export class CloudAdapter implements FileSystemAdapter {
     disconnect(): void {
         this._destroyed = true;
         this._connectGeneration += 1;
+        this._glyphRevisionRequestInFlight = false;
+        this._staleAccessPending = false;
         this._stopLiveness();
         this._clearReconnectTimer();
         this._clearAuthenticationTimeout();
@@ -1613,6 +1635,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._pendingTailFrames = null;
         this._pendingSyncPageMeta = null;
         this._outboundFlushScheduled = false;
+        this._glyphRevisionRequestInFlight = false;
         // Held leading parts are not in the document: the cursor goes back
         // to the row before them, so the next sync replays them in order.
         // A cursor already cleared (rebaseline, unloaded document) stays
@@ -2316,7 +2339,8 @@ export class CloudAdapter implements FileSystemAdapter {
                 if (
                     event.reason === 'stale-access' ||
                     event.reason === 'missing-access-epoch' ||
-                    this._lastServerError?.message === 'Access epoch is stale'
+                    event.reason === 'server-access-change' ||
+                    this._staleAccessPending
                 ) {
                     this._reconnectAttempt = 0;
                 }
@@ -2325,7 +2349,6 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._clearOutboundAckTimeout();
                 this._stopLiveness();
                 this._clientId = null;
-                this._glyphRevisionRequestInFlight = false;
                 this._markVisibleRebaselineNeeded();
                 this._hasSynced = false;
                 // A socket that had synced resumes from its cursor: the room
@@ -2643,6 +2666,7 @@ export class CloudAdapter implements FileSystemAdapter {
             }
 
             case 'auth-ok': {
+                this._staleAccessPending = false;
                 this._clearAuthenticationTimeout();
                 this._clearInitialSyncTimeout();
                 if (msg.roomSchemaVersion !== YDOC_SCHEMA_VERSION) {
@@ -3011,6 +3035,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     // Access-epoch bumps are expected during membership changes.
                     // Reconnect with a fresh room token without surfacing a user
                     // error unless the subsequent token fetch actually fails.
+                    this._staleAccessPending = true;
                     this._setStatus('connecting', detail);
                     this._requestSocketClose(
                         this._ws,
@@ -4671,7 +4696,9 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._lastClose?.code === 4008 ||
                     this._lastClose?.reason === 'stale-access' ||
                     this._lastClose?.reason === 'missing-access-epoch' ||
-                    this._lastServerError?.message === 'Access epoch is stale';
+                    this._lastClose?.reason === 'server-access-change' ||
+                    this._staleAccessPending;
+                this._staleAccessPending = false;
                 const next = await this._refreshCredentials({
                     force: forceRefresh
                 });
@@ -4695,6 +4722,17 @@ export class CloudAdapter implements FileSystemAdapter {
                     this.markAccessRevoked(
                         subscriptionLapsedDetail(error) ?? 'Access revoked'
                     );
+                    return;
+                }
+                if (isRoomTokenExpired(token)) {
+                    const msg =
+                        error instanceof Error ? error.message : String(error);
+                    console.warn(
+                        `CloudAdapter: credential refresh failed with expired token (${msg}); scheduling retry`
+                    );
+                    this._lastReconnectReason = 'credential-refresh-failed';
+                    this._setStatus('connecting', msg);
+                    this._scheduleReconnect();
                     return;
                 }
                 console.warn(

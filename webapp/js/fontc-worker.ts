@@ -1914,59 +1914,6 @@ self.onmessage = async (event) => {
             return;
         }
 
-        if (data.type === 'applyPreviewKerningOverlay') {
-            const { id, kerningOverlay } = data;
-            try {
-                if (!initialized) {
-                    await initializeWasm();
-                }
-                const startTime = performance.now();
-                const resultJson =
-                    stagePreviewKerningOverlayInWorker(kerningOverlay);
-                self.postMessage({
-                    id,
-                    type: 'applyPreviewKerningOverlay',
-                    success: true,
-                    result: resultJson,
-                    time_taken: performance.now() - startTime
-                });
-            } catch (e: any) {
-                console.error(
-                    '[Fontc Worker] applyPreviewKerningOverlay error:',
-                    e
-                );
-                self.postMessage({
-                    id,
-                    type: 'applyPreviewKerningOverlay',
-                    success: false,
-                    error: e.toString()
-                });
-            }
-            return;
-        }
-
-        if (data.type === 'clearPreviewKerningOverlay') {
-            const { id } = data;
-            try {
-                if (initialized) {
-                    clear_preview_kerning_overlay();
-                }
-                self.postMessage({
-                    id,
-                    type: 'clearPreviewKerningOverlay',
-                    success: true
-                });
-            } catch (e: any) {
-                self.postMessage({
-                    id,
-                    type: 'clearPreviewKerningOverlay',
-                    success: false,
-                    error: e.toString()
-                });
-            }
-            return;
-        }
-
         if (data.type === 'clearPreviewDrawingOverlay') {
             const { id } = data;
             try {

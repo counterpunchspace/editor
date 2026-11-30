@@ -42,6 +42,7 @@ import type { WorkerReplayTarget } from './change-log';
 import { recordCompileBenchRecomposition } from './compile-bench-probe';
 import {
     deriveGlyphNameFromPath,
+    getDrawingTouchKey,
     getPathSegments,
     isDerivedDrawingChangePath,
     normalizeWorkerReplayTargets
@@ -676,7 +677,9 @@ export function computeDrawingRecompositionClosure(options: {
         if (!drawingId) {
             return;
         }
-        const key = `${glyphName ?? ''}@@${drawingId}`;
+        const key =
+            getDrawingTouchKey(glyphName ?? null, drawingId) ??
+            `${glyphName ?? ''}@@${drawingId}`;
         if (seenSourceContextKeys.has(key)) {
             return;
         }
