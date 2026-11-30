@@ -1665,7 +1665,11 @@ export class CloudAdapter implements FileSystemAdapter {
         });
         this._bridge?.markDocumentBroken?.(this._documentId, error);
         this._reconnectForbidden = true;
+        this._stopLiveness();
         this._clearReconnectTimer();
+        this._clearAuthenticationTimeout();
+        this._clearInitialSyncTimeout();
+        this._clearOutboundAckTimeout();
         this._inboundHaltedUntilReconnect = true;
         this._pendingInboundUpdates = [];
         this._terminalCloseDetail = error.message;
@@ -4775,7 +4779,11 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _scheduleReconnect(): void {
-        if (this._reconnectForbidden || this._accessRevoked) {
+        if (
+            this._destroyed ||
+            this._reconnectForbidden ||
+            this._accessRevoked
+        ) {
             return;
         }
         this._clearReconnectTimer();

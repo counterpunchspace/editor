@@ -3598,7 +3598,9 @@ describe('bridge Yjs worker callback', () => {
                 changedGlyphs: [],
                 nonGlyphChangeHints: ['feature-code'],
                 invalidateLayoutClosure: true
-            })
+            }),
+            undefined,
+            { skipSyncTracking: true }
         );
     });
 
@@ -3736,7 +3738,9 @@ describe('bridge Yjs worker callback', () => {
             expect.objectContaining({ nonGlyphChangeHints: [] })
         );
         expect(fullWorkerUpdateSpy).toHaveBeenCalledWith(
-            expect.objectContaining({ type: 'applyYjsUpdate' })
+            expect.objectContaining({ type: 'applyYjsUpdate' }),
+            undefined,
+            { skipSyncTracking: true }
         );
     });
 
@@ -3780,7 +3784,9 @@ describe('bridge Yjs worker callback', () => {
             expect.objectContaining({ nonGlyphChangeHints: ['cache-neutral'] })
         );
         expect(fullWorkerUpdateSpy).toHaveBeenCalledWith(
-            expect.objectContaining({ type: 'applyYjsUpdate' })
+            expect.objectContaining({ type: 'applyYjsUpdate' }),
+            undefined,
+            { skipSyncTracking: true }
         );
     });
 
@@ -3834,7 +3840,9 @@ describe('bridge Yjs worker callback', () => {
                 changedGlyphs: [],
                 nonGlyphChangeHints: ['kerning-value'],
                 invalidateLayoutClosure: false
-            })
+            }),
+            undefined,
+            { skipSyncTracking: true }
         );
 
         forwardWorkerYjsUpdate.mockClear();
@@ -3917,7 +3925,9 @@ describe('bridge Yjs worker callback', () => {
                     'kerning-value'
                 ],
                 invalidateLayoutClosure: false
-            })
+            }),
+            undefined,
+            { skipSyncTracking: true }
         );
     });
 
@@ -4090,7 +4100,9 @@ describe('bridge Yjs worker callback', () => {
                 changedGlyphs: ['A'],
                 layerTargets: [{ glyphName: 'A', layerId: 'layer-1' }],
                 invalidateLayoutClosure: false
-            })
+            }),
+            undefined,
+            { skipSyncTracking: true }
         );
     });
 
@@ -4149,7 +4161,9 @@ describe('bridge Yjs worker callback', () => {
                 changedGlyphs: ['a'],
                 layerTargets: [{ glyphName: 'a', layerId: 'layer-1' }],
                 invalidateLayoutClosure: false
-            })
+            }),
+            undefined,
+            { skipSyncTracking: true }
         );
     });
 

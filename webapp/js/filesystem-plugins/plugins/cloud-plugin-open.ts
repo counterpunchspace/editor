@@ -365,7 +365,10 @@ export const cloudPluginOpenMethods = {
                             usedSparseHydration = false;
                         } else if (!useSparse) {
                             session.update({
-                                total: 2 + catalogIds.length,
+                                total:
+                                    2 +
+                                    layoutDocumentIds.length +
+                                    catalogIds.length,
                                 message: 'Loading font…'
                             });
                             const documentIds = catalogIds.map(glyphDocumentId);
@@ -392,7 +395,10 @@ export const cloudPluginOpenMethods = {
                                     text: urlText || 'Hamburgevons'
                                 });
                             session.update({
-                                total: 2 + seedIds.length,
+                                total:
+                                    2 +
+                                    layoutDocumentIds.length +
+                                    seedIds.length,
                                 message: 'Loading font…'
                             });
                             if (seedIds.length) {
@@ -535,6 +541,10 @@ export const cloudPluginOpenMethods = {
                         'fontModelReady',
                         onFontModelReady
                     );
+                    if (this._activeAssetId !== assetId) {
+                        resolve();
+                        return;
+                    }
                     // The bridge could not load the room's documents; it
                     // is gone, and so is this open's session state. The
                     // open fails with why.

@@ -22,9 +22,6 @@ const {
     getYPath,
     setYPath,
     deleteYPath,
-    setJsonPath,
-    deleteJsonPath,
-    getJsonPath,
     applyDrawingDelta,
     ensureGlyphDrawingsMap,
     MissingDrawingError
@@ -1743,17 +1740,6 @@ describe('change-bridge-ydoc', () => {
         });
         expect(getYPath(fontMap, ['glyphs', 'B'])).toBeUndefined();
         expect(getYPath(fontMap, ['glyphs', 'A'])).toBeInstanceOf(Y.Map);
-    });
-
-    test('setJsonPath / getJsonPath / deleteJsonPath work on plain objects', () => {
-        const obj = { a: { b: [1, 2, 3] } };
-        expect(getJsonPath(obj, ['a', 'b', 1])).toBe(2);
-
-        setJsonPath(obj, ['a', 'b', 1], 99);
-        expect(obj.a.b[1]).toBe(99);
-
-        deleteJsonPath(obj, ['a', 'b', 1]);
-        expect(obj.a.b).toEqual([1, 3]);
     });
 });
 

@@ -203,6 +203,7 @@ export class CloudDurableWal {
     private _ackedKeys = new Set<string>();
     private _recoveryTimer: ReturnType<typeof setTimeout> | null = null;
     private _recoveryAttempts = 0;
+    private _closed = false;
     /**
      * Another tab on the same font loads the same rows. When one tab drops a
      * row, the others hear it here, so their pending count and unload prompt
@@ -658,7 +659,11 @@ export class CloudDurableWal {
     }
 
     private _scheduleRecovery(): void {
-        if (this._recoveryTimer || typeof indexedDB === 'undefined') {
+        if (
+            this._closed ||
+            this._recoveryTimer ||
+            typeof indexedDB === 'undefined'
+        ) {
             return;
         }
         const delay = Math.min(
@@ -697,6 +702,9 @@ export class CloudDurableWal {
      * and returns the WAL to ready on success.
      */
     async recover(): Promise<boolean> {
+        if (this._closed) {
+            return false;
+        }
         let writtenKeys: string[] = [];
         try {
             if (this._pendingDeletes.size) {
@@ -714,10 +722,16 @@ export class CloudDurableWal {
                 await this._probe();
             }
         } catch (error) {
+            if (this._closed) {
+                return false;
+            }
             console.warn('CloudDurableWal: recovery write failed', error);
             this._health = 'unavailable';
             this._scheduleRecovery();
             this._emitChange();
+            return false;
+        }
+        if (this._closed) {
             return false;
         }
         if (writtenKeys.length) {
@@ -867,6 +881,7 @@ export class CloudDurableWal {
     }
 
     close(): void {
+        this._closed = true;
         if (this._recoveryTimer) {
             clearTimeout(this._recoveryTimer);
             this._recoveryTimer = null;
@@ -878,5 +893,6 @@ export class CloudDurableWal {
         this._openPromise = null;
         this._peerChannel?.close();
         this._peerChannel = null;
+        this._changeListeners.clear();
     }
 }

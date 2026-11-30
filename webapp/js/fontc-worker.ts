@@ -588,14 +588,14 @@ export function shouldReprimeMissingLayoutClosure(
     );
 }
 
-export function compileFromLastLayoutClosureWithReprime(
+export function compileFromLastLayoutClosureWithReprime<T = Uint8Array>(
     options: Record<string, unknown>,
     effectiveSubsetKey: string,
     baseSubsetGlyphs: string[] | null,
-    compileFromLastClosure: (options: Record<string, unknown>) => Uint8Array,
+    compileFromLastClosure: (options: Record<string, unknown>) => T,
     primeLayoutClosure: (subsetKey: string, subsetGlyphsJson: string) => number,
     onReprime?: (closureGlyphCount: number) => void
-): Uint8Array {
+): T {
     try {
         return compileFromLastClosure(options);
     } catch (error) {
@@ -1254,31 +1254,17 @@ self.onmessage = async (event) => {
                 let closureGlyphCount = prime_debug_layout_closure_cache(
                     JSON.stringify(baseSubsetGlyphs)
                 );
-                let fontHash: string;
-
-                try {
-                    fontHash =
-                        compile_debug_cached_font_from_last_layout_closure(
-                            options || {}
-                        );
-                } catch (error) {
-                    if (
-                        !shouldReprimeMissingLayoutClosure(
-                            error,
-                            baseSubsetGlyphs
-                        )
-                    ) {
-                        throw error;
+                const fontHash = compileFromLastLayoutClosureWithReprime(
+                    options || {},
+                    '',
+                    baseSubsetGlyphs,
+                    compile_debug_cached_font_from_last_layout_closure,
+                    (_subsetKey, subsetGlyphsJson) =>
+                        prime_debug_layout_closure_cache(subsetGlyphsJson),
+                    (reprimedCount) => {
+                        closureGlyphCount = reprimedCount;
                     }
-
-                    closureGlyphCount = prime_debug_layout_closure_cache(
-                        JSON.stringify(baseSubsetGlyphs)
-                    );
-                    fontHash =
-                        compile_debug_cached_font_from_last_layout_closure(
-                            options || {}
-                        );
-                }
+                );
 
                 const compiledBytes = get_debug_cached_font_bytes(fontHash);
                 const endTime = performance.now();
@@ -1828,21 +1814,23 @@ self.onmessage = async (event) => {
                     workerCacheStatus?: unknown;
                 } | null>(resultJson, 'apply_yjs_update');
                 const wasSkipped = parsedResult?.skipped != null;
-                cachedBabelfontJson = null;
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                // Rust clears the primed layout-closure cache for any
-                // successful no-glyph update because it rebuilds top-level
-                // feature caches from the Y.Doc. Mirror that invalidation in
-                // the worker-side subset sentinel so the next compile always
-                // re-primes closure state instead of reusing a stale key.
-                // However, if the sender explicitly passed
-                // invalidateLayoutClosure: false, respect that — visual
-                // drawing-scoped edits must not clear the closure cache.
-                if (!wasSkipped && invalidateLayoutClosure !== false) {
-                    cachedBaseSubsetKey = null;
-                    cachedClosureGlyphCount = null;
-                    fontCacheEpoch += 1;
+                if (!wasSkipped) {
+                    cachedBabelfontJson = null;
+                    cachedPreviewBaseSubsetKey = null;
+                    cachedPreviewClosureGlyphCount = null;
+                    // Rust clears the primed layout-closure cache for any
+                    // successful no-glyph update because it rebuilds top-level
+                    // feature caches from the Y.Doc. Mirror that invalidation in
+                    // the worker-side subset sentinel so the next compile always
+                    // re-primes closure state instead of reusing a stale key.
+                    // However, if the sender explicitly passed
+                    // invalidateLayoutClosure: false, respect that — visual
+                    // drawing-scoped edits must not clear the closure cache.
+                    if (invalidateLayoutClosure !== false) {
+                        cachedBaseSubsetKey = null;
+                        cachedClosureGlyphCount = null;
+                        fontCacheEpoch += 1;
+                    }
                 }
                 self.postMessage({
                     id,
@@ -2659,6 +2647,7 @@ self.onmessage = async (event) => {
             });
         }
     } finally {
+        setWasmPerfTraceContext(null);
         timelineSpanEnd(messageSpanId);
     }
 };

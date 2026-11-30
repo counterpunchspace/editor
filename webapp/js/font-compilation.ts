@@ -447,12 +447,6 @@ function getDebugFontCacheBudgetBytes(): number {
 
 import { get_glyph_name } from './opentype-table-reader';
 
-function loadGlyphNameModule(): Promise<{
-    get_glyph_name: (fontBytes: Uint8Array, glyphId: number) => string;
-}> {
-    return Promise.resolve({ get_glyph_name });
-}
-
 async function shapeTextWithFontDetailed(
     fontBytes: Uint8Array,
     inputString: string,
@@ -494,7 +488,6 @@ async function shapeTextWithFontDetailed(
         const offsetsX: number[] = [];
         const offsetsY: number[] = [];
         const clusters: number[] = [];
-        const { get_glyph_name } = await loadGlyphNameModule();
 
         for (const shapedGlyph of shapedGlyphs) {
             const glyphId = Number(shapedGlyph.g || 0);
@@ -1270,6 +1263,7 @@ export class FontCompilation {
             return false;
         }
 
+        let createdWorker: Worker | null = null;
         try {
             timelineMark('fontCompilation.initialize.createWorker');
             const prestartedWorker =
@@ -1288,7 +1282,8 @@ export class FontCompilation {
                     'fontCompilation.initialize.adoptedPrestartedWorker'
                 );
             } else {
-                this.worker = new Worker('js/fontc-worker.js');
+                createdWorker = new Worker('js/fontc-worker.js');
+                this.worker = createdWorker;
             }
             this.lastEditingSubsetKey = null;
 
@@ -1296,8 +1291,18 @@ export class FontCompilation {
             this.worker.onerror = (e) => this.handleWorkerError(e);
 
             timelineMark('fontCompilation.initialize.waitWorkerReady');
+            const activeWorker = this.worker;
             const ready = await new Promise<boolean>((resolve, reject) => {
+                let checkReady: ((e: MessageEvent) => void) | null = null;
+                const cleanup = () => {
+                    clearTimeout(timeout);
+                    if (checkReady) {
+                        activeWorker.removeEventListener('message', checkReady);
+                        checkReady = null;
+                    }
+                };
                 const timeout = setTimeout(() => {
+                    cleanup();
                     reject(
                         new Error(
                             'Worker initialization timeout after 30 seconds. Check console for worker errors.'
@@ -1308,37 +1313,35 @@ export class FontCompilation {
                 if (prestartedReadyPromise) {
                     prestartedReadyPromise.then(
                         (value) => {
-                            clearTimeout(timeout);
+                            cleanup();
                             resolve(value);
                         },
                         (error) => {
-                            clearTimeout(timeout);
+                            cleanup();
                             reject(error);
                         }
                     );
                     return;
                 }
 
-                const checkReady = (e: MessageEvent) => {
+                checkReady = (e: MessageEvent) => {
                     console.log('[FontCompilation]', 'Worker message:', e.data);
                     if (e.data.ready) {
-                        clearTimeout(timeout);
-                        this.worker!.removeEventListener('message', checkReady);
+                        cleanup();
                         resolve(true);
                     } else if (e.data.error) {
-                        clearTimeout(timeout);
-                        this.worker!.removeEventListener('message', checkReady);
+                        cleanup();
                         reject(new Error(e.data.error));
                     }
                 };
 
-                this.worker!!.addEventListener('message', checkReady);
+                activeWorker.addEventListener('message', checkReady);
 
                 console.log(
                     '[FontCompilation]',
                     'Sending initialization trigger to worker...'
                 );
-                this.worker!.postMessage({});
+                activeWorker.postMessage({});
             });
 
             this.isInitialized = ready;
@@ -1363,6 +1366,15 @@ export class FontCompilation {
 
             return true;
         } catch (error: any) {
+            if (createdWorker) {
+                try {
+                    createdWorker.terminate();
+                } catch {
+                    // Best-effort worker cleanup
+                }
+            }
+            this.worker = null;
+            this.isInitialized = false;
             timelineMark('fontCompilation.initialize.failed');
             console.error(
                 '[FontCompilation]',
@@ -2207,7 +2219,8 @@ export class FontCompilation {
         await awaitStableWorkerState(
             {
                 ...workerState,
-                awaitWorkerDocumentSync: () => this.awaitWorkerDocumentSync(),
+                awaitWorkerDocumentSync: () =>
+                    this.awaitWorkerDocumentReadyForCompile(),
                 hasWorkerCacheDocument: () => this.hasWorkerCacheDocument()
             },
             {

@@ -402,7 +402,8 @@ describe('catch-up cursor from a loaded room state', () => {
                 websiteBaseUrl: 'https://editor.example',
                 assetId: 'asset-1'
             },
-            _adapters: new Map()
+            _adapters: new Map(),
+            _withAuthRetry: (fn) => fn()
         };
         await CloudLiveSession.prototype._catchUpDocumentsOverHttp.call(
             session,

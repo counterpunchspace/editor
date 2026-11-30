@@ -68,10 +68,7 @@ export const cloudAdapterLivenessMethods = {
         );
         reconnectAfterTimeout(this, {
             reason: 'liveness-timeout',
-            detail: 'Cloud connection timed out',
-            clearAuth: true,
-            clearInitialSync: true,
-            clearOutboundAck: true
+            detail: 'Cloud connection timed out'
         });
     },
 

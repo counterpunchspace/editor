@@ -703,9 +703,7 @@ export async function captureCloudSaveSeedState(
         throw new Error('No active font data to save to cloud');
     }
     validateCloudExportForFontOpen(snapshot, 'save');
-    const fontJson = canonicalizeCloudExportFontJson(
-        cloneCloudFontJson(snapshot)
-    );
+    const fontJson = cloneCloudFontJson(snapshot);
     const shards = cloneEncodedShards(
         bridge.encodeDocumentSetForSeed?.() ??
             bridge.encodeDocumentSet?.() ??

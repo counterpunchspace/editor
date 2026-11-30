@@ -302,6 +302,7 @@ export class RemoteCascadePreview {
         this.sources.clear();
         this.pending.clear();
         this.toCheck.clear();
+        this.checkDueAt = Number.POSITIVE_INFINITY;
         this.firstUncheckedAt = Number.POSITIVE_INFINITY;
         this.clearTimer();
     }
@@ -479,38 +480,47 @@ export class RemoteCascadePreview {
         for (const target of expired) {
             this.pending.delete(targetKey(target));
         }
-        const written: CascadeDrawingTarget[] = [];
-        const unsettled = [...groups.values()];
-        for (const [sources, targets] of groups) {
-            unsettled.shift();
-            // A failed settle throws; the preview is not left standing in
-            // for drawings that could not be recomposed.
-            written.push(
-                ...this.host.settle(targets, sources, [
-                    ...this.pendingTargets,
-                    ...unsettled.flat()
-                ])
-            );
+        try {
+            const written: CascadeDrawingTarget[] = [];
+            const unsettled = [...groups.values()];
+            for (const [sources, targets] of groups) {
+                unsettled.shift();
+                // A failed settle throws; the preview is not left standing in
+                // for drawings that could not be recomposed.
+                written.push(
+                    ...this.host.settle(targets, sources, [
+                        ...this.pendingTargets,
+                        ...unsettled.flat()
+                    ])
+                );
+            }
+            if (expired.length) {
+                recordCollabTrace(
+                    'cascade-settle',
+                    expired.map((t) => t.glyphName),
+                    {
+                        written: written.map(
+                            (t) => `${t.glyphName}/${t.layerId}`
+                        ),
+                        expired: expired.map(
+                            (t) => `${t.glyphName}/${t.layerId}`
+                        )
+                    }
+                );
+            }
+            if (checkDue) {
+                this.runPendingChecks();
+            }
+            // Settling drops the worker's whole overlay (a write by updating
+            // the worker, a revert by clearing it); stage what is still pending.
+            if (this.pending.size) {
+                this.queueRefresh();
+            }
+        } finally {
+            if (!this.destroyed) {
+                this.armTimer();
+            }
         }
-        if (expired.length) {
-            recordCollabTrace(
-                'cascade-settle',
-                expired.map((t) => t.glyphName),
-                {
-                    written: written.map((t) => `${t.glyphName}/${t.layerId}`),
-                    expired: expired.map((t) => `${t.glyphName}/${t.layerId}`)
-                }
-            );
-        }
-        if (checkDue) {
-            this.runPendingChecks();
-        }
-        // Settling drops the worker's whole overlay (a write by updating
-        // the worker, a revert by clearing it); stage what is still pending.
-        if (this.pending.size) {
-            this.queueRefresh();
-        }
-        this.armTimer();
     }
 
     private runPendingChecks(): void {

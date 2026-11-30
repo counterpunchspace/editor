@@ -4201,6 +4201,9 @@ function recordDrawingShapesGeometryChange(
             if (
                 oldShape?.id !== newShape?.id ||
                 oldShape?.closed !== newShape?.closed ||
+                oldShape?.direction !== newShape?.direction ||
+                JSON.stringify(oldShape?.format_specific) !==
+                    JSON.stringify(newShape?.format_specific) ||
                 !topologyEqualsForNodes(oldNodes, newNodes)
             ) {
                 topologyChanged = true;
@@ -5110,6 +5113,35 @@ function formatReprName(
     return name?.dflt || name?.en || Object.values(name || {})[0] || 'unnamed';
 }
 
+function getFormatSpecificValue(
+    owner: ModelBase
+): Record<string, Unsafe> | undefined {
+    const record = owner.toJSON() as {
+        format_specific?: Record<string, Unsafe>;
+    };
+    return getLiveMutableValue(
+        owner,
+        'format_specific',
+        record.format_specific,
+        () =>
+            (owner.toJSON() as { format_specific?: Record<string, Unsafe> })
+                .format_specific
+    );
+}
+
+function setFormatSpecificValue(
+    owner: ModelBase,
+    value: Record<string, Unsafe> | undefined
+): void {
+    assertModelMutationAllowed();
+    const record = owner.toJSON() as {
+        format_specific?: Record<string, Unsafe>;
+    };
+    const old = record.format_specific;
+    record.format_specific = value;
+    recordAndMarkDirty(owner, 'format_specific', old, value);
+}
+
 /**
  * Base class for model objects that wrap JSON data
  */
@@ -5452,21 +5484,13 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
         assertModelMutationAllowed();
         this.withDrawingFingerprintChangeEvent(() => {
-            assertModelMutationAllowed();
-            const old = this.data.format_specific;
-            this.data.format_specific = value;
-            recordAndMarkDirty(this, 'format_specific', old, value);
+            setFormatSpecificValue(this, value);
         });
     }
 
@@ -6506,19 +6530,11 @@ export class Component extends ArrayElementBase<ComponentData, Shape> {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.format_specific;
-        this.data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     /**
@@ -6724,19 +6740,11 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.format_specific;
-        this.data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     get [Symbol.toStringTag](): string {
@@ -6752,6 +6760,54 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
 /**
  * Guideline in a drawing or station
  */
+function addGuideToOwner(
+    owner: Drawing | Station,
+    data: { guides?: Babelfont.Guide[] },
+    invalidateWrappers: () => void,
+    pos: Babelfont.Position,
+    name?: string,
+    color?: Babelfont.Color
+): Guide {
+    assertModelMutationAllowed();
+    if (!data.guides) {
+        data.guides = [];
+    }
+    const guideData: Babelfont.Guide = { id: generateStableId(), pos };
+    if (name !== undefined) {
+        guideData.name = name;
+    }
+    if (color !== undefined) {
+        guideData.color = color;
+    }
+    data.guides.push(guideData);
+    invalidateWrappers();
+    const index = data.guides.length - 1;
+    recordAddAndMarkDirty([...owner.getPath(), 'guides', index], guideData);
+    return new Guide(data.guides, index, owner);
+}
+
+function removeGuideFromOwner(
+    owner: Drawing | Station,
+    data: { guides?: Babelfont.Guide[] },
+    invalidateWrappers: () => void,
+    index: number
+): void {
+    assertModelMutationAllowed();
+    if (!data.guides) {
+        return;
+    }
+    const removedGuide = data.guides[index];
+    if (removedGuide === undefined) {
+        return;
+    }
+    data.guides.splice(index, 1);
+    invalidateWrappers();
+    recordRemoveAndMarkDirty(
+        [...owner.getPath(), 'guides', index],
+        removedGuide
+    );
+}
+
 export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
     /** Stable identifier for CRDT addressing. Generated on load; preserved across edits. */
     get id(): string | undefined {
@@ -6909,19 +6965,11 @@ export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.format_specific;
-        this.data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     get [Symbol.toStringTag](): string {
@@ -9945,19 +9993,11 @@ export class Drawing extends ArrayElementBase {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.format_specific;
-        this.data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     getPluginSetting(pluginId: string, settingId: string): unknown {
@@ -10566,25 +10606,16 @@ export class Drawing extends ArrayElementBase {
         if (this.is_background) {
             throw new Error('Background drawings cannot contain guides');
         }
-        if (!this.data.guides) {
-            this.data.guides = [];
-        }
-
-        const guideData: Babelfont.Guide = { id: generateStableId(), pos };
-        if (name !== undefined) {
-            guideData.name = name;
-        }
-        if (color !== undefined) {
-            guideData.color = color;
-        }
-
-        assertModelMutationAllowed();
-
-        this.data.guides.push(guideData);
-        this._guideWrappers = null;
-        const index = this.data.guides.length - 1;
-        recordAddAndMarkDirty([...this.getPath(), 'guides', index], guideData);
-        return new Guide(this.data.guides, index, this);
+        return addGuideToOwner(
+            this,
+            this.data,
+            () => {
+                this._guideWrappers = null;
+            },
+            pos,
+            name,
+            color
+        );
     }
 
     /**
@@ -10598,8 +10629,6 @@ export class Drawing extends ArrayElementBase {
                 return;
             }
 
-            assertModelMutationAllowed();
-
             this.data.anchors.splice(index, 1);
             this._anchorWrappers = null; // Invalidate cache
             recordRemoveAndMarkDirty(
@@ -10610,22 +10639,14 @@ export class Drawing extends ArrayElementBase {
     }
 
     removeGuide(index: number): void {
-        assertModelMutationAllowed();
-        if (this.data.guides) {
-            const removedGuide = this.data.guides[index];
-            if (removedGuide === undefined) {
-                return;
-            }
-
-            assertModelMutationAllowed();
-
-            this.data.guides.splice(index, 1);
-            this._guideWrappers = null;
-            recordRemoveAndMarkDirty(
-                [...this.getPath(), 'guides', index],
-                removedGuide
-            );
-        }
+        removeGuideFromOwner(
+            this,
+            this.data,
+            () => {
+                this._guideWrappers = null;
+            },
+            index
+        );
     }
 
     /**
@@ -12325,19 +12346,11 @@ export class Glyph extends ArrayElementBase {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.format_specific;
-        this.data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     /**
@@ -13182,19 +13195,11 @@ export class Axis extends ArrayElementBase {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.format_specific;
-        this.data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     get [Symbol.toStringTag](): string {
@@ -13294,45 +13299,27 @@ export class Station extends ArrayElementBase {
         name?: string,
         color?: Babelfont.Color
     ): Guide {
-        assertModelMutationAllowed();
-        if (!this.data.guides) {
-            this.data.guides = [];
-        }
-
-        const guideData: Babelfont.Guide = { id: generateStableId(), pos };
-        if (name !== undefined) {
-            guideData.name = name;
-        }
-        if (color !== undefined) {
-            guideData.color = color;
-        }
-
-        assertModelMutationAllowed();
-
-        this.data.guides.push(guideData);
-        this._guideWrappers = null;
-        const index = this.data.guides.length - 1;
-        recordAddAndMarkDirty([...this.getPath(), 'guides', index], guideData);
-        return new Guide(this.data.guides, index, this);
+        return addGuideToOwner(
+            this,
+            this.data,
+            () => {
+                this._guideWrappers = null;
+            },
+            pos,
+            name,
+            color
+        );
     }
 
     removeGuide(index: number): void {
-        assertModelMutationAllowed();
-        if (this.data.guides) {
-            const removedGuide = this.data.guides[index];
-            if (removedGuide === undefined) {
-                return;
-            }
-
-            assertModelMutationAllowed();
-
-            this.data.guides.splice(index, 1);
-            this._guideWrappers = null;
-            recordRemoveAndMarkDirty(
-                [...this.getPath(), 'guides', index],
-                removedGuide
-            );
-        }
+        removeGuideFromOwner(
+            this,
+            this.data,
+            () => {
+                this._guideWrappers = null;
+            },
+            index
+        );
     }
 
     /**
@@ -13462,19 +13449,11 @@ export class Station extends ArrayElementBase {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.format_specific;
-        this.data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     async reinterpolateDrawings(): Promise<void> {
@@ -13663,19 +13642,11 @@ export class Instance extends ArrayElementBase {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this.data.format_specific,
-            () => this.data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.format_specific;
-        this.data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     get [Symbol.toStringTag](): string {
@@ -15142,19 +15113,11 @@ export class Font extends ModelBase {
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
-        return getLiveMutableValue(
-            this,
-            'format_specific',
-            this._data.format_specific,
-            () => this._data.format_specific
-        );
+        return getFormatSpecificValue(this);
     }
 
     set format_specific(value: Record<string, Unsafe> | undefined) {
-        assertModelMutationAllowed();
-        const old = this._data.format_specific;
-        this._data.format_specific = value;
-        recordAndMarkDirty(this, 'format_specific', old, value);
+        setFormatSpecificValue(this, value);
     }
 
     /**

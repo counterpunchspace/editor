@@ -72,6 +72,7 @@ function fakeWal(records) {
             records.filter((record) => record.documentId === id).length,
         transactionIdsFor: () => new Set(),
         hasPendingDependencies: () => false,
+        isHeldStaged: () => false,
         onChange: () => () => {},
         acknowledge: async () => {},
         acknowledgeMany: async () => {}

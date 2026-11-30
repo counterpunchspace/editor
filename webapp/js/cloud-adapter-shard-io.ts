@@ -627,13 +627,6 @@ export const cloudAdapterShardIoMethods = {
         // the entire Save As operation.
         for (let attempt = 0; attempt < 3; attempt += 1) {
             throwIfAborted(options?.signal);
-            const controller = new AbortController();
-            const onUserAbort = () => controller.abort();
-            options?.signal?.addEventListener('abort', onUserAbort);
-            const timeoutId = window.setTimeout(
-                () => controller.abort(),
-                15_000
-            );
             try {
                 response = await fetch(httpUrl, {
                     method: 'POST',
@@ -643,20 +636,15 @@ export const cloudAdapterShardIoMethods = {
                         'X-Glyph-Count': String(glyphCount)
                     },
                     body: shard.bytes as unknown as BodyInit,
-                    signal: controller.signal
+                    signal: abortSignalWithTimeout(options?.signal, 15_000)
                 });
                 break;
             } catch (error) {
                 lastError = error;
                 throwIfAborted(options?.signal);
                 if (attempt < 2) {
-                    await new Promise<void>((resolve) => {
-                        window.setTimeout(resolve, 100 * (attempt + 1));
-                    });
+                    await waitForRetry(100 * (attempt + 1), options?.signal);
                 }
-            } finally {
-                options?.signal?.removeEventListener('abort', onUserAbort);
-                window.clearTimeout(timeoutId);
             }
         }
         if (!response) {
@@ -691,51 +679,52 @@ export const cloudAdapterShardIoMethods = {
                 `shard seed failed (${shard.documentId}): ${response.status} ${body.slice(0, 160)}`
             );
         }
+        let result: {
+            checkpointLogId?: unknown;
+            checkpointObjectKey?: unknown;
+            snapshotSha256?: unknown;
+            snapshotBytes?: unknown;
+            checkpointAt?: unknown;
+        };
         try {
-            const result = (await response.json()) as {
-                checkpointLogId?: unknown;
-                checkpointObjectKey?: unknown;
-                snapshotSha256?: unknown;
-                snapshotBytes?: unknown;
-                checkpointAt?: unknown;
-            };
-            const coreCheckpointLogId =
-                typeof result.checkpointLogId === 'number' &&
-                shard.documentId === FONT_CORE_DOCUMENT_ID
-                    ? result.checkpointLogId
-                    : null;
-            const attestation =
-                typeof result.checkpointObjectKey === 'string' &&
-                typeof result.snapshotSha256 === 'string' &&
-                typeof result.snapshotBytes === 'number'
-                    ? {
-                          shardId: shard.documentId,
-                          checkpointObjectKey: result.checkpointObjectKey,
-                          checkpointSha256: result.snapshotSha256,
-                          checkpointByteLength: result.snapshotBytes,
-                          checkpointLogId:
-                              typeof result.checkpointLogId === 'number'
-                                  ? result.checkpointLogId
-                                  : 0,
-                          checkpointAt:
-                              typeof result.checkpointAt === 'number'
-                                  ? result.checkpointAt
-                                  : undefined
-                      }
-                    : null;
-            if (attestation) {
-                await options?.onShardLanded?.(attestation);
-                cursor.completed += 1;
-                cursor.bytesCompleted += shard.bytes.byteLength;
-                await emitShardIoProgress(options, {
-                    ...cursor,
-                    shardId: attestation.shardId
-                });
-            }
-            return { coreCheckpointLogId, attestation };
+            result = (await response.json()) as typeof result;
         } catch {
             return { coreCheckpointLogId: null, attestation: null };
         }
+        const coreCheckpointLogId =
+            typeof result.checkpointLogId === 'number' &&
+            shard.documentId === FONT_CORE_DOCUMENT_ID
+                ? result.checkpointLogId
+                : null;
+        const attestation =
+            typeof result.checkpointObjectKey === 'string' &&
+            typeof result.snapshotSha256 === 'string' &&
+            typeof result.snapshotBytes === 'number'
+                ? {
+                      shardId: shard.documentId,
+                      checkpointObjectKey: result.checkpointObjectKey,
+                      checkpointSha256: result.snapshotSha256,
+                      checkpointByteLength: result.snapshotBytes,
+                      checkpointLogId:
+                          typeof result.checkpointLogId === 'number'
+                              ? result.checkpointLogId
+                              : 0,
+                      checkpointAt:
+                          typeof result.checkpointAt === 'number'
+                              ? result.checkpointAt
+                              : undefined
+                  }
+                : null;
+        if (attestation) {
+            await options?.onShardLanded?.(attestation);
+            cursor.completed += 1;
+            cursor.bytesCompleted += shard.bytes.byteLength;
+            await emitShardIoProgress(options, {
+                ...cursor,
+                shardId: attestation.shardId
+            });
+        }
+        return { coreCheckpointLogId, attestation };
     },
     async hydrateDocumentSet(
         token: string,

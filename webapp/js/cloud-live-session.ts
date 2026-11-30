@@ -1488,10 +1488,6 @@ export class CloudLiveSession {
         };
     }
 
-    setKeepRequestedGlyphSockets(keep: boolean): void {
-        this._keepRequestedGlyphSockets = keep === true;
-    }
-
     async syncLiveDocumentIds(documentIds: string[]): Promise<void> {
         const run = this._syncLiveChain.then(() =>
             this._applyLiveDocumentIds(documentIds)
@@ -2148,11 +2144,13 @@ export class CloudLiveSession {
                 return;
             }
             const status = (error as { status?: number }).status;
+            let justRefreshed = false;
             if ((status === 401 || status === 403) && !outbox.refreshed) {
                 try {
                     outbox.refreshed = await this._refreshCredentialsOnce({
                         force: true
                     });
+                    justRefreshed = outbox.refreshed;
                 } catch (refreshError) {
                     // Signed out, or access removed: not a refusal of this
                     // row. It stays at the head (and in the WAL); signing in
@@ -2174,9 +2172,6 @@ export class CloudLiveSession {
                         return;
                     }
                 }
-                if (outbox.refreshed) {
-                    return;
-                }
             }
             if (
                 status === 403 &&
@@ -2186,6 +2181,9 @@ export class CloudLiveSession {
                 // A fresh token says viewer: the room will refuse this edit
                 // every time. It stays in the write-ahead log.
                 void this.keepUnsentEditsAfterWriteAccessLost();
+                return;
+            }
+            if (justRefreshed) {
                 return;
             }
             // The room refused the content (or is missing a row it builds

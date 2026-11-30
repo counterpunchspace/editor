@@ -695,7 +695,7 @@ function transactionWroteSomething(
 
 const GLYPH_EDIT_ORIGIN = 'glyph-edit';
 /** Remote cloud applies; never treated as a local edit origin. */
-export const CLOUD_REMOTE_ORIGIN = 'cloud-remote';
+const CLOUD_REMOTE_ORIGIN = 'cloud-remote';
 /** Edits carried over from a rebase's old rooms; sent explicitly. */
 const LAYOUT_FORWARD_ORIGIN = 'layout-forward';
 
@@ -2590,6 +2590,9 @@ export class PatchSyncEngine {
                     for (const key of stale[index]) map.delete(key);
                 });
             }, FONT_EDIT_ORIGIN);
+        } catch (error) {
+            this._layoutCoreOutbox = null;
+            throw error;
         } finally {
             this._capturingLayoutCore = false;
             this._popApplyKind();
@@ -2734,6 +2737,9 @@ export class PatchSyncEngine {
                     } satisfies SeededRoomRecord);
                 }
             }, FONT_EDIT_ORIGIN);
+        } catch (error) {
+            this._layoutCoreOutbox = null;
+            throw error;
         } finally {
             this._capturingLayoutCore = false;
             this._popApplyKind();
@@ -3871,7 +3877,7 @@ export class PatchSyncEngine {
     }
 
     /** Playwright/debug: first path node x from the glyph Y.Doc, or null. */
-    debugGlyphFirstNodeX(glyphName: string): number | null {
+    private debugGlyphFirstNodeX(glyphName: string): number | null {
         const glyphMap = this._glyphMapForName(glyphName);
         if (!glyphMap) {
             return null;
@@ -4323,7 +4329,7 @@ export class PatchSyncEngine {
             }
             const glyphId = glyphIdFromDocumentId(documentId);
             const doc = glyphId ? this._wakeGlyphDoc(glyphId) : null;
-            if (!doc) {
+            if (!glyphId || !doc) {
                 return false;
             }
             const glyphMapBefore = doc.getMap('glyph');
@@ -4332,16 +4338,53 @@ export class PatchSyncEngine {
             const describedBefore = hadGlyphDataBefore
                 ? this._readCatchUpDescription(documentId)
                 : null;
-            applyUpdateWithIntegrity(
-                doc,
-                update,
-                documentId,
-                SYSTEM_REMOTE_ORIGIN,
-                this._brokenScope
-            );
-            const glyphMapAfter = doc.getMap('glyph');
-            const hasGlyphDataAfter =
-                glyphMapAfter instanceof Y.Map && glyphMapAfter.size > 0;
+            const glyphNameBefore =
+                this._glyphNameById.get(glyphId) ??
+                (typeof glyphMapBefore.get('name') === 'string'
+                    ? (glyphMapBefore.get('name') as string)
+                    : null);
+            let hasGlyphDataAfter = false;
+            this._pushApplyKind(ApplyKind.Remote);
+            try {
+                applyUpdateWithIntegrity(
+                    doc,
+                    update,
+                    documentId,
+                    SYSTEM_REMOTE_ORIGIN,
+                    this._brokenScope
+                );
+                const glyphMapAfter = doc.getMap('glyph');
+                hasGlyphDataAfter =
+                    glyphMapAfter instanceof Y.Map && glyphMapAfter.size > 0;
+                if (hadGlyphDataBefore && !hasGlyphDataAfter) {
+                    this._rebuildGlyphNameIndexFromDocs();
+                    const fontRecord = this._fontJson as Record<
+                        string,
+                        unknown
+                    > | null;
+                    if (fontRecord && Array.isArray(fontRecord.glyphs)) {
+                        const glyphs = fontRecord.glyphs as Unsafe[];
+                        // Match strictly by glyphId (or legacy id-less entry by name)
+                        // so a newly re-added glyph sharing the same name is never spliced.
+                        const idx = glyphs.findIndex(
+                            (g) =>
+                                g?.id === glyphId ||
+                                (glyphNameBefore &&
+                                    !g?.id &&
+                                    g?.name === glyphNameBefore)
+                        );
+                        if (idx >= 0) {
+                            glyphs.splice(idx, 1);
+                            this._noteGlyphModelRebuilt(
+                                glyphNameBefore ? [glyphNameBefore] : []
+                            );
+                        }
+                    }
+                    this._emitAfterSync();
+                }
+            } finally {
+                this._popApplyKind();
+            }
             if (hadGlyphDataBefore && !hasGlyphDataAfter) {
                 const workerState = this.encodeDocumentState(documentId);
                 if (workerState.length) {
@@ -7464,6 +7507,10 @@ export class PatchSyncEngine {
                       )
                     : (envelopes[0] ?? null);
             const staged = this._takeStagedHeldGroup(groupKey, envelope);
+            const isGlyphDocument = documentId.startsWith('glyph:');
+            const packetDependsOn = isGlyphDocument
+                ? undefined
+                : [...dependsOn];
             if (group[0].kind === 'relay') {
                 recordCollabTrace('relay-flush', [], {
                     document: documentId,
@@ -7480,7 +7527,8 @@ export class PatchSyncEngine {
                             window.cloudPlugin?.relayPeerWindowUpdateToCloud?.(
                                 update,
                                 envelope,
-                                documentId
+                                documentId,
+                                packetDependsOn
                             ),
                             staged,
                             documentId
@@ -7488,6 +7536,9 @@ export class PatchSyncEngine {
                     },
                     staged.written
                 );
+                if (envelope && isGlyphDocument) {
+                    dependsOn.push(collaborationMessageKey(envelope));
+                }
                 continue;
             }
             const entries = group.flatMap((packet) => packet.entries);
@@ -7496,10 +7547,10 @@ export class PatchSyncEngine {
                 envelope,
                 documentId,
                 entries,
-                documentId.startsWith('glyph:') ? undefined : [...dependsOn],
+                packetDependsOn,
                 staged
             );
-            if (envelope && documentId.startsWith('glyph:')) {
+            if (envelope && isGlyphDocument) {
                 dependsOn.push(collaborationMessageKey(envelope));
             }
         }
@@ -12813,6 +12864,12 @@ export class PatchSyncEngine {
         }
         this._flushStrandedOutboxes();
 
+        return this._buildCommitResult(changeLogEntries);
+    }
+
+    private _buildCommitResult(
+        changeLogEntries: ChangeLogEntry[]
+    ): TransactionCommitResult {
         return {
             changeLogEntries,
             workerReplayTargets: normalizeWorkerReplayTargets(
@@ -14395,30 +14452,7 @@ export class PatchSyncEngine {
             );
         }
 
-        return {
-            changeLogEntries,
-            workerReplayTargets: normalizeWorkerReplayTargets(
-                changeLogEntries.flatMap((entry) => entry.workerReplayTargets)
-            ),
-            changedGlyphNames: [
-                ...new Set(
-                    changeLogEntries
-                        .map((entry) => deriveGlyphNameFromPath(entry.path))
-                        .filter((glyphName): glyphName is string =>
-                            Boolean(glyphName)
-                        )
-                )
-            ],
-            changedLayerIds: [
-                ...new Set(
-                    changeLogEntries
-                        .map((entry) => deriveDrawingIdFromPath(entry.path))
-                        .filter((drawingId): drawingId is string =>
-                            Boolean(drawingId)
-                        )
-                )
-            ]
-        };
+        return this._buildCommitResult(changeLogEntries);
     }
 
     private _deriveWorkerReplayTargets(

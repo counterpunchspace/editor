@@ -1653,7 +1653,7 @@ function readKeyedPairOrder(
  * ids whose entry a collaborator deleted (`deleted`), or repeated ids
  * (`repeated`), in the pair's order (`order`).
  */
-export function readIndexedPairIds(
+function readIndexedPairIds(
     byId: Y.Map<unknown>,
     order: Y.Array<unknown>,
     arrayKey: string
@@ -2814,7 +2814,7 @@ function writeNormalizedShapePath(
             return true;
         }
         const property = String(rest[4]);
-        if (property === 'x' || property === 'y') {
+        if (rest.length === 5 && (property === 'x' || property === 'y')) {
             const nodeId = getNodeIdAt(drawingMap, shapeIndex, nodeIndex);
             const node = nodes[nodeIndex];
             const nextX = property === 'x' ? Number(value) : Number(node.x);
@@ -2822,10 +2822,12 @@ function writeNormalizedShapePath(
             writeNodePosition(drawingMap, nodeId, nextX, nextY);
             return true;
         }
-        const node = {
-            ...nodes[nodeIndex],
-            [property]: value
-        };
+        const node: Record<string, unknown> = { ...nodes[nodeIndex] };
+        if (rest.length > 5) {
+            setDeepValue(node, rest.slice(4), value);
+        } else {
+            node[property] = value;
+        }
         nodes[nodeIndex] = node;
         shape.nodes = nodes;
         writeDrawingGeometry(drawingMap, shapes, toYType);
@@ -3746,67 +3748,4 @@ export function deleteYPath(
             parent.delete(idx, 1);
         }
     }
-}
-
-// ── Apply Y.Doc change back to plain JSON ───────────────────────────
-
-/**
- * Set a value at a deep path in a plain JS object tree.
- * Creates intermediate objects/arrays as needed.
- */
-export function setJsonPath(
-    root: Record<string, Unsafe>,
-    path: (string | number)[],
-    value: unknown
-): void {
-    if (path.length === 0) return;
-    let current: Unsafe = root;
-    for (let i = 0; i < path.length - 1; i++) {
-        const seg = path[i];
-        if (current[seg] === undefined || current[seg] === null) {
-            // Guess whether to create object or array based on next segment type
-            const nextSeg = path[i + 1];
-            current[seg] = typeof nextSeg === 'number' ? [] : {};
-        }
-        current = current[seg];
-    }
-    const lastSeg = path[path.length - 1];
-    current[lastSeg] = value;
-}
-
-/**
- * Delete a key/index at a deep path in a plain JS object tree.
- */
-export function deleteJsonPath(
-    root: Record<string, Unsafe>,
-    path: (string | number)[]
-): void {
-    if (path.length === 0) return;
-    let current: Unsafe = root;
-    for (let i = 0; i < path.length - 1; i++) {
-        const seg = path[i];
-        current = current[seg];
-        if (current === undefined || current === null) return;
-    }
-    const lastSeg = path[path.length - 1];
-    if (Array.isArray(current) && typeof lastSeg === 'number') {
-        current.splice(lastSeg, 1);
-    } else if (typeof current === 'object' && current !== null) {
-        delete current[lastSeg];
-    }
-}
-
-/**
- * Read a value at a deep path in a plain JS object tree.
- */
-export function getJsonPath(
-    root: Record<string, Unsafe>,
-    path: (string | number)[]
-): unknown {
-    let current: Unsafe = root;
-    for (const seg of path) {
-        if (current === undefined || current === null) return undefined;
-        current = current[seg];
-    }
-    return current;
 }

@@ -2354,6 +2354,7 @@ type PendingCommittedUiRefresh = {
     workerForwards: Promise<void>[];
     seen: number;
     count: number;
+    hasActionable: boolean;
     undo?: LocalUndoRedoVisualContext;
 };
 
@@ -2371,14 +2372,19 @@ export function takeCommittedUiRefresh(
     origin: CommittedChangeOrigin,
     uiBatch: CommittedUiBatch | undefined,
     workerForward: Promise<void>,
-    undo: LocalUndoRedoVisualContext | undefined
+    undo: LocalUndoRedoVisualContext | undefined,
+    options?: { skipped?: boolean }
 ): {
     entries: ChangeLogEntry[];
     origin: CommittedChangeOrigin;
     workerForwards: Promise<void>[];
     undo?: LocalUndoRedoVisualContext;
 } | null {
+    const skipped = options?.skipped === true;
     if (!uiBatch || uiBatch.count <= 1) {
+        if (skipped) {
+            return null;
+        }
         return {
             entries,
             origin,
@@ -2395,23 +2401,29 @@ export function takeCommittedUiRefresh(
             workerForwards: [],
             seen: 0,
             count: uiBatch.count,
-            ...(undo ? { undo } : {})
+            hasActionable: false
         };
         pendingCommittedUiRefreshes.set(uiBatch.id, pending);
     }
-    if (!pending.entryLists.includes(entries)) {
-        pending.entryLists.push(entries);
-        pending.entries.push(...entries);
-    }
-    pending.workerForwards.push(workerForward);
-    if (undo) {
-        pending.undo = undo;
+    if (!skipped) {
+        pending.hasActionable = true;
+        if (!pending.entryLists.includes(entries)) {
+            pending.entryLists.push(entries);
+            pending.entries.push(...entries);
+        }
+        pending.workerForwards.push(workerForward);
+        if (undo) {
+            pending.undo = undo;
+        }
     }
     pending.seen += 1;
     if (pending.seen < pending.count) {
         return null;
     }
     pendingCommittedUiRefreshes.delete(uiBatch.id);
+    if (!pending.hasActionable) {
+        return null;
+    }
     return {
         entries: pending.entries,
         origin: pending.origin,
@@ -3530,13 +3542,15 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 entry.path !== FONT_DEPS_ENTRY_PATH &&
                 !isGlyphRevisionPath(entry.path)
         );
-        if (allEntries.length && !entries.length) {
-            return;
+        const skipped = allEntries.length > 0 && entries.length === 0;
+        if (!skipped) {
+            markAutoQaGlyphsFromCommittedEntries(entries);
         }
-        markAutoQaGlyphsFromCommittedEntries(entries);
         const workerForward = latestWorkerForward;
         const localUndoRedoContext =
-            context.origin === 'local' && pendingLocalUndoRedoContext
+            !skipped &&
+            context.origin === 'local' &&
+            pendingLocalUndoRedoContext
                 ? pendingLocalUndoRedoContext
                 : undefined;
         if (localUndoRedoContext) {
@@ -3547,7 +3561,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             context.origin,
             context.uiBatch,
             workerForward,
-            localUndoRedoContext
+            localUndoRedoContext,
+            { skipped }
         );
         if (!refresh) {
             return;

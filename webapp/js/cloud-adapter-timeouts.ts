@@ -35,23 +35,14 @@ export function reconnectAfterTimeout(
         reason: string;
         detail: string;
         ws?: WebSocket;
-        clearAuth?: boolean;
-        clearInitialSync?: boolean;
-        clearOutboundAck?: boolean;
     }
 ): void {
     console.warn(`CloudAdapter: ${options.detail}`);
     adapter._lastReconnectReason = options.reason;
     adapter._stopLiveness();
-    if (options.clearAuth) {
-        adapter._clearAuthenticationTimeout();
-    }
-    if (options.clearInitialSync) {
-        adapter._clearInitialSyncTimeout();
-    }
-    if (options.clearOutboundAck) {
-        adapter._clearOutboundAckTimeout();
-    }
+    adapter._clearAuthenticationTimeout();
+    adapter._clearInitialSyncTimeout();
+    adapter._clearOutboundAckTimeout();
     adapter._setStatus('connecting', options.detail);
     adapter._markVisibleRebaselineNeeded();
     adapter._resetBootstrapStateForReconnect();
@@ -153,18 +144,18 @@ export const cloudAdapterTimeoutMethods = {
               : 'Cloud initial sync durability ack timed out';
         reconnectAfterTimeout(this, {
             reason: 'sync-timeout',
-            detail,
-            clearAuth: true,
-            clearInitialSync: true
+            detail
         });
     },
 
     _handleOutboundAckTimeout(seq: number): void {
         if (
             this._destroyed ||
-            !this._outboundAckSentAtBySeq.has(seq) ||
             (this._status !== 'connected' && this._status !== 'syncing')
         ) {
+            return;
+        }
+        if (!this._outboundAckSentAtBySeq.has(seq)) {
             this._armOutboundAckTimeout();
             return;
         }
@@ -195,9 +186,7 @@ export const cloudAdapterTimeoutMethods = {
 
         reconnectAfterTimeout(this, {
             reason: 'ack-timeout',
-            detail: 'Cloud update acknowledgement timed out',
-            clearAuth: true,
-            clearOutboundAck: true
+            detail: 'Cloud update acknowledgement timed out'
         });
     },
 

@@ -148,6 +148,11 @@ static GLYPH_DOC_LRU: LazyLock<Mutex<VecDeque<String>>> =
 const MAX_LIVE_GLYPH_DOCS: usize = 64;
 static GLYPH_ID_BY_NAME: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Previous glyph name replaced or removed by `seed_ydoc_document` before
+/// `patch_seeded_glyph_shards_into_font_cache` patches `FONT_CACHE`.
+/// Leaf lock only (never acquired while holding another global cache mutex).
+static PENDING_SHARD_PREV_NAMES: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 const FONT_CORE_DOCUMENT_ID: &str = "font-core";
 const FONT_DEPS_DOCUMENT_ID: &str = "font-deps";
 // Room layout 2 (see cloud-room-layout.ts): feature code and kerning pairs live
@@ -3086,40 +3091,27 @@ fn apply_compile_feature_overlay(font: &mut babelfont::Font) {
     if extra.trim().is_empty() {
         return;
     }
-    let Ok(mut value) = serde_json::to_value(&font.features) else {
-        return;
-    };
-    let Some(features) = value
-        .get_mut("features")
-        .and_then(|item| item.as_array_mut())
-    else {
-        return;
-    };
     const MARKER: &str = "# Automatic Code";
     let block = format!("\n{extra}\n");
-    if let Some(entry) = features
+    if let Some((_, entry)) = font
+        .features
+        .features
         .iter_mut()
-        .find(|entry| entry.get(0).and_then(|tag| tag.as_str()) == Some("mkmk"))
+        .find(|(tag, _)| tag.as_str() == "mkmk")
     {
-        if let Some(code) = entry.get_mut(1).and_then(|item| item.get_mut("code")) {
-            if let Some(text) = code.as_str().map(str::to_string) {
-                let mut next = text;
-                if let Some(index) = next.find(MARKER) {
-                    next.insert_str(index + MARKER.len(), &block);
-                } else {
-                    next.push_str(&format!("\n{MARKER}{block}"));
-                }
-                *code = serde_json::Value::String(next);
-            }
+        if let Some(index) = entry.code.find(MARKER) {
+            entry.code.insert_str(index + MARKER.len(), &block);
+        } else {
+            entry.code.push_str(&format!("\n{MARKER}{block}"));
         }
     } else {
-        features.push(serde_json::json!([
-            "mkmk",
-            { "code": format!("{MARKER}{block}"), "automatic": false }
-        ]));
-    }
-    if let Ok(parsed) = serde_json::from_value(value) {
-        font.features = parsed;
+        font.features
+            .features
+            .push((SmolStr::new_inline("mkmk"), Default::default()));
+        if let Some((_, entry)) = font.features.features.last_mut() {
+            entry.code = format!("{MARKER}{block}");
+            entry.automatic = false;
+        }
     }
 }
 
@@ -4287,16 +4279,7 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
     }
     drop(_subset_span);
 
-    let options = CompilationOptions {
-        skip_kerning: get_option(options, "skip_kerning", false),
-        skip_features: get_option(options, "skip_features", false),
-        skip_metrics: get_option(options, "skip_metrics", false),
-        skip_outlines: get_option(options, "skip_outlines", false),
-        dont_use_production_names: get_option(options, "dont_use_production_names", false),
-        drop_incompatible_paths: get_option(options, "drop_incompatible_paths", false),
-        produce_varc_table: get_option(options, "produce_varc_table", false),
-        debug_feature_file: None,
-    };
+    let options = parse_compilation_options(options);
 
     let _ir_compile_span = PerfSpan::start("compile_babelfont.ir_compile");
     let compiled_font = compile_with_feature_debug_context(font, &options, "compile_babelfont")?;
@@ -5342,10 +5325,25 @@ fn remember_glyph_name(glyph_id: &str, doc: &yrs::Doc) {
                 _ => None,
             })
     };
-    let mut ids = GLYPH_ID_BY_NAME.lock().unwrap();
-    ids.retain(|name, id| id != glyph_id || current.as_deref() == Some(name.as_str()));
-    if let Some(name) = current {
-        ids.insert(name, glyph_id.to_string());
+    let prev_name = {
+        let mut ids = GLYPH_ID_BY_NAME.lock().unwrap();
+        let prev = ids
+            .iter()
+            .find_map(|(name, id)| (id == glyph_id).then(|| name.clone()));
+        ids.retain(|name, id| id != glyph_id || current.as_deref() == Some(name.as_str()));
+        if let Some(name) = current.as_ref() {
+            ids.insert(name.clone(), glyph_id.to_string());
+        }
+        prev
+    };
+    if prev_name != current {
+        if let Some(old_name) = prev_name {
+            PENDING_SHARD_PREV_NAMES
+                .lock()
+                .unwrap()
+                .entry(glyph_id.to_string())
+                .or_insert(old_name);
+        }
     }
 }
 
@@ -5373,6 +5371,7 @@ pub fn reset_ydoc_set_preserving_font_cache() {
     DORMANT_GLYPH_STATES.lock().unwrap().clear();
     GLYPH_DOC_LRU.lock().unwrap().clear();
     GLYPH_ID_BY_NAME.lock().unwrap().clear();
+    PENDING_SHARD_PREV_NAMES.lock().unwrap().clear();
     *FEATURES_DOC.lock().unwrap() = None;
     KERNING_DOCS.lock().unwrap().clear();
     *Y_DOC.lock().unwrap() = None;
@@ -5645,6 +5644,7 @@ pub fn seed_ydoc_document(document_id: &str, state_update: &[u8]) -> Result<(), 
         remember_glyph_name(glyph_id, &doc);
         drop(doc);
         GLYPH_DOCS.lock().unwrap().remove(glyph_id);
+        GLYPH_DOC_LRU.lock().unwrap().retain(|id| id != glyph_id);
         DORMANT_GLYPH_STATES
             .lock()
             .unwrap()
@@ -5822,6 +5822,7 @@ fn invalidate_caches_before_ydoc_rebuild() {
 pub fn rebuild_caches_from_ydoc_set() -> Result<(), JsValue> {
     let _span = PerfSpan::start("rebuild_caches_from_ydoc_set.total");
     invalidate_caches_before_ydoc_rebuild();
+    PENDING_SHARD_PREV_NAMES.lock().unwrap().clear();
 
     let font = stream_native_font_from_ydoc_set()?;
     install_native_font_cache(font);
@@ -5934,6 +5935,7 @@ pub fn merge_ydoc_set_into_font_cache() -> Result<(), JsValue> {
     }
 
     install_native_font_cache(merged_font);
+    PENDING_SHARD_PREV_NAMES.lock().unwrap().clear();
     LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -5961,11 +5963,25 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         .iter()
         .map(|(name, id)| (id.clone(), name.clone()))
         .collect();
+    let pending_prev_names: HashMap<String, String> = {
+        let mut pending = PENDING_SHARD_PREV_NAMES.lock().unwrap();
+        glyph_ids
+            .iter()
+            .filter_map(|glyph_id| {
+                pending
+                    .remove(glyph_id)
+                    .map(|prev| (glyph_id.clone(), prev))
+            })
+            .collect()
+    };
     let mut decoded_shards: Vec<(Option<String>, Option<babelfont::Glyph>)> =
         Vec::with_capacity(glyph_ids.len());
     for glyph_id in &glyph_ids {
         let maybe_glyph = deserialize_glyph_from_shard(glyph_id, None)?;
-        let prev_name = id_to_prev_name.get(glyph_id).cloned();
+        let prev_name = pending_prev_names
+            .get(glyph_id)
+            .or_else(|| id_to_prev_name.get(glyph_id))
+            .cloned();
         decoded_shards.push((prev_name, maybe_glyph));
     }
 
@@ -6954,14 +6970,9 @@ struct PreviewLayerOverlayUpdate {
 fn apply_preview_layer_overlay_internal(
     layer_updates_json: &str,
     update_metadata_json: &str,
-) -> Result<String, JsValue> {
+) -> Result<String, String> {
     let layer_updates: Vec<PreviewLayerOverlayUpdate> = serde_json::from_str(layer_updates_json)
-        .map_err(|e| {
-            JsValue::from_str(&format!(
-                "apply_preview_layer_overlay: layer update parse failed: {}",
-                e
-            ))
-        })?;
+        .map_err(|e| format!("apply_preview_layer_overlay: layer update parse failed: {e}"))?;
     let (
         metadata_changed_glyphs,
         _non_glyph_change_hints,
@@ -6969,6 +6980,36 @@ fn apply_preview_layer_overlay_internal(
         _glyph_renames,
         _,
     ) = parse_apply_yjs_update_metadata(update_metadata_json);
+
+    // Validate and stage all updates before mutating PREVIEW_OVERLAY so an
+    // invalid entry never leaves half-applied overlay state behind.
+    let mut next_overrides: HashMap<LayerTarget, serde_json::Value> =
+        HashMap::with_capacity(layer_updates.len());
+    let mut changed_glyphs: HashSet<String> = metadata_changed_glyphs.into_iter().collect();
+    let mut changed_layer_ids: Vec<String> = Vec::new();
+
+    for update in layer_updates {
+        if update.glyph_name.is_empty() || update.layer_id.is_empty() {
+            return Err(
+                "apply_preview_layer_overlay: glyphName and layerId are required".to_string(),
+            );
+        }
+
+        changed_glyphs.insert(update.glyph_name.clone());
+        changed_layer_ids.push(update.layer_id.clone());
+        next_overrides.insert(
+            LayerTarget {
+                glyph_name: update.glyph_name,
+                layer_id: update.layer_id,
+            },
+            update.layer_data,
+        );
+    }
+
+    for target in metadata_layer_targets {
+        changed_glyphs.insert(target.glyph_name);
+        changed_layer_ids.push(target.layer_id);
+    }
 
     let current_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     let mut preview_lock = PREVIEW_OVERLAY.lock().unwrap();
@@ -6986,39 +7027,13 @@ fn apply_preview_layer_overlay_internal(
 
     let overlay = preview_lock
         .as_mut()
-        .ok_or_else(|| JsValue::from_str("Preview overlay not initialized"))?;
+        .ok_or_else(|| "Preview overlay not initialized".to_string())?;
     // A live stage is a complete physical view for its current visible
     // closure. Do not retain layer JSON from a prior pointer generation:
     // retaining an old automatic dependent makes Rust deliberately skip its
     // logical bake and reproduces second-drag RSB drift.
     let previous_targets: HashSet<LayerTarget> = overlay.layer_overrides.keys().cloned().collect();
-    overlay.layer_overrides.clear();
-    let mut changed_glyphs: HashSet<String> = metadata_changed_glyphs.into_iter().collect();
-    let mut changed_layer_ids: Vec<String> = Vec::new();
-
-    for update in layer_updates {
-        if update.glyph_name.is_empty() || update.layer_id.is_empty() {
-            return Err(JsValue::from_str(
-                "apply_preview_layer_overlay: glyphName and layerId are required",
-            ));
-        }
-
-        changed_glyphs.insert(update.glyph_name.clone());
-        changed_layer_ids.push(update.layer_id.clone());
-        overlay.layer_overrides.insert(
-            LayerTarget {
-                glyph_name: update.glyph_name,
-                layer_id: update.layer_id,
-            },
-            update.layer_data,
-        );
-    }
-
-    for target in metadata_layer_targets {
-        changed_glyphs.insert(target.glyph_name);
-        changed_layer_ids.push(target.layer_id);
-    }
-
+    overlay.layer_overrides = next_overrides;
     overlay.generation = overlay.generation.saturating_add(1);
 
     let current_targets: HashSet<LayerTarget> = overlay.layer_overrides.keys().cloned().collect();
@@ -7030,16 +7045,29 @@ fn apply_preview_layer_overlay_internal(
         && !current_targets.is_empty();
 
     if can_reuse_working_font {
-        if let Some(entry) = overlay.subset_font_cache.as_mut() {
+        let patch_result = if let Some(entry) = overlay.subset_font_cache.as_mut() {
+            let mut result = Ok(());
             for (target, layer_json) in &overlay.layer_overrides {
-                replace_layer_in_font_cache(
+                if let Err(err) = replace_layer_in_font_cache(
                     &mut entry.font,
                     &target.glyph_name,
                     &target.layer_id,
                     Some(layer_json),
-                )?;
+                ) {
+                    result = Err(err.as_string().unwrap_or_else(|| format!("{err:?}")));
+                    break;
+                }
             }
-            entry.overlay_generation = overlay.generation;
+            if result.is_ok() {
+                entry.overlay_generation = overlay.generation;
+            }
+            result
+        } else {
+            Ok(())
+        };
+        if let Err(err) = patch_result {
+            overlay.subset_font_cache = None;
+            return Err(err);
         }
     } else {
         overlay.subset_font_cache = None;
@@ -7054,12 +7082,8 @@ fn apply_preview_layer_overlay_internal(
         "changedGlyphs": changed_glyphs,
         "changedLayerIds": changed_layer_ids
     });
-    serde_json::to_string(&result).map_err(|e| {
-        JsValue::from_str(&format!(
-            "apply_preview_layer_overlay: result serialisation failed: {}",
-            e
-        ))
-    })
+    serde_json::to_string(&result)
+        .map_err(|e| format!("apply_preview_layer_overlay: result serialisation failed: {e}"))
 }
 
 /// Apply live-drag layer replacements to a transient preview overlay. This
@@ -7072,6 +7096,7 @@ pub fn apply_preview_layer_overlay(
 ) -> Result<String, JsValue> {
     let _span = PerfSpan::start("apply_preview_layer_overlay.total");
     apply_preview_layer_overlay_internal(layer_updates_json, update_metadata_json)
+        .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Apply an incremental Yjs binary update (v1 encoding) to the Rust Y.Doc and
@@ -7094,7 +7119,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
     // FULLJSON_INTERNAL_RUST (C1b/U5) when changedGlyphs is empty and update
     // metadata does not identify a top-level cache patch.
     let _span = PerfSpan::start("apply_yjs_update.total");
-    clear_preview_overlay_internal();
 
     // -- 1. Apply binary update to the addressed document -----------------
     let document_id = parse_document_id_from_metadata(update_metadata_json);
@@ -7127,6 +7151,10 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         return serde_json::to_string(&result)
             .map_err(|e| JsValue::from_str(&format!("apply_yjs_update: result serialize: {}", e)));
     }
+    // Only drop active live-preview overlays once the packet is actually going
+    // to mutate worker Y.Doc state (never on skipped font-deps / catalog /
+    // uninitialized packets). Placed before locking Y_DOC / shards (CW-05).
+    clear_preview_overlay_internal();
     // Keep the worker doc installed in Y_DOC while mutating it. In wasm, a trap
     // inside apply_update can bypass our normal Result flow; if the doc has been
     // taken out of the global slot, the worker is stranded in
@@ -7817,6 +7845,7 @@ pub fn clear_font_cache() {
     *FONT_CACHE.lock().unwrap() = None;
     *CANONICAL_JSON_CACHE.lock().unwrap() = None;
     *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
+    PENDING_SHARD_PREV_NAMES.lock().unwrap().clear();
     LAYOUT_CLOSURE_CACHE.lock().unwrap().clear();
     *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
     *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
@@ -8081,14 +8110,10 @@ pub fn open_font_file(filename: &str, contents: JsValue) -> Result<String, JsVal
         .into(),
     );
 
-    // Share via Arc without deep-cloning the full babelfont::Font at peak.
-    let font = Arc::new(font);
-    let mut cache = FONT_CACHE.lock().unwrap();
-    *cache = Some(Arc::clone(&font));
-    drop(cache);
-
-    // Serialize to JSON for JavaScript
-    let json = serde_json::to_string(&*font)
+    // Serialize to JSON for JavaScript without populating FONT_CACHE here:
+    // `seedYdoc` / `init_ydoc_from_state` rebuilds worker caches from the JS
+    // Y.Doc snapshot so CRDT identities and cache epochs stay coherent.
+    let json = serde_json::to_string(&font)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize font to JSON: {}", e)))?;
 
     web_sys::console::log_1(&format!("[Rust] Serialized to JSON ({} bytes)", json.len()).into());
@@ -19207,5 +19232,218 @@ mod tests {
         );
         clear_font_cache();
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn m11_patch_seeded_glyph_shards_removes_old_name_on_rename_and_delete() {
+        reset_ydoc_set();
+
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let encode_glyph_shard = |name: Option<&str>| -> Vec<u8> {
+            let doc = yrs::Doc::new();
+            {
+                let gmap = doc.get_or_insert_map("glyph");
+                let mut txn = doc.transact_mut();
+                if let Some(n) = name {
+                    gmap.insert(&mut txn, "name", n);
+                    gmap.insert(&mut txn, "category", "Base");
+                    gmap.insert(&mut txn, "exported", true);
+                    gmap.insert(
+                        &mut txn,
+                        "codepoints",
+                        yrs::ArrayPrelim::from(Vec::<i64>::new()),
+                    );
+                    gmap.insert(
+                        &mut txn,
+                        "layers",
+                        yrs::ArrayPrelim::from(Vec::<yrs::Any>::new()),
+                    );
+                }
+            }
+            let state = doc
+                .transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default());
+            state
+        };
+
+        // 1. Seed initial shard for "OldName" and patch it into FONT_CACHE.
+        seed_ydoc_document("glyph:g-rename", &encode_glyph_shard(Some("OldName")))
+            .expect("seed initial glyph shard");
+        patch_seeded_glyph_shards_into_font_cache(r#"["g-rename"]"#)
+            .expect("patch initial glyph shard");
+        assert!(FONT_CACHE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .glyphs
+            .get("OldName")
+            .is_some());
+
+        // 2. Re-seed same shard with renamed glyph "NewName", then patch.
+        seed_ydoc_document("glyph:g-rename", &encode_glyph_shard(Some("NewName")))
+            .expect("seed renamed glyph shard");
+        patch_seeded_glyph_shards_into_font_cache(r#"["g-rename"]"#)
+            .expect("patch renamed glyph shard");
+        {
+            let guard = FONT_CACHE.lock().unwrap();
+            let font = guard.as_ref().unwrap();
+            assert!(
+                font.glyphs.get("OldName").is_none(),
+                "old glyph name must be removed from FONT_CACHE on shard rename"
+            );
+            assert!(
+                font.glyphs.get("NewName").is_some(),
+                "new glyph name must be present in FONT_CACHE on shard rename"
+            );
+        }
+
+        // 3. Re-seed same shard as deleted (no name), then patch.
+        seed_ydoc_document("glyph:g-rename", &encode_glyph_shard(None))
+            .expect("seed deleted glyph shard");
+        patch_seeded_glyph_shards_into_font_cache(r#"["g-rename"]"#)
+            .expect("patch deleted glyph shard");
+        {
+            let guard = FONT_CACHE.lock().unwrap();
+            let font = guard.as_ref().unwrap();
+            assert!(
+                font.glyphs.get("NewName").is_none(),
+                "deleted glyph must be removed from FONT_CACHE on shard delete"
+            );
+        }
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m11_apply_yjs_update_skipped_docs_preserve_preview_overlays() {
+        reset_ydoc_set();
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let _ = font_map.insert(&mut txn, "glyphs", yrs::MapPrelim::<yrs::Any>::new());
+        }
+        *Y_DOC.lock().unwrap() = Some(core_doc);
+
+        apply_preview_layer_overlay(
+            r#"[{"glyphName":"A","layerId":"master-1","layerData":{"width":555}}]"#,
+            r#"{"changedGlyphs":["A"]}"#,
+        )
+        .expect("stage preview layer overlay");
+        set_preview_kerning_overlay(
+            r#"[{"masterId":"master-1","isRtl":false,"firstKey":"A","secondKey":"V","value":-25}]"#,
+        )
+        .expect("stage preview kerning overlay");
+
+        let skipped_deps = apply_yjs_update(&[0u8, 0u8], r#"{"documentId":"font-deps"}"#)
+            .expect("font-deps update should skip cleanly");
+        assert!(skipped_deps.contains("font_deps_document"));
+        assert!(
+            PREVIEW_OVERLAY.lock().unwrap().is_some(),
+            "skipped font-deps update must not clear PREVIEW_OVERLAY"
+        );
+        assert!(
+            PREVIEW_KERNING_OVERLAY.lock().unwrap().is_some(),
+            "skipped font-deps update must not clear PREVIEW_KERNING_OVERLAY"
+        );
+
+        let skipped_catalog = apply_yjs_update(&[0u8, 0u8], r#"{"documentId":"catalog:0"}"#)
+            .expect("catalog update should skip cleanly");
+        assert!(skipped_catalog.contains("catalog_document"));
+        assert!(
+            PREVIEW_OVERLAY.lock().unwrap().is_some(),
+            "skipped catalog update must not clear PREVIEW_OVERLAY"
+        );
+        assert!(
+            PREVIEW_KERNING_OVERLAY.lock().unwrap().is_some(),
+            "skipped catalog update must not clear PREVIEW_KERNING_OVERLAY"
+        );
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m11_apply_preview_layer_overlay_validation_failure_preserves_prior_overlay() {
+        reset_ydoc_set();
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        apply_preview_layer_overlay(
+            r#"[{"glyphName":"A","layerId":"master-1","layerData":{"width":612}}]"#,
+            r#"{"changedGlyphs":["A"]}"#,
+        )
+        .expect("stage valid preview overlay");
+
+        let err = apply_preview_layer_overlay_internal(
+            r#"[{"glyphName":"B","layerId":"master-1","layerData":{"width":700}},{"glyphName":"","layerId":"master-1","layerData":{}}]"#,
+            r#"{"changedGlyphs":["B"]}"#,
+        );
+        assert!(err.is_err(), "empty glyphName must fail validation");
+
+        let guard = PREVIEW_OVERLAY.lock().unwrap();
+        let overlay = guard
+            .as_ref()
+            .expect("prior PREVIEW_OVERLAY must remain intact on validation failure");
+        let target_a = LayerTarget {
+            glyph_name: "A".to_string(),
+            layer_id: "master-1".to_string(),
+        };
+        let target_b = LayerTarget {
+            glyph_name: "B".to_string(),
+            layer_id: "master-1".to_string(),
+        };
+        assert_eq!(
+            overlay
+                .layer_overrides
+                .get(&target_a)
+                .and_then(|v| v.get("width"))
+                .and_then(|v| v.as_i64()),
+            Some(612),
+            "prior A override must not be cleared by rejected batch"
+        );
+        assert!(
+            !overlay.layer_overrides.contains_key(&target_b),
+            "partial B override from rejected batch must not leak into PREVIEW_OVERLAY"
+        );
+        drop(guard);
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m11_apply_compile_feature_overlay_mutates_mkmk_directly() {
+        set_compile_feature_overlay("pos mark @A <anchor 0 0> mark @B;");
+
+        // Case 1: no existing mkmk feature -> appends new mkmk with automatic=false.
+        let mut font = babelfont::Font::new();
+        apply_compile_feature_overlay(&mut font);
+        assert_eq!(font.features.features.len(), 1);
+        assert_eq!(font.features.features[0].0.as_str(), "mkmk");
+        assert!(!font.features.features[0].1.automatic);
+        assert_eq!(
+            font.features.features[0].1.code,
+            "# Automatic Code\npos mark @A <anchor 0 0> mark @B;\n"
+        );
+
+        // Case 2: existing mkmk with `# Automatic Code` marker -> inserts right after marker.
+        let mut font_with_marker = babelfont::Font::new();
+        font_with_marker
+            .features
+            .features
+            .push((SmolStr::new_inline("mkmk"), Default::default()));
+        font_with_marker.features.features[0].1.code =
+            "before\n# Automatic Code\nafter".to_string();
+        apply_compile_feature_overlay(&mut font_with_marker);
+        assert_eq!(
+            font_with_marker.features.features[0].1.code,
+            "before\n# Automatic Code\npos mark @A <anchor 0 0> mark @B;\n\nafter"
+        );
+
+        set_compile_feature_overlay("");
     }
 }

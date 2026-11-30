@@ -95,8 +95,7 @@ export class LiveDragEditFunnel {
 
     async drainAndClearQueued(): Promise<void> {
         await this.prepareChain.catch(() => undefined);
-        const finishQueued = this.queuedRequest?.finishOnDrain ?? false;
-        if (!finishQueued) {
+        if (this.queuedRequest && !this.queuedRequest.finishOnDrain) {
             this.queuedRequest = null;
         }
 
@@ -112,7 +111,7 @@ export class LiveDragEditFunnel {
             if (this.runningRequest === runningRequest) {
                 this.runningRequest = null;
             }
-            if (!finishQueued) {
+            if (this.queuedRequest && !this.queuedRequest.finishOnDrain) {
                 this.queuedRequest = null;
             }
         }

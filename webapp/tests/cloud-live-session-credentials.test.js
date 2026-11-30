@@ -126,6 +126,7 @@ test('stale-access reconnect within CREDENTIAL_REUSE_MS forces refresh and revok
     };
     adapter._lastClose = { code: 1006, reason: '' };
     adapter._lastServerError = { message: 'Access epoch is stale' };
+    adapter._staleAccessPending = true;
 
     await adapter._reconnectDirectConnection();
 
