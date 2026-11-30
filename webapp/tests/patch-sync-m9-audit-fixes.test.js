@@ -583,4 +583,202 @@ describe('Mega-Round 9 sync hardening', () => {
 
         engine.destroy();
     });
+
+    test('Seed 11003 step 219 (#875): Station.kerning and Font.*_kern_groups setters rebuild automatic ligatures in the same transaction', () => {
+        const ALIGNMENT_KEY = 'com.schriftgestalt.Glyphs.alignment';
+        const fontData = makeMinimalFont({
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {},
+                    guides: [],
+                    kerning: { '@L:o': -40 }
+                }
+            ],
+            first_kern_groups: {},
+            second_kern_groups: {},
+            glyphs: [
+                {
+                    name: 'A',
+                    id: 'glyph-A',
+                    category: 'Base',
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 600,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            shapes: [
+                                {
+                                    id: 'pa',
+                                    closed: true,
+                                    nodes: [
+                                        {
+                                            id: 'na1',
+                                            x: 50,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'na2',
+                                            x: 550,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'na3',
+                                            x: 300,
+                                            y: 700,
+                                            nodetype: 'Line'
+                                        }
+                                    ]
+                                }
+                            ],
+                            anchors: []
+                        }
+                    ]
+                },
+                {
+                    name: 'o',
+                    id: 'glyph-o',
+                    category: 'Base',
+                    codepoints: [111],
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            shapes: [
+                                {
+                                    id: 'po',
+                                    closed: true,
+                                    nodes: [
+                                        {
+                                            id: 'no1',
+                                            x: 50,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'no2',
+                                            x: 450,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'no3',
+                                            x: 250,
+                                            y: 500,
+                                            nodetype: 'Line'
+                                        }
+                                    ]
+                                }
+                            ],
+                            anchors: []
+                        }
+                    ]
+                },
+                {
+                    name: 'q',
+                    id: 'glyph-q',
+                    category: 'Base',
+                    codepoints: [113],
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 1100,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            shapes: [
+                                {
+                                    id: 'cq1',
+                                    reference: 'A',
+                                    transform: {
+                                        translation: [0, 0],
+                                        rotation: 0,
+                                        scale: [1, 1],
+                                        skew: [0, 0]
+                                    },
+                                    format_specific: { [ALIGNMENT_KEY]: 1 }
+                                },
+                                {
+                                    id: 'cq2',
+                                    reference: 'o',
+                                    transform: {
+                                        translation: [600, 0],
+                                        rotation: 0,
+                                        scale: [1, 1],
+                                        skew: [0, 0]
+                                    },
+                                    format_specific: { [ALIGNMENT_KEY]: 1 }
+                                }
+                            ],
+                            anchors: []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const engine = new PatchSyncEngine('win-m9-kern');
+        engine.initFromJson(fontData);
+        const font = Font.fromData(fontData);
+        const prevBridge = global.window.patchSyncEngine;
+        global.window.patchSyncEngine = engine;
+        try {
+            const emittedDocs = [];
+            const listener = (_u, _env, _entries, docId) => {
+                emittedDocs.push(docId);
+            };
+            engine.onLocalUpdate(listener);
+
+            // 1. Direct Station.kerning setter must recompose automatic ligature q in the same tx.
+            const station = font.stations[0];
+            engine.beginTransaction('Edit kerning pair', null, {
+                compileChangeSource: 'keyboard-kerning-value',
+                compileEditType: 'kerning-value'
+            });
+            station.kerning = { ...station.kerning, 'A:o': 80 };
+            engine.endTransaction();
+
+            expect(font.findGlyph('q').findDrawingById('M1').width).toBe(1180);
+            expect(engine.readStoredDrawing('q', 'M1')?.width).toBe(1180);
+            expect(emittedDocs).toContain(engine.glyphDocumentIdForName('q'));
+
+            // 2. Deleting A:o via Station.kerning setter restores 1100.
+            emittedDocs.length = 0;
+            const station2 = font.stations[0];
+            engine.beginTransaction('Delete kerning pair', null, {
+                compileChangeSource: 'keyboard-kerning-value',
+                compileEditType: 'kerning-value'
+            });
+            const nextKern = { ...station2.kerning };
+            delete nextKern['A:o'];
+            station2.kerning = nextKern;
+            engine.endTransaction();
+
+            expect(font.findGlyph('q').findDrawingById('M1').width).toBe(1100);
+            expect(engine.readStoredDrawing('q', 'M1')?.width).toBe(1100);
+            expect(emittedDocs).toContain(engine.glyphDocumentIdForName('q'));
+
+            // 3. Direct Font.first_kern_groups setter activates @L:o = -40 on q in the same tx.
+            emittedDocs.length = 0;
+            engine.beginTransaction('Add kern group membership', null, {
+                compileChangeSource: 'keyboard-kerning-groups',
+                compileEditType: 'kerning-groups'
+            });
+            font.first_kern_groups = { L: ['A'] };
+            engine.endTransaction();
+
+            expect(font.findGlyph('q').findDrawingById('M1').width).toBe(1060);
+            expect(engine.readStoredDrawing('q', 'M1')?.width).toBe(1060);
+            expect(emittedDocs).toContain(engine.glyphDocumentIdForName('q'));
+
+            engine.offLocalUpdate(listener);
+        } finally {
+            global.window.patchSyncEngine = prevBridge;
+            engine.destroy();
+        }
+    });
 });

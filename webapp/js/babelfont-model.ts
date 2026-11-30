@@ -4052,6 +4052,32 @@ function pluginSettingsBag(
     return nested as Record<string, { values?: Record<string, Unsafe> }>;
 }
 
+function collectChangedKerningGroupMembers(
+    oldGroups: Record<string, string[]> | undefined,
+    nextGroups: Record<string, string[]> | undefined
+): Set<string> {
+    const changed = new Set<string>();
+    const groupNames = new Set([
+        ...Object.keys(oldGroups ?? {}),
+        ...Object.keys(nextGroups ?? {})
+    ]);
+    for (const groupName of groupNames) {
+        const before = new Set(oldGroups?.[groupName] ?? []);
+        const after = new Set(nextGroups?.[groupName] ?? []);
+        for (const glyphName of before) {
+            if (!after.has(glyphName)) {
+                changed.add(glyphName);
+            }
+        }
+        for (const glyphName of after) {
+            if (!before.has(glyphName)) {
+                changed.add(glyphName);
+            }
+        }
+    }
+    return changed;
+}
+
 function recordAndMarkDirty(
     modelObj: ModelBase,
     prop: string,
@@ -13373,8 +13399,40 @@ export class Station extends ArrayElementBase {
     set kerning(value: Record<string, number>) {
         assertModelMutationAllowed();
         const old = this.data.kerning;
-        this.data.kerning = flattenKerningMap(value) as Unsafe;
+        const oldFlat = flattenKerningMap(old);
+        const nextFlat = flattenKerningMap(value);
+        this.data.kerning = nextFlat as Unsafe;
         recordAndMarkDirty(this, 'kerning', old, this.data.kerning);
+        if (suppressModelRecordingDepth === 0) {
+            const host = this.parent() as
+                | {
+                      rebuildAutomaticCompositesForKerningPair?: (
+                          firstKey: string,
+                          secondKey: string
+                      ) => Set<string>;
+                  }
+                | null
+                | undefined;
+            if (host?.rebuildAutomaticCompositesForKerningPair) {
+                const pairKeys = new Set([
+                    ...Object.keys(oldFlat),
+                    ...Object.keys(nextFlat)
+                ]);
+                for (const key of pairKeys) {
+                    if (oldFlat[key] === nextFlat[key]) {
+                        continue;
+                    }
+                    const sep = key.indexOf(':');
+                    if (sep <= 0 || sep >= key.length - 1) {
+                        continue;
+                    }
+                    host.rebuildAutomaticCompositesForKerningPair(
+                        key.slice(0, sep),
+                        key.slice(sep + 1)
+                    );
+                }
+            }
+        }
     }
 
     /**
@@ -15060,6 +15118,15 @@ export class Font extends ModelBase {
         const old = this._data.first_kern_groups;
         this._data.first_kern_groups = value;
         recordAndMarkDirty(this, 'first_kern_groups', old, value);
+        if (suppressModelRecordingDepth === 0) {
+            const changed = collectChangedKerningGroupMembers(old, value);
+            if (changed.size > 0) {
+                this.rebuildAutomaticCompositesForKerningGroupMembership(
+                    'first',
+                    changed
+                );
+            }
+        }
     }
 
     /**
@@ -15080,6 +15147,15 @@ export class Font extends ModelBase {
         const old = this._data.second_kern_groups;
         this._data.second_kern_groups = value;
         recordAndMarkDirty(this, 'second_kern_groups', old, value);
+        if (suppressModelRecordingDepth === 0) {
+            const changed = collectChangedKerningGroupMembers(old, value);
+            if (changed.size > 0) {
+                this.rebuildAutomaticCompositesForKerningGroupMembership(
+                    'second',
+                    changed
+                );
+            }
+        }
     }
 
     get format_specific(): Record<string, Unsafe> | undefined {
