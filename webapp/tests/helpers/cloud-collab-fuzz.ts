@@ -2728,12 +2728,12 @@ async function applyExtendedFuzzEdit(
             const glyphWide = lastEntries.some(
                 (entry) => entry.undoScope === 'glyph'
             );
-            const glyph =
+            const stepGlyph =
                 'glyph' in step ? (step as { glyph?: string }).glyph : null;
             const fontScoped =
                 hasNonGlyphPath ||
                 lastEntries.some((entry) => entry.undoScope === 'font');
-            const historyGlyph = !glyph || fontScoped ? null : glyph;
+            const historyGlyph = !stepGlyph || fontScoped ? null : stepGlyph;
             return {
                 historyGlyph,
                 fontWide: hasNonGlyphPath,
