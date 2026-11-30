@@ -991,14 +991,29 @@ export class CloudDurableWal {
         const keys = clientTransactionIds.map((clientTransactionId) =>
             recordKey({ assetId, documentId, clientTransactionId })
         );
-        const persistedKeys = keys.filter((key) => !this._unpersisted.has(key));
+        const persistedKeys = keys.filter(
+            (key) =>
+                !this._unpersisted.has(key) &&
+                (!this._loaded ||
+                    this._records.has(key) ||
+                    this._pendingDeletes.has(key))
+        );
+        let hadLocal = false;
         for (const key of keys) {
             this._rememberAcknowledged(key);
-            this._heldStaged.delete(key);
-            this._records.delete(key);
-            this._unpersisted.delete(key);
+            if (this._heldStaged.delete(key)) {
+                hadLocal = true;
+            }
+            if (this._records.delete(key)) {
+                hadLocal = true;
+            }
+            if (this._unpersisted.delete(key)) {
+                hadLocal = true;
+            }
         }
-        this._pendingTxIds = null;
+        if (hadLocal) {
+            this._pendingTxIds = null;
+        }
         let deleteError: unknown = null;
         if (persistedKeys.length) {
             try {
@@ -1014,9 +1029,11 @@ export class CloudDurableWal {
                 this._scheduleRecovery();
             }
         }
-        this._announceDropped(keys);
-        if (!this._closed) {
-            this._emitChange();
+        if (hadLocal || persistedKeys.length) {
+            this._announceDropped(keys);
+            if (!this._closed) {
+                this._emitChange();
+            }
         }
         if (deleteError) {
             throw deleteError;

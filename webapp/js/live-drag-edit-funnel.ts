@@ -160,7 +160,16 @@ export class LiveDragEditFunnel {
 
     private queueKeyboardPreview(request: LiveDragEditRequest): void {
         if (this.asyncPrepareCount === 0) {
-            const prepareResult = request.prepare?.();
+            let prepareResult: boolean | void | Promise<boolean | void>;
+            try {
+                prepareResult = request.prepare?.();
+            } catch (error) {
+                const normalizedError =
+                    error instanceof Error ? error : new Error(String(error));
+                request.onError?.(normalizedError);
+                this.clearMatchingCompileContext(request);
+                return;
+            }
             if (isThenable(prepareResult)) {
                 this.enqueuePrepare(request, prepareResult);
                 return;

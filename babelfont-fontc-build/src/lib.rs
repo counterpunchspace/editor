@@ -346,9 +346,9 @@ fn clear_preview_overlay_internal() {
     *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
 }
 
-fn snapshot_active_preview_layer_overrides(
+fn snapshot_active_preview_layer_overrides_with_generation(
     current_base_epoch: u64,
-) -> Vec<(LayerTarget, serde_json::Value)> {
+) -> Option<(u64, Vec<(LayerTarget, serde_json::Value)>)> {
     let mut preview_lock = PREVIEW_OVERLAY.lock().unwrap();
     if preview_lock
         .as_ref()
@@ -358,13 +358,22 @@ fn snapshot_active_preview_layer_overrides(
     }
     preview_lock
         .as_ref()
+        .filter(|overlay| !overlay.layer_overrides.is_empty())
         .map(|overlay| {
-            overlay
+            let overlay_layers = overlay
                 .layer_overrides
                 .iter()
                 .map(|(target, layer_json)| (target.clone(), layer_json.clone()))
-                .collect()
+                .collect();
+            (overlay.generation, overlay_layers)
         })
+}
+
+fn snapshot_active_preview_layer_overrides(
+    current_base_epoch: u64,
+) -> Vec<(LayerTarget, serde_json::Value)> {
+    snapshot_active_preview_layer_overrides_with_generation(current_base_epoch)
+        .map(|(_, layers)| layers)
         .unwrap_or_default()
 }
 
@@ -2854,9 +2863,19 @@ fn apply_filter_pipeline_inner(
             .map_err(|e| JsValue::from_str(&format!("RetainGlyphs failed: {:?}", e)))?;
     }
 
-    GlyphsNumberValue
-        .apply(&mut filtered)
-        .map_err(|e| JsValue::from_str(&format!("GlyphsNumberValue failed: {:?}", e)))?;
+    // `GlyphsNumberValue::apply` serializes `font.features.to_fea()` and parses
+    // the full FEA AST before checking `com.schriftgestalt.Glyphs.numberNames`;
+    // skip the filter entirely when features are stripped or the font defines
+    // no Glyphs Number Values.
+    if !options.skip_features
+        && filtered
+            .format_specific
+            .contains_key("com.schriftgestalt.Glyphs.numberNames")
+    {
+        GlyphsNumberValue
+            .apply(&mut filtered)
+            .map_err(|e| JsValue::from_str(&format!("GlyphsNumberValue failed: {:?}", e)))?;
+    }
     GlyphsData
         .apply(&mut filtered)
         .map_err(|e| JsValue::from_str(&format!("GlyphsData failed: {:?}", e)))?;
@@ -3237,19 +3256,20 @@ fn validate_feature_source_uncached(options: &CompilationOptions) -> Result<(), 
                 .iter()
                 .any(|(_, f)| f.code.contains("$["))
     };
-    let filtered_font = if uses_glyph_predicates {
-        apply_filter_pipeline_owned(
-            get_or_rebuild_font_cache_owned().map_err(as_text)?,
-            options,
-            true,
-        )
+    let mut validation_font = if uses_glyph_predicates {
+        get_or_rebuild_font_cache_owned().map_err(as_text)?
     } else {
-        apply_filter_pipeline_inner(
-            path_free_cached_font().map_err(as_text)?,
-            options,
-            true,
-            true,
-        )
+        path_free_cached_font().map_err(as_text)?
+    };
+    // Sparse cloud hydration keeps full feature code while only loading the
+    // working glyph set. Stub unloaded catalog glyphs before `RetainGlyphs`
+    // parses the FEA so valid rules referencing unloaded glyphs do not fail
+    // with "neither a known glyph" (matching `compile_cached_font`).
+    prepare_font_for_layout_subset_from_caches(&mut validation_font);
+    let filtered_font = if uses_glyph_predicates {
+        apply_filter_pipeline_owned(validation_font, options, true)
+    } else {
+        apply_filter_pipeline_inner(validation_font, options, true, true)
     };
     let filtered_font = filtered_font.map_err(as_text)?;
     let fea = filtered_font.features.to_fea();
@@ -3445,6 +3465,18 @@ fn anchor_partner_names(name: &str) -> Vec<String> {
     if name == "exit" {
         return vec!["entry".to_string()];
     }
+    if let Some(suffix) = name
+        .strip_prefix("entry")
+        .filter(|s| s.starts_with('.') || s.starts_with('_'))
+    {
+        return vec![format!("exit{}", suffix)];
+    }
+    if let Some(suffix) = name
+        .strip_prefix("exit")
+        .filter(|s| s.starts_with('.') || s.starts_with('_'))
+    {
+        return vec![format!("entry{}", suffix)];
+    }
     if let Some(stripped) = name.strip_prefix('_') {
         // Mark anchor `_top` attaches to base `top` (and ligature `top_1`, etc.).
         return vec![stripped.to_string()];
@@ -3514,9 +3546,14 @@ fn overlay_layers_change_anchors(
         else {
             return true;
         };
-        let incoming_anchors: Vec<(String, f64, f64)> = layer_json
-            .get("anchors")
-            .and_then(|v| v.as_array())
+        // Sparse overlay snapshots may omit `anchors` when untouched;
+        // `apply_sparse_layer_json_to_cached_layer` preserves `existing_layer.anchors`
+        // in that case, so do not treat omission as deleting every anchor.
+        let Some(anchors_value) = layer_json.get("anchors") else {
+            continue;
+        };
+        let incoming_anchors: Vec<(String, f64, f64)> = anchors_value
+            .as_array()
             .map(|arr| {
                 arr.iter()
                     .filter_map(|a| {
@@ -3943,7 +3980,6 @@ fn compile_and_splice_mini_font(
             .apply(&mut mini_font)
             .ok()?;
     }
-    GlyphsNumberValue.apply(&mut mini_font).ok()?;
     if !options.dont_use_production_names {
         GlyphsData.apply(&mut mini_font).ok()?;
     }
@@ -4547,6 +4583,29 @@ fn expand_closure_with_component_deps(font: &babelfont::Font, result: &mut Vec<S
     expand_closure_with_component_deps_with_index(&glyph_index, result);
 }
 
+/// P3: Return the cached precomputed GSUB closure graph (in-memory integer BFS,
+/// <0.1 ms, 0 `to_fea()` calls, 0 AST clones), building it once per FEA revision
+/// against the full glyph universe (including unloaded sparse cloud catalog names
+/// so classes referencing unloaded glyphs still parse). Returns `None` only on
+/// unparseable FEA.
+/// CW-05: collects `universe_names` before locking `GSUB_CLOSURE_GRAPH_CACHE`.
+fn get_or_build_gsub_closure_graph(
+    font: &babelfont::Font,
+) -> Option<Arc<gsub_closure::GsubClosureGraph>> {
+    let existing = GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap().clone();
+    if let Some(graph) = existing {
+        return Some(graph);
+    }
+    let universe_names = collect_fea_parse_universe_names_from_caches(font);
+    if let Ok(graph) = gsub_closure::GsubClosureGraph::build_with_universe(font, &universe_names) {
+        let arc = Arc::new(graph);
+        *GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap() = Some(Arc::clone(&arc));
+        Some(arc)
+    } else {
+        None
+    }
+}
+
 fn compute_layout_closure_cached_internal(
     font_revision: &str,
     glyph_names_json: &str,
@@ -4580,30 +4639,7 @@ fn compute_layout_closure_cached_internal(
     let _compute_span = PerfSpan::start("layout_closure_cached.compute");
     // Phase A1+A2+A3 benchmark point: FEA parse, glyph-class expansion, multi-round loop.
     let _close_layout_span = PerfSpan::start("layout_closure_cached.compute.close_layout");
-    // P3: Use precomputed GSUB closure graph (in-memory integer BFS, <0.1 ms,
-    // 0 to_fea() calls, 0 AST clones). Built once per FEA revision against the
-    // full glyph universe (including unloaded sparse cloud catalog names so
-    // classes referencing unloaded glyphs still parse); falls back to
-    // babelfont::close_layout / seed set only on unparseable FEA.
-    // CW-05: collect universe_names before locking GSUB_CLOSURE_GRAPH_CACHE.
-    let cached_graph = {
-        let existing = GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap().clone();
-        if let Some(graph) = existing {
-            Some(graph)
-        } else {
-            let universe_names = collect_fea_parse_universe_names_from_caches(&font);
-            if let Ok(graph) =
-                gsub_closure::GsubClosureGraph::build_with_universe(&font, &universe_names)
-            {
-                let arc = Arc::new(graph);
-                *GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap() = Some(Arc::clone(&arc));
-                Some(arc)
-            } else {
-                None
-            }
-        }
-    };
-    let closure_set = if let Some(graph) = cached_graph {
+    let closure_set = if let Some(graph) = get_or_build_gsub_closure_graph(&font) {
         graph.close(&glyph_set)
     } else {
         match babelfont::close_layout(&font, glyph_set.clone()) {
@@ -9504,10 +9540,16 @@ pub fn get_layout_closure(glyph_names_json: &str) -> Result<String, JsValue> {
     let glyph_set: HashSet<SmolStr> = glyph_names.into_iter().map(SmolStr::from).collect();
     drop(_to_set_span);
 
-    // Compute the layout closure
+    // Compute the layout closure using the precomputed GSUB closure graph cache
+    // (<0.1 ms), falling back to `babelfont::close_layout` only on unparseable FEA.
     let _compute_span = PerfSpan::start("get_layout_closure.compute");
-    let closure_set = babelfont::close_layout(&font, glyph_set)
-        .map_err(|e| JsValue::from_str(&format!("Layout closure computation failed: {:?}", e)))?;
+    let closure_set = if let Some(graph) = get_or_build_gsub_closure_graph(&font) {
+        graph.close(&glyph_set)
+    } else {
+        babelfont::close_layout(&font, glyph_set).map_err(|e| {
+            JsValue::from_str(&format!("Layout closure computation failed: {:?}", e))
+        })?
+    };
     drop(_compute_span);
 
     // Convert HashSet<SmolStr> back to sorted Vec<String> for consistent output
@@ -9900,26 +9942,8 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
 
     let mut preview_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
     let mut gpos_mutated_by_preview = !kerning_overlay_entries.is_empty();
-    let preview_snapshot: Option<(u64, Vec<(LayerTarget, serde_json::Value)>)> = {
-        let mut preview_lock = PREVIEW_OVERLAY.lock().unwrap();
-        if preview_lock
-            .as_ref()
-            .is_some_and(|overlay| overlay.base_font_cache_epoch != current_base_epoch)
-        {
-            *preview_lock = None;
-        }
-        preview_lock
-            .as_ref()
-            .filter(|o| !o.layer_overrides.is_empty())
-            .map(|overlay| {
-                let overlay_layers: Vec<(LayerTarget, serde_json::Value)> = overlay
-                    .layer_overrides
-                    .iter()
-                    .map(|(target, layer_json)| (target.clone(), layer_json.clone()))
-                    .collect();
-                (overlay.generation, overlay_layers)
-            })
-    };
+    let preview_snapshot =
+        snapshot_active_preview_layer_overrides_with_generation(current_base_epoch);
 
     let mut filtered_font = {
         if let Some((overlay_generation, overlay_layers)) = preview_snapshot {
@@ -21694,5 +21718,200 @@ mod tests {
         assert_eq!(SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed), 0);
 
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn m19_validate_feature_source_accepts_sparse_cloud_font_referencing_unloaded_catalog_glyphs() {
+        reset_ydoc_set();
+
+        // Sparse cloud font: `font-core` has `glyphOrder: ["a", "a.alt"]` and
+        // feature code `sub a by a.alt;`, while only `glyph:id-a` ("a") is hydrated.
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "Test");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            let order = font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::default());
+            order.push_back(&mut txn, "a");
+            order.push_back(&mut txn, "a.alt");
+            let masters = font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let m0 = masters.insert(&mut txn, 0, yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(&mut txn, "id", "m0");
+            let m0_name = m0.insert(&mut txn, "name", yrs::MapPrelim::<yrs::Any>::new());
+            m0_name.insert(&mut txn, "dflt", "Regular");
+            m0.insert(&mut txn, "location", yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(&mut txn, "metrics", yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(&mut txn, "guides", yrs::ArrayPrelim::default());
+            m0.insert(&mut txn, "kerning", yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(
+                &mut txn,
+                "format_specific",
+                yrs::MapPrelim::<yrs::Any>::new(),
+            );
+            let features = font_map.insert(&mut txn, "features", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "classes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "prefixes", yrs::MapPrelim::<yrs::Any>::new());
+            let feat_arr = features.insert(&mut txn, "features", yrs::ArrayPrelim::default());
+            let entry = feat_arr.insert(&mut txn, 0, yrs::ArrayPrelim::default());
+            entry.push_back(&mut txn, "ss01");
+            let code_map = entry.insert(&mut txn, 1, yrs::MapPrelim::<yrs::Any>::new());
+            code_map.insert(&mut txn, "code", "sub a by a.alt;");
+            code_map.insert(&mut txn, "automatic", false);
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let glyph_doc = yrs::Doc::new();
+        {
+            let mut txn = glyph_doc.transact_mut();
+            let g_map = txn.get_or_insert_map("glyph");
+            g_map.insert(&mut txn, "name", "a");
+            g_map.insert(&mut txn, "category", "Base");
+            g_map.insert(&mut txn, "exported", true);
+            let layers = g_map.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let l0 = layers.insert(&mut txn, "m0", yrs::MapPrelim::<yrs::Any>::new());
+            l0.insert(&mut txn, "id", "m0");
+            l0.insert(&mut txn, "width", 500.0f64);
+            l0.insert(&mut txn, "shapes", yrs::ArrayPrelim::default());
+            l0.insert(&mut txn, "anchors", yrs::ArrayPrelim::default());
+            l0.insert(&mut txn, "guides", yrs::ArrayPrelim::default());
+            l0.insert(
+                &mut txn,
+                "format_specific",
+                yrs::MapPrelim::<yrs::Any>::new(),
+            );
+            let master_ref = l0.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            master_ref.insert(&mut txn, "type", "DefaultForMaster");
+            master_ref.insert(&mut txn, "master", "m0");
+        }
+        let glyph_state = glyph_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        seed_ydoc_document("font-core", &core_state).unwrap();
+        seed_ydoc_document("glyph:id-a", &glyph_state).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+
+        let opts = CompilationOptions::default();
+        let res = validate_feature_source_with_full_filter_pipeline_internal(&opts);
+        assert!(
+            res.is_ok(),
+            "sparse cloud feature validation must accept valid FEA referencing unloaded catalog glyphs, got: {:?}",
+            res
+        );
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m19_overlay_layers_change_anchors_skips_sparse_omission_and_pairs_suffixed_cursive_anchors()
+    {
+        assert_eq!(anchor_partner_names("entry.1"), vec!["exit.1"]);
+        assert_eq!(anchor_partner_names("exit.1"), vec!["entry.1"]);
+        assert_eq!(anchor_partner_names("entry_2"), vec!["exit_2"]);
+        assert_eq!(anchor_partner_names("exit_2"), vec!["entry_2"]);
+
+        let mut font = babelfont::Font::new();
+        let mut g_a = babelfont::Glyph::new("beh-ar");
+        g_a.exported = true;
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.id = Some("m0".to_string());
+        l_a.anchors.push(babelfont::Anchor {
+            x: 100.0,
+            y: 0.0,
+            name: "entry.1".to_string(),
+            id: None,
+            format_specific: Default::default(),
+        });
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        let mut g_b = babelfont::Glyph::new("teh-ar");
+        g_b.exported = true;
+        let mut l_b = babelfont::Layer::new(500.0);
+        l_b.id = Some("m0".to_string());
+        l_b.anchors.push(babelfont::Anchor {
+            x: 0.0,
+            y: 0.0,
+            name: "exit.1".to_string(),
+            id: None,
+            format_specific: Default::default(),
+        });
+        g_b.layers.push(l_b);
+        font.glyphs.push(g_b);
+
+        let target = LayerTarget {
+            glyph_name: "beh-ar".to_string(),
+            layer_id: "m0".to_string(),
+        };
+
+        // 1. Sparse overlay omitting `anchors` must NOT be treated as deleting anchors.
+        let sparse_without_anchors = serde_json::json!({
+            "id": "m0",
+            "width": 520.0,
+            "shapes": []
+        });
+        assert!(
+            !overlay_layers_change_anchors(&font, &[(target.clone(), sparse_without_anchors)]),
+            "omitting `anchors` in sparse layer JSON must not flag anchors as changed"
+        );
+
+        // 2. Explicit empty `anchors: []` removes `entry.1` which has partner `exit.1`.
+        let explicit_empty_anchors = serde_json::json!({
+            "id": "m0",
+            "width": 500.0,
+            "anchors": []
+        });
+        assert!(
+            overlay_layers_change_anchors(&font, &[(target.clone(), explicit_empty_anchors)]),
+            "explicitly clearing `entry.1` must detect GPOS partner `exit.1`"
+        );
+
+        // 3. Moving `entry.1` must detect GPOS partner `exit.1`.
+        let moved_cursive = serde_json::json!({
+            "id": "m0",
+            "width": 500.0,
+            "anchors": [{ "name": "entry.1", "x": 150.0, "y": 10.0 }]
+        });
+        assert!(
+            overlay_layers_change_anchors(&font, &[(target, moved_cursive)]),
+            "moving suffixed cursive anchor `entry.1` must detect GPOS partner `exit.1`"
+        );
+    }
+
+    #[test]
+    fn m19_get_layout_closure_reuses_gsub_closure_graph_cache() {
+        clear_font_cache();
+
+        let mut font = babelfont::Font::new();
+        font.glyphs.push(babelfont::Glyph::new("a"));
+        font.glyphs.push(babelfont::Glyph::new("a.sc"));
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["features"] = serde_json::json!([
+            ["smcp", { "code": "sub a by a.sc;", "automatic": false }]
+        ]);
+        let font: babelfont::Font = serde_json::from_value(font_val).unwrap();
+        install_native_font_cache(font);
+
+        assert!(GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap().is_none());
+        let out_json = get_layout_closure(r#"["a"]"#).unwrap();
+        let out: Vec<String> = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(out, vec!["a".to_string(), "a.sc".to_string()]);
+        assert!(
+            GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap().is_some(),
+            "get_layout_closure should populate and reuse GSUB_CLOSURE_GRAPH_CACHE"
+        );
+
+        clear_font_cache();
     }
 }

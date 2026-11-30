@@ -83,22 +83,29 @@ export const cloudPluginCatchUpMethods = {
                 ...glyphIdsFromCatalogEntries(entries)
             ])
         ];
-        if (isCatalogDoc) {
+        if (isCatalogDoc && glyphIds.length) {
             // A layout-2 catalog entry can arrive before its glyph's revision
             // feed on a new add; wait for the revision feed so the glyph is
             // fetched once instead of twice. Only catch up here when a known
             // revision already arrived (e.g. while the glyph was tombstoned).
-            const bridge = this._activeAssetSizeBridge;
-            const knownRevisions = new Set(
-                (bridge?.listGlyphRevisionTokens?.() ?? [])
-                    .filter((token) =>
-                        Boolean(token?.glyphId && token.revision)
-                    )
-                    .map((token) => token.glyphId)
-            );
-            glyphIds = glyphIds.filter((glyphId) =>
-                knownRevisions.has(glyphId)
-            );
+            const seen = this._seenGlyphRevisions;
+            let knownRevisions: Set<string> | null = null;
+            glyphIds = glyphIds.filter((glyphId) => {
+                if (seen?.has(glyphId)) {
+                    return true;
+                }
+                if (knownRevisions === null) {
+                    const bridge = this._activeAssetSizeBridge;
+                    knownRevisions = new Set(
+                        (bridge?.listGlyphRevisionTokens?.() ?? [])
+                            .filter((token) =>
+                                Boolean(token?.glyphId && token.revision)
+                            )
+                            .map((token) => token.glyphId)
+                    );
+                }
+                return knownRevisions.has(glyphId);
+            });
         }
         const isCoreChange =
             !context.documentId || context.documentId === FONT_CORE_DOCUMENT_ID;

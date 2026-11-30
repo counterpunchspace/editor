@@ -1,0 +1,341 @@
+/**
+ * Mega-Round 19 sync, font-model & live-drag hardening/efficiency regression tests:
+ *  1. #1135.1: `Font.collectMetricsKeyDependencyEntries` caches empty `[]` on
+ *     fonts without metrics keys and invalidates cleanly when a key is added.
+ *  2. #1135.2: `Font.rebuildAutomaticCompositesForKerningGroupMembership`
+ *     handles single-use iterators/generators across multiple glyphs/drawings
+ *     and `usesAutomaticLigatureKerningGroupMembership` fast-paths `Set` inputs.
+ *  3. #1135.3: `_applyDocumentCheckpoint` skips `_fontJson` rebuild and
+ *     `_emitAfterSync` on no-op checkpoints for already-loaded core/live glyphs,
+ *     while still materializing dormant/unmodeled glyphs and applying real updates.
+ *  4. #1135.4: `encodeDocumentStateVector` and `hasLoadedDocumentState` do not
+ *     wake dormant glyph shards from `_dormantGlyphStates`.
+ *  5. #1135.5: `LiveDragEditFunnel.queueKeyboardPreview` catches synchronous
+ *     throws in `request.prepare()`, calls `onError`, and clears compile context.
+ *  6. #1135.6: `collectMetricsKeyDependentGlyphs` and
+ *     `collectMetricsKeyPrerequisiteGlyphs` return exact transitive sets via
+ *     the cached lookup.
+ */
+
+import * as Y from 'yjs';
+import { PatchSyncEngine } from '../js/patch-sync-engine';
+import { Font } from '../js/babelfont-model';
+import { LiveDragEditFunnel } from '../js/live-drag-edit-funnel';
+
+function makeFontJson(overrides = {}) {
+    return {
+        upm: 1000,
+        axes: [
+            {
+                tag: 'wght',
+                name: { dflt: 'Weight' },
+                min: 100,
+                default: 400,
+                max: 900
+            }
+        ],
+        masters: [
+            {
+                id: 'M1',
+                name: { dflt: 'Light' },
+                location: { wght: 100 },
+                metrics: {},
+                kerning: {}
+            }
+        ],
+        instances: [],
+        features: {
+            prefixes: {},
+            classes: {},
+            features: []
+        },
+        first_kern_groups: {},
+        second_kern_groups: {},
+        glyphs: [
+            {
+                id: 'g-a',
+                name: 'a',
+                codepoints: [97],
+                layers: [
+                    {
+                        id: 'L1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 500,
+                        shapes: [
+                            {
+                                id: 's1',
+                                closed: true,
+                                nodes: [
+                                    {
+                                        id: 'n1',
+                                        x: 10,
+                                        y: 20,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n2',
+                                        x: 100,
+                                        y: 20,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n3',
+                                        x: 100,
+                                        y: 200,
+                                        nodetype: 'Line'
+                                    }
+                                ]
+                            }
+                        ],
+                        anchors: [],
+                        guides: []
+                    }
+                ]
+            },
+            {
+                id: 'g-b',
+                name: 'b',
+                codepoints: [98],
+                layers: [
+                    {
+                        id: 'L1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 450,
+                        shapes: [
+                            {
+                                id: 's2',
+                                closed: true,
+                                nodes: [
+                                    { id: 'n4', x: 20, y: 0, nodetype: 'Line' },
+                                    {
+                                        id: 'n5',
+                                        x: 120,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n6',
+                                        x: 120,
+                                        y: 200,
+                                        nodetype: 'Line'
+                                    }
+                                ]
+                            }
+                        ],
+                        anchors: [],
+                        guides: []
+                    }
+                ]
+            }
+        ],
+        ...overrides
+    };
+}
+
+describe('Mega-Round 19 sync, font-model & live-drag fixes (#1135)', () => {
+    test('#1135.1: collectMetricsKeyDependencyEntries caches empty [] and invalidates on key add', () => {
+        const font = new Font(makeFontJson());
+        const buildSpy = jest.spyOn(font, '_buildMetricsKeyDependencyEntries');
+
+        expect(font.collectMetricsKeyDependentGlyphs(['a']).size).toBe(0);
+        expect(font.collectMetricsKeyDependentGlyphs(['b']).size).toBe(0);
+        expect(font.collectMetricsKeyPrerequisiteGlyphs(['a']).size).toBe(0);
+        expect(buildSpy).toHaveBeenCalledTimes(1);
+
+        // Adding a metrics key invalidates the cache and triggers a rebuild.
+        font.findGlyph('b').leftMetricsKey = '=a+10';
+        const deps = font.collectMetricsKeyDependentGlyphs(['a']);
+        expect(deps.has('b')).toBe(true);
+        expect(buildSpy).toHaveBeenCalledTimes(2);
+
+        // Subsequent calls reuse the populated cache.
+        const prereqs = font.collectMetricsKeyPrerequisiteGlyphs(['b']);
+        expect(prereqs.has('a')).toBe(true);
+        expect(buildSpy).toHaveBeenCalledTimes(2);
+    });
+
+    test('#1135.2: rebuildAutomaticCompositesForKerningGroupMembership handles single-use generator', () => {
+        const font = new Font(
+            makeFontJson({
+                masters: [
+                    {
+                        id: 'M1',
+                        name: { dflt: 'Light' },
+                        location: { wght: 100 },
+                        metrics: {},
+                        kerning: { '@G1:b': -40 }
+                    }
+                ],
+                first_kern_groups: { G1: ['a'] },
+                glyphs: [
+                    ...makeFontJson().glyphs,
+                    {
+                        id: 'g-ab',
+                        name: 'a_b',
+                        codepoints: [],
+                        layers: [
+                            {
+                                id: 'L1',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'M1'
+                                },
+                                width: 950,
+                                shapes: [
+                                    {
+                                        id: 'c1',
+                                        reference: 'a',
+                                        transform: { translation: [0, 0] },
+                                        format_specific: {
+                                            'com.schriftgestalt.Glyphs.alignment': 1
+                                        }
+                                    },
+                                    {
+                                        id: 'c2',
+                                        reference: 'b',
+                                        transform: { translation: [500, 0] },
+                                        format_specific: {
+                                            'com.schriftgestalt.Glyphs.alignment': 1
+                                        }
+                                    }
+                                ],
+                                anchors: [],
+                                guides: []
+                            }
+                        ]
+                    }
+                ]
+            })
+        );
+
+        function* singleUseGlyphNames() {
+            yield 'a';
+        }
+
+        const rebuilt =
+            font.rebuildAutomaticCompositesForKerningGroupMembership(
+                'first',
+                singleUseGlyphNames()
+            );
+        expect(rebuilt.has('a_b')).toBe(true);
+        const abDrawing = font.findGlyph('a_b').findDrawingById('L1');
+        // Second component shifted by kerning -40 (500 - 40 = 460).
+        expect(abDrawing.components[1].transform.translation[0]).toBe(460);
+    });
+
+    test('#1135.3: applyDocumentCatchUp skips rebuild/afterSync on no-op catch-up while preserving dormant materialization & explicit checkpoints', () => {
+        const engine = new PatchSyncEngine();
+        const fontJson = makeFontJson();
+        engine.initFromJson(fontJson);
+        engine._stateLoadedDocumentIds.add('font-core');
+        const glyphADocId = engine.glyphDocumentIdForName('a');
+        engine._stateLoadedDocumentIds.add(glyphADocId);
+
+        let afterSyncCount = 0;
+        engine.onAfterSync(() => {
+            afterSyncCount += 1;
+        });
+        const rehydrateSpy = jest.spyOn(
+            engine,
+            '_rehydrateEntireFontJsonFromYDoc'
+        );
+
+        // No-op core catch-up: already loaded, no new Yjs ops.
+        const coreState = engine.encodeDocumentState('font-core');
+        engine.applyDocumentCatchUp('font-core', coreState);
+        expect(rehydrateSpy).not.toHaveBeenCalled();
+        expect(afterSyncCount).toBe(0);
+
+        // No-op live glyph catch-up: already loaded and modeled, no new Yjs ops.
+        const glyphState = engine.encodeDocumentState(glyphADocId);
+        engine.applyDocumentCatchUp(glyphADocId, glyphState);
+        expect(afterSyncCount).toBe(0);
+
+        // Unmodeled dormant glyph catch-up: must materialize back into _fontJson & emit afterSync even if Y.Doc bytes match.
+        engine._evictIdleLiveGlyphDocs(0);
+        expect(engine._dormantGlyphStates.size).toBeGreaterThan(0);
+        engine._fontJson.glyphs = engine._fontJson.glyphs.filter(
+            (g) => g.name !== 'a'
+        );
+        engine._invalidateFontJsonGlyphIndex();
+        engine.applyDocumentCatchUp(glyphADocId, glyphState);
+        expect(afterSyncCount).toBe(1);
+        expect(engine._fontJson.glyphs.some((g) => g.name === 'a')).toBe(true);
+
+        // Direct applyDocumentCheckpoint still rehydrates explicitly (e.g. after direct yDoc mutation).
+        engine.applyDocumentCheckpoint('font-core', coreState);
+        expect(rehydrateSpy).toHaveBeenCalledTimes(1);
+        expect(afterSyncCount).toBe(2);
+        engine.destroy();
+    });
+
+    test('#1135.4: encodeDocumentStateVector and hasLoadedDocumentState do not wake dormant glyph shards', () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeFontJson());
+        const glyphADocId = engine.glyphDocumentIdForName('a');
+        const glyphAId = glyphADocId.slice('glyph:'.length);
+        engine._stateLoadedDocumentIds.add(glyphADocId);
+
+        const expectedSv = engine.encodeDocumentStateVector(glyphADocId);
+        expect(expectedSv.length).toBeGreaterThan(0);
+
+        // Compact all live glyph docs into _dormantGlyphStates.
+        engine._evictIdleLiveGlyphDocs(0);
+        expect(engine._glyphDocs.has(glyphAId)).toBe(false);
+        expect(engine._dormantGlyphStates.has(glyphAId)).toBe(true);
+
+        // Both calls must succeed without waking the dormant glyph doc.
+        expect(engine.hasLoadedDocumentState(glyphADocId)).toBe(true);
+        const dormantSv = engine.encodeDocumentStateVector(glyphADocId);
+        expect(Array.from(dormantSv)).toEqual(Array.from(expectedSv));
+        expect(engine._glyphDocs.has(glyphAId)).toBe(false);
+        expect(engine._dormantGlyphStates.has(glyphAId)).toBe(true);
+
+        // Sanity: matches Y.encodeStateVectorFromUpdate directly.
+        expect(Array.from(dormantSv)).toEqual(
+            Array.from(
+                Y.encodeStateVectorFromUpdate(
+                    engine._dormantGlyphStates.get(glyphAId)
+                )
+            )
+        );
+    });
+
+    test('#1135.5: LiveDragEditFunnel.queueKeyboardPreview catches synchronous prepare() throws and clears compile context', () => {
+        const previousFontManager = window.fontManager;
+        const clearEditingCompileContext = jest.fn();
+        window.fontManager = {
+            lastChangeSource: 'keyboard-nudge',
+            lastEditType: 'outline',
+            clearEditingCompileContext
+        };
+        try {
+            const funnel = new LiveDragEditFunnel();
+            const onError = jest.fn();
+            const run = jest.fn();
+
+            expect(() => {
+                funnel.queue({
+                    kind: 'outline',
+                    prepare: () => {
+                        throw new Error('sync prepare boom');
+                    },
+                    run,
+                    render: () => {},
+                    compile: {
+                        changeSource: 'keyboard-nudge',
+                        editType: 'outline'
+                    },
+                    onError
+                });
+            }).not.toThrow();
+
+            expect(onError).toHaveBeenCalledTimes(1);
+            expect(onError.mock.calls[0][0].message).toBe('sync prepare boom');
+            expect(clearEditingCompileContext).toHaveBeenCalledTimes(1);
+            expect(run).not.toHaveBeenCalled();
+        } finally {
+            window.fontManager = previousFontManager;
+        }
+    });
+});

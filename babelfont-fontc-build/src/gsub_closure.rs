@@ -165,8 +165,7 @@ impl GsubClosureGraph {
     }
 }
 
-struct GraphBuilder<'a> {
-    font: &'a Font,
+struct GraphBuilder {
     names: Vec<SmolStr>,
     name_to_id: HashMap<SmolStr, u32>,
     direct_edges: Vec<Vec<u32>>,
@@ -175,17 +174,31 @@ struct GraphBuilder<'a> {
     class_definitions: HashMap<SmolStr, Vec<SmolStr>>,
 }
 
-impl<'a> GraphBuilder<'a> {
-    fn new(font: &'a Font, universe_names: &[String]) -> Self {
+impl GraphBuilder {
+    fn new(font: &Font, universe_names: &[String]) -> Self {
         let cap = font.glyphs.len() + universe_names.len();
+        // Pre-expand font-level feature classes once so repeated `@class`
+        // references in FEA statements do not re-split `class.code` and
+        // allocate fresh `Vec<SmolStr>` on every lookup. Inline FEA
+        // `GlyphClassDefinition` statements still override these entries.
+        let mut class_definitions: HashMap<SmolStr, Vec<SmolStr>> =
+            HashMap::with_capacity(font.features.classes.len());
+        for (name, class) in &font.features.classes {
+            let members: Vec<SmolStr> = class
+                .code
+                .split_whitespace()
+                .filter(|tok| !tok.is_empty())
+                .map(SmolStr::from)
+                .collect();
+            class_definitions.insert(SmolStr::from(name.as_str()), members);
+        }
         let mut builder = Self {
-            font,
             names: Vec::with_capacity(cap),
             name_to_id: HashMap::with_capacity(cap),
             direct_edges: Vec::with_capacity(cap),
             contextual_single_rules: Vec::new(),
             trigger_rules: Vec::new(),
-            class_definitions: HashMap::new(),
+            class_definitions,
         };
         // Intern `universe_names` first so GlyphRange indices follow the full
         // canonical universe rather than arbitrary sparse hydration order.
@@ -225,14 +238,6 @@ impl<'a> GraphBuilder<'a> {
                 }
                 if let Some(members) = self.class_definitions.get(name.as_str()) {
                     return members.clone();
-                }
-                if let Some(class) = self.font.features.classes.get(key) {
-                    return class
-                        .code
-                        .split_whitespace()
-                        .filter(|tok| !tok.is_empty())
-                        .map(SmolStr::from)
-                        .collect();
                 }
                 Vec::new()
             }
@@ -421,7 +426,7 @@ impl<'a> GraphBuilder<'a> {
     }
 }
 
-impl LayoutVisitor for GraphBuilder<'_> {
+impl LayoutVisitor for GraphBuilder {
     fn depth_first(&self) -> bool {
         true
     }
@@ -507,5 +512,30 @@ mod tests {
             "GlyphRange [a - c] must expand regardless of sparse font.glyphs order (got {:?})",
             closed
         );
+    }
+
+    #[test]
+    fn m19_preexpanded_feature_classes_resolve_and_inline_override_wins() {
+        let mut font = Font::new();
+        for name in ["a", "b", "a.alt", "b.alt", "c", "c.alt"] {
+            font.glyphs.push(babelfont::Glyph::new(name));
+        }
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["classes"] = serde_json::json!({
+            "src": { "code": "a b", "automatic": false },
+            "dst": { "code": "a.alt b.alt", "automatic": false }
+        });
+        font_val["features"]["features"] = serde_json::json!([
+            ["ss01", { "code": "sub @src by @dst;\n@src = [c];\n@dst = [c.alt];\nsub @src by @dst;", "automatic": false }]
+        ]);
+        let font: Font = serde_json::from_value(font_val).unwrap();
+
+        let graph = GsubClosureGraph::build(&font).expect("graph build should succeed");
+        let seeds: HashSet<SmolStr> = [SmolStr::from("a"), SmolStr::from("c")]
+            .into_iter()
+            .collect();
+        let closed = graph.close(&seeds);
+        assert!(closed.contains(&SmolStr::from("a.alt")));
+        assert!(closed.contains(&SmolStr::from("c.alt")));
     }
 }

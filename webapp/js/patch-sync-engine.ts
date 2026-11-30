@@ -3702,6 +3702,29 @@ export class PatchSyncEngine {
         return this._wakeGlyphDoc(documentId) || null;
     }
 
+    /**
+     * Non-waking residency check matching `_docForId(documentId) !== null`,
+     * without waking dormant glyph shards from `_dormantGlyphStates`.
+     */
+    private _hasDocForId(documentId: string): boolean {
+        if (
+            documentId === FONT_CORE_DOCUMENT_ID ||
+            documentId === FONT_DEPS_DOCUMENT_ID
+        ) {
+            return true;
+        }
+        if (isLayoutDocumentId(documentId)) {
+            return (
+                this._layoutDocs.has(documentId) ||
+                this._retiredLayoutDocs.has(documentId)
+            );
+        }
+        if (documentId.startsWith('glyph:')) {
+            return this._hasHeldGlyphDoc(documentId.slice('glyph:'.length));
+        }
+        return this._hasHeldGlyphDoc(documentId);
+    }
+
     /** True when this window holds the glyph shard (either live or dormant). */
     private _hasHeldGlyphDoc(glyphId: string): boolean {
         return (
@@ -4230,6 +4253,14 @@ export class PatchSyncEngine {
     encodeDocumentStateVector(
         documentId: string = FONT_CORE_DOCUMENT_ID
     ): YjsUpdate {
+        if (documentId.startsWith('glyph:')) {
+            const dormant = this._dormantGlyphStates.get(
+                documentId.slice('glyph:'.length)
+            );
+            if (dormant) {
+                return Y.encodeStateVectorFromUpdate(dormant);
+            }
+        }
         const doc = this._docForId(documentId);
         return doc ? Y.encodeStateVector(doc) : new Uint8Array();
     }
@@ -4310,7 +4341,8 @@ export class PatchSyncEngine {
 
     private _applyDocumentCheckpoint(
         documentId: string,
-        state: YjsUpdate
+        state: YjsUpdate,
+        options?: { skipRebuildIfUnchanged?: boolean }
     ): void {
         if (!state?.length) {
             return;
@@ -4326,6 +4358,23 @@ export class PatchSyncEngine {
             return;
         }
         let repairedGlyphName: string | null = null;
+        const hadFontJsonBefore = this._fontJson !== null;
+        const wasStateLoadedBefore =
+            this._stateLoadedDocumentIds.has(documentId);
+        const isGlyphDoc = documentId.startsWith('glyph:');
+        const glyphIdBefore = isGlyphDoc
+            ? documentId.slice('glyph:'.length)
+            : null;
+        const wasLiveGlyphBefore = !!(
+            glyphIdBefore && this._glyphDocs.has(glyphIdBefore)
+        );
+        const glyphNameHintBefore = glyphIdBefore
+            ? (this._glyphNameById.get(glyphIdBefore) ?? null)
+            : null;
+        const glyphModeledBefore =
+            wasLiveGlyphBefore &&
+            hadFontJsonBefore &&
+            this._isGlyphModeledInFontJson(glyphIdBefore!, glyphNameHintBefore);
         this._pushApplyKind(ApplyKind.Remote);
         try {
             if (!this._fontJson) this._fontJson = {};
@@ -4334,26 +4383,36 @@ export class PatchSyncEngine {
             if (!doc && isLayoutDocumentId(documentId)) {
                 doc = this._ensureLayoutDoc(documentId);
             }
-            if (!doc && documentId.startsWith('glyph:')) {
+            if (!doc && isGlyphDoc) {
                 this._assertCompleteGlyphState(state, documentId);
                 doc = this._ensureGlyphDocFromShard({
                     documentId,
                     bytes: state
                 });
-                createdGlyphId = documentId.slice('glyph:'.length);
+                createdGlyphId = glyphIdBefore;
             }
             if (!doc) {
                 doc = this._requireDocForId(documentId);
             }
-            const glyphIdBefore = documentId.startsWith('glyph:')
-                ? documentId.slice('glyph:'.length)
-                : null;
             const glyphNameBefore = glyphIdBefore
                 ? (this._glyphNameById.get(glyphIdBefore) ??
                   (typeof doc.getMap('glyph').get('name') === 'string'
                       ? (doc.getMap('glyph').get('name') as string)
                       : null))
                 : null;
+            let didChange = false;
+            const observeCheckpointTransaction = (
+                transaction: Y.Transaction
+            ) => {
+                didChange ||=
+                    transaction.changed.size > 0 ||
+                    transaction.deleteSet.clients.size > 0 ||
+                    [...transaction.afterState].some(
+                        ([client, clock]) =>
+                            clock > (transaction.beforeState.get(client) ?? 0)
+                    );
+            };
+            doc.on('afterTransaction', observeCheckpointTransaction);
             try {
                 applyUpdateWithIntegrity(
                     doc,
@@ -4367,42 +4426,52 @@ export class PatchSyncEngine {
                     this._rollbackCreatedGlyphDoc(createdGlyphId, null);
                 }
                 throw error;
+            } finally {
+                doc.off('afterTransaction', observeCheckpointTransaction);
             }
             this._stateLoadedDocumentIds.add(documentId);
-            if (documentId === FONT_CORE_DOCUMENT_ID) {
-                this._rehydrateEntireFontJsonFromYDoc({
-                    preserveDormantExisting: true
-                });
-            } else if (isLayoutDocumentId(documentId)) {
-                this._syncTopLevelFontKeyFromYDoc(
-                    layoutTopLevelKey(documentId)
-                );
-            } else if (documentId.startsWith('glyph:')) {
-                const glyphId = documentId.slice('glyph:'.length);
-                const glyphMap = doc.getMap('glyph');
-                if (glyphMap.size === 0) {
-                    this._rebuildGlyphNameIndexFromDocs();
-                } else {
-                    this._syncSingleGlyphNameIndexFromDoc(glyphId, doc);
-                }
-                const glyphName = this._glyphNameById.get(glyphId);
-                if (glyphMap.size === 0) {
-                    // An emptied shard is a remote deletion arriving before
-                    // font-core's glyphOrder or the catalog tombstone: drop
-                    // any matching entry from `_fontJson.glyphs` by id/name.
-                    this._removeEmptiedGlyphFromFontJson(
-                        glyphId,
-                        glyphNameBefore
+            const canSkipNoOpRebuild =
+                options?.skipRebuildIfUnchanged === true &&
+                !didChange &&
+                wasStateLoadedBefore &&
+                hadFontJsonBefore &&
+                (!isGlyphDoc || (wasLiveGlyphBefore && glyphModeledBefore));
+            if (!canSkipNoOpRebuild) {
+                if (documentId === FONT_CORE_DOCUMENT_ID) {
+                    this._rehydrateEntireFontJsonFromYDoc({
+                        preserveDormantExisting: true
+                    });
+                } else if (isLayoutDocumentId(documentId)) {
+                    this._syncTopLevelFontKeyFromYDoc(
+                        layoutTopLevelKey(documentId)
                     );
-                } else if (
-                    glyphName &&
-                    this._glyphIdByName.get(glyphName) === glyphId
-                ) {
-                    this._patchGlyphFromYDoc(glyphName);
-                    repairedGlyphName = glyphName;
+                } else if (isGlyphDoc) {
+                    const glyphId = glyphIdBefore!;
+                    const glyphMap = doc.getMap('glyph');
+                    if (glyphMap.size === 0) {
+                        this._rebuildGlyphNameIndexFromDocs();
+                    } else {
+                        this._syncSingleGlyphNameIndexFromDoc(glyphId, doc);
+                    }
+                    const glyphName = this._glyphNameById.get(glyphId);
+                    if (glyphMap.size === 0) {
+                        // An emptied shard is a remote deletion arriving before
+                        // font-core's glyphOrder or the catalog tombstone: drop
+                        // any matching entry from `_fontJson.glyphs` by id/name.
+                        this._removeEmptiedGlyphFromFontJson(
+                            glyphId,
+                            glyphNameBefore
+                        );
+                    } else if (
+                        glyphName &&
+                        this._glyphIdByName.get(glyphName) === glyphId
+                    ) {
+                        this._patchGlyphFromYDoc(glyphName);
+                        repairedGlyphName = glyphName;
+                    }
                 }
+                this._emitAfterSync();
             }
-            this._emitAfterSync();
         } finally {
             this._popApplyKind();
         }
@@ -4558,26 +4627,23 @@ export class PatchSyncEngine {
         const wasResidentBefore = isGlyphDoc
             ? this.hasResidentGlyphDocument(documentId)
             : this._stateLoadedDocumentIds.has(documentId) &&
-              !!this._docForId(documentId);
+              this._hasDocForId(documentId);
         const glyphNameBefore = glyphIdBefore
             ? (this._glyphNameById.get(glyphIdBefore) ?? null)
             : null;
         const glyphModeledBefore =
             isGlyphDoc &&
             wasResidentBefore &&
-            Array.isArray(this._fontJson?.glyphs) &&
-            (this._fontJson.glyphs as Unsafe[]).some(
-                (g) =>
-                    g?.id === glyphIdBefore ||
-                    (glyphNameBefore && !g?.id && g?.name === glyphNameBefore)
-            );
+            this._isGlyphModeledInFontJson(glyphIdBefore!, glyphNameBefore);
         const stateBefore = wasResidentBefore
             ? this.encodeDocumentStateVector(documentId)
             : null;
         const describedBefore = this._readCatchUpDescription(documentId);
         this.beginDeferredAfterSync();
         try {
-            this.applyDocumentCheckpoint(documentId, update);
+            this._applyDocumentCheckpoint(documentId, update, {
+                skipRebuildIfUnchanged: true
+            });
         } finally {
             this.endDeferredAfterSync();
         }
@@ -5631,7 +5697,7 @@ export class PatchSyncEngine {
     hasLoadedDocumentState(documentId: string): boolean {
         return (
             this._stateLoadedDocumentIds.has(documentId) &&
-            this._docForId(documentId) !== null
+            this._hasDocForId(documentId)
         );
     }
 
@@ -11646,7 +11712,7 @@ export class PatchSyncEngine {
                 // as held and never load the rest. It waits, unbroken.
                 recordCollabTrace('wal-restore-waits', [], {
                     document: resolvedDocumentId,
-                    resident: this._docForId(resolvedDocumentId) !== null
+                    resident: this._hasDocForId(resolvedDocumentId)
                 });
                 throw new DocumentStateNotLoadedError(resolvedDocumentId);
             }
@@ -12431,11 +12497,16 @@ export class PatchSyncEngine {
             targets.push({ glyphName, layerId: drawingId });
         };
 
-        const glyphs = Array.isArray((this._fontJson as Unsafe)?.glyphs)
-            ? (((this._fontJson as Unsafe).glyphs as Unsafe[]).find(
-                  (glyph) => glyph?.name === glyphName
-              ) as Unsafe | undefined)
-            : undefined;
+        const glyphsList = Array.isArray((this._fontJson as Unsafe)?.glyphs)
+            ? ((this._fontJson as Unsafe).glyphs as Unsafe[])
+            : null;
+        const glyphIndex = glyphsList
+            ? this._findFontJsonGlyphIndexByName(glyphsList, glyphName)
+            : -1;
+        const glyphs =
+            glyphsList && glyphIndex >= 0
+                ? (glyphsList[glyphIndex] as Unsafe | undefined)
+                : undefined;
         const existingDrawings = Array.isArray(glyphs?.layers)
             ? (glyphs.layers as Unsafe[])
             : [];
@@ -12882,6 +12953,31 @@ export class PatchSyncEngine {
         this._fontJsonGlyphIndexByName = byName;
         this._fontJsonGlyphIndexById = byId;
         this._fontJsonGlyphDuplicateIds = duplicateIds;
+    }
+
+    private _isGlyphModeledInFontJson(
+        glyphId: string,
+        glyphName: string | null
+    ): boolean {
+        const glyphs = Array.isArray(this._fontJson?.glyphs)
+            ? (this._fontJson.glyphs as Unsafe[])
+            : null;
+        if (!glyphs) {
+            return false;
+        }
+        if (this._findFontJsonGlyphIndexById(glyphs, glyphId) >= 0) {
+            return true;
+        }
+        if (glyphName) {
+            const byNameIndex = this._findFontJsonGlyphIndexByName(
+                glyphs,
+                glyphName
+            );
+            if (byNameIndex >= 0 && !glyphs[byNameIndex]?.id) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private _findFontJsonGlyphIndexByName(

@@ -1038,8 +1038,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._pendingOutboundPackets = [];
         this._inFlightPackets = [];
         this._outboundFlushScheduled = false;
-        this._outboundPendingTransactionIds.clear();
-        this._clearOutboundAckTimeout();
+        this._resetLiveAckTracking();
         this._emitPendingSyncCountChange();
         this._emitTransferActivity();
         this._flushDurableWaiters();
@@ -3900,15 +3899,21 @@ export class CloudAdapter implements FileSystemAdapter {
         for (const id of pendingTransactionIds) {
             this._seqByTransactionId.delete(id);
         }
-        if (pendingTransactionIds.length) {
-            const acked = new Set(pendingTransactionIds);
-            this._inFlightPackets = this._inFlightPackets.filter(
-                (packet) =>
-                    !packet.clientTransactionId ||
-                    !acked.has(packet.clientTransactionId)
-            );
+        const isLeadingPartAck =
+            !!this._partedOutbound &&
+            this._partedOutbound.inFlightSeq === seq &&
+            this._partedOutbound.next < this._partedOutbound.parts.length - 1;
+        if (!isLeadingPartAck) {
+            if (pendingTransactionIds.length) {
+                const acked = new Set(pendingTransactionIds);
+                this._inFlightPackets = this._inFlightPackets.filter(
+                    (packet) =>
+                        !packet.clientTransactionId ||
+                        !acked.has(packet.clientTransactionId)
+                );
+            }
+            this._dropDurableTransactions(pendingTransactionIds);
         }
-        this._dropDurableTransactions(pendingTransactionIds);
         this._armOutboundAckTimeout();
         this._emitTransferActivity();
 

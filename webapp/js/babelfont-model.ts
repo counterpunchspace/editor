@@ -9691,11 +9691,18 @@ export class Drawing extends ArrayElementBase {
         pairSide: 'first' | 'second',
         glyphNames: Iterable<string>
     ): boolean {
-        const names = new Set(
-            [...glyphNames].filter(
-                (name) => typeof name === 'string' && name.length > 0
-            )
-        );
+        let names: ReadonlySet<string>;
+        if (glyphNames instanceof Set) {
+            names = glyphNames;
+        } else {
+            const normalized = new Set<string>();
+            for (const name of glyphNames) {
+                if (typeof name === 'string' && name.length > 0) {
+                    normalized.add(name);
+                }
+            }
+            names = normalized;
+        }
         if (names.size === 0) {
             return false;
         }
@@ -9704,10 +9711,18 @@ export class Drawing extends ArrayElementBase {
             leftRef,
             rightRef
         ] of this.collectUnattachedAutomaticBaseReferencePairs()) {
-            if (pairSide === 'first' && names.has(leftRef)) {
+            if (
+                pairSide === 'first' &&
+                leftRef.length > 0 &&
+                names.has(leftRef)
+            ) {
                 return true;
             }
-            if (pairSide === 'second' && names.has(rightRef)) {
+            if (
+                pairSide === 'second' &&
+                rightRef.length > 0 &&
+                names.has(rightRef)
+            ) {
                 return true;
             }
         }
@@ -14457,7 +14472,7 @@ export class Font extends ModelBase {
         // Without this the whole font is re-walked and every key re-parsed on
         // each recomputeMetricsKeys() — once per pointer tick during a drag.
         const cached = this._metricsKeyDependencyEntries;
-        if (cached === null || cached.length === 0) {
+        if (cached === null) {
             const built = this._buildMetricsKeyDependencyEntries();
             this._metricsKeyDependencyLookup = null;
             this._metricsKeyDependencyEntries = built;
@@ -14644,13 +14659,22 @@ export class Font extends ModelBase {
         pairSide: 'first' | 'second',
         glyphNames: Iterable<string>
     ): Set<string> {
+        const normalizedGlyphNames = new Set<string>();
+        for (const name of glyphNames) {
+            if (typeof name === 'string' && name.length > 0) {
+                normalizedGlyphNames.add(name);
+            }
+        }
+        if (normalizedGlyphNames.size === 0) {
+            return new Set();
+        }
         const seeds = new Set<string>();
         for (const glyph of this.glyphs) {
             for (const drawing of glyph.drawings || []) {
                 if (
                     drawing.usesAutomaticLigatureKerningGroupMembership(
                         pairSide,
-                        glyphNames
+                        normalizedGlyphNames
                     )
                 ) {
                     seeds.add(glyph.name);
@@ -14788,19 +14812,8 @@ export class Font extends ModelBase {
         const dependencyEntries = this.collectMetricsKeyDependencyEntries();
         const fullLookup =
             this._getFullMetricsKeyDependencyLookup(dependencyEntries);
-        const automaticOffsetEntriesByGlyph = new Map<
-            string,
-            MetricsKeyDependencyEntry[]
-        >();
-        for (const entry of dependencyEntries) {
-            if (entry.parsed.kind === 'automatic-offset') {
-                appendMapArrayValue(
-                    automaticOffsetEntriesByGlyph,
-                    entry.glyphName,
-                    entry
-                );
-            }
-        }
+        const automaticOffsetEntriesByGlyph =
+            fullLookup.automaticOffsetEntriesByGlyph;
 
         const hasLiveAutomaticAlignedDrawing = (glyphName: string): boolean => {
             const autoEntries = automaticOffsetEntriesByGlyph.get(glyphName);
@@ -14890,10 +14903,8 @@ export class Font extends ModelBase {
     collectMetricsKeyPrerequisiteGlyphs(
         glyphNames: Iterable<string>
     ): Set<string> {
-        const entriesByGlyph = new Map<string, MetricsKeyDependencyEntry[]>();
-        for (const entry of this.collectMetricsKeyDependencyEntries()) {
-            appendMapArrayValue(entriesByGlyph, entry.glyphName, entry);
-        }
+        const entriesByGlyph =
+            this._getFullMetricsKeyDependencyLookup().keyedEntriesByGlyph;
 
         const prerequisites = new Set<string>();
         const pending = Array.from(glyphNames).filter(

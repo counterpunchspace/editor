@@ -70,6 +70,10 @@ import {
 import { buildApplyYjsUpdateMetadataJson } from './apply-yjs-update-metadata';
 // Keep the WASM import static so development rebuilds re-emit its worker chunk.
 import { ensureCoreUpdateHasGlyphsMap } from './change-bridge-ydoc';
+import {
+    adoptUniqueTransferableBytes,
+    toTransferableArrayBuffer
+} from './transferable-bytes';
 
 type RustYjsBatchResult = {
     update?: Uint8Array;
@@ -113,6 +117,7 @@ let cachedBaseSubsetKey: string | null = null;
 let cachedClosureGlyphCount: number | null = null;
 let cachedPreviewBaseSubsetKey: string | null = null;
 let cachedPreviewClosureGlyphCount: number | null = null;
+let hasStagedPreviewDrawingOverlay = false;
 let fontCacheEpoch = 0;
 const PERF_TRACE_CONTEXT_GLOBAL_KEY = '__cpPerfTraceContext';
 const MAX_DUMP_DRAWING_TARGETS = 256;
@@ -125,6 +130,7 @@ function resetWorkerClosureSentinels(
     cachedClosureGlyphCount = null;
     cachedPreviewBaseSubsetKey = null;
     cachedPreviewClosureGlyphCount = null;
+    hasStagedPreviewDrawingOverlay = false;
     if (epochAction === 'bump') {
         fontCacheEpoch += 1;
     } else if (epochAction === 'zero') {
@@ -167,19 +173,23 @@ function stagePreviewDrawingOverlayInWorker(overlay: {
             ? overlay.layerTargets
             : []
     });
+    const layerUpdates = Array.isArray(overlay.layerUpdates)
+        ? overlay.layerUpdates
+        : [];
     const resultJson = apply_preview_layer_overlay(
-        JSON.stringify(
-            Array.isArray(overlay.layerUpdates) ? overlay.layerUpdates : []
-        ),
+        JSON.stringify(layerUpdates),
         updateMetadataJson
     );
     const parsedResult = parseRustResultJson<{
         skipped?: string;
     } | null>(resultJson, 'apply_preview_layer_overlay');
     const wasSkipped = parsedResult?.skipped != null;
-    if (!wasSkipped && overlay.invalidateLayoutClosure !== false) {
-        cachedPreviewBaseSubsetKey = null;
-        cachedPreviewClosureGlyphCount = null;
+    if (!wasSkipped) {
+        hasStagedPreviewDrawingOverlay = layerUpdates.length > 0;
+        if (overlay.invalidateLayoutClosure !== false) {
+            cachedPreviewBaseSubsetKey = null;
+            cachedPreviewClosureGlyphCount = null;
+        }
     }
     return {
         resultJson,
@@ -199,15 +209,8 @@ function handleRustYjsBatchMessage(
         requireRustBatchResult(result);
         const transferList: Transferable[] = [];
         const seenBuffers = new Set<Transferable>();
-        const adoptForTransfer = (bytes: Uint8Array): Uint8Array => {
-            let buffer = toTransferableBuffer(bytes);
-            if (seenBuffers.has(buffer)) {
-                buffer = bytes.slice().buffer;
-            }
-            seenBuffers.add(buffer);
-            transferList.push(buffer);
-            return new Uint8Array(buffer);
-        };
+        const adoptForTransfer = (bytes: Uint8Array): Uint8Array =>
+            adoptUniqueTransferableBytes(bytes, seenBuffers, transferList);
         const update = adoptForTransfer(result.update);
         const updates = Array.isArray(result.updates)
             ? result.updates.map((entry) =>
@@ -581,17 +584,6 @@ export function prepareOpenFontWasmInput(
     throw new Error(`Expected Uint8Array|string, got ${typeof contents}`);
 }
 
-function toTransferableBuffer(bytes: Uint8Array): ArrayBuffer {
-    if (
-        bytes.buffer instanceof ArrayBuffer &&
-        bytes.byteOffset === 0 &&
-        bytes.byteLength === bytes.buffer.byteLength
-    ) {
-        return bytes.buffer;
-    }
-    return bytes.slice().buffer;
-}
-
 function postCompiledResult(
     payload: {
         id: number;
@@ -612,7 +604,7 @@ function postCompiledResult(
     const prepareSpanId = timelineSpanStart(
         'font.worker.compiledResult.prepareTransferBuffer'
     );
-    const resultBuffer = toTransferableBuffer(bytes);
+    const resultBuffer = toTransferableArrayBuffer(bytes);
     timelineSpanEnd(prepareSpanId);
 
     const postMessageSpanId = timelineSpanStart(
@@ -989,10 +981,11 @@ self.onmessage = async (event) => {
                         data.overlayLayers.layerUpdates.length > 0
                     ) {
                         stagePreviewDrawingOverlayInWorker(data.overlayLayers);
-                    } else {
+                    } else if (hasStagedPreviewDrawingOverlay) {
                         // Clear only the drawing overlay lane so a kerning-only
                         // fused preview never inherits stale layer overrides
-                        // while preserving PREVIEW_KERNING_OVERLAY.
+                        // while preserving PREVIEW_KERNING_OVERLAY. Skip the
+                        // WASM round-trip when no drawing overlay is staged.
                         stagePreviewDrawingOverlayInWorker({
                             layerUpdates: [],
                             changedGlyphs: [],
@@ -1233,6 +1226,7 @@ self.onmessage = async (event) => {
                     // overlay.
                     cachedPreviewBaseSubsetKey = null;
                     cachedPreviewClosureGlyphCount = null;
+                    hasStagedPreviewDrawingOverlay = false;
                     try {
                         clear_preview_layer_overlay();
                     } catch {
@@ -1790,6 +1784,7 @@ self.onmessage = async (event) => {
                     cachedBabelfontJson = null;
                     cachedPreviewBaseSubsetKey = null;
                     cachedPreviewClosureGlyphCount = null;
+                    hasStagedPreviewDrawingOverlay = false;
                     // Rust clears the primed layout-closure cache for any
                     // successful no-glyph update because it rebuilds top-level
                     // feature caches from the Y.Doc, and may also clear it
@@ -1893,6 +1888,7 @@ self.onmessage = async (event) => {
                 clear_preview_layer_overlay();
                 cachedPreviewBaseSubsetKey = null;
                 cachedPreviewClosureGlyphCount = null;
+                hasStagedPreviewDrawingOverlay = false;
                 self.postMessage({
                     id,
                     type: 'clearPreviewDrawingOverlay',
@@ -2236,27 +2232,15 @@ self.onmessage = async (event) => {
                         : prepareOpenFontWasmInput(contents);
 
                 const envelopeJson = open_font_file_sparse(filename, payload);
-                const envelope = JSON.parse(envelopeJson) as {
-                    coreFontJson: string;
-                    glyphOrder: string[];
-                    glyphCatalog: Array<{
-                        name: string;
-                        codepoints: number[];
-                        category: string;
-                        production_name?: string;
-                        exported: boolean;
-                        component_deps: string[];
-                        metrics_deps: string[];
-                    }>;
-                };
 
+                // Transfer the raw JSON string directly across postMessage so
+                // the main thread parses it once instead of parsing in the
+                // worker and structured-cloning thousands of catalog objects.
                 self.postMessage({
                     id,
                     type: 'openFontSparse',
                     filename,
-                    coreFontJson: envelope.coreFontJson,
-                    glyphOrder: envelope.glyphOrder,
-                    glyphCatalog: envelope.glyphCatalog
+                    envelopeJson
                 });
                 timelineMark('font.worker.openFontSparse.success');
             } catch (e: unknown) {
@@ -2376,7 +2360,7 @@ self.onmessage = async (event) => {
                     glyphNamesJson,
                     locationJson
                 );
-                const buffer = toTransferableBuffer(bytes);
+                const buffer = toTransferableArrayBuffer(bytes);
                 self.postMessage(
                     {
                         id,

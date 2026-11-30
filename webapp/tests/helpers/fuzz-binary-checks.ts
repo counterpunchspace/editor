@@ -104,6 +104,10 @@ export type RawFacts = {
         seedHash?: string | null;
         error?: string;
     };
+    composites?: {
+        mismatches: string[];
+        compileReady: boolean;
+    };
 };
 
 export function locationKey(location: Location): string {
@@ -137,6 +141,12 @@ export type CollectBinaryFactsOptions = {
         text: string;
         location: Record<string, number>;
     };
+    /**
+     * When provided, also check automatic-composite placement/width mismatches
+     * for these glyph names and read `compileReady` in the same Playwright
+     * evaluate, saving a serial `readCompositesAndCompileReady` IPC round-trip.
+     */
+    checkComposites?: string[];
 };
 
 /**
@@ -151,10 +161,73 @@ export async function collectBinaryFacts(
     options?: CollectBinaryFactsOptions
 ): Promise<RawFacts> {
     return page.evaluate(
-        async ({ reuseFreshCompile, cacheKey, readOutlines }) => {
+        async ({
+            reuseFreshCompile,
+            cacheKey,
+            readOutlines,
+            checkComposites
+        }) => {
             const w = window as any;
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const font = w.currentFontModel;
+            let composites:
+                { mismatches: string[]; compileReady: boolean } | undefined;
+            if (Array.isArray(checkComposites)) {
+                const mismatches: string[] = [];
+                for (const name of checkComposites) {
+                    for (const drawing of font?.findGlyph?.(name)?.drawings ??
+                        []) {
+                        if (!drawing.isAutomaticAlignedDrawing?.()) {
+                            continue;
+                        }
+                        drawing.invalidateLayoutCache?.();
+                        const layout =
+                            drawing.getAutomaticCompositionLayout?.();
+                        if (!layout) {
+                            continue;
+                        }
+                        drawing.components.forEach(
+                            (component: any, index: number) => {
+                                const placement = layout.placements?.[index];
+                                if (!placement) {
+                                    return;
+                                }
+                                const [x, y] = component.transform
+                                    ?.translation ?? [0, 0];
+                                if (
+                                    Math.abs(x - placement.translationX) >
+                                        0.5 ||
+                                    Math.abs(y - placement.translationY) > 0.5
+                                ) {
+                                    mismatches.push(
+                                        `${name}/${drawing.id} component ${index} at (${x}, ${y}), recomposes to (${placement.translationX}, ${placement.translationY})`
+                                    );
+                                }
+                            }
+                        );
+                        const width =
+                            drawing.getAutomaticCompositionDerivedWidth?.(
+                                layout
+                            );
+                        if (
+                            typeof width === 'number' &&
+                            Math.abs(drawing.width - width) > 0.5
+                        ) {
+                            mismatches.push(
+                                `${name}/${drawing.id} width ${drawing.width}, recomposes to ${width}`
+                            );
+                        }
+                    }
+                }
+                const fm = w.fontManager;
+                const autoCompileStatus =
+                    w.autoCompileManager?.getStatus?.() || null;
+                const compileReady =
+                    !!fm?.currentFont &&
+                    (!fm.currentFont.needsRecompile ||
+                        (!!fm.editingFont && !autoCompileStatus?.isCompiling));
+                composites = { mismatches, compileReady };
+            }
             let bytes: Uint8Array | null = null;
             let binaryHash: string | undefined;
             let seedHash: string | null = null;
@@ -316,7 +389,8 @@ export async function collectBinaryFacts(
                                   error: compileError ?? 'not compiled'
                               }
                           }
-                        : {})
+                        : {}),
+                    ...(composites ? { composites } : {})
                 };
             }
             const plain = (value: unknown) =>
@@ -415,8 +489,9 @@ export async function collectBinaryFacts(
                     }
                     // Free drawings from the stored layers: glyph.drawings lists
                     // only those tied to a station, not free-floating ones.
-                    const layers: any[] =
-                        plain(glyph.toJSON?.() ?? glyph.data)?.layers ?? [];
+                    const layers: any[] = Array.isArray(glyph.data?.layers)
+                        ? glyph.data.layers
+                        : (glyph.toJSON?.()?.layers ?? []);
                     for (const layer of layers) {
                         const type = layer?.master?.type;
                         const located =
@@ -444,7 +519,7 @@ export async function collectBinaryFacts(
                             paths: shapes.some((shape) => shape?.reference)
                                 ? null
                                 : shapes.map((shape) => ({
-                                      nodes: shape.nodes ?? [],
+                                      nodes: plain(shape.nodes ?? []),
                                       closed: shape.closed
                                   })),
                             anchors: (layer.anchors ?? []).map(
@@ -529,22 +604,9 @@ export async function collectBinaryFacts(
                 languageSystems: String(
                     font.features?.prefixes?.languagesystems?.code ?? ''
                 ),
-                documents: (() => {
-                    const json = w.patchSyncEngine?.getFontJsonSnapshot?.();
-                    if (!json) return null;
-                    const kerning: Record<string, Record<string, number>> = {};
-                    for (const master of json.masters ?? []) {
-                        kerning[String(master.id)] = {
-                            ...(master.kerning ?? {}),
-                            ...(master.kerning_rtl ?? {})
-                        };
-                    }
-                    return {
-                        kerning,
-                        firstGroups: json.first_kern_groups ?? {},
-                        secondGroups: json.second_kern_groups ?? {}
-                    };
-                })(),
+                // Populated lazily by callers on kerning failure to avoid
+                // full-font Y.Doc snapshot reconstruction on every step.
+                documents: null,
                 designer: font.names?.designer?.dflt ?? null,
                 version: (plain(font.version) ?? [0, 0]) as [number, number],
                 vendor: font.custom_ot_values?.os2_vendor_id ?? null,
@@ -559,8 +621,11 @@ export async function collectBinaryFacts(
             const face = hb.createFace(blob, 0);
             const fonts: any[] = [];
             const fontCache = new Map<string, any>();
-            const fontAt = (location: Record<string, number>) => {
-                const locKey = key(location);
+            const fontAt = (
+                location: Record<string, number>,
+                precomputedKey?: string
+            ) => {
+                const locKey = precomputedKey ?? key(location);
                 const cached = fontCache.get(locKey);
                 if (cached) {
                     return cached;
@@ -621,17 +686,13 @@ export async function collectBinaryFacts(
                     }
                     outlines[locationKey] = row;
                 }
-                const shapeAt = (
-                    location: Record<string, number>,
+                const shapeWithInstance = (
+                    instance: any,
                     text: string,
                     features?: string,
-                    includeAdvance = false
+                    includeAdvance = false,
+                    outlineRow?: Array<[string, number]>
                 ) => {
-                    const locKey = key(location);
-                    const instance = fontAt(location);
-                    const outlineRow = includeAdvance
-                        ? outlines[locKey]
-                        : undefined;
                     const buffer = hb.createBuffer();
                     buffer.addText(text);
                     buffer.guessSegmentProperties();
@@ -653,7 +714,17 @@ export async function collectBinaryFacts(
                 };
 
                 const unicodes = [...face.collectUnicodes()].map(Number);
+                const unicodeSet = new Set<number>(unicodes);
                 const defaults = full({});
+                const stationContexts = stations.map((station: any) => {
+                    const locKey = key(station.location);
+                    return {
+                        station,
+                        locKey,
+                        instance: fontAt(station.location, locKey),
+                        outlineRow: outlines[locKey]
+                    };
+                });
                 const cmap: Record<string, number> = {};
                 const allCodepoints = new Set<number>(unicodes);
                 for (const glyph of glyphs) {
@@ -662,8 +733,8 @@ export async function collectBinaryFacts(
                     }
                 }
                 for (const codepoint of allCodepoints) {
-                    const shaped = shapeAt(
-                        defaults,
+                    const shaped = shapeWithInstance(
+                        reference,
                         String.fromCodePoint(codepoint)
                     );
                     cmap[String(codepoint)] = shaped.length
@@ -694,8 +765,8 @@ export async function collectBinaryFacts(
                         if (codepoint === undefined) {
                             continue;
                         }
-                        const shaped = shapeAt(
-                            defaults,
+                        const shaped = shapeWithInstance(
+                            reference,
                             String.fromCodePoint(codepoint),
                             feature.tag
                         );
@@ -706,6 +777,24 @@ export async function collectBinaryFacts(
 
                 // Variations swap a glyph inside an axis range: sample each axis
                 // between its ends, off the range edges.
+                const variationSamplePoints: Array<{
+                    value: number;
+                    locKey: string;
+                    instance: any;
+                }> = [];
+                for (const axis of axes) {
+                    const span = axis.max - axis.min;
+                    for (let step = 1; step < 16; step += 1) {
+                        const value = axis.min + (span * step) / 16;
+                        const location = { ...defaults, [axis.tag]: value };
+                        const locKey = key(location);
+                        variationSamplePoints.push({
+                            value,
+                            locKey,
+                            instance: fontAt(location, locKey)
+                        });
+                    }
+                }
                 const variationSamples: Record<
                     string,
                     Array<[string, number]>
@@ -715,6 +804,7 @@ export async function collectBinaryFacts(
                     if (codepoint === undefined) {
                         continue;
                     }
+                    const char = String.fromCodePoint(codepoint);
                     const edges = new Set<number>();
                     for (const variation of glyph.variations) {
                         for (const rule of variation.rules) {
@@ -723,23 +813,15 @@ export async function collectBinaryFacts(
                         }
                     }
                     const samples: Array<[string, number]> = [];
-                    for (const axis of axes) {
-                        const span = axis.max - axis.min;
-                        for (let step = 1; step < 16; step += 1) {
-                            const value = axis.min + (span * step) / 16;
-                            if (edges.has(value)) {
-                                continue;
-                            }
-                            const location = { ...defaults, [axis.tag]: value };
-                            const shaped = shapeAt(
-                                location,
-                                String.fromCodePoint(codepoint)
-                            );
-                            samples.push([
-                                key(location),
-                                shaped.length ? shaped[0].gid : -1
-                            ]);
+                    for (const point of variationSamplePoints) {
+                        if (edges.has(point.value)) {
+                            continue;
                         }
+                        const shaped = shapeWithInstance(point.instance, char);
+                        samples.push([
+                            point.locKey,
+                            shaped.length ? shaped[0].gid : -1
+                        ]);
                     }
                     variationSamples[glyph.name] = samples;
                 }
@@ -765,25 +847,26 @@ export async function collectBinaryFacts(
                 const marks: Record<string, [number, number, number, number]> =
                     {};
                 for (const base of bases) {
+                    const baseChar = String.fromCodePoint(base.codepoints[0]);
                     for (const mark of marksByName) {
                         const text =
-                            String.fromCodePoint(base.codepoints[0]) +
-                            String.fromCodePoint(mark.codepoints[0]);
+                            baseChar + String.fromCodePoint(mark.codepoints[0]);
                         const composed = text.normalize('NFC');
                         if (
                             [...composed].length === 1 &&
-                            unicodes.includes(composed.codePointAt(0)!)
+                            unicodeSet.has(composed.codePointAt(0)!)
                         ) {
                             continue;
                         }
-                        for (const station of stations) {
-                            const shaped = shapeAt(station.location, text);
+                        for (const ctx of stationContexts) {
+                            const shaped = shapeWithInstance(
+                                ctx.instance,
+                                text
+                            );
                             if (shaped.length !== 2) {
                                 continue;
                             }
-                            marks[
-                                `${base.name}+${mark.name}@${key(station.location)}`
-                            ] = [
+                            marks[`${base.name}+${mark.name}@${ctx.locKey}`] = [
                                 shaped[0].gid,
                                 shaped[1].gid,
                                 shaped[1].dx,
@@ -796,26 +879,30 @@ export async function collectBinaryFacts(
                 // Kerning: every pair of glyphs that have a codepoint, in
                 // logical order (an Arabic pair's first glyph is on the right),
                 // as the shaped advances minus the glyphs' own.
-                const kernGlyphs = glyphs.filter(
-                    (glyph: any) =>
-                        glyph.category !== 'Mark' && glyph.codepoints.length
-                );
+                const kernGlyphEntries = glyphs
+                    .filter(
+                        (glyph: any) =>
+                            glyph.category !== 'Mark' && glyph.codepoints.length
+                    )
+                    .map((glyph: any) => ({
+                        name: glyph.name as string,
+                        char: String.fromCodePoint(glyph.codepoints[0]),
+                        arabic: isArabic(glyph.codepoints[0])
+                    }));
                 const kerning: Record<string, [number, number]> = {};
-                for (const station of stations) {
-                    for (const left of kernGlyphs) {
-                        for (const right of kernGlyphs) {
-                            if (
-                                isArabic(left.codepoints[0]) !==
-                                isArabic(right.codepoints[0])
-                            ) {
+                for (const ctx of stationContexts) {
+                    const { locKey, instance, outlineRow } = ctx;
+                    for (const left of kernGlyphEntries) {
+                        for (const right of kernGlyphEntries) {
+                            if (left.arabic !== right.arabic) {
                                 continue;
                             }
-                            const shaped = shapeAt(
-                                station.location,
-                                String.fromCodePoint(left.codepoints[0]) +
-                                    String.fromCodePoint(right.codepoints[0]),
+                            const shaped = shapeWithInstance(
+                                instance,
+                                left.char + right.char,
                                 undefined,
-                                true
+                                true,
+                                outlineRow
                             );
                             if (shaped.length !== 2) {
                                 continue;
@@ -831,9 +918,10 @@ export async function collectBinaryFacts(
                                 ) => sum + glyph.ax - glyph.advance,
                                 0
                             );
-                            kerning[
-                                `${left.name}:${right.name}@${key(station.location)}`
-                            ] = [first ? first.gid : -1, kern];
+                            kerning[`${left.name}:${right.name}@${locKey}`] = [
+                                first ? first.gid : -1,
+                                kern
+                            ];
                         }
                     }
                 }
@@ -917,7 +1005,8 @@ export async function collectBinaryFacts(
                         names,
                         tables
                     },
-                    ...(compiledOutlines ? { compiledOutlines } : {})
+                    ...(compiledOutlines ? { compiledOutlines } : {}),
+                    ...(composites ? { composites } : {})
                 };
             } catch (error) {
                 return {
@@ -939,7 +1028,8 @@ export async function collectBinaryFacts(
                                           : String(error)
                               }
                           }
-                        : {})
+                        : {}),
+                    ...(composites ? { composites } : {})
                 };
             } finally {
                 for (const instance of fonts) {
@@ -952,7 +1042,8 @@ export async function collectBinaryFacts(
         {
             reuseFreshCompile: options?.reuseFreshCompile === true,
             cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY,
-            readOutlines: options?.readOutlines ?? null
+            readOutlines: options?.readOutlines ?? null,
+            checkComposites: options?.checkComposites ?? null
         }
     ) as Promise<RawFacts>;
 }

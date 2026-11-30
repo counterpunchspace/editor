@@ -27,6 +27,10 @@ import {
 } from './perf-timeline';
 import * as Y from 'yjs';
 import { ensureCoreUpdateHasGlyphsMap } from './change-bridge-ydoc';
+import {
+    adoptUniqueTransferableBytes,
+    toTransferableArrayBuffer
+} from './transferable-bytes';
 
 const console = new Logger('FontCompilation');
 
@@ -40,31 +44,6 @@ export function adoptTransferredUint8Array(bytes: Uint8Array): Uint8Array {
         return bytes;
     }
     return bytes.slice();
-}
-
-function takeTransferableArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-    if (
-        bytes.buffer instanceof ArrayBuffer &&
-        bytes.byteOffset === 0 &&
-        bytes.byteLength === bytes.buffer.byteLength
-    ) {
-        return bytes.buffer;
-    }
-    return bytes.slice().buffer;
-}
-
-function adoptUniqueTransferableBytes(
-    bytes: Uint8Array,
-    seenBuffers: Set<Transferable>,
-    transferList: Transferable[]
-): Uint8Array {
-    let buffer = takeTransferableArrayBuffer(bytes);
-    if (seenBuffers.has(buffer)) {
-        buffer = bytes.slice().buffer;
-    }
-    seenBuffers.add(buffer);
-    transferList.push(buffer);
-    return new Uint8Array(buffer);
 }
 
 interface CompilationOptions {
@@ -1664,7 +1643,7 @@ export class FontCompilation {
         if (!(bytes instanceof Uint8Array) || bytes.byteLength <= 2) {
             return;
         }
-        const buffer = takeTransferableArrayBuffer(bytes);
+        const buffer = toTransferableArrayBuffer(bytes);
         message[field] = new Uint8Array(buffer);
         transferList.push(buffer);
     }
@@ -2763,16 +2742,22 @@ async function requestOpenFontSparse({
         'openFontSparse',
         'Sparse font open',
         { filename, contents, packageEntries, projectEntries, timeoutMs },
-        (data) => ({
-            filename: String(data.filename || filename),
-            coreFontJson: String(data.coreFontJson || '{}'),
-            glyphOrder: Array.isArray(data.glyphOrder)
-                ? (data.glyphOrder as string[])
-                : [],
-            glyphCatalog: Array.isArray(data.glyphCatalog)
-                ? (data.glyphCatalog as SparseGlyphCatalogEntry[])
-                : []
-        })
+        (data) => {
+            const envelope =
+                typeof data.envelopeJson === 'string'
+                    ? (JSON.parse(data.envelopeJson) as Record<string, unknown>)
+                    : data;
+            return {
+                filename: String(data.filename || filename),
+                coreFontJson: String(envelope.coreFontJson || '{}'),
+                glyphOrder: Array.isArray(envelope.glyphOrder)
+                    ? (envelope.glyphOrder as string[])
+                    : [],
+                glyphCatalog: Array.isArray(envelope.glyphCatalog)
+                    ? (envelope.glyphCatalog as SparseGlyphCatalogEntry[])
+                    : []
+            };
+        }
     );
 }
 

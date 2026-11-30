@@ -596,23 +596,40 @@ export function stripOwnedFontData<T>(fontJson: T): T {
     if (!record) {
         return fontJson;
     }
-    const cloned = JSON.parse(JSON.stringify(record)) as Record<
-        string,
-        unknown
-    >;
+    const cloned: Record<string, unknown> = { ...record };
     delete cloned[CORE_GLYPH_CATALOG_KEY];
     delete cloned[CORE_CODEPOINT_INDEX_KEY];
-    const formatSpecific = asRecord(cloned.format_specific);
+    const formatSpecific = asRecord(record.format_specific);
     if (formatSpecific && CLOUD_PLUGIN_OWNED_KEY in formatSpecific) {
-        delete formatSpecific[CLOUD_PLUGIN_OWNED_KEY];
-        if (Object.keys(formatSpecific).length === 0) {
+        const nextFormatSpecific: Record<string, unknown> = {
+            ...formatSpecific
+        };
+        delete nextFormatSpecific[CLOUD_PLUGIN_OWNED_KEY];
+        if (Object.keys(nextFormatSpecific).length === 0) {
             delete cloned.format_specific;
         } else {
-            cloned.format_specific = formatSpecific;
+            cloned.format_specific = nextFormatSpecific;
         }
     }
-    for (const glyph of listGlyphRecords(cloned)) {
-        delete glyph.id;
+    const stripGlyphId = (glyph: unknown): unknown => {
+        const glyphRecord = asRecord(glyph);
+        if (!glyphRecord || !('id' in glyphRecord)) {
+            return glyph;
+        }
+        const nextGlyph: Record<string, unknown> = { ...glyphRecord };
+        delete nextGlyph.id;
+        return nextGlyph;
+    };
+    if (Array.isArray(record.glyphs)) {
+        cloned.glyphs = record.glyphs.map(stripGlyphId);
+    } else if (record.glyphs && typeof record.glyphs === 'object') {
+        const nextGlyphs: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(
+            record.glyphs as Record<string, unknown>
+        )) {
+            nextGlyphs[key] = stripGlyphId(value);
+        }
+        cloned.glyphs = nextGlyphs;
     }
     return cloned as T;
 }

@@ -429,13 +429,19 @@ export const cloudAdapterShardIoMethods = {
             allRows: []
         };
         const { countedShards, encodedFramesById, allRows } = state;
-        const idempotencyKey =
+        const makeIdempotencyKey = () =>
             globalThis.crypto?.randomUUID?.() ||
             `seed-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        let idempotencyKey = makeIdempotencyKey();
+        let idempotencyRemainingCount = state.remaining.length;
         let lastError: unknown = null;
         const attempts = Math.max(1, maxAttempts);
         for (let attempt = 0; attempt < attempts; attempt += 1) {
             throwIfAborted(options?.signal);
+            if (state.remaining.length !== idempotencyRemainingCount) {
+                idempotencyKey = makeIdempotencyKey();
+                idempotencyRemainingCount = state.remaining.length;
+            }
             try {
                 this._noteTransferActivity('sending');
                 const remainingFrames: Uint8Array[] = [];
@@ -1174,8 +1180,10 @@ export const cloudAdapterShardIoMethods = {
                 4,
                 accumulated
             );
-            for (const [documentId, bytes] of rest) {
-                result.set(documentId, bytes);
+            if (!accumulated) {
+                for (const [documentId, bytes] of rest) {
+                    result.set(documentId, bytes);
+                }
             }
         }
         return accumulated ?? result;

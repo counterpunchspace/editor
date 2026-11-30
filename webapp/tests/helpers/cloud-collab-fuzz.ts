@@ -2604,12 +2604,17 @@ export function fuzzEditOpenGlyph(edit: FuzzEdit): string {
  */
 export async function readCompiledOutlines(
     page: Page,
-    options?: { skipFreshCompile?: boolean; skipSeedHash?: boolean }
+    options?: {
+        skipFreshCompile?: boolean;
+        skipSeedHash?: boolean;
+        checkComposites?: boolean;
+    }
 ): Promise<{
     editing: Array<{ path: string; advance: number }> | null;
     fresh: Array<{ path: string; advance: number }> | null;
     freshHash?: string | null;
     seedHash?: string | null;
+    composites?: { mismatches: string[]; compileReady: boolean };
     error?: string;
 }> {
     return page.evaluate(
@@ -2618,17 +2623,78 @@ export async function readCompiledOutlines(
             location,
             cacheKey,
             skipFreshCompile,
-            skipSeedHash
+            skipSeedHash,
+            compositeNames
         }) => {
             const w = window as any;
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const editingBytes: Uint8Array | null = w.fontManager?.editingFont;
+            let composites:
+                { mismatches: string[]; compileReady: boolean } | undefined;
+            if (Array.isArray(compositeNames)) {
+                const font = w.currentFontModel;
+                const mismatches: string[] = [];
+                for (const name of compositeNames) {
+                    for (const drawing of font?.findGlyph?.(name)?.drawings ??
+                        []) {
+                        if (!drawing.isAutomaticAlignedDrawing?.()) {
+                            continue;
+                        }
+                        drawing.invalidateLayoutCache?.();
+                        const layout =
+                            drawing.getAutomaticCompositionLayout?.();
+                        if (!layout) {
+                            continue;
+                        }
+                        drawing.components.forEach(
+                            (component: any, index: number) => {
+                                const placement = layout.placements?.[index];
+                                if (!placement) {
+                                    return;
+                                }
+                                const [x, y] = component.transform
+                                    ?.translation ?? [0, 0];
+                                if (
+                                    Math.abs(x - placement.translationX) >
+                                        0.5 ||
+                                    Math.abs(y - placement.translationY) > 0.5
+                                ) {
+                                    mismatches.push(
+                                        `${name}/${drawing.id} component ${index} at (${x}, ${y}), recomposes to (${placement.translationX}, ${placement.translationY})`
+                                    );
+                                }
+                            }
+                        );
+                        const width =
+                            drawing.getAutomaticCompositionDerivedWidth?.(
+                                layout
+                            );
+                        if (
+                            typeof width === 'number' &&
+                            Math.abs(drawing.width - width) > 0.5
+                        ) {
+                            mismatches.push(
+                                `${name}/${drawing.id} width ${drawing.width}, recomposes to ${width}`
+                            );
+                        }
+                    }
+                }
+                const fm = w.fontManager;
+                const autoCompileStatus =
+                    w.autoCompileManager?.getStatus?.() || null;
+                const compileReady =
+                    !!fm?.currentFont &&
+                    (!fm.currentFont.needsRecompile ||
+                        (!!fm.editingFont && !autoCompileStatus?.isCompiling));
+                composites = { mismatches, compileReady };
+            }
             if (!hb || !editingBytes) {
                 return {
                     editing: null,
                     fresh: null,
                     freshHash: null,
                     seedHash: null,
+                    ...(composites ? { composites } : {}),
                     error: 'not compiled'
                 };
             }
@@ -2726,7 +2792,8 @@ export async function readCompiledOutlines(
                         editing: shape(new Uint8Array(editingBytes)),
                         fresh: null,
                         freshHash: null,
-                        seedHash: null
+                        seedHash: null,
+                        ...(composites ? { composites } : {})
                     };
                 }
                 const documents = w.fontManager.buildWorkerSeedDocumentSet();
@@ -2736,7 +2803,8 @@ export async function readCompiledOutlines(
                         editing: shape(new Uint8Array(editingBytes)),
                         fresh: null,
                         freshHash: null,
-                        seedHash
+                        seedHash,
+                        ...(composites ? { composites } : {})
                     };
                 }
                 await w.fullFontCompilation.seedWorkerDocumentSet(documents);
@@ -2752,7 +2820,8 @@ export async function readCompiledOutlines(
                     editing: shape(new Uint8Array(editingBytes)),
                     fresh: shape(freshBytes),
                     freshHash,
-                    seedHash
+                    seedHash,
+                    ...(composites ? { composites } : {})
                 };
             } catch (error) {
                 w[cacheKey] = null;
@@ -2761,6 +2830,7 @@ export async function readCompiledOutlines(
                     fresh: null,
                     freshHash: null,
                     seedHash: null,
+                    ...(composites ? { composites } : {}),
                     error:
                         error instanceof Error ? error.message : String(error)
                 };
@@ -2771,7 +2841,11 @@ export async function readCompiledOutlines(
             location: FUZZ_COMPARE_LOCATION,
             cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY,
             skipFreshCompile: options?.skipFreshCompile === true,
-            skipSeedHash: options?.skipSeedHash === true
+            skipSeedHash: options?.skipSeedHash === true,
+            compositeNames:
+                options?.checkComposites === true
+                    ? FUZZ_COMPOSITES.concat(['adieresis.ss01'])
+                    : null
         }
     );
 }

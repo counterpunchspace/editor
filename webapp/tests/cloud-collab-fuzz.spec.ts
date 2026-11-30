@@ -113,7 +113,6 @@ import {
     parseMetricsKey,
     readChangeLogTail,
     readCompiledOutlines,
-    readCompositesAndCompileReady,
     readWorkerSeedHash,
     loadCatalogGlyphs,
     readFuzzConvergeState,
@@ -1082,7 +1081,46 @@ test.describe('cloud collaboration fuzz', () => {
                             `${window.name}: reading its compiled font`
                         ));
                     binaryDefaults ??= defaultBinaryNames(raw);
-                    const binary = compareBinaryWithModel(raw, binaryDefaults);
+                    let binary = compareBinaryWithModel(raw, binaryDefaults);
+                    if (
+                        !raw.model.documents &&
+                        binary.problems.some((problem) =>
+                            problem.startsWith('kern ')
+                        )
+                    ) {
+                        const documents = await window.page
+                            .evaluate(() => {
+                                const json = (
+                                    window as any
+                                ).patchSyncEngine?.getFontJsonSnapshot?.();
+                                if (!json) return null;
+                                const kerning: Record<
+                                    string,
+                                    Record<string, number>
+                                > = {};
+                                for (const master of json.masters ?? []) {
+                                    kerning[String(master.id)] = {
+                                        ...(master.kerning ?? {}),
+                                        ...(master.kerning_rtl ?? {})
+                                    };
+                                }
+                                return {
+                                    kerning,
+                                    firstGroups: json.first_kern_groups ?? {},
+                                    secondGroups: json.second_kern_groups ?? {}
+                                };
+                            })
+                            .catch(() => null);
+                        if (documents) {
+                            binary = compareBinaryWithModel(
+                                {
+                                    ...raw,
+                                    model: { ...raw.model, documents }
+                                },
+                                binaryDefaults
+                            );
+                        }
+                    }
                     if (binary.problems.length) {
                         // The font as this window's documents hold it, to
                         // compile again outside the browser.
@@ -1115,59 +1153,20 @@ test.describe('cloud collaboration fuzz', () => {
                         binaryDigest = binary.digest;
                     }
                 };
+                const compositeCheckNames = FUZZ_COMPOSITES.concat([
+                    'adieresis.ss01'
+                ]);
                 const results = await Promise.all(
                     windows.map(async (window, index) => {
+                        // Fuse automatic-composite and compileReady checks into
+                        // the outlines/binary IPC (saving 1 serial Playwright
+                        // round-trip on all 5 windows per step), running tiles
+                        // concurrently. If `!compileReady`, await
+                        // `waitForEditingCompile` and re-read BOTH composites
+                        // and compiledOutlines so neither is asserted against a
+                        // pre-compile state.
                         let compMs = 0;
                         let waitCMs = 0;
-                        const tComp = performance.now();
-                        const {
-                            mismatches: compositeMismatches,
-                            compileReady
-                        } = await withinTime(
-                            readCompositesAndCompileReady(window.page),
-                            60000,
-                            `${window.name}: checking composites`
-                        );
-                        compMs = performance.now() - tComp;
-                        if (!compileReady) {
-                            const tWaitC = performance.now();
-                            await withinTime(
-                                waitForEditingCompile(window.page, {
-                                    settleMs: 0
-                                }),
-                                180000,
-                                `${window.name}: its editing compile`
-                            );
-                            waitCMs = performance.now() - tWaitC;
-                        }
-                        if (compositeMismatches.length) {
-                            // Stale in the model only, or in this window's
-                            // documents too (a missed update)?
-                            const drawings = [
-                                ...new Set(
-                                    compositeMismatches.map(
-                                        (line) => line.split(' ')[0]
-                                    )
-                                )
-                            ].map((key) => key.split('/') as [string, string]);
-                            record(
-                                `${label}: ${window.name} composites:\n  ${(
-                                    await readModelVsDocuments(
-                                        window.page,
-                                        drawings
-                                    )
-                                ).join('\n  ')}`
-                            );
-                        }
-                        expect(
-                            compositeMismatches,
-                            `${label}: automatic composites in ${window.name}`
-                        ).toEqual([]);
-                        // Run overview tile verification concurrently with
-                        // compiled-outline + M's binary facts checks: tiles
-                        // read `window.fontCompilation` and `glyphOverviewInstance`,
-                        // completely independent of `fullFontCompilation` and
-                        // seed-hash computation.
                         let outMs = 0;
                         let outlinePolls = 0;
                         let binMs = 0;
@@ -1183,16 +1182,20 @@ test.describe('cloud collaboration fuzz', () => {
                                 | Awaited<ReturnType<typeof collectBinaryFacts>>
                                 | undefined;
                             let recompiledDuringPoll = false;
+                            let compositeMismatches: string[];
+                            let compileReady: boolean;
                             if (isReference) {
                                 // Fuse M's fresh compile, seedHash, outline
-                                // shaping, and binary fact collection into one
+                                // shaping, binary fact collection, and
+                                // composite/compileReady check into one
                                 // Playwright IPC round-trip.
                                 rawBinary = await withinTime(
                                     collectBinaryFacts(window.page, {
                                         readOutlines: {
                                             text: FUZZ_TEXT,
                                             location: FUZZ_COMPARE_LOCATION
-                                        }
+                                        },
+                                        checkComposites: compositeCheckNames
                                     }),
                                     180000,
                                     `${window.name}: compiling its font fresh & collecting binary facts`
@@ -1204,15 +1207,105 @@ test.describe('cloud collaboration fuzz', () => {
                                     seedHash: null,
                                     error: rawBinary.error ?? 'not compiled'
                                 };
+                                compositeMismatches =
+                                    rawBinary.composites?.mismatches ?? [];
+                                compileReady =
+                                    rawBinary.composites?.compileReady ?? false;
                             } else {
                                 compiled = await withinTime(
                                     readCompiledOutlines(window.page, {
-                                        skipFreshCompile: true
+                                        skipFreshCompile: true,
+                                        checkComposites: true
                                     }),
                                     180000,
                                     `${window.name}: reading its editing font & seed hash`
                                 );
+                                compositeMismatches =
+                                    compiled.composites?.mismatches ?? [];
+                                compileReady =
+                                    compiled.composites?.compileReady ?? false;
                             }
+                            if (!compileReady) {
+                                const tWaitC = performance.now();
+                                await withinTime(
+                                    waitForEditingCompile(window.page, {
+                                        settleMs: 0
+                                    }),
+                                    180000,
+                                    `${window.name}: its editing compile`
+                                );
+                                waitCMs = performance.now() - tWaitC;
+                                // Re-read both composites and compiledOutlines
+                                // after editing compile settles so neither is
+                                // asserted against a pre-compile state.
+                                if (isReference) {
+                                    const refreshed = await withinTime(
+                                        readCompiledOutlines(window.page, {
+                                            skipFreshCompile: true,
+                                            checkComposites: true
+                                        }),
+                                        180000,
+                                        `${window.name}: re-reading composites & editing font after compile`
+                                    );
+                                    compositeMismatches =
+                                        refreshed.composites?.mismatches ?? [];
+                                    if (
+                                        !compiled.error &&
+                                        compiled.fresh &&
+                                        compiled.seedHash &&
+                                        refreshed.seedHash === compiled.seedHash
+                                    ) {
+                                        compiled = {
+                                            ...compiled,
+                                            editing: refreshed.editing,
+                                            error: refreshed.error
+                                        };
+                                    } else {
+                                        recompiledDuringPoll = true;
+                                        compiled = await withinTime(
+                                            readCompiledOutlines(window.page),
+                                            180000,
+                                            `${window.name}: compiling its font fresh`
+                                        );
+                                    }
+                                } else {
+                                    compiled = await withinTime(
+                                        readCompiledOutlines(window.page, {
+                                            skipFreshCompile: true,
+                                            checkComposites: true
+                                        }),
+                                        180000,
+                                        `${window.name}: re-reading composites & editing font after compile`
+                                    );
+                                    compositeMismatches =
+                                        compiled.composites?.mismatches ?? [];
+                                }
+                            }
+                            if (compositeMismatches.length) {
+                                // Stale in the model only, or in this window's
+                                // documents too (a missed update)?
+                                const drawings = [
+                                    ...new Set(
+                                        compositeMismatches.map(
+                                            (line) => line.split(' ')[0]
+                                        )
+                                    )
+                                ].map(
+                                    (key) => key.split('/') as [string, string]
+                                );
+                                record(
+                                    `${label}: ${window.name} composites:\n  ${(
+                                        await readModelVsDocuments(
+                                            window.page,
+                                            drawings
+                                        )
+                                    ).join('\n  ')}`
+                                );
+                            }
+                            expect(
+                                compositeMismatches,
+                                `${label}: automatic composites in ${window.name}`
+                            ).toEqual([]);
                             const outlinesMatch = (result: typeof compiled) =>
                                 !result.error &&
                                 JSON.stringify(result.editing) ===

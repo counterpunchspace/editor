@@ -67,7 +67,8 @@ import {
     isTransientRoomHttpAnswer,
     OUTBOUND_ACK_TIMEOUT_MS,
     rememberLoadedDocumentLogCursor,
-    roomTokenExpiresAt
+    roomTokenExpiresAt,
+    type CloudAssetRole
 } from './cloud-adapter-support';
 export { roomTokenExpiresAt };
 import {
@@ -418,6 +419,8 @@ export class CloudLiveSession {
      */
     private _caughtUpForWalReplay: Set<string> | null = null;
     private _token: string;
+    private _tokenRoleSource: string | null = null;
+    private _tokenRole: CloudAssetRole | null = null;
     private _roomUrl: string;
     private _keepRequestedGlyphSockets: boolean;
     private _lifetimeAbort = new AbortController();
@@ -653,12 +656,17 @@ export class CloudLiveSession {
         return this._isReadOnly();
     }
 
+    private _currentTokenRole(): CloudAssetRole | null {
+        if (this._tokenRoleSource !== this._token) {
+            this._tokenRoleSource = this._token;
+            this._tokenRole = extractRoleFromRoomToken(this._token);
+        }
+        return this._tokenRole;
+    }
+
     /** True while this window may not send edits. */
     private _isReadOnly(): boolean {
-        return (
-            this._writeAccessLost ||
-            extractRoleFromRoomToken(this._token) === 'viewer'
-        );
+        return this._writeAccessLost || this._currentTokenRole() === 'viewer';
     }
 
     /**
@@ -1486,6 +1494,13 @@ export class CloudLiveSession {
                     this._wal.releaseStaged(walKey);
                 }
                 this._emitPendingSyncCount();
+                if (tooLarge) {
+                    this._options.bridge.markDocumentBroken?.(
+                        resolvedDocumentId,
+                        tooLarge
+                    );
+                    throw tooLarge;
+                }
                 this._notifyOutgoingRowWritten(resolvedDocumentId, options);
                 throw error;
             }
@@ -2129,15 +2144,19 @@ export class CloudLiveSession {
      * Different glyphs publish side by side.
      */
     private _pumpHttpPublishQueue(): void {
+        if (
+            this._disconnected ||
+            this._isReadOnly() ||
+            this._signedOut ||
+            this._accessRevoked
+        ) {
+            return;
+        }
         for (const [documentId, outbox] of this._httpOutboxes) {
             if (this._httpPublishActive >= CLOUD_GLYPH_PUBLISH_CONCURRENCY) {
                 break;
             }
             if (
-                this._disconnected ||
-                this._isReadOnly() ||
-                this._signedOut ||
-                this._accessRevoked ||
                 outbox.sending ||
                 outbox.halted ||
                 outbox.retryTimer ||
@@ -2285,7 +2304,7 @@ export class CloudLiveSession {
             if (
                 status === 403 &&
                 outbox.refreshed &&
-                extractRoleFromRoomToken(this._token) === 'viewer'
+                this._currentTokenRole() === 'viewer'
             ) {
                 // A fresh token says viewer: the room will refuse this edit
                 // every time. It stays in the write-ahead log.
