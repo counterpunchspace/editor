@@ -1041,6 +1041,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._outboundPendingTransactionIds.clear();
         this._clearOutboundAckTimeout();
         this._emitPendingSyncCountChange();
+        this._emitTransferActivity();
         this._flushDurableWaiters();
         return this._wal.transactionIdsFor(this._documentId).size;
     }
@@ -1641,6 +1642,7 @@ export class CloudAdapter implements FileSystemAdapter {
         // The reconnect resends every unacknowledged row in order.
         this._clearTransientHold();
         this._requeueUnackedOutboxPackets();
+        this._emitTransferActivity();
     }
 
     /**
@@ -1792,17 +1794,13 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         const now = Date.now();
         const until = Math.max(this._sendingUntil, this._receivingUntil);
-        const next = this._computeTransferActivity(now);
-        if (next === 'idle' && until <= now) {
+        if (until <= now) {
             return;
         }
-        this._transferIdleTimer = setTimeout(
-            () => {
-                this._transferIdleTimer = null;
-                this._emitTransferActivity();
-            },
-            Math.max(0, until - now)
-        );
+        this._transferIdleTimer = setTimeout(() => {
+            this._transferIdleTimer = null;
+            this._emitTransferActivity();
+        }, until - now);
     }
 
     private _dropDurableTransactions(clientTransactionIds: string[]): void {

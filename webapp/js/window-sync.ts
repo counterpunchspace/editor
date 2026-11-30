@@ -415,6 +415,7 @@ function yieldToEventLoop(): Promise<void> {
         const channel = new MessageChannel();
         channel.port1.onmessage = () => {
             channel.port1.close();
+            channel.port2.close?.();
             resolve();
         };
         channel.port2.postMessage(null);
@@ -1329,7 +1330,7 @@ export class WindowSync {
             const bytes = toUint8Array(document.state);
             this._inboundSeedDocuments.push({
                 documentId: document.documentId,
-                bytes: bytes.slice()
+                bytes
             });
             if (document.documentId.startsWith('glyph:')) {
                 this._inboundGlyphCount += 1;
@@ -1631,30 +1632,37 @@ export class WindowSync {
                             typeof snapshot.glyphs === 'object') ||
                         catalog
                     );
+                    let existingNames: Set<string> | null = null;
                     const glyphExistsInFont = (name: string): boolean => {
                         if (!hasFontInventory) {
                             return true;
                         }
-                        if (
-                            Array.isArray(snapshot?.glyphOrder) &&
-                            snapshot.glyphOrder.includes(name)
-                        ) {
-                            return true;
-                        }
-                        if (glyphs.some((g) => g.name === name)) {
-                            return true;
-                        }
-                        if (catalog) {
-                            for (const entry of Object.values(catalog)) {
+                        if (!existingNames) {
+                            existingNames = new Set<string>();
+                            if (Array.isArray(snapshot?.glyphOrder)) {
+                                for (const entry of snapshot.glyphOrder) {
+                                    if (typeof entry === 'string' && entry) {
+                                        existingNames.add(entry);
+                                    }
+                                }
+                            }
+                            for (const glyph of glyphs) {
                                 if (
-                                    entry.name === name &&
-                                    entry.deleted !== true
+                                    typeof glyph.name === 'string' &&
+                                    glyph.name
                                 ) {
-                                    return true;
+                                    existingNames.add(glyph.name);
+                                }
+                            }
+                            if (catalog) {
+                                for (const entry of Object.values(catalog)) {
+                                    if (entry.name && entry.deleted !== true) {
+                                        existingNames.add(entry.name);
+                                    }
                                 }
                             }
                         }
-                        return false;
+                        return existingNames.has(name);
                     };
                     const unresolved = requested.filter((name) => {
                         if (names.includes(name)) {
@@ -1695,13 +1703,20 @@ export class WindowSync {
                 // least one requested glyph; relaying font-core for deleted or
                 // absent glyphs triggers redundant full model rebuilds on
                 // linked windows.
-                if (
-                    requested.length &&
-                    (names.length > 0 ||
-                        toRelay.some((name) =>
-                            Boolean(this._glyphIdForName(name))
-                        ))
-                ) {
+                let hasResolvedGlyph = names.length > 0;
+                if (requested.length && !hasResolvedGlyph) {
+                    let fallbackIdByName: Map<string, string> | null = null;
+                    hasResolvedGlyph = toRelay.some((name) => {
+                        const bridgeDocId =
+                            this._bridge.glyphDocumentIdForName?.(name);
+                        if (bridgeDocId?.startsWith('glyph:')) {
+                            return true;
+                        }
+                        fallbackIdByName ??= this._buildGlyphIdByNameMap();
+                        return fallbackIdByName.has(name);
+                    });
+                }
+                if (requested.length && hasResolvedGlyph) {
                     this._relayFontCoreCatalog();
                 }
                 this._relayResidentGlyphs(toRelay);
@@ -2072,21 +2087,24 @@ export class WindowSync {
             return;
         }
 
-        const startTime = performance.now?.() ?? Date.now();
+        const logTiming = WindowSync._timingLoggingEnabled;
+        const startTime = logTiming ? (performance.now?.() ?? Date.now()) : 0;
         this._sendYjsUpdate(packets);
-        this._logTiming('outbound-yjs-update', {
-            updateCount: packets.length,
-            collaborationMessageCount: packets.filter(
-                (packet) => !!packet.collaborationMessage
-            ).length,
-            updateBytes: packets.reduce(
-                (total, packet) =>
-                    total + toUint8Array(packet.update).byteLength,
-                0
-            ),
-            peerCount: this._peers.size,
-            durationMs: this._elapsed(startTime)
-        });
+        if (logTiming) {
+            this._logTiming('outbound-yjs-update', {
+                updateCount: packets.length,
+                collaborationMessageCount: packets.filter(
+                    (packet) => !!packet.collaborationMessage
+                ).length,
+                updateBytes: packets.reduce(
+                    (total, packet) =>
+                        total + toUint8Array(packet.update).byteLength,
+                    0
+                ),
+                peerCount: this._peers.size,
+                durationMs: this._elapsed(startTime)
+            });
+        }
     }
 
     private _sendYjsUpdate(packets: YjsUpdatePacket[]): void {

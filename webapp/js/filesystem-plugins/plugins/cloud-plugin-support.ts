@@ -92,11 +92,7 @@ export function deletedGlyphIdsFromCommittedEntries(
     fontJson: Record<string, unknown>,
     documentId?: string
 ): string[] {
-    const owned = catalogFromCoreJson(fontJson);
-    const ids = new Set<string>();
-    const contextGlyphId = documentId
-        ? glyphIdFromDocumentId(documentId)
-        : null;
+    const removedNames: string[] = [];
     for (const entry of entries) {
         if (entry.op !== 'remove') {
             continue;
@@ -105,20 +101,46 @@ export function deletedGlyphIdsFromCommittedEntries(
         if (path[0] !== 'glyphs' || path.length !== 2 || !path[1]) {
             continue;
         }
-        const name = String(path[1]);
-        const fromCatalog = Object.values(owned?.glyphCatalog || {}).find(
-            (item) => item.name === name && item.deleted !== true
-        )?.glyphId;
-        const fromBody = listGlyphRecords(fontJson).find(
-            (glyph) => String(glyph.name || '') === name
-        );
-        const glyphId =
-            fromCatalog ||
-            (fromBody ? String(fromBody.id || '') : '') ||
-            contextGlyphId ||
-            name;
-        if (glyphId) {
-            ids.add(glyphId);
+        removedNames.push(String(path[1]));
+    }
+    if (!removedNames.length) {
+        return [];
+    }
+    const owned = catalogFromCoreJson(fontJson);
+    const catalogIdByName = new Map<string, string>();
+    for (const item of Object.values(owned?.glyphCatalog || {})) {
+        if (
+            item.name &&
+            item.deleted !== true &&
+            item.glyphId &&
+            !catalogIdByName.has(item.name)
+        ) {
+            catalogIdByName.set(item.name, item.glyphId);
+        }
+    }
+    let bodyIdByName: Map<string, string> | null = null;
+    const ids = new Set<string>();
+    const contextGlyphId = documentId
+        ? glyphIdFromDocumentId(documentId)
+        : null;
+    for (const name of removedNames) {
+        let glyphId = catalogIdByName.get(name) || '';
+        if (!glyphId) {
+            if (!bodyIdByName) {
+                bodyIdByName = new Map<string, string>();
+                for (const glyph of listGlyphRecords(fontJson)) {
+                    const glyphName = String(glyph.name || '');
+                    const id = String(glyph.id || '');
+                    if (glyphName && id && !bodyIdByName.has(glyphName)) {
+                        bodyIdByName.set(glyphName, id);
+                    }
+                }
+            }
+            glyphId = bodyIdByName.get(name) || '';
+        }
+        const resolved = glyphId || contextGlyphId || name;
+        if (resolved) {
+            ids.add(resolved);
         }
     }
     return [...ids];
@@ -744,11 +766,10 @@ export async function captureCloudSaveSeedState(
     }
     validateCloudExportForFontOpen(snapshot, 'save');
     const fontJson = cloneCloudFontJson(snapshot);
-    const shards = cloneEncodedShards(
-        bridge.encodeDocumentSetForSeed?.() ??
-            bridge.encodeDocumentSet?.() ??
-            []
-    );
+    const shards =
+        typeof bridge.encodeDocumentSetForSeed === 'function'
+            ? (bridge.encodeDocumentSetForSeed() ?? [])
+            : cloneEncodedShards(bridge.encodeDocumentSet?.() ?? []);
     if (!shards.length) {
         throw new Error('No live document set to seed to cloud');
     }

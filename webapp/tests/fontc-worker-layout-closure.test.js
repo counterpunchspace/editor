@@ -391,4 +391,90 @@ describe('fontc-worker layout closure retry predicates', () => {
             global.self.postMessage = originalPostMessage;
         }
     });
+
+    test('applyYjsUpdate clears JS closure sentinels when Rust reports layoutClosureCleared=true despite invalidateLayoutClosure=false', async () => {
+        const wasmMock = require('../wasm-dist/babelfont_fontc_web.js');
+        const originalPostMessage = global.self.postMessage;
+        global.self.postMessage = jest.fn();
+
+        wasmMock.prime_layout_closure_cache.mockClear();
+        wasmMock.prime_layout_closure_cache.mockReturnValue(2);
+        wasmMock.compile_cached_font_from_last_layout_closure.mockClear();
+        wasmMock.compile_cached_font_from_last_layout_closure.mockReturnValue(
+            new Uint8Array([0, 1, 0, 0])
+        );
+        wasmMock.apply_yjs_update.mockImplementationOnce(() =>
+            JSON.stringify({
+                changedGlyphs: ['a'],
+                changedLayerIds: ['m1'],
+                workerCacheStatus: {
+                    coherent: true,
+                    documentEpoch: 2,
+                    fontCacheEpoch: 1,
+                    filterEpoch: 2,
+                    subsetCacheEpoch: null,
+                    layoutClosureCleared: true
+                }
+            })
+        );
+
+        try {
+            await global.self.onmessage({ data: { type: 'init', id: 30 } });
+
+            // 1. Prime and compile for subset ['a', 'b'].
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 31,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['a', 'b'],
+                    subsetKey: 'a\u001fb',
+                    layoutClosureKey: 'a\u001fb\u001e',
+                    fontRevisionKey: '1'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).toHaveBeenCalledTimes(
+                1
+            );
+
+            // 2. Apply a Yjs update with invalidateLayoutClosure: false, where
+            // Rust internally cleared LAST_LAYOUT_CLOSURE_CACHE_KEY.
+            await global.self.onmessage({
+                data: {
+                    type: 'applyYjsUpdate',
+                    id: 32,
+                    update: new Uint8Array([1, 2, 3]),
+                    changedGlyphs: ['a'],
+                    layerTargets: [{ glyphName: 'a', layerId: 'm1' }],
+                    invalidateLayoutClosure: false
+                }
+            });
+
+            // 3. Next compile for the same subsetKey must proactively re-prime
+            // without throwing/catching inside compile_cached_font_from_last_layout_closure.
+            wasmMock.prime_layout_closure_cache.mockClear();
+            wasmMock.compile_cached_font_from_last_layout_closure.mockClear();
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 33,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['a', 'b'],
+                    subsetKey: 'a\u001fb',
+                    layoutClosureKey: 'a\u001fb\u001e',
+                    fontRevisionKey: '2'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).toHaveBeenCalledTimes(
+                1
+            );
+            expect(
+                wasmMock.compile_cached_font_from_last_layout_closure
+            ).toHaveBeenCalledTimes(1);
+        } finally {
+            global.self.postMessage = originalPostMessage;
+        }
+    });
 });

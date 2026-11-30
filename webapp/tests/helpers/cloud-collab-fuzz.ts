@@ -900,12 +900,16 @@ export async function readFuzzConvergeState(
                               ?.get?.('name') ?? null)
                         : name;
                 const layers: any[] =
-                    (glyph.toJSON?.() ?? glyph.data)?.layers ?? [];
+                    glyph.data?.layers ?? glyph.toJSON?.()?.layers ?? [];
+                const drawingById = new Map<string, any>();
+                for (const item of glyph.drawings ?? []) {
+                    if (item?.id) {
+                        drawingById.set(item.id, item);
+                    }
+                }
                 glyphs[name] = Object.fromEntries(
                     layers.map((layer) => {
-                        const drawing = (glyph.drawings ?? []).find(
-                            (item: any) => item.id === layer.id
-                        );
+                        const drawing = drawingById.get(layer.id);
                         return [
                             layer.id,
                             {
@@ -1118,8 +1122,14 @@ export async function openFuzzGlyph(
             axes?.setVariation?.('wght', location);
             axes?.call?.('onSliderChange', 'wght', location);
             await canvas.doUIUpdateAsync?.();
+            const beforeAutoSelect = canvas.outlineEditor.selectedDrawingId;
             await canvas.outlineEditor.autoSelectMatchingDrawing?.();
-            await canvas.doUIUpdateAsync?.();
+            if (
+                canvas.outlineEditor.selectedDrawingId !== beforeAutoSelect ||
+                canvas.outlineEditor.selectedDrawingId !== targetStationId
+            ) {
+                await canvas.doUIUpdateAsync?.();
+            }
             return canvas.outlineEditor?.currentGlyphName === name
                 ? canvas.outlineEditor.selectedDrawingId
                 : null;
@@ -2764,6 +2774,61 @@ export async function readCompiledOutlines(
             skipSeedHash: options?.skipSeedHash === true
         }
     );
+}
+
+export async function readWorkerSeedHash(page: Page): Promise<string | null> {
+    return page.evaluate(async () => {
+        const w = window as any;
+        const docs: Array<{ documentId: string; bytes: Uint8Array }> | null =
+            w.fontManager?.buildWorkerSeedDocumentSet?.() ?? null;
+        if (!Array.isArray(docs) || docs.length === 0) {
+            return null;
+        }
+        const sorted = [...docs].sort((a, b) =>
+            a.documentId < b.documentId
+                ? -1
+                : a.documentId > b.documentId
+                  ? 1
+                  : 0
+        );
+        const encoder = new TextEncoder();
+        const encodedIds = sorted.map((doc) => encoder.encode(doc.documentId));
+        let totalLen = 0;
+        for (let i = 0; i < sorted.length; i++) {
+            totalLen +=
+                4 + encodedIds[i].byteLength + 4 + sorted[i].bytes.byteLength;
+        }
+        const combined = new Uint8Array(totalLen);
+        const view = new DataView(combined.buffer);
+        let offset = 0;
+        for (let i = 0; i < sorted.length; i++) {
+            const idBytes = encodedIds[i];
+            const docBytes = sorted[i].bytes;
+            view.setUint32(offset, idBytes.byteLength, true);
+            offset += 4;
+            combined.set(idBytes, offset);
+            offset += idBytes.byteLength;
+            view.setUint32(offset, docBytes.byteLength, true);
+            offset += 4;
+            combined.set(docBytes, offset);
+            offset += docBytes.byteLength;
+        }
+        if (crypto?.subtle?.digest) {
+            const digest = await crypto.subtle.digest(
+                'SHA-256',
+                combined as BufferSource
+            );
+            return Array.from(new Uint8Array(digest))
+                .map((b) => b.toString(16).padStart(2, '0'))
+                .join('');
+        }
+        let hash = 2166136261;
+        for (let i = 0; i < combined.length; i++) {
+            hash ^= combined[i];
+            hash = Math.imul(hash, 16777619);
+        }
+        return `fnv32:${combined.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+    });
 }
 
 /**

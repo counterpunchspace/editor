@@ -222,6 +222,7 @@ export class CloudDurableWal {
     private _ackedKeys = new Set<string>();
     private _recoveryTimer: ReturnType<typeof setTimeout> | null = null;
     private _recoveryAttempts = 0;
+    private _recoverPromise: Promise<boolean> | null = null;
     private _closed = false;
     /** Bumped on `close()`/`_resetDb()` so an in-flight `indexedDB.open` never leaks its handle. */
     private _openGeneration = 0;
@@ -704,15 +705,17 @@ export class CloudDurableWal {
     }
 
     private async _putRowsWithRetry(
-        rows: Array<CloudWalRecord & { key: string }>
+        rows: Array<CloudWalRecord & { key: string }>,
+        maxAttempts = WRITE_ATTEMPTS
     ): Promise<void> {
+        const limit = Math.max(1, maxAttempts);
         for (let attempt = 1; ; attempt += 1) {
             try {
                 await this._putRows(rows);
                 return;
             } catch (error) {
                 this._resetDb();
-                if (attempt >= WRITE_ATTEMPTS || isQuotaExceededError(error)) {
+                if (attempt >= limit || isQuotaExceededError(error)) {
                     throw error;
                 }
                 await new Promise((resolve) =>
@@ -723,10 +726,26 @@ export class CloudDurableWal {
     }
 
     private _unpersistedRows(): Array<CloudWalRecord & { key: string }> {
-        return [...this._unpersisted].flatMap((key) => {
+        const rows: Array<CloudWalRecord & { key: string }> = [];
+        for (const key of this._unpersisted) {
             const record = this._records.get(key);
-            return record ? [persistableRecord(record)] : [];
-        });
+            if (!record) {
+                continue;
+            }
+            if (
+                record.updateBytes instanceof Uint8Array &&
+                record.updateBytes.byteLength > 0
+            ) {
+                rows.push(
+                    (record as CloudWalRecord & { key?: string }).key === key
+                        ? (record as CloudWalRecord & { key: string })
+                        : { ...record, key }
+                );
+            } else {
+                rows.push(persistableRecord(record));
+            }
+        }
+        return rows;
     }
 
     private _markPersisted(writtenKeys?: Iterable<string>): void {
@@ -795,6 +814,22 @@ export class CloudDurableWal {
         if (this._closed) {
             return false;
         }
+        if (this._recoverPromise) {
+            return this._recoverPromise;
+        }
+        const run = this._recoverOnce().finally(() => {
+            if (this._recoverPromise === run) {
+                this._recoverPromise = null;
+            }
+        });
+        this._recoverPromise = run;
+        return run;
+    }
+
+    private async _recoverOnce(): Promise<boolean> {
+        if (this._closed) {
+            return false;
+        }
         let writtenKeys: string[] = [];
         try {
             if (this._pendingDeletes.size) {
@@ -843,7 +878,10 @@ export class CloudDurableWal {
         ];
         try {
             // Rows refused earlier ride along, so one good write heals the log.
-            await this._putRowsWithRetry(rowsToWrite);
+            await this._putRowsWithRetry(
+                rowsToWrite,
+                this._health === 'unavailable' ? 1 : WRITE_ATTEMPTS
+            );
         } catch (error) {
             if (this._ackedKeys.has(stored.key)) {
                 return;

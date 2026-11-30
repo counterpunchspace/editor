@@ -62,6 +62,47 @@ pub(crate) fn parse_userspace_location(
     Ok((location_map, design_location))
 }
 
+fn metric_type_json_key(metric: &babelfont::MetricType) -> &str {
+    use babelfont::MetricType;
+    match metric {
+        MetricType::XHeight => "XHeight",
+        MetricType::CapHeight => "CapHeight",
+        MetricType::Ascender => "Ascender",
+        MetricType::Descender => "Descender",
+        MetricType::ItalicAngle => "ItalicAngle",
+        MetricType::HheaAscender => "HheaAscender",
+        MetricType::HheaDescender => "HheaDescender",
+        MetricType::HheaLineGap => "HheaLineGap",
+        MetricType::WinAscent => "WinAscent",
+        MetricType::WinDescent => "WinDescent",
+        MetricType::TypoAscender => "TypoAscender",
+        MetricType::TypoDescender => "TypoDescender",
+        MetricType::TypoLineGap => "TypoLineGap",
+        MetricType::SubscriptXSize => "SubscriptXSize",
+        MetricType::SubscriptYSize => "SubscriptYSize",
+        MetricType::SubscriptXOffset => "SubscriptXOffset",
+        MetricType::SubscriptYOffset => "SubscriptYOffset",
+        MetricType::SuperscriptXSize => "SuperscriptXSize",
+        MetricType::SuperscriptYSize => "SuperscriptYSize",
+        MetricType::SuperscriptXOffset => "SuperscriptXOffset",
+        MetricType::SuperscriptYOffset => "SuperscriptYOffset",
+        MetricType::StrikeoutSize => "StrikeoutSize",
+        MetricType::StrikeoutPosition => "StrikeoutPosition",
+        MetricType::UnderlinePosition => "UnderlinePosition",
+        MetricType::UnderlineThickness => "UnderlineThickness",
+        MetricType::HheaCaretSlopeRise => "HheaCaretSlopeRise",
+        MetricType::HheaCaretSlopeRun => "HheaCaretSlopeRun",
+        MetricType::HheaCaretOffset => "HheaCaretOffset",
+        MetricType::VheaAscender => "VheaAscender",
+        MetricType::VheaDescender => "VheaDescender",
+        MetricType::VheaLineGap => "VheaLineGap",
+        MetricType::VheaCaretSlopeRise => "VheaCaretSlopeRise",
+        MetricType::VheaCaretSlopeRun => "VheaCaretSlopeRun",
+        MetricType::VheaCaretOffset => "VheaCaretOffset",
+        MetricType::Custom(name) => name.as_str(),
+    }
+}
+
 pub(crate) fn interpolate_vertical_metrics(
     font: &babelfont::Font,
     target_location: &DesignLocation,
@@ -72,75 +113,94 @@ pub(crate) fn interpolate_vertical_metrics(
         .normalize_location(target_location.clone())
         .map_err(|e| format!("Failed to normalize target location: {:?}", e))?;
 
-    let mut master_rows: Vec<(
-        Location<NormalizedSpace>,
-        serde_json::Map<String, JsonValue>,
-    )> = Vec::new();
-    let mut metric_names: HashSet<String> = HashSet::new();
+    // Deduplicate normalized master locations (preserving last-master-wins
+    // semantics when two masters share the same normalized location) and collect
+    // metric values directly from `master.metrics` without JSON round-tripping.
+    let mut unique_locations: Vec<Location<NormalizedSpace>> =
+        Vec::with_capacity(font.masters.len());
+    let mut loc_to_index: HashMap<Location<NormalizedSpace>, usize> =
+        HashMap::with_capacity(font.masters.len());
+    let mut metric_entries: HashMap<&str, HashMap<usize, f64>> = HashMap::new();
 
     for master in &font.masters {
         let normalized_location = font
             .normalize_location(master.location.clone())
             .map_err(|e| format!("Failed to normalize master location: {:?}", e))?;
+        let loc_idx = if let Some(&idx) = loc_to_index.get(&normalized_location) {
+            idx
+        } else {
+            let idx = unique_locations.len();
+            unique_locations.push(normalized_location.clone());
+            loc_to_index.insert(normalized_location, idx);
+            idx
+        };
 
-        let metrics_json = serde_json::to_value(&master.metrics)
-            .map_err(|e| format!("Failed to serialize master metrics: {}", e))?;
-
-        if let JsonValue::Object(metrics_object) = metrics_json {
-            for (metric_name, metric_raw_value) in &metrics_object {
-                if metric_raw_value.as_f64().is_some() {
-                    metric_names.insert(metric_name.clone());
-                }
-            }
-            master_rows.push((normalized_location, metrics_object));
+        for (metric_type, &raw_value) in &master.metrics {
+            let metric_name = metric_type_json_key(metric_type);
+            let normalized_value = normalize_vertical_metric_value(metric_name, raw_value as f64);
+            metric_entries
+                .entry(metric_name)
+                .or_default()
+                .insert(loc_idx, normalized_value);
         }
     }
 
-    let mut interpolated_metrics = serde_json::Map::new();
+    let mut interpolated_metrics = serde_json::Map::with_capacity(metric_entries.len());
 
-    for metric_name in metric_names {
-        let mut locations_for_metric: HashSet<Location<NormalizedSpace>> = HashSet::new();
-        let mut values_by_location: HashMap<Location<NormalizedSpace>, Vec<f64>> = HashMap::new();
-
-        for (location, metrics_object) in &master_rows {
-            let Some(metric_value) = metrics_object
-                .get(&metric_name)
-                .and_then(|value| value.as_f64())
-            else {
-                continue;
-            };
-
-            let normalized_value = normalize_vertical_metric_value(&metric_name, metric_value);
-            locations_for_metric.insert(location.clone());
-            values_by_location.insert(location.clone(), vec![normalized_value]);
-        }
-
-        if values_by_location.is_empty() {
+    // Group metrics that share the exact same set of present master locations so
+    // we construct and evaluate a single `VariationModel` per unique location set
+    // (typically 1 model total instead of 8–12 identical models per slider frame).
+    let mut groups: HashMap<Vec<usize>, Vec<(&str, HashMap<usize, f64>)>> = HashMap::new();
+    for (metric_name, loc_values) in metric_entries {
+        if loc_values.is_empty() {
             continue;
         }
+        if loc_values.len() == 1 {
+            if let Some(&val) = loc_values.values().next() {
+                if val.is_finite() {
+                    interpolated_metrics.insert(metric_name.to_string(), JsonValue::from(val));
+                }
+            }
+            continue;
+        }
+        let mut loc_indices: Vec<usize> = loc_values.keys().copied().collect();
+        loc_indices.sort_unstable();
+        groups
+            .entry(loc_indices)
+            .or_default()
+            .push((metric_name, loc_values));
+    }
 
-        let interpolated_value = if values_by_location.len() == 1 {
-            values_by_location
-                .values()
-                .next()
-                .and_then(|vals| vals.first())
-                .copied()
-                .unwrap_or(0.0)
+    for (loc_indices, group_metrics) in groups {
+        let locations_for_group: HashSet<Location<NormalizedSpace>> = loc_indices
+            .iter()
+            .map(|&idx| unique_locations[idx].clone())
+            .collect();
+        let model = if extrapolate {
+            VariationModel::new_extrapolating(locations_for_group, axis_order.clone())
         } else {
-            let model = if extrapolate {
-                VariationModel::new_extrapolating(locations_for_metric, axis_order.clone())
-            } else {
-                VariationModel::new(locations_for_metric, axis_order.clone())
-            };
-            let deltas = model
-                .deltas(&values_by_location)
-                .map_err(|e| format!("Failed computing metric deltas: {:?}", e))?;
-            let interpolated = model.interpolate_from_deltas(&target_normalized, &deltas);
-            interpolated.first().copied().unwrap_or(0.0)
+            VariationModel::new(locations_for_group, axis_order.clone())
         };
 
-        if interpolated_value.is_finite() {
-            interpolated_metrics.insert(metric_name, JsonValue::from(interpolated_value));
+        let mut values_by_location: HashMap<Location<NormalizedSpace>, Vec<f64>> =
+            HashMap::with_capacity(loc_indices.len());
+        for &idx in &loc_indices {
+            let mut row = Vec::with_capacity(group_metrics.len());
+            for (_, loc_values) in &group_metrics {
+                row.push(loc_values[&idx]);
+            }
+            values_by_location.insert(unique_locations[idx].clone(), row);
+        }
+
+        let deltas = model
+            .deltas(&values_by_location)
+            .map_err(|e| format!("Failed computing metric deltas: {:?}", e))?;
+        let interpolated = model.interpolate_from_deltas(&target_normalized, &deltas);
+
+        for ((metric_name, _), value) in group_metrics.into_iter().zip(interpolated.into_iter()) {
+            if value.is_finite() {
+                interpolated_metrics.insert(metric_name.to_string(), JsonValue::from(value));
+            }
         }
     }
 

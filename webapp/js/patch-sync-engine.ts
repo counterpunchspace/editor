@@ -1237,8 +1237,7 @@ function historyEntryChangesInterpolationStructure(
             }
             return (
                 (key === 'closed' || key === 'reference') &&
-                (addsOrRemoves ||
-                    JSON.stringify(oldValue) !== JSON.stringify(newValue))
+                (addsOrRemoves || oldValue !== newValue)
             );
         }
         if (key !== 'nodes') {
@@ -1442,41 +1441,88 @@ function codepointsAsSortedNumbers(value: unknown): number[] {
     return [];
 }
 
-/**
- * Key-order independent compare for catalog and cmap projections.
- * Omits undefined-valued object keys (which Yjs omits) and normalizes
- * non-finite numbers to null in a single pass with no JSON round-trip clones.
- */
-function stableCloudOwnedJson(value: unknown): string {
+function isOmittedCloudOwnedProperty(value: unknown): boolean {
+    return (
+        value === undefined ||
+        typeof value === 'function' ||
+        typeof value === 'symbol'
+    );
+}
+
+function normalizeCloudOwnedScalar(value: unknown): unknown {
     if (value === null || value === undefined) {
-        return 'null';
+        return null;
     }
     if (typeof value === 'number') {
-        return Number.isFinite(value) ? JSON.stringify(value) : 'null';
+        return Number.isFinite(value) ? value : null;
     }
-    if (typeof value !== 'object') {
-        return JSON.stringify(value) ?? 'null';
+    return value;
+}
+
+/**
+ * Key-order independent structural equality for catalog and cmap projections.
+ * Omits undefined/function/symbol-valued object keys (which Yjs omits),
+ * normalizes non-finite numbers and nullish values to null, and compares
+ * `codepoints` arrays as sorted numbers — with zero JSON.stringify allocations.
+ */
+function areCloudOwnedValuesEqual(left: unknown, right: unknown): boolean {
+    const a = normalizeCloudOwnedScalar(left);
+    const b = normalizeCloudOwnedScalar(right);
+    if (a === b) {
+        return true;
     }
-    if (Array.isArray(value)) {
-        return `[${value.map((item) => stableCloudOwnedJson(item)).join(',')}]`;
+    if (
+        a === null ||
+        b === null ||
+        typeof a !== 'object' ||
+        typeof b !== 'object'
+    ) {
+        return false;
     }
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).sort();
-    const parts: string[] = [];
-    for (const key of keys) {
-        const raw = record[key];
-        if (
-            raw === undefined ||
-            typeof raw === 'function' ||
-            typeof raw === 'symbol'
-        ) {
+    if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+            return false;
+        }
+        for (let i = 0; i < a.length; i += 1) {
+            if (!areCloudOwnedValuesEqual(a[i], b[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const aObj = a as Record<string, unknown>;
+    const bObj = b as Record<string, unknown>;
+    let aDefinedCount = 0;
+    for (const key of Object.keys(aObj)) {
+        const rawA = aObj[key];
+        if (isOmittedCloudOwnedProperty(rawA)) {
             continue;
         }
-        const item =
-            key === 'codepoints' ? codepointsAsSortedNumbers(raw) : raw;
-        parts.push(`${JSON.stringify(key)}:${stableCloudOwnedJson(item)}`);
+        aDefinedCount += 1;
+        const rawB = bObj[key];
+        if (isOmittedCloudOwnedProperty(rawB)) {
+            return false;
+        }
+        if (key === 'codepoints') {
+            if (
+                !areCloudOwnedValuesEqual(
+                    codepointsAsSortedNumbers(rawA),
+                    codepointsAsSortedNumbers(rawB)
+                )
+            ) {
+                return false;
+            }
+        } else if (!areCloudOwnedValuesEqual(rawA, rawB)) {
+            return false;
+        }
     }
-    return `{${parts.join(',')}}`;
+    let bDefinedCount = 0;
+    for (const key of Object.keys(bObj)) {
+        if (!isOmittedCloudOwnedProperty(bObj[key])) {
+            bDefinedCount += 1;
+        }
+    }
+    return aDefinedCount === bDefinedCount;
 }
 
 /**
@@ -4241,6 +4287,7 @@ export class PatchSyncEngine {
         );
         if (idx >= 0) {
             glyphs.splice(idx, 1);
+            this._invalidateFontJsonGlyphIndex();
             this._noteGlyphModelRebuilt(
                 glyphNameBefore ? [glyphNameBefore] : []
             );
@@ -5225,7 +5272,7 @@ export class PatchSyncEngine {
                 ? (fromYType(yIndex) as CloudOwnedFontData['codepointIndex'])
                 : {};
         const catalogChanged = (previous: unknown, next: unknown): boolean =>
-            stableCloudOwnedJson(previous) !== stableCloudOwnedJson(next);
+            !areCloudOwnedValuesEqual(previous, next);
         const operations: TransactionBufferedOperation[] = [];
         for (const [glyphId, entry] of Object.entries(owned.glyphCatalog)) {
             if (!catalogChanged(previousCatalog[glyphId], entry)) {
@@ -6055,6 +6102,7 @@ export class PatchSyncEngine {
                 isCatalogTombstone(catalog, String(glyphId))
             ) {
                 glyphs.splice(index, 1);
+                this._invalidateFontJsonGlyphIndex();
             }
         }
     }
@@ -12842,19 +12890,18 @@ export class PatchSyncEngine {
     ): number {
         this._ensureFontJsonGlyphIndex(glyphs);
         const cached = this._fontJsonGlyphIndexByName!.get(glyphName);
-        if (cached !== undefined) {
-            if (glyphs[cached]?.name === glyphName) {
-                return cached;
-            }
+        if (cached !== undefined && glyphs[cached]?.name === glyphName) {
+            return cached;
+        }
+        // A glyph name can be mutated in place on `_fontJson.glyphs` without
+        // changing the array reference or length, so confirm misses against
+        // the live array and rebuild the index only when it turns out stale.
+        const liveIndex = glyphs.findIndex((g) => g?.name === glyphName);
+        if (cached !== undefined || liveIndex >= 0) {
             this._invalidateFontJsonGlyphIndex();
             this._ensureFontJsonGlyphIndex(glyphs);
-            const refreshed = this._fontJsonGlyphIndexByName!.get(glyphName);
-            return refreshed !== undefined &&
-                glyphs[refreshed]?.name === glyphName
-                ? refreshed
-                : -1;
         }
-        return -1;
+        return liveIndex;
     }
 
     private _findFontJsonGlyphIndexById(
@@ -12863,18 +12910,15 @@ export class PatchSyncEngine {
     ): number {
         this._ensureFontJsonGlyphIndex(glyphs);
         const cached = this._fontJsonGlyphIndexById!.get(glyphId);
-        if (cached !== undefined) {
-            if (glyphs[cached]?.id === glyphId) {
-                return cached;
-            }
+        if (cached !== undefined && glyphs[cached]?.id === glyphId) {
+            return cached;
+        }
+        const liveIndex = glyphs.findIndex((g) => g?.id === glyphId);
+        if (cached !== undefined || liveIndex >= 0) {
             this._invalidateFontJsonGlyphIndex();
             this._ensureFontJsonGlyphIndex(glyphs);
-            const refreshed = this._fontJsonGlyphIndexById!.get(glyphId);
-            return refreshed !== undefined && glyphs[refreshed]?.id === glyphId
-                ? refreshed
-                : -1;
         }
-        return -1;
+        return liveIndex;
     }
 
     private _patchGlyphFromYDoc(glyphName: string): boolean {
@@ -13006,11 +13050,24 @@ export class PatchSyncEngine {
         }
 
         this._ensureFontJsonGlyphIndex(glyphs);
-        const indexByGlyphName = this._fontJsonGlyphIndexByName!;
+        let indexByGlyphName = this._fontJsonGlyphIndexByName!;
         let insertIndex = -1;
         for (let i = glyphOrderIndex + 1; i < orderedGlyphNames.length; i++) {
-            const candidateIndex = indexByGlyphName.get(orderedGlyphNames[i]);
-            if (candidateIndex !== undefined) {
+            const candidateName = orderedGlyphNames[i];
+            let candidateIndex = indexByGlyphName.get(candidateName);
+            if (
+                candidateIndex !== undefined &&
+                glyphs[candidateIndex]?.name !== candidateName
+            ) {
+                this._invalidateFontJsonGlyphIndex();
+                this._ensureFontJsonGlyphIndex(glyphs);
+                indexByGlyphName = this._fontJsonGlyphIndexByName!;
+                candidateIndex = indexByGlyphName.get(candidateName);
+            }
+            if (
+                candidateIndex !== undefined &&
+                glyphs[candidateIndex]?.name === candidateName
+            ) {
                 insertIndex = candidateIndex;
                 break;
             }
@@ -18677,8 +18734,14 @@ export class PatchSyncEngine {
         }
         this._changeLog.splice(0, cut);
         invalidateHistoryStateCache(this._changeLog);
-        this._lastLocalUpdateLogIndex -= cut;
-        this._lastBroadcastLogIndex -= cut;
+        this._lastLocalUpdateLogIndex = Math.max(
+            0,
+            this._lastLocalUpdateLogIndex - cut
+        );
+        this._lastBroadcastLogIndex = Math.max(
+            0,
+            this._lastBroadcastLogIndex - cut
+        );
         this._historyGlyphNames = null;
         if (this._collaboratorTouches.length) {
             const shifted: Array<{ seq: number; path: string }> = [];

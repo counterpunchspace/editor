@@ -496,10 +496,16 @@ async function evaluateOverviewTiles<T>(
     glyphNames: string[],
     location: Record<string, number>,
     mode: 'state' | 'describe',
-    options?: { skipFixedOutlines?: boolean }
+    options?: { skipFixedOutlines?: boolean; onlyFixedOutlines?: boolean }
 ): Promise<T> {
     return page.evaluate(
-        async ({ names, fixedLocation, evalMode, skipFixedOutlines }) => {
+        async ({
+            names,
+            fixedLocation,
+            evalMode,
+            skipFixedOutlines,
+            onlyFixedOutlines
+        }) => {
             const w = window as any;
             const overview = w.glyphOverviewInstance;
             const outlinesAt = async (at: Record<string, number>) => {
@@ -600,6 +606,19 @@ async function evaluateOverviewTiles<T>(
                                       : value
                           )
                         : null;
+                if (onlyFixedOutlines) {
+                    const atFixed = await outlinesAt(fixedLocation);
+                    const atFixedByName = new Map(
+                        atFixed.map(
+                            (outline) => [outline.name, outline] as const
+                        )
+                    );
+                    return names.map((name) => ({
+                        name,
+                        tileStale: false,
+                        outline: drawable(atFixedByName.get(name))
+                    }));
+                }
                 const sameLocation =
                     JSON.stringify(tileLocation) ===
                     JSON.stringify(fixedLocation);
@@ -751,7 +770,8 @@ async function evaluateOverviewTiles<T>(
             names: glyphNames,
             fixedLocation: location,
             evalMode: mode,
-            skipFixedOutlines: options?.skipFixedOutlines === true
+            skipFixedOutlines: options?.skipFixedOutlines === true,
+            onlyFixedOutlines: options?.onlyFixedOutlines === true
         }
     ) as Promise<T>;
 }
@@ -765,7 +785,7 @@ export async function overviewTileState(
     page: Page,
     glyphNames: string[],
     location: Record<string, number>,
-    options?: { skipFixedOutlines?: boolean }
+    options?: { skipFixedOutlines?: boolean; onlyFixedOutlines?: boolean }
 ): Promise<
     Array<{ name: string; tileStale: boolean; outline: string | null }>
 > {

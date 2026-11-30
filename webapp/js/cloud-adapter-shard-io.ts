@@ -543,6 +543,7 @@ export const cloudAdapterShardIoMethods = {
                         }
                         if (shardId) {
                             existingIds.add(shardId);
+                            encodedFramesById.delete(shardId);
                         }
                         allRows.push(row);
                     }
@@ -625,6 +626,7 @@ export const cloudAdapterShardIoMethods = {
                     );
                 }
                 if (!state.remaining.length) {
+                    encodedFramesById.clear();
                     globalThis.console.log('[CloudAdapter] seed pack done', {
                         shards: shards.length,
                         attested: allRows.filter((row) => row.attestation)

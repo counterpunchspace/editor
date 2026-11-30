@@ -5514,28 +5514,62 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
         );
     }
 
+    private _setCoordinate(axis: 'x' | 'y', value: number): void {
+        assertModelMutationAllowed();
+        if (this.data[axis] === value) {
+            return;
+        }
+        const path = this.parent();
+        if (path instanceof Path) {
+            if (suppressModelRecordingDepth > 0) {
+                this.data[axis] = value;
+                recomputeMetricsKeysForSelectableObject(this);
+                return;
+            }
+            const bridge = getPatchSyncEngine();
+            if (!bridgeHasRecording(bridge)) {
+                this.data[axis] = value;
+                markFontDirty();
+                recomputeMetricsKeysForSelectableObject(this);
+                return;
+            }
+            const nodeId = this.data.id;
+            const basePath = path.getPath();
+            const shapesIndex = basePath.lastIndexOf('shapes');
+            if (nodeId && shapesIndex >= 0) {
+                const oldX = this.data.x;
+                const oldY = this.data.y;
+                this.data[axis] = value;
+                recordPathChangeAndMarkDirty(
+                    [
+                        ...basePath.slice(0, shapesIndex),
+                        'nodePositionsById',
+                        nodeId
+                    ],
+                    `${oldX} ${oldY}`,
+                    `${this.data.x} ${this.data.y}`
+                );
+                recomputeMetricsKeysForSelectableObject(this);
+                return;
+            }
+            const oldNodes = path
+                .toJSON()
+                .nodes.map((node) => cloneNodeData(node));
+            this.data[axis] = value;
+            recordGranularNodesChange(basePath, oldNodes, path.toJSON().nodes);
+        } else {
+            this.data[axis] = value;
+            markFontDirty();
+        }
+        recomputeMetricsKeysForSelectableObject(this);
+    }
+
     get x(): number {
         return this.data.x;
     }
 
     set x(value: number) {
-        assertModelMutationAllowed();
-        const path = this.parent();
-        const oldNodes =
-            path instanceof Path
-                ? path.toJSON().nodes.map((node) => cloneNodeData(node))
-                : null;
-        this.data.x = value;
-        if (path instanceof Path && oldNodes) {
-            recordGranularNodesChange(
-                path.getPath(),
-                oldNodes,
-                path.toJSON().nodes
-            );
-        } else {
-            markFontDirty();
-        }
-        recomputeMetricsKeysForSelectableObject(this);
+        this._setCoordinate('x', value);
     }
 
     get y(): number {
@@ -5543,23 +5577,7 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
     }
 
     set y(value: number) {
-        assertModelMutationAllowed();
-        const path = this.parent();
-        const oldNodes =
-            path instanceof Path
-                ? path.toJSON().nodes.map((node) => cloneNodeData(node))
-                : null;
-        this.data.y = value;
-        if (path instanceof Path && oldNodes) {
-            recordGranularNodesChange(
-                path.getPath(),
-                oldNodes,
-                path.toJSON().nodes
-            );
-        } else {
-            markFontDirty();
-        }
-        recomputeMetricsKeysForSelectableObject(this);
+        this._setCoordinate('y', value);
     }
 
     get nodetype(): Babelfont.NodeType {
@@ -5568,19 +5586,31 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
 
     set nodetype(value: Babelfont.NodeType) {
         assertModelMutationAllowed();
+        if (this.data.nodetype === value) {
+            return;
+        }
         const path = this.parent();
-        const oldNodes =
-            path instanceof Path
-                ? path.toJSON().nodes.map((node) => cloneNodeData(node))
-                : null;
-        this.data.nodetype = value;
-        if (path instanceof Path && oldNodes) {
+        if (path instanceof Path) {
+            if (suppressModelRecordingDepth > 0) {
+                this.data.nodetype = value;
+                return;
+            }
+            if (!bridgeHasRecording(getPatchSyncEngine())) {
+                this.data.nodetype = value;
+                markFontDirty();
+                return;
+            }
+            const oldNodes = path
+                .toJSON()
+                .nodes.map((node) => cloneNodeData(node));
+            this.data.nodetype = value;
             recordGranularNodesChange(
                 path.getPath(),
                 oldNodes,
                 path.toJSON().nodes
             );
         } else {
+            this.data.nodetype = value;
             markFontDirty();
         }
     }
@@ -5591,19 +5621,31 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
 
     set smooth(value: boolean | undefined) {
         assertModelMutationAllowed();
+        if (this.data.smooth === value) {
+            return;
+        }
         const path = this.parent();
-        const oldNodes =
-            path instanceof Path
-                ? path.toJSON().nodes.map((node) => cloneNodeData(node))
-                : null;
-        this.data.smooth = value;
-        if (path instanceof Path && oldNodes) {
+        if (path instanceof Path) {
+            if (suppressModelRecordingDepth > 0) {
+                this.data.smooth = value;
+                return;
+            }
+            if (!bridgeHasRecording(getPatchSyncEngine())) {
+                this.data.smooth = value;
+                markFontDirty();
+                return;
+            }
+            const oldNodes = path
+                .toJSON()
+                .nodes.map((node) => cloneNodeData(node));
+            this.data.smooth = value;
             recordGranularNodesChange(
                 path.getPath(),
                 oldNodes,
                 path.toJSON().nodes
             );
         } else {
+            this.data.smooth = value;
             markFontDirty();
         }
     }
@@ -15994,7 +16036,29 @@ export class Font extends ModelBase {
      * @example
      * new_glyph = font.duplicateGlyph(glyph, "A.alt")
      */
-    duplicateGlyph(glyph: Glyph, newName: string): Glyph {
+    private _collectExistingDrawingIds(): Set<string> {
+        const allExistingDrawingIds = new Set<string>();
+        const glyphsData: Unsafe[] = this._data.glyphs || [];
+        for (let i = 0; i < glyphsData.length; i += 1) {
+            const layers = glyphsData[i]?.layers;
+            if (!Array.isArray(layers)) {
+                continue;
+            }
+            for (let j = 0; j < layers.length; j += 1) {
+                const drawingId = layers[j]?.id;
+                if (typeof drawingId === 'string' && drawingId) {
+                    allExistingDrawingIds.add(drawingId);
+                }
+            }
+        }
+        return allExistingDrawingIds;
+    }
+
+    duplicateGlyph(
+        glyph: Glyph,
+        newName: string,
+        existingDrawingIds?: Set<string>
+    ): Glyph {
         assertModelMutationAllowed();
         assertCanAddGlyphs(1);
         // Check if glyph with newName already exists
@@ -16003,46 +16067,48 @@ export class Font extends ModelBase {
         }
 
         // Get the source glyph data - access through the internal _data array
-        const sourceGlyphIndex = this._data.glyphs.findIndex(
-            (g: Unsafe) => g.name === glyph.name
-        );
+        const sourceGlyphIndex = this.findGlyphIndex(glyph.name);
         if (sourceGlyphIndex < 0) {
             throw new Error(`Source glyph "${glyph.name}" not found in font`);
         }
 
         // Deep clone the glyph data
-        const clonedData = JSON.parse(
-            JSON.stringify(this._data.glyphs[sourceGlyphIndex])
-        );
+        const clonedData = cloneJsonValue(this._data.glyphs[sourceGlyphIndex]);
 
         // Set the new name; duplicates are unencoded.
         clonedData.name = newName;
         delete clonedData.codepoints;
         clonedData.id = generateStableId();
 
-        // Generate new unique IDs for all drawings
-        if (clonedData.layers) {
-            // Collect all drawing IDs from the entire font to avoid duplicates
-            const allExistingDrawingIds = new Set<string>();
-            for (const g of this.glyphs) {
-                if (g.drawings) {
-                    for (const drawing of g.drawings) {
-                        if (drawing.id) {
-                            allExistingDrawingIds.add(drawing.id);
-                        }
-                    }
-                }
-            }
+        // Generate new unique IDs for all drawings and remap background_layer_id
+        if (Array.isArray(clonedData.layers)) {
+            const allExistingDrawingIds =
+                existingDrawingIds ?? this._collectExistingDrawingIds();
+            const remappedDrawingIds = new Map<string, string>();
 
-            // Generate new unique IDs for each cloned drawing
             for (const drawing of clonedData.layers) {
-                if (drawing.id) {
+                if (drawing?.id) {
+                    const oldId = String(drawing.id);
                     let newId: string;
                     do {
                         newId = crypto.randomUUID();
                     } while (allExistingDrawingIds.has(newId));
                     drawing.id = newId;
                     allExistingDrawingIds.add(newId);
+                    remappedDrawingIds.set(oldId, newId);
+                }
+            }
+
+            if (remappedDrawingIds.size > 0) {
+                for (const drawing of clonedData.layers) {
+                    const bgId = drawing?.background_layer_id;
+                    if (
+                        typeof bgId === 'string' &&
+                        remappedDrawingIds.has(bgId)
+                    ) {
+                        drawing.background_layer_id =
+                            remappedDrawingIds.get(bgId);
+                    }
                 }
             }
         }
@@ -16097,15 +16163,9 @@ export class Font extends ModelBase {
             )
         ];
         // Process in font order so multi-select inserts stay next to sources.
-        uniqueNames.sort((a, b) => {
-            const indexA = this._data.glyphs.findIndex(
-                (g: Unsafe) => g.name === a
-            );
-            const indexB = this._data.glyphs.findIndex(
-                (g: Unsafe) => g.name === b
-            );
-            return indexA - indexB;
-        });
+        uniqueNames.sort(
+            (a, b) => this.findGlyphIndex(a) - this.findGlyphIndex(b)
+        );
         const toDuplicate = uniqueNames.filter((name) => this.findGlyph(name));
         assertCanAddGlyphs(toDuplicate.length);
         return withBridgeTransaction(
@@ -16113,6 +16173,7 @@ export class Font extends ModelBase {
             'model-edit',
             null,
             () => {
+                const existingDrawingIds = this._collectExistingDrawingIds();
                 const created: Glyph[] = [];
                 for (const name of toDuplicate) {
                     const glyph = this.findGlyph(name);
@@ -16120,7 +16181,9 @@ export class Font extends ModelBase {
                         continue;
                     }
                     const newName = this.allocateUniqueGlyphName(name);
-                    created.push(this.duplicateGlyph(glyph, newName));
+                    created.push(
+                        this.duplicateGlyph(glyph, newName, existingDrawingIds)
+                    );
                 }
                 return created;
             }

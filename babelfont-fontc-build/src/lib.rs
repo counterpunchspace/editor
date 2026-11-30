@@ -4511,12 +4511,10 @@ fn canonical_subset_key_from_sorted_unique(glyph_names: &[String]) -> String {
 /// This function walks every glyph in the closure, collects `Shape::Component`
 /// references, and transitively adds them — guaranteeing that component glyphs
 /// stay in the subset and their references remain live for incremental patching.
-fn expand_closure_with_component_deps(font: &babelfont::Font, result: &mut Vec<String>) {
-    // A5: Build O(1) name → glyph index up-front so the inner loop does a
-    // HashMap lookup instead of an O(total_glyphs) iter().find() per glyph.
-    let glyph_index: HashMap<&str, &babelfont::Glyph> =
-        font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
-
+fn expand_closure_with_component_deps_with_index(
+    glyph_index: &HashMap<&str, &babelfont::Glyph>,
+    result: &mut Vec<String>,
+) {
     let mut closure_set: HashSet<String> = result.iter().cloned().collect();
     let mut queue: Vec<String> = result.clone();
 
@@ -4532,22 +4530,21 @@ fn expand_closure_with_component_deps(font: &babelfont::Font, result: &mut Vec<S
                 if let babelfont::Shape::Component(component) = shape {
                     let ref_name = component.reference.to_string();
                     if closure_set.insert(ref_name.clone()) {
+                        result.push(ref_name.clone());
                         queue.push(ref_name);
                     }
                 }
             }
         }
     }
+}
 
-    // Add any newly discovered glyphs to the result
-    if closure_set.len() > result.len() {
-        let original: HashSet<String> = result.iter().cloned().collect();
-        for name in closure_set {
-            if !original.contains(&name) {
-                result.push(name);
-            }
-        }
-    }
+fn expand_closure_with_component_deps(font: &babelfont::Font, result: &mut Vec<String>) {
+    // A5: Build O(1) name → glyph index up-front so the inner loop does a
+    // HashMap lookup instead of an O(total_glyphs) iter().find() per glyph.
+    let glyph_index: HashMap<&str, &babelfont::Glyph> =
+        font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
+    expand_closure_with_component_deps_with_index(&glyph_index, result);
 }
 
 fn compute_layout_closure_cached_internal(
@@ -4618,19 +4615,21 @@ fn compute_layout_closure_cached_internal(
     drop(_compute_span);
 
     let _normalize_span = PerfSpan::start("layout_closure_cached.normalize");
-    let mut result: Vec<String> = closure_set.into_iter().map(|s| s.to_string()).collect();
-    let loaded_names: HashSet<String> = font
-        .glyphs
-        .iter()
-        .map(|glyph| glyph.name.to_string())
+    // Build a single borrowed name -> Glyph index (zero String clones) and reuse
+    // it for both loaded-glyph filtering and transitive component expansion.
+    let glyph_index: HashMap<&str, &babelfont::Glyph> =
+        font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
+    let mut result: Vec<String> = closure_set
+        .into_iter()
+        .filter(|name| glyph_index.contains_key(name.as_str()))
+        .map(|s| s.to_string())
         .collect();
-    result.retain(|name| loaded_names.contains(name));
 
     // Phase A5 benchmark point: index-based glyph lookup for component dependencies.
     let _component_deps_span = PerfSpan::start("layout_closure_cached.normalize.component_deps");
     // Expand closure to include transitively referenced component glyphs
     // so that RetainGlyphs does not decompose them out of the subset.
-    expand_closure_with_component_deps(&font, &mut result);
+    expand_closure_with_component_deps_with_index(&glyph_index, &mut result);
     drop(_component_deps_span);
 
     result.sort();
@@ -6469,14 +6468,17 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             (None, None) => {}
         }
     }
-    let added_new_glyph = {
+    // CW-05: take CANONICAL_GLYPH_INDEX_CACHE before locking FONT_CACHE so the
+    // two mutexes are never nested.
+    let mut taken_index = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap().take();
+    let (added_new_glyph, components_changed) = {
         let mut font_guard = FONT_CACHE.lock().unwrap();
         let Some(font_arc) = font_guard.as_mut() else {
             drop(font_guard);
+            *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = taken_index;
             return rebuild_caches_from_ydoc_set();
         };
         let font = Arc::make_mut(font_arc);
-        let mut index_guard = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
 
         // Remove deleted glyphs and old names of renamed glyphs BEFORE updating
         // by index so `font.glyphs` removals never shift indices under `index_map`.
@@ -6484,7 +6486,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             font.glyphs
                 .0
                 .retain(|g| !names_to_remove.contains(g.name.as_str()));
-            *index_guard = Some(
+            taken_index = Some(
                 font.glyphs
                     .iter()
                     .enumerate()
@@ -6493,7 +6495,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             );
         }
 
-        let index_map = index_guard.get_or_insert_with(|| {
+        let index_map = taken_index.get_or_insert_with(|| {
             font.glyphs
                 .iter()
                 .enumerate()
@@ -6540,14 +6542,36 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         }
         (added_new_glyph, components_changed)
     };
-    let (added_new_glyph, components_changed) = added_new_glyph;
+    *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = taken_index;
 
     // Keep SUBSET_FONT_CACHE coherent in-place after dropping FONT_CACHE.
-    // Deletions, renames, or newly inserted glyphs change the glyph universe,
-    // so drop SUBSET_FONT_CACHE rather than mutating it under a stale subset_key.
+    // Deletions, renames, newly inserted glyphs, component-graph changes, or a
+    // drawing at a station previously pruned from `subset_font.masters` all
+    // require rebuilding the subset rather than patching in place.
     {
         let mut subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
-        if !names_to_remove.is_empty() || added_new_glyph {
+        let subset_lacks_patched_station =
+            subset_guard.as_ref().is_some_and(|(_, _, subset_font)| {
+                let stations: HashSet<&str> =
+                    subset_font.masters.iter().map(|m| m.id.as_str()).collect();
+                decoded_shards.iter().any(|(_, maybe_glyph)| {
+                    maybe_glyph.as_ref().is_some_and(|glyph| {
+                        subset_font.glyphs.get(glyph.name.as_str()).is_some()
+                            && glyph.layers.iter().any(|layer| {
+                                matches!(
+                                    &layer.master,
+                                    babelfont::LayerType::DefaultForMaster(id)
+                                        if !stations.contains(id.as_str())
+                                )
+                            })
+                    })
+                })
+            });
+        if !names_to_remove.is_empty()
+            || added_new_glyph
+            || components_changed
+            || subset_lacks_patched_station
+        {
             *subset_guard = None;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
         } else if let Some((_, ref mut cached_epoch, ref mut subset_font)) = *subset_guard {
@@ -8357,7 +8381,8 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|(_, epoch, _)| *epoch)
+                    .map(|(_, epoch, _)| *epoch),
+                "layoutClosureCleared": LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().is_none()
             }
         });
         serde_json::to_string(&result).map_err(|e| {
@@ -9507,25 +9532,30 @@ fn close_layout_from_fea_names(
     glyph_names: &[String],
     seed_names: &[String],
 ) -> Result<Vec<String>, String> {
-    let mut font = Font::new();
-    for name in glyph_names {
-        font.glyphs.push(Glyph::new(name));
-    }
     // `PossiblyAutomaticCode` is deliberately not a public babelfont type.
-    // Build the public Font through its JSON boundary rather than depending on
-    // a private implementation detail of the pinned upstream crate.
+    // Roundtrip an EMPTY Font (0 glyphs) through JSON to attach feature_code
+    // without serializing/deserializing thousands of Glyph structs.
     let mut font_value =
-        serde_json::to_value(font).map_err(|e| format!("Failed to serialize font: {e}"))?;
+        serde_json::to_value(Font::new()).map_err(|e| format!("Failed to serialize font: {e}"))?;
     font_value["features"]["prefixes"]["anonymous"] = serde_json::json!({
         "code": feature_code,
         "automatic": false,
     });
-    let font: Font =
+    let mut font: Font =
         serde_json::from_value(font_value).map_err(|e| format!("Failed to construct font: {e}"))?;
 
     let glyph_set: HashSet<SmolStr> = seed_names.iter().cloned().map(SmolStr::from).collect();
-    let closure_set = babelfont::close_layout(&font, glyph_set)
-        .map_err(|e| format!("Layout closure computation failed: {:?}", e))?;
+    let closure_set = if let Ok(graph) =
+        gsub_closure::GsubClosureGraph::build_with_universe(&font, glyph_names)
+    {
+        graph.close(&glyph_set)
+    } else {
+        for name in glyph_names {
+            font.glyphs.push(Glyph::new(name));
+        }
+        babelfont::close_layout(&font, glyph_set)
+            .map_err(|e| format!("Layout closure computation failed: {:?}", e))?
+    };
 
     let mut result: Vec<String> = closure_set.into_iter().map(|s| s.to_string()).collect();
     result.sort();
@@ -9957,7 +9987,10 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                 }
             }
             let mut kerning_font = (*base_filtered_arc).clone();
-            apply_kerning_overlay_entries_to_font(&mut kerning_font, &kerning_overlay_entries);
+            apply_kerning_overlay_entries_to_filtered_subset_font(
+                &mut kerning_font,
+                &kerning_overlay_entries,
+            );
             kerning_font
         } else {
             let (base_filtered_arc, _) = get_or_populate_filtered_base_font(
@@ -9971,7 +10004,10 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
         }
     };
     if !kerning_overlay_entries.is_empty() && preview_dirty_glyphs_for_cache.is_some() {
-        apply_kerning_overlay_entries_to_font(&mut filtered_font, &kerning_overlay_entries);
+        apply_kerning_overlay_entries_to_filtered_subset_font(
+            &mut filtered_font,
+            &kerning_overlay_entries,
+        );
     }
 
     let compiled = compile_filtered_with_feature_debug_context(
@@ -9999,18 +10035,45 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
     Ok(compiled)
 }
 
-fn apply_kerning_overlay_entries_to_font(
+fn apply_kerning_overlay_entries_to_font_inner(
     font: &mut babelfont::Font,
     entries: &[PreviewKerningOverlayEntry],
+    prune_to_retained: bool,
 ) {
+    let retained: Option<HashSet<SmolStr>> = if prune_to_retained {
+        Some(font.glyphs.iter().map(|g| g.name.clone()).collect())
+    } else {
+        None
+    };
     for entry in entries {
-        let Some(master) = font.masters.iter_mut().find(|m| m.id == entry.master_id) else {
-            continue;
-        };
         let key = (
             SmolStr::from(entry.first_key.as_str()),
             SmolStr::from(entry.second_key.as_str()),
         );
+        if entry.value.is_some() {
+            if let Some(ref retained_glyphs) = retained {
+                let keep = if entry.is_rtl {
+                    // Match `RetainGlyphs`: RTL pairs can swap first/second groups
+                    // (`Font::kern_groups_with_rtl_swaps`), so keep `@group` keys
+                    // and drop only pairs naming a pruned glyph.
+                    let keeps = |k: &SmolStr| k.starts_with('@') || retained_glyphs.contains(k);
+                    keeps(&key.0) && keeps(&key.1)
+                } else {
+                    (retained_glyphs.contains(&key.0)
+                        || (key.0.starts_with('@')
+                            && font.first_kern_groups.contains_key(&key.0[1..])))
+                        && (retained_glyphs.contains(&key.1)
+                            || (key.1.starts_with('@')
+                                && font.second_kern_groups.contains_key(&key.1[1..])))
+                };
+                if !keep {
+                    continue;
+                }
+            }
+        }
+        let Some(master) = font.masters.iter_mut().find(|m| m.id == entry.master_id) else {
+            continue;
+        };
         let target = if entry.is_rtl {
             &mut master.kerning_rtl
         } else {
@@ -10025,6 +10088,20 @@ fn apply_kerning_overlay_entries_to_font(
             }
         }
     }
+}
+
+fn apply_kerning_overlay_entries_to_font(
+    font: &mut babelfont::Font,
+    entries: &[PreviewKerningOverlayEntry],
+) {
+    apply_kerning_overlay_entries_to_font_inner(font, entries, false);
+}
+
+fn apply_kerning_overlay_entries_to_filtered_subset_font(
+    font: &mut babelfont::Font,
+    entries: &[PreviewKerningOverlayEntry],
+) {
+    apply_kerning_overlay_entries_to_font_inner(font, entries, true);
 }
 
 fn get_or_populate_filtered_base_font(
@@ -10140,7 +10217,10 @@ fn try_fast_patch_kerning_gpos(
     gpos_opts.skip_outlines = true;
     gpos_opts.produce_varc_table = false;
     let mut kerning_font = clone_font_without_shapes(base_filtered);
-    apply_kerning_overlay_entries_to_font(&mut kerning_font, kerning_overlay_entries);
+    apply_kerning_overlay_entries_to_filtered_subset_font(
+        &mut kerning_font,
+        kerning_overlay_entries,
+    );
     let gpos_ttf = compile_filtered_with_feature_debug_context(
         kerning_font,
         &gpos_opts,
@@ -21213,5 +21293,406 @@ mod tests {
         let with_bg = collect_component_closure(&list, &["A"], true);
         assert!(with_bg.contains("BG"));
         assert!(!with_bg.contains("Unused"));
+    }
+
+    #[test]
+    fn m18_apply_kerning_overlay_to_filtered_subset_prunes_out_of_subset_keys() {
+        let mut font = babelfont::Font::new();
+        let mut master =
+            babelfont::Master::new("Regular", "m0", fontdrasil::coords::DesignLocation::new());
+        master.id = "m0".to_string();
+        font.masters.push(master);
+        font.glyphs.push(babelfont::Glyph::new("A"));
+        font.glyphs.push(babelfont::Glyph::new("V"));
+        font.first_kern_groups
+            .insert(SmolStr::from("MMK_L_A"), vec![SmolStr::from("A")]);
+        font.second_kern_groups
+            .insert(SmolStr::from("MMK_R_V"), vec![SmolStr::from("V")]);
+
+        let entries = vec![
+            // Retained glyph + retained group: must be inserted.
+            PreviewKerningOverlayEntry {
+                master_id: "m0".to_string(),
+                is_rtl: false,
+                first_key: "@MMK_L_A".to_string(),
+                second_key: "V".to_string(),
+                value: Some(-40),
+            },
+            // Out-of-subset glyph: must be pruned.
+            PreviewKerningOverlayEntry {
+                master_id: "m0".to_string(),
+                is_rtl: false,
+                first_key: "A".to_string(),
+                second_key: "Z_missing".to_string(),
+                value: Some(-25),
+            },
+            // Out-of-subset LTR group: must be pruned.
+            PreviewKerningOverlayEntry {
+                master_id: "m0".to_string(),
+                is_rtl: false,
+                first_key: "@MMK_L_MISSING".to_string(),
+                second_key: "V".to_string(),
+                value: Some(-15),
+            },
+            // RTL pair with out-of-subset glyph: must be pruned.
+            PreviewKerningOverlayEntry {
+                master_id: "m0".to_string(),
+                is_rtl: true,
+                first_key: "A".to_string(),
+                second_key: "Z_missing".to_string(),
+                value: Some(-30),
+            },
+            // RTL pair with retained glyph + @group: must be kept.
+            PreviewKerningOverlayEntry {
+                master_id: "m0".to_string(),
+                is_rtl: true,
+                first_key: "@MMK_R_V".to_string(),
+                second_key: "A".to_string(),
+                value: Some(-20),
+            },
+        ];
+
+        apply_kerning_overlay_entries_to_filtered_subset_font(&mut font, &entries);
+
+        let m = &font.masters[0];
+        assert_eq!(
+            m.kerning
+                .get(&(SmolStr::from("@MMK_L_A"), SmolStr::from("V"))),
+            Some(&-40)
+        );
+        assert!(
+            !m.kerning
+                .contains_key(&(SmolStr::from("A"), SmolStr::from("Z_missing"))),
+            "out-of-subset glyph pair must be pruned from filtered subset"
+        );
+        assert!(
+            !m.kerning
+                .contains_key(&(SmolStr::from("@MMK_L_MISSING"), SmolStr::from("V"))),
+            "out-of-subset LTR group pair must be pruned from filtered subset"
+        );
+        assert!(
+            !m.kerning_rtl
+                .contains_key(&(SmolStr::from("A"), SmolStr::from("Z_missing"))),
+            "out-of-subset RTL glyph pair must be pruned from filtered subset"
+        );
+        assert_eq!(
+            m.kerning_rtl
+                .get(&(SmolStr::from("@MMK_R_V"), SmolStr::from("A"))),
+            Some(&-20)
+        );
+    }
+
+    #[test]
+    fn m18_splice_hvar_with_omitted_mini_hvar_matches_full_fontc_when_widths_equalize() {
+        use read_fonts::{FontRef, TableProvider};
+        use write_fonts::FontBuilder;
+
+        let wght = babelfont::Tag::new(b"wght");
+        let build_vf = |a_bold_width: f32| -> babelfont::Font {
+            let mut font = babelfont::Font::new();
+            font.upm = 1000;
+            let mut axis = babelfont::Axis::new("Weight".to_string(), wght);
+            axis.min = Some(fontdrasil::coords::UserCoord::new(400.0));
+            axis.default = Some(fontdrasil::coords::UserCoord::new(400.0));
+            axis.max = Some(fontdrasil::coords::UserCoord::new(700.0));
+            font.axes.push(axis);
+
+            let mut m0 = babelfont::Master::new(
+                "Regular",
+                "m0",
+                fontdrasil::coords::DesignLocation::from(vec![(
+                    wght,
+                    fontdrasil::coords::DesignCoord::new(400.0),
+                )]),
+            );
+            m0.id = "m0".to_string();
+            let mut m1 = babelfont::Master::new(
+                "Bold",
+                "m1",
+                fontdrasil::coords::DesignLocation::from(vec![(
+                    wght,
+                    fontdrasil::coords::DesignCoord::new(700.0),
+                )]),
+            );
+            m1.id = "m1".to_string();
+            font.masters.push(m0);
+            font.masters.push(m1);
+
+            let make_rect_glyph = |name: &str, w0: f32, w1: f32, x_shift_bold: f64| {
+                let mut g = babelfont::Glyph::new(name);
+                g.exported = true;
+                for (mid, width, dx) in [("m0", w0, 0.0), ("m1", w1, x_shift_bold)] {
+                    let mut l = babelfont::Layer::new(width);
+                    l.id = Some(mid.to_string());
+                    l.master = babelfont::LayerType::DefaultForMaster(mid.to_string());
+                    let mut p = babelfont::Path::default();
+                    p.closed = true;
+                    p.nodes = vec![
+                        babelfont::Node {
+                            x: 50.0,
+                            y: 0.0,
+                            nodetype: babelfont::NodeType::Line,
+                            ..Default::default()
+                        },
+                        babelfont::Node {
+                            x: 350.0 + dx,
+                            y: 0.0,
+                            nodetype: babelfont::NodeType::Line,
+                            ..Default::default()
+                        },
+                        babelfont::Node {
+                            x: 350.0 + dx,
+                            y: 700.0,
+                            nodetype: babelfont::NodeType::Line,
+                            ..Default::default()
+                        },
+                        babelfont::Node {
+                            x: 50.0,
+                            y: 700.0,
+                            nodetype: babelfont::NodeType::Line,
+                            ..Default::default()
+                        },
+                    ];
+                    l.shapes.push(babelfont::Shape::Path(p));
+                    g.layers.push(l);
+                }
+                g
+            };
+
+            font.glyphs
+                .push(make_rect_glyph(".notdef", 500.0, 500.0, 0.0));
+            font.glyphs
+                .push(make_rect_glyph("A", 500.0, a_bold_width, 100.0));
+            font.glyphs.push(make_rect_glyph("B", 600.0, 800.0, 120.0));
+            font
+        };
+
+        let opts = CompilationOptions {
+            skip_kerning: true,
+            skip_features: true,
+            skip_metrics: false,
+            skip_outlines: false,
+            dont_use_production_names: true,
+            drop_incompatible_paths: false,
+            produce_varc_table: false,
+            ..Default::default()
+        };
+
+        // 1. Base VF: A varies 500 -> 700, B varies 600 -> 800.
+        let base_font = build_vf(700.0);
+        let base_ttf = fontc::generate_font(
+            Box::new(BabelfontIrSource::new(base_font, opts.clone())),
+            fontc::Options::default(),
+        )
+        .expect("base VF compile");
+        let base_order =
+            fast_ttf_patch::extract_ttf_glyph_order(&base_ttf).expect("base glyph order");
+
+        // 2. Edited VF: A's master widths become equal (500 -> 500); B stays 600 -> 800.
+        let edited_full = build_vf(500.0);
+        let full_ttf = fontc::generate_font(
+            Box::new(BabelfontIrSource::new(edited_full.clone(), opts.clone())),
+            fontc::Options::default(),
+        )
+        .expect("full edited VF compile");
+
+        // 3. Mini-font containing only .notdef + edited A (both constant width 500 -> 500).
+        let mut mini_font = edited_full;
+        mini_font
+            .glyphs
+            .0
+            .retain(|g| g.name == ".notdef" || g.name == "A");
+        let mini_ttf_raw = fontc::generate_font(
+            Box::new(BabelfontIrSource::new(mini_font, opts)),
+            fontc::Options::default(),
+        )
+        .expect("mini VF compile");
+
+        // Strip HVAR from mini_ttf if fontc emitted a zero-delta HVAR so we
+        // deterministically exercise the omitted-mini-HVAR splice path.
+        let mini_ref = FontRef::new(&mini_ttf_raw).unwrap();
+        let mini_ttf = if mini_ref
+            .table_data(read_fonts::types::Tag::new(b"HVAR"))
+            .is_some()
+        {
+            let mut builder = FontBuilder::new();
+            for rec in mini_ref.table_directory.table_records() {
+                if rec.tag() == read_fonts::types::Tag::new(b"HVAR") {
+                    continue;
+                }
+                let raw = mini_ref.table_data(rec.tag()).unwrap().as_bytes().to_vec();
+                builder.add_raw(rec.tag(), raw);
+            }
+            builder.build()
+        } else {
+            mini_ttf_raw
+        };
+        assert!(
+            FontRef::new(&mini_ttf)
+                .unwrap()
+                .table_data(read_fonts::types::Tag::new(b"HVAR"))
+                .is_none(),
+            "test precondition: mini_ttf must omit HVAR"
+        );
+
+        let patched_ttf = fast_ttf_patch::splice_glyphs_into_ttf(
+            &base_ttf,
+            &base_order,
+            &mini_ttf,
+            &[SmolStr::from("A")],
+        )
+        .expect("splice_glyphs_into_ttf must handle variable mini_font omitting HVAR");
+
+        // Compare default hmtx advances + HVAR deltas at Bold (normalized wght=+1.0)
+        // between patched_ttf and full_ttf for every glyph.
+        let patched_ref = FontRef::new(&patched_ttf).unwrap();
+        let full_ref = FontRef::new(&full_ttf).unwrap();
+        let bold_coord = [read_fonts::types::F2Dot14::from_f32(1.0)];
+
+        for (gid, name) in base_order.iter().enumerate() {
+            let gid_val = read_fonts::types::GlyphId::new(gid as u32);
+            let p_adv = patched_ref.hmtx().unwrap().advance(gid_val).unwrap();
+            let f_adv = full_ref.hmtx().unwrap().advance(gid_val).unwrap();
+            assert_eq!(p_adv, f_adv, "default advance mismatch for {name}");
+
+            let p_delta = patched_ref
+                .hvar()
+                .unwrap()
+                .advance_width_delta(gid_val, &bold_coord)
+                .unwrap()
+                .to_i32();
+            let f_delta = full_ref
+                .hvar()
+                .unwrap()
+                .advance_width_delta(gid_val, &bold_coord)
+                .unwrap()
+                .to_i32();
+            assert_eq!(
+                p_delta, f_delta,
+                "Bold HVAR advance delta mismatch for {name} (patched={p_delta}, full={f_delta})"
+            );
+        }
+    }
+
+    #[test]
+    fn m18_close_layout_from_fea_names_closes_rules_without_glyph_json_roundtrip() {
+        let fea = "feature ss01 { sub a by a.ss01; sub [b - c] by [b.ss01 - c.ss01]; } ss01;";
+        let glyph_names: Vec<String> = ["a", "b", "c", "a.ss01", "b.ss01", "c.ss01"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let seeds = vec!["a".to_string(), "b".to_string()];
+        let closed = close_layout_from_fea_names(fea, &glyph_names, &seeds).unwrap();
+        assert_eq!(
+            closed,
+            vec![
+                "a".to_string(),
+                "a.ss01".to_string(),
+                "b".to_string(),
+                "b.ss01".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn m18_patch_seeded_glyph_shards_clears_subset_on_component_change() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "Test");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            let masters = font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let m0 = masters.insert(&mut txn, 0, yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(&mut txn, "id", "m0");
+            let m0_name = m0.insert(&mut txn, "name", yrs::MapPrelim::<yrs::Any>::new());
+            m0_name.insert(&mut txn, "dflt", "Regular");
+            m0.insert(&mut txn, "location", yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(&mut txn, "metrics", yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(&mut txn, "guides", yrs::ArrayPrelim::default());
+            m0.insert(&mut txn, "kerning", yrs::MapPrelim::<yrs::Any>::new());
+            m0.insert(
+                &mut txn,
+                "format_specific",
+                yrs::MapPrelim::<yrs::Any>::new(),
+            );
+            let features = font_map.insert(&mut txn, "features", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "classes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "prefixes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "features", yrs::ArrayPrelim::default());
+            let order = font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::default());
+            order.push_back(&mut txn, "A");
+            order.push_back(&mut txn, "B");
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let make_glyph_shard = |name: &str, comp_ref: Option<&str>| {
+            let doc = yrs::Doc::new();
+            {
+                let mut txn = doc.transact_mut();
+                let g_map = txn.get_or_insert_map("glyph");
+                g_map.insert(&mut txn, "name", name);
+                g_map.insert(&mut txn, "category", "Base");
+                g_map.insert(&mut txn, "exported", true);
+                let layers = g_map.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+                let l0 = layers.insert(&mut txn, "m0", yrs::MapPrelim::<yrs::Any>::new());
+                l0.insert(&mut txn, "id", "m0");
+                l0.insert(&mut txn, "width", 500.0f64);
+                let shapes = l0.insert(&mut txn, "shapes", yrs::ArrayPrelim::default());
+                if let Some(target) = comp_ref {
+                    let comp = shapes.insert(&mut txn, 0, yrs::MapPrelim::<yrs::Any>::new());
+                    comp.insert(&mut txn, "reference", target);
+                }
+                l0.insert(&mut txn, "anchors", yrs::ArrayPrelim::default());
+                l0.insert(&mut txn, "guides", yrs::ArrayPrelim::default());
+                l0.insert(
+                    &mut txn,
+                    "format_specific",
+                    yrs::MapPrelim::<yrs::Any>::new(),
+                );
+                let master_ref = l0.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+                master_ref.insert(&mut txn, "type", "DefaultForMaster");
+                master_ref.insert(&mut txn, "master", "m0");
+            }
+            let bytes = doc
+                .transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default());
+            bytes
+        };
+
+        seed_ydoc_document("font-core", &core_state).unwrap();
+        seed_ydoc_document("glyph:id-a", &make_glyph_shard("A", None)).unwrap();
+        seed_ydoc_document("glyph:id-b", &make_glyph_shard("B", None)).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+
+        // Populate SUBSET_FONT_CACHE with ["A"].
+        let subset_font = build_subset_font_from_closure_subset(&["A".to_string()]).unwrap();
+        store_subset_font_cache("A", &subset_font).unwrap();
+        assert!(SUBSET_FONT_CACHE.lock().unwrap().is_some());
+
+        // Replace glyph:id-a so A now references component B.
+        seed_ydoc_document("glyph:id-a", &make_glyph_shard("A", Some("B"))).unwrap();
+        patch_seeded_glyph_shards_into_font_cache(r#"["id-a"]"#).unwrap();
+
+        assert!(
+            SUBSET_FONT_CACHE.lock().unwrap().is_none(),
+            "SUBSET_FONT_CACHE must be cleared when patched glyph shard changes components"
+        );
+        assert_eq!(SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed), 0);
+
+        reset_ydoc_set();
     }
 }

@@ -3176,15 +3176,27 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!catalogDirty && depsGlyphs.size === 0) {
             return;
         }
-        const fontJson = this._currentFontJson();
-        if (!fontJson) {
-            return;
+        const hasGlyphRemove = entries.some((entry) => {
+            if (entry.op !== 'remove') {
+                return false;
+            }
+            const path = pathFromCommittedEntry(entry);
+            return (
+                path[0] === 'glyphs' && path.length === 2 && Boolean(path[1])
+            );
+        });
+        let deletedGlyphIds: string[] = [];
+        if (hasGlyphRemove) {
+            const fontJson = this._currentFontJson();
+            if (!fontJson) {
+                return;
+            }
+            deletedGlyphIds = deletedGlyphIdsFromCommittedEntries(
+                entries,
+                fontJson,
+                context.documentId
+            );
         }
-        const deletedGlyphIds = deletedGlyphIdsFromCommittedEntries(
-            entries,
-            fontJson,
-            context.documentId
-        );
         const catalogGlyphs = [...catalogGlyphSet];
         // Glyphs this commit added, by name: their catalog entry is keyed by
         // the id the add gave them. Keep the added record as a fallback in case

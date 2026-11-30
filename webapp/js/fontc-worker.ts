@@ -1780,7 +1780,10 @@ self.onmessage = async (event) => {
                 const parsedResult = parseRustResultJson<{
                     skipped?: string;
                     changedGlyphs?: unknown;
-                    workerCacheStatus?: unknown;
+                    workerCacheStatus?: {
+                        layoutClosureCleared?: boolean;
+                        [key: string]: unknown;
+                    };
                 } | null>(resultJson, 'apply_yjs_update');
                 const wasSkipped = parsedResult?.skipped != null;
                 if (!wasSkipped) {
@@ -1789,13 +1792,18 @@ self.onmessage = async (event) => {
                     cachedPreviewClosureGlyphCount = null;
                     // Rust clears the primed layout-closure cache for any
                     // successful no-glyph update because it rebuilds top-level
-                    // feature caches from the Y.Doc. Mirror that invalidation in
+                    // feature caches from the Y.Doc, and may also clear it
+                    // internally (e.g. station pruned from subset, cold sparse
+                    // rebuild, or feature refresh). Mirror that invalidation in
                     // the worker-side subset sentinel so the next compile always
                     // re-primes closure state instead of reusing a stale key.
-                    // However, if the sender explicitly passed
-                    // invalidateLayoutClosure: false, respect that — visual
-                    // drawing-scoped edits must not clear the closure cache.
-                    if (invalidateLayoutClosure !== false) {
+                    const rustClearedClosure =
+                        parsedResult?.workerCacheStatus
+                            ?.layoutClosureCleared === true;
+                    if (
+                        invalidateLayoutClosure !== false ||
+                        rustClearedClosure
+                    ) {
                         cachedBaseSubsetKey = null;
                         cachedClosureGlyphCount = null;
                         fontCacheEpoch += 1;

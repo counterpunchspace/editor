@@ -132,6 +132,16 @@ fn persist_layer_cache(cache_key: &str, layer_cache: &RefCell<HashMap<String, La
 /// `Aacute`, so a change to `A` must reach it even when `Aacute` itself was
 /// never fetched.
 fn record_component_dependencies(font: &babelfont::Font, layer: &Layer, glyph_name: &str) {
+    // Fast path: path-only glyphs (~70%+ of a font) have no component
+    // dependencies. Stale reverse edges when a glyph's last component is
+    // removed are pruned in `clear_outline_cache_for_glyph`.
+    if !layer
+        .shapes
+        .iter()
+        .any(|shape| matches!(shape, Shape::Component(_)))
+    {
+        return;
+    }
     let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
     let dep_map = deps.get_or_insert_with(HashMap::new);
     let mut visited: HashSet<String> = HashSet::new();
@@ -259,8 +269,8 @@ pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
     to_invalidate.insert(glyph_name.to_string());
 
     {
-        let deps = COMPONENT_DEPENDENTS.lock().unwrap();
-        if let Some(ref dep_map) = *deps {
+        let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
+        if let Some(ref mut dep_map) = *deps {
             // BFS to find transitive dependents (e.g. A -> Aacute -> Aacute.ss01)
             let mut queue: Vec<String> = vec![glyph_name.to_string()];
             while let Some(base) = queue.pop() {
@@ -272,6 +282,13 @@ pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
                     }
                 }
             }
+            // Prune reverse-dependency edges pointing to `glyph_name` so removing
+            // a glyph's last component never leaves stale edges when
+            // `record_component_dependencies` skips locking for path-only glyphs.
+            dep_map.retain(|_, dependents| {
+                dependents.remove(glyph_name);
+                !dependents.is_empty()
+            });
         }
     }
 
@@ -1171,7 +1188,6 @@ where
     }
     invalidate_layer_cache_if_key_changed(&current_layer_cache_key);
 
-    let mut cached_by_name: HashMap<String, Vec<u8>> = HashMap::new();
     let mut glyphs_to_process: Vec<String> = Vec::new();
     {
         let cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
@@ -1199,9 +1215,7 @@ where
                 return Ok(packet);
             }
             for glyph_name in glyph_names {
-                if let Some(record) = cache.records.get(glyph_name) {
-                    cached_by_name.insert(glyph_name.clone(), record.clone());
-                } else {
+                if !cache.records.contains_key(glyph_name) {
                     glyphs_to_process.push(glyph_name.clone());
                 }
             }
@@ -1210,6 +1224,7 @@ where
         }
     }
 
+    let mut newly_encoded: Vec<(String, Vec<u8>)> = Vec::new();
     if !glyphs_to_process.is_empty() {
         let font_cow = load_font(&glyphs_to_process)?;
         let font: &babelfont::Font = font_cow.as_ref();
@@ -1219,7 +1234,7 @@ where
             layers: ensure_layer_cache_for_key(&current_layer_cache_key),
         };
         let layer_cache = &layer_cache_guard.layers;
-        let mut newly_encoded: Vec<(String, Vec<u8>)> = Vec::with_capacity(glyphs_to_process.len());
+        newly_encoded.reserve(glyphs_to_process.len());
 
         for glyph_name in &glyphs_to_process {
             if font.glyphs.get(glyph_name).is_none() {
@@ -1254,39 +1269,33 @@ where
             record_component_dependencies(font, &layer, glyph_name);
         }
 
-        {
-            let mut cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
-            if cache_guard.is_none() {
-                *cache_guard = Some(OverviewBinaryCache {
-                    location_json: normalized_location.to_string(),
-                    records: HashMap::new(),
-                    order: VecDeque::new(),
-                });
-            }
-            if let Some(ref mut cache) = *cache_guard {
-                for (name, record) in newly_encoded {
-                    cached_by_name.insert(name.clone(), record.clone());
-                    if !cache.records.contains_key(&name) {
-                        cache.order.push_back(name.clone());
-                    }
-                    cache.records.insert(name, record);
-                }
-                while cache.records.len() > MAX_OVERVIEW_BINARY_CACHE_ENTRIES {
-                    let Some(oldest) = cache.order.pop_front() else {
-                        break;
-                    };
-                    cache.records.remove(&oldest);
-                }
-            }
-        }
-
+        // CW-05: drop LAYER_CACHE guard before locking OVERVIEW_BINARY_CACHE.
         drop(layer_cache_guard);
+    }
+
+    // Insert newly encoded records, assemble the response packet directly from
+    // borrowed cache slices (zero per-record Vec<u8> clones), and evict LRU
+    // overflow afterward so a batch never drops its own results.
+    let mut cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
+    if cache_guard.is_none() {
+        *cache_guard = Some(OverviewBinaryCache {
+            location_json: normalized_location.to_string(),
+            records: HashMap::new(),
+            order: VecDeque::new(),
+        });
+    }
+    let cache = cache_guard.as_mut().unwrap();
+    for (name, record) in newly_encoded {
+        if !cache.records.contains_key(&name) {
+            cache.order.push_back(name.clone());
+        }
+        cache.records.insert(name, record);
     }
 
     let mut total_bytes = 4usize;
     let mut ordered_count = 0u32;
     for glyph_name in glyph_names {
-        if let Some(record) = cached_by_name.get(glyph_name) {
+        if let Some(record) = cache.records.get(glyph_name) {
             total_bytes += record.len();
             ordered_count += 1;
         }
@@ -1295,10 +1304,18 @@ where
     let mut packet = Vec::with_capacity(total_bytes);
     packet.extend_from_slice(&ordered_count.to_le_bytes());
     for glyph_name in glyph_names {
-        if let Some(record) = cached_by_name.get(glyph_name) {
+        if let Some(record) = cache.records.get(glyph_name) {
             packet.extend_from_slice(record);
         }
     }
+
+    while cache.records.len() > MAX_OVERVIEW_BINARY_CACHE_ENTRIES {
+        let Some(oldest) = cache.order.pop_front() else {
+            break;
+        };
+        cache.records.remove(&oldest);
+    }
+
     Ok(packet)
 }
 
@@ -1681,5 +1698,108 @@ mod tests {
         );
 
         clear_outline_cache();
+    }
+
+    #[test]
+    fn m18_removing_last_component_prunes_stale_reverse_dependency_edge() {
+        clear_outline_cache();
+
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "m0", DesignLocation::new());
+        master.id = "m0".to_string();
+        font.masters.push(master);
+
+        let mut base = babelfont::Glyph::new("A");
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        base.layers.push(l_a);
+
+        let mut comp = babelfont::Glyph::new("Aacute");
+        let mut l_comp = babelfont::Layer::new(500.0);
+        l_comp.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        l_comp.shapes.push(Shape::Component(babelfont::Component {
+            reference: "A".into(),
+            ..Default::default()
+        }));
+        comp.layers.push(l_comp);
+
+        font.glyphs.push(base);
+        font.glyphs.push(comp);
+
+        // Fetch Aacute while it references A -> records reverse edge A -> Aacute.
+        let _ = get_glyphs_overview_binary(&font, &["Aacute".to_string()], "{}").unwrap();
+        {
+            let deps = COMPONENT_DEPENDENTS.lock().unwrap();
+            assert!(
+                deps.as_ref()
+                    .and_then(|m| m.get("A"))
+                    .is_some_and(|set| set.contains("Aacute")),
+                "initial composite fetch must record A -> Aacute reverse dependency"
+            );
+        }
+
+        // Remove Aacute's last component and invalidate Aacute.
+        font.glyphs.get_mut("Aacute").unwrap().layers[0]
+            .shapes
+            .clear();
+        clear_outline_cache_for_glyph("Aacute");
+
+        // Re-fetch path-only Aacute (fast-path skips COMPONENT_DEPENDENTS lock).
+        let _ = get_glyphs_overview_binary(&font, &["Aacute".to_string()], "{}").unwrap();
+        {
+            let deps = COMPONENT_DEPENDENTS.lock().unwrap();
+            assert!(
+                !deps
+                    .as_ref()
+                    .and_then(|m| m.get("A"))
+                    .is_some_and(|set| set.contains("Aacute")),
+                "removing Aacute's last component must not leave a stale A -> Aacute edge"
+            );
+        }
+
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m18_interpolate_vertical_metrics_batches_shared_locations() {
+        let mut font = babelfont::Font::new();
+        let wght = babelfont::Tag::new(b"wght");
+        let mut axis = babelfont::Axis::new("Weight".to_string(), wght);
+        axis.min = Some(fontdrasil::coords::UserCoord::new(400.0));
+        axis.default = Some(fontdrasil::coords::UserCoord::new(400.0));
+        axis.max = Some(fontdrasil::coords::UserCoord::new(700.0));
+        font.axes.push(axis);
+
+        let mut m0 = babelfont::Master::new(
+            "Regular",
+            "m0",
+            DesignLocation::from(vec![(wght, fontdrasil::coords::DesignCoord::new(400.0))]),
+        );
+        m0.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m0.metrics.insert(babelfont::MetricType::Descender, -200);
+        m0.metrics.insert(babelfont::MetricType::WinDescent, 200);
+        m0.metrics.insert(
+            babelfont::MetricType::Custom("CustomMetric".to_string()),
+            100,
+        );
+
+        let mut m1 = babelfont::Master::new(
+            "Bold",
+            "m1",
+            DesignLocation::from(vec![(wght, fontdrasil::coords::DesignCoord::new(700.0))]),
+        );
+        m1.metrics.insert(babelfont::MetricType::Ascender, 900);
+        m1.metrics.insert(babelfont::MetricType::Descender, -240);
+        m1.metrics.insert(babelfont::MetricType::WinDescent, 240);
+        // CustomMetric intentionally absent in m1 (single-location metric).
+        font.masters.push(m0);
+        font.masters.push(m1);
+
+        let mid = DesignLocation::from(vec![(wght, fontdrasil::coords::DesignCoord::new(550.0))]);
+        let metrics = interpolate_vertical_metrics(&font, &mid, false).unwrap();
+        assert_eq!(metrics["Ascender"].as_f64(), Some(850.0));
+        assert_eq!(metrics["Descender"].as_f64(), Some(-220.0));
+        assert_eq!(metrics["WinDescent"].as_f64(), Some(-220.0));
+        assert_eq!(metrics["CustomMetric"].as_f64(), Some(100.0));
     }
 }

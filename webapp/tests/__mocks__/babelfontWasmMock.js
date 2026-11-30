@@ -417,6 +417,10 @@ initBabelfontWasm.set_preview_kerning_overlay = jest.fn(() =>
     JSON.stringify({ count: 0 })
 );
 initBabelfontWasm.set_compile_feature_overlay = jest.fn();
+initBabelfontWasm.prime_layout_closure_cache = jest.fn(() => 0);
+initBabelfontWasm.compile_cached_font_from_last_layout_closure = jest.fn(
+    () => new Uint8Array([0, 1, 0, 0])
+);
 initBabelfontWasm.prime_preview_layout_closure_cache = jest.fn(() => 0);
 initBabelfontWasm.compile_preview_cached_font_from_last_layout_closure =
     jest.fn(() => new Uint8Array([0, 1, 0, 0]));

@@ -97,6 +97,13 @@ export type RawFacts = {
         names: Record<string, string>;
         tables: Record<string, string | null>;
     };
+    compiledOutlines?: {
+        editing: Array<{ path: string; advance: number }> | null;
+        fresh: Array<{ path: string; advance: number }> | null;
+        freshHash?: string | null;
+        seedHash?: string | null;
+        error?: string;
+    };
 };
 
 export function locationKey(location: Location): string {
@@ -120,6 +127,16 @@ export type CollectBinaryFactsOptions = {
      * `fullFontCompilation.seedWorkerDocumentSet` + `compileCached`.
      */
     reuseFreshCompile?: boolean;
+    /**
+     * When provided, also compute `compiledOutlines` (worker seed hash,
+     * fresh compile cached to `window[cacheKey]`, and HarfBuzz-shaped
+     * `editing` + `fresh` outlines) in the same Playwright evaluate, saving
+     * a separate `readCompiledOutlines` IPC round-trip on the reference window.
+     */
+    readOutlines?: {
+        text: string;
+        location: Record<string, number>;
+    };
 };
 
 /**
@@ -134,14 +151,90 @@ export async function collectBinaryFacts(
     options?: CollectBinaryFactsOptions
 ): Promise<RawFacts> {
     return page.evaluate(
-        async ({ reuseFreshCompile, cacheKey }) => {
+        async ({ reuseFreshCompile, cacheKey, readOutlines }) => {
             const w = window as any;
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const font = w.currentFontModel;
             let bytes: Uint8Array | null = null;
             let binaryHash: string | undefined;
+            let seedHash: string | null = null;
             let compileError: string | null = null;
-            const cachedFresh = reuseFreshCompile ? w[cacheKey] : null;
+            const hashBytes = async (
+                inputBytes: Uint8Array
+            ): Promise<string> => {
+                if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
+                    const input =
+                        inputBytes.byteOffset === 0 &&
+                        inputBytes.byteLength ===
+                            inputBytes.buffer.byteLength &&
+                        inputBytes.buffer instanceof ArrayBuffer
+                            ? inputBytes
+                            : (() => {
+                                  const copy = new Uint8Array(
+                                      inputBytes.byteLength
+                                  );
+                                  copy.set(inputBytes);
+                                  return copy;
+                              })();
+                    const digest = await crypto.subtle.digest(
+                        'SHA-256',
+                        input as BufferSource
+                    );
+                    return Array.from(new Uint8Array(digest))
+                        .map((b) => b.toString(16).padStart(2, '0'))
+                        .join('');
+                }
+                let hash = 2166136261;
+                for (let i = 0; i < inputBytes.length; i++) {
+                    hash ^= inputBytes[i];
+                    hash = Math.imul(hash, 16777619);
+                }
+                return `fnv32:${inputBytes.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+            };
+            const hashDocumentSet = async (
+                docs: Array<{ documentId: string; bytes: Uint8Array }> | null
+            ): Promise<string | null> => {
+                if (!Array.isArray(docs) || docs.length === 0) {
+                    return null;
+                }
+                const sorted = [...docs].sort((a, b) =>
+                    a.documentId < b.documentId
+                        ? -1
+                        : a.documentId > b.documentId
+                          ? 1
+                          : 0
+                );
+                const encoder = new TextEncoder();
+                const encodedIds = sorted.map((doc) =>
+                    encoder.encode(doc.documentId)
+                );
+                let totalLen = 0;
+                for (let i = 0; i < sorted.length; i++) {
+                    totalLen +=
+                        4 +
+                        encodedIds[i].byteLength +
+                        4 +
+                        sorted[i].bytes.byteLength;
+                }
+                const combined = new Uint8Array(totalLen);
+                const view = new DataView(combined.buffer);
+                let offset = 0;
+                for (let i = 0; i < sorted.length; i++) {
+                    const idBytes = encodedIds[i];
+                    const docBytes = sorted[i].bytes;
+                    view.setUint32(offset, idBytes.byteLength, true);
+                    offset += 4;
+                    combined.set(idBytes, offset);
+                    offset += idBytes.byteLength;
+                    view.setUint32(offset, docBytes.byteLength, true);
+                    offset += 4;
+                    combined.set(docBytes, offset);
+                    offset += docBytes.byteLength;
+                }
+                return hashBytes(combined);
+            };
+            const cachedFresh =
+                reuseFreshCompile && !readOutlines ? w[cacheKey] : null;
             if (cachedFresh?.bytes instanceof Uint8Array) {
                 bytes = cachedFresh.bytes;
                 if (typeof cachedFresh.hash === 'string') {
@@ -149,35 +242,35 @@ export async function collectBinaryFacts(
                 }
             } else {
                 try {
+                    const documents =
+                        w.fontManager.buildWorkerSeedDocumentSet();
+                    if (readOutlines) {
+                        seedHash = await hashDocumentSet(documents);
+                    }
                     await w.fullFontCompilation.seedWorkerDocumentSet(
-                        w.fontManager.buildWorkerSeedDocumentSet()
+                        documents
                     );
                     w.fullFontCompilation.setCompileFeatureOverlay('');
                     const compiled = await w.fullFontCompilation.compileCached(
                         'user',
-                        'fuzz-binary-check.ttf'
+                        readOutlines
+                            ? 'fuzz-fresh.ttf'
+                            : 'fuzz-binary-check.ttf'
                     );
                     bytes = new Uint8Array(compiled.result);
                 } catch (error) {
+                    if (readOutlines) {
+                        w[cacheKey] = null;
+                    }
                     compileError =
                         error instanceof Error ? error.message : String(error);
                 }
             }
             if (bytes && !binaryHash) {
-                if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
-                    const digest = await crypto.subtle.digest('SHA-256', bytes);
-                    binaryHash = Array.from(new Uint8Array(digest))
-                        .map((b) => b.toString(16).padStart(2, '0'))
-                        .join('');
-                } else {
-                    let h1 = 0x811c9dc5;
-                    let h2 = 0x01000193;
-                    for (let i = 0; i < bytes.length; i += 1) {
-                        h1 = Math.imul(h1 ^ bytes[i], 0x01000193);
-                        h2 = Math.imul(h2 ^ bytes[i], 0x85ebca6b);
-                    }
-                    binaryHash = `${bytes.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
-                }
+                binaryHash = await hashBytes(bytes);
+            }
+            if (readOutlines && bytes && binaryHash) {
+                w[cacheKey] = { bytes, hash: binaryHash };
             }
             const empty = {
                 model: {
@@ -212,7 +305,18 @@ export async function collectBinaryFacts(
             if (!hb || !bytes || !font) {
                 return {
                     ...empty,
-                    error: compileError ?? 'no compiled font or model'
+                    error: compileError ?? 'no compiled font or model',
+                    ...(readOutlines
+                        ? {
+                              compiledOutlines: {
+                                  editing: null,
+                                  fresh: null,
+                                  freshHash: null,
+                                  seedHash,
+                                  error: compileError ?? 'not compiled'
+                              }
+                          }
+                        : {})
                 };
             }
             const plain = (value: unknown) =>
@@ -745,6 +849,57 @@ export async function collectBinaryFacts(
                 for (const tag of ['OS/2', 'MVAR', 'fvar', 'head', 'GDEF']) {
                     tables[tag] = table(tag);
                 }
+                let compiledOutlines: RawFacts['compiledOutlines'];
+                if (readOutlines) {
+                    const editingBytes: Uint8Array | null =
+                        w.fontManager?.editingFont ?? null;
+                    if (!editingBytes) {
+                        compiledOutlines = {
+                            editing: null,
+                            fresh: null,
+                            freshHash: null,
+                            seedHash: null,
+                            error: 'not compiled'
+                        };
+                    } else {
+                        const shapeWithFace = (targetFace: any) => {
+                            const f = hb.createFont(targetFace);
+                            f.setVariations?.(readOutlines.location);
+                            const buf = hb.createBuffer();
+                            buf.addText(readOutlines.text);
+                            buf.guessSegmentProperties();
+                            hb.shape(f, buf);
+                            const shaped = buf.json().map((g: any) => ({
+                                path: String(f.glyphToPath(g.g)),
+                                advance: Math.round(Number(g.ax))
+                            }));
+                            buf.destroy();
+                            f.destroy();
+                            return shaped;
+                        };
+                        const editingBlob = hb.createBlob(
+                            new Uint8Array(editingBytes)
+                        );
+                        const editingFace = hb.createFace(editingBlob, 0);
+                        let editingOutlines: Array<{
+                            path: string;
+                            advance: number;
+                        }>;
+                        try {
+                            editingOutlines = shapeWithFace(editingFace);
+                        } finally {
+                            editingFace.destroy();
+                            editingBlob.destroy();
+                        }
+                        const freshOutlines = shapeWithFace(face);
+                        compiledOutlines = {
+                            editing: editingOutlines,
+                            fresh: freshOutlines,
+                            freshHash: binaryHash ?? null,
+                            seedHash
+                        };
+                    }
+                }
                 return {
                     binaryHash,
                     model,
@@ -761,7 +916,8 @@ export async function collectBinaryFacts(
                         kerning,
                         names,
                         tables
-                    }
+                    },
+                    ...(compiledOutlines ? { compiledOutlines } : {})
                 };
             } catch (error) {
                 return {
@@ -769,7 +925,21 @@ export async function collectBinaryFacts(
                     binaryHash,
                     model,
                     error:
-                        error instanceof Error ? error.message : String(error)
+                        error instanceof Error ? error.message : String(error),
+                    ...(readOutlines
+                        ? {
+                              compiledOutlines: {
+                                  editing: null,
+                                  fresh: null,
+                                  freshHash: null,
+                                  seedHash,
+                                  error:
+                                      error instanceof Error
+                                          ? error.message
+                                          : String(error)
+                              }
+                          }
+                        : {})
                 };
             } finally {
                 for (const instance of fonts) {
@@ -781,7 +951,8 @@ export async function collectBinaryFacts(
         },
         {
             reuseFreshCompile: options?.reuseFreshCompile === true,
-            cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY
+            cacheKey: FUZZ_FRESH_COMPILED_CACHE_KEY,
+            readOutlines: options?.readOutlines ?? null
         }
     ) as Promise<RawFacts>;
 }

@@ -3456,9 +3456,32 @@ export class CloudLiveSession {
                     headers: { Authorization: `Bearer ${this._token}` },
                     signal: this._abortSignal
                 }).catch(() => null);
+                if (response?.status === 401 || response?.status === 403) {
+                    const refreshed = await this._refreshCredentialsOnce({
+                        force: true
+                    });
+                    if (this._disconnected) {
+                        throw new Error('cloud session disconnected');
+                    }
+                    if (refreshed) {
+                        continue;
+                    }
+                    if (this._signedOut || this._accessRevoked) {
+                        throw new Error(
+                            `layout room ${documentId} authorization failed (${response.status})`
+                        );
+                    }
+                }
                 if (response?.ok) {
-                    const bytes = new Uint8Array(await response.arrayBuffer());
-                    if (bytes.length > 2) {
+                    let bytes: Uint8Array | null = null;
+                    try {
+                        bytes = new Uint8Array(await response.arrayBuffer());
+                    } catch {
+                        if (this._disconnected || this._abortSignal.aborted) {
+                            throw new Error('cloud session disconnected');
+                        }
+                    }
+                    if (bytes && bytes.length > 2) {
                         break;
                     }
                 }

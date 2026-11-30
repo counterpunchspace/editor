@@ -749,9 +749,18 @@ function buildCascadeDrawingOperations(
     const originatingDrawingId =
         originOperation?.originatingLayerId ?? sourceTarget?.layerId ?? null;
 
+    const glyphsByName = new Map<string, Unsafe>();
+    for (let i = 0; i < glyphs.length; i += 1) {
+        const glyph = glyphs[i];
+        const name = glyph?.name;
+        if (typeof name === 'string' && !glyphsByName.has(name)) {
+            glyphsByName.set(name, glyph);
+        }
+    }
+
     const operations: TransactionBufferedOperation[] = [];
     for (const { glyphName, layerId: drawingId } of drawingTargets) {
-        const glyphJson = glyphs.find((glyph) => glyph?.name === glyphName);
+        const glyphJson = glyphsByName.get(glyphName);
         const drawingJson = Array.isArray(glyphJson?.layers)
             ? (glyphJson.layers as Unsafe[]).find(
                   (drawing) => drawing?.id === drawingId
@@ -793,10 +802,10 @@ function buildCascadeDrawingOperations(
         operations.push({
             op: 'set',
             path: ['glyphs', glyphName, 'layers', drawingId],
-            oldValue: cloneBridgeValue(baseDrawingSnapshot),
-            newValue: cloneBridgeValue(diff.delta),
+            oldValue: baseDrawingSnapshot,
+            newValue: diff.delta,
             applyPath: ['glyphs', glyphName, 'layers', drawingId],
-            applyOldValue: cloneBridgeValue(diff.oldValues),
+            applyOldValue: diff.oldValues,
             applyNewValue: cloneBridgeValue(diff.delta),
             applyMode: 'drawing-snapshot',
             workerReplayTargets: [{ glyphName, layerId: drawingId }],

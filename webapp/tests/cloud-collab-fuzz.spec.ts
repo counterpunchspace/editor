@@ -97,6 +97,7 @@ import {
     FUZZ_UNICODE_GLYPH,
     FUZZ_MARKS,
     FUZZ_STATIONS,
+    FUZZ_TEXT,
     FUZZ_OUTLINE_GLYPHS,
     FUZZ_WIDTH_GLYPHS,
     type FuzzEdit,
@@ -113,6 +114,7 @@ import {
     readChangeLogTail,
     readCompiledOutlines,
     readCompositesAndCompileReady,
+    readWorkerSeedHash,
     loadCatalogGlyphs,
     readFuzzConvergeState,
     readFuzzSnapshot,
@@ -1174,15 +1176,43 @@ test.describe('cloud collaboration fuzz', () => {
                         const isReference = index === 0;
                         const readOutlinesAndBinary = async () => {
                             const tOut = performance.now();
-                            let compiled = await withinTime(
-                                readCompiledOutlines(window.page, {
-                                    skipFreshCompile: !isReference
-                                }),
-                                180000,
-                                isReference
-                                    ? `${window.name}: compiling its font fresh`
-                                    : `${window.name}: reading its editing font & seed hash`
-                            );
+                            let compiled: Awaited<
+                                ReturnType<typeof readCompiledOutlines>
+                            >;
+                            let rawBinary:
+                                | Awaited<ReturnType<typeof collectBinaryFacts>>
+                                | undefined;
+                            let recompiledDuringPoll = false;
+                            if (isReference) {
+                                // Fuse M's fresh compile, seedHash, outline
+                                // shaping, and binary fact collection into one
+                                // Playwright IPC round-trip.
+                                rawBinary = await withinTime(
+                                    collectBinaryFacts(window.page, {
+                                        readOutlines: {
+                                            text: FUZZ_TEXT,
+                                            location: FUZZ_COMPARE_LOCATION
+                                        }
+                                    }),
+                                    180000,
+                                    `${window.name}: compiling its font fresh & collecting binary facts`
+                                );
+                                compiled = rawBinary.compiledOutlines ?? {
+                                    editing: null,
+                                    fresh: null,
+                                    freshHash: null,
+                                    seedHash: null,
+                                    error: rawBinary.error ?? 'not compiled'
+                                };
+                            } else {
+                                compiled = await withinTime(
+                                    readCompiledOutlines(window.page, {
+                                        skipFreshCompile: true
+                                    }),
+                                    180000,
+                                    `${window.name}: reading its editing font & seed hash`
+                                );
+                            }
                             const outlinesMatch = (result: typeof compiled) =>
                                 !result.error &&
                                 JSON.stringify(result.editing) ===
@@ -1217,6 +1247,7 @@ test.describe('cloud collaboration fuzz', () => {
                                                     error: polled.error
                                                 };
                                             } else {
+                                                recompiledDuringPoll = true;
                                                 compiled = await withinTime(
                                                     readCompiledOutlines(
                                                         window.page
@@ -1273,10 +1304,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     });
                             }
                             outMs = performance.now() - tOut;
-                            let rawBinary:
-                                | Awaited<ReturnType<typeof collectBinaryFacts>>
-                                | undefined;
-                            if (isReference) {
+                            if (isReference && recompiledDuringPoll) {
                                 const tBin = performance.now();
                                 rawBinary = await withinTime(
                                     collectBinaryFacts(window.page, {
@@ -1336,7 +1364,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         );
                                     });
                                 // Fetch the fixed-location outlines once after
-                                // stale tiles settle (skipped during retries).
+                                // stale tiles settle (skipped during retries),
+                                // without re-running binaryDigestsAt(tileLocation).
                                 if (
                                     tiles.some((tile) => tile.outline === null)
                                 ) {
@@ -1344,7 +1373,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         overviewTileState(
                                             window.page,
                                             FUZZ_GLYPHS,
-                                            FUZZ_COMPARE_LOCATION
+                                            FUZZ_COMPARE_LOCATION,
+                                            { onlyFixedOutlines: true }
                                         ),
                                         60000,
                                         `${window.name}: reading settled overview tiles`
@@ -1439,16 +1469,15 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                             });
                         // Now that editing outlines match M, compute the peer's
-                        // exact worker-seed hash once so the seed-hash check
-                        // below verifies parity (or falls back to full compile).
-                        entry.compiled = await withinTime(
-                            readCompiledOutlines(entry.window.page, {
-                                skipFreshCompile: true
-                            }),
-                            180000,
-                            `${entry.window.name}: reading its editing font & seed hash`
+                        // exact worker-seed hash once (without re-shaping
+                        // editingBytes) so the seed-hash check below verifies
+                        // parity (or falls back to full compile).
+                        const seedHash = await withinTime(
+                            readWorkerSeedHash(entry.window.page),
+                            60000,
+                            `${entry.window.name}: reading its worker seed hash`
                         );
-                        entry.run = JSON.stringify(entry.compiled.editing);
+                        entry.compiled = { ...entry.compiled, seedHash };
                     })
                 );
                 for (let index = 1; index < results.length; index++) {
@@ -2565,20 +2594,125 @@ test.describe('cloud collaboration fuzz', () => {
             } | null = null;
             const beginTrafficMeasure = async (options?: {
                 paintGlyphNames?: string[];
+                openTarget?: {
+                    page: Page;
+                    glyphName: string;
+                    stationId: FuzzStationId;
+                };
             }) => {
                 const tIdle = performance.now();
                 const paintGlyphNames = options?.paintGlyphNames ?? null;
+                const openTarget = options?.openTarget ?? null;
+                const openTargetWght = openTarget
+                    ? FUZZ_STATIONS.find(
+                          (station) => station.id === openTarget.stationId
+                      )!.wght
+                    : null;
                 const windowSnapshots = await Promise.all(
                     windows.map(async (fuzzWindow) => {
-                        // Fast path: optionally prime overview tiles (local Rust
-                        // worker only, zero room traffic), wait for pending
-                        // commits, check idle + settle live documents + collect
-                        // live glyph names, unsettled work, and (on M) glyph-id
-                        // & layout-id maps in a single Playwright IPC round-trip.
+                        // Fast path: optionally open the target glyph on this
+                        // window FIRST (strictly before pending commits, live
+                        // document settle, and traffic baseline capture),
+                        // optionally prime overview tiles (local Rust worker
+                        // only, zero room traffic), wait for pending commits,
+                        // check idle + settle live documents + collect live
+                        // glyph names, unsettled work, and (on M) glyph-id &
+                        // layout-id maps in a single Playwright IPC round-trip.
                         const isMain = fuzzWindow.page === mainPage;
+                        const openForThisWindow =
+                            openTarget &&
+                            fuzzWindow.page === openTarget.page &&
+                            openTargetWght !== null
+                                ? {
+                                      text: FUZZ_TEXT,
+                                      name: openTarget.glyphName,
+                                      location: openTargetWght,
+                                      targetStationId: openTarget.stationId
+                                  }
+                                : null;
                         const first = await fuzzWindow.page.evaluate(
-                            async ({ includeMeta, paintNames }) => {
+                            async ({
+                                includeMeta,
+                                paintNames,
+                                openRequest
+                            }) => {
                                 const w = window as any;
+                                let openedSelected: string | null = null;
+                                if (openRequest) {
+                                    const canvas = w.glyphCanvas;
+                                    const editor = canvas.textRunEditor;
+                                    const axes = canvas.axesManager;
+                                    if (
+                                        editor.textBuffer ===
+                                            openRequest.text &&
+                                        canvas.outlineEditor?.active === true &&
+                                        canvas.outlineEditor
+                                            ?.currentGlyphName ===
+                                            openRequest.name &&
+                                        canvas.outlineEditor
+                                            ?.selectedDrawingId ===
+                                            openRequest.targetStationId &&
+                                        Number(
+                                            axes?.variationSettings?.wght
+                                        ) === openRequest.location
+                                    ) {
+                                        openedSelected =
+                                            openRequest.targetStationId;
+                                    } else {
+                                        if (
+                                            editor.textBuffer !==
+                                            openRequest.text
+                                        ) {
+                                            editor.setTextBuffer(
+                                                openRequest.text
+                                            );
+                                            await editor.shapeText?.(true);
+                                        }
+                                        const index = (
+                                            editor.glyphNameBuffer ?? []
+                                        ).indexOf(openRequest.name);
+                                        if (index >= 0) {
+                                            await editor.selectGlyphByIndex(
+                                                index,
+                                                true
+                                            );
+                                        }
+                                        canvas.outlineEditor.active = true;
+                                        canvas.outlineEditor.currentGlyphName =
+                                            openRequest.name;
+                                        axes?.setVariation?.(
+                                            'wght',
+                                            openRequest.location
+                                        );
+                                        axes?.call?.(
+                                            'onSliderChange',
+                                            'wght',
+                                            openRequest.location
+                                        );
+                                        await canvas.doUIUpdateAsync?.();
+                                        const beforeAutoSelect =
+                                            canvas.outlineEditor
+                                                .selectedDrawingId;
+                                        await canvas.outlineEditor.autoSelectMatchingDrawing?.();
+                                        if (
+                                            canvas.outlineEditor
+                                                .selectedDrawingId !==
+                                                beforeAutoSelect ||
+                                            canvas.outlineEditor
+                                                .selectedDrawingId !==
+                                                openRequest.targetStationId
+                                        ) {
+                                            await canvas.doUIUpdateAsync?.();
+                                        }
+                                        openedSelected =
+                                            canvas.outlineEditor
+                                                ?.currentGlyphName ===
+                                            openRequest.name
+                                                ? canvas.outlineEditor
+                                                      .selectedDrawingId
+                                                : null;
+                                    }
+                                }
                                 if (paintNames?.length) {
                                     w.glyphOverviewInstance?.refreshChangedGlyphTiles?.(
                                         paintNames
@@ -2637,6 +2771,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     )
                                 ];
                                 return {
+                                    openedSelected,
                                     isIdle,
                                     unsettledLive,
                                     liveGlyphs,
@@ -2666,9 +2801,23 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 includeMeta: isMain,
-                                paintNames: paintGlyphNames
+                                paintNames: paintGlyphNames,
+                                openRequest: openForThisWindow
                             }
                         );
+                        let didFallbackOpen = false;
+                        if (
+                            openForThisWindow &&
+                            first.openedSelected !==
+                                openForThisWindow.targetStationId
+                        ) {
+                            await openFuzzGlyph(
+                                fuzzWindow.page,
+                                openForThisWindow.name,
+                                openForThisWindow.targetStationId
+                            );
+                            didFallbackOpen = true;
+                        }
                         let liveGlyphs = first.liveGlyphs;
                         let unsettledWork = first.unsettledWork;
                         let glyphNameEntries = first.glyphNameEntries;
@@ -2676,7 +2825,7 @@ test.describe('cloud collaboration fuzz', () => {
                         if (first.roomSession) {
                             cachedMainRoomSession = first.roomSession;
                         }
-                        if (!first.isIdle) {
+                        if (!first.isIdle || didFallbackOpen) {
                             await waitForCloudLiveIdle(fuzzWindow.page).catch(
                                 async (error) => {
                                     if (PROFILE) {
@@ -2738,6 +2887,7 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         if (
                             !first.isIdle ||
+                            didFallbackOpen ||
                             (first.unsettledLive &&
                                 first.unsettledLive.length > 0)
                         ) {
@@ -3113,20 +3263,20 @@ test.describe('cloud collaboration fuzz', () => {
                     : null;
                 activeProfile = prof;
                 const tStep = performance.now();
-                // Open the glyph first: moving the live socket to it is not
-                // part of the edit’s cost. Overview tile priming runs inside
-                // `beginTrafficMeasure`’s per-window evaluate (zero room traffic),
-                // avoiding a separate 5-window CDP round-trip barrier.
-                const tOpen = performance.now();
-                await openFuzzGlyph(
-                    window.page,
-                    fuzzEditOpenGlyph(edit),
-                    edit.master
-                );
-                if (prof) prof.openMs = Math.round(performance.now() - tOpen);
+                // Open the glyph and prime overview tiles inside
+                // `beginTrafficMeasure`’s parallel 5-window evaluate: the
+                // target window opens its glyph strictly before pending
+                // commits, live-socket settle, and room traffic baseline
+                // capture, while the other 4 windows prime tiles & settle in
+                // parallel (saving 1 serial CDP round-trip per step).
                 const tBegin = performance.now();
                 const measured = await beginTrafficMeasure({
-                    paintGlyphNames: FUZZ_GLYPHS
+                    paintGlyphNames: FUZZ_GLYPHS,
+                    openTarget: {
+                        page: window.page,
+                        glyphName: fuzzEditOpenGlyph(edit),
+                        stationId: edit.master
+                    }
                 });
                 if (prof)
                     prof.beginTrafficMs = Math.round(
