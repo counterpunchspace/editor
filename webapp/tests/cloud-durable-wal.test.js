@@ -588,7 +588,8 @@ test('recover deletes unpersisted row from IDB if acknowledged mid-write and que
     // Fail the post-ack cleanup delete so it must fall back to _pendingDeletes.
     idb.control.failPuts = 2;
     releasePut();
-    await expect(recoverPromise).resolves.toBe(true);
+    await expect(recoverPromise).resolves.toBe(false);
+    expect(wal.health).toBe('unavailable');
 
     expect(wal._pendingDeletes.has('asset-1:font-core:tx-recover-a')).toBe(
         true

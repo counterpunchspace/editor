@@ -656,6 +656,16 @@ export function prepareOpenFontWasmInput(
     throw new Error(`Expected Uint8Array|string, got ${typeof contents}`);
 }
 
+/** Serialize an optional location map to JSON without crashing on null/undefined. */
+export function serializeLocationJson(location: unknown): string {
+    return location &&
+        typeof location === 'object' &&
+        !Array.isArray(location) &&
+        Object.keys(location).length > 0
+        ? JSON.stringify(location)
+        : '{}';
+}
+
 function postCompiledResult(
     payload: {
         id: number;
@@ -966,12 +976,16 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 const wasmCompileBridgeSpanId = timelineSpanStart(
                     'font.worker.compile.invokeWasm'
                 );
-                applyCompileFeatureOverlay(data);
-                const ttfBytes = compile_babelfont(
-                    cleanedJson,
-                    data.options || {}
-                );
-                timelineSpanEnd(wasmCompileBridgeSpanId);
+                let ttfBytes: Uint8Array;
+                try {
+                    applyCompileFeatureOverlay(data);
+                    ttfBytes = compile_babelfont(
+                        cleanedJson,
+                        data.options || {}
+                    );
+                } finally {
+                    timelineSpanEnd(wasmCompileBridgeSpanId);
+                }
                 const endTime = performance.now();
 
                 self.postMessage({
@@ -1120,154 +1134,168 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     const validateFeaturesSpanId = timelineSpanStart(
                         'font.worker.compileEditingCached.validateFeatureSource'
                     );
-                    validate_feature_source_with_full_filter_pipeline(
-                        options || {}
-                    );
-                    timelineMark(
-                        'font.worker.compileEditingCached.validateFeatureSource.valid',
-                        {
-                            parentSpanId: validateFeaturesSpanId
-                        }
-                    );
-                    timelineSpanEnd(validateFeaturesSpanId);
+                    try {
+                        validate_feature_source_with_full_filter_pipeline(
+                            options || {}
+                        );
+                        timelineMark(
+                            'font.worker.compileEditingCached.validateFeatureSource.valid',
+                            {
+                                parentSpanId: validateFeaturesSpanId
+                            }
+                        );
+                    } finally {
+                        timelineSpanEnd(validateFeaturesSpanId);
+                    }
                 }
 
                 const primeClosureSpanId = timelineSpanStart(
                     'font.worker.compileEditingCached.primeLayoutClosure'
                 );
-                const currentCachedBaseSubsetKey = _usePreviewDrawingOverlay
-                    ? cachedPreviewBaseSubsetKey
-                    : cachedBaseSubsetKey;
-                const currentCachedClosureGlyphCount = _usePreviewDrawingOverlay
-                    ? cachedPreviewClosureGlyphCount
-                    : cachedClosureGlyphCount;
-                let needsPrimeClosure =
-                    currentCachedBaseSubsetKey !== effectiveSubsetKey ||
-                    currentCachedClosureGlyphCount === null;
-                const isOutlineIncrementalCompile =
-                    String(_compileSource || '').startsWith('mouse-drag') ||
-                    String(_compileSource || '').startsWith('keyboard');
+                try {
+                    const currentCachedBaseSubsetKey = _usePreviewDrawingOverlay
+                        ? cachedPreviewBaseSubsetKey
+                        : cachedBaseSubsetKey;
+                    const currentCachedClosureGlyphCount =
+                        _usePreviewDrawingOverlay
+                            ? cachedPreviewClosureGlyphCount
+                            : cachedClosureGlyphCount;
+                    let needsPrimeClosure =
+                        currentCachedBaseSubsetKey !== effectiveSubsetKey ||
+                        currentCachedClosureGlyphCount === null;
+                    const isOutlineIncrementalCompile =
+                        String(_compileSource || '').startsWith('mouse-drag') ||
+                        String(_compileSource || '').startsWith('keyboard');
 
-                if (
-                    needsPrimeClosure &&
-                    _usePreviewDrawingOverlay &&
-                    isOutlineIncrementalCompile &&
-                    cachedBaseSubsetKey === effectiveSubsetKey &&
-                    cachedClosureGlyphCount !== null &&
-                    adopt_preview_layout_closure_from_last()
-                ) {
-                    cachedPreviewBaseSubsetKey = cachedBaseSubsetKey;
-                    cachedPreviewClosureGlyphCount = cachedClosureGlyphCount;
-                    needsPrimeClosure = false;
-                    timelineMark(
-                        'font.worker.compileEditingCached.primeLayoutClosure.adoptedAuthoritative'
-                    );
-                }
-
-                if (needsPrimeClosure && isOutlineIncrementalCompile) {
-                    timelineMark(
-                        'font.worker.compileEditingCached.primeLayoutClosure.outlineSubsetChanged'
-                    );
-                    console.warn(
-                        '[FontWorker] Subset key changed during outline incremental compile',
-                        {
-                            _compileSource,
-                            previousSubsetKey: currentCachedBaseSubsetKey,
-                            incomingSubsetKey: effectiveSubsetKey,
-                            hasSubsetGlyphs: !!baseSubsetGlyphs?.length
-                        }
-                    );
-                }
-
-                if (needsPrimeClosure) {
-                    if (!baseSubsetGlyphs) {
-                        throw new Error(
-                            'Missing subsetGlyphs for changed subsetKey.'
+                    if (
+                        needsPrimeClosure &&
+                        _usePreviewDrawingOverlay &&
+                        isOutlineIncrementalCompile &&
+                        cachedBaseSubsetKey === effectiveSubsetKey &&
+                        cachedClosureGlyphCount !== null &&
+                        adopt_preview_layout_closure_from_last()
+                    ) {
+                        cachedPreviewBaseSubsetKey = cachedBaseSubsetKey;
+                        cachedPreviewClosureGlyphCount =
+                            cachedClosureGlyphCount;
+                        needsPrimeClosure = false;
+                        timelineMark(
+                            'font.worker.compileEditingCached.primeLayoutClosure.adoptedAuthoritative'
                         );
                     }
 
-                    const primedClosureGlyphCount = _usePreviewDrawingOverlay
-                        ? prime_preview_layout_closure_cache(
-                              effectiveSubsetKey,
-                              JSON.stringify(baseSubsetGlyphs)
-                          )
-                        : prime_layout_closure_cache(
-                              effectiveSubsetKey,
-                              JSON.stringify(baseSubsetGlyphs)
-                          );
-                    if (_usePreviewDrawingOverlay) {
-                        cachedPreviewClosureGlyphCount =
-                            primedClosureGlyphCount;
-                        cachedPreviewBaseSubsetKey = effectiveSubsetKey;
-                    } else {
-                        cachedClosureGlyphCount = primedClosureGlyphCount;
-                        cachedBaseSubsetKey = effectiveSubsetKey;
+                    if (needsPrimeClosure && isOutlineIncrementalCompile) {
+                        timelineMark(
+                            'font.worker.compileEditingCached.primeLayoutClosure.outlineSubsetChanged'
+                        );
+                        console.warn(
+                            '[FontWorker] Subset key changed during outline incremental compile',
+                            {
+                                _compileSource,
+                                previousSubsetKey: currentCachedBaseSubsetKey,
+                                incomingSubsetKey: effectiveSubsetKey,
+                                hasSubsetGlyphs: !!baseSubsetGlyphs?.length
+                            }
+                        );
                     }
-                    timelineMark(
-                        'font.worker.compileEditingCached.primeLayoutClosure.primed'
-                    );
-                    // Phase A1+A2+A3 benchmark point: layout closure (FEA parse,
-                    // glyph-class expansion, multi-round loop) just ran inside WASM.
-                    // Phase A5 benchmark point: component-deps expansion also ran.
-                    timelineMark(
-                        'font.worker.compileEditingCached.primeLayoutClosure.phaseA.computed',
-                        { parentSpanId: primeClosureSpanId }
-                    );
-                } else {
-                    timelineMark(
-                        'font.worker.compileEditingCached.primeLayoutClosure.reused'
-                    );
-                    // Phase A1+A2+A3+A5 were served from cache — useful for
-                    // verifying caching effectiveness before/after optimizations.
-                    timelineMark(
-                        'font.worker.compileEditingCached.primeLayoutClosure.phaseA.cache_hit',
-                        { parentSpanId: primeClosureSpanId }
-                    );
+
+                    if (needsPrimeClosure) {
+                        if (!baseSubsetGlyphs) {
+                            throw new Error(
+                                'Missing subsetGlyphs for changed subsetKey.'
+                            );
+                        }
+
+                        const primedClosureGlyphCount =
+                            _usePreviewDrawingOverlay
+                                ? prime_preview_layout_closure_cache(
+                                      effectiveSubsetKey,
+                                      JSON.stringify(baseSubsetGlyphs)
+                                  )
+                                : prime_layout_closure_cache(
+                                      effectiveSubsetKey,
+                                      JSON.stringify(baseSubsetGlyphs)
+                                  );
+                        if (_usePreviewDrawingOverlay) {
+                            cachedPreviewClosureGlyphCount =
+                                primedClosureGlyphCount;
+                            cachedPreviewBaseSubsetKey = effectiveSubsetKey;
+                        } else {
+                            cachedClosureGlyphCount = primedClosureGlyphCount;
+                            cachedBaseSubsetKey = effectiveSubsetKey;
+                        }
+                        timelineMark(
+                            'font.worker.compileEditingCached.primeLayoutClosure.primed'
+                        );
+                        // Phase A1+A2+A3 benchmark point: layout closure (FEA parse,
+                        // glyph-class expansion, multi-round loop) just ran inside WASM.
+                        // Phase A5 benchmark point: component-deps expansion also ran.
+                        timelineMark(
+                            'font.worker.compileEditingCached.primeLayoutClosure.phaseA.computed',
+                            { parentSpanId: primeClosureSpanId }
+                        );
+                    } else {
+                        timelineMark(
+                            'font.worker.compileEditingCached.primeLayoutClosure.reused'
+                        );
+                        // Phase A1+A2+A3+A5 were served from cache — useful for
+                        // verifying caching effectiveness before/after optimizations.
+                        timelineMark(
+                            'font.worker.compileEditingCached.primeLayoutClosure.phaseA.cache_hit',
+                            { parentSpanId: primeClosureSpanId }
+                        );
+                    }
+                } finally {
+                    timelineSpanEnd(primeClosureSpanId);
                 }
-                timelineSpanEnd(primeClosureSpanId);
 
                 const compileCachedSpanId = timelineSpanStart(
                     'font.worker.compileEditingCached.compileCachedFont'
                 );
                 // YJS_ONLY: Reads from CANONICAL_JSON_CACHE (Rust-internal) —
                 // no JSON crosses the JS/Rust boundary.
-                const compiledBytes = compileFromLastLayoutClosureWithReprime(
-                    options || {},
-                    effectiveSubsetKey,
-                    baseSubsetGlyphs,
-                    _usePreviewDrawingOverlay
-                        ? compile_preview_cached_font_from_last_layout_closure
-                        : compile_cached_font_from_last_layout_closure,
-                    _usePreviewDrawingOverlay
-                        ? prime_preview_layout_closure_cache
-                        : prime_layout_closure_cache,
-                    (closureGlyphCount) => {
-                        timelineMark(
-                            'font.worker.compileEditingCached.compileCachedFont.reprimeMissingClosure',
-                            { parentSpanId: compileCachedSpanId }
-                        );
-                        if (_usePreviewDrawingOverlay) {
-                            cachedPreviewClosureGlyphCount = closureGlyphCount;
-                            cachedPreviewBaseSubsetKey = effectiveSubsetKey;
-                        } else {
-                            cachedClosureGlyphCount = closureGlyphCount;
-                            cachedBaseSubsetKey = effectiveSubsetKey;
+                let compiledBytes: Uint8Array;
+                try {
+                    compiledBytes = compileFromLastLayoutClosureWithReprime(
+                        options || {},
+                        effectiveSubsetKey,
+                        baseSubsetGlyphs,
+                        _usePreviewDrawingOverlay
+                            ? compile_preview_cached_font_from_last_layout_closure
+                            : compile_cached_font_from_last_layout_closure,
+                        _usePreviewDrawingOverlay
+                            ? prime_preview_layout_closure_cache
+                            : prime_layout_closure_cache,
+                        (closureGlyphCount) => {
+                            timelineMark(
+                                'font.worker.compileEditingCached.compileCachedFont.reprimeMissingClosure',
+                                { parentSpanId: compileCachedSpanId }
+                            );
+                            if (_usePreviewDrawingOverlay) {
+                                cachedPreviewClosureGlyphCount =
+                                    closureGlyphCount;
+                                cachedPreviewBaseSubsetKey = effectiveSubsetKey;
+                            } else {
+                                cachedClosureGlyphCount = closureGlyphCount;
+                                cachedBaseSubsetKey = effectiveSubsetKey;
+                            }
                         }
-                    }
-                );
-                timelineMark(
-                    'font.worker.compileEditingCached.compileCachedFont.resultReady',
-                    {
-                        parentSpanId: compileCachedSpanId
-                    }
-                );
-                // Phase A4 benchmark point: filter-pipeline FEA parses (SubsetLayout +
-                // GlyphsNumberValue) ran on a cache miss inside WASM.
-                timelineMark(
-                    'font.worker.compileEditingCached.compileCachedFont.phaseA.compile_done',
-                    { parentSpanId: compileCachedSpanId }
-                );
-                timelineSpanEnd(compileCachedSpanId);
+                    );
+                    timelineMark(
+                        'font.worker.compileEditingCached.compileCachedFont.resultReady',
+                        {
+                            parentSpanId: compileCachedSpanId
+                        }
+                    );
+                    // Phase A4 benchmark point: filter-pipeline FEA parses (SubsetLayout +
+                    // GlyphsNumberValue) ran on a cache miss inside WASM.
+                    timelineMark(
+                        'font.worker.compileEditingCached.compileCachedFont.phaseA.compile_done',
+                        { parentSpanId: compileCachedSpanId }
+                    );
+                } finally {
+                    timelineSpanEnd(compileCachedSpanId);
+                }
                 const endTime = performance.now();
 
                 postCompiledResult(
@@ -2321,10 +2349,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 // sentinel: incremental Yjs updates keep the Rust cache hot even
                 // when no full JSON round-trip has happened in this worker.
 
-                const locationJson =
-                    Object.keys(location).length > 0
-                        ? JSON.stringify(location)
-                        : '{}';
+                const locationJson = serializeLocationJson(location);
                 const glyphNamesJson = JSON.stringify(glyphNames);
                 const outlinesJson = get_glyphs_outlines(
                     glyphNamesJson,
@@ -2368,10 +2393,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
             const { id, glyphNames, location } = data;
 
             try {
-                const locationJson =
-                    Object.keys(location).length > 0
-                        ? JSON.stringify(location)
-                        : '{}';
+                const locationJson = serializeLocationJson(location);
                 const glyphNamesJson = JSON.stringify(glyphNames);
                 const bytes = get_glyphs_overview_binary(
                     glyphNamesJson,

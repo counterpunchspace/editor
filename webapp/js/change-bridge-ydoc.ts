@@ -3287,6 +3287,24 @@ export function setYPath(
                         );
                         next = entryAtIndex;
                         if (entryAtIndex && entryIsTarget) {
+                            if (options?.insert) {
+                                const mapping = INDEXED_MAP_KEYS[segStr]!;
+                                const orderArr = current.get(mapping.order);
+                                if (!isYArray(orderArr)) {
+                                    throw new MissingDrawingError(
+                                        `Cannot write ${path.join('.')}: ${segStr} has no order.`
+                                    );
+                                }
+                                const added = indexedEntryToAdd(
+                                    segStr,
+                                    byIdMap,
+                                    value,
+                                    path
+                                );
+                                byIdMap.set(added.id, toYType(added));
+                                orderArr.insert(nextSeg, [added.id]);
+                                return;
+                            }
                             writeIndexedEntryAtIndex(
                                 current,
                                 segStr,

@@ -4185,6 +4185,11 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _disconnectCurrent(): void {
+        if (!this._openRetryInFlight) {
+            this._openRetryCancel?.();
+            this._openRetryCancel = null;
+            this._openRetryAssetId = null;
+        }
         this._lastPreparedSeed = null;
         this._assetLimitsEpoch += 1;
         this._catalogSyncEpoch += 1;
@@ -4214,6 +4219,7 @@ export class CloudPlugin extends FilesystemPlugin {
         this._cloudAdapter = null;
         if (this._activeAssetId) {
             this._updatePendingSyncCount(this._activeAssetId, pending);
+            this._updateTransferActivity(this._activeAssetId, 'idle');
             this._updateConnectionStatus(this._activeAssetId, 'disconnected');
         }
         this._activeAssetId = null;

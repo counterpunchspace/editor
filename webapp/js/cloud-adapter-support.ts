@@ -1816,6 +1816,18 @@ export const INITIAL_SYNC_TIMEOUT_MS = 10000;
 export const INITIAL_SYNC_MAX_WAIT_MS = 30000;
 export const TRANSFER_ACTIVITY_HOLD_MS = 450;
 
+/** Safe WebSocket.OPEN check that works even in environments without global WebSocket. */
+export function isWebSocketOpen(ws: WebSocket | null | undefined): boolean {
+    if (!ws) {
+        return false;
+    }
+    const openReadyState =
+        typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number'
+            ? WebSocket.OPEN
+            : 1;
+    return ws.readyState === openReadyState;
+}
+
 export type CloudConnectionStatus =
     | 'disconnected'
     | 'connecting'

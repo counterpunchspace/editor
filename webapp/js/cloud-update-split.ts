@@ -298,6 +298,8 @@ export function splitYjsUpdate(
     for (const struct of decoded.structs) {
         const length = structLength(struct);
         let start = 0;
+        let cachedWholeStart = -1;
+        let cachedWhole: Uint8Array | null = null;
         while (start < length) {
             const client = struct.id.client;
             const last = part.groups[part.groups.length - 1];
@@ -306,7 +308,16 @@ export function splitYjsUpdate(
                     ? 0
                     : clientHeaderBytes(1, client, struct.id.clock + start) + 8;
             const room = targetBytes - part.bytes - header;
-            const whole = encodePiece(struct, start, length);
+            if (room <= 0 && part.groups.length) {
+                startNewPart();
+                continue;
+            }
+            const whole: Uint8Array =
+                cachedWholeStart === start && cachedWhole
+                    ? cachedWhole
+                    : encodePiece(struct, start, length);
+            cachedWholeStart = start;
+            cachedWhole = whole;
             if (whole.byteLength <= room) {
                 appendPiece({ struct, start, end: length, bytes: whole });
                 start = length;

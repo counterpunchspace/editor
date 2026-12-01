@@ -168,6 +168,7 @@ import {
     abortSignalWithTimeout,
     ackIsDurable,
     assertContiguousTailFrames,
+    isWebSocketOpen,
     assertEncodableDocumentState,
     base64ToU8,
     cloudReconnectDelayMs,
@@ -617,16 +618,22 @@ export class CloudAdapter implements FileSystemAdapter {
         if (
             this._destroyed ||
             this._documentPendingCount() === 0 ||
-            this._unsentKeptWhileReadOnly
+            this._unsentKeptWhileReadOnly ||
+            this._reconnectForbidden
         ) {
-            // Kept rows are never acked while read-only; the caller reads
-            // the pending count.
+            // Kept rows and rows on a stopped/revoked adapter are never acked
+            // here; the caller reads the pending count.
             return Promise.resolve();
         }
         return new Promise((resolve) => {
             this._durableWaiters.push(resolve);
             this._ensureDurabilitySubscription();
-            if (this._destroyed || this._documentPendingCount() === 0) {
+            if (
+                this._destroyed ||
+                this._documentPendingCount() === 0 ||
+                this._unsentKeptWhileReadOnly ||
+                this._reconnectForbidden
+            ) {
                 this._flushDurableWaiters();
             }
         });
@@ -665,7 +672,12 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _flushDurableWaiters(): void {
-        if (!this._destroyed && this._documentPendingCount() > 0) {
+        if (
+            !this._destroyed &&
+            !this._unsentKeptWhileReadOnly &&
+            !this._reconnectForbidden &&
+            this._documentPendingCount() > 0
+        ) {
             return;
         }
         const waiters = this._durableWaiters;
@@ -789,6 +801,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this.cacheAssetRole(this._assetId, null);
         this._clearReconnectTimer();
         this._setStatus('error', detail);
+        this._flushDurableWaiters();
     }
 
     /** The website session ended. Stop reconnecting until sign-in. */
@@ -800,6 +813,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._signedOut = true;
         this._clearReconnectTimer();
         this._setStatus('error', CLOUD_SIGNED_OUT_MESSAGE);
+        this._flushDurableWaiters();
     }
 
     /** Reconnect after the user signed in again. */
@@ -1738,7 +1752,10 @@ export class CloudAdapter implements FileSystemAdapter {
         this._inboundHaltedUntilReconnect = true;
         this._pendingInboundUpdates = [];
         this._terminalCloseDetail = error.message;
+        this._localUpdateUnsubscribe?.();
+        this._localUpdateUnsubscribe = null;
         this._setStatus('error', error.message);
+        this._flushDurableWaiters();
         this._requestSocketClose(
             this._ws,
             CLIENT_RECONNECT_CLOSE_CODE,
@@ -1861,21 +1878,9 @@ export class CloudAdapter implements FileSystemAdapter {
     private async _commitDurableTransactionDrop(
         clientTransactionIds: string[]
     ): Promise<void> {
-        try {
-            await this._wal.acknowledgeMany(
-                this._assetId,
-                this._documentId,
-                clientTransactionIds
-            );
-        } catch (error) {
-            console.warn(
-                'CloudAdapter: failed to prune cloud outbox entries:',
-                error
-            );
-            // The room already durably acknowledged these transactions; still
-            // retire them from in-memory queues so waiters do not hang and
-            // reconnects do not re-send them.
-        }
+        // The room already durably acknowledged these transactions; retire them
+        // from in-memory queues synchronously so a reconnect racing the IDB
+        // delete cannot re-send them.
         const durableTransactionIds = new Set(clientTransactionIds);
         for (const id of durableTransactionIds) {
             this._seqByTransactionId.delete(id);
@@ -1895,8 +1900,22 @@ export class CloudAdapter implements FileSystemAdapter {
                 (message) =>
                     !durableTransactionIds.has(collaborationMessageKey(message))
             );
+        try {
+            await this._wal.acknowledgeMany(
+                this._assetId,
+                this._documentId,
+                clientTransactionIds
+            );
+        } catch (error) {
+            console.warn(
+                'CloudAdapter: failed to prune cloud outbox entries:',
+                error
+            );
+        }
         this._flushDurableWaiters();
-        this._emitPendingSyncCountChange();
+        if (!this._destroyed) {
+            this._emitPendingSyncCountChange();
+        }
     }
 
     // ── WebSocket lifecycle ───────────────────────────────────────
@@ -1906,7 +1925,8 @@ export class CloudAdapter implements FileSystemAdapter {
             this._destroyed ||
             this._reconnectForbidden ||
             this._accessRevoked ||
-            this._signedOut
+            this._signedOut ||
+            this._isBrowserOffline()
         ) {
             return;
         }
@@ -1983,12 +2003,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _sendInitialSyncRequest(ws: WebSocket | null = this._ws): void {
         if (this._hasSynced || !ws || ws !== this._ws) return;
 
-        const openReadyState =
-            typeof WebSocket !== 'undefined' &&
-            typeof WebSocket.OPEN === 'number'
-                ? WebSocket.OPEN
-                : 1;
-        if (ws.readyState !== openReadyState) {
+        if (!isWebSocketOpen(ws)) {
             return;
         }
 
@@ -2018,7 +2033,7 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _sendFollowupSyncRequest(): void {
-        if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+        if (!this._ws || !isWebSocketOpen(this._ws)) {
             return;
         }
 
@@ -4012,7 +4027,7 @@ export class CloudAdapter implements FileSystemAdapter {
         if (!state) {
             return null;
         }
-        if (state.ws === this._ws && state.ws.readyState === WebSocket.OPEN) {
+        if (state.ws === this._ws && isWebSocketOpen(state.ws)) {
             return state;
         }
         // Its socket is gone. The edit is still in the outbox and is sent
@@ -4821,7 +4836,8 @@ export class CloudAdapter implements FileSystemAdapter {
         if (
             this._destroyed ||
             this._reconnectForbidden ||
-            this._accessRevoked
+            this._accessRevoked ||
+            this._isBrowserOffline()
         ) {
             return;
         }

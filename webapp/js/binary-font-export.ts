@@ -9,6 +9,7 @@ import { fontDestinationPluginManager } from './font-destination-plugin-manager'
 import { postBinaryFontExportMessage } from './binary-font-export-message';
 import { prepareCompileFilters } from './compile-filter-host';
 import { Logger } from './logger';
+import { toTransferableArrayBuffer } from './transferable-bytes';
 import { showProceedDialog } from './ui/confirm-dialog';
 
 const console = new Logger('BinaryFontExport');
@@ -370,13 +371,7 @@ async function runBinaryFontExport(
         try {
             const writable = await handle.createWritable();
             try {
-                const writeBuffer =
-                    compiled.bytes.buffer instanceof ArrayBuffer &&
-                    compiled.bytes.byteOffset === 0 &&
-                    compiled.bytes.byteLength ===
-                        compiled.bytes.buffer.byteLength
-                        ? compiled.bytes.buffer
-                        : compiled.bytes.slice().buffer;
+                const writeBuffer = toTransferableArrayBuffer(compiled.bytes);
                 await writable.write(writeBuffer);
                 await writable.close();
             } catch (writeError: unknown) {

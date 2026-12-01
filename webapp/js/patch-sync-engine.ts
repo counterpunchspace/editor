@@ -892,6 +892,20 @@ function historyPathSegmentsOverlap(
     }
 
     if (
+        leftSegments.length >= 3 &&
+        rightSegments.length >= 3 &&
+        leftSegments[0] === 'glyphs' &&
+        rightSegments[0] === 'glyphs' &&
+        leftSegments[1] === rightSegments[1] &&
+        ((leftSegments[2] === 'layerOrder' &&
+            (rightSegments[2] === 'layers' ||
+                rightSegments[2] === 'layerOrder')) ||
+            (rightSegments[2] === 'layerOrder' && leftSegments[2] === 'layers'))
+    ) {
+        return true;
+    }
+
+    if (
         leftSegments.length >= 2 &&
         rightSegments.length >= 2 &&
         leftSegments[0] === 'features' &&
@@ -977,6 +991,7 @@ function collaboratorTouchPathForEntry(entry: {
 function conflictTouchPathsForEntry(entry: {
     op?: string;
     path?: string;
+    newValue?: unknown;
     glyphRenames?: GlyphRename[];
 }): string[] {
     const primary = collaboratorTouchPathForEntry(entry);
@@ -989,6 +1004,13 @@ function conflictTouchPathsForEntry(entry: {
         segments[1]
     ) {
         paths.push(joinPathWithGlyphSeparator(['glyphs', segments[1]]));
+        if (
+            typeof entry.newValue === 'string' &&
+            entry.newValue &&
+            entry.newValue !== segments[1]
+        ) {
+            paths.push(joinPathWithGlyphSeparator(['glyphs', entry.newValue]));
+        }
     }
     for (const rename of normalizeGlyphRenames(entry.glyphRenames)) {
         paths.push(joinPathWithGlyphSeparator(['glyphs', rename.oldName]));
@@ -1946,24 +1968,6 @@ export class PatchSyncEngine {
         // and N (typically 1-20) per call. _syncJsonFromYDoc fires this
         // twice (before/after) on every Yjs sync (undo, remote, scoped).
         if (targets?.length) {
-            // Build glyph-name → glyph index once. Build lazily so we only
-            // pay the O(glyphs) cost on the first miss; if every target's
-            // glyph is at the head of the array, we can avoid even that.
-            let glyphIndex: Map<string, Unsafe> | null = null;
-            const ensureGlyphIndex = (): Map<string, Unsafe> => {
-                if (glyphIndex) return glyphIndex;
-                const idx = new Map<string, Unsafe>();
-                for (const glyph of glyphs) {
-                    const name =
-                        typeof glyph?.name === 'string' ? glyph.name : null;
-                    if (name && !idx.has(name)) {
-                        idx.set(name, glyph);
-                    }
-                }
-                glyphIndex = idx;
-                return idx;
-            };
-
             const dedupe = new Set<string>();
             for (const target of targets) {
                 const glyphName = target?.glyphName;
@@ -1977,7 +1981,7 @@ export class PatchSyncEngine {
                 if (dedupe.has(targetKey)) continue;
                 dedupe.add(targetKey);
 
-                const glyph = ensureGlyphIndex().get(glyphName);
+                const glyph = this._findFontJsonGlyphByName(glyphs, glyphName);
                 if (!glyph) continue;
 
                 const drawings = Array.isArray(glyph.layers)
@@ -3027,6 +3031,32 @@ export class PatchSyncEngine {
             .filter((id): id is string => typeof id === 'string' && !!id);
     }
 
+    /** All kerning pairs grouped by station id and direction in a single bucket pass. */
+    private _readAllKerningPairsByStation(): Map<
+        string,
+        { l: Record<string, unknown>; r: Record<string, unknown> }
+    > {
+        const byStation = new Map<
+            string,
+            { l: Record<string, unknown>; r: Record<string, unknown> }
+        >();
+        for (const map of this._kerningBucketMaps()) {
+            map.forEach((value, key) => {
+                const parsed = parseKerningKey(key);
+                if (!parsed) {
+                    return;
+                }
+                let entry = byStation.get(parsed.masterId);
+                if (!entry) {
+                    entry = { l: {}, r: {} };
+                    byStation.set(parsed.masterId, entry);
+                }
+                entry[parsed.direction][parsed.pair] = value;
+            });
+        }
+        return byStation;
+    }
+
     /** Flat pairs of one station and direction from the kerning rooms. */
     private _readKerningPairs(
         stationId: string,
@@ -3074,8 +3104,18 @@ export class PatchSyncEngine {
     }
 
     private _deleteStationKerning(stationId: string): void {
-        this._writeKerningPairs(stationId, 'l', null);
-        this._writeKerningPairs(stationId, 'r', null);
+        for (const map of this._kerningBucketMaps()) {
+            const keysToDelete: string[] = [];
+            map.forEach((_value, key) => {
+                const parsed = parseKerningKey(key);
+                if (parsed && parsed.masterId === stationId) {
+                    keysToDelete.push(key);
+                }
+            });
+            for (const key of keysToDelete) {
+                map.delete(key);
+            }
+        }
     }
 
     /** A station as stored in core under layout 2: without its kerning. */
@@ -3223,8 +3263,10 @@ export class PatchSyncEngine {
         const bucket = this._kerningBucketMap(pair);
         const key = kerningKey(stationId, direction, pair);
         if (value === undefined || value === null) {
-            bucket.delete(key);
-        } else {
+            if (bucket.has(key)) {
+                bucket.delete(key);
+            }
+        } else if (bucket.get(key) !== value) {
             bucket.set(key, value);
         }
         return true;
@@ -3371,13 +3413,16 @@ export class PatchSyncEngine {
                 }
                 const json = fromYType(stations);
                 if (Array.isArray(json)) {
+                    const kerningByStation =
+                        this._readAllKerningPairsByStation();
                     for (const station of json) {
                         if (!station || typeof station !== 'object') continue;
                         const record = station as Record<string, unknown>;
                         const id =
                             typeof record.id === 'string' ? record.id : '';
-                        record.kerning = this._readKerningPairs(id, 'l');
-                        record.kerning_rtl = this._readKerningPairs(id, 'r');
+                        const entry = kerningByStation.get(id);
+                        record.kerning = entry ? entry.l : {};
+                        record.kerning_rtl = entry ? entry.r : {};
                     }
                 }
                 return json;

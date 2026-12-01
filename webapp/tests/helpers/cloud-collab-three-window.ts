@@ -427,18 +427,10 @@ export async function collectPageErrors(page: Page): Promise<string[]> {
 
 /** Glyph names this window holds a live cloud socket for (main windows). */
 export async function liveGlyphNames(page: Page): Promise<string[]> {
-    return page.evaluate(() => {
-        const bridge = (window as any).changeBridge;
-        const ids: string[] =
-            (window as any).cloudPlugin?._liveSession?.liveDocumentIds?.() ??
-            [];
-        return ids
-            .filter((id) => id.startsWith('glyph:'))
-            .map(
-                (id) =>
-                    bridge?._glyphNameById?.get(id.slice('glyph:'.length)) ?? id
-            );
+    const { liveGlyphs } = await readWindowCollabWorkAndMeta(page, {
+        includeLive: true
     });
+    return liveGlyphs;
 }
 
 /** Point the editing text run at `text` and select the glyph at `selectedIndex`. */

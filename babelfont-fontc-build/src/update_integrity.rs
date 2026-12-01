@@ -26,15 +26,19 @@ pub(crate) const BROKEN_DOCUMENT_ERROR: &str = "BrokenDocumentError";
 /// Documents whose state can no longer be trusted, with the reason.
 static BROKEN_DOCUMENTS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
+fn lock_broken_documents() -> std::sync::MutexGuard<'static, Option<HashMap<String, String>>> {
+    BROKEN_DOCUMENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn clock_gap(document_id: &str, detail: String) -> String {
     format!("{CLOCK_GAP_ERROR}: document {document_id}: {detail}")
 }
 
 /// Refuse to touch a document an earlier apply left damaged.
 fn assert_document_not_broken(document_id: &str) -> Result<(), String> {
-    match BROKEN_DOCUMENTS
-        .lock()
-        .unwrap()
+    match lock_broken_documents()
         .as_ref()
         .and_then(|broken| broken.get(document_id))
     {
@@ -46,22 +50,20 @@ fn assert_document_not_broken(document_id: &str) -> Result<(), String> {
 }
 
 fn mark_document_broken(document_id: &str, reason: &str) {
-    BROKEN_DOCUMENTS
-        .lock()
-        .unwrap()
+    lock_broken_documents()
         .get_or_insert_with(HashMap::new)
         .insert(document_id.to_string(), reason.to_string());
 }
 
 /// A document seeded again from a whole state starts clean.
 pub(crate) fn clear_broken_document(document_id: &str) {
-    if let Some(broken) = BROKEN_DOCUMENTS.lock().unwrap().as_mut() {
+    if let Some(broken) = lock_broken_documents().as_mut() {
         broken.remove(document_id);
     }
 }
 
 pub(crate) fn clear_all_broken_documents() {
-    *BROKEN_DOCUMENTS.lock().unwrap() = None;
+    *lock_broken_documents() = None;
 }
 
 /// Err when the document holds structs or deletions waiting for clocks it lacks.

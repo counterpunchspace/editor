@@ -5,7 +5,8 @@
 import {
     CLOUD_KEEPALIVE_PING,
     CLOUD_LIVENESS_STALE_MS,
-    CLOUD_PING_INTERVAL_MS
+    CLOUD_PING_INTERVAL_MS,
+    isWebSocketOpen
 } from './cloud-adapter-support';
 import {
     reconnectAfterTimeout,
@@ -47,12 +48,7 @@ export const cloudAdapterLivenessMethods = {
 
     _sendPing(this: CloudAdapterLivenessHost): void {
         const ws = this._ws;
-        const openReadyState =
-            typeof WebSocket !== 'undefined' &&
-            typeof WebSocket.OPEN === 'number'
-                ? WebSocket.OPEN
-                : 1;
-        if (!ws || ws.readyState !== openReadyState) {
+        if (!ws || !isWebSocketOpen(ws)) {
             return;
         }
         try {

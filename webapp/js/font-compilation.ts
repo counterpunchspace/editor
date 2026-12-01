@@ -695,7 +695,9 @@ export class FontCompilation {
             this.documentMutationPoisoned = false;
         } else {
             // Callers clear readiness when the worker's documents are no
-            // longer the bridge's; the next seed reads them whole.
+            // longer the bridge's; poison any in-flight document mutation so
+            // its resolution cannot reopen readiness before the next seed.
+            this.documentMutationPoisoned = true;
             this.workerDocumentsSeeded = false;
         }
     }
@@ -2630,16 +2632,25 @@ async function requestWorkerFontOpen<T>(
         };
 
         const handleMessage = (e: MessageEvent) => {
-            if (e.data.id !== id || e.data.type !== messageType) {
+            if (
+                e.data?.id !== id ||
+                (e.data.type !== messageType && e.data.type !== 'error')
+            ) {
                 return;
             }
 
-            if (e.data.error) {
-                rejectOnce(new Error(String(e.data.error)));
+            if (e.data.error || e.data.type === 'error') {
+                rejectOnce(
+                    new Error(String(e.data.error || `${timeoutLabel} failed`))
+                );
                 return;
             }
 
-            resolveOnce(parseResponse(e.data as Record<string, unknown>));
+            try {
+                resolveOnce(parseResponse(e.data as Record<string, unknown>));
+            } catch (error) {
+                rejectOnce(error);
+            }
         };
 
         const handleError = (e: ErrorEvent) => {

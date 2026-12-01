@@ -1351,12 +1351,12 @@ fn materialize_ydoc_layer_json_for_native_cache(
         .map_err(|error| format!("{glyph_name}::{layer_id}: {error}"))
 }
 
-fn layer_field_from_json<T>(
+fn layer_field_from_json_str<T>(
     glyph_name: &str,
     layer_id: &str,
     field_name: &str,
     value: &serde_json::Value,
-) -> Result<T, JsValue>
+) -> Result<T, String>
 where
     T: DeserializeOwned,
 {
@@ -1382,10 +1382,10 @@ where
     };
 
     serde_json::from_value(normalized_value).map_err(|e| {
-        JsValue::from_str(&format!(
+        format!(
             "Layer field deserialization error for {}::{} {}: {}",
             glyph_name, layer_id, field_name, e
-        ))
+        )
     })
 }
 
@@ -1412,75 +1412,84 @@ fn validate_partial_drawing_identity(
     Ok(())
 }
 
+fn apply_sparse_layer_json_to_cached_layer_str(
+    layer: &mut babelfont::Layer,
+    glyph_name: &str,
+    layer_id: &str,
+    layer_json: &serde_json::Value,
+) -> Result<(), String> {
+    let Some(fields) = layer_json.as_object() else {
+        *layer = serde_json::from_value(layer_json.clone()).map_err(|e| {
+            format!(
+                "Layer deserialization error for {}::{}: {}",
+                glyph_name, layer_id, e
+            )
+        })?;
+        return Ok(());
+    };
+
+    validate_partial_drawing_identity(layer_id, fields, layer.is_background).map_err(|error| {
+        format!("Layer deserialization error for {glyph_name}::{layer_id}: {error}")
+    })?;
+
+    if let Some(value) = fields.get("width") {
+        layer.width = layer_field_from_json_str(glyph_name, layer_id, "width", value)?;
+    }
+    if let Some(value) = fields.get("name") {
+        layer.name = layer_field_from_json_str(glyph_name, layer_id, "name", value)?;
+    }
+    if let Some(value) = fields.get("id") {
+        layer.id = layer_field_from_json_str(glyph_name, layer_id, "id", value)?;
+    }
+    if let Some(value) = fields.get("master") {
+        layer.master = layer_field_from_json_str(glyph_name, layer_id, "master", value)?;
+    }
+    if let Some(value) = fields.get("guides") {
+        layer.guides = layer_field_from_json_str(glyph_name, layer_id, "guides", value)?;
+    }
+    if let Some(value) = fields.get("shapes") {
+        layer.shapes = layer_field_from_json_str(glyph_name, layer_id, "shapes", value)?;
+    }
+    if let Some(value) = fields.get("anchors") {
+        layer.anchors = layer_field_from_json_str(glyph_name, layer_id, "anchors", value)?;
+    }
+    if let Some(value) = fields.get("color") {
+        layer.color = layer_field_from_json_str(glyph_name, layer_id, "color", value)?;
+    }
+    if let Some(value) = fields.get("layer_index") {
+        layer.layer_index = layer_field_from_json_str(glyph_name, layer_id, "layer_index", value)?;
+    }
+    if let Some(value) = fields.get("is_background") {
+        layer.is_background =
+            layer_field_from_json_str(glyph_name, layer_id, "is_background", value)?;
+    }
+    if let Some(value) = fields.get("background_layer_id") {
+        layer.background_layer_id =
+            layer_field_from_json_str(glyph_name, layer_id, "background_layer_id", value)?;
+    }
+    if let Some(value) = fields.get("location") {
+        layer.location = layer_field_from_json_str(glyph_name, layer_id, "location", value)?;
+    }
+    if let Some(value) = fields.get("smart_component_location") {
+        layer.smart_component_location =
+            layer_field_from_json_str(glyph_name, layer_id, "smart_component_location", value)?;
+    }
+    if let Some(value) = fields.get("format_specific") {
+        layer.format_specific =
+            layer_field_from_json_str(glyph_name, layer_id, "format_specific", value)?;
+    }
+
+    Ok(())
+}
+
 fn apply_sparse_layer_json_to_cached_layer(
     layer: &mut babelfont::Layer,
     glyph_name: &str,
     layer_id: &str,
     layer_json: &serde_json::Value,
 ) -> Result<(), JsValue> {
-    let Some(fields) = layer_json.as_object() else {
-        *layer = serde_json::from_value(layer_json.clone()).map_err(|e| {
-            JsValue::from_str(&format!(
-                "Layer deserialization error for {}::{}: {}",
-                glyph_name, layer_id, e
-            ))
-        })?;
-        return Ok(());
-    };
-
-    validate_partial_drawing_identity(layer_id, fields, layer.is_background).map_err(|error| {
-        JsValue::from_str(&format!(
-            "Layer deserialization error for {glyph_name}::{layer_id}: {error}"
-        ))
-    })?;
-
-    if let Some(value) = fields.get("width") {
-        layer.width = layer_field_from_json(glyph_name, layer_id, "width", value)?;
-    }
-    if let Some(value) = fields.get("name") {
-        layer.name = layer_field_from_json(glyph_name, layer_id, "name", value)?;
-    }
-    if let Some(value) = fields.get("id") {
-        layer.id = layer_field_from_json(glyph_name, layer_id, "id", value)?;
-    }
-    if let Some(value) = fields.get("master") {
-        layer.master = layer_field_from_json(glyph_name, layer_id, "master", value)?;
-    }
-    if let Some(value) = fields.get("guides") {
-        layer.guides = layer_field_from_json(glyph_name, layer_id, "guides", value)?;
-    }
-    if let Some(value) = fields.get("shapes") {
-        layer.shapes = layer_field_from_json(glyph_name, layer_id, "shapes", value)?;
-    }
-    if let Some(value) = fields.get("anchors") {
-        layer.anchors = layer_field_from_json(glyph_name, layer_id, "anchors", value)?;
-    }
-    if let Some(value) = fields.get("color") {
-        layer.color = layer_field_from_json(glyph_name, layer_id, "color", value)?;
-    }
-    if let Some(value) = fields.get("layer_index") {
-        layer.layer_index = layer_field_from_json(glyph_name, layer_id, "layer_index", value)?;
-    }
-    if let Some(value) = fields.get("is_background") {
-        layer.is_background = layer_field_from_json(glyph_name, layer_id, "is_background", value)?;
-    }
-    if let Some(value) = fields.get("background_layer_id") {
-        layer.background_layer_id =
-            layer_field_from_json(glyph_name, layer_id, "background_layer_id", value)?;
-    }
-    if let Some(value) = fields.get("location") {
-        layer.location = layer_field_from_json(glyph_name, layer_id, "location", value)?;
-    }
-    if let Some(value) = fields.get("smart_component_location") {
-        layer.smart_component_location =
-            layer_field_from_json(glyph_name, layer_id, "smart_component_location", value)?;
-    }
-    if let Some(value) = fields.get("format_specific") {
-        layer.format_specific =
-            layer_field_from_json(glyph_name, layer_id, "format_specific", value)?;
-    }
-
-    Ok(())
+    apply_sparse_layer_json_to_cached_layer_str(layer, glyph_name, layer_id, layer_json)
+        .map_err(|error| JsValue::from_str(&error))
 }
 
 const LAYER_SHAPES_DUMP_MAX_CHARS: usize = 8192;
@@ -2139,12 +2148,12 @@ fn apply_glyph_rename_transaction<T: ReadTxn>(
     Ok(())
 }
 
-fn replace_layer_in_font_cache(
+fn replace_layer_in_font_cache_str(
     font: &mut babelfont::Font,
     glyph_name: &str,
     layer_id: &str,
     new_layer_json: Option<&serde_json::Value>,
-) -> Result<bool, JsValue> {
+) -> Result<bool, String> {
     let Some(glyph_index) = font
         .glyphs
         .iter()
@@ -2162,7 +2171,7 @@ fn replace_layer_in_font_cache(
     match new_layer_json {
         Some(layer_json) => {
             if let Some(index) = layer_index {
-                apply_sparse_layer_json_to_cached_layer(
+                apply_sparse_layer_json_to_cached_layer_str(
                     &mut glyph.layers[index],
                     glyph_name,
                     layer_id,
@@ -2170,17 +2179,17 @@ fn replace_layer_in_font_cache(
                 )?;
             } else {
                 validate_drawing_identity(layer_id, layer_json).map_err(|error| {
-                    JsValue::from_str(&format!(
+                    format!(
                         "Layer deserialization error for {}::{}: {}",
                         glyph_name, layer_id, error
-                    ))
+                    )
                 })?;
                 let layer: babelfont::Layer =
                     serde_json::from_value(layer_json.clone()).map_err(|e| {
-                        JsValue::from_str(&format!(
+                        format!(
                             "Layer deserialization error for {}::{}: {}",
                             glyph_name, layer_id, e
-                        ))
+                        )
                     })?;
                 glyph.layers.push(layer);
             }
@@ -2194,6 +2203,16 @@ fn replace_layer_in_font_cache(
             Ok(false)
         }
     }
+}
+
+fn replace_layer_in_font_cache(
+    font: &mut babelfont::Font,
+    glyph_name: &str,
+    layer_id: &str,
+    new_layer_json: Option<&serde_json::Value>,
+) -> Result<bool, JsValue> {
+    replace_layer_in_font_cache_str(font, glyph_name, layer_id, new_layer_json)
+        .map_err(|error| JsValue::from_str(&error))
 }
 
 /// A whole stored drawing as a Babelfont layer. Its identity is checked.
@@ -6439,21 +6458,32 @@ fn invalidate_feature_and_closure_caches() {
 
 /// Stream a `babelfont::Font` directly from `Y_DOC` + dormant/live glyph shards
 /// one glyph at a time, without materializing a full-font `serde_json::Value` tree.
+/// CW-05: drops `Y_DOC` lock immediately after reading `core_json` so shard
+/// locks (`GLYPH_DOCS`, `DORMANT_GLYPH_STATES`, `GLYPH_ID_BY_NAME`) are never
+/// nested under `Y_DOC`.
 fn stream_native_font_from_ydoc_set() -> Result<babelfont::Font, JsValue> {
-    let core_guard = Y_DOC.lock().unwrap();
-    let Some(core) = core_guard.as_ref() else {
-        return Err(JsValue::from_str("No font loaded. Open a font first."));
+    let core_json = {
+        let core_guard = Y_DOC.lock().unwrap();
+        let Some(core) = core_guard.as_ref() else {
+            return Err(JsValue::from_str("No font loaded. Open a font first."));
+        };
+        let txn = core.transact();
+        ydoc_to_babelfont_json_with_txn(&txn).map_err(|error| JsValue::from_str(&error))?
     };
-    let txn = core.transact();
-    stream_native_font_from_ydoc_set_with_txn(&txn)
+    stream_native_font_from_core_json(core_json)
 }
 
 fn stream_native_font_from_ydoc_set_with_txn<T: ReadTxn>(
     txn: &T,
 ) -> Result<babelfont::Font, JsValue> {
-    let mut core_json =
+    let core_json =
         ydoc_to_babelfont_json_with_txn(txn).map_err(|error| JsValue::from_str(&error))?;
+    stream_native_font_from_core_json(core_json)
+}
 
+fn stream_native_font_from_core_json(
+    mut core_json: serde_json::Value,
+) -> Result<babelfont::Font, JsValue> {
     if !has_any_glyph_shards() {
         if core_json.get("glyphs").is_none() {
             core_json["glyphs"] = serde_json::Value::Array(Vec::new());
@@ -7701,7 +7731,6 @@ fn refresh_feature_related_caches_from_ydoc<T: ReadTxn>(txn: &T) -> Result<(), J
     // its feature payload with the full source reintroduces references to
     // glyphs outside that subset, so rebuild it from canonical state instead.
     clear_active_subset_caches_for_closure_invalidation();
-    invalidate_feature_and_closure_caches();
 
     let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     FONT_CACHE_BUILT_AT_EPOCH.store(
@@ -7962,46 +7991,50 @@ fn apply_preview_layer_overlay_internal(
     // closure. Do not retain layer JSON from a prior pointer generation:
     // retaining an old automatic dependent makes Rust deliberately skip its
     // logical bake and reproduces second-drag RSB drift.
-    let previous_targets: HashSet<LayerTarget> = overlay.layer_overrides.keys().cloned().collect();
-    overlay.layer_overrides = next_overrides;
-    overlay.generation = overlay.generation.saturating_add(1);
-
-    let current_targets: HashSet<LayerTarget> = overlay.layer_overrides.keys().cloned().collect();
     let can_reuse_working_font = overlay
         .subset_font_cache
         .as_ref()
         .is_some_and(|entry| entry.base_font_cache_epoch == current_epoch)
-        && previous_targets == current_targets
-        && !current_targets.is_empty();
+        && !next_overrides.is_empty()
+        && overlay.layer_overrides.len() == next_overrides.len()
+        && next_overrides
+            .keys()
+            .all(|target| overlay.layer_overrides.contains_key(target));
 
+    let next_generation = overlay.generation.saturating_add(1);
     if can_reuse_working_font {
         let patch_result = if let Some(entry) = overlay.subset_font_cache.as_mut() {
             let mut result = Ok(());
-            for (target, layer_json) in &overlay.layer_overrides {
-                if let Err(err) = replace_layer_in_font_cache(
+            for (target, layer_json) in &next_overrides {
+                if let Err(err) = replace_layer_in_font_cache_str(
                     &mut entry.font,
                     &target.glyph_name,
                     &target.layer_id,
                     Some(layer_json),
                 ) {
-                    result = Err(err.as_string().unwrap_or_else(|| format!("{err:?}")));
+                    result = Err(err);
                     break;
                 }
             }
             if result.is_ok() {
-                entry.overlay_generation = overlay.generation;
+                entry.overlay_generation = next_generation;
             }
             result
         } else {
             Ok(())
         };
         if let Err(err) = patch_result {
+            // CW-40 atomicity: drop the partially patched working font and
+            // leave prior `overlay.layer_overrides` and `overlay.generation`
+            // untouched when an incoming overlay layer fails to parse/patch.
             overlay.subset_font_cache = None;
             return Err(err);
         }
     } else {
         overlay.subset_font_cache = None;
     }
+    overlay.layer_overrides = next_overrides;
+    overlay.generation = next_generation;
 
     changed_layer_ids.sort();
     changed_layer_ids.dedup();
@@ -8689,11 +8722,12 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         if refresh_axes || refresh_masters {
                             glyph_outlines::clear_outline_cache();
                         } else {
-                            for glyph_name in
-                                changed_glyphs.iter().chain(layer_target_glyphs.iter())
-                            {
-                                glyph_outlines::clear_outline_cache_for_glyph(glyph_name);
-                            }
+                            glyph_outlines::clear_outline_cache_for_glyphs(
+                                changed_glyphs
+                                    .iter()
+                                    .chain(layer_target_glyphs.iter())
+                                    .map(String::as_str),
+                            );
                         }
                     } else if LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
                         // Local sparse font: keep FONT_CACHE intact (with all untouched
@@ -23369,5 +23403,80 @@ mod tests {
             620.0
         );
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn m27_preview_overlay_patch_error_preserves_prior_overrides_and_generation() {
+        clear_font_cache();
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let base_font = get_or_rebuild_font_cache_owned().expect("base font");
+        let first_glyph = base_font.glyphs[0].name.to_string();
+        let first_layer_id = base_font.glyphs[0].layers[0]
+            .id
+            .clone()
+            .expect("first layer id");
+
+        let valid_updates = serde_json::json!([{
+            "glyphName": first_glyph,
+            "layerId": first_layer_id,
+            "layerData": { "width": 555.0 }
+        }])
+        .to_string();
+        apply_preview_layer_overlay_internal(&valid_updates, "{}")
+            .expect("initial valid overlay should succeed");
+
+        // Attach a matching working-font cache so the second call exercises
+        // `can_reuse_working_font == true`.
+        {
+            let mut lock = PREVIEW_OVERLAY.lock().unwrap();
+            let overlay = lock.as_mut().expect("overlay initialized");
+            overlay.subset_font_cache = Some(PreviewSubsetFontCacheEntry {
+                subset_key: "m27-test".to_string(),
+                base_font_cache_epoch: base_epoch,
+                overlay_generation: overlay.generation,
+                font: base_font,
+            });
+        }
+
+        // Send a malformed layer update for the same target (non-array shapes).
+        let invalid_updates = serde_json::json!([{
+            "glyphName": first_glyph,
+            "layerId": first_layer_id,
+            "layerData": { "width": 999.0, "shapes": "not-an-array" }
+        }])
+        .to_string();
+        let err = apply_preview_layer_overlay_internal(&invalid_updates, "{}")
+            .expect_err("malformed overlay update must fail");
+        assert!(!err.is_empty());
+
+        {
+            let lock = PREVIEW_OVERLAY.lock().unwrap();
+            let overlay = lock.as_ref().expect("overlay remains initialized");
+            assert_eq!(
+                overlay.generation, 1,
+                "failed patch must not advance overlay generation"
+            );
+            assert!(
+                overlay.subset_font_cache.is_none(),
+                "failed patch must drop partially patched subset_font_cache"
+            );
+            let target = LayerTarget {
+                glyph_name: first_glyph,
+                layer_id: first_layer_id,
+            };
+            assert_eq!(
+                overlay
+                    .layer_overrides
+                    .get(&target)
+                    .and_then(|v| v["width"].as_f64()),
+                Some(555.0),
+                "failed patch must preserve prior valid layer_overrides"
+            );
+        }
+
+        clear_font_cache();
     }
 }

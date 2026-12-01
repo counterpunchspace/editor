@@ -16437,6 +16437,15 @@ export class Font extends ModelBase {
             layer: Babelfont.Layer;
             freeDrawingId: string;
         }> = [];
+        const glyphByName = new Map<string, Babelfont.Glyph>();
+        for (const glyph of this._data.glyphs ?? []) {
+            if (
+                typeof glyph?.name === 'string' &&
+                !glyphByName.has(glyph.name)
+            ) {
+                glyphByName.set(glyph.name, glyph);
+            }
+        }
         for (const operation of metadata.layerOperations) {
             const added = operation.newValue as Babelfont.Layer | undefined;
             const addedStation = added?.master as
@@ -16450,10 +16459,7 @@ export class Font extends ModelBase {
                 continue;
             }
             const free = (
-                this._data.glyphs.find(
-                    (glyph: Babelfont.Glyph) =>
-                        glyph.name === operation.glyphName
-                )?.layers ?? []
+                glyphByName.get(operation.glyphName)?.layers ?? []
             ).find(
                 (layer: Babelfont.Layer) =>
                     !layer.is_background &&
@@ -16503,6 +16509,21 @@ export class Font extends ModelBase {
             layerId: string;
             layer: Babelfont.Layer;
         }> = [];
+        const stationIdSet = new Set(stationIds);
+        const operationByKey = metadata
+            ? new Map<
+                  string,
+                  InterpolationRustBatchMetadata['layerOperations'][number]
+              >()
+            : null;
+        if (metadata && operationByKey) {
+            for (const candidate of metadata.layerOperations) {
+                const key = `${candidate.glyphName}::${candidate.layerId}`;
+                if (!operationByKey.has(key)) {
+                    operationByKey.set(key, candidate);
+                }
+            }
+        }
         for (const glyph of this._data.glyphs ?? []) {
             const glyphName = glyph.name as string;
             for (const drawing of glyph.layers ?? []) {
@@ -16511,7 +16532,7 @@ export class Font extends ModelBase {
                 if (
                     drawing.is_background ||
                     typeof drawingStation?.master !== 'string' ||
-                    !stationIds.includes(drawingStation.master)
+                    !stationIdSet.has(drawingStation.master)
                 ) {
                     continue;
                 }
@@ -16529,11 +16550,9 @@ export class Font extends ModelBase {
                         context
                     );
                 }
-                if (metadata) {
-                    const operation = metadata.layerOperations.find(
-                        (candidate) =>
-                            candidate.glyphName === glyphName &&
-                            candidate.layerId === drawing.id
+                if (operationByKey) {
+                    const operation = operationByKey.get(
+                        `${glyphName}::${drawing.id}`
                     );
                     if (
                         operation &&
@@ -16824,24 +16843,39 @@ export class Font extends ModelBase {
                 // station instead of splitting across Canvas and Font stacks.
                 const freeDrawingRemoveOperations: TransactionBufferedOperation[] =
                     [];
-                for (const { glyphName, freeDrawingId } of freeDrawings) {
-                    const glyphData = this._data.glyphs?.find(
-                        (candidate: Unsafe) => candidate?.name === glyphName
-                    );
-                    const removedDrawing = glyphData?.layers?.find(
-                        (candidate: Unsafe) => candidate?.id === freeDrawingId
-                    );
-                    if (!removedDrawing) {
-                        continue;
+                if (freeDrawings.length > 0) {
+                    const glyphByName = new Map<string, Unsafe>();
+                    for (const candidate of this._data.glyphs ?? []) {
+                        if (
+                            typeof candidate?.name === 'string' &&
+                            !glyphByName.has(candidate.name)
+                        ) {
+                            glyphByName.set(candidate.name, candidate);
+                        }
                     }
-                    freeDrawingRemoveOperations.push({
-                        op: 'remove',
-                        path: ['glyphs', glyphName, 'layers', freeDrawingId],
-                        oldValue: cloneForHistory(removedDrawing),
-                        newValue: undefined,
-                        compileChangeSource: 'station-topology',
-                        compileEditType: 'station-topology'
-                    });
+                    for (const { glyphName, freeDrawingId } of freeDrawings) {
+                        const glyphData = glyphByName.get(glyphName);
+                        const removedDrawing = glyphData?.layers?.find(
+                            (candidate: Unsafe) =>
+                                candidate?.id === freeDrawingId
+                        );
+                        if (!removedDrawing) {
+                            continue;
+                        }
+                        freeDrawingRemoveOperations.push({
+                            op: 'remove',
+                            path: [
+                                'glyphs',
+                                glyphName,
+                                'layers',
+                                freeDrawingId
+                            ],
+                            oldValue: cloneForHistory(removedDrawing),
+                            newValue: undefined,
+                            compileChangeSource: 'station-topology',
+                            compileEditType: 'station-topology'
+                        });
+                    }
                 }
 
                 applied = true;

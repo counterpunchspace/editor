@@ -522,7 +522,12 @@ export class CloudLiveSession {
     get transferActivity(): CloudTransferActivity {
         let receiving = this._httpReceivingCount > 0;
         let sending = this._httpPublishActive > 0;
-        if (!sending) {
+        if (
+            !sending &&
+            !this._signedOut &&
+            !this._accessRevoked &&
+            !this._writeAccessLost
+        ) {
             for (const outbox of this._httpOutboxes.values()) {
                 if (!outbox.halted && outbox.packets.length > 0) {
                     sending = true;
@@ -778,9 +783,24 @@ export class CloudLiveSession {
         ];
     }
 
+    private _clearHttpOutboxRetryTimers(): void {
+        for (const outbox of this._httpOutboxes.values()) {
+            if (outbox.retryTimer) {
+                clearTimeout(outbox.retryTimer);
+                this._timers.delete(outbox.retryTimer);
+                outbox.retryTimer = null;
+            }
+        }
+    }
+
     markAccessRevoked(detail = 'Access revoked'): void {
         this._accessRevoked = true;
+        this._clearHttpOutboxRetryTimers();
+        for (const documentId of [...this._connectRetryTimers.keys()]) {
+            this._cancelConnectRetryTimer(documentId);
+        }
         this._notifyHttpFlushWaiters();
+        this._emitTransferActivity();
         for (const adapter of this._allAdapters()) {
             adapter.markAccessRevoked?.(detail);
         }
@@ -1992,7 +2012,9 @@ export class CloudLiveSession {
             console.warn('CloudLiveSession: credential refresh failed:', error);
             if (isSignedOutCloudCredentialError(error)) {
                 this._signedOut = true;
+                this._clearHttpOutboxRetryTimers();
                 this._notifyHttpFlushWaiters();
+                this._emitTransferActivity();
                 for (const adapter of this._allAdapters()) {
                     adapter.markSignedOut?.();
                 }

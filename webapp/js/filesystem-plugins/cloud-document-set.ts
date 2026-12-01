@@ -10,11 +10,14 @@ import {
     type CloudOwnedFontData
 } from './cloud-glyph-catalog';
 import {
+    buildFontDepsForGlyphWithIndex,
     buildFontDepsIndex,
+    catalogNameIndexFromEntries,
     planCompileHydration,
     planSparseHydration,
     readFontDepsIndex,
-    writeFontDepsYMap
+    writeFontDepsYMap,
+    type FontDepEdgeKind
 } from './cloud-font-deps';
 import {
     evaluateShardSizes,
@@ -145,6 +148,8 @@ export type SparseGlyphHydrationFetch = (
 
 export type SparseHydrationSession = {
     assembleFontJson: () => Record<string, unknown>;
+    /** Read one resident glyph record without assembling the full font JSON. */
+    getGlyphRecord?: (glyphId: string) => Record<string, unknown> | null;
     loadedGlyphIds: () => Iterable<string>;
     applyGlyphUpdate: (documentId: string, bytes: Uint8Array) => void;
     depsMap: () => Y.Map<unknown>;
@@ -163,6 +168,20 @@ export function sparseHydrationSessionFromDocumentSet(
 ): SparseHydrationSession {
     return {
         assembleFontJson: () => documentSet.assembleFontJson(),
+        getGlyphRecord: (glyphId) => {
+            const glyphDoc = documentSet.glyphDocs.get(glyphId);
+            if (!glyphDoc) {
+                return null;
+            }
+            const glyphJson = fromYType(glyphDoc.getMap('glyph')) as Record<
+                string,
+                unknown
+            >;
+            if (typeof glyphJson.id !== 'string') {
+                glyphJson.id = glyphId;
+            }
+            return glyphJson;
+        },
         loadedGlyphIds: () => documentSet.glyphDocs.keys(),
         applyGlyphUpdate: (documentId, bytes) => {
             documentSet.applyRemoteUpdate(documentId, bytes);
@@ -256,40 +275,74 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     const previewAllowedIds = previewOnly
         ? new Set([...requiredIds, ...previousWorkingIds])
         : null;
-    let catalogGlyphs: Array<{
-        id: string;
-        name: string;
-        layers: never[];
-    }> | null = null;
+    const cachedNameIndex = catalogNameIndexFromEntries(hydrationCatalog);
+    const idByName = new Map(cachedNameIndex.idByName);
+    const nameIndex = {
+        idByName,
+        namesByLength: cachedNameIndex.namesByLength
+    };
+    const bodyEdgesByGlyphId = new Map<
+        string,
+        Record<string, FontDepEdgeKind> | null
+    >();
+    const indexLoadedGlyphs = (glyphs: Record<string, unknown>[]): void => {
+        for (const glyph of glyphs) {
+            const name = String(glyph.name || '');
+            if (name) {
+                idByName.set(name, ensureImmutableGlyphId(glyph));
+            }
+        }
+        for (const glyph of glyphs) {
+            const glyphId = ensureImmutableGlyphId(glyph);
+            const targets = buildFontDepsForGlyphWithIndex(glyph, nameIndex);
+            bodyEdgesByGlyphId.set(
+                glyphId,
+                Object.keys(targets).length ? targets : null
+            );
+        }
+    };
     const planFromLiveEdges = () => {
         if (session.isCurrent?.() === false) {
             throw new Error('Sparse hydration session changed');
         }
         const publishedEdges = readFontDepsIndex(depsMap).edges;
         if (loadedIds.size > 0) {
-            const fontJson = session.assembleFontJson();
-            const loadedGlyphs = listGlyphRecords(fontJson).filter((glyph) =>
-                loadedIds.has(ensureImmutableGlyphId(glyph))
-            );
-            if (loadedGlyphs.length > 0) {
-                if (!catalogGlyphs) {
-                    catalogGlyphs = hydrationCatalog.map((entry) => ({
-                        id: entry.glyphId,
-                        name: entry.name,
-                        layers: []
-                    }));
+            const unindexedIds: string[] = [];
+            for (const glyphId of loadedIds) {
+                if (!bodyEdgesByGlyphId.has(glyphId)) {
+                    unindexedIds.push(glyphId);
                 }
-                const bodyEdges = buildFontDepsIndex({
-                    glyphs: [...catalogGlyphs, ...loadedGlyphs]
-                }).edges;
-                // Loaded glyph bodies are authoritative. Replace only their source rows
-                // locally so stale projection entries cannot complete a sparse open.
-                for (const glyph of loadedGlyphs) {
-                    const glyphId = ensureImmutableGlyphId(glyph);
-                    delete publishedEdges[glyphId];
-                    if (bodyEdges[glyphId]) {
-                        publishedEdges[glyphId] = bodyEdges[glyphId];
+            }
+            if (unindexedIds.length > 0) {
+                if (typeof session.getGlyphRecord === 'function') {
+                    const newGlyphs: Record<string, unknown>[] = [];
+                    for (const glyphId of unindexedIds) {
+                        const record = session.getGlyphRecord(glyphId);
+                        if (record) {
+                            newGlyphs.push(record);
+                        }
                     }
+                    if (newGlyphs.length > 0) {
+                        indexLoadedGlyphs(newGlyphs);
+                    }
+                } else {
+                    const unindexedSet = new Set(unindexedIds);
+                    const fontJson = session.assembleFontJson();
+                    const newGlyphs = listGlyphRecords(fontJson).filter(
+                        (glyph) =>
+                            unindexedSet.has(ensureImmutableGlyphId(glyph))
+                    );
+                    if (newGlyphs.length > 0) {
+                        indexLoadedGlyphs(newGlyphs);
+                    }
+                }
+            }
+            // Loaded glyph bodies are authoritative. Replace only their source rows
+            // locally so stale projection entries cannot complete a sparse open.
+            for (const [glyphId, edges] of bodyEdgesByGlyphId) {
+                delete publishedEdges[glyphId];
+                if (edges) {
+                    publishedEdges[glyphId] = edges;
                 }
             }
         }

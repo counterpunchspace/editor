@@ -264,20 +264,28 @@ pub fn clear_outline_cache() {
     }
 }
 
-/// Clear outline/layer cache entries for a single glyph and any composites
-/// that reference it as a component.  Much cheaper than clear_outline_cache()
-/// when only one glyph has changed.
-pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
-    // Collect the set of glyph names to invalidate: the glyph itself plus
-    // any composite glyphs that (transitively) reference it.
+/// Clear outline/layer cache entries for a batch of glyphs and any composites
+/// that (transitively) reference them in a single pass per cache.
+pub fn clear_outline_cache_for_glyphs<'a>(glyph_names: impl IntoIterator<Item = &'a str>) {
+    // Collect the set of glyph names to invalidate: the direct glyphs plus
+    // any composite glyphs that (transitively) reference them.
+    let mut direct_glyphs: HashSet<String> = HashSet::new();
     let mut to_invalidate: HashSet<String> = HashSet::new();
-    to_invalidate.insert(glyph_name.to_string());
+    let mut queue: Vec<String> = Vec::new();
+    for glyph_name in glyph_names {
+        if to_invalidate.insert(glyph_name.to_string()) {
+            direct_glyphs.insert(glyph_name.to_string());
+            queue.push(glyph_name.to_string());
+        }
+    }
+    if to_invalidate.is_empty() {
+        return;
+    }
 
     {
         let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
         if let Some(ref mut dep_map) = *deps {
             // BFS to find transitive dependents (e.g. A -> Aacute -> Aacute.ss01)
-            let mut queue: Vec<String> = vec![glyph_name.to_string()];
             while let Some(base) = queue.pop() {
                 if let Some(dependents) = dep_map.get(&base) {
                     for dep in dependents {
@@ -287,11 +295,14 @@ pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
                     }
                 }
             }
-            // Prune reverse-dependency edges pointing to `glyph_name` so removing
-            // a glyph's last component never leaves stale edges when
-            // `record_component_dependencies` skips locking for path-only glyphs.
+            // Prune reverse-dependency edges pointing to any directly updated
+            // glyph so removing a glyph's last component never leaves stale
+            // edges when `record_component_dependencies` skips locking for
+            // path-only glyphs.
             dep_map.retain(|_, dependents| {
-                dependents.remove(glyph_name);
+                for name in &direct_glyphs {
+                    dependents.remove(name);
+                }
                 !dependents.is_empty()
             });
         }
@@ -329,6 +340,13 @@ pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
             c.order.retain(|name| !to_invalidate.contains(name));
         }
     }
+}
+
+/// Clear outline/layer cache entries for a single glyph and any composites
+/// that reference it as a component.  Much cheaper than clear_outline_cache()
+/// when only one glyph has changed.
+pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
+    clear_outline_cache_for_glyphs([glyph_name]);
 }
 
 /// Get outlines for multiple glyphs with optional component flattening
@@ -1806,6 +1824,51 @@ mod tests {
             "background-layer components must not register reverse dependencies"
         );
         drop(deps);
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m27_clear_outline_cache_for_glyphs_batches_transitive_dependents() {
+        clear_outline_cache();
+
+        {
+            let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
+            let map = deps.get_or_insert_with(HashMap::new);
+            map.insert("A".to_string(), HashSet::from(["Aacute".to_string()]));
+            map.insert(
+                "Aacute".to_string(),
+                HashSet::from(["Aacute.ss01".to_string()]),
+            );
+            map.insert("B".to_string(), HashSet::from(["Bhook".to_string()]));
+        }
+        {
+            let mut cache = OUTLINE_CACHE.lock().unwrap();
+            let mut results = HashMap::new();
+            let mut order = VecDeque::new();
+            for name in ["A", "Aacute", "Aacute.ss01", "B", "Bhook", "C"] {
+                results.insert(name.to_string(), serde_json::json!({ "name": name }));
+                order.push_back(name.to_string());
+            }
+            *cache = Some(OutlineCache {
+                location_json: "{}".to_string(),
+                flatten_components: true,
+                results,
+                order,
+            });
+        }
+
+        // Duplicate "A" plus "B" in one batch should evict A, Aacute, Aacute.ss01, B, Bhook,
+        // while keeping unrelated "C" intact.
+        clear_outline_cache_for_glyphs(["A", "A", "B"]);
+
+        {
+            let cache = OUTLINE_CACHE.lock().unwrap();
+            let c = cache.as_ref().expect("OUTLINE_CACHE retained");
+            assert!(c.results.contains_key("C"));
+            assert_eq!(c.results.len(), 1);
+            assert_eq!(c.order.len(), 1);
+            assert_eq!(c.order[0], "C");
+        }
         clear_outline_cache();
     }
 }

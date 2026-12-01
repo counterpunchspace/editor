@@ -7,6 +7,7 @@ import {
     CLIENT_RECONNECT_CLOSE_CODE,
     INITIAL_SYNC_MAX_WAIT_MS,
     INITIAL_SYNC_TIMEOUT_MS,
+    isWebSocketOpen,
     OUTBOUND_ACK_MAX_WAIT_MS,
     OUTBOUND_ACK_TIMEOUT_MS,
     type CloudConnectionStatus
@@ -60,8 +61,7 @@ function isInitialSyncStillPending(adapter: CloudAdapterTimeoutHost): boolean {
     if (
         adapter._destroyed ||
         adapter._status !== 'syncing' ||
-        !adapter._ws ||
-        adapter._ws.readyState !== WebSocket.OPEN
+        !isWebSocketOpen(adapter._ws)
     ) {
         return false;
     }

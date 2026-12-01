@@ -904,7 +904,7 @@ export class CloudDurableWal {
         }
         this._markPersisted(writtenKeys);
         this._emitChange();
-        return true;
+        return this._health === 'ready';
     }
 
     async append(record: CloudWalRecord): Promise<void> {

@@ -7,7 +7,8 @@ const {
     compareContours,
     compareBinaryWithModel,
     confirmEditChanged,
-    locationKey
+    locationKey,
+    sfntHasGsubFeatureVariations
 } = require('./helpers/fuzz-binary-checks');
 
 const rect = (x0, y0, x1, y1) => ({
@@ -545,5 +546,68 @@ describe('confirmEditChanged', () => {
                 snapshot
             )
         ).toBeNull();
+    });
+});
+
+describe('sfntHasGsubFeatureVariations', () => {
+    const makeSfntWithGsub = (gsubBytes) => {
+        const hasGsub = gsubBytes !== null;
+        const numTables = hasGsub ? 1 : 0;
+        const tableOffset = 12 + numTables * 16;
+        const buf = new Uint8Array(tableOffset + (gsubBytes?.length ?? 0));
+        const view = new DataView(buf.buffer);
+        view.setUint32(0, 0x00010000, false); // TrueType sfntVersion
+        view.setUint16(4, numTables, false);
+        if (hasGsub) {
+            view.setUint32(12, 0x47535542, false); // 'GSUB'
+            view.setUint32(12 + 8, tableOffset, false);
+            view.setUint32(12 + 12, gsubBytes.length, false);
+            buf.set(gsubBytes, tableOffset);
+        }
+        return buf;
+    };
+
+    it('returns false when SFNT has no GSUB table', () => {
+        expect(sfntHasGsubFeatureVariations(makeSfntWithGsub(null))).toBe(
+            false
+        );
+    });
+
+    it('returns false for GSUB v1.0', () => {
+        const gsub = new Uint8Array(10);
+        const v = new DataView(gsub.buffer);
+        v.setUint16(0, 1, false);
+        v.setUint16(2, 0, false);
+        expect(sfntHasGsubFeatureVariations(makeSfntWithGsub(gsub))).toBe(
+            false
+        );
+    });
+
+    it('returns false for GSUB v1.1 with zero featureVariationsOffset', () => {
+        const gsub = new Uint8Array(14);
+        const v = new DataView(gsub.buffer);
+        v.setUint16(0, 1, false);
+        v.setUint16(2, 1, false);
+        v.setUint32(10, 0, false);
+        expect(sfntHasGsubFeatureVariations(makeSfntWithGsub(gsub))).toBe(
+            false
+        );
+    });
+
+    it('returns true for GSUB v1.1 with non-zero featureVariationsOffset', () => {
+        const gsub = new Uint8Array(14);
+        const v = new DataView(gsub.buffer);
+        v.setUint16(0, 1, false);
+        v.setUint16(2, 1, false);
+        v.setUint32(10, 42, false);
+        expect(sfntHasGsubFeatureVariations(makeSfntWithGsub(gsub))).toBe(true);
+    });
+
+    it('fails safe (returns true) on non-SFNT or truncated bytes', () => {
+        expect(sfntHasGsubFeatureVariations(new Uint8Array([1, 2, 3]))).toBe(
+            true
+        );
+        const badMagic = new Uint8Array(16);
+        expect(sfntHasGsubFeatureVariations(badMagic)).toBe(true);
     });
 });

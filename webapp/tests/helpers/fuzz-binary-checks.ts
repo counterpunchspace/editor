@@ -128,6 +128,61 @@ export function locationKey(location: Location): string {
 }
 
 /**
+ * Inspect an SFNT (TTF/OTF) byte buffer's table directory to determine whether
+ * its `GSUB` table carries a non-zero `featureVariationsOffset`. Returns `true`
+ * (fail-safe: run full HarfBuzz variation sampling) on any unexpected/truncated
+ * header, unknown `GSUB` version, or non-zero `featureVariationsOffset`, and
+ * `false` only when the SFNT directory is valid and `GSUB` is absent, v1.0, or
+ * v1.1 with `featureVariationsOffset === 0`.
+ */
+export function sfntHasGsubFeatureVariations(bytes: Uint8Array): boolean {
+    if (bytes.byteLength < 12) {
+        return true;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const sfntVersion = view.getUint32(0, false);
+    if (
+        sfntVersion !== 0x00010000 &&
+        sfntVersion !== 0x4f54544f && // 'OTTO'
+        sfntVersion !== 0x74727565 // 'true'
+    ) {
+        return true;
+    }
+    const numTables = view.getUint16(4, false);
+    if (12 + numTables * 16 > bytes.byteLength) {
+        return true;
+    }
+    for (let i = 0; i < numTables; i += 1) {
+        const recordOffset = 12 + i * 16;
+        if (view.getUint32(recordOffset, false) !== 0x47535542) {
+            // 'GSUB'
+            continue;
+        }
+        const tableOffset = view.getUint32(recordOffset + 8, false);
+        const tableLength = view.getUint32(recordOffset + 12, false);
+        if (tableLength < 10 || tableOffset + tableLength > bytes.byteLength) {
+            return true;
+        }
+        const major = view.getUint16(tableOffset, false);
+        const minor = view.getUint16(tableOffset + 2, false);
+        if (major !== 1) {
+            return true;
+        }
+        if (minor === 0) {
+            return false;
+        }
+        if (minor === 1) {
+            if (tableLength < 14) {
+                return true;
+            }
+            return view.getUint32(tableOffset + 10, false) !== 0;
+        }
+        return true;
+    }
+    return false;
+}
+
+/**
  * Window property where `readCompiledOutlines` stashes its fresh compiled TTF
  * bytes and hash so `collectBinaryFacts(page, { reuseFreshCompile: true })`
  * can reuse them without a redundant full `fontc` compile.
@@ -363,14 +418,20 @@ export async function collectBinaryFacts(
                     mode = 'digest'
                 } = readTiles;
                 const overview = w.glyphOverviewInstance;
-                const outlinesAt = async (at: Record<string, number>) => {
+                const outlinesRawAt = async (
+                    at: Record<string, number>
+                ): Promise<string> => {
                     const response = await w.fontCompilation.sendMessage({
                         type: 'getGlyphOutlines',
                         glyphNames: names,
                         location: at,
                         flattenComponents: false
                     });
-                    return JSON.parse(response.outlinesJson || '[]') as Array<{
+                    return String(response.outlinesJson || '[]');
+                };
+                const outlinesAt = async (at: Record<string, number>) => {
+                    const raw = await outlinesRawAt(at);
+                    return JSON.parse(raw) as Array<{
                         name: string;
                         shapes: unknown;
                         width: unknown;
@@ -570,13 +631,18 @@ export async function collectBinaryFacts(
                     };
                 }
                 if (onlyFixedOutlines) {
-                    const atFixed = await outlinesAt(fixedLocation);
-                    const atFixedByName = new Map(
-                        atFixed.map(
-                            (outline) => [outline.name, outline] as const
-                        )
-                    );
+                    const rawFixed = await outlinesRawAt(fixedLocation);
                     if (mode === 'state') {
+                        const atFixed = JSON.parse(rawFixed) as Array<{
+                            name: string;
+                            shapes: unknown;
+                            width: unknown;
+                        }>;
+                        const atFixedByName = new Map(
+                            atFixed.map(
+                                (outline) => [outline.name, outline] as const
+                            )
+                        );
                         return {
                             staleNames: [],
                             outlinesHash: null,
@@ -587,13 +653,7 @@ export async function collectBinaryFacts(
                             }))
                         };
                     }
-                    const canonical = JSON.stringify(
-                        names.map((name) => ({
-                            name,
-                            outline: drawable(atFixedByName.get(name))
-                        }))
-                    );
-                    const encoded = new TextEncoder().encode(canonical);
+                    const encoded = new TextEncoder().encode(rawFixed);
                     return {
                         staleNames: [],
                         outlinesHash: await hashBytes(encoded)
@@ -617,12 +677,12 @@ export async function collectBinaryFacts(
                 const tileByName = new Map(
                     tilesList.map((entry) => [entry.glyphName, entry])
                 );
+                const hasLegacyTiles = names.some((name) => {
+                    const cached = tileByName.get(name)?.cachedData;
+                    return !!cached && !cached.__compiledTileGlyph;
+                });
                 const needsLegacyTileOutlines =
-                    (sameLocation && !skipFixedOutlines) ||
-                    names.some((name) => {
-                        const cached = tileByName.get(name)?.cachedData;
-                        return !!cached && !cached.__compiledTileGlyph;
-                    });
+                    (sameLocation && !skipFixedOutlines) || hasLegacyTiles;
                 const needsBinaryTileDigests = names.some(
                     (name) =>
                         !!tileByName.get(name)?.cachedData?.__compiledTileGlyph
@@ -630,19 +690,26 @@ export async function collectBinaryFacts(
                 const pipelineFixedOutlines =
                     !skipFixedOutlines &&
                     !(sameLocation && needsLegacyTileOutlines);
-                const [atTileOrNull, atTileBinaryDigests, atFixedOrNull] =
+                const [atTileRawOrNull, atTileBinaryDigests, atFixedRawOrNull] =
                     await Promise.all([
                         needsLegacyTileOutlines
-                            ? outlinesAt(tileLocation)
+                            ? outlinesRawAt(tileLocation)
                             : Promise.resolve(null),
                         needsBinaryTileDigests
                             ? binaryDigestsAt(tileLocation)
                             : Promise.resolve(new Map<string, string>()),
                         pipelineFixedOutlines
-                            ? outlinesAt(fixedLocation)
+                            ? outlinesRawAt(fixedLocation)
                             : Promise.resolve(null)
                     ]);
-                const atTile = atTileOrNull ?? [];
+                const atTile =
+                    hasLegacyTiles && atTileRawOrNull !== null
+                        ? (JSON.parse(atTileRawOrNull) as Array<{
+                              name: string;
+                              shapes: unknown;
+                              width: unknown;
+                          }>)
+                        : [];
                 const atTileByName = new Map(
                     atTile.map((outline) => [outline.name, outline] as const)
                 );
@@ -666,9 +733,16 @@ export async function collectBinaryFacts(
                 }
                 const staleSet = new Set(staleNames);
                 if (mode === 'state') {
-                    const atFixed =
-                        atFixedOrNull ??
-                        (sameLocation && atTileOrNull ? atTileOrNull : []);
+                    const rawFixed =
+                        atFixedRawOrNull ??
+                        (sameLocation && atTileRawOrNull !== null
+                            ? atTileRawOrNull
+                            : '[]');
+                    const atFixed = JSON.parse(rawFixed) as Array<{
+                        name: string;
+                        shapes: unknown;
+                        width: unknown;
+                    }>;
                     const atFixedByName = new Map(
                         atFixed.map(
                             (outline) => [outline.name, outline] as const
@@ -687,21 +761,12 @@ export async function collectBinaryFacts(
                 if (staleNames.length > 0 || skipFixedOutlines) {
                     return { staleNames, outlinesHash: null };
                 }
-                const atFixed =
-                    atFixedOrNull ??
-                    (sameLocation && atTileOrNull
-                        ? atTileOrNull
-                        : await outlinesAt(fixedLocation));
-                const atFixedByName = new Map(
-                    atFixed.map((outline) => [outline.name, outline] as const)
-                );
-                const canonical = JSON.stringify(
-                    names.map((name) => ({
-                        name,
-                        outline: drawable(atFixedByName.get(name))
-                    }))
-                );
-                const encoded = new TextEncoder().encode(canonical);
+                const rawFixed =
+                    atFixedRawOrNull ??
+                    (sameLocation && atTileRawOrNull !== null
+                        ? atTileRawOrNull
+                        : await outlinesRawAt(fixedLocation));
+                const encoded = new TextEncoder().encode(rawFixed);
                 return {
                     staleNames,
                     outlinesHash: await hashBytes(encoded)
@@ -1617,6 +1682,7 @@ export async function collectBinaryFacts(
                     Array<[string, number]>
                 > = {};
                 const sampleGlyphs: Array<{
+                    codepointKey: string;
                     char: string;
                     edges: Set<number>;
                     samples: Array<[string, number]>;
@@ -1636,6 +1702,7 @@ export async function collectBinaryFacts(
                     const samples: Array<[string, number]> = [];
                     variationSamples[glyph.name] = samples;
                     sampleGlyphs.push({
+                        codepointKey: String(codepoint),
                         char: String.fromCodePoint(codepoint),
                         edges,
                         samples
@@ -1645,18 +1712,77 @@ export async function collectBinaryFacts(
                     variationSamplePoints.length > 0 &&
                     sampleGlyphs.length > 0
                 ) {
-                    const varFont = hb.createFont(face);
-                    fonts.push(varFont);
-                    for (const point of variationSamplePoints) {
-                        varFont.setVariations(point.location);
-                        for (const entry of sampleGlyphs) {
-                            if (entry.edges.has(point.value)) {
+                    // Parse SFNT table directory directly from `bytes` to check
+                    // whether GSUB carries a non-zero featureVariationsOffset;
+                    // fail-safe to full HarfBuzz sampling on any unexpected header.
+                    const hasGsubFeatureVariations = (() => {
+                        if (bytes.byteLength < 12) return true;
+                        const view = new DataView(
+                            bytes.buffer,
+                            bytes.byteOffset,
+                            bytes.byteLength
+                        );
+                        const sfntVersion = view.getUint32(0, false);
+                        if (
+                            sfntVersion !== 0x00010000 &&
+                            sfntVersion !== 0x4f54544f &&
+                            sfntVersion !== 0x74727565
+                        ) {
+                            return true;
+                        }
+                        const numTables = view.getUint16(4, false);
+                        if (12 + numTables * 16 > bytes.byteLength) return true;
+                        for (let i = 0; i < numTables; i += 1) {
+                            const rec = 12 + i * 16;
+                            if (view.getUint32(rec, false) !== 0x47535542) {
                                 continue;
                             }
-                            entry.samples.push([
-                                point.locKey,
-                                shapeSingleGid(varFont, entry.char)
-                            ]);
+                            const tblOff = view.getUint32(rec + 8, false);
+                            const tblLen = view.getUint32(rec + 12, false);
+                            if (
+                                tblLen < 10 ||
+                                tblOff + tblLen > bytes.byteLength
+                            ) {
+                                return true;
+                            }
+                            const major = view.getUint16(tblOff, false);
+                            const minor = view.getUint16(tblOff + 2, false);
+                            if (major !== 1) return true;
+                            if (minor === 0) return false;
+                            if (minor === 1) {
+                                if (tblLen < 14) return true;
+                                return view.getUint32(tblOff + 10, false) !== 0;
+                            }
+                            return true;
+                        }
+                        return false;
+                    })();
+                    if (!hasGsubFeatureVariations) {
+                        for (const point of variationSamplePoints) {
+                            for (const entry of sampleGlyphs) {
+                                if (entry.edges.has(point.value)) {
+                                    continue;
+                                }
+                                entry.samples.push([
+                                    point.locKey,
+                                    cmap[entry.codepointKey] ?? -1
+                                ]);
+                            }
+                        }
+                    } else {
+                        const varFont = hb.createFont(face);
+                        fonts.push(varFont);
+                        for (const point of variationSamplePoints) {
+                            varFont.setVariations(point.location);
+                            for (const entry of sampleGlyphs) {
+                                if (entry.edges.has(point.value)) {
+                                    continue;
+                                }
+                                entry.samples.push([
+                                    point.locKey,
+                                    shapeSingleGid(varFont, entry.char)
+                                ]);
+                            }
                         }
                     }
                 }
@@ -2668,6 +2794,7 @@ export function compareBinaryWithModel(
         const baseGid = gidOfGlyph(glyph.name);
         if (!samples || baseGid === undefined) continue;
         const parts: string[] = [];
+        const checkedVariationGids = new Map<string, string[]>();
         for (const [sampleKey, gid] of samples) {
             const location = Object.fromEntries(
                 sampleKey.split(',').map((pair) => {
@@ -2675,7 +2802,7 @@ export function compareBinaryWithModel(
                     return [axis, Number(value)];
                 })
             ) as Location;
-            const active = glyph.variations.find((variation) =>
+            const activeIndex = glyph.variations.findIndex((variation) =>
                 variation.rules.every(
                     (rule) =>
                         (rule.min === undefined ||
@@ -2684,6 +2811,8 @@ export function compareBinaryWithModel(
                             (location[rule.axis] ?? 0) <= rule.max)
                 )
             );
+            const active =
+                activeIndex >= 0 ? glyph.variations[activeIndex] : undefined;
             parts.push(`${sampleKey}:${binary.glyphNames[gid] ?? gid}`);
             if (!active) {
                 if (gid !== baseGid) {
@@ -2699,6 +2828,13 @@ export function compareBinaryWithModel(
                 );
                 continue;
             }
+            const cacheKey = `${activeIndex}:${gid}`;
+            const cachedParts = checkedVariationGids.get(cacheKey);
+            if (cachedParts) {
+                parts.push(...cachedParts);
+                continue;
+            }
+            const stationParts: string[] = [];
             for (const [stationId, drawing] of Object.entries(
                 active.stations
             )) {
@@ -2714,20 +2850,23 @@ export function compareBinaryWithModel(
                         `${glyph.name} variation ${stationId}: advance ${advance}, model width ${width}`
                     );
                 }
+                const binaryContours = svgContours(path);
                 if (drawing.paths) {
                     for (const problem of compareContours(
                         modelContours(drawing.paths),
-                        svgContours(path)
+                        binaryContours
                     )) {
                         problems.push(
                             `${glyph.name} variation ${stationId}: ${problem}`
                         );
                     }
                 }
-                parts.push(
-                    `${stationId}:${advance}:${contourSignature(svgContours(path))}#${hashSvgPath(path)}`
+                stationParts.push(
+                    `${stationId}:${advance}:${contourSignature(binaryContours)}#${hashSvgPath(path)}`
                 );
             }
+            checkedVariationGids.set(cacheKey, stationParts);
+            parts.push(...stationParts);
         }
         digest.variations[glyph.name] = parts.join('|');
     }

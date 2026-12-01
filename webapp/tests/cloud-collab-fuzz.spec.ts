@@ -3341,16 +3341,9 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll(`step ${step} (${description})`);
                 if (prof)
                     prof.checkAllMs = Math.round(performance.now() - tCheck);
-                const tExpTraffic = performance.now();
-                await expectMinimalStepTraffic(
-                    `step ${step} (${description})`,
-                    window,
-                    measured
-                );
-                if (prof)
-                    prof.expectTrafficMs = Math.round(
-                        performance.now() - tExpTraffic
-                    );
+                // Run pure snapshot/digest checks before `expectMinimalStepTraffic`
+                // so their CPU time overlaps the remaining 1000ms post-convergence
+                // quiet window instead of adding on top of it.
                 const tConfirm = performance.now();
                 if (digestBefore && binaryDigest) {
                     expect(
@@ -3364,8 +3357,22 @@ test.describe('cloud collaboration fuzz', () => {
                         `step ${step} (${description}): the edit in the compiled font`
                     ).toBeNull();
                 }
+                const after = flatten(snapshot);
+                const changed = changedKeys(before, after);
                 if (prof) {
                     prof.confirmMs = Math.round(performance.now() - tConfirm);
+                }
+                const tExpTraffic = performance.now();
+                await expectMinimalStepTraffic(
+                    `step ${step} (${description})`,
+                    window,
+                    measured
+                );
+                if (prof)
+                    prof.expectTrafficMs = Math.round(
+                        performance.now() - tExpTraffic
+                    );
+                if (prof) {
                     prof.totalMs = Math.round(performance.now() - tStep);
                     stepProfiles.push(prof);
                     activeProfile = null;
@@ -3378,8 +3385,6 @@ test.describe('cloud collaboration fuzz', () => {
                             `expT=${prof.expectTrafficMs}(sleep=${prof.expectTrafficSleepMs},fetch=${prof.expectTrafficFetchMs}) confirm=${prof.confirmMs}`
                     );
                 }
-                const after = flatten(snapshot);
-                const changed = changedKeys(before, after);
                 const diagnostics = async () => {
                     const engine = await window.page.evaluate(() => {
                         const bridge = (window as any).patchSyncEngine;
