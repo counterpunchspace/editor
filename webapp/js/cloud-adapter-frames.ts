@@ -26,13 +26,13 @@ export function decodeCollabLiveFrames(bytes: Uint8Array): Array<{
         logId: number;
         payload: Uint8Array;
     }> = [];
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let offset = 0;
     while (offset + 16 <= bytes.byteLength) {
-        const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 16);
-        const type = view.getUint32(0, false);
-        const logHi = view.getUint32(4, false);
-        const logLo = view.getUint32(8, false);
-        const payloadLen = view.getUint32(12, false);
+        const type = view.getUint32(offset, false);
+        const logHi = view.getUint32(offset + 4, false);
+        const logLo = view.getUint32(offset + 8, false);
+        const payloadLen = view.getUint32(offset + 12, false);
         const start = offset + 16;
         const end = start + payloadLen;
         if (end > bytes.byteLength) {

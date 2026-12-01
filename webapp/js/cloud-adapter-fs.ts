@@ -3,9 +3,12 @@
  * Installed onto CloudAdapter.prototype from cloud-adapter.ts.
  */
 import type { FileInfo } from './file-system-adapter';
-import { getCloudRequestHeaders } from './cloud-adapter-support';
+import {
+    abortSignalWithTimeout,
+    getCloudRequestHeaders,
+    type CloudAssetRole
+} from './cloud-adapter-support';
 import { deleteCloudAssetUntilComplete } from './cloud-delete-asset';
-import type { CloudAssetRole } from './cloud-adapter-support';
 
 interface CloudAdapterFsHost {
     _websiteBaseUrl: string;
@@ -27,7 +30,8 @@ export const cloudAdapterFsMethods = {
                 `${host._websiteBaseUrl}/api/cloud/assets?presence=1`,
                 {
                     credentials: 'include',
-                    headers: getCloudRequestHeaders()
+                    headers: getCloudRequestHeaders(),
+                    signal: abortSignalWithTimeout(undefined, 15_000)
                 }
             );
             if (!resp.ok) {

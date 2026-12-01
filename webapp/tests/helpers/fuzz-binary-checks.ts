@@ -207,6 +207,49 @@ export function serializeDrawableOutline(outline?: {
     });
 }
 
+/**
+ * Parse an SFNT table directory directly from raw TTF/OTF bytes and return a
+ * map of 4-byte ASCII tag → table slice (`Uint8Array`). Returns `null` on any
+ * malformed or out-of-bounds header so callers fail-safe to uncached shaping.
+ */
+export function extractSfntTableSlices(
+    bytes: Uint8Array
+): Map<string, Uint8Array> | null {
+    if (bytes.byteLength < 12) {
+        return null;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const sfntVersion = view.getUint32(0, false);
+    if (
+        sfntVersion !== 0x00010000 &&
+        sfntVersion !== 0x4f54544f &&
+        sfntVersion !== 0x74727565
+    ) {
+        return null;
+    }
+    const numTables = view.getUint16(4, false);
+    if (12 + numTables * 16 > bytes.byteLength) {
+        return null;
+    }
+    const tables = new Map<string, Uint8Array>();
+    for (let i = 0; i < numTables; i += 1) {
+        const rec = 12 + i * 16;
+        const tag = String.fromCharCode(
+            bytes[rec],
+            bytes[rec + 1],
+            bytes[rec + 2],
+            bytes[rec + 3]
+        );
+        const offset = view.getUint32(rec + 8, false);
+        const length = view.getUint32(rec + 12, false);
+        if (offset + length > bytes.byteLength) {
+            return null;
+        }
+        tables.set(tag, bytes.subarray(offset, offset + length));
+    }
+    return tables;
+}
+
 export function sfntHasGsubFeatureVariations(bytes: Uint8Array): boolean {
     if (bytes.byteLength < 12) {
         return true;
@@ -324,6 +367,7 @@ export type CollectBinaryFactsOptions = {
         skipFixedOutlines?: boolean;
         deferFixedOutlinesUntilClean?: boolean;
         onlyFixedOutlines?: boolean;
+        awaitCleanMs?: number;
         mode?: 'digest' | 'state' | 'describe';
     };
 };
@@ -498,6 +542,7 @@ export async function collectBinaryFacts(
                     skipFixedOutlines,
                     deferFixedOutlinesUntilClean,
                     onlyFixedOutlines,
+                    awaitCleanMs = 0,
                     mode = 'digest'
                 } = readTiles;
                 const overview = w.glyphOverviewInstance;
@@ -791,82 +836,135 @@ export async function collectBinaryFacts(
                         outlinesHash: await hashBytes(encoded)
                     };
                 }
-                const tileLocation = overview?.currentLocation ?? {};
-                const tilesList = Array.from(
-                    overview?.tiles?.values?.() ?? []
-                ) as Array<{
-                    glyphName: string;
-                    cachedData?: {
-                        __compiledTileGlyph?: boolean;
-                        geometryDigest?: string;
-                        shapes?: unknown;
-                        width?: unknown;
-                    };
-                }>;
-                const sameLocation =
-                    JSON.stringify(tileLocation) ===
-                    JSON.stringify(fixedLocation);
-                const tileByName = new Map(
-                    tilesList.map((entry) => [entry.glyphName, entry])
-                );
-                const hasLegacyTiles = names.some((name) => {
-                    const cached = tileByName.get(name)?.cachedData;
-                    return !!cached && !cached.__compiledTileGlyph;
-                });
-                const needsLegacyTileOutlines =
-                    (sameLocation &&
+                const readTileSnapshot = async (
+                    allowPipelineFixed: boolean
+                ) => {
+                    const currentTileLocation = overview?.currentLocation ?? {};
+                    const currentTilesList = Array.from(
+                        overview?.tiles?.values?.() ?? []
+                    ) as Array<{
+                        glyphName: string;
+                        cachedData?: {
+                            __compiledTileGlyph?: boolean;
+                            geometryDigest?: string;
+                            shapes?: unknown;
+                            width?: unknown;
+                        };
+                    }>;
+                    const currentSameLocation =
+                        JSON.stringify(currentTileLocation) ===
+                        JSON.stringify(fixedLocation);
+                    const currentTileByName = new Map(
+                        currentTilesList.map((entry) => [
+                            entry.glyphName,
+                            entry
+                        ])
+                    );
+                    const currentHasLegacyTiles = names.some((name) => {
+                        const cached = currentTileByName.get(name)?.cachedData;
+                        return !!cached && !cached.__compiledTileGlyph;
+                    });
+                    const currentNeedsLegacyTileOutlines =
+                        (allowPipelineFixed &&
+                            currentSameLocation &&
+                            !skipFixedOutlines &&
+                            !deferFixedOutlinesUntilClean) ||
+                        currentHasLegacyTiles;
+                    const currentNeedsBinaryTileDigests = names.some(
+                        (name) =>
+                            !!currentTileByName.get(name)?.cachedData
+                                ?.__compiledTileGlyph
+                    );
+                    const currentPipelineFixedOutlines =
+                        allowPipelineFixed &&
                         !skipFixedOutlines &&
-                        !deferFixedOutlinesUntilClean) ||
-                    hasLegacyTiles;
-                const needsBinaryTileDigests = names.some(
-                    (name) =>
-                        !!tileByName.get(name)?.cachedData?.__compiledTileGlyph
-                );
-                const pipelineFixedOutlines =
-                    !skipFixedOutlines &&
-                    !deferFixedOutlinesUntilClean &&
-                    !(sameLocation && needsLegacyTileOutlines);
-                const [atTileRawOrNull, atTileBinaryDigests, atFixedRawOrNull] =
-                    await Promise.all([
-                        needsLegacyTileOutlines
-                            ? outlinesRawAt(tileLocation)
+                        !deferFixedOutlinesUntilClean &&
+                        !(
+                            currentSameLocation &&
+                            currentNeedsLegacyTileOutlines
+                        );
+                    const [
+                        atTileRawOrNull,
+                        atTileBinaryDigests,
+                        atFixedRawOrNull
+                    ] = await Promise.all([
+                        currentNeedsLegacyTileOutlines
+                            ? outlinesRawAt(currentTileLocation)
                             : Promise.resolve(null),
-                        needsBinaryTileDigests
-                            ? binaryDigestsAt(tileLocation)
+                        currentNeedsBinaryTileDigests
+                            ? binaryDigestsAt(currentTileLocation)
                             : Promise.resolve(new Map<string, string>()),
-                        pipelineFixedOutlines
+                        currentPipelineFixedOutlines
                             ? outlinesRawAt(fixedLocation)
                             : Promise.resolve(null)
                     ]);
-                const atTile =
-                    hasLegacyTiles && atTileRawOrNull !== null
-                        ? (JSON.parse(atTileRawOrNull) as Array<{
-                              name: string;
-                              shapes: unknown;
-                              width: unknown;
-                          }>)
-                        : [];
-                const atTileByName = new Map(
-                    atTile.map((outline) => [outline.name, outline] as const)
-                );
-                const staleNames: string[] = [];
-                for (const name of names) {
-                    const cached = tileByName.get(name)?.cachedData;
-                    const tileStale = cached?.__compiledTileGlyph
-                        ? typeof cached.geometryDigest === 'string' &&
-                          atTileBinaryDigests.has(name)
-                            ? cached.geometryDigest !==
-                              atTileBinaryDigests.get(name)
-                            : false
-                        : !!cached &&
-                          drawable({
-                              shapes: cached.shapes,
-                              width: cached.width
-                          }) !== drawable(atTileByName.get(name));
-                    if (tileStale) {
-                        staleNames.push(name);
+                    const atTile =
+                        currentHasLegacyTiles && atTileRawOrNull !== null
+                            ? (JSON.parse(atTileRawOrNull) as Array<{
+                                  name: string;
+                                  shapes: unknown;
+                                  width: unknown;
+                              }>)
+                            : [];
+                    const atTileByName = new Map(
+                        atTile.map(
+                            (outline) => [outline.name, outline] as const
+                        )
+                    );
+                    const stale: string[] = [];
+                    for (const name of names) {
+                        const cached = currentTileByName.get(name)?.cachedData;
+                        const tileStale = cached?.__compiledTileGlyph
+                            ? typeof cached.geometryDigest === 'string' &&
+                              atTileBinaryDigests.has(name)
+                                ? cached.geometryDigest !==
+                                  atTileBinaryDigests.get(name)
+                                : false
+                            : !!cached &&
+                              drawable({
+                                  shapes: cached.shapes,
+                                  width: cached.width
+                              }) !== drawable(atTileByName.get(name));
+                        if (tileStale) {
+                            stale.push(name);
+                        }
+                    }
+                    return {
+                        sameLocation: currentSameLocation,
+                        atTileRawOrNull,
+                        atFixedRawOrNull,
+                        staleNames: stale
+                    };
+                };
+                let tileSnap = await readTileSnapshot(true);
+                if (
+                    mode === 'digest' &&
+                    awaitCleanMs > 0 &&
+                    tileSnap.staleNames.length > 0
+                ) {
+                    const cleanDeadline = performance.now() + awaitCleanMs;
+                    let cleanAttempt = 0;
+                    while (
+                        tileSnap.staleNames.length > 0 &&
+                        performance.now() < cleanDeadline
+                    ) {
+                        const waitMs = Math.min(
+                            [25, 50, 100][Math.min(cleanAttempt, 2)],
+                            Math.max(1, cleanDeadline - performance.now())
+                        );
+                        cleanAttempt += 1;
+                        await new Promise<void>((resolve) =>
+                            setTimeout(resolve, waitMs)
+                        );
+                        tileSnap = await readTileSnapshot(false);
                     }
                 }
+                const {
+                    sameLocation,
+                    atTileRawOrNull,
+                    atFixedRawOrNull,
+                    staleNames
+                } = tileSnap;
                 const staleSet = new Set(staleNames);
                 if (mode === 'state') {
                     const rawFixed =
@@ -2112,6 +2210,136 @@ export async function collectBinaryFacts(
                 const isArabic = (codepoint: number) =>
                     codepoint >= 0x0600 && codepoint <= 0x06ff;
 
+                // Slice SFNT tables directly from `bytes` (fail-safe to null on
+                // any unexpected header) so `marks` and `kerning` can be cached
+                // per page by exact table-bytes SHA-256 + shaping inputs without
+                // assuming harfbuzzjs exposes `face.reference_table`.
+                const sfntTableSlices = ((): Map<string, Uint8Array> | null => {
+                    if (bytes.byteLength < 12) return null;
+                    const view = new DataView(
+                        bytes.buffer,
+                        bytes.byteOffset,
+                        bytes.byteLength
+                    );
+                    const sfntVersion = view.getUint32(0, false);
+                    if (
+                        sfntVersion !== 0x00010000 &&
+                        sfntVersion !== 0x4f54544f &&
+                        sfntVersion !== 0x74727565
+                    ) {
+                        return null;
+                    }
+                    const numTables = view.getUint16(4, false);
+                    if (12 + numTables * 16 > bytes.byteLength) return null;
+                    const map = new Map<string, Uint8Array>();
+                    for (let i = 0; i < numTables; i += 1) {
+                        const rec = 12 + i * 16;
+                        const tag = String.fromCharCode(
+                            bytes[rec],
+                            bytes[rec + 1],
+                            bytes[rec + 2],
+                            bytes[rec + 3]
+                        );
+                        const offset = view.getUint32(rec + 8, false);
+                        const length = view.getUint32(rec + 12, false);
+                        if (offset + length > bytes.byteLength) return null;
+                        map.set(tag, bytes.subarray(offset, offset + length));
+                    }
+                    return map;
+                })();
+                const hashSfntInputs = async (
+                    tags: string[],
+                    metaJson: string
+                ): Promise<string | null> => {
+                    if (!sfntTableSlices) {
+                        return null;
+                    }
+                    const encoder = new TextEncoder();
+                    const metaBytes = encoder.encode(metaJson);
+                    const slices: Array<{
+                        tagBytes: Uint8Array;
+                        data: Uint8Array | null;
+                    }> = [];
+                    let totalLen = 4 + metaBytes.byteLength;
+                    for (const tag of tags) {
+                        const tagBytes = encoder.encode(tag);
+                        const data = sfntTableSlices.get(tag) ?? null;
+                        slices.push({ tagBytes, data });
+                        totalLen +=
+                            4 +
+                            tagBytes.byteLength +
+                            1 +
+                            (data ? 4 + data.byteLength : 0);
+                    }
+                    const combined = new Uint8Array(totalLen);
+                    const view = new DataView(combined.buffer);
+                    let pos = 0;
+                    view.setUint32(pos, metaBytes.byteLength, true);
+                    pos += 4;
+                    combined.set(metaBytes, pos);
+                    pos += metaBytes.byteLength;
+                    for (const { tagBytes, data } of slices) {
+                        view.setUint32(pos, tagBytes.byteLength, true);
+                        pos += 4;
+                        combined.set(tagBytes, pos);
+                        pos += tagBytes.byteLength;
+                        if (data) {
+                            combined[pos] = 1;
+                            pos += 1;
+                            view.setUint32(pos, data.byteLength, true);
+                            pos += 4;
+                            combined.set(data, pos);
+                            pos += data.byteLength;
+                        } else {
+                            combined[pos] = 0;
+                            pos += 1;
+                        }
+                    }
+                    return hashBytes(combined);
+                };
+                const TABLE_CACHE_LRU_MAX = 4;
+                const tableCache: {
+                    marks: Map<
+                        string,
+                        Record<string, [number, number, number, number]>
+                    >;
+                    kerning: Map<string, Record<string, [number, number]>>;
+                } =
+                    w.__fuzzBinaryTableCache &&
+                    w.__fuzzBinaryTableCache.marks instanceof Map &&
+                    w.__fuzzBinaryTableCache.kerning instanceof Map
+                        ? w.__fuzzBinaryTableCache
+                        : (w.__fuzzBinaryTableCache = {
+                              marks: new Map(),
+                              kerning: new Map()
+                          });
+                const lookupTableCache = <T>(
+                    map: Map<string, T>,
+                    cacheHash: string | null
+                ): T | undefined => {
+                    if (!cacheHash) return undefined;
+                    const hit = map.get(cacheHash);
+                    if (hit === undefined) return undefined;
+                    map.delete(cacheHash);
+                    map.set(cacheHash, hit);
+                    return hit;
+                };
+                const storeTableCache = <T>(
+                    map: Map<string, T>,
+                    cacheHash: string | null,
+                    value: T
+                ): void => {
+                    if (!cacheHash) return;
+                    map.delete(cacheHash);
+                    map.set(cacheHash, value);
+                    while (map.size > TABLE_CACHE_LRU_MAX) {
+                        const oldest = map.keys().next().value;
+                        if (oldest === undefined) break;
+                        map.delete(oldest);
+                    }
+                };
+                const stationLocKeys = stationContexts.map((ctx) => ctx.locKey);
+
                 // Marks: base + mark pairs that stay two glyphs (no precomposed
                 // character in the font), on bases with outlines of their own.
                 const marksByName = glyphs.filter(
@@ -2125,36 +2353,70 @@ export async function collectBinaryFacts(
                         !glyph.hasComponents &&
                         !isArabic(glyph.codepoints[0])
                 );
+                const marksCacheKey = await hashSfntInputs(
+                    [
+                        'GPOS',
+                        'GSUB',
+                        'GDEF',
+                        'cmap',
+                        'fvar',
+                        'avar',
+                        'maxp',
+                        'hmtx',
+                        'HVAR'
+                    ],
+                    JSON.stringify({
+                        stations: stationLocKeys,
+                        unicodes,
+                        bases: bases.map((b: any) => [b.name, b.codepoints[0]]),
+                        marks: marksByName.map((m: any) => [
+                            m.name,
+                            m.codepoints[0]
+                        ])
+                    })
+                );
+                const cachedMarks = lookupTableCache(
+                    tableCache.marks,
+                    marksCacheKey
+                );
                 const marks: Record<string, [number, number, number, number]> =
-                    {};
-                for (const base of bases) {
-                    const baseChar = String.fromCodePoint(base.codepoints[0]);
-                    for (const mark of marksByName) {
-                        const text =
-                            baseChar + String.fromCodePoint(mark.codepoints[0]);
-                        const composed = text.normalize('NFC');
-                        if (
-                            [...composed].length === 1 &&
-                            unicodeSet.has(composed.codePointAt(0)!)
-                        ) {
-                            continue;
-                        }
-                        for (const ctx of stationContexts) {
-                            const shaped = shapeWithInstance(
-                                ctx.instance,
-                                text
-                            );
-                            if (shaped.length !== 2) {
+                    cachedMarks ?? {};
+                if (!cachedMarks) {
+                    for (const base of bases) {
+                        const baseChar = String.fromCodePoint(
+                            base.codepoints[0]
+                        );
+                        for (const mark of marksByName) {
+                            const text =
+                                baseChar +
+                                String.fromCodePoint(mark.codepoints[0]);
+                            const composed = text.normalize('NFC');
+                            if (
+                                [...composed].length === 1 &&
+                                unicodeSet.has(composed.codePointAt(0)!)
+                            ) {
                                 continue;
                             }
-                            marks[`${base.name}+${mark.name}@${ctx.locKey}`] = [
-                                shaped[0].gid,
-                                shaped[1].gid,
-                                shaped[1].dx,
-                                shaped[1].dy
-                            ];
+                            for (const ctx of stationContexts) {
+                                const shaped = shapeWithInstance(
+                                    ctx.instance,
+                                    text
+                                );
+                                if (shaped.length !== 2) {
+                                    continue;
+                                }
+                                marks[
+                                    `${base.name}+${mark.name}@${ctx.locKey}`
+                                ] = [
+                                    shaped[0].gid,
+                                    shaped[1].gid,
+                                    shaped[1].dx,
+                                    shaped[1].dy
+                                ];
+                            }
                         }
                     }
+                    storeTableCache(tableCache.marks, marksCacheKey, marks);
                 }
 
                 // Kerning: every pair of glyphs that have a codepoint, in
@@ -2170,86 +2432,112 @@ export async function collectBinaryFacts(
                         char: String.fromCodePoint(glyph.codepoints[0]),
                         arabic: isArabic(glyph.codepoints[0])
                     }));
-                const kerning: Record<string, [number, number]> = {};
-                const canFastShapeKern =
-                    typeof sharedBuffer?.getGlyphInfos === 'function' &&
-                    typeof sharedBuffer?.getGlyphPositions === 'function';
-                for (const ctx of stationContexts) {
-                    const { locKey, instance, outlineRow } = ctx;
-                    for (const left of kernGlyphEntries) {
-                        for (const right of kernGlyphEntries) {
-                            if (left.arabic !== right.arabic) {
-                                continue;
-                            }
-                            if (canFastShapeKern) {
-                                const buffer = canReuseSharedBuffer
-                                    ? sharedBuffer
-                                    : hb.createBuffer();
-                                if (canReuseSharedBuffer) {
-                                    buffer.clearContents();
+                const kerningCacheKey = await hashSfntInputs(
+                    ['GPOS', 'GSUB', 'GDEF', 'cmap', 'fvar', 'avar', 'maxp'],
+                    JSON.stringify({
+                        stations: stationLocKeys,
+                        entries: kernGlyphEntries
+                    })
+                );
+                const cachedKerning = lookupTableCache(
+                    tableCache.kerning,
+                    kerningCacheKey
+                );
+                const kerning: Record<string, [number, number]> =
+                    cachedKerning ?? {};
+                if (!cachedKerning) {
+                    const canFastShapeKern =
+                        typeof sharedBuffer?.getGlyphInfos === 'function' &&
+                        typeof sharedBuffer?.getGlyphPositions === 'function';
+                    for (const ctx of stationContexts) {
+                        const { locKey, instance, outlineRow } = ctx;
+                        for (const left of kernGlyphEntries) {
+                            for (const right of kernGlyphEntries) {
+                                if (left.arabic !== right.arabic) {
+                                    continue;
                                 }
-                                buffer.addText(left.char + right.char);
-                                buffer.guessSegmentProperties();
-                                hb.shape(instance, buffer);
-                                const infos = buffer.getGlyphInfos();
-                                if (infos.length === 2) {
-                                    const positions =
-                                        buffer.getGlyphPositions();
-                                    const gid0 = Number(infos[0].codepoint);
-                                    const gid1 = Number(infos[1].codepoint);
-                                    const firstGid =
-                                        Number(infos[0].cluster) === 0
-                                            ? gid0
-                                            : Number(infos[1].cluster) === 0
-                                              ? gid1
-                                              : -1;
-                                    const adv0 = outlineRow?.[gid0]
-                                        ? outlineRow[gid0][1]
-                                        : Number(instance.glyphHAdvance(gid0));
-                                    const adv1 = outlineRow?.[gid1]
-                                        ? outlineRow[gid1][1]
-                                        : Number(instance.glyphHAdvance(gid1));
-                                    const kern =
-                                        Number(positions[0]?.x_advance ?? 0) -
-                                        adv0 +
-                                        (Number(positions[1]?.x_advance ?? 0) -
-                                            adv1);
-                                    kerning[
-                                        `${left.name}:${right.name}@${locKey}`
-                                    ] = [firstGid, kern];
+                                if (canFastShapeKern) {
+                                    const buffer = canReuseSharedBuffer
+                                        ? sharedBuffer
+                                        : hb.createBuffer();
+                                    if (canReuseSharedBuffer) {
+                                        buffer.clearContents();
+                                    }
+                                    buffer.addText(left.char + right.char);
+                                    buffer.guessSegmentProperties();
+                                    hb.shape(instance, buffer);
+                                    const infos = buffer.getGlyphInfos();
+                                    if (infos.length === 2) {
+                                        const positions =
+                                            buffer.getGlyphPositions();
+                                        const gid0 = Number(infos[0].codepoint);
+                                        const gid1 = Number(infos[1].codepoint);
+                                        const firstGid =
+                                            Number(infos[0].cluster) === 0
+                                                ? gid0
+                                                : Number(infos[1].cluster) === 0
+                                                  ? gid1
+                                                  : -1;
+                                        const adv0 = outlineRow?.[gid0]
+                                            ? outlineRow[gid0][1]
+                                            : Number(
+                                                  instance.glyphHAdvance(gid0)
+                                              );
+                                        const adv1 = outlineRow?.[gid1]
+                                            ? outlineRow[gid1][1]
+                                            : Number(
+                                                  instance.glyphHAdvance(gid1)
+                                              );
+                                        const kern =
+                                            Number(
+                                                positions[0]?.x_advance ?? 0
+                                            ) -
+                                            adv0 +
+                                            (Number(
+                                                positions[1]?.x_advance ?? 0
+                                            ) -
+                                                adv1);
+                                        kerning[
+                                            `${left.name}:${right.name}@${locKey}`
+                                        ] = [firstGid, kern];
+                                    }
+                                    if (!canReuseSharedBuffer) {
+                                        buffer.destroy();
+                                    }
+                                    continue;
                                 }
-                                if (!canReuseSharedBuffer) {
-                                    buffer.destroy();
+                                const shaped = shapeWithInstance(
+                                    instance,
+                                    left.char + right.char,
+                                    undefined,
+                                    true,
+                                    outlineRow
+                                );
+                                if (shaped.length !== 2) {
+                                    continue;
                                 }
-                                continue;
+                                const first = shaped.find(
+                                    (glyph: { cluster: number }) =>
+                                        glyph.cluster === 0
+                                );
+                                const kern = shaped.reduce(
+                                    (
+                                        sum: number,
+                                        glyph: { ax: number; advance: number }
+                                    ) => sum + glyph.ax - glyph.advance,
+                                    0
+                                );
+                                kerning[
+                                    `${left.name}:${right.name}@${locKey}`
+                                ] = [first ? first.gid : -1, kern];
                             }
-                            const shaped = shapeWithInstance(
-                                instance,
-                                left.char + right.char,
-                                undefined,
-                                true,
-                                outlineRow
-                            );
-                            if (shaped.length !== 2) {
-                                continue;
-                            }
-                            const first = shaped.find(
-                                (glyph: { cluster: number }) =>
-                                    glyph.cluster === 0
-                            );
-                            const kern = shaped.reduce(
-                                (
-                                    sum: number,
-                                    glyph: { ax: number; advance: number }
-                                ) => sum + glyph.ax - glyph.advance,
-                                0
-                            );
-                            kerning[`${left.name}:${right.name}@${locKey}`] = [
-                                first ? first.gid : -1,
-                                kern
-                            ];
                         }
                     }
+                    storeTableCache(
+                        tableCache.kerning,
+                        kerningCacheKey,
+                        kerning
+                    );
                 }
 
                 const names: Record<string, string> = {};

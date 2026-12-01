@@ -787,8 +787,7 @@ export class CloudLiveSession {
         }
     }
 
-    markAccessRevoked(detail = 'Access revoked'): void {
-        this._accessRevoked = true;
+    private _haltSessionOnAuthStop(): void {
         this._clearHttpOutboxRetryTimers();
         this._clearDegradedBarrierTimer();
         for (const documentId of [...this._connectRetryTimers.keys()]) {
@@ -797,6 +796,14 @@ export class CloudLiveSession {
         this._notifyHttpFlushWaiters();
         this._notifyTransportSyncWaiters();
         this._emitTransferActivity();
+    }
+
+    markAccessRevoked(detail = 'Access revoked'): void {
+        if (this._disconnected) {
+            return;
+        }
+        this._accessRevoked = true;
+        this._haltSessionOnAuthStop();
         for (const adapter of this._allAdapters()) {
             adapter.markAccessRevoked?.(detail);
         }
@@ -2018,12 +2025,12 @@ export class CloudLiveSession {
     }
 
     private async _fetchFreshCredentials(): Promise<boolean> {
-        if (!this._options.refreshCredentials) {
+        if (this._disconnected || !this._options.refreshCredentials) {
             return false;
         }
         try {
             const next = await this._options.refreshCredentials();
-            if (!next?.token || !next?.roomUrl) {
+            if (this._disconnected || !next?.token || !next?.roomUrl) {
                 return false;
             }
             this._token = next.token;
@@ -2032,17 +2039,13 @@ export class CloudLiveSession {
             this._notifyHttpFlushWaiters();
             return true;
         } catch (error) {
+            if (this._disconnected) {
+                return false;
+            }
             console.warn('CloudLiveSession: credential refresh failed:', error);
             if (isSignedOutCloudCredentialError(error)) {
                 this._signedOut = true;
-                this._clearHttpOutboxRetryTimers();
-                this._clearDegradedBarrierTimer();
-                for (const documentId of [...this._connectRetryTimers.keys()]) {
-                    this._cancelConnectRetryTimer(documentId);
-                }
-                this._notifyHttpFlushWaiters();
-                this._notifyTransportSyncWaiters();
-                this._emitTransferActivity();
+                this._haltSessionOnAuthStop();
                 for (const adapter of this._allAdapters()) {
                     adapter.markSignedOut?.();
                 }

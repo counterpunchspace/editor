@@ -71,6 +71,25 @@ pub fn splice_glyphs_into_ttf(
     mini_ttf: &[u8],
     dirty_glyph_names: &[SmolStr],
 ) -> Option<Vec<u8>> {
+    splice_glyphs_into_ttf_with_gid_map(
+        base_ttf,
+        base_glyph_order,
+        None,
+        mini_ttf,
+        dirty_glyph_names,
+    )
+}
+
+/// Splice `dirty_glyph_names` from `mini_ttf` into `base_ttf`, optionally
+/// reusing a precomputed `base_name_to_gid` map from `CompiledTtfCacheEntry`
+/// to avoid hashing all `base_glyph_order` entries on every 60 fps drag frame.
+pub fn splice_glyphs_into_ttf_with_gid_map(
+    base_ttf: &[u8],
+    base_glyph_order: &[SmolStr],
+    cached_base_name_to_gid: Option<&HashMap<SmolStr, u16>>,
+    mini_ttf: &[u8],
+    dirty_glyph_names: &[SmolStr],
+) -> Option<Vec<u8>> {
     if dirty_glyph_names.is_empty() {
         return None;
     }
@@ -79,11 +98,26 @@ pub fn splice_glyphs_into_ttf(
     let mini_font = FontRef::new(mini_ttf).ok()?;
 
     let mini_glyph_order = extract_ttf_glyph_order(mini_ttf)?;
-    let base_name_to_gid: HashMap<&str, u16> = base_glyph_order
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| (name.as_str(), idx as u16))
-        .collect();
+    let owned_base_name_to_gid: Option<HashMap<&str, u16>> = if cached_base_name_to_gid.is_some() {
+        None
+    } else {
+        Some(
+            base_glyph_order
+                .iter()
+                .enumerate()
+                .map(|(idx, name)| (name.as_str(), idx as u16))
+                .collect(),
+        )
+    };
+    let lookup_base_gid = |name: &str| -> Option<u16> {
+        if let Some(map) = cached_base_name_to_gid {
+            map.get(name).copied()
+        } else {
+            owned_base_name_to_gid
+                .as_ref()
+                .and_then(|map| map.get(name).copied())
+        }
+    };
     let mini_name_to_gid: HashMap<&str, u16> = mini_glyph_order
         .iter()
         .enumerate()
@@ -93,7 +127,7 @@ pub fn splice_glyphs_into_ttf(
     // Map every mini GID -> base GID (needed for remapping composite component references).
     let mut mini_to_base_gid: HashMap<u16, u16> = HashMap::with_capacity(mini_glyph_order.len());
     for (mini_gid, name) in mini_glyph_order.iter().enumerate() {
-        if let Some(&base_gid) = base_name_to_gid.get(name.as_str()) {
+        if let Some(base_gid) = lookup_base_gid(name.as_str()) {
             mini_to_base_gid.insert(mini_gid as u16, base_gid);
         }
     }
@@ -101,7 +135,7 @@ pub fn splice_glyphs_into_ttf(
     // Map dirty base GID -> mini GID.
     let mut dirty_base_to_mini: HashMap<u16, u16> = HashMap::with_capacity(dirty_glyph_names.len());
     for name in dirty_glyph_names {
-        let &base_gid = base_name_to_gid.get(name.as_str())?;
+        let base_gid = lookup_base_gid(name.as_str())?;
         let &mini_gid = mini_name_to_gid.get(name.as_str())?;
         dirty_base_to_mini.insert(base_gid, mini_gid);
     }
@@ -542,6 +576,10 @@ fn rewrite_gvar_glyph_data(
         if let Some(inter) = intermediate_slice {
             new_headers.extend_from_slice(inter);
         }
+    }
+
+    if pos > orig_data_offset {
+        return None;
     }
 
     let new_data_offset = 4usize.checked_add(new_headers.len())?;
@@ -1009,6 +1047,25 @@ mod tests {
             extract_hvar_advance_deltas(&bad_hvar, &bad_ivs, &bad_regions, 0),
             None,
             "out-of-bounds explicit HVAR mapping must return None to trigger fallback"
+        );
+    }
+
+    #[test]
+    fn m33_rewrite_gvar_glyph_data_rejects_header_overrun_past_data_offset() {
+        // tupleVariationCount = 1, orig_data_offset = 6 (too small for a 4-byte
+        // header + 4-byte TupleVariationHeader = 8 bytes). Must return None.
+        let mut malformed = Vec::new();
+        malformed.extend_from_slice(&1u16.to_be_bytes()); // tupleVariationCount = 1
+        malformed.extend_from_slice(&6u16.to_be_bytes()); // orig_data_offset = 6 (< 8)
+        malformed.extend_from_slice(&2u16.to_be_bytes()); // variationDataSize = 2
+        malformed.extend_from_slice(&0u16.to_be_bytes()); // tupleIndex = shared #0
+        malformed.extend_from_slice(&[0x00, 0x01]);
+        let shared = [0x40u8, 0x00u8];
+        let base_shared_map = HashMap::new();
+        assert_eq!(
+            rewrite_gvar_glyph_data(&malformed, 1, &shared, &base_shared_map),
+            None,
+            "malformed gvar header extending past orig_data_offset must return None"
         );
     }
 }

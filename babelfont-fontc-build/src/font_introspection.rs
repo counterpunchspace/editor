@@ -195,6 +195,21 @@ pub fn inspect_font_bytes_json(
     inspect_font_bytes_with_json(bytes, font_index, paths).map(|(_, json)| json)
 }
 
+pub fn list_font_children_json(
+    bytes: &[u8],
+    font_index: u32,
+    path: &str,
+    limit: usize,
+) -> Result<String, InspectionError> {
+    let result = list_font_children(bytes, font_index, path, limit)?;
+    let encoded =
+        serde_json::to_string(&result).map_err(|error| InspectionError::Font(error.to_string()))?;
+    if encoded.len() > MAX_OUTPUT_BYTES {
+        return Err(InspectionError::OutputLimitExceeded);
+    }
+    Ok(encoded)
+}
+
 pub fn list_font_children(
     bytes: &[u8],
     font_index: u32,
@@ -994,5 +1009,43 @@ mod tests {
             inspect_font_bytes(&test_font, 0, &paths),
             Err(InspectionError::OutputLimitExceeded)
         );
+    }
+
+    #[test]
+    fn m33_list_font_children_json_enforces_max_output_bytes() {
+        use write_fonts::tables::name::{Name, NameRecord};
+        use write_fonts::types::NameId;
+        use write_fonts::FontBuilder;
+
+        // Build a minimal TTF with 30 valid name records of 1500 UTF-16BE chars each
+        // (3000 raw bytes each, below MAX_RAW_BYTES = 4096, while combined JSON exceeds
+        // MAX_OUTPUT_BYTES = 64 KiB because each record emits both `label` and `value.string`).
+        let payload = "A".repeat(1500);
+        let mut records = Vec::new();
+        for idx in 0u16..30 {
+            records.push(NameRecord::new(
+                3,
+                1,
+                0x0409,
+                NameId::new(256 + idx),
+                payload.clone().into(),
+            ));
+        }
+        let mut name = Name::default();
+        name.name_record = records.into_iter().collect();
+        let mut builder = FontBuilder::new();
+        builder
+            .add_table(&name)
+            .expect("add synthetic name table to builder");
+        let font_bytes = builder.build();
+
+        assert_eq!(
+            list_font_children_json(&font_bytes, 0, "/tables/name/records", MAX_LIST_SIZE),
+            Err(InspectionError::OutputLimitExceeded)
+        );
+        // A small limit stays well under MAX_OUTPUT_BYTES and succeeds.
+        let small = list_font_children_json(&font_bytes, 0, "/tables/name/records", 1)
+            .expect("single name record should fit under MAX_OUTPUT_BYTES");
+        assert!(small.len() <= MAX_OUTPUT_BYTES);
     }
 }

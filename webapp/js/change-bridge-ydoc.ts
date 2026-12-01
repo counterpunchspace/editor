@@ -2117,7 +2117,7 @@ function diffYArrayWith<T>(
     getNextKey: (value: T) => string,
     toInserted: (value: T) => unknown
 ): void {
-    const current = arr.toArray();
+    const current = yArrayToArray(arr);
     const currentKeys = current.map(getCurrentKey);
     const nextKeys = nextValues.map(getNextKey);
 
@@ -2290,10 +2290,7 @@ function canonicalDiffKey(value: unknown): string {
         return Number.isFinite(num) ? `n:${num}` : 'null';
     }
     if (type === 'boolean') return (value as boolean) ? 'b:1' : 'b:0';
-    const plain =
-        isYMap(value) || isYArray(value)
-            ? (value as { toJSON(): unknown }).toJSON()
-            : value;
+    const plain = isYMap(value) || isYArray(value) ? fromYType(value) : value;
     return `o:${canonicalSerializeForDiff(plain)}`;
 }
 

@@ -6,7 +6,6 @@
  * the full Y.Doc state; existing windows respond.
  */
 
-import * as Y from 'yjs';
 import type { PatchSyncEngine } from './patch-sync-engine';
 import type { ChangeLogEntry } from './change-log';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
@@ -2499,8 +2498,6 @@ export class WindowSync {
         let applied = 0;
         let skipped = 0;
         let index = 0;
-        let cachedDoc: Y.Doc | null = null;
-        let cachedDocState: Map<number, number> | null = null;
         try {
             while (index < kept.length) {
                 const packet = kept[index];
@@ -2523,13 +2520,7 @@ export class WindowSync {
                     }
                     return;
                 }
-                if (doc !== cachedDoc || cachedDocState === null) {
-                    cachedDoc = doc;
-                    cachedDocState = Y.decodeStateVector(
-                        Y.encodeStateVector(doc)
-                    );
-                }
-                if (unsentRowIsIntegrated(doc, update, cachedDocState)) {
+                if (unsentRowIsIntegrated(doc, update)) {
                     skipped += 1;
                 } else {
                     this._bridge.applyRemoteUpdate(
@@ -2543,7 +2534,6 @@ export class WindowSync {
                         packet.documentId,
                         { fromLinkedWindow: true }
                     );
-                    cachedDocState = null;
                     applied += 1;
                 }
                 index += 1;

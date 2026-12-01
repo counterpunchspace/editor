@@ -3095,12 +3095,22 @@ export class CloudAdapter implements FileSystemAdapter {
                     // also drops the durable WAL row); fall back to dropping
                     // txId directly when no seq entry matched (CT-03/CT-19).
                     let matchedSeq = false;
-                    for (const [seq, ids] of [
-                        ...this._outboundPendingTransactionIds
-                    ]) {
-                        if (ids.includes(txId)) {
-                            matchedSeq = true;
-                            this._recordDurableAck(seq);
+                    const mappedSeq = this._seqByTransactionId.get(txId);
+                    if (
+                        mappedSeq !== undefined &&
+                        this._outboundPendingTransactionIds
+                            .get(mappedSeq)
+                            ?.includes(txId)
+                    ) {
+                        matchedSeq = true;
+                        this._recordDurableAck(mappedSeq);
+                    } else {
+                        for (const [seq, ids] of this
+                            ._outboundPendingTransactionIds) {
+                            if (ids.includes(txId)) {
+                                matchedSeq = true;
+                                this._recordDurableAck(seq);
+                            }
                         }
                     }
                     if (!matchedSeq) {
@@ -4191,7 +4201,6 @@ export class CloudAdapter implements FileSystemAdapter {
             ]);
         }
         this._outboundAckSentAtBySeq.set(seq, Date.now());
-        this._armOutboundAckTimeout();
         state.inFlightSeq = seq;
         try {
             state.ws.send(
@@ -4220,6 +4229,7 @@ export class CloudAdapter implements FileSystemAdapter {
             this._pendingOutboundPackets.unshift(state.packet);
             return;
         }
+        this._armOutboundAckTimeout();
         this._noteTransferActivity('sending');
     }
 

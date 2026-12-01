@@ -1153,10 +1153,7 @@ function tokenizeFeaGlyphList(
 ): string[][] {
     const sequence: string[][] = [];
     const tokens = raw.match(/@?[A-Za-z0-9._-]+/g) || [];
-    for (let token of tokens) {
-        if (token.endsWith("'")) {
-            token = token.slice(0, -1);
-        }
+    for (const token of tokens) {
         if (token.startsWith('@')) {
             const members = classes.get(token.slice(1));
             if (members?.length) {

@@ -3397,12 +3397,10 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
     })?;
     let font = get_or_rebuild_font_cache()?;
     let (clone_doc, edits) = clone_current_ydoc()?;
+    // Read pre-mutation top-level state from `clone_doc` directly so we avoid
+    // a redundant second `Y_DOC` lock (CW-05) and snapshot atomically with the clone.
     let (old_masters, old_axes, old_instances) = {
-        let guard = Y_DOC.lock().unwrap();
-        let doc = guard
-            .as_ref()
-            .ok_or_else(|| JsValue::from_str("Y.Doc not initialized"))?;
-        let txn = doc.transact();
+        let txn = clone_doc.transact();
         (
             ydoc_get_top_level_json_with_txn("masters", &txn)
                 .map_err(|error| JsValue::from_str(&error))?,

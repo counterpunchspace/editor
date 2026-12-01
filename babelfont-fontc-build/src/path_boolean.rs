@@ -286,12 +286,14 @@ fn bez_to_path(path: BezPath) -> OutPath {
         }
     }
     if closed {
-        if let Some(last) = nodes.last().cloned() {
-            let first = &mut nodes[0];
-            if (first.x - last.x).abs() < 1e-6 && (first.y - last.y).abs() < 1e-6 {
-                nodes.remove(0);
-            } else if first.nodetype == "Move" {
-                first.nodetype = "Line".to_string();
+        if nodes.len() > 1 {
+            if let Some(last) = nodes.last().cloned() {
+                let first = &mut nodes[0];
+                if (first.x - last.x).abs() < 1e-6 && (first.y - last.y).abs() < 1e-6 {
+                    nodes.remove(0);
+                } else if first.nodetype == "Move" {
+                    first.nodetype = "Line".to_string();
+                }
             }
         }
     }
@@ -462,5 +464,18 @@ mod tests {
         let json = r#"[{"closed":true,"nodes":[{"x":0,"y":0,"nodetype":"Line"},{"x":10,"y":0,"nodetype":"Line"},{"x":10,"y":10,"nodetype":"Line"},{"x":0,"y":10,"nodetype":"Line"}]},{"closed":false,"nodes":[{"x":0,"y":0,"nodetype":"Line"},{"x":5,"y":5,"nodetype":"Line"}]}]"#;
         let err = apply_path_boolean("union", json).unwrap_err();
         assert!(err.contains("closed"), "{err}");
+    }
+
+    #[test]
+    fn m33_bez_to_path_preserves_single_node_closed_contour() {
+        let mut bez = BezPath::new();
+        bez.move_to(Point::new(10.0, 20.0));
+        bez.close_path();
+        let out = bez_to_path(bez);
+        assert!(out.closed);
+        assert_eq!(out.nodes.len(), 1);
+        assert_eq!(out.nodes[0].x, 10.0);
+        assert_eq!(out.nodes[0].y, 20.0);
+        assert_eq!(out.nodes[0].nodetype, "Line");
     }
 }

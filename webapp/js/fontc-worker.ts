@@ -2582,7 +2582,12 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 args: string[];
             };
             try {
-                const fn = SOURCE_WASM_OPS[op];
+                const fn = Object.prototype.hasOwnProperty.call(
+                    SOURCE_WASM_OPS,
+                    op
+                )
+                    ? SOURCE_WASM_OPS[op]
+                    : undefined;
                 if (!fn) {
                     throw new Error(`Unknown sourceWasmOp: ${op}`);
                 }

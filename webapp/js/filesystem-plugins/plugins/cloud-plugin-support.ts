@@ -4,6 +4,7 @@
  */
 import { assertEncodableDocumentSet } from '../../cloud-document-encode-gate';
 import {
+    abortSignalWithTimeout,
     decodeBase64UrlJson,
     extractRoleFromRoomToken,
     type CloudAssetRole
@@ -278,7 +279,8 @@ export async function createPendingCloudAsset(options: {
             name: options.name,
             estimatedSeedBytes: options.estimatedSeedBytes,
             estimatedGlyphCount: options.estimatedGlyphCount
-        })
+        }),
+        signal: abortSignalWithTimeout(undefined, 15_000)
     });
 
     if (!resp.ok) {

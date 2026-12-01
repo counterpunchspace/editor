@@ -119,6 +119,7 @@ import {
     collaborationMessageKey,
     createChangeLogEntriesFromCollaborationMessageEnvelope,
     createCollaborationMessageEnvelopeFromChangeLogEntries,
+    resolveNamespacedHistoryItemId,
     type CollaborationMessageEnvelope,
     type DerivedForwardChange
 } from './collaboration-message';
@@ -12492,14 +12493,46 @@ export class PatchSyncEngine {
         documentId?: string
     ): boolean {
         const decodedUpdate = Y.decodeUpdate(update);
-        if (documentId) {
-            const targetDoc = this._docForId(documentId);
-            if (
-                targetDoc &&
-                this._isRemoteUpdateNoop(update, targetDoc, decodedUpdate)
-            ) {
+        const hasDeletes = decodedUpdate.ds.clients.size > 0;
+        const isDormantGlyphNoop = (
+            glyphId: string,
+            bytes: Uint8Array
+        ): boolean => {
+            const sv = Y.decodeStateVector(
+                Y.encodeStateVectorFromUpdate(bytes)
+            );
+            for (const struct of decodedUpdate.structs) {
+                const knownClock = sv.get(struct.id.client) ?? 0;
+                if (struct.id.clock + struct.length > knownClock) {
+                    return false;
+                }
+            }
+            if (!hasDeletes) {
                 return true;
             }
+            const woken = this._wakeGlyphDoc(glyphId);
+            return (
+                !!woken &&
+                this._isRemoteUpdateNoop(update, woken, decodedUpdate)
+            );
+        };
+        if (documentId) {
+            const targetDoc = this._docForId(documentId);
+            if (targetDoc) {
+                return this._isRemoteUpdateNoop(
+                    update,
+                    targetDoc,
+                    decodedUpdate
+                );
+            }
+            if (documentId.startsWith('glyph:')) {
+                const glyphId = documentId.slice('glyph:'.length);
+                const bytes = this._dormantGlyphStates.get(glyphId);
+                if (bytes) {
+                    return isDormantGlyphNoop(glyphId, bytes);
+                }
+            }
+            return false;
         }
         const docs: Y.Doc[] = [
             this.yDoc,
@@ -12518,30 +12551,8 @@ export class PatchSyncEngine {
         if (this._dormantGlyphStates.size === 0) {
             return false;
         }
-        const hasDeletes = decodedUpdate.ds.clients.size > 0;
         for (const [glyphId, bytes] of this._dormantGlyphStates) {
-            const sv = Y.decodeStateVector(
-                Y.encodeStateVectorFromUpdate(bytes)
-            );
-            let structsCovered = true;
-            for (const struct of decodedUpdate.structs) {
-                const knownClock = sv.get(struct.id.client) ?? 0;
-                if (struct.id.clock + struct.length > knownClock) {
-                    structsCovered = false;
-                    break;
-                }
-            }
-            if (!structsCovered) {
-                continue;
-            }
-            if (!hasDeletes) {
-                return true;
-            }
-            const woken = this._wakeGlyphDoc(glyphId);
-            if (
-                woken &&
-                this._isRemoteUpdateNoop(update, woken, decodedUpdate)
-            ) {
+            if (isDormantGlyphNoop(glyphId, bytes)) {
                 return true;
             }
         }
@@ -12609,10 +12620,26 @@ export class PatchSyncEngine {
         const topLevelKeys = new Set<string>();
         let syncEntireFont = entries.length === 0;
 
+        const parsedEntries: Array<{
+            glyphName: string | null;
+            drawingId: string | null;
+            explicitDrawingTargets: WorkerReplayTarget[];
+        }> = [];
         for (const entry of entries) {
             const pathSegments = this._getPathSegments(
                 String(entry.path || '')
             );
+            const explicitDrawingTargets = normalizeWorkerReplayTargets(
+                entry.workerReplayTargets
+            );
+            const glyphName = deriveGlyphName(pathSegments);
+            const drawingId = deriveDrawingId(pathSegments);
+            parsedEntries.push({
+                glyphName,
+                drawingId,
+                explicitDrawingTargets
+            });
+
             if (!pathSegments.length) {
                 syncEntireFont = true;
                 continue;
@@ -12634,11 +12661,6 @@ export class PatchSyncEngine {
                 continue;
             }
 
-            const glyphName = this._deriveGlyphNameFromPath(entry.path);
-            const drawingId = this._deriveDrawingIdFromPath(entry.path);
-            const explicitDrawingTargets = normalizeWorkerReplayTargets(
-                entry.workerReplayTargets
-            );
             const hasExplicitDrawingTargets = explicitDrawingTargets.length > 0;
             if (!glyphName) {
                 syncEntireFont = true;
@@ -12669,10 +12691,11 @@ export class PatchSyncEngine {
         }
 
         if (!syncEntireFont) {
-            for (const entry of entries) {
-                const explicitDrawingTargets = normalizeWorkerReplayTargets(
-                    entry.workerReplayTargets
-                );
+            for (const {
+                glyphName,
+                drawingId,
+                explicitDrawingTargets
+            } of parsedEntries) {
                 if (explicitDrawingTargets.length > 0) {
                     for (const target of explicitDrawingTargets) {
                         if (glyphNames.has(target.glyphName)) {
@@ -12689,8 +12712,6 @@ export class PatchSyncEngine {
                     continue;
                 }
 
-                const glyphName = this._deriveGlyphNameFromPath(entry.path);
-                const drawingId = this._deriveDrawingIdFromPath(entry.path);
                 if (!glyphName || !drawingId || glyphNames.has(glyphName)) {
                     continue;
                 }
@@ -15221,6 +15242,34 @@ export class PatchSyncEngine {
             return null;
         }
 
+        const routedOperations =
+            this._routeOperationsThroughPendingRenames(effectiveOperations);
+        // Permission is decided before anything is written: a refused commit
+        // never reaches a document, so it leaves no clock behind unsent.
+        if (!this._isApplyingRemote) {
+            const decision = this._askCollabSubmitPermission(
+                this._estimateCommitSubmitRequests(routedOperations)
+            );
+            if (!decision.allowed) {
+                this._rejectLocalCollabSubmit(decision);
+                return null;
+            }
+        }
+
+        // A write into a glyph without a document or into a broken document
+        // throws here, before cloning history entries or recording an
+        // uncommitted edit.
+        this._ensureDocumentsForOperations(routedOperations);
+        const docsTouched =
+            this._documentIdsTouchedByOperations(routedOperations);
+        for (const documentId of docsTouched) {
+            assertDocumentWritable(
+                this._requireDocForId(documentId),
+                documentId,
+                this._brokenScope
+            );
+        }
+
         const scopeInfo = this._deriveBufferedScope(effectiveOperations);
 
         const nextHistoryItemId =
@@ -15295,33 +15344,6 @@ export class PatchSyncEngine {
                 originatingLayerId: originatingDrawing.layerId
             });
             changeLogEntries.push(entry);
-        }
-
-        const routedOperations =
-            this._routeOperationsThroughPendingRenames(effectiveOperations);
-        // Permission is decided before anything is written: a refused commit
-        // never reaches a document, so it leaves no clock behind unsent.
-        if (!this._isApplyingRemote) {
-            const decision = this._askCollabSubmitPermission(
-                this._estimateCommitSubmitRequests(routedOperations)
-            );
-            if (!decision.allowed) {
-                this._rejectLocalCollabSubmit(decision);
-                return null;
-            }
-        }
-
-        // A write into a glyph without a document or into a broken document
-        // throws here, before the change log records an uncommitted edit.
-        this._ensureDocumentsForOperations(routedOperations);
-        const docsTouched =
-            this._documentIdsTouchedByOperations(routedOperations);
-        for (const documentId of docsTouched) {
-            assertDocumentWritable(
-                this._requireDocForId(documentId),
-                documentId,
-                this._brokenScope
-            );
         }
 
         const glyphNameRemaps = routedOperations.flatMap((operation) => {
@@ -15402,6 +15424,11 @@ export class PatchSyncEngine {
         }
 
         let renewedGlyphOrder = false;
+        const commitGlyphCatalog =
+            revisionByGlyphId.size > 0
+                ? catalogFromCoreJson(this._fontJson as Record<string, unknown>)
+                      ?.glyphCatalog
+                : undefined;
         this._pushApplyKind(ApplyKind.ManualEmit);
         try {
             for (const documentId of [...docsTouched]) {
@@ -15424,11 +15451,8 @@ export class PatchSyncEngine {
                         if (stampRevision && glyphIdForDoc) {
                             const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
                             sync.set(GLYPH_SYNC_REVISION_KEY, stampRevision);
-                            const catalog = catalogFromCoreJson(
-                                this._fontJson as Record<string, unknown>
-                            )?.glyphCatalog;
                             const generation =
-                                catalog?.[glyphIdForDoc]?.generation;
+                                commitGlyphCatalog?.[glyphIdForDoc]?.generation;
                             if (
                                 generation != null &&
                                 sync.get('generation') !== generation
@@ -15573,7 +15597,7 @@ export class PatchSyncEngine {
         }
 
         for (const remap of glyphNameRemaps) {
-            this._glyphIdByName.delete(remap.oldName);
+            this._deleteGlyphNameIfOwned(remap.oldName, remap.glyphId);
         }
         for (const remap of glyphNameRemaps) {
             if (!remap.newName) {
@@ -17009,12 +17033,15 @@ export class PatchSyncEngine {
         }
         this._restoreGlyphNameMaps(replay.nameMaps);
         let takenBackHistoryItemId: string | undefined;
-        if (
-            replay.loggedEntry &&
-            this._changeLog[replay.loggedEntryIndex] === replay.loggedEntry
-        ) {
-            this._removeChangeLogEntriesAt([replay.loggedEntryIndex]);
-            takenBackHistoryItemId = replay.loggedEntry.historyItemId;
+        if (replay.loggedEntry) {
+            const entryIndex =
+                this._changeLog[replay.loggedEntryIndex] === replay.loggedEntry
+                    ? replay.loggedEntryIndex
+                    : this._changeLog.lastIndexOf(replay.loggedEntry);
+            if (entryIndex >= 0) {
+                this._removeChangeLogEntriesAt([entryIndex]);
+                takenBackHistoryItemId = replay.loggedEntry.historyItemId;
+            }
         }
         try {
             this._syncRemoteJsonFromYDoc(replay.prepared.replayEntries);
@@ -17119,15 +17146,12 @@ export class PatchSyncEngine {
         // (`createChangeLogEntriesFromCollaborationMessageEnvelope`): the
         // author's own ids get its window prefix, and an id this window
         // created comes back without its prefix.
-        const asLogged = (id: string): string => {
-            if (takeBack.windowId === this.windowId) {
-                return id;
-            }
-            const ownPrefix = `${this.windowId}:`;
-            return id.startsWith(ownPrefix)
-                ? id.slice(ownPrefix.length)
-                : `${takeBack.windowId}:${id}`;
-        };
+        const asLogged = (id: string): string =>
+            resolveNamespacedHistoryItemId(
+                id,
+                takeBack.windowId,
+                this.windowId
+            );
         const targetHistoryItemId = asLogged(takeBack.targetHistoryItemId);
         const acceptedIds = takeBack.entryHistoryItemId
             ? new Set([

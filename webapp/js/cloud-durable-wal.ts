@@ -942,9 +942,13 @@ export class CloudDurableWal {
         // IndexedDB so it is never replayed after a reload.
         await this._cleanupAckedWrittenKeys(writtenKeys);
         if (this._ackedKeys.has(stored.key)) {
+            const prevHealth = this._health;
             this._markPersisted(
                 writtenKeys.filter((key) => key !== stored.key)
             );
+            if (!this._closed && this._health !== prevHealth) {
+                this._emitChange();
+            }
             return;
         }
         this._records.set(stored.key, stored);

@@ -3177,7 +3177,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 `${this._websiteBaseUrl}/api/cloud/eligibility`,
                 {
                     credentials: 'include',
-                    headers: getCloudRequestHeaders()
+                    headers: getCloudRequestHeaders(),
+                    signal: abortSignalWithTimeout(undefined, 15_000)
                 }
             );
             if (!resp.ok) return null;
@@ -3715,7 +3716,8 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         const resp = await fetch(`${this._websiteBaseUrl}/api/cloud/assets`, {
             credentials: 'include',
-            headers: getCloudRequestHeaders()
+            headers: getCloudRequestHeaders(),
+            signal: abortSignalWithTimeout(undefined, 15_000)
         });
         if (!resp.ok) {
             throw new Error(`Failed to list cloud assets: ${resp.status}`);
@@ -3978,7 +3980,13 @@ export class CloudPlugin extends FilesystemPlugin {
                 attempts: GLYPH_ORPHAN_SYNC_ATTEMPTS,
                 retryDelayMs: this._glyphOrphanRetryDelayMs,
                 logLabel: 'Glyph orphan sync',
+                shouldContinue: () =>
+                    this._catalogSyncEpoch === syncEpoch &&
+                    this._isAssetStillActiveForCatalogSync(assetId),
                 onResponse: (resp) => {
+                    if (resp.status === 401) {
+                        return 'done';
+                    }
                     if (resp.status === 403 || resp.status === 404) {
                         state.forbidden = true;
                         return 'done';
@@ -4629,10 +4637,14 @@ export class CloudPlugin extends FilesystemPlugin {
             attempts: number;
             retryDelayMs: number;
             logLabel: string;
+            shouldContinue?: () => boolean;
             onResponse?: (resp: Response) => 'done' | 'retry';
         }
     ): Promise<boolean> {
         for (let attempt = 0; attempt < options.attempts; attempt += 1) {
+            if (options.shouldContinue && !options.shouldContinue()) {
+                return false;
+            }
             if (attempt > 0) {
                 await new Promise((resolve) =>
                     setTimeout(
@@ -4640,6 +4652,9 @@ export class CloudPlugin extends FilesystemPlugin {
                         options.retryDelayMs * 2 ** (attempt - 1)
                     )
                 );
+                if (options.shouldContinue && !options.shouldContinue()) {
+                    return false;
+                }
             }
             try {
                 const resp = await fetch(

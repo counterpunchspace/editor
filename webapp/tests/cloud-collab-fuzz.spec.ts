@@ -1101,7 +1101,9 @@ test.describe('cloud collaboration fuzz', () => {
                         Math.min(attempt, 4)
                     ];
                     attempt++;
-                    await mainPage.waitForTimeout(pollDelay);
+                    await new Promise<void>((resolve) =>
+                        setTimeout(resolve, pollDelay)
+                    );
                 }
             };
             // The compiled font against the model, in every window: names
@@ -1284,7 +1286,10 @@ test.describe('cloud collaboration fuzz', () => {
                                         awaitCompileReady: true,
                                         readTiles: {
                                             glyphNames: FUZZ_GLYPHS,
-                                            fixedLocation: FUZZ_COMPARE_LOCATION
+                                            fixedLocation:
+                                                FUZZ_COMPARE_LOCATION,
+                                            deferFixedOutlinesUntilClean: true,
+                                            awaitCleanMs: 1200
                                         }
                                     }),
                                     180000,
@@ -1311,7 +1316,10 @@ test.describe('cloud collaboration fuzz', () => {
                                         skipReadIfNotCompileReady: true,
                                         readTiles: {
                                             glyphNames: FUZZ_GLYPHS,
-                                            fixedLocation: FUZZ_COMPARE_LOCATION
+                                            fixedLocation:
+                                                FUZZ_COMPARE_LOCATION,
+                                            deferFixedOutlinesUntilClean: true,
+                                            awaitCleanMs: 1200
                                         }
                                     }),
                                     180000,
@@ -3152,7 +3160,9 @@ test.describe('cloud collaboration fuzz', () => {
                     1000 - (Date.now() - lastConvergedAt)
                 );
                 if (remainingWaitMs > 0) {
-                    await mainPage.waitForTimeout(remainingWaitMs);
+                    await new Promise<void>((resolve) =>
+                        setTimeout(resolve, remainingWaitMs)
+                    );
                 }
                 if (activeProfile) {
                     activeProfile.expectTrafficSleepMs = Math.round(

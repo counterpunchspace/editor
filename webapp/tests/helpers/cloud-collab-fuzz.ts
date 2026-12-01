@@ -2971,6 +2971,8 @@ export async function readCompiledOutlines(
         readTiles?: {
             glyphNames: string[];
             fixedLocation: Record<string, number>;
+            deferFixedOutlinesUntilClean?: boolean;
+            awaitCleanMs?: number;
         };
     }
 ): Promise<{

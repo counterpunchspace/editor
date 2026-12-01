@@ -563,6 +563,26 @@ export function createCollaborationMessageEnvelopesFromChangeLogEntries(
         );
 }
 
+export function resolveNamespacedHistoryItemId(
+    id: string,
+    senderWindowId: string | null | undefined,
+    localWindowId?: string | null
+): string {
+    const prefix = senderWindowId ?? 'remote';
+    if (localWindowId && senderWindowId === localWindowId) {
+        return id;
+    }
+    if (localWindowId) {
+        const localPrefix = `${localWindowId}:`;
+        if (id.startsWith(localPrefix)) {
+            return id.slice(localPrefix.length);
+        }
+    }
+    // Preserve an existing authoring-window prefix (e.g. `L1:history-item-1`
+    // relayed from `M` to `L2`) instead of double-prefixing it to `M:L1:...`.
+    return id.includes(':') ? id : `${prefix}:${id}`;
+}
+
 export function createChangeLogEntriesFromCollaborationMessageEnvelope(
     envelope: CollaborationMessageEnvelope,
     options: {
@@ -571,20 +591,20 @@ export function createChangeLogEntriesFromCollaborationMessageEnvelope(
         localWindowId?: string | null;
     }
 ): ChangeLogEntry[] {
-    const historyItemPrefix = envelope.windowId ?? 'remote';
     // The sender prefixed ids from other windows with their window id. An
     // id this window created is its own again, so an undo in main of a
     // linked window's edit targets the item the linked window holds.
-    const localPrefix = options.localWindowId
-        ? `${options.localWindowId}:`
-        : null;
-    const namespace = (id: string): string =>
-        localPrefix && id.startsWith(localPrefix)
-            ? id.slice(localPrefix.length)
-            : `${historyItemPrefix}:${id}`;
-    const namespacedHistoryItemId = namespace(envelope.metadata.historyItemId);
+    const namespacedHistoryItemId = resolveNamespacedHistoryItemId(
+        envelope.metadata.historyItemId,
+        envelope.windowId,
+        options.localWindowId
+    );
     const namespacedTargetHistoryItemId = envelope.metadata.targetHistoryItemId
-        ? namespace(envelope.metadata.targetHistoryItemId)
+        ? resolveNamespacedHistoryItemId(
+              envelope.metadata.targetHistoryItemId,
+              envelope.windowId,
+              options.localWindowId
+          )
         : null;
 
     return envelope.changes.map((change) =>

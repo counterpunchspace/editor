@@ -45,14 +45,16 @@ describe('collaboration-message scaffold', () => {
         expect(inLinked.targetHistoryItemId).toBe('history-item-5');
         expect(inLinked.historyItemId).toBe('main:history-item-9');
 
+        // A third window (`other`) received `linked`'s edit as
+        // `linked:history-item-5`; preserving the authoring-window prefix
+        // instead of double-prefixing (`main:linked:history-item-5`) lets
+        // `other` match and mark the original edit undone.
         const [elsewhere] =
             createChangeLogEntriesFromCollaborationMessageEnvelope(envelope, {
                 windowRoleLabel: 'linked',
                 localWindowId: 'other'
             });
-        expect(elsewhere.targetHistoryItemId).toBe(
-            'main:linked:history-item-5'
-        );
+        expect(elsewhere.targetHistoryItemId).toBe('linked:history-item-5');
     });
 
     test('createCollaborationMessageEnvelope normalizes optional top-level fields and clones arrays', () => {

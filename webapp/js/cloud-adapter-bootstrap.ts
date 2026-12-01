@@ -181,12 +181,7 @@ export function checkpointLogIdFromHeaders(headers: Headers): number | null {
     return Number.isSafeInteger(logId) ? logId : null;
 }
 
-/**
- * Fetch a shard `/state` response with retry on transient transport/room errors.
- * Throws `CloudRefusalError` on terminal room refusals and `CloudRoomHttpError`
- * on non-OK HTTP responses (other than 404, which is returned to the caller).
- */
-export async function fetchCloudShardStateResponse(options: {
+type FetchCloudShardStateOptions = {
     url: string;
     token: string;
     documentId: string;
@@ -194,7 +189,12 @@ export async function fetchCloudShardStateResponse(options: {
     signal?: AbortSignal;
     cache?: RequestCache;
     accept?: string;
-}): Promise<Response> {
+};
+
+async function fetchCloudShardStateWithRetry<T>(
+    options: FetchCloudShardStateOptions,
+    handleResponse: (response: Response) => Promise<T> | T
+): Promise<T> {
     // A state the room is rebuilding or just replaced (503
     // `state_unavailable`, `state_superseded`) is asked for again;
     // `broken_journal` (500) is final.
@@ -215,7 +215,7 @@ export async function fetchCloudShardStateResponse(options: {
                 )
             });
             if (response.ok || response.status === 404) {
-                return response;
+                return await handleResponse(response);
             }
             const body = await readRoomErrorBody(response);
             const refusal = cloudRefusalFromBody(
@@ -249,6 +249,17 @@ export async function fetchCloudShardStateResponse(options: {
     }
 }
 
+/**
+ * Fetch a shard `/state` response with retry on transient transport/room errors.
+ * Throws `CloudRefusalError` on terminal room refusals and `CloudRoomHttpError`
+ * on non-OK HTTP responses (other than 404, which is returned to the caller).
+ */
+export async function fetchCloudShardStateResponse(
+    options: FetchCloudShardStateOptions
+): Promise<Response> {
+    return fetchCloudShardStateWithRetry(options, (response) => response);
+}
+
 export type CloudShardStateBytesResult =
     | { found: false; status: 404 }
     | {
@@ -264,74 +275,22 @@ export type CloudShardStateBytesResult =
  * so a mid-body disconnect or timeout is retried just like a connect/header
  * failure. Returns `{ found: false, status: 404 }` on 404.
  */
-export async function fetchCloudShardStateBytes(options: {
-    url: string;
-    token: string;
-    documentId: string;
-    errorPrefix: string;
-    signal?: AbortSignal;
-    cache?: RequestCache;
-    accept?: string;
-}): Promise<CloudShardStateBytesResult> {
-    const headers: Record<string, string> = {
-        Authorization: `Bearer ${options.token}`
-    };
-    if (options.accept) {
-        headers.Accept = options.accept;
-    }
-    for (let attempt = 0; ; attempt += 1) {
-        try {
-            const response = await fetch(options.url, {
-                ...(options.cache ? { cache: options.cache } : {}),
-                headers,
-                signal: abortSignalWithTimeout(
-                    options.signal,
-                    HYDRATE_PACK_FETCH_TIMEOUT_MS
-                )
-            });
-            if (response.status === 404) {
-                return { found: false, status: 404 };
-            }
-            if (response.ok) {
-                const bytes = new Uint8Array(await response.arrayBuffer());
-                return {
-                    found: true,
-                    status: response.status,
-                    headers: response.headers,
-                    bytes,
-                    logId: checkpointLogIdFromHeaders(response.headers)
-                };
-            }
-            const body = await readRoomErrorBody(response);
-            const refusal = cloudRefusalFromBody(
-                options.documentId,
-                body,
-                undefined
-            );
-            if (refusal) {
-                throw refusal;
-            }
-            throw new CloudRoomHttpError(
-                `${options.errorPrefix}: ${response.status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}`,
-                {
-                    status: response.status,
-                    code: body?.code,
-                    retryable: body?.retryable
-                }
-            );
-        } catch (error) {
-            if (
-                !shouldRetryHydrateTransport(
-                    error,
-                    options.signal?.aborted === true,
-                    attempt
-                )
-            ) {
-                throw error;
-            }
-            await waitForRetry(100 * 2 ** attempt, options.signal);
+export async function fetchCloudShardStateBytes(
+    options: FetchCloudShardStateOptions
+): Promise<CloudShardStateBytesResult> {
+    return fetchCloudShardStateWithRetry(options, async (response) => {
+        if (response.status === 404) {
+            return { found: false, status: 404 };
         }
-    }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        return {
+            found: true,
+            status: response.status,
+            headers: response.headers,
+            bytes,
+            logId: checkpointLogIdFromHeaders(response.headers)
+        };
+    });
 }
 
 /**

@@ -103,13 +103,19 @@ struct CompiledTtfCacheEntry {
     base_font_cache_epoch: u64,
     options_compile_fp: u64,
     glyph_order: Arc<Vec<SmolStr>>,
+    name_to_gid: Arc<HashMap<SmolStr, u16>>,
     ttf_bytes: Arc<Vec<u8>>,
     /// Non-empty when `ttf_bytes` was compiled from a preview overlay; a later
     /// preview patch may reuse this base only if it overwrites every glyph listed here.
     overlay_dirty_glyphs: Vec<SmolStr>,
-    /// Set false if any non-outline change (anchors, kerning, features, masters,
-    /// axes, renames, structural edits) occurred since `ttf_bytes` was compiled.
-    patchable: bool,
+}
+
+fn build_glyph_name_to_gid_map(glyph_order: &[SmolStr]) -> HashMap<SmolStr, u16> {
+    glyph_order
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.clone(), idx as u16))
+        .collect()
 }
 
 static LAST_COMPILED_TTF_CACHE: Mutex<Option<CompiledTtfCacheEntry>> = Mutex::new(None);
@@ -3952,20 +3958,23 @@ fn lookup_patchable_ttf_base(
     current_base_epoch: u64,
     current_compile_fp: u64,
     dirty_glyph_names: Option<&[SmolStr]>,
-) -> Option<(Arc<Vec<u8>>, Arc<Vec<SmolStr>>)> {
+) -> Option<(Arc<Vec<u8>>, Arc<Vec<SmolStr>>, Arc<HashMap<SmolStr, u16>>)> {
     let ttf_guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
     ttf_guard.as_ref().and_then(|entry| {
         let overlay_compatible = match dirty_glyph_names {
             Some(dirty) => entry.overlay_dirty_glyphs.iter().all(|g| dirty.contains(g)),
             None => entry.overlay_dirty_glyphs.is_empty(),
         };
-        if entry.patchable
-            && entry.subset_key == prepared_subset_key
+        if entry.subset_key == prepared_subset_key
             && entry.base_font_cache_epoch == current_base_epoch
             && compiled_ttf_options_compatible(entry.options_compile_fp, current_compile_fp)
             && overlay_compatible
         {
-            Some((Arc::clone(&entry.ttf_bytes), Arc::clone(&entry.glyph_order)))
+            Some((
+                Arc::clone(&entry.ttf_bytes),
+                Arc::clone(&entry.glyph_order),
+                Arc::clone(&entry.name_to_gid),
+            ))
         } else {
             None
         }
@@ -3985,14 +3994,15 @@ fn store_last_compiled_ttf_with_overlay(
     let Some(glyph_order) = fast_ttf_patch::extract_ttf_glyph_order(ttf_bytes) else {
         return;
     };
+    let name_to_gid = build_glyph_name_to_gid_map(&glyph_order);
     *LAST_COMPILED_TTF_CACHE.lock().unwrap() = Some(CompiledTtfCacheEntry {
         subset_key: subset_key.to_string(),
         base_font_cache_epoch,
         options_compile_fp: options_compile_fingerprint(options),
         glyph_order: Arc::new(glyph_order),
+        name_to_gid: Arc::new(name_to_gid),
         ttf_bytes: Arc::new(ttf_bytes.to_vec()),
         overlay_dirty_glyphs,
-        patchable: true,
     });
 }
 
@@ -4022,8 +4032,7 @@ fn store_preview_compiled_ttf_if_needed(
     let should_store = {
         let guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
         !guard.as_ref().is_some_and(|e| {
-            e.patchable
-                && e.subset_key == subset_key
+            e.subset_key == subset_key
                 && e.base_font_cache_epoch == base_font_cache_epoch
                 && e.overlay_dirty_glyphs.is_empty()
                 && compiled_ttf_options_compatible(e.options_compile_fp, requested_fp)
@@ -4056,26 +4065,27 @@ fn layer_should_interpolate(layer: &babelfont::Layer) -> bool {
             || layer.location.is_some())
 }
 
+fn layer_component_refs(layer: &babelfont::Layer) -> impl Iterator<Item = &str> {
+    layer.shapes.iter().filter_map(|shape| match shape {
+        babelfont::Shape::Component(comp) => Some(comp.reference.as_str()),
+        _ => None,
+    })
+}
+
 /// True when a glyph's interpolating layers do not share a single component
 /// reference sequence. `fontir::glyph::GlyphBuilder::try_build` asserts
 /// `component_sets.len() == 1` and panics otherwise.
 fn glyph_has_incompatible_components(glyph: &babelfont::Glyph) -> bool {
-    let mut first_components: Option<Vec<&str>> = None;
+    let mut first_layer: Option<&babelfont::Layer> = None;
     for layer in &glyph.layers {
         if !layer_should_interpolate(layer) {
             continue;
         }
-        let comps: Vec<&str> = layer
-            .shapes
-            .iter()
-            .filter_map(|shape| match shape {
-                babelfont::Shape::Component(comp) => Some(comp.reference.as_str()),
-                _ => None,
-            })
-            .collect();
-        match &first_components {
-            None => first_components = Some(comps),
-            Some(expected) if *expected != comps => return true,
+        match first_layer {
+            None => first_layer = Some(layer),
+            Some(expected) if !layer_component_refs(expected).eq(layer_component_refs(layer)) => {
+                return true
+            }
             _ => {}
         }
     }
@@ -4095,11 +4105,24 @@ fn glyph_has_no_interpolating_paths(glyph: &babelfont::Glyph) -> bool {
         })
 }
 
+/// Precompute base glyph names that have `<name>.VAR.<n>` entries in
+/// `base_glyph_order` in a single O(|base_glyph_order|) pass. For fonts without
+/// bracket layers (the common case), returns `None` with zero heap allocations.
+fn collect_var_suffix_base_names(base_glyph_order: &[SmolStr]) -> Option<HashSet<&str>> {
+    let mut bases: Option<HashSet<&str>> = None;
+    for entry in base_glyph_order {
+        if let Some((base, _)) = entry.as_str().split_once(".VAR.") {
+            bases.get_or_insert_with(HashSet::new).insert(base);
+        }
+    }
+    bases
+}
+
 fn collect_fast_patch_mini_font_from_source(
     subset_font: &babelfont::Font,
     dirty_glyph_names: &[SmolStr],
     options: &CompilationOptions,
-    base_glyph_order: &[SmolStr],
+    var_suffix_bases: Option<&HashSet<&str>>,
     extra_overlay_components: &[SmolStr],
 ) -> Option<(babelfont::Font, Vec<SmolStr>)> {
     if options.skip_outlines || dirty_glyph_names.is_empty() || dirty_glyph_names.len() > 32 {
@@ -4152,7 +4175,7 @@ fn collect_fast_patch_mini_font_from_source(
             continue;
         }
         let glyph = subset_font.glyphs.get(&name)?;
-        if !glyph_eligible_for_fast_patch(glyph, base_glyph_order) {
+        if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases) {
             return None;
         }
         for layer in &glyph.layers {
@@ -4161,7 +4184,9 @@ fn collect_fast_patch_mini_font_from_source(
             }
             for shape in &layer.shapes {
                 if let babelfont::Shape::Component(comp) = shape {
-                    stack.push(comp.reference.clone());
+                    if !needed.contains(&comp.reference) {
+                        stack.push(comp.reference.clone());
+                    }
                 }
             }
         }
@@ -4199,7 +4224,10 @@ fn collect_fast_patch_mini_font_from_source(
     Some((mini_font, expanded_dirty_glyphs))
 }
 
-fn glyph_eligible_for_fast_patch(glyph: &babelfont::Glyph, base_glyph_order: &[SmolStr]) -> bool {
+fn glyph_eligible_for_fast_patch(
+    glyph: &babelfont::Glyph,
+    var_suffix_bases: Option<&HashSet<&str>>,
+) -> bool {
     glyph.exported
         && !glyph_has_subtraction_or_smart_composite(glyph)
         && !glyph_has_incompatible_components(glyph)
@@ -4207,9 +4235,7 @@ fn glyph_eligible_for_fast_patch(glyph: &babelfont::Glyph, base_glyph_order: &[S
             .layers
             .iter()
             .any(|layer| layer.is_feature_variation())
-        && !base_glyph_order
-            .iter()
-            .any(|entry| glyph_name_has_var_suffix(entry.as_str(), glyph.name.as_str()))
+        && !var_suffix_bases.is_some_and(|bases| bases.contains(glyph.name.as_str()))
 }
 
 fn compile_and_splice_mini_font(
@@ -4218,6 +4244,7 @@ fn compile_and_splice_mini_font(
     options: &CompilationOptions,
     base_ttf: &[u8],
     base_glyph_order: &[SmolStr],
+    base_name_to_gid: Option<&HashMap<SmolStr, u16>>,
 ) -> Option<Vec<u8>> {
     remove_background_layers_for_generation(&mut mini_font);
     if options.drop_incompatible_paths {
@@ -4257,9 +4284,10 @@ fn compile_and_splice_mini_font(
             return None;
         }
     };
-    fast_ttf_patch::splice_glyphs_into_ttf(
+    fast_ttf_patch::splice_glyphs_into_ttf_with_gid_map(
         base_ttf,
         base_glyph_order,
+        base_name_to_gid,
         &mini_ttf,
         &post_dirty_glyphs,
     )
@@ -4276,6 +4304,7 @@ enum FastPatchFromSubsetCacheOutcome {
 /// `mini_font`, drops the mutex immediately (`CW-05`), then applies
 /// `overlay_layers`, post-overlay guards, and `bake_automatic_sidebearing_offsets_in_font`
 /// solely to `mini_font` before compiling and splicing.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn try_fast_patch_compiled_ttf_from_subset_cache(
     prepared_subset_key: &str,
@@ -4283,6 +4312,29 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
     options: &CompilationOptions,
     base_ttf: &[u8],
     base_glyph_order: &[SmolStr],
+    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    skip_layers: &HashSet<LayerTarget>,
+) -> FastPatchFromSubsetCacheOutcome {
+    try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
+        prepared_subset_key,
+        dirty_glyph_names,
+        options,
+        base_ttf,
+        base_glyph_order,
+        None,
+        overlay_layers,
+        skip_layers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
+    prepared_subset_key: &str,
+    dirty_glyph_names: &[SmolStr],
+    options: &CompilationOptions,
+    base_ttf: &[u8],
+    base_glyph_order: &[SmolStr],
+    base_name_to_gid: Option<&HashMap<SmolStr, u16>>,
     overlay_layers: &[(LayerTarget, serde_json::Value)],
     skip_layers: &HashSet<LayerTarget>,
 ) -> FastPatchFromSubsetCacheOutcome {
@@ -4303,6 +4355,8 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
         }
     }
 
+    let var_suffix_bases = collect_var_suffix_base_names(base_glyph_order);
+
     // CW-05: hold SUBSET_FONT_CACHE strictly for cloning the 1–4 needed glyphs
     // + metadata into `mini_font`; drop immediately before overlay patching,
     // baking, or fontc compilation.
@@ -4312,7 +4366,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
                 subset_font,
                 dirty_glyph_names,
                 options,
-                base_glyph_order,
+                var_suffix_bases.as_ref(),
                 &overlay_component_refs,
             )
         }) {
@@ -4334,15 +4388,19 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
         }
     }
 
-    // Re-verify post-overlay invariants on every glyph in `mini_font` (e.g. if
-    // an overlay introduced a smart composite, fip001-boolean shape, feature
-    // variation, incompatible component set, or an unresolved component).
+    // Re-verify post-overlay invariants ONLY for glyphs actually modified by
+    // `overlay_layers` (untouched component targets were already verified in
+    // `collect_fast_patch_mini_font_from_source`).
+    let overlay_glyph_names: HashSet<&str> = overlay_layers
+        .iter()
+        .map(|(target, _)| target.glyph_name.as_str())
+        .collect();
     let mini_names: HashSet<&str> = mini_font.glyphs.iter().map(|g| g.name.as_str()).collect();
     for glyph in mini_font.glyphs.iter() {
-        if glyph.name == ".notdef" && !expanded_dirty_glyphs.contains(&glyph.name) {
+        if !overlay_glyph_names.contains(glyph.name.as_str()) {
             continue;
         }
-        if !glyph_eligible_for_fast_patch(glyph, base_glyph_order) {
+        if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases.as_ref()) {
             return FastPatchFromSubsetCacheOutcome::Ineligible;
         }
         for layer in &glyph.layers {
@@ -4369,6 +4427,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
         options,
         base_ttf,
         base_glyph_order,
+        base_name_to_gid,
     ) {
         Some(patched) => FastPatchFromSubsetCacheOutcome::Patched(patched),
         None => FastPatchFromSubsetCacheOutcome::Ineligible,
@@ -4381,6 +4440,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
 /// while copying `GSUB`/`GPOS`/`GDEF`/`cmap`/`fvar`/`avar`/`STAT`/`name`/`OS/2`/`post`
 /// verbatim. Returns `None` if any precondition is not met (caller falls back
 /// cleanly to full `compile_filtered`).
+#[cfg(test)]
 fn try_fast_patch_compiled_ttf(
     subset_font: &babelfont::Font,
     dirty_glyph_names: &[SmolStr],
@@ -4388,11 +4448,30 @@ fn try_fast_patch_compiled_ttf(
     base_ttf: &[u8],
     base_glyph_order: &[SmolStr],
 ) -> Option<Vec<u8>> {
+    try_fast_patch_compiled_ttf_with_gid_map(
+        subset_font,
+        dirty_glyph_names,
+        options,
+        base_ttf,
+        base_glyph_order,
+        None,
+    )
+}
+
+fn try_fast_patch_compiled_ttf_with_gid_map(
+    subset_font: &babelfont::Font,
+    dirty_glyph_names: &[SmolStr],
+    options: &CompilationOptions,
+    base_ttf: &[u8],
+    base_glyph_order: &[SmolStr],
+    base_name_to_gid: Option<&HashMap<SmolStr, u16>>,
+) -> Option<Vec<u8>> {
+    let var_suffix_bases = collect_var_suffix_base_names(base_glyph_order);
     let (mini_font, expanded_dirty_glyphs) = collect_fast_patch_mini_font_from_source(
         subset_font,
         dirty_glyph_names,
         options,
-        base_glyph_order,
+        var_suffix_bases.as_ref(),
         &[],
     )?;
     compile_and_splice_mini_font(
@@ -4401,6 +4480,7 @@ fn try_fast_patch_compiled_ttf(
         options,
         base_ttf,
         base_glyph_order,
+        base_name_to_gid,
     )
 }
 
@@ -8807,12 +8887,14 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                         },
                                     );
                                     if !invalidate_layout_closure && !lacks_station {
+                                        let mut seen_touched: HashSet<&str> = HashSet::new();
                                         let mut touched_subset_glyphs: Vec<String> = Vec::new();
                                         for (target, _) in &changed_layer_snapshots {
                                             if subset_font
                                                 .glyphs
                                                 .get(target.glyph_name.as_str())
                                                 .is_some()
+                                                && seen_touched.insert(target.glyph_name.as_str())
                                             {
                                                 touched_subset_glyphs
                                                     .push(target.glyph_name.clone());
@@ -8820,6 +8902,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                         }
                                         for (glyph_name, _) in &changed_glyph_snapshots {
                                             if subset_font.glyphs.get(glyph_name.as_str()).is_some()
+                                                && seen_touched.insert(glyph_name.as_str())
                                             {
                                                 touched_subset_glyphs.push(glyph_name.clone());
                                             }
@@ -9327,22 +9410,65 @@ fn parse_font_from_file(filename: &str, raw_contents: JsValue) -> Result<babelfo
     Ok(font)
 }
 
-fn extract_metric_dep_glyph_name(raw_key: &str) -> Option<String> {
+/// Extract the referenced glyph name from a Glyphs metrics-key string,
+/// matching `webapp/js/metrics-key-parser.ts` (`matchGlyphNamePrefix`):
+/// scan right-to-left over `@`, `+`, `-`, `*`, `/` against `known_glyph_names`
+/// so hyphenated glyph names (`alef-ar`, `beh-ar+20`, `=|a-cy-10`) and
+/// `@`-height expressions (`=H@200`, `=|O@100+15`) resolve accurately.
+fn extract_metric_dep_glyph_name(
+    raw_key: &str,
+    known_glyph_names: &HashSet<&str>,
+) -> Option<String> {
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
         return None;
     }
-    // Strip leading Glyphs metric-key prefixes (=, ==, =|, =+|, etc.)
-    let rest = trimmed
-        .trim_start_matches('=')
-        .trim_start_matches('|')
+    // Strip leading Glyphs metric-key prefixes (`==`, `=`, optional `|`).
+    let after_eq = trimmed
+        .strip_prefix("==")
+        .or_else(|| trimmed.strip_prefix('='))
+        .unwrap_or(trimmed)
         .trim();
+    if after_eq.is_empty() {
+        return None;
+    }
+    // Automatic offset (`=+20`, `=-10`) or plain numeric constant (`=100`, `100`):
+    // no glyph reference.
+    let rest = after_eq.strip_prefix('|').unwrap_or(after_eq).trim();
     if rest.is_empty() {
         return None;
     }
-    // Strip trailing +N / -N / *N / /N arithmetic expressions
+    if rest.starts_with('+') || rest.starts_with('-') {
+        let digits = &rest[1..];
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+    }
+    // Fast exact match against the font's glyph universe.
+    if known_glyph_names.contains(rest) {
+        return Some(rest.to_string());
+    }
+    // Right-to-left longest-prefix match before `@`, `+`, `-`, `*`, `/` or whitespace,
+    // preserving glyph names that contain `-` (e.g. `alef-ar`, `beh-ar.init`).
+    let is_suffix_op = |b: u8| matches!(b, b'@' | b'+' | b'-' | b'*' | b'/' | b' ' | b'\t');
+    for (idx, _) in rest.char_indices().rev() {
+        if idx == 0 {
+            break;
+        }
+        let byte = rest.as_bytes()[idx];
+        if !is_suffix_op(byte) {
+            continue;
+        }
+        let candidate = rest[..idx].trim_end();
+        if !candidate.is_empty() && known_glyph_names.contains(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    // Fallback for references to glyphs not present in `known_glyph_names`.
     let base = rest
-        .split(|c: char| c == '+' || c == '-' || c == '*' || c == '/' || c.is_whitespace())
+        .split(|c: char| {
+            c == '@' || c == '+' || c == '-' || c == '*' || c == '/' || c.is_whitespace()
+        })
         .next()
         .unwrap_or("")
         .trim();
@@ -9376,6 +9502,7 @@ fn build_sparse_glyph_catalog(
         "metric_width",
     ];
 
+    let known_glyph_names: HashSet<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
     let mut glyph_order = Vec::with_capacity(font.glyphs.len());
     let mut catalog = Vec::with_capacity(font.glyphs.len());
 
@@ -9388,7 +9515,7 @@ fn build_sparse_glyph_catalog(
 
         for key in &METRIC_KEYS {
             if let Some(raw) = format_specific_string(&glyph.format_specific, key) {
-                if let Some(dep) = extract_metric_dep_glyph_name(&raw) {
+                if let Some(dep) = extract_metric_dep_glyph_name(&raw, &known_glyph_names) {
                     if dep != name && !metrics_deps.contains(&dep) {
                         metrics_deps.push(dep);
                     }
@@ -9407,7 +9534,7 @@ fn build_sparse_glyph_catalog(
             }
             for key in &METRIC_KEYS {
                 if let Some(raw) = format_specific_string(&layer.format_specific, key) {
-                    if let Some(dep) = extract_metric_dep_glyph_name(&raw) {
+                    if let Some(dep) = extract_metric_dep_glyph_name(&raw, &known_glyph_names) {
                         if dep != name && !metrics_deps.contains(&dep) {
                             metrics_deps.push(dep);
                         }
@@ -10165,32 +10292,34 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
         };
         let live_glyph_bytes: u64 = GLYPH_DOCS
             .lock()
-            .unwrap()
+            .map_err(|_| dump_lock_error("GLYPH_DOCS"))?
             .values()
             .map(cache_memory::yrs_doc_bytes)
             .sum();
         let dormant_glyph_bytes: u64 = DORMANT_GLYPH_STATES
             .lock()
-            .unwrap()
+            .map_err(|_| dump_lock_error("DORMANT_GLYPH_STATES"))?
             .values()
             .map(|bytes| 24 + bytes.len() as u64)
             .sum();
         let features_bytes: u64 = FEATURES_DOC
             .lock()
-            .unwrap()
+            .map_err(|_| dump_lock_error("FEATURES_DOC"))?
             .as_ref()
             .map(cache_memory::yrs_doc_bytes)
             .unwrap_or(0);
         let kerning_bytes: u64 = KERNING_DOCS
             .lock()
-            .unwrap()
+            .map_err(|_| dump_lock_error("KERNING_DOCS"))?
             .values()
             .map(|doc| cache_memory::yrs_doc_map_bytes(doc, "kerning"))
             .sum();
         core_bytes + live_glyph_bytes + dormant_glyph_bytes + features_bytes + kerning_bytes
     };
     let compiled_ttf_bytes: u64 = {
-        let cache = LAST_COMPILED_TTF_CACHE.lock().unwrap();
+        let cache = LAST_COMPILED_TTF_CACHE
+            .lock()
+            .map_err(|_| dump_lock_error("LAST_COMPILED_TTF_CACHE"))?;
         cache
             .as_ref()
             .map(|entry| {
@@ -10205,7 +10334,9 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
             .unwrap_or(0)
     };
     let layout_closure_bytes = {
-        let cache = LAYOUT_CLOSURE_CACHE.lock().unwrap();
+        let cache = LAYOUT_CLOSURE_CACHE
+            .lock()
+            .map_err(|_| dump_lock_error("LAYOUT_CLOSURE_CACHE"))?;
         cache
             .iter()
             .map(|(key, names)| {
@@ -10213,9 +10344,14 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
             })
             .sum::<u64>()
     };
-    let debug_font_bytes = DEBUG_FONT_BYTES_CACHE.lock().unwrap().total_bytes as u64;
+    let debug_font_bytes = DEBUG_FONT_BYTES_CACHE
+        .lock()
+        .map_err(|_| dump_lock_error("DEBUG_FONT_BYTES_CACHE"))?
+        .total_bytes as u64;
     let preview_bytes = {
-        let overlay = PREVIEW_OVERLAY.lock().unwrap();
+        let overlay = PREVIEW_OVERLAY
+            .lock()
+            .map_err(|_| dump_lock_error("PREVIEW_OVERLAY"))?;
         match overlay.as_ref() {
             Some(overlay) => {
                 let override_bytes = overlay
@@ -10234,7 +10370,9 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
         }
     };
     let glyph_index_bytes = {
-        let canonical = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
+        let canonical = CANONICAL_GLYPH_INDEX_CACHE
+            .lock()
+            .map_err(|_| dump_lock_error("CANONICAL_GLYPH_INDEX_CACHE"))?;
         canonical
             .as_ref()
             .map(cache_memory::string_usize_map_bytes)
@@ -10724,16 +10862,17 @@ fn try_fast_patch_or_build_filtered_overlay(
         )
     };
     let mut materialized_compile_font: Option<babelfont::Font> = None;
-    if let Some((base_ttf, base_glyph_order)) = cached_base_ttf {
+    if let Some((base_ttf, base_glyph_order, base_name_to_gid)) = cached_base_ttf {
         // Fast path: clone only the 1–4 `needed` glyphs directly from
         // `SUBSET_FONT_CACHE` without cloning the entire 50–120+ glyph subset
         // font or baking untouched glyphs.
-        match try_fast_patch_compiled_ttf_from_subset_cache(
+        match try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
             prepared_subset_key,
             &dirty_glyph_names,
             compilation_options,
             &base_ttf,
             &base_glyph_order,
+            Some(&base_name_to_gid),
             overlay_layers,
             skip_layers,
         ) {
@@ -10753,12 +10892,13 @@ fn try_fast_patch_or_build_filtered_overlay(
                     overlay_layers,
                     skip_layers,
                 )?;
-                if let Some(patched) = try_fast_patch_compiled_ttf(
+                if let Some(patched) = try_fast_patch_compiled_ttf_with_gid_map(
                     &compile_font,
                     &dirty_glyph_names,
                     compilation_options,
                     &base_ttf,
                     &base_glyph_order,
+                    Some(&base_name_to_gid),
                 ) {
                     return Ok(OverlayCompileOutcome::Patched(patched));
                 }
@@ -10897,7 +11037,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                 current_compile_fp,
                 None,
             );
-            if let Some((base_ttf, base_glyph_order)) = cached_base_ttf {
+            if let Some((base_ttf, base_glyph_order, _)) = cached_base_ttf {
                 if let Some(patched) = try_fast_patch_kerning_gpos(
                     &base_filtered_arc,
                     &kerning_overlay_entries,
@@ -11496,12 +11636,8 @@ pub fn list_debug_cached_font_children(
     };
 
     let bytes = get_debug_cached_font_bytes_arc(font_hash)?;
-    let result =
-        font_introspection::list_font_children(&bytes, request.font_index, &request.path, limit)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
-
-    serde_json::to_string(&result)
-        .map_err(|error| JsValue::from_str(&format!("failed to encode child-list result: {error}")))
+    font_introspection::list_font_children_json(&bytes, request.font_index, &request.path, limit)
+        .map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 /// Compile the current cached font, store its bytes in the debug cache, and
@@ -20156,9 +20292,9 @@ mod tests {
             base_font_cache_epoch: built_epoch,
             options_compile_fp: 0,
             glyph_order: Arc::new(vec![SmolStr::from("A")]),
+            name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[SmolStr::from("A")])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             overlay_dirty_glyphs: Vec::new(),
-            patchable: true,
         });
         let filter_epoch_before = FILTER_EPOCH.load(Ordering::Relaxed);
 
@@ -21374,9 +21510,9 @@ mod tests {
             base_font_cache_epoch: FONT_CACHE_EPOCH.load(Ordering::Relaxed),
             options_compile_fp: 0,
             glyph_order: Arc::new(vec![SmolStr::from("A")]),
+            name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[SmolStr::from("A")])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             overlay_dirty_glyphs: Vec::new(),
-            patchable: true,
         });
 
         // Re-seed existing glyph shard "gid-a" with no membership or component changes.
@@ -24055,9 +24191,12 @@ mod tests {
             base_font_cache_epoch: epoch,
             options_compile_fp: options_compile_fingerprint(&opts),
             glyph_order: Arc::new(vec![SmolStr::from(".notdef"), SmolStr::from("A")]),
+            name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[
+                SmolStr::from(".notdef"),
+                SmolStr::from("A"),
+            ])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             overlay_dirty_glyphs: vec![SmolStr::from("A")],
-            patchable: true,
         });
         clear_preview_overlay_internal();
         assert!(
@@ -24071,9 +24210,12 @@ mod tests {
             base_font_cache_epoch: epoch,
             options_compile_fp: options_compile_fingerprint(&opts),
             glyph_order: Arc::new(vec![SmolStr::from(".notdef"), SmolStr::from("A")]),
+            name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[
+                SmolStr::from(".notdef"),
+                SmolStr::from("A"),
+            ])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             overlay_dirty_glyphs: Vec::new(),
-            patchable: true,
         });
         clear_preview_overlay_internal();
         assert!(
@@ -24441,9 +24583,12 @@ mod tests {
             base_font_cache_epoch: 1,
             options_compile_fp: 0,
             glyph_order: Arc::new(vec![SmolStr::from(".notdef"), SmolStr::from("A")]),
+            name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[
+                SmolStr::from(".notdef"),
+                SmolStr::from("A"),
+            ])),
             ttf_bytes: Arc::new(vec![0u8; 2048]),
             overlay_dirty_glyphs: Vec::new(),
-            patchable: true,
         });
 
         let stats_json = get_cache_memory_stats().expect("get_cache_memory_stats");
@@ -24468,5 +24613,62 @@ mod tests {
             "LAST_COMPILED_TTF_CACHE must be counted in compiledTtf (got {compiled_ttf_bytes})"
         );
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn m33_extract_metric_dep_glyph_name_handles_hyphens_and_at_height() {
+        let known: HashSet<&str> = ["alef-ar", "beh-ar", "beh-ar.init", "a-cy", "H", "O"]
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            extract_metric_dep_glyph_name("=alef-ar", &known),
+            Some("alef-ar".to_string())
+        );
+        assert_eq!(
+            extract_metric_dep_glyph_name("=beh-ar+20", &known),
+            Some("beh-ar".to_string())
+        );
+        assert_eq!(
+            extract_metric_dep_glyph_name("=|alef-ar-10", &known),
+            Some("alef-ar".to_string())
+        );
+        assert_eq!(
+            extract_metric_dep_glyph_name("==beh-ar.init@200+15", &known),
+            Some("beh-ar.init".to_string())
+        );
+        assert_eq!(
+            extract_metric_dep_glyph_name("=H@200", &known),
+            Some("H".to_string())
+        );
+        assert_eq!(
+            extract_metric_dep_glyph_name("=|O@100+15", &known),
+            Some("O".to_string())
+        );
+        assert_eq!(extract_metric_dep_glyph_name("=+20", &known), None);
+        assert_eq!(extract_metric_dep_glyph_name("=-10", &known), None);
+        assert_eq!(extract_metric_dep_glyph_name("=100", &known), None);
+        assert_eq!(extract_metric_dep_glyph_name("100", &known), None);
+    }
+
+    #[test]
+    fn m33_collect_var_suffix_base_names_returns_none_without_var_entries() {
+        let plain = vec![
+            SmolStr::from(".notdef"),
+            SmolStr::from("A"),
+            SmolStr::from("a"),
+        ];
+        assert!(collect_var_suffix_base_names(&plain).is_none());
+
+        let with_var = vec![
+            SmolStr::from(".notdef"),
+            SmolStr::from("dollar"),
+            SmolStr::from("dollar.VAR.0"),
+            SmolStr::from("a.alt.VAR.1"),
+        ];
+        let bases = collect_var_suffix_base_names(&with_var).expect("should find VAR bases");
+        assert!(bases.contains("dollar"));
+        assert!(bases.contains("a.alt"));
+        assert!(!bases.contains("a"));
     }
 }

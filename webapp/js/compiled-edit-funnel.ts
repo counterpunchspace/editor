@@ -239,6 +239,7 @@ export async function processCommittedEdit(
                     getAutoCompileStatus()?.isCurrentRequestFailureLatched ===
                         true
                 ) {
+                    fm.forceFullEditingCacheRefresh = false;
                     retryCompletionWait.cancel();
                     return;
                 }

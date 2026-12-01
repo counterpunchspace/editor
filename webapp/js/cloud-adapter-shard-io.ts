@@ -1192,16 +1192,44 @@ export const cloudAdapterShardIoMethods = {
             throw new Error('pack unsupported');
         }
         if (!response.ok) {
-            const message = await formatPackHttpError(
-                response,
-                'shard pack hydrate failed'
-            );
+            const detail =
+                typeof response.text === 'function'
+                    ? (await response.text().catch(() => '')).trim()
+                    : '';
+            let body: Record<string, unknown> | null = null;
+            if (detail) {
+                try {
+                    const parsed: unknown = JSON.parse(detail);
+                    if (parsed && typeof parsed === 'object') {
+                        body = parsed as Record<string, unknown>;
+                    }
+                } catch {
+                    /* plain-text error body */
+                }
+            } else if (typeof response.json === 'function') {
+                const parsed: unknown = await response.json().catch(() => null);
+                if (parsed && typeof parsed === 'object') {
+                    body = parsed as Record<string, unknown>;
+                }
+            }
+            const clipped = detail.slice(0, 500);
+            const message = clipped
+                ? `shard pack hydrate failed: ${response.status} ${clipped}`
+                : `shard pack hydrate failed: ${response.status}`;
             logCloudPackFailure('pack hydrate failed', {
                 phase: 'http',
                 status: response.status,
                 message
             });
-            throw new Error(message);
+            const refusal = cloudRefusalFromBody('pack', body, undefined);
+            if (refusal) {
+                throw refusal;
+            }
+            throw new CloudRoomHttpError(message, {
+                status: response.status,
+                code: body?.code,
+                retryable: body?.retryable
+            });
         }
         if (!response.body) {
             throw new Error(

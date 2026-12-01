@@ -989,39 +989,25 @@ function deriveUndoScope(
     return 'glyph';
 }
 
-function deriveHistoryItemUndoScope(
-    entries: ChangeLogEntry[],
-    glyphNames: Set<string>,
-    drawingIds: Set<string>,
-    originatingGlyph: string | null,
-    originatingDrawingId: string | null
-): UndoScope {
-    if (entries.some((entry) => entry.undoScope === 'font')) {
+function deriveHistoryItemUndoScope(item: MutableHistoryStackItem): UndoScope {
+    if (item.hasFontUndoScope || item.glyphNameSet.size === 0) {
         return 'font';
     }
-    if (glyphNames.size === 0) {
-        return 'font';
-    }
-    if (glyphNames.size > 1) {
+    if (item.glyphNameSet.size > 1) {
         // Drawing edits that cascade into dependent glyphs stay on the
         // originating drawing's stack.
-        return originatingGlyph &&
-            originatingDrawingId &&
-            entries.every(
-                (entry) =>
-                    entry.undoScope === 'layer' &&
-                    (deriveGlyphNameFromPath(entry.path) !== originatingGlyph ||
-                        deriveDrawingIdFromPath(entry.path) ===
-                            originatingDrawingId)
-            ) &&
-            !historyItemHasFontStructuralPath(entries)
+        return item.originatingGlyphName &&
+            item.originatingLayerId &&
+            !item.hasNonLayerUndoScope &&
+            !item.hasOtherDrawingOnOriginatingGlyph &&
+            !item.hasFontStructuralPath
             ? 'layer'
             : 'font';
     }
-    if (entries.some((entry) => entry.undoScope === 'glyph')) {
+    if (item.hasGlyphUndoScope) {
         return 'glyph';
     }
-    if (drawingIds.size !== 1) {
+    if (item.drawingIdSet.size !== 1) {
         return 'glyph';
     }
     return 'layer';
@@ -1050,10 +1036,6 @@ function isCloudCatalogPath(path: string): boolean {
     return root === CORE_GLYPH_CATALOG_KEY || root === CORE_CODEPOINT_INDEX_KEY;
 }
 
-function historyItemHasFontStructuralPath(entries: ChangeLogEntry[]): boolean {
-    return entries.some((entry) => isFontStructuralChangePath(entry.path));
-}
-
 function stripMutableHistoryItem(
     item: MutableHistoryStackItem
 ): HistoryStackItem {
@@ -1078,6 +1060,11 @@ function stripMutableHistoryItem(
         scopeKeys: _scopeKeys,
         historyTargetKeySet: _historyTargetKeySet,
         workerReplayTargetMap: _workerReplayTargetMap,
+        hasFontUndoScope: _hasFontUndoScope,
+        hasGlyphUndoScope: _hasGlyphUndoScope,
+        hasNonLayerUndoScope: _hasNonLayerUndoScope,
+        hasFontStructuralPath: _hasFontStructuralPath,
+        hasOtherDrawingOnOriginatingGlyph: _hasOtherDrawingOnOriginatingGlyph,
         ...historyItem
     } = item;
     return historyItem;
@@ -1091,6 +1078,11 @@ type MutableHistoryStackItem = HistoryStackItem & {
     scopeKeys: Set<string>;
     historyTargetKeySet: Set<string>;
     workerReplayTargetMap: Map<string, WorkerReplayTarget>;
+    hasFontUndoScope: boolean;
+    hasGlyphUndoScope: boolean;
+    hasNonLayerUndoScope: boolean;
+    hasFontStructuralPath: boolean;
+    hasOtherDrawingOnOriginatingGlyph: boolean;
 };
 
 type HistoryState = {
@@ -1191,6 +1183,11 @@ function processHistoryEntry(
                 scopeKeys: new Set<string>(),
                 historyTargetKeySet: new Set<string>(),
                 workerReplayTargetMap: new Map<string, WorkerReplayTarget>(),
+                hasFontUndoScope: false,
+                hasGlyphUndoScope: false,
+                hasNonLayerUndoScope: false,
+                hasFontStructuralPath: false,
+                hasOtherDrawingOnOriginatingGlyph: false,
                 isActive: true,
                 lastAction: 'change',
                 historyTargetKeys: [],
@@ -1292,18 +1289,31 @@ function processHistoryEntry(
                 item.workerReplayTargetMap.set(targetKey, target);
             }
         }
-        item.undoScope = deriveHistoryItemUndoScope(
-            item.entries,
-            item.glyphNameSet,
-            item.drawingIdSet,
-            item.originatingGlyphName,
-            item.originatingLayerId
-        );
+        if (entry.undoScope === 'font') {
+            item.hasFontUndoScope = true;
+            item.hasNonLayerUndoScope = true;
+        } else if (entry.undoScope === 'glyph') {
+            item.hasGlyphUndoScope = true;
+            item.hasNonLayerUndoScope = true;
+        } else if (entry.undoScope !== 'layer') {
+            item.hasNonLayerUndoScope = true;
+        }
+        if (isFontStructuralChangePath(entry.path)) {
+            item.hasFontStructuralPath = true;
+        }
+        if (
+            item.originatingGlyphName &&
+            entryGlyphName === item.originatingGlyphName &&
+            entryDrawingId !== item.originatingLayerId
+        ) {
+            item.hasOtherDrawingOnOriginatingGlyph = true;
+        }
+        item.undoScope = deriveHistoryItemUndoScope(item);
         // Station add/remove (and similar) mix a font-root write with many
         // glyph drawing paths. Keep them on the Font undo surface — do not
         // attribute the transaction to the first touched drawing, or History
         // labels them “Drawing” and Font-context undo cannot reach them.
-        if (historyItemHasFontStructuralPath(item.entries)) {
+        if (item.hasFontStructuralPath) {
             item.originatingGlyphName = null;
             item.originatingLayerId = null;
         }
@@ -1320,17 +1330,14 @@ function processHistoryEntry(
         if (
             drawingScopeKey &&
             !item.scopeKeys.has(drawingScopeKey) &&
-            !historyItemHasFontStructuralPath(item.entries)
+            !item.hasFontStructuralPath
         ) {
             item.scopeKeys.add(drawingScopeKey);
             getStack(activeByScope, drawingScopeKey).push(item.id);
         }
 
         getStack(undoneByScope, glyphScopeKey).length = 0;
-        if (
-            drawingScopeKey &&
-            !historyItemHasFontStructuralPath(item.entries)
-        ) {
+        if (drawingScopeKey && !item.hasFontStructuralPath) {
             getStack(undoneByScope, drawingScopeKey).length = 0;
         }
         return;
@@ -1672,7 +1679,7 @@ function historyItemMatchesSurface(
             }
             // Station add/remove (and similar) rewrite glyph drawings but are
             // font-structural transactions — keep them on the Font surface.
-            if (historyItemHasFontStructuralPath(item.entries)) {
+            if (item.hasFontStructuralPath) {
                 return item.undoScope === 'font';
             }
             if (item.glyphNameSet.size > 0 || item.undoScope === 'glyph') {
