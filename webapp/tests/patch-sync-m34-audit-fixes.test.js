@@ -1,0 +1,393 @@
+const Y = require('yjs');
+const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const { setYPath, toYType } = require('../js/change-bridge-ydoc');
+const {
+    readFontDepsIndex
+} = require('../js/filesystem-plugins/cloud-font-deps');
+
+function makeTwoStationFontJson() {
+    return {
+        upm: 1000,
+        axes: [{ tag: 'wght', min: 100, default: 400, max: 900 }],
+        masters: [
+            {
+                id: 'M1',
+                name: { dflt: 'Regular' },
+                location: { wght: 400 },
+                metrics: { XHeight: 500 },
+                kerning: { 'a:b': -20 },
+                kerning_rtl: {}
+            },
+            {
+                id: 'M2',
+                name: { dflt: 'Bold' },
+                location: { wght: 900 },
+                metrics: { XHeight: 520 },
+                kerning: { 'a:b': -40 },
+                kerning_rtl: {}
+            }
+        ],
+        glyphOrder: ['a', 'b', 'ab'],
+        glyphs: [
+            {
+                id: 'glyph-a',
+                name: 'a',
+                codepoints: [97],
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 500,
+                        shapes: []
+                    },
+                    {
+                        id: 'M2',
+                        master: { type: 'DefaultForMaster', master: 'M2' },
+                        width: 550,
+                        shapes: []
+                    }
+                ]
+            },
+            {
+                id: 'glyph-b',
+                name: 'b',
+                codepoints: [98],
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 600,
+                        shapes: []
+                    },
+                    {
+                        id: 'M2',
+                        master: { type: 'DefaultForMaster', master: 'M2' },
+                        width: 640,
+                        shapes: []
+                    }
+                ]
+            },
+            {
+                id: 'glyph-ab',
+                name: 'ab',
+                codepoints: [],
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 1100,
+                        shapes: [
+                            {
+                                id: 'comp-1',
+                                reference: 'a',
+                                transform: {
+                                    translation: [0, 0],
+                                    scale: [1, 1],
+                                    rotation: 0,
+                                    skew: [0, 0],
+                                    order: 'RestOfTheWorld'
+                                }
+                            },
+                            {
+                                id: 'comp-2',
+                                reference: 'b',
+                                transform: {
+                                    translation: [500, 0],
+                                    scale: [1, 1],
+                                    rotation: 0,
+                                    skew: [0, 0],
+                                    order: 'RestOfTheWorld'
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        id: 'M2',
+                        master: { type: 'DefaultForMaster', master: 'M2' },
+                        width: 1190,
+                        shapes: []
+                    }
+                ]
+            }
+        ],
+        features: {
+            features: [['liga', { code: 'sub a b by ab;' }]],
+            prefixes: {},
+            classes: {}
+        }
+    };
+}
+
+describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes', () => {
+    test('#1508.1 setYPath skips no-op equal primitive writes on featureField', () => {
+        const doc = new Y.Doc();
+        const root = doc.getMap('font');
+        doc.transact(() => {
+            root.set(
+                'features',
+                toYType({
+                    features: [['liga', 'sub a b by ab;']],
+                    prefixes: {},
+                    classes: {}
+                })
+            );
+        });
+
+        const updates = [];
+        doc.on('update', (u) => updates.push(u));
+
+        doc.transact(() => {
+            setYPath(root, ['features', 'features', 0, 1], 'sub a b by ab;');
+            setYPath(root, ['features', 'features', 0, 'tag'], 'liga');
+        });
+        expect(updates).toHaveLength(0);
+
+        doc.transact(() => {
+            setYPath(root, ['features', 'features', 0, 1], 'sub b a by ab;');
+        });
+        expect(updates).toHaveLength(1);
+        doc.destroy();
+    });
+
+    test('#1508.2 _assertHistoryReplayValue allows 6-segment master.master removal while rejecting 5-segment master removal', () => {
+        const engine = new PatchSyncEngine();
+        const fontJson = makeTwoStationFontJson();
+        fontJson.glyphs[0].layers.push({
+            id: 'free-1',
+            master: { type: 'FreeFloating' },
+            location: { wght: 600 },
+            width: 520,
+            shapes: []
+        });
+        engine.initFromJson(fontJson);
+
+        // Converting a FreeFloating drawing's `master.master` from undefined -> 'M1'
+        // and undoing back to undefined is a valid 6-segment sub-path.
+        engine.recordChange(
+            ['glyphs', 'a', 'layers', 'free-1', 'master'],
+            'master',
+            undefined,
+            'M1'
+        );
+        expect(() => engine.undo('a', 'free-1')).not.toThrow();
+
+        // A 5-segment write attempting to clear `layers.<id>.master` itself must still throw.
+        expect(() =>
+            engine._assertHistoryReplayValue(
+                {
+                    id: 'bad-5seg',
+                    path: 'glyphs.a:layers.M1.master',
+                    op: 'set',
+                    oldValue: undefined,
+                    newValue: { type: 'DefaultForMaster', master: 'M1' }
+                },
+                'undo'
+            )
+        ).toThrow(/would lose master in undo/);
+
+        engine.destroy();
+    });
+
+    test('#1508.3 _isRemoteUpdateNoopOnAnyDoc checks dormant glyph without waking its Y.Doc', () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeTwoStationFontJson());
+
+        const glyphId = engine._glyphIdByName.get('a');
+        const docId = `glyph:${glyphId}`;
+        const existingState = engine.encodeDocumentState(docId);
+
+        // Park the glyph as dormant.
+        engine._dormantGlyphStates.set(glyphId, existingState);
+        const oldDoc = engine._glyphDocs.get(glyphId);
+        engine._glyphDocs.delete(glyphId);
+        oldDoc?.destroy();
+
+        expect(engine._glyphDocs.has(glyphId)).toBe(false);
+        expect(engine._dormantGlyphStates.has(glyphId)).toBe(true);
+
+        const isNoop = engine._isRemoteUpdateNoopOnAnyDoc(existingState, docId);
+        expect(isNoop).toBe(true);
+        // Must remain dormant (not woken by `_docForId`).
+        expect(engine._glyphDocs.has(glyphId)).toBe(false);
+        expect(engine._dormantGlyphStates.has(glyphId)).toBe(true);
+
+        engine.destroy();
+    });
+
+    test('#1508.4 _prepareHistoryReplay skips full-font glyph name map snapshot/restore when no undo renames exist', () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeTwoStationFontJson());
+
+        engine.recordChange(['glyphs', 'a', 'layers', 'M1'], 'width', 500, 540);
+        const snapSpy = jest.spyOn(engine, '_snapshotGlyphNameMaps');
+        const restoreSpy = jest.spyOn(engine, '_restoreGlyphNameMaps');
+
+        const undoResult = engine.undo('a', 'M1');
+        expect(undoResult).not.toBeNull();
+        // `_replayHistoryActionInScope` snapshots once for rollback; `_prepareHistoryReplay`
+        // must not add a second snapshot or restore when there are no glyph renames.
+        expect(snapSpy).toHaveBeenCalledTimes(1);
+        expect(restoreSpy).toHaveBeenCalledTimes(0);
+
+        snapSpy.mockClear();
+        restoreSpy.mockClear();
+        const redoResult = engine.redo('a', 'M1');
+        expect(redoResult).not.toBeNull();
+        expect(snapSpy).toHaveBeenCalledTimes(1);
+        expect(restoreSpy).toHaveBeenCalledTimes(0);
+
+        engine.destroy();
+    });
+
+    test('#1508.5 renameGlyphs uses O(1) hasGlyphInYDoc instead of decoding full glyph snapshot', () => {
+        const engine = new PatchSyncEngine();
+        const fontJson = makeTwoStationFontJson();
+        engine.initFromJson(fontJson);
+
+        const decodeSpy = jest.spyOn(
+            engine,
+            '_readNormalizedGlyphSnapshotFromYDoc'
+        );
+        const hasSpy = jest.spyOn(engine, 'hasGlyphInYDoc');
+
+        engine.renameGlyphs(
+            [
+                {
+                    oldName: 'a',
+                    newName: 'a.alt',
+                    glyph: fontJson.glyphs[0]
+                }
+            ],
+            'Rename a'
+        );
+
+        expect(hasSpy).toHaveBeenCalledWith('a');
+        // Preflight must not call bare `_readNormalizedGlyphSnapshotFromYDoc('a')`.
+        expect(decodeSpy).not.toHaveBeenCalledWith('a');
+        expect(engine._glyphIdByName.get('a.alt')).toBe('glyph-a');
+
+        engine.destroy();
+    });
+
+    test('#1508.6 _applyGlyphNameRemapsFromEntries resolves via _glyphIdByName without scanning _glyphNameById on hit', () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeTwoStationFontJson());
+
+        const entriesSpy = jest.spyOn(engine._glyphNameById, 'entries');
+        const iterSpy = jest.spyOn(engine._glyphNameById, Symbol.iterator);
+
+        engine._applyGlyphNameRemapsFromEntries(
+            [{ glyphRenames: [{ oldName: 'a', newName: 'a.new' }] }],
+            'redo'
+        );
+
+        expect(engine._glyphIdByName.get('a.new')).toBe('glyph-a');
+        expect(engine._glyphNameById.get('glyph-a')).toBe('a.new');
+        expect(entriesSpy).not.toHaveBeenCalled();
+        expect(iterSpy).not.toHaveBeenCalled();
+
+        // Fallback when `_glyphIdByName` lost the entry still resolves via `_glyphNameById`.
+        engine._glyphIdByName.delete('a.new');
+        engine._applyGlyphNameRemapsFromEntries(
+            [{ glyphRenames: [{ oldName: 'a.new', newName: 'a.final' }] }],
+            'redo'
+        );
+        expect(engine._glyphIdByName.get('a.final')).toBe('glyph-a');
+        expect(engine._glyphNameById.get('glyph-a')).toBe('a.final');
+
+        engine.destroy();
+    });
+
+    test('#1515.1 syncFontDepsFromFontJson prunes deleted glyph IDs from edges and sourceRevision', () => {
+        const engine = new PatchSyncEngine();
+        const fontJson = makeTwoStationFontJson();
+        engine.initFromJson(fontJson);
+
+        // Seed font-deps for `ab`: `glyph-ab` has component edges to `glyph-a` and `glyph-b`.
+        engine.syncFontDepsFromFontJson(fontJson, ['ab']);
+        const depsMap = engine.depsDoc.getMap('deps');
+        const beforeIndex = readFontDepsIndex(depsMap);
+        expect(beforeIndex.edges['glyph-ab']).toEqual({
+            'glyph-a': 'component',
+            'glyph-b': 'component'
+        });
+        expect(depsMap.get('sourceRevision').has('glyph-ab')).toBe(true);
+
+        // Simulate deleting `ab` from fontJson and pruning via `deletedGlyphIds`.
+        fontJson.glyphs = fontJson.glyphs.filter((g) => g.id !== 'glyph-ab');
+        fontJson.glyphOrder = fontJson.glyphOrder.filter((n) => n !== 'ab');
+        engine.syncFontDepsFromFontJson(fontJson, [], ['glyph-ab']);
+
+        const afterIndex = readFontDepsIndex(depsMap);
+        expect(afterIndex.edges['glyph-ab']).toBeUndefined();
+        expect(depsMap.get('sourceRevision').has('glyph-ab')).toBe(false);
+
+        engine.destroy();
+    });
+
+    test('#1515.6 masters.<idx>.* history replay resolves station by recorded id after station reorder (kerning, metrics, location)', () => {
+        const engine = new PatchSyncEngine();
+        const fontJson = makeTwoStationFontJson();
+        engine.initFromJson(fontJson);
+
+        // Edit M1 (currently index 0): kerning, metrics, and location.
+        engine.beginTransaction('Edit M1 kerning', null, {
+            compileChangeSource: 'kerning',
+            compileEditType: 'kerning-value'
+        });
+        engine.recordChange(['masters', 0, 'kerning'], 'a:b', -20, -35);
+        engine.endTransaction();
+
+        engine.beginTransaction('Edit M1 metrics and location', null, {
+            compileChangeSource: 'font-info',
+            compileEditType: null
+        });
+        engine.recordChange(['masters', 0, 'metrics'], 'XHeight', 500, 515);
+        engine.recordChange(['masters', 0, 'location'], 'wght', 400, 420);
+        engine.endTransaction();
+
+        // Reorder stations directly in Y.Doc so M2 is at index 0 and M1 is at index 1.
+        engine.yDoc.transact(() => {
+            const masters = engine.fontMap.get('masters');
+            const m1 = masters.get(0);
+            const m2 = masters.get(1);
+            const m1Plain = m1.toJSON();
+            const m2Plain = m2.toJSON();
+            masters.delete(0, 2);
+            masters.insert(0, [toYType(m2Plain), toYType(m1Plain)]);
+        });
+        expect(engine._stationIds()).toEqual(['M2', 'M1']);
+
+        // Undo metrics+location edit: must revert M1 (now index 1), leaving M2 (index 0) intact!
+        const undoMetrics = engine.undo();
+        expect(undoMetrics).not.toBeNull();
+        const mastersAfterMetrics = engine.fontMap.get('masters').toJSON();
+        expect(mastersAfterMetrics[0].id).toBe('M2');
+        expect(mastersAfterMetrics[0].metrics.XHeight).toBe(520);
+        expect(mastersAfterMetrics[0].location.wght).toBe(900);
+        expect(mastersAfterMetrics[1].id).toBe('M1');
+        expect(mastersAfterMetrics[1].metrics.XHeight).toBe(500);
+        expect(mastersAfterMetrics[1].location.wght).toBe(400);
+
+        // Undo kerning edit: must revert M1 (now index 1), leaving M2 (index 0) intact!
+        const undoKerning = engine.undo();
+        expect(undoKerning).not.toBeNull();
+        const mastersAfterKern = engine.fontMap.get('masters').toJSON();
+        expect(mastersAfterKern[0].id).toBe('M2');
+        expect(mastersAfterKern[0].kerning['a:b']).toBe(-40);
+        expect(mastersAfterKern[1].id).toBe('M1');
+        expect(mastersAfterKern[1].kerning['a:b']).toBe(-20);
+
+        // If M1 is deleted, replaying its entry must fail cleanly without mutating M2.
+        engine.yDoc.transact(() => {
+            engine.fontMap.get('masters').delete(1, 1);
+        });
+        expect(engine._stationIds()).toEqual(['M2']);
+        expect(() => engine.redo()).toThrow(/station “M1” no longer exists/);
+        expect(engine.fontMap.get('masters').toJSON()[0].kerning['a:b']).toBe(
+            -40
+        );
+
+        engine.destroy();
+    });
+});

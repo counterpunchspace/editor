@@ -3681,6 +3681,9 @@ export function setYPath(
             replaceYMapContents(existing, value as Record<string, unknown>);
             return;
         }
+        if (!isYMap(existing) && !isYArray(existing) && existing === value) {
+            return;
+        }
         current.set(featureField, toYType(value));
         return;
     }

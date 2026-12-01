@@ -1744,23 +1744,17 @@ export class FontCompilation {
                 );
             }
         }
-        if (
+        const shouldAttachFeatureOverlay =
             (messageType === 'compile' ||
                 messageType === 'compileCached' ||
                 messageType === 'compileEditingCached' ||
                 messageType === 'compileDebugCached' ||
                 messageType === 'compileBinaryFont') &&
-            typeof data.featureOverlay !== 'string'
-        ) {
-            data.featureOverlay = this.compileFeatureOverlay;
-        }
-        if (
+            typeof data.featureOverlay !== 'string';
+        const shouldAttachFusedFeatureOverlay =
             messageType === 'previewOverlayAndCompile' &&
-            data.compileRequest &&
-            typeof data.compileRequest.featureOverlay !== 'string'
-        ) {
-            data.compileRequest.featureOverlay = this.compileFeatureOverlay;
-        }
+            Boolean(data.compileRequest) &&
+            typeof data.compileRequest.featureOverlay !== 'string';
         const requestId = this.compilationId++;
         const traceContext: TimelineTraceContext = {
             process: 'main',
@@ -1970,8 +1964,19 @@ export class FontCompilation {
                 parentSpanId: spanId
             });
             try {
-                const message = {
+                const message: Record<string, unknown> = {
                     ...data,
+                    ...(shouldAttachFeatureOverlay
+                        ? { featureOverlay: this.compileFeatureOverlay }
+                        : undefined),
+                    ...(shouldAttachFusedFeatureOverlay
+                        ? {
+                              compileRequest: {
+                                  ...data.compileRequest,
+                                  featureOverlay: this.compileFeatureOverlay
+                              }
+                          }
+                        : undefined),
                     id,
                     traceContext: {
                         ...traceContext,

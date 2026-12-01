@@ -1151,7 +1151,10 @@ export async function catchUpCloudDocument(options: {
         );
     };
 
-    const applyCatchUpBytes = (bytes: Uint8Array): boolean => {
+    const applyCatchUpBytes = (
+        bytes: Uint8Array,
+        certifiedThrough = false
+    ): boolean => {
         if (!bytes.byteLength) {
             return false;
         }
@@ -1162,7 +1165,7 @@ export async function catchUpCloudDocument(options: {
                 bytes,
                 undefined,
                 undefined,
-                resolvedCatchUpRevision(options)
+                certifiedThrough ? undefined : resolvedCatchUpRevision(options)
             );
         } else {
             options.bridge.applyDocumentCheckpoint?.(options.documentId, bytes);
@@ -1171,7 +1174,9 @@ export async function catchUpCloudDocument(options: {
         // Main keeps what it received even when the revision is not there yet
         // or its own document had it already; its linked windows may not.
         relayGlyphStateToLinkedWindows(options.bridge, options.documentId);
-        if (applied && !revisionSatisfied()) {
+        // Through a certified room log id, the folded state already holds the
+        // expected write even when a concurrent writer's stamp won LWW.
+        if (applied && !certifiedThrough && !revisionSatisfied()) {
             applied = false;
         }
         return applied;
@@ -1222,7 +1227,7 @@ export async function catchUpCloudDocument(options: {
         if (options.signal?.aborted) {
             throw options.signal.reason ?? new Error('aborted');
         }
-        const ok = applyCatchUpBytes(bytes);
+        const ok = applyCatchUpBytes(bytes, through !== null);
         if (bytes.byteLength && through !== null) {
             // The state is the checkpoint folded with the live tail through
             // this log id; later catch-ups start after it.

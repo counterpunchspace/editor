@@ -520,6 +520,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _signedOut = false;
     private _serverBusyCount = 0;
     private _documentId: string;
+    private _connectAbortController: AbortController | null = null;
     private _lastSyncCollaborationMessages:
         CollaborationMessageEnvelope[] | undefined;
 
@@ -894,7 +895,7 @@ export class CloudAdapter implements FileSystemAdapter {
             checkpointLogId?: number | null;
         }
     ): Promise<void> {
-        const generation = ++this._connectGeneration;
+        const generation = this._bumpConnectGeneration('superseded-connect');
         return this._connectWithCredentials(
             bridge,
             token,
@@ -902,6 +903,15 @@ export class CloudAdapter implements FileSystemAdapter {
             options,
             generation
         );
+    }
+
+    private _bumpConnectGeneration(abortReason?: string): number {
+        this._connectGeneration += 1;
+        this._connectAbortController?.abort(abortReason);
+        this._connectAbortController = this._destroyed
+            ? null
+            : new AbortController();
+        return this._connectGeneration;
     }
 
     private async _connectWithCredentials(
@@ -1002,7 +1012,7 @@ export class CloudAdapter implements FileSystemAdapter {
 
     disconnect(): void {
         this._destroyed = true;
-        this._connectGeneration += 1;
+        this._bumpConnectGeneration('disconnect');
         this._glyphRevisionRequestInFlight = false;
         this._staleAccessPending = false;
         this._stopLiveness();
@@ -1251,7 +1261,7 @@ export class CloudAdapter implements FileSystemAdapter {
         }
 
         const detail = 'Browser is offline';
-        this._connectGeneration += 1;
+        this._bumpConnectGeneration('browser-offline');
         teardownSocketForReconnect(this._asLivenessHost(), {
             reason: 'browser-offline',
             clearReconnectTimer: true
@@ -1928,7 +1938,7 @@ export class CloudAdapter implements FileSystemAdapter {
         ) {
             return;
         }
-        const generation = ++this._connectGeneration;
+        const generation = this._bumpConnectGeneration('superseded-connect');
         try {
             const { token, roomUrl } = await this._fetchRoomToken();
             if (this._destroyed || generation !== this._connectGeneration) {
@@ -1994,6 +2004,20 @@ export class CloudAdapter implements FileSystemAdapter {
         }
     }
 
+    private _trySendJson(
+        ws: WebSocket,
+        payload: Record<string, unknown>,
+        label: string
+    ): boolean {
+        try {
+            ws.send(JSON.stringify(payload));
+            return true;
+        } catch (error) {
+            console.warn(`CloudAdapter: failed to send ${label}:`, error);
+            return false;
+        }
+    }
+
     /**
      * Send the initial sync-request with state vector and optional
      * checkpointLogId from R2 bootstrap.
@@ -2026,8 +2050,9 @@ export class CloudAdapter implements FileSystemAdapter {
         if (checkpointSha256) {
             syncRequest.checkpointSha256 = checkpointSha256;
         }
-        ws.send(JSON.stringify(syncRequest));
-        this._noteTransferActivity('sending');
+        if (this._trySendJson(ws, syncRequest, 'initial sync-request')) {
+            this._noteTransferActivity('sending');
+        }
     }
 
     private _sendFollowupSyncRequest(): void {
@@ -2040,8 +2065,11 @@ export class CloudAdapter implements FileSystemAdapter {
             checkpointLogId: this._checkpointLogId ?? 0,
             appliedLogId: this._appliedLogId ?? this._checkpointLogId ?? 0
         };
-        this._ws.send(JSON.stringify(syncRequest));
-        this._noteTransferActivity('sending');
+        if (
+            this._trySendJson(this._ws, syncRequest, 'follow-up sync-request')
+        ) {
+            this._noteTransferActivity('sending');
+        }
     }
 
     private _syncPageHasMore(msg: Record<string, unknown>): boolean {
@@ -2125,14 +2153,24 @@ export class CloudAdapter implements FileSystemAdapter {
         const isStale = (): boolean =>
             this._destroyed || generation !== this._connectGeneration;
         const httpUrl = this._shardHttpUrl(roomUrl);
+        const signal = this._connectAbortController?.signal;
         this._noteTransferActivity('receiving');
-        const fetched = await fetchCloudShardStateBytes({
-            url: httpUrl,
-            token,
-            documentId: this._documentId,
-            errorPrefix: 'R2 bootstrap failed',
-            cache: 'no-store'
-        });
+        let fetched: Awaited<ReturnType<typeof fetchCloudShardStateBytes>>;
+        try {
+            fetched = await fetchCloudShardStateBytes({
+                url: httpUrl,
+                token,
+                documentId: this._documentId,
+                errorPrefix: 'R2 bootstrap failed',
+                cache: 'no-store',
+                ...(signal ? { signal } : {})
+            });
+        } catch (error) {
+            if (isStale()) {
+                return;
+            }
+            throw error;
+        }
         if (isStale()) {
             return;
         }
@@ -2363,13 +2401,19 @@ export class CloudAdapter implements FileSystemAdapter {
             ws.onopen = () => {
                 if (this._ws !== ws) return;
                 this._setStatus('authenticating');
-                ws.send(
-                    JSON.stringify({
-                        type: 'auth',
-                        token,
-                        ydocSchemaVersion: YDOC_SCHEMA_VERSION
-                    })
-                );
+                if (
+                    !this._trySendJson(
+                        ws,
+                        {
+                            type: 'auth',
+                            token,
+                            ydocSchemaVersion: YDOC_SCHEMA_VERSION
+                        },
+                        'auth'
+                    )
+                ) {
+                    return;
+                }
                 this._armAuthenticationTimeout(ws);
             };
 
@@ -4919,7 +4963,7 @@ export class CloudAdapter implements FileSystemAdapter {
         ) {
             return;
         }
-        const generation = ++this._connectGeneration;
+        const generation = this._bumpConnectGeneration('superseded-connect');
         this._requeueUnackedOutboxPackets();
         let token = this._directConnection?.token;
         let roomUrl = this._directConnection?.roomUrl;

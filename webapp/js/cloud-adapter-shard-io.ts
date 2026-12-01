@@ -34,6 +34,7 @@ import {
 } from './cloud-adapter-bootstrap';
 import {
     cloudRefusalFromBody,
+    CloudRefusalError,
     CloudRoomHttpError,
     emitShardIoProgress,
     getCloudRequestHeaders,
@@ -43,7 +44,6 @@ import {
     shardIoTotals,
     sha256Digest,
     isPackUnsupportedStatus,
-    formatPackHttpError,
     abortSignalWithTimeout,
     HYDRATE_PACK_FETCH_TIMEOUT_MS,
     shouldRetryHydrateTransport,
@@ -65,6 +65,51 @@ function logCloudPackFailure(
     detail: Record<string, unknown>
 ): void {
     globalThis.console.log(`[CloudAdapter] ${channel}`, detail);
+}
+
+async function throwPackHttpError(
+    response: Response,
+    channel: 'pack seed failed' | 'pack hydrate failed',
+    prefix: string
+): Promise<never> {
+    const detail =
+        typeof response.text === 'function'
+            ? (await response.text().catch(() => '')).trim()
+            : '';
+    let body: Record<string, unknown> | null = null;
+    if (detail) {
+        try {
+            const parsed: unknown = JSON.parse(detail);
+            if (parsed && typeof parsed === 'object') {
+                body = parsed as Record<string, unknown>;
+            }
+        } catch {
+            /* plain-text error body */
+        }
+    } else if (typeof response.json === 'function') {
+        const parsed: unknown = await response.json().catch(() => null);
+        if (parsed && typeof parsed === 'object') {
+            body = parsed as Record<string, unknown>;
+        }
+    }
+    const clipped = detail.slice(0, 500);
+    const message = clipped
+        ? `${prefix}: ${response.status} ${clipped}`
+        : `${prefix}: ${response.status}`;
+    logCloudPackFailure(channel, {
+        phase: 'http',
+        status: response.status,
+        message
+    });
+    const refusal = cloudRefusalFromBody('pack', body, undefined);
+    if (refusal) {
+        throw refusal;
+    }
+    throw new CloudRoomHttpError(message, {
+        status: response.status,
+        code: body?.code,
+        retryable: body?.retryable
+    });
 }
 
 function parseSeedAttestation(
@@ -360,9 +405,12 @@ export const cloudAdapterShardIoMethods = {
                                     ? error.message
                                     : String(error);
                             const retryable =
-                                /503|1102|10001|exceededMemory|internal error/i.test(
-                                    message
-                                );
+                                !(error instanceof CloudRefusalError) &&
+                                ((error instanceof CloudRoomHttpError &&
+                                    isTransientRoomHttpAnswer(error)) ||
+                                    /503|1102|10001|exceededMemory|internal error/i.test(
+                                        message
+                                    ));
                             if (
                                 retryable &&
                                 !retried.has(batch) &&
@@ -656,13 +704,11 @@ export const cloudAdapterShardIoMethods = {
                     throw new Error('pack unsupported');
                 }
                 if (!response.ok) {
-                    const message = await formatPackHttpError(response);
-                    logCloudPackFailure('pack seed failed', {
-                        phase: 'http',
-                        status: response.status,
-                        message
-                    });
-                    throw new Error(message);
+                    await throwPackHttpError(
+                        response,
+                        'pack seed failed',
+                        'shard pack seed failed'
+                    );
                 }
                 console.log('seed pack response', {
                     shards: state.remaining.length,
@@ -784,9 +830,12 @@ export const cloudAdapterShardIoMethods = {
                     error instanceof Error ? error.message : String(error);
                 const retryable =
                     !options?.signal?.aborted &&
-                    /503|10001|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|timed out|timeout|incomplete|internal error|network error/i.test(
-                        message
-                    );
+                    !(error instanceof CloudRefusalError) &&
+                    (error instanceof CloudRoomHttpError
+                        ? isTransientRoomHttpAnswer(error)
+                        : /503|10001|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|timed out|timeout|incomplete|internal error|network error/i.test(
+                              message
+                          ));
                 logCloudPackFailure('pack seed failed', {
                     phase: 'transport',
                     attempt,
@@ -1192,44 +1241,11 @@ export const cloudAdapterShardIoMethods = {
             throw new Error('pack unsupported');
         }
         if (!response.ok) {
-            const detail =
-                typeof response.text === 'function'
-                    ? (await response.text().catch(() => '')).trim()
-                    : '';
-            let body: Record<string, unknown> | null = null;
-            if (detail) {
-                try {
-                    const parsed: unknown = JSON.parse(detail);
-                    if (parsed && typeof parsed === 'object') {
-                        body = parsed as Record<string, unknown>;
-                    }
-                } catch {
-                    /* plain-text error body */
-                }
-            } else if (typeof response.json === 'function') {
-                const parsed: unknown = await response.json().catch(() => null);
-                if (parsed && typeof parsed === 'object') {
-                    body = parsed as Record<string, unknown>;
-                }
-            }
-            const clipped = detail.slice(0, 500);
-            const message = clipped
-                ? `shard pack hydrate failed: ${response.status} ${clipped}`
-                : `shard pack hydrate failed: ${response.status}`;
-            logCloudPackFailure('pack hydrate failed', {
-                phase: 'http',
-                status: response.status,
-                message
-            });
-            const refusal = cloudRefusalFromBody('pack', body, undefined);
-            if (refusal) {
-                throw refusal;
-            }
-            throw new CloudRoomHttpError(message, {
-                status: response.status,
-                code: body?.code,
-                retryable: body?.retryable
-            });
+            await throwPackHttpError(
+                response,
+                'pack hydrate failed',
+                'shard pack hydrate failed'
+            );
         }
         if (!response.body) {
             throw new Error(

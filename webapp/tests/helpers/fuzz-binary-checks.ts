@@ -1794,8 +1794,158 @@ export async function collectBinaryFacts(
                 fonts.push(instance);
                 return instance;
             };
+            // Slice SFNT tables directly from `bytes` (fail-safe to null on
+            // any unexpected header) so `table(tag)`, `hasGsubFeatureVariations`,
+            // and the per-page SFNT-table-bytes LRU caches all share one parse.
+            const sfntTableSlices = ((): Map<string, Uint8Array> | null => {
+                if (bytes.byteLength < 12) return null;
+                const view = new DataView(
+                    bytes.buffer,
+                    bytes.byteOffset,
+                    bytes.byteLength
+                );
+                const sfntVersion = view.getUint32(0, false);
+                if (
+                    sfntVersion !== 0x00010000 &&
+                    sfntVersion !== 0x4f54544f &&
+                    sfntVersion !== 0x74727565
+                ) {
+                    return null;
+                }
+                const numTables = view.getUint16(4, false);
+                if (12 + numTables * 16 > bytes.byteLength) return null;
+                const map = new Map<string, Uint8Array>();
+                for (let i = 0; i < numTables; i += 1) {
+                    const rec = 12 + i * 16;
+                    const tag = String.fromCharCode(
+                        bytes[rec],
+                        bytes[rec + 1],
+                        bytes[rec + 2],
+                        bytes[rec + 3]
+                    );
+                    const offset = view.getUint32(rec + 8, false);
+                    const length = view.getUint32(rec + 12, false);
+                    if (offset + length > bytes.byteLength) return null;
+                    map.set(tag, bytes.subarray(offset, offset + length));
+                }
+                return map;
+            })();
+            const hashSfntInputs = async (
+                tags: string[],
+                metaJson: string
+            ): Promise<string | null> => {
+                if (!sfntTableSlices) {
+                    return null;
+                }
+                const encoder = new TextEncoder();
+                const metaBytes = encoder.encode(metaJson);
+                const slices: Array<{
+                    tagBytes: Uint8Array;
+                    data: Uint8Array | null;
+                }> = [];
+                let totalLen = 4 + metaBytes.byteLength;
+                for (const tag of tags) {
+                    const tagBytes = encoder.encode(tag);
+                    const data = sfntTableSlices.get(tag) ?? null;
+                    slices.push({ tagBytes, data });
+                    totalLen +=
+                        4 +
+                        tagBytes.byteLength +
+                        1 +
+                        (data ? 4 + data.byteLength : 0);
+                }
+                const combined = new Uint8Array(totalLen);
+                const view = new DataView(combined.buffer);
+                let pos = 0;
+                view.setUint32(pos, metaBytes.byteLength, true);
+                pos += 4;
+                combined.set(metaBytes, pos);
+                pos += metaBytes.byteLength;
+                for (const { tagBytes, data } of slices) {
+                    view.setUint32(pos, tagBytes.byteLength, true);
+                    pos += 4;
+                    combined.set(tagBytes, pos);
+                    pos += tagBytes.byteLength;
+                    if (data) {
+                        combined[pos] = 1;
+                        pos += 1;
+                        view.setUint32(pos, data.byteLength, true);
+                        pos += 4;
+                        combined.set(data, pos);
+                        pos += data.byteLength;
+                    } else {
+                        combined[pos] = 0;
+                        pos += 1;
+                    }
+                }
+                return hashBytes(combined);
+            };
+            const TABLE_CACHE_LRU_MAX = 4;
+            const tableCache: {
+                outlines: Map<
+                    string,
+                    Record<
+                        string,
+                        | Array<[string, number]>
+                        | Record<number, [string, number]>
+                    >
+                >;
+                cmap: Map<string, Record<string, number>>;
+                substitutions: Map<string, Record<string, number>>;
+                variationSamples: Map<
+                    string,
+                    Record<string, Array<[string, number]>>
+                >;
+                marks: Map<
+                    string,
+                    Record<string, [number, number, number, number]>
+                >;
+                kerning: Map<string, Record<string, [number, number]>>;
+            } =
+                w.__fuzzBinaryTableCache &&
+                w.__fuzzBinaryTableCache.outlines instanceof Map &&
+                w.__fuzzBinaryTableCache.cmap instanceof Map &&
+                w.__fuzzBinaryTableCache.substitutions instanceof Map &&
+                w.__fuzzBinaryTableCache.variationSamples instanceof Map &&
+                w.__fuzzBinaryTableCache.marks instanceof Map &&
+                w.__fuzzBinaryTableCache.kerning instanceof Map
+                    ? w.__fuzzBinaryTableCache
+                    : (w.__fuzzBinaryTableCache = {
+                          outlines: new Map(),
+                          cmap: new Map(),
+                          substitutions: new Map(),
+                          variationSamples: new Map(),
+                          marks: new Map(),
+                          kerning: new Map()
+                      });
+            const lookupTableCache = <T>(
+                map: Map<string, T>,
+                cacheHash: string | null
+            ): T | undefined => {
+                if (!cacheHash) return undefined;
+                const hit = map.get(cacheHash);
+                if (hit === undefined) return undefined;
+                map.delete(cacheHash);
+                map.set(cacheHash, hit);
+                return hit;
+            };
+            const storeTableCache = <T>(
+                map: Map<string, T>,
+                cacheHash: string | null,
+                value: T
+            ): void => {
+                if (!cacheHash) return;
+                map.delete(cacheHash);
+                map.set(cacheHash, value);
+                while (map.size > TABLE_CACHE_LRU_MAX) {
+                    const oldest = map.keys().next().value;
+                    if (oldest === undefined) break;
+                    map.delete(oldest);
+                }
+            };
             const table = (tag: string): string | null => {
-                const data: Uint8Array | undefined = face.reference_table(tag);
+                const data: Uint8Array | undefined =
+                    sfntTableSlices?.get(tag) ?? face.reference_table(tag);
                 if (!data?.length) {
                     return null;
                 }
@@ -1815,7 +1965,9 @@ export async function collectBinaryFacts(
             };
             try {
                 const reference = fontAt(full({}));
-                const maxp = face.reference_table('maxp');
+                const maxp =
+                    sfntTableSlices?.get('maxp') ??
+                    face.reference_table('maxp');
                 const numGlyphs =
                     maxp?.length >= 6 ? (maxp[4] << 8) | maxp[5] : 0;
                 const glyphNames: string[] = [];
@@ -1880,24 +2032,49 @@ export async function collectBinaryFacts(
                         }
                     }
                 }
-                const outlines: Record<
+                const outlinesCacheKey = await hashSfntInputs(
+                    [
+                        'glyf',
+                        'loca',
+                        'gvar',
+                        'CFF ',
+                        'CFF2',
+                        'hmtx',
+                        'HVAR',
+                        'fvar',
+                        'avar',
+                        'head',
+                        'maxp',
+                        'post'
+                    ],
+                    JSON.stringify({
+                        numGlyphs,
+                        stations: [...stationLocations.entries()],
+                        free: [...freeOnlyLocations.entries()].map(
+                            ([locKey, entry]) => [
+                                locKey,
+                                entry.location,
+                                entry.gids
+                                    ? [...entry.gids].sort((a, b) => a - b)
+                                    : null
+                            ]
+                        )
+                    })
+                );
+                let outlines: Record<
                     string,
                     Array<[string, number]> | Record<number, [string, number]>
-                > = {};
-                for (const [locationKey, location] of stationLocations) {
-                    const instance = fontAt(location, locationKey);
-                    const row: Array<[string, number]> = [];
-                    for (let gid = 0; gid < numGlyphs; gid += 1) {
-                        row.push([
-                            String(instance.glyphToPath(gid) ?? ''),
-                            Number(instance.glyphHAdvance(gid))
-                        ]);
-                    }
-                    outlines[locationKey] = row;
-                }
-                for (const [locationKey, entry] of freeOnlyLocations) {
-                    const instance = fontAt(entry.location, locationKey);
-                    if (entry.gids === null) {
+                >;
+                const cachedOutlines = lookupTableCache(
+                    tableCache.outlines,
+                    outlinesCacheKey
+                );
+                if (cachedOutlines) {
+                    outlines = cachedOutlines;
+                } else {
+                    outlines = {};
+                    for (const [locationKey, location] of stationLocations) {
+                        const instance = fontAt(location, locationKey);
                         const row: Array<[string, number]> = [];
                         for (let gid = 0; gid < numGlyphs; gid += 1) {
                             row.push([
@@ -1906,16 +2083,35 @@ export async function collectBinaryFacts(
                             ]);
                         }
                         outlines[locationKey] = row;
-                    } else {
-                        const sparseRow: Record<number, [string, number]> = {};
-                        for (const gid of entry.gids) {
-                            sparseRow[gid] = [
-                                String(instance.glyphToPath(gid) ?? ''),
-                                Number(instance.glyphHAdvance(gid))
-                            ];
-                        }
-                        outlines[locationKey] = sparseRow;
                     }
+                    for (const [locationKey, entry] of freeOnlyLocations) {
+                        const instance = fontAt(entry.location, locationKey);
+                        if (entry.gids === null) {
+                            const row: Array<[string, number]> = [];
+                            for (let gid = 0; gid < numGlyphs; gid += 1) {
+                                row.push([
+                                    String(instance.glyphToPath(gid) ?? ''),
+                                    Number(instance.glyphHAdvance(gid))
+                                ]);
+                            }
+                            outlines[locationKey] = row;
+                        } else {
+                            const sparseRow: Record<number, [string, number]> =
+                                {};
+                            for (const gid of entry.gids) {
+                                sparseRow[gid] = [
+                                    String(instance.glyphToPath(gid) ?? ''),
+                                    Number(instance.glyphHAdvance(gid))
+                                ];
+                            }
+                            outlines[locationKey] = sparseRow;
+                        }
+                    }
+                    storeTableCache(
+                        tableCache.outlines,
+                        outlinesCacheKey,
+                        outlines
+                    );
                 }
                 const shapeWithInstance = (
                     instance: any,
@@ -2028,18 +2224,35 @@ export async function collectBinaryFacts(
                         outlineRow: outlines[locKey]
                     };
                 });
-                const cmap: Record<string, number> = {};
                 const allCodepoints = new Set<number>(unicodes);
                 for (const glyph of glyphs) {
                     for (const codepoint of glyph.codepoints) {
                         allCodepoints.add(codepoint);
                     }
                 }
-                for (const codepoint of allCodepoints) {
-                    cmap[String(codepoint)] = shapeSingleGid(
-                        reference,
-                        String.fromCodePoint(codepoint)
-                    );
+                const sortedCodepoints = [...allCodepoints].sort(
+                    (a, b) => a - b
+                );
+                const cmapCacheKey = await hashSfntInputs(
+                    ['cmap', 'GSUB', 'fvar', 'avar', 'maxp'],
+                    JSON.stringify({ defaults, codepoints: sortedCodepoints })
+                );
+                let cmap: Record<string, number>;
+                const cachedCmap = lookupTableCache(
+                    tableCache.cmap,
+                    cmapCacheKey
+                );
+                if (cachedCmap) {
+                    cmap = cachedCmap;
+                } else {
+                    cmap = {};
+                    for (const codepoint of sortedCodepoints) {
+                        cmap[String(codepoint)] = shapeSingleGid(
+                            reference,
+                            String.fromCodePoint(codepoint)
+                        );
+                    }
+                    storeTableCache(tableCache.cmap, cmapCacheKey, cmap);
                 }
 
                 const unique = (values: string[]) =>
@@ -2056,7 +2269,7 @@ export async function collectBinaryFacts(
                         codepointOf.set(glyph.name, glyph.codepoints[0]);
                     }
                 }
-                const substitutions: Record<string, number> = {};
+                const subQueries: Array<[string, number]> = [];
                 for (const feature of features) {
                     for (const match of feature.code.matchAll(
                         /^\s*sub\s+(\S+)\s+by\s+(\S+)\s*;/gm
@@ -2065,13 +2278,36 @@ export async function collectBinaryFacts(
                         if (codepoint === undefined) {
                             continue;
                         }
-                        substitutions[`${feature.tag}:${codepoint}`] =
-                            shapeSingleGid(
-                                reference,
-                                String.fromCodePoint(codepoint),
-                                feature.tag
-                            );
+                        subQueries.push([feature.tag, codepoint]);
                     }
+                }
+                const substitutionsCacheKey = subQueries.length
+                    ? await hashSfntInputs(
+                          ['cmap', 'GSUB', 'fvar', 'avar', 'maxp'],
+                          JSON.stringify({ defaults, queries: subQueries })
+                      )
+                    : null;
+                let substitutions: Record<string, number>;
+                const cachedSubstitutions = lookupTableCache(
+                    tableCache.substitutions,
+                    substitutionsCacheKey
+                );
+                if (cachedSubstitutions) {
+                    substitutions = cachedSubstitutions;
+                } else {
+                    substitutions = {};
+                    for (const [tag, codepoint] of subQueries) {
+                        substitutions[`${tag}:${codepoint}`] = shapeSingleGid(
+                            reference,
+                            String.fromCodePoint(codepoint),
+                            tag
+                        );
+                    }
+                    storeTableCache(
+                        tableCache.substitutions,
+                        substitutionsCacheKey,
+                        substitutions
+                    );
                 }
 
                 // Variations swap a glyph inside an axis range: sample each axis
@@ -2095,11 +2331,12 @@ export async function collectBinaryFacts(
                         });
                     }
                 }
-                const variationSamples: Record<
+                let variationSamples: Record<
                     string,
                     Array<[string, number]>
                 > = {};
                 const sampleGlyphs: Array<{
+                    name: string;
                     codepointKey: string;
                     char: string;
                     edges: Set<number>;
@@ -2120,6 +2357,7 @@ export async function collectBinaryFacts(
                     const samples: Array<[string, number]> = [];
                     variationSamples[glyph.name] = samples;
                     sampleGlyphs.push({
+                        name: glyph.name,
                         codepointKey: String(codepoint),
                         char: String.fromCodePoint(codepoint),
                         edges,
@@ -2130,50 +2368,28 @@ export async function collectBinaryFacts(
                     variationSamplePoints.length > 0 &&
                     sampleGlyphs.length > 0
                 ) {
-                    // Parse SFNT table directory directly from `bytes` to check
-                    // whether GSUB carries a non-zero featureVariationsOffset;
-                    // fail-safe to full HarfBuzz sampling on any unexpected header.
+                    // Reuse `sfntTableSlices` to check whether GSUB carries a
+                    // non-zero featureVariationsOffset; fail-safe to full
+                    // HarfBuzz sampling on any unexpected header.
                     const hasGsubFeatureVariations = (() => {
-                        if (bytes.byteLength < 12) return true;
+                        if (!sfntTableSlices) return true;
+                        const gsub = sfntTableSlices.get('GSUB');
+                        if (!gsub) return false;
+                        if (gsub.byteLength < 10) return true;
                         const view = new DataView(
-                            bytes.buffer,
-                            bytes.byteOffset,
-                            bytes.byteLength
+                            gsub.buffer,
+                            gsub.byteOffset,
+                            gsub.byteLength
                         );
-                        const sfntVersion = view.getUint32(0, false);
-                        if (
-                            sfntVersion !== 0x00010000 &&
-                            sfntVersion !== 0x4f54544f &&
-                            sfntVersion !== 0x74727565
-                        ) {
-                            return true;
+                        const major = view.getUint16(0, false);
+                        const minor = view.getUint16(2, false);
+                        if (major !== 1) return true;
+                        if (minor === 0) return false;
+                        if (minor === 1) {
+                            if (gsub.byteLength < 14) return true;
+                            return view.getUint32(10, false) !== 0;
                         }
-                        const numTables = view.getUint16(4, false);
-                        if (12 + numTables * 16 > bytes.byteLength) return true;
-                        for (let i = 0; i < numTables; i += 1) {
-                            const rec = 12 + i * 16;
-                            if (view.getUint32(rec, false) !== 0x47535542) {
-                                continue;
-                            }
-                            const tblOff = view.getUint32(rec + 8, false);
-                            const tblLen = view.getUint32(rec + 12, false);
-                            if (
-                                tblLen < 10 ||
-                                tblOff + tblLen > bytes.byteLength
-                            ) {
-                                return true;
-                            }
-                            const major = view.getUint16(tblOff, false);
-                            const minor = view.getUint16(tblOff + 2, false);
-                            if (major !== 1) return true;
-                            if (minor === 0) return false;
-                            if (minor === 1) {
-                                if (tblLen < 14) return true;
-                                return view.getUint32(tblOff + 10, false) !== 0;
-                            }
-                            return true;
-                        }
-                        return false;
+                        return true;
                     })();
                     if (!hasGsubFeatureVariations) {
                         for (const point of variationSamplePoints) {
@@ -2188,19 +2404,47 @@ export async function collectBinaryFacts(
                             }
                         }
                     } else {
-                        const varFont = hb.createFont(face);
-                        fonts.push(varFont);
-                        for (const point of variationSamplePoints) {
-                            varFont.setVariations(point.location);
-                            for (const entry of sampleGlyphs) {
-                                if (entry.edges.has(point.value)) {
-                                    continue;
-                                }
-                                entry.samples.push([
+                        const variationCacheKey = await hashSfntInputs(
+                            ['cmap', 'GSUB', 'fvar', 'avar', 'maxp'],
+                            JSON.stringify({
+                                points: variationSamplePoints.map((point) => [
                                     point.locKey,
-                                    shapeSingleGid(varFont, entry.char)
-                                ]);
+                                    point.value,
+                                    point.location
+                                ]),
+                                glyphs: sampleGlyphs.map((entry) => [
+                                    entry.name,
+                                    entry.codepointKey,
+                                    [...entry.edges].sort((a, b) => a - b)
+                                ])
+                            })
+                        );
+                        const cachedVariations = lookupTableCache(
+                            tableCache.variationSamples,
+                            variationCacheKey
+                        );
+                        if (cachedVariations) {
+                            variationSamples = cachedVariations;
+                        } else {
+                            const varFont = hb.createFont(face);
+                            fonts.push(varFont);
+                            for (const point of variationSamplePoints) {
+                                varFont.setVariations(point.location);
+                                for (const entry of sampleGlyphs) {
+                                    if (entry.edges.has(point.value)) {
+                                        continue;
+                                    }
+                                    entry.samples.push([
+                                        point.locKey,
+                                        shapeSingleGid(varFont, entry.char)
+                                    ]);
+                                }
                             }
+                            storeTableCache(
+                                tableCache.variationSamples,
+                                variationCacheKey,
+                                variationSamples
+                            );
                         }
                     }
                 }
@@ -2209,135 +2453,6 @@ export async function collectBinaryFacts(
                 // in a pair, and Latin marks are not put on it.
                 const isArabic = (codepoint: number) =>
                     codepoint >= 0x0600 && codepoint <= 0x06ff;
-
-                // Slice SFNT tables directly from `bytes` (fail-safe to null on
-                // any unexpected header) so `marks` and `kerning` can be cached
-                // per page by exact table-bytes SHA-256 + shaping inputs without
-                // assuming harfbuzzjs exposes `face.reference_table`.
-                const sfntTableSlices = ((): Map<string, Uint8Array> | null => {
-                    if (bytes.byteLength < 12) return null;
-                    const view = new DataView(
-                        bytes.buffer,
-                        bytes.byteOffset,
-                        bytes.byteLength
-                    );
-                    const sfntVersion = view.getUint32(0, false);
-                    if (
-                        sfntVersion !== 0x00010000 &&
-                        sfntVersion !== 0x4f54544f &&
-                        sfntVersion !== 0x74727565
-                    ) {
-                        return null;
-                    }
-                    const numTables = view.getUint16(4, false);
-                    if (12 + numTables * 16 > bytes.byteLength) return null;
-                    const map = new Map<string, Uint8Array>();
-                    for (let i = 0; i < numTables; i += 1) {
-                        const rec = 12 + i * 16;
-                        const tag = String.fromCharCode(
-                            bytes[rec],
-                            bytes[rec + 1],
-                            bytes[rec + 2],
-                            bytes[rec + 3]
-                        );
-                        const offset = view.getUint32(rec + 8, false);
-                        const length = view.getUint32(rec + 12, false);
-                        if (offset + length > bytes.byteLength) return null;
-                        map.set(tag, bytes.subarray(offset, offset + length));
-                    }
-                    return map;
-                })();
-                const hashSfntInputs = async (
-                    tags: string[],
-                    metaJson: string
-                ): Promise<string | null> => {
-                    if (!sfntTableSlices) {
-                        return null;
-                    }
-                    const encoder = new TextEncoder();
-                    const metaBytes = encoder.encode(metaJson);
-                    const slices: Array<{
-                        tagBytes: Uint8Array;
-                        data: Uint8Array | null;
-                    }> = [];
-                    let totalLen = 4 + metaBytes.byteLength;
-                    for (const tag of tags) {
-                        const tagBytes = encoder.encode(tag);
-                        const data = sfntTableSlices.get(tag) ?? null;
-                        slices.push({ tagBytes, data });
-                        totalLen +=
-                            4 +
-                            tagBytes.byteLength +
-                            1 +
-                            (data ? 4 + data.byteLength : 0);
-                    }
-                    const combined = new Uint8Array(totalLen);
-                    const view = new DataView(combined.buffer);
-                    let pos = 0;
-                    view.setUint32(pos, metaBytes.byteLength, true);
-                    pos += 4;
-                    combined.set(metaBytes, pos);
-                    pos += metaBytes.byteLength;
-                    for (const { tagBytes, data } of slices) {
-                        view.setUint32(pos, tagBytes.byteLength, true);
-                        pos += 4;
-                        combined.set(tagBytes, pos);
-                        pos += tagBytes.byteLength;
-                        if (data) {
-                            combined[pos] = 1;
-                            pos += 1;
-                            view.setUint32(pos, data.byteLength, true);
-                            pos += 4;
-                            combined.set(data, pos);
-                            pos += data.byteLength;
-                        } else {
-                            combined[pos] = 0;
-                            pos += 1;
-                        }
-                    }
-                    return hashBytes(combined);
-                };
-                const TABLE_CACHE_LRU_MAX = 4;
-                const tableCache: {
-                    marks: Map<
-                        string,
-                        Record<string, [number, number, number, number]>
-                    >;
-                    kerning: Map<string, Record<string, [number, number]>>;
-                } =
-                    w.__fuzzBinaryTableCache &&
-                    w.__fuzzBinaryTableCache.marks instanceof Map &&
-                    w.__fuzzBinaryTableCache.kerning instanceof Map
-                        ? w.__fuzzBinaryTableCache
-                        : (w.__fuzzBinaryTableCache = {
-                              marks: new Map(),
-                              kerning: new Map()
-                          });
-                const lookupTableCache = <T>(
-                    map: Map<string, T>,
-                    cacheHash: string | null
-                ): T | undefined => {
-                    if (!cacheHash) return undefined;
-                    const hit = map.get(cacheHash);
-                    if (hit === undefined) return undefined;
-                    map.delete(cacheHash);
-                    map.set(cacheHash, hit);
-                    return hit;
-                };
-                const storeTableCache = <T>(
-                    map: Map<string, T>,
-                    cacheHash: string | null,
-                    value: T
-                ): void => {
-                    if (!cacheHash) return;
-                    map.delete(cacheHash);
-                    map.set(cacheHash, value);
-                    while (map.size > TABLE_CACHE_LRU_MAX) {
-                        const oldest = map.keys().next().value;
-                        if (oldest === undefined) break;
-                        map.delete(oldest);
-                    }
-                };
                 const stationLocKeys = stationContexts.map((ctx) => ctx.locKey);
 
                 // Marks: base + mark pairs that stay two glyphs (no precomposed
@@ -4020,11 +4135,12 @@ export function confirmEditChanged(
                       `${edit.glyph}’s variation`
                   )
                 : null;
-        case 'background': {
+        case 'background':
+        case 'guide': {
             const { glyphSet: _a, ...left } = before;
             const { glyphSet: _b, ...right } = after;
             return changed(left, right)
-                ? 'a background drawing changed the compiled font'
+                ? `a ${edit.kind === 'guide' ? 'guide' : 'background drawing'} changed the compiled font`
                 : null;
         }
         case 'unicode':
@@ -4069,10 +4185,14 @@ export function confirmEditChanged(
             const effective = (ltr: unknown, rtl: unknown) => rtl ?? ltr ?? 0;
             if (!changed(effective(was, rtlWas), effective(now, rtlNow)))
                 return null;
-            if (!Object.keys(snapshotAfter.kerning[edit.master] ?? {}).length)
-                return null;
-            if (!Object.keys(snapshotBefore.kerning[edit.master] ?? {}).length)
-                return null;
+            const dirAfter = edit.rtl
+                ? snapshotAfter.kerningRtl
+                : snapshotAfter.kerning;
+            const dirBefore = edit.rtl
+                ? snapshotBefore.kerningRtl
+                : snapshotBefore.kerning;
+            if (!Object.keys(dirAfter[edit.master] ?? {}).length) return null;
+            if (!Object.keys(dirBefore[edit.master] ?? {}).length) return null;
             if (edit.pair.includes('@')) {
                 // A group pair can be shadowed by a more specific pair: the
                 // comparison with the model resolves which pair wins.
@@ -4095,8 +4215,14 @@ export function confirmEditChanged(
                 const rtlPairs = snapshot.kerningRtl[edit.master] ?? {};
                 const lookup = (pair: string) =>
                     rtlPairs[pair] ?? ltrPairs[pair];
-                const leftGroups = groupsOf(snapshot.groups?.first, left);
-                const rightGroups = groupsOf(snapshot.groups?.second, right);
+                const leftGroups = groupsOf(
+                    edit.rtl ? snapshot.groups?.second : snapshot.groups?.first,
+                    left
+                );
+                const rightGroups = groupsOf(
+                    edit.rtl ? snapshot.groups?.first : snapshot.groups?.second,
+                    right
+                );
                 const candidates = [
                     `${left}:${right}`,
                     ...rightGroups.map((rg) => `${left}:${rg}`),

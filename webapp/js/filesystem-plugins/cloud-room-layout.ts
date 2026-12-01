@@ -115,12 +115,25 @@ export function isLayoutDocumentId(documentId: string | null | undefined) {
     return kind === 'features' || kind === 'catalog' || kind === 'kerning';
 }
 
+let cachedLayoutTextEncoder: TextEncoder | null = null;
+
 /** FNV-1a over UTF-8; the same in every window and in Rust. */
 export function layoutHash(key: string): number {
     let hash = 0x811c9dc5;
-    const bytes = new TextEncoder().encode(key);
-    for (const byte of bytes) {
-        hash ^= byte;
+    for (let i = 0; i < key.length; i += 1) {
+        const code = key.charCodeAt(i);
+        if (code >= 0x80) {
+            if (!cachedLayoutTextEncoder) {
+                cachedLayoutTextEncoder = new TextEncoder();
+            }
+            const bytes = cachedLayoutTextEncoder.encode(key.slice(i));
+            for (let j = 0; j < bytes.length; j += 1) {
+                hash ^= bytes[j];
+                hash = Math.imul(hash, 0x01000193) >>> 0;
+            }
+            return hash >>> 0;
+        }
+        hash ^= code;
         hash = Math.imul(hash, 0x01000193) >>> 0;
     }
     return hash >>> 0;

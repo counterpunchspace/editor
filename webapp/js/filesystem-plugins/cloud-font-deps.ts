@@ -505,35 +505,44 @@ type HydrationCatalogEntry = {
     componentIds?: string[];
 };
 
-function componentEdgesFromCatalogIds(
-    catalog: HydrationCatalogEntry[]
-): Record<string, Record<string, FontDepEdgeKind>> {
-    const edges: Record<string, Record<string, FontDepEdgeKind>> = {};
-    for (const entry of catalog) {
-        if (!Array.isArray(entry.componentIds) || !entry.componentIds.length) {
-            continue;
-        }
-        const targets: Record<string, FontDepEdgeKind> = {};
-        for (const targetId of entry.componentIds) {
-            if (targetId && targetId !== entry.glyphId) {
-                targets[targetId] = 'component';
-            }
-        }
-        if (Object.keys(targets).length) {
-            edges[entry.glyphId] = targets;
-        }
-    }
-    return edges;
-}
-
 function mergeHydrationEdges(
     depsEdges: Record<string, Record<string, FontDepEdgeKind>>,
     catalog?: HydrationCatalogEntry[]
 ): Record<string, Record<string, FontDepEdgeKind>> {
-    return mergeFontDepEdges(
-        depsEdges,
-        componentEdgesFromCatalogIds(catalog || [])
-    );
+    if (!catalog?.length) {
+        return depsEdges;
+    }
+    let merged: Record<string, Record<string, FontDepEdgeKind>> | null = null;
+    for (const entry of catalog) {
+        const componentIds = entry.componentIds;
+        if (!Array.isArray(componentIds) || !componentIds.length) {
+            continue;
+        }
+        const sourceId = entry.glyphId;
+        const existingTargets = depsEdges[sourceId];
+        let nextTargets: Record<string, FontDepEdgeKind> | null = null;
+        for (const targetId of componentIds) {
+            if (!targetId || targetId === sourceId) {
+                continue;
+            }
+            const current = (nextTargets ?? existingTargets)?.[targetId];
+            const nextKind = mergeEdgeKind(current, 'component');
+            if (nextKind === current) {
+                continue;
+            }
+            if (!nextTargets) {
+                nextTargets = existingTargets ? { ...existingTargets } : {};
+            }
+            nextTargets[targetId] = nextKind;
+        }
+        if (nextTargets) {
+            if (!merged) {
+                merged = { ...depsEdges };
+            }
+            merged[sourceId] = nextTargets;
+        }
+    }
+    return merged ?? depsEdges;
 }
 
 /**
@@ -1585,11 +1594,11 @@ export function seedGlyphIdsFromText(
             addGlyph(glyphId);
         }
     };
-    for (const normalized of [
+    for (const normalized of new Set([
         text,
         text.normalize('NFC'),
         text.normalize('NFD')
-    ]) {
+    ])) {
         let index = 0;
         while (index < normalized.length) {
             if (

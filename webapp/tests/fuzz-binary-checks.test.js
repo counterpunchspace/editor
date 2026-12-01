@@ -683,3 +683,103 @@ describe('serializeDrawableOutline', () => {
         );
     });
 });
+
+describe('confirmEditChanged RTL kerning and guides', () => {
+    const baseDigest = (kerning = 'beh-ar:alef-ar@wght=100:-20') => ({
+        glyphSet: '.notdef beh-ar alef-ar',
+        glyphs: { 'beh-ar': 'g1', 'alef-ar': 'g2' },
+        variations: {},
+        cmap: '',
+        gdef: '',
+        marks: '',
+        kerning,
+        gsub: '',
+        metrics: '',
+        names: '',
+        instances: ''
+    });
+    const baseSnap = (kerningRtlM1) => ({
+        glyphs: {},
+        props: {},
+        kerning: { M1: {} },
+        kerningRtl: { M1: kerningRtlM1 },
+        features: null,
+        featureSet: {},
+        groups: {
+            first: { ALEF: ['alef-ar'] },
+            second: { BEH: ['beh-ar'] }
+        },
+        catalog: {},
+        font: {},
+        deps: {}
+    });
+
+    it('flags unchanged binary for RTL kerning even when LTR kerning is empty', () => {
+        const edit = {
+            kind: 'kern',
+            master: 'M1',
+            pair: 'beh-ar:alef-ar',
+            value: -40,
+            rtl: true
+        };
+        const msg = confirmEditChanged(
+            edit,
+            baseDigest(),
+            baseDigest(),
+            baseSnap({ 'beh-ar:alef-ar': -20, '@BEH:@ALEF': -30 }),
+            baseSnap({ 'beh-ar:alef-ar': -40, '@BEH:@ALEF': -30 })
+        );
+        expect(msg).toContain('kerning beh-ar:alef-ar');
+    });
+
+    it('resolves swapped RTL kerning groups when exception matches inherited group value', () => {
+        const edit = {
+            kind: 'kern-delete',
+            master: 'M1',
+            pair: 'beh-ar:alef-ar',
+            rtl: true
+        };
+        // Deleting beh-ar:alef-ar = -30 falls back to @BEH:@ALEF = -30 (second/first swapped).
+        const msg = confirmEditChanged(
+            edit,
+            baseDigest('beh-ar:alef-ar@wght=100:-30'),
+            baseDigest('beh-ar:alef-ar@wght=100:-30'),
+            baseSnap({ 'beh-ar:alef-ar': -30, '@BEH:@ALEF': -30 }),
+            baseSnap({ '@BEH:@ALEF': -30 })
+        );
+        expect(msg).toBeNull();
+    });
+
+    it('requires guide edits to leave the compiled binary unchanged', () => {
+        const edit = {
+            kind: 'guide',
+            scope: 'drawing',
+            glyph: 'p',
+            master: 'M1',
+            op: 'add',
+            index: 0,
+            name: 'g1',
+            x: 100,
+            y: 200,
+            angle: 0
+        };
+        expect(
+            confirmEditChanged(
+                edit,
+                baseDigest(),
+                baseDigest(),
+                baseSnap({}),
+                baseSnap({})
+            )
+        ).toBeNull();
+        expect(
+            confirmEditChanged(
+                edit,
+                baseDigest(),
+                baseDigest('changed'),
+                baseSnap({}),
+                baseSnap({})
+            )
+        ).toBe('a guide changed the compiled font');
+    });
+});

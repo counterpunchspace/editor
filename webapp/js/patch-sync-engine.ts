@@ -1718,6 +1718,12 @@ export class PatchSyncEngine {
         beforeJson: Record<string, unknown>;
     }> = [];
     private _changeLog: ChangeLogEntry[] = [];
+    /**
+     * In-memory station id recorded for each `masters.<idx>.*` change-log entry
+     * so history replay resolves the station by id even if stations were
+     * reordered after the edit (never mutating the wrong station).
+     */
+    private readonly _stationIdByHistoryEntryId = new Map<number, string>();
     /** Unique window identifier */
     readonly windowId: string;
     /** Reference to the raw babelfont JSON (the one babelfont-model.ts wraps) */
@@ -3791,6 +3797,54 @@ export class PatchSyncEngine {
         return pathName;
     }
 
+    private _recordStationIdForHistoryEntry(entry: ChangeLogEntry): void {
+        if (entry.historyAction !== 'change' || !entry.path || !entry.id) {
+            return;
+        }
+        const segments = this._parseEntryPath(entry.path);
+        if (
+            segments[0] !== 'masters' ||
+            segments.length < 3 ||
+            !/^\d+$/.test(String(segments[1]))
+        ) {
+            return;
+        }
+        const stationId = this._stationIdAt(Number(segments[1]));
+        if (stationId) {
+            this._stationIdByHistoryEntryId.set(entry.id, stationId);
+        }
+    }
+
+    private _resolveStationPathForHistoryEntry(
+        entry: ChangeLogEntry,
+        path: Array<string | number>
+    ): Array<string | number> {
+        if (
+            path[0] === 'masters' &&
+            path.length >= 3 &&
+            typeof path[1] === 'number'
+        ) {
+            const recordedStationId = this._stationIdByHistoryEntryId.get(
+                entry.id
+            );
+            if (recordedStationId) {
+                const currentIndex =
+                    this._stationIds().indexOf(recordedStationId);
+                if (currentIndex < 0) {
+                    throw new Error(
+                        `Cannot replay ${entry.path}: station “${recordedStationId}” no longer exists`
+                    );
+                }
+                if (currentIndex !== path[1]) {
+                    const remapped = [...path];
+                    remapped[1] = currentIndex;
+                    return remapped;
+                }
+            }
+        }
+        return path;
+    }
+
     private _documentIdForHistoryEntry(
         entry: ChangeLogEntry,
         extraRenames: GlyphRename[] = []
@@ -3798,7 +3852,10 @@ export class PatchSyncEngine {
         if (!entry.path || entry.path === 'font') {
             return FONT_CORE_DOCUMENT_ID;
         }
-        const segments = this._toYDocPath(this._parseEntryPath(entry.path));
+        const segments = this._resolveStationPathForHistoryEntry(
+            entry,
+            this._toYDocPath(this._parseEntryPath(entry.path))
+        );
         if (segments[0] === 'glyphs' && segments.length >= 2) {
             const liveName = this._liveGlyphName(String(segments[1]), [
                 ...normalizeGlyphRenames(entry.glyphRenames),
@@ -5683,105 +5740,140 @@ export class PatchSyncEngine {
 
     syncFontDepsFromFontJson(
         fontJson: Record<string, unknown>,
-        glyphNames?: string[]
+        glyphNames?: string[],
+        deletedGlyphIds?: Iterable<string>
     ): void {
         const depsMap = this.depsDoc.getMap('deps');
-        this._writeFontDeps(glyphNames ?? [], () => {
-            if (!glyphNames || glyphNames.length === 0) {
-                writeCompleteFontDepsIfLoaded(depsMap, fontJson);
-                return;
-            }
-            const glyphs = listGlyphRecords(fontJson);
-            const catalog = catalogEntriesForDepsParse(fontJson);
-            let nameIndex: ReturnType<typeof catalogNameIndexFromEntries>;
-            const resolveGlyphAndId = (
-                name: string
-            ): { sourceId: string; glyph: Record<string, unknown> } | null => {
-                if (fontJson === this._fontJson) {
-                    const idx = this._findFontJsonGlyphIndexByName(
-                        glyphs,
-                        name
+        const deletedIds = deletedGlyphIds
+            ? [...new Set(deletedGlyphIds)].filter(Boolean)
+            : [];
+        this._writeFontDeps(
+            deletedIds.length > 0
+                ? [...(glyphNames ?? []), ...deletedIds]
+                : (glyphNames ?? []),
+            () => {
+                if (deletedIds.length > 0) {
+                    const edges = depsMap.get('edges');
+                    const sourceRevision = depsMap.get('sourceRevision');
+                    for (const glyphId of deletedIds) {
+                        if (edges instanceof Y.Map && edges.has(glyphId)) {
+                            edges.delete(glyphId);
+                        }
+                        if (
+                            sourceRevision instanceof Y.Map &&
+                            sourceRevision.has(glyphId)
+                        ) {
+                            sourceRevision.delete(glyphId);
+                        }
+                    }
+                }
+                if (glyphNames === undefined) {
+                    writeCompleteFontDepsIfLoaded(depsMap, fontJson);
+                    return;
+                }
+                if (glyphNames.length === 0) {
+                    if (deletedIds.length === 0) {
+                        writeCompleteFontDepsIfLoaded(depsMap, fontJson);
+                    }
+                    return;
+                }
+                const glyphs = listGlyphRecords(fontJson);
+                const catalog = catalogEntriesForDepsParse(fontJson);
+                let nameIndex: ReturnType<typeof catalogNameIndexFromEntries>;
+                const resolveGlyphAndId = (
+                    name: string
+                ): {
+                    sourceId: string;
+                    glyph: Record<string, unknown>;
+                } | null => {
+                    if (fontJson === this._fontJson) {
+                        const idx = this._findFontJsonGlyphIndexByName(
+                            glyphs,
+                            name
+                        );
+                        if (idx < 0) {
+                            return null;
+                        }
+                        const glyph = glyphs[idx];
+                        const sourceId =
+                            this._glyphIdByName.get(name) ||
+                            ensureImmutableGlyphId(glyph);
+                        return { sourceId, glyph };
+                    }
+                    const glyph = glyphs.find(
+                        (g) => String(g.name || '') === name
                     );
-                    if (idx < 0) {
+                    if (!glyph) {
                         return null;
                     }
-                    const glyph = glyphs[idx];
-                    const sourceId =
-                        this._glyphIdByName.get(name) ||
-                        ensureImmutableGlyphId(glyph);
-                    return { sourceId, glyph };
+                    return { sourceId: ensureImmutableGlyphId(glyph), glyph };
+                };
+                if (catalog.length > 0 && fontJson === this._fontJson) {
+                    const cachedIndex = catalogNameIndexFromEntries(catalog);
+                    let missingFromCatalog: Array<{
+                        glyphId: string;
+                        name: string;
+                    }> | null = null;
+                    for (const name of glyphNames) {
+                        if (!cachedIndex.idByName.has(name)) {
+                            const resolved = resolveGlyphAndId(name);
+                            if (resolved) {
+                                (missingFromCatalog ??= []).push({
+                                    glyphId: resolved.sourceId,
+                                    name
+                                });
+                            }
+                        }
+                    }
+                    nameIndex = missingFromCatalog
+                        ? catalogNameIndexFromEntries([
+                              ...catalog,
+                              ...missingFromCatalog
+                          ])
+                        : cachedIndex;
+                } else {
+                    const catalogIds = new Set<string>();
+                    const catalogNames = new Set<string>();
+                    for (const entry of catalog) {
+                        catalogIds.add(entry.glyphId);
+                        catalogNames.add(entry.name);
+                    }
+                    for (const glyph of glyphs) {
+                        const name = String(glyph.name || '');
+                        if (name) {
+                            const glyphId = ensureImmutableGlyphId(glyph);
+                            if (
+                                !catalogIds.has(glyphId) &&
+                                !catalogNames.has(name)
+                            ) {
+                                catalog.push({ glyphId, name });
+                                catalogIds.add(glyphId);
+                                catalogNames.add(name);
+                            }
+                        }
+                    }
+                    nameIndex = catalogNameIndexFromEntries(catalog);
                 }
-                const glyph = glyphs.find((g) => String(g.name || '') === name);
-                if (!glyph) {
-                    return null;
-                }
-                return { sourceId: ensureImmutableGlyphId(glyph), glyph };
-            };
-            if (catalog.length > 0 && fontJson === this._fontJson) {
-                const cachedIndex = catalogNameIndexFromEntries(catalog);
-                let missingFromCatalog: Array<{
-                    glyphId: string;
-                    name: string;
-                }> | null = null;
                 for (const name of glyphNames) {
-                    if (!cachedIndex.idByName.has(name)) {
-                        const resolved = resolveGlyphAndId(name);
-                        if (resolved) {
-                            (missingFromCatalog ??= []).push({
-                                glyphId: resolved.sourceId,
-                                name
-                            });
-                        }
+                    const resolved = resolveGlyphAndId(name);
+                    if (!resolved) {
+                        continue;
                     }
+                    const { sourceId, glyph } = resolved;
+                    const sourceRevision = this._wakeGlyphDoc(sourceId)
+                        ?.getMap(GLYPH_SYNC_MAP_KEY)
+                        .get(GLYPH_SYNC_REVISION_KEY);
+                    patchSourceEdges(
+                        depsMap,
+                        sourceId,
+                        buildFontDepsForGlyphWithIndex(glyph, nameIndex),
+                        typeof sourceRevision === 'string' && sourceRevision
+                            ? sourceRevision
+                            : '0'
+                    );
                 }
-                nameIndex = missingFromCatalog
-                    ? catalogNameIndexFromEntries([
-                          ...catalog,
-                          ...missingFromCatalog
-                      ])
-                    : cachedIndex;
-            } else {
-                const catalogIds = new Set<string>();
-                const catalogNames = new Set<string>();
-                for (const entry of catalog) {
-                    catalogIds.add(entry.glyphId);
-                    catalogNames.add(entry.name);
-                }
-                for (const glyph of glyphs) {
-                    const name = String(glyph.name || '');
-                    if (name) {
-                        const glyphId = ensureImmutableGlyphId(glyph);
-                        if (
-                            !catalogIds.has(glyphId) &&
-                            !catalogNames.has(name)
-                        ) {
-                            catalog.push({ glyphId, name });
-                            catalogIds.add(glyphId);
-                            catalogNames.add(name);
-                        }
-                    }
-                }
-                nameIndex = catalogNameIndexFromEntries(catalog);
             }
-            for (const name of glyphNames) {
-                const resolved = resolveGlyphAndId(name);
-                if (!resolved) {
-                    continue;
-                }
-                const { sourceId, glyph } = resolved;
-                const sourceRevision = this._wakeGlyphDoc(sourceId)
-                    ?.getMap(GLYPH_SYNC_MAP_KEY)
-                    .get(GLYPH_SYNC_REVISION_KEY);
-                patchSourceEdges(
-                    depsMap,
-                    sourceId,
-                    buildFontDepsForGlyphWithIndex(glyph, nameIndex),
-                    typeof sourceRevision === 'string' && sourceRevision
-                        ? sourceRevision
-                        : '0'
-                );
-            }
-        });
+        );
     }
 
     syncCompleteFontDepsFromLoadedGlyphs(
@@ -6825,13 +6917,17 @@ export class PatchSyncEngine {
             return;
         }
         const resolved = remaps.flatMap((remap) => {
-            const mappedId = [...this._glyphNameById.entries()].find(
-                ([, glyphName]) => glyphName === remap.oldName
-            )?.[0];
-            const glyphId =
+            let glyphId =
                 this._glyphIdByName.get(remap.oldName) ||
-                this._glyphIdByName.get(remap.newName) ||
-                mappedId;
+                this._glyphIdByName.get(remap.newName);
+            if (!glyphId) {
+                for (const [id, glyphName] of this._glyphNameById) {
+                    if (glyphName === remap.oldName) {
+                        glyphId = id;
+                        break;
+                    }
+                }
+            }
             if (!glyphId) {
                 return [];
             }
@@ -7432,7 +7528,10 @@ export class PatchSyncEngine {
             return [primary];
         }
         const extra = this._extraLayoutDocumentIds(
-            this._toYDocPath(this._parseEntryPath(entry.path))
+            this._resolveStationPathForHistoryEntry(
+                entry,
+                this._toYDocPath(this._parseEntryPath(entry.path))
+            )
         );
         return extra.length ? [...new Set([primary, ...extra])] : [primary];
     }
@@ -8897,6 +8996,7 @@ export class PatchSyncEngine {
         this._glyphCatchUpsPending.clear();
         this._fontJson = null;
         this._changeLog = [];
+        this._stationIdByHistoryEntryId.clear();
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
         this._droppedCollaboratorTouchMaxSeq = null;
@@ -9105,13 +9205,12 @@ export class PatchSyncEngine {
         }
 
         const prepared = renames.map(({ oldName, newName, glyph }) => {
-            const oldGlyph = this._readNormalizedGlyphSnapshotFromYDoc(oldName);
-            if (!oldGlyph) {
+            if (!this.hasGlyphInYDoc(oldName)) {
                 throw new Error(
                     `Cannot rename glyph "${oldName}": absent from Y.Doc`
                 );
             }
-            return { oldName, newName, glyph, oldGlyph };
+            return { oldName, newName, glyph };
         });
 
         const fontJson = this._fontJson as {
@@ -12517,6 +12616,22 @@ export class PatchSyncEngine {
             );
         };
         if (documentId) {
+            if (documentId.startsWith('glyph:')) {
+                const glyphId = documentId.slice('glyph:'.length);
+                const liveDoc = this._glyphDocs.get(glyphId);
+                if (liveDoc) {
+                    return this._isRemoteUpdateNoop(
+                        update,
+                        liveDoc,
+                        decodedUpdate
+                    );
+                }
+                const bytes = this._dormantGlyphStates.get(glyphId);
+                if (bytes) {
+                    return isDormantGlyphNoop(glyphId, bytes);
+                }
+                return false;
+            }
             const targetDoc = this._docForId(documentId);
             if (targetDoc) {
                 return this._isRemoteUpdateNoop(
@@ -12524,13 +12639,6 @@ export class PatchSyncEngine {
                     targetDoc,
                     decodedUpdate
                 );
-            }
-            if (documentId.startsWith('glyph:')) {
-                const glyphId = documentId.slice('glyph:'.length);
-                const bytes = this._dormantGlyphStates.get(glyphId);
-                if (bytes) {
-                    return isDormantGlyphNoop(glyphId, bytes);
-                }
             }
             return false;
         }
@@ -14060,6 +14168,7 @@ export class PatchSyncEngine {
     /** Reset state (for tests). */
     reset(): void {
         this._changeLog = [];
+        this._stationIdByHistoryEntryId.clear();
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
         this._droppedCollaboratorTouchMaxSeq = null;
@@ -14708,6 +14817,7 @@ export class PatchSyncEngine {
     /** Explicit history wipe: drops every undo and redo target. Rebaseline must not call this implicitly. */
     truncateUndoHistory(): void {
         this._changeLog = [];
+        this._stationIdByHistoryEntryId.clear();
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
         this._droppedCollaboratorTouchMaxSeq = null;
@@ -16794,13 +16904,19 @@ export class PatchSyncEngine {
               )
             : orderedEntries;
         const itemRenames = this._collectGlyphRenamesFromEntries(replayEntries);
-        // An undo maps names back before it resolves documents; done here on
-        // a copy of the index, which is then restored untouched.
-        const nameMaps = this._snapshotGlyphNameMaps();
+        // An undo with glyph renames maps names back before it resolves
+        // documents; done here on a copy of the index, which is then restored
+        // untouched. Skip full-font map cloning/restoring when no undo renames
+        // are present.
+        const needsTempUndoNameRemap =
+            direction === 'undo' && itemRenames.length > 0;
+        const nameMaps = needsTempUndoNameRemap
+            ? this._snapshotGlyphNameMaps()
+            : null;
         const entriesByDocument = new Map<string, ChangeLogEntry[]>();
         const reached = new Set<string>();
         try {
-            if (direction === 'undo') {
+            if (needsTempUndoNameRemap) {
                 this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
             }
             for (const entry of replayEntries) {
@@ -16819,7 +16935,9 @@ export class PatchSyncEngine {
                 }
             }
         } finally {
-            this._restoreGlyphNameMaps(nameMaps);
+            if (nameMaps) {
+                this._restoreGlyphNameMaps(nameMaps);
+            }
         }
         // Font-core goes first: a drawing restored by undo (say of “Remove
         // station”) must find its station back in font-core.
@@ -16874,7 +16992,7 @@ export class PatchSyncEngine {
         }
         const path = this._toYDocPath(this._parseEntryPath(entry.path));
         if (
-            path.length >= 5 &&
+            path.length === 5 &&
             path[0] === 'glyphs' &&
             path[2] === 'layers' &&
             (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
@@ -17094,7 +17212,10 @@ export class PatchSyncEngine {
             return;
         }
         for (const index of sorted) {
-            this._changeLog.splice(index, 1);
+            const [removed] = this._changeLog.splice(index, 1);
+            if (removed?.id) {
+                this._stationIdByHistoryEntryId.delete(removed.id);
+            }
             if (this._lastLocalUpdateLogIndex > index) {
                 this._lastLocalUpdateLogIndex -= 1;
             }
@@ -17242,7 +17363,10 @@ export class PatchSyncEngine {
             this._applyFontSnapshot(replayValue);
             return;
         }
-        const path = this._toYDocPath(this._parseEntryPath(entry.path));
+        const path = this._resolveStationPathForHistoryEntry(
+            entry,
+            this._toYDocPath(this._parseEntryPath(entry.path))
+        );
         if (path[0] === 'glyphs' && path.length >= 2) {
             path[1] = this._liveGlyphName(String(path[1]), [
                 ...normalizeGlyphRenames(entry.glyphRenames),
@@ -17266,7 +17390,7 @@ export class PatchSyncEngine {
             return;
         }
         if (
-            path.length >= 5 &&
+            path.length === 5 &&
             path[0] === 'glyphs' &&
             path[2] === 'layers' &&
             (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
@@ -19479,7 +19603,12 @@ export class PatchSyncEngine {
         if (cut <= 0) {
             return;
         }
-        this._changeLog.splice(0, cut);
+        const trimmed = this._changeLog.splice(0, cut);
+        for (const removed of trimmed) {
+            if (removed?.id) {
+                this._stationIdByHistoryEntryId.delete(removed.id);
+            }
+        }
         invalidateHistoryStateCache(this._changeLog);
         this._lastLocalUpdateLogIndex = Math.max(
             0,
@@ -19525,7 +19654,9 @@ export class PatchSyncEngine {
     }
 
     private _appendChangeLogEntry(entry: ChangeLogEntry): void {
-        this._changeLog.push(normalizeChangeLogEntry(entry));
+        const normalized = normalizeChangeLogEntry(entry);
+        this._recordStationIdForHistoryEntry(normalized);
+        this._changeLog.push(normalized);
         this._trimChangeLogIfNeeded();
         this._notifyChangeLogListeners();
     }
@@ -19534,9 +19665,12 @@ export class PatchSyncEngine {
         if (!entries.length) {
             return;
         }
-        this._changeLog.push(
-            ...entries.map((entry) => normalizeChangeLogEntry(entry))
-        );
+        const normalizedEntries = entries.map((entry) => {
+            const normalized = normalizeChangeLogEntry(entry);
+            this._recordStationIdForHistoryEntry(normalized);
+            return normalized;
+        });
+        this._changeLog.push(...normalizedEntries);
         this._trimChangeLogIfNeeded();
         this._notifyChangeLogListeners();
     }

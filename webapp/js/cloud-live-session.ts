@@ -397,6 +397,7 @@ export class CloudLiveSession {
             adapter: CloudAdapter;
             unsubscribe: () => void;
             timer: ReturnType<typeof setTimeout> | null;
+            pendingCheckTimer: ReturnType<typeof setTimeout> | null;
         }
     >();
     _glyphSocketDrainMs = OUTBOUND_ACK_TIMEOUT_MS;
@@ -3211,7 +3212,13 @@ export class CloudLiveSession {
             adapter: CloudAdapter;
             unsubscribe: () => void;
             timer: ReturnType<typeof setTimeout> | null;
-        } = { adapter, unsubscribe: () => {}, timer: null };
+            pendingCheckTimer: ReturnType<typeof setTimeout> | null;
+        } = {
+            adapter,
+            unsubscribe: () => {},
+            timer: null,
+            pendingCheckTimer: null
+        };
         let settled = false;
         const settle = (outcome: 'acknowledged' | 'timeout'): void => {
             if (settled || this._glyphSocketDrains.get(documentId) !== drain) {
@@ -3222,6 +3229,7 @@ export class CloudLiveSession {
             this._closeDrainedGlyphSocket(documentId, adapter, outcome);
         };
         const checkSettled = (): void => {
+            drain.pendingCheckTimer = null;
             if (settled || this._glyphSocketDrains.get(documentId) !== drain) {
                 return;
             }
@@ -3241,14 +3249,16 @@ export class CloudLiveSession {
                 settle('acknowledged');
             }
         };
-        drain.unsubscribe = this._wal.onChange(() => {
-            if (!settled) {
-                // Defer past CloudAdapter._commitDurableTransactionDrop's
-                // post-acknowledgeMany pruning of _pendingOutboundPackets and
-                // _walWriteChains cleanup.
-                this._scheduleTimer(checkSettled, 0);
+        const scheduleCheckSettled = (): void => {
+            if (settled || drain.pendingCheckTimer !== null) {
+                return;
             }
-        });
+            // Defer past CloudAdapter._commitDurableTransactionDrop's
+            // post-acknowledgeMany pruning of _pendingOutboundPackets and
+            // _walWriteChains cleanup.
+            drain.pendingCheckTimer = this._scheduleTimer(checkSettled, 0);
+        };
+        drain.unsubscribe = this._wal.onChange(scheduleCheckSettled);
         drain.timer = this._scheduleTimer(
             () => settle('timeout'),
             this._glyphSocketDrainMs
@@ -3258,7 +3268,7 @@ export class CloudLiveSession {
             this._walWriteChains.has(documentId) ||
             this._wal.pendingCountFor(documentId) === 0
         ) {
-            this._scheduleTimer(checkSettled, 0);
+            scheduleCheckSettled();
         }
         recordCollabTrace('glyph-socket-drain', [], {
             document: documentId,
@@ -3277,6 +3287,11 @@ export class CloudLiveSession {
         if (drain.timer) {
             clearTimeout(drain.timer);
             this._timers.delete(drain.timer);
+        }
+        if (drain.pendingCheckTimer) {
+            clearTimeout(drain.pendingCheckTimer);
+            this._timers.delete(drain.pendingCheckTimer);
+            drain.pendingCheckTimer = null;
         }
     }
 

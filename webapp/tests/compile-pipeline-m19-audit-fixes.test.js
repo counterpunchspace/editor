@@ -254,6 +254,7 @@ describe('Mega-Round 19 compile-pipeline regressions', () => {
                 __esModule: true,
                 default: jest.fn().mockResolvedValue(undefined),
                 version: jest.fn(() => 'test-1.0'),
+                reset_ydoc_set: jest.fn(),
                 open_font_file_sparse: jest.fn(() => rawEnvelope)
             };
             jest.doMock('../wasm-dist/babelfont_fontc_web.js', () => wasmMock);

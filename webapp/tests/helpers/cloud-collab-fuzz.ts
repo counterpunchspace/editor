@@ -52,6 +52,7 @@ export const FUZZ_GLYPHS = [
     'i',
     'idieresis',
     'adieresis.ss01',
+    'a_o',
     'p',
     'q',
     ...Object.keys(FUZZ_ARABIC_GLYPHS)
@@ -59,7 +60,8 @@ export const FUZZ_GLYPHS = [
 
 /** Text that shapes to every fuzz glyph, so the compiled check sees all. */
 // U+E001 maps to adieresis.ss01 only while a Unicode edit has added it.
-export const FUZZ_TEXT = 'lnmıaoäáöiï̈́̇pq\u0628\u0627\u0631';
+// U+E002 maps to a_o (multi-base automatic ligature exercising kerning recomposition).
+export const FUZZ_TEXT = 'lnmıaoäáöiï̈́̇pq\u0628\u0627\u0631';
 
 /**
  * `p` takes the outline-structure edits (points and contours added and
@@ -101,7 +103,8 @@ export const FUZZ_COMPOSITES = [
     'aacute',
     'odieresis',
     'i',
-    'idieresis'
+    'idieresis',
+    'a_o'
 ];
 export const FUZZ_KERN_PAIRS = [
     'a:o',
@@ -375,6 +378,7 @@ export function makeFuzzFontJson(familyName: string): string {
         'i': [0x69],
         'idieresis': [0xef],
         'adieresis.ss01': [0xe000],
+        'a_o': [0xe002],
         'p': [0x70],
         'q': [0x71]
     };
@@ -468,6 +472,25 @@ export function makeFuzzFontJson(familyName: string): string {
                 id,
                 master: { type: 'DefaultForMaster', master: id },
                 shapes: [component('adieresis', 0, 0)],
+                anchors: [],
+                guides: [],
+                format_specific: {}
+            })),
+            exported: true,
+            format_specific: {}
+        },
+        {
+            name: 'a_o',
+            category: 'Ligature',
+            codepoints: codepoints['a_o'],
+            layers: FUZZ_STATIONS.map(({ id }) => ({
+                width: bases.a[id].width + bases.o[id].width,
+                id,
+                master: { type: 'DefaultForMaster', master: id },
+                shapes: [
+                    component('a', 0, 0),
+                    component('o', bases.a[id].width, 0)
+                ],
                 anchors: [],
                 guides: [],
                 format_specific: {}
@@ -609,6 +632,8 @@ export type FuzzSnapshot = {
     catalog: Record<string, number[]>;
     /** Font-wide data: axes, stations, instances and font info. */
     font: Record<string, unknown>;
+    /** Stored font-deps edges (`sourceName -> targetName -> kind`). */
+    deps: Record<string, Record<string, string>>;
 };
 
 /**
@@ -810,11 +835,15 @@ export async function readFuzzConvergeState(
                 automatic: boolean
             ) => {
                 const scale = (transform?.scale ?? [1, 1]).map(round);
+                const rotation = round(transform?.rotation ?? 0);
+                const skew = (transform?.skew ?? [0, 0]).map(round);
                 return {
                     reference,
                     translation: (transform?.translation ?? [0, 0]).map(round),
                     automatic,
-                    ...(scale[0] !== 1 || scale[1] !== 1 ? { scale } : {})
+                    ...(scale[0] !== 1 || scale[1] !== 1 ? { scale } : {}),
+                    ...(rotation !== 0 ? { rotation } : {}),
+                    ...(skew[0] !== 0 || skew[1] !== 0 ? { skew } : {})
                 };
             };
             // Model shapes, for drawings the model reaches.
@@ -856,6 +885,19 @@ export async function readFuzzConvergeState(
                     ])
                     .sort((left: any, right: any) =>
                         String(left[0]).localeCompare(String(right[0]))
+                    );
+            const guidesOf = (guides: any[]) =>
+                (guides ?? [])
+                    .map((guide: any) => [
+                        String(guide?.name ?? ''),
+                        round(guide?.pos?.x ?? 0),
+                        round(guide?.pos?.y ?? 0),
+                        round(guide?.pos?.angle ?? 0)
+                    ])
+                    .sort((left: any, right: any) =>
+                        JSON.stringify(left).localeCompare(
+                            JSON.stringify(right)
+                        )
                     );
             const glyphs: Record<string, unknown> = {};
             const props: Record<string, unknown> = {};
@@ -952,6 +994,9 @@ export async function readFuzzConvergeState(
                                     : (layer.shapes ?? []).map(rawShape),
                                 anchors: anchorsOf(
                                     drawing ? drawing.anchors : layer.anchors
+                                ),
+                                guides: guidesOf(
+                                    drawing ? drawing.guides : layer.guides
                                 )
                             }
                         ];
@@ -991,7 +1036,7 @@ export async function readFuzzConvergeState(
             const sortedPairs = (pairs: Record<string, number>) =>
                 Object.fromEntries(
                     Object.entries(pairs)
-                        .filter(([, value]) => value !== 0 && value != null)
+                        .filter(([, value]) => value != null)
                         .sort(([left], [right]) => left.localeCompare(right))
                         .map(([pair, value]) => [pair, round(value) as number])
                 );
@@ -1035,7 +1080,8 @@ export async function readFuzzConvergeState(
                         id: raw.id ?? null,
                         name: plainDefined(raw.name),
                         location: plainDefined(raw.location),
-                        metrics: plainDefined(raw.metrics)
+                        metrics: plainDefined(raw.metrics),
+                        guides: guidesOf(raw.guides)
                     };
                 }),
                 instances: (font?.instances ?? []).map((instance: any) => {
@@ -1082,6 +1128,42 @@ export async function readFuzzConvergeState(
                       assetId: (session?._options?.assetId as string) || ''
                   }
                 : null;
+            const depsEdges: Record<string, Record<string, string>> = {};
+            const depsMap = bridge?.depsDoc?.getMap?.('deps');
+            const rawEdgesMap = depsMap?.get?.('edges');
+            if (rawEdgesMap && typeof rawEdgesMap.forEach === 'function') {
+                const nameById: Map<string, string> =
+                    w.changeBridge?._glyphNameById ?? new Map();
+                const labelOf = (glyphId: string) =>
+                    nameById.get(glyphId) ?? `id:${glyphId}`;
+                const unsorted: Array<[string, Record<string, string>]> = [];
+                rawEdgesMap.forEach((value: any, sourceId: string) => {
+                    if (!value || typeof value.forEach !== 'function') {
+                        return;
+                    }
+                    const targetEntries: Array<[string, string]> = [];
+                    value.forEach((kind: unknown, targetId: string) => {
+                        if (
+                            kind === 'component' ||
+                            kind === 'metrics-key' ||
+                            kind === 'both'
+                        ) {
+                            targetEntries.push([labelOf(targetId), kind]);
+                        }
+                    });
+                    if (targetEntries.length) {
+                        targetEntries.sort(([a], [b]) => a.localeCompare(b));
+                        unsorted.push([
+                            labelOf(sourceId),
+                            Object.fromEntries(targetEntries)
+                        ]);
+                    }
+                });
+                unsorted.sort(([a], [b]) => a.localeCompare(b));
+                for (const [source, targets] of unsorted) {
+                    depsEdges[source] = targets;
+                }
+            }
             const snapshot = {
                 glyphs,
                 props,
@@ -1091,7 +1173,8 @@ export async function readFuzzConvergeState(
                 featureSet,
                 groups,
                 catalog,
-                font: fontData
+                font: fontData,
+                deps: depsEdges
             };
             // Canonical flattened key→value map matching Node's `flatten()`
             // bit-for-bit, sorted by key and SHA-256 hashed so peer windows
@@ -1135,6 +1218,7 @@ export async function readFuzzConvergeState(
             flattened.groups = JSON.stringify(snapshot.groups);
             flattened.features = JSON.stringify(snapshot.features);
             flattened.featureset = JSON.stringify(snapshot.featureSet);
+            flattened.deps = JSON.stringify(snapshot.deps);
             for (const [part, value] of Object.entries(snapshot.font)) {
                 flattened[`font:${part}`] = JSON.stringify(value);
             }
@@ -1594,6 +1678,27 @@ export type ExtendedFuzzEdit =
           dx: number;
           dy: number;
           scale: number;
+          rotation?: number;
+          skew?: [number, number];
+      }
+    | {
+          kind: 'shape-reorder';
+          glyph: string;
+          master: FuzzStationId;
+          shape: number;
+          command: 'forward' | 'backward';
+      }
+    | {
+          kind: 'guide';
+          scope: 'drawing' | 'station';
+          glyph?: string;
+          master: FuzzStationId;
+          op: 'add' | 'move' | 'remove';
+          index: number;
+          name: string;
+          x: number;
+          y: number;
+          angle: number;
       }
     | {
           kind: 'anchor-add';
@@ -1716,6 +1821,8 @@ const EXTENDED_KINDS = new Set<string>([
     'component-decompose',
     'component-swap',
     'component-transform',
+    'shape-reorder',
+    'guide',
     'anchor-add',
     'anchor-remove',
     'anchor-rename',
@@ -1742,7 +1849,9 @@ export function isExtendedFuzzEdit(edit: FuzzEdit): edit is ExtendedFuzzEdit {
 
 function describeExtendedFuzzEdit(edit: ExtendedFuzzEdit): string {
     const at =
-        'glyph' in edit ? `${edit.glyph}/${edit.master}` : `${edit.master}`;
+        'glyph' in edit && edit.glyph
+            ? `${edit.glyph}/${edit.master}`
+            : `${edit.master}`;
     switch (edit.kind) {
         case 'node-insert':
         case 'node-remove':
@@ -1766,7 +1875,11 @@ function describeExtendedFuzzEdit(edit: ExtendedFuzzEdit): string {
         case 'component-swap':
             return `component-swap ${at} shape ${edit.shape} to ${edit.reference}`;
         case 'component-transform':
-            return `component-transform ${at} shape ${edit.shape} by (${edit.dx}, ${edit.dy}) scale ${edit.scale}`;
+            return `component-transform ${at} shape ${edit.shape} by (${edit.dx}, ${edit.dy}) scale ${edit.scale}${edit.rotation ? ` rot ${edit.rotation}` : ''}${edit.skew && (edit.skew[0] || edit.skew[1]) ? ` skew [${edit.skew.join(',')}]` : ''}`;
+        case 'shape-reorder':
+            return `shape-reorder ${at} shape ${edit.shape} ${edit.command}`;
+        case 'guide':
+            return `guide ${edit.scope} ${edit.op} ${at}${edit.op === 'remove' ? ` #${edit.index}` : ` ${edit.name} (${edit.x}, ${edit.y}, ${edit.angle}°)`}`;
         case 'anchor-add':
             return `anchor-add ${at} ${edit.name} at (${edit.x}, ${edit.y})`;
         case 'anchor-remove':
@@ -2236,7 +2349,7 @@ async function applyExtendedFuzzEdit(
                     bridge.endTransaction();
                 }
             };
-            const glyphName = 'glyph' in step ? step.glyph : '';
+            const glyphName = 'glyph' in step && step.glyph ? step.glyph : '';
             const glyph = glyphName ? font.findGlyph(glyphName) : null;
             const atStation = (id: string) => {
                 const drawing = glyph.findDrawingById(id);
@@ -2524,8 +2637,17 @@ async function applyExtendedFuzzEdit(
                     canvas.dispatchEvent(new KeyboardEvent('keydown', init));
                     canvas.dispatchEvent(new KeyboardEvent('keyup', init));
                     const deadline = Date.now() + 5000;
+                    const nudgeBackoff = [5, 10, 20, 50];
+                    let nudgeAttempt = 0;
                     while (current() === before && Date.now() < deadline) {
-                        await new Promise((resolve) => setTimeout(resolve, 50));
+                        const delay =
+                            nudgeBackoff[
+                                Math.min(nudgeAttempt, nudgeBackoff.length - 1)
+                            ];
+                        nudgeAttempt += 1;
+                        await new Promise((resolve) =>
+                            setTimeout(resolve, delay)
+                        );
                     }
                     await editor.flushPendingKeyboardPreviewCommit?.();
                     editor.selectedPoints = [];
@@ -2610,7 +2732,13 @@ async function applyExtendedFuzzEdit(
                             component.transform = {
                                 ...transform,
                                 translation: [x + step.dx, y + step.dy],
-                                scale: [step.scale, step.scale]
+                                scale: [step.scale, step.scale],
+                                ...(step.rotation !== undefined
+                                    ? { rotation: step.rotation }
+                                    : {}),
+                                ...(step.skew !== undefined
+                                    ? { skew: [...step.skew] }
+                                    : {})
                             };
                             // As the editor does: an automatically aligned
                             // composite keeps the scale and is placed again.
@@ -2619,6 +2747,80 @@ async function applyExtendedFuzzEdit(
                             drawing.rebuildAutomaticComposition?.();
                         }
                     );
+                    break;
+                case 'shape-reorder':
+                    outline('Reorder shapes', () => {
+                        atStation(step.master).moveShapes(
+                            [step.shape],
+                            step.command
+                        );
+                        for (const variation of glyph.featureVariations ?? []) {
+                            const first = variation.drawings?.[0];
+                            if (first) {
+                                first.moveShapes([step.shape], step.command);
+                            }
+                        }
+                    });
+                    break;
+                case 'guide':
+                    if (step.scope === 'drawing') {
+                        outline('Edit guide', () => {
+                            const drawing = atStation(step.master);
+                            if (step.op === 'add') {
+                                drawing.addGuide(
+                                    {
+                                        x: step.x,
+                                        y: step.y,
+                                        angle: step.angle
+                                    },
+                                    step.name
+                                );
+                            } else if (step.op === 'move') {
+                                const guide = drawing.guides[step.index];
+                                if (guide) {
+                                    guide.pos = {
+                                        x: step.x,
+                                        y: step.y,
+                                        angle: step.angle
+                                    };
+                                }
+                            } else {
+                                drawing.removeGuide(step.index);
+                            }
+                        });
+                    } else {
+                        fontInfo('Edit station guide', () => {
+                            const station = font.stations.find(
+                                (item: any) => item.id === step.master
+                            );
+                            if (!station) {
+                                throw new Error(
+                                    `Station ${step.master} not found`
+                                );
+                            }
+                            if (step.op === 'add') {
+                                station.addGuide(
+                                    {
+                                        x: step.x,
+                                        y: step.y,
+                                        angle: step.angle
+                                    },
+                                    step.name
+                                );
+                            } else if (step.op === 'move') {
+                                const guide = station.guides[step.index];
+                                if (guide) {
+                                    guide.pos = {
+                                        x: step.x,
+                                        y: step.y,
+                                        angle: step.angle
+                                    };
+                                }
+                            } else {
+                                station.removeGuide(step.index);
+                            }
+                        });
+                    }
                     break;
                 case 'anchor-add':
                     outline('Add anchor', () => {
@@ -2915,7 +3117,9 @@ async function applyExtendedFuzzEdit(
                 (entry) => entry.undoScope === 'glyph'
             );
             const stepGlyph =
-                'glyph' in step ? (step as { glyph?: string }).glyph : null;
+                'glyph' in step && step.glyph
+                    ? (step as { glyph?: string }).glyph
+                    : null;
             const fontScoped =
                 hasNonGlyphPath ||
                 lastEntries.some((entry) => entry.undoScope === 'font');
@@ -2941,8 +3145,10 @@ async function applyExtendedFuzzEdit(
 export function isFontWideFuzzEdit(edit: FuzzEdit): boolean {
     return (
         !('glyph' in edit) ||
+        !edit.glyph ||
         edit.kind === 'kern-group' ||
-        edit.kind === 'unicode'
+        edit.kind === 'unicode' ||
+        (edit.kind === 'guide' && edit.scope === 'station')
     );
 }
 
@@ -3115,6 +3321,56 @@ export function metricsKeyMismatches(snapshot: FuzzSnapshot): string[] {
         }
     }
     return mismatches;
+}
+
+/**
+ * Expected `font-deps` edges derived directly from the live model snapshot
+ * (components across every drawing + glyph-level metrics keys), matching
+ * `buildFontDepsIndex` (`filesystem-plugins/cloud-font-deps.ts`).
+ */
+export function expectedFontDepsFromSnapshot(
+    snapshot: FuzzSnapshot
+): Record<string, Record<string, string>> {
+    const liveNames = new Set(
+        Object.entries(snapshot.glyphs)
+            .filter(([, layers]) => layers !== null)
+            .map(([name]) => name)
+    );
+    const merge = (
+        prev: string | undefined,
+        next: 'component' | 'metrics-key'
+    ): string => (!prev || prev === next ? next : 'both');
+    const result: Record<string, Record<string, string>> = {};
+    for (const name of [...liveNames].sort()) {
+        const targets: Record<string, string> = {};
+        const layers = (snapshot.glyphs[name] ?? {}) as Record<string, any>;
+        for (const drawing of Object.values(layers)) {
+            for (const shape of drawing?.shapes ?? []) {
+                const ref = shape?.reference;
+                if (
+                    typeof ref === 'string' &&
+                    ref !== name &&
+                    liveNames.has(ref)
+                ) {
+                    targets[ref] = merge(targets[ref], 'component');
+                }
+            }
+        }
+        const glyphProps = snapshot.props[name] as any;
+        for (const side of ['leftMetricsKey', 'rightMetricsKey'] as const) {
+            const parsed = parseMetricsKey(glyphProps?.[side]);
+            if (parsed && parsed[0] !== name && liveNames.has(parsed[0])) {
+                targets[parsed[0]] = merge(targets[parsed[0]], 'metrics-key');
+            }
+        }
+        const sortedTargets = Object.entries(targets).sort(([a], [b]) =>
+            a.localeCompare(b)
+        );
+        if (sortedTargets.length) {
+            result[name] = Object.fromEntries(sortedTargets);
+        }
+    }
+    return result;
 }
 
 /** The glyphs whose normalised data differs between two snapshots. */

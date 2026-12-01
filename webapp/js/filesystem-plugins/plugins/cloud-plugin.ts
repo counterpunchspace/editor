@@ -3586,10 +3586,16 @@ export class CloudPlugin extends FilesystemPlugin {
                         }
                     }
                 }
-                if (pending.depsGlyphs.size > 0) {
+                if (
+                    pending.depsGlyphs.size > 0 ||
+                    pending.deletedGlyphIds.size > 0
+                ) {
                     window.patchSyncEngine?.syncFontDepsFromFontJson?.(
                         fontJson,
-                        [...pending.depsGlyphs]
+                        [...pending.depsGlyphs],
+                        pending.deletedGlyphIds.size > 0
+                            ? [...pending.deletedGlyphIds]
+                            : undefined
                     );
                 }
                 if (

@@ -114,6 +114,7 @@ import {
     loadFuzzFont,
     openFuzzGlyph,
     runFuzzWindowPrep,
+    expectedFontDepsFromSnapshot,
     metricsKeyMismatches,
     parseMetricsKey,
     readChangeLogTail,
@@ -231,6 +232,7 @@ function flatten(snapshot: FuzzSnapshot): Record<string, string> {
     values.groups = JSON.stringify(snapshot.groups);
     values.features = JSON.stringify(snapshot.features);
     values.featureset = JSON.stringify(snapshot.featureSet);
+    values.deps = JSON.stringify(snapshot.deps);
     for (const [part, value] of Object.entries(snapshot.font)) {
         values[`font:${part}`] = JSON.stringify(value);
     }
@@ -775,6 +777,8 @@ test.describe('cloud collaboration fuzz', () => {
             };
             let lastConvergedAt = 0;
             let lastConvergedTrafficSig: string | null = null;
+            let lastConvergedMainHash: string | undefined;
+            let lastConvergedMainSnapshot: FuzzSnapshot | null = null;
             let lastConvergedMainRoomMeta: {
                 glyphNameEntries: Array<[string, string]>;
                 layoutIds: string[];
@@ -800,8 +804,9 @@ test.describe('cloud collaboration fuzz', () => {
                 const reference = windows[0];
                 const deadline = Date.now() + timeout;
                 let attempt = 0;
-                let lastMainHash: string | undefined;
-                let lastMainSnapshot: FuzzSnapshot | null = null;
+                let lastMainHash: string | undefined = lastConvergedMainHash;
+                let lastMainSnapshot: FuzzSnapshot | null =
+                    lastConvergedMainSnapshot;
                 for (;;) {
                     const states = await Promise.all(
                         windows.map((window) =>
@@ -934,6 +939,8 @@ test.describe('cloud collaboration fuzz', () => {
                         lastConvergedAt = Date.now();
                         lastConvergedTrafficSig =
                             roomTrafficQuietSignature(roomTraffic);
+                        lastConvergedMainHash = referenceHash;
+                        lastConvergedMainSnapshot = snapshot;
                         lastConvergedMainRoomMeta = states[0].roomMeta ?? null;
                         if (activeProfile) {
                             activeProfile.convergeMs = Math.round(
@@ -1145,6 +1152,10 @@ test.describe('cloud collaboration fuzz', () => {
                     metricsKeyMismatches(snapshot),
                     `${label}: metrics keys`
                 ).toEqual([]);
+                expect(
+                    snapshot.deps,
+                    `${label}: font-deps edges match model`
+                ).toEqual(expectedFontDepsFromSnapshot(snapshot));
                 const checkBinaryForWindow = async (
                     window: FuzzWindow,
                     precollected?: Awaited<
@@ -1889,6 +1900,30 @@ test.describe('cloud collaboration fuzz', () => {
             const kernEdit = (): FuzzEdit => {
                 const station = pick(FUZZ_STATIONS).id;
                 const rtl = random() < 0.2;
+                // Occasionally write an explicit 0 glyph-pair exception over a
+                // non-zero group pair (`@L:a` or `o:@A`) so explicit 0 kerning
+                // is exercised in both Y.Doc sync and compiled GPOS.
+                if (!rtl && random() < 0.15) {
+                    const zeroCandidates: string[] = [];
+                    if (snapshot.kerning[station]?.['@L:a']) {
+                        zeroCandidates.push('l:a');
+                    }
+                    if (snapshot.kerning[station]?.['o:@A']) {
+                        zeroCandidates.push('o:a');
+                    }
+                    const chosen = zeroCandidates.find(
+                        (candidate) =>
+                            snapshot.kerning[station]?.[candidate] !== 0
+                    );
+                    if (chosen) {
+                        return {
+                            kind: 'kern',
+                            master: station,
+                            pair: chosen,
+                            value: 0
+                        };
+                    }
+                }
                 // Right-to-left kerning is for Arabic glyphs only.
                 const pair = rtl ? pick(FUZZ_RTL_KERN_PAIRS) : kernPairKey();
                 const current =
@@ -1922,6 +1957,21 @@ test.describe('cloud collaboration fuzz', () => {
             };
             const kernGroupEdit = (): FuzzEdit => {
                 const side = pick(['first', 'second'] as const);
+                // Occasionally toggle Arabic `reh-ar` in the RTL kerning groups
+                // (`ALEF` on first side, `BEH` on second side).
+                if (random() < 0.25) {
+                    const group = side === 'first' ? 'ALEF' : 'BEH';
+                    const glyph = 'reh-ar';
+                    const members = snapshot.groups[side]?.[group] ?? [];
+                    return {
+                        kind: 'kern-group',
+                        master: FUZZ_STATIONS[0].id,
+                        glyph,
+                        group,
+                        include: !members.includes(glyph),
+                        side
+                    };
+                }
                 // `L` and `A` are kerned; the fuzz's own groups are not, so
                 // deleting them leaves no pair without its group.
                 const group = pick(
@@ -2175,6 +2225,7 @@ test.describe('cloud collaboration fuzz', () => {
                     const scaleChoices = [0.9, 1, 1.1].filter(
                         (s) => Math.abs(s - currentScale) > 1e-6
                     );
+                    const includeAffine = random() < 0.35;
                     return {
                         kind,
                         glyph: Q,
@@ -2184,10 +2235,71 @@ test.describe('cloud collaboration fuzz', () => {
                         dy: delta(30),
                         scale: pick(
                             scaleChoices.length ? scaleChoices : [0.9, 1.1]
-                        )
+                        ),
+                        ...(includeAffine
+                            ? {
+                                  rotation: pick([-10, 0, 10]),
+                                  skew: pick([
+                                      [0, 0],
+                                      [5, 0],
+                                      [0, -5]
+                                  ] as Array<[number, number]>)
+                              }
+                            : {})
                     };
                 }
                 return { kind, glyph: Q, master, shape };
+            };
+            const shapeReorderEdit = (): FuzzEdit => {
+                const candidates = [P, Q].filter(
+                    (glyph) => shapesOf(glyph, 'M1').length >= 2
+                );
+                if (!candidates.length) {
+                    return contourAddEdit();
+                }
+                const glyph = pick(candidates);
+                const count = shapesOf(glyph, 'M1').length;
+                const shape = Math.floor(random() * count);
+                const command: 'forward' | 'backward' =
+                    shape === 0
+                        ? 'forward'
+                        : shape === count - 1
+                          ? 'backward'
+                          : pick(['forward', 'backward'] as const);
+                return {
+                    kind: 'shape-reorder',
+                    glyph,
+                    master: pick(FUZZ_STATIONS).id,
+                    shape,
+                    command
+                };
+            };
+            const guideEdit = (): FuzzEdit => {
+                const scope = pick(['drawing', 'station'] as const);
+                const master = pick(FUZZ_STATIONS).id;
+                const guides: any[] =
+                    scope === 'drawing'
+                        ? ((snapshot.glyphs[P] as any)?.[master]?.guides ?? [])
+                        : (((snapshot.font as any).stations ?? []).find(
+                              (station: any) => station.id === master
+                          )?.guides ?? []);
+                const op: 'add' | 'move' | 'remove' = !guides.length
+                    ? 'add'
+                    : pick(['add', 'move', 'move', 'remove'] as const);
+                const index =
+                    op === 'add' ? 0 : Math.floor(random() * guides.length);
+                return {
+                    kind: 'guide',
+                    scope,
+                    ...(scope === 'drawing' ? { glyph: P } : {}),
+                    master,
+                    op,
+                    index,
+                    name: `g${Math.floor(random() * 100)}`,
+                    x: 50 + Math.floor(random() * 400),
+                    y: Math.floor(random() * 600) - 100,
+                    angle: pick([0, 45, 90, 135])
+                };
             };
             // Anchors the composites do not depend on.
             const ownAnchors = (glyph: string) =>
@@ -2537,6 +2649,12 @@ test.describe('cloud collaboration fuzz', () => {
                     weight: 1,
                     make: () => componentEdit('component-transform')
                 },
+                {
+                    kinds: ['shape-reorder'],
+                    weight: 1,
+                    make: shapeReorderEdit
+                },
+                { kinds: ['guide'], weight: 2, make: guideEdit },
                 { kinds: ['anchor-add'], weight: 1, make: anchorAddEdit },
                 {
                     kinds: ['anchor-remove'],
@@ -3963,11 +4081,14 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 2c: a glyph is added, renamed, edited and deleted ──
-            // Each step in another window; every window must follow.
+            // ── Phase 2c: a glyph is added, referenced, renamed, edited and deleted ──
+            // Each step in another window; every window must follow, including
+            // cross-shard reference rewrites (components, metrics keys, kerning,
+            // groups) and font-deps pruning on delete.
             {
                 const added = 'fuzz.new';
                 const renamed = 'fuzz.renamed';
+                const referencing = 'fuzz.comp';
                 const presence = async (names: string[]) =>
                     JSON.stringify(
                         await Promise.all(
@@ -3989,10 +4110,11 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                 const expectPresence = async (
                     label: string,
-                    expected: boolean[]
+                    expected: boolean[],
+                    names: string[] = [added, renamed]
                 ) => {
                     await expect
-                        .poll(() => presence([added, renamed]), {
+                        .poll(() => presence(names), {
                             timeout: 90000,
                             message: `glyph lifecycle: ${label}`
                         })
@@ -4005,6 +4127,70 @@ test.describe('cloud collaboration fuzz', () => {
                     (window as any).currentFontModel.addGlyph(name, 'Base');
                 }, added);
                 await expectPresence('added', [true, false]);
+                // Owner adds a referencing glyph (`fuzz.comp`) with a component
+                // and metrics key pointing at `fuzz.new`, plus a kerning pair
+                // and group membership, to exercise cross-shard rename & delete.
+                record(
+                    `glyph lifecycle: M adds ${referencing} referencing ${added}`
+                );
+                await mainPage.evaluate(
+                    async ({ target, comp }) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        font.addGlyph(comp, 'Base');
+                        bridge.beginTransaction(
+                            'Add referenced glyph links',
+                            null,
+                            {
+                                compileChangeSource: 'component-property',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const compGlyph = font.findGlyph(comp);
+                            for (const drawing of compGlyph.drawings ?? []) {
+                                drawing.addComponent(target, {
+                                    translation: [0, 0],
+                                    scale: [1, 1],
+                                    rotation: 0,
+                                    skew: [0, 0]
+                                });
+                            }
+                            compGlyph.rightMetricsKey = `=${target}`;
+                            const station = font.stations.find(
+                                (s: any) => s.id === 'M1'
+                            );
+                            if (station) {
+                                station.kerning = {
+                                    ...station.kerning,
+                                    [`${target}:o`]: -25
+                                };
+                            }
+                            const firstGroups = JSON.parse(
+                                JSON.stringify(font.first_kern_groups ?? {})
+                            );
+                            firstGroups.L = [
+                                ...(firstGroups.L ?? []).filter(
+                                    (m: string) => m !== target
+                                ),
+                                target
+                            ];
+                            font.first_kern_groups = firstGroups;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                    },
+                    { target: added, comp: referencing }
+                );
+                await expectPresence(
+                    'referencing added',
+                    [true, false, true],
+                    [added, renamed, referencing]
+                );
+                snapshot = await checkAll('glyph lifecycle: referenced added');
+                expect(snapshot.deps[referencing]?.[added]).toBe('both');
                 // Another browser renames it while the adding window has it.
                 record(`glyph lifecycle: O2 renames ${added} to ${renamed}`);
                 await ownerSecondPage.evaluate(
@@ -4016,6 +4202,25 @@ test.describe('cloud collaboration fuzz', () => {
                     { from: added, to: renamed }
                 );
                 await expectPresence('renamed', [false, true]);
+                snapshot = await checkAll('glyph lifecycle: referenced rename');
+                expect(
+                    (snapshot.glyphs[referencing] as any)?.M1?.shapes?.[0]
+                        ?.reference,
+                    'component reference followed glyph rename'
+                ).toBe(renamed);
+                expect(
+                    (snapshot.props[referencing] as any)?.rightMetricsKey,
+                    'metrics key followed glyph rename'
+                ).toBe(`=${renamed}`);
+                expect(
+                    snapshot.kerning.M1?.[`${renamed}:o`],
+                    'kerning pair followed glyph rename'
+                ).toBe(-25);
+                expect(
+                    snapshot.groups.first?.L ?? [],
+                    'kerning group followed glyph rename'
+                ).toContain(renamed);
+                expect(snapshot.deps[referencing]?.[renamed]).toBe('both');
                 const width = 400 + delta(50);
                 const station = pick(FUZZ_STATIONS).id;
                 record(
@@ -4064,17 +4269,31 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toBe(JSON.stringify(windows.map(() => width)));
-                record(`glyph lifecycle: L2 deletes ${renamed}`);
-                await inviteeLinkedPage.evaluate((name) => {
-                    (window as any).currentFontModel.deleteGlyphs([name]);
-                }, renamed);
-                await expectPresence('deleted', [false, false]);
+                record(
+                    `glyph lifecycle: L2 deletes ${referencing} and ${renamed}`
+                );
+                await inviteeLinkedPage.evaluate(
+                    ({ comp, target }) => {
+                        (window as any).currentFontModel.deleteGlyphs([
+                            comp,
+                            target
+                        ]);
+                    },
+                    { comp: referencing, target: renamed }
+                );
+                await expectPresence(
+                    'deleted',
+                    [false, false, false],
+                    [added, renamed, referencing]
+                );
                 record(`glyph lifecycle: O2 adds ${renamed} again`);
                 await ownerSecondPage.evaluate((name) => {
                     (window as any).currentFontModel.addGlyph(name, 'Base');
                 }, renamed);
                 await expectPresence('added again', [false, true]);
                 snapshot = await checkAll('glyph lifecycle');
+                expect(snapshot.deps[referencing]).toBeUndefined();
+                expect(snapshot.kerning.M1?.[`${renamed}:o`]).toBeUndefined();
                 step++;
             }
 
@@ -4187,6 +4406,56 @@ test.describe('cloud collaboration fuzz', () => {
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                 }, stationId);
                 snapshot = await checkAll('station lifecycle: edited');
+                record('station lifecycle: O2 moves new station to wght 550');
+                await ownerSecondPage.evaluate(async (id) => {
+                    const w = window as any;
+                    const idx = (w.currentFontModel.stations ?? []).findIndex(
+                        (item: any) => item.id === id
+                    );
+                    if (idx < 0) {
+                        throw new Error(`Station ${id} not found`);
+                    }
+                    w.fontInfoManager.commitStationLocationValue(
+                        idx,
+                        'wght',
+                        550
+                    );
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                }, stationId);
+                snapshot = await checkAll('station lifecycle: location');
+                expect(
+                    ((snapshot.font as any).stations ?? []).find(
+                        (s: any) => s.id === stationId
+                    )?.location?.wght,
+                    'station location updated'
+                ).toBe(550);
+                record('station lifecycle: M reorders stations');
+                const kerningBeforeReorder = JSON.stringify({
+                    M1: snapshot.kerning.M1,
+                    M2: snapshot.kerning.M2
+                });
+                await mainPage.evaluate(async (id) => {
+                    const w = window as any;
+                    const idx = (w.currentFontModel.stations ?? []).findIndex(
+                        (item: any) => item.id === id
+                    );
+                    if (idx > 0) {
+                        w.fontInfoManager.reorderStationsList(idx, 0);
+                    }
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                }, stationId);
+                snapshot = await checkAll('station lifecycle: reordered');
+                expect(
+                    ((snapshot.font as any).stations ?? [])[0]?.id,
+                    'reordered station moved to index 0'
+                ).toBe(stationId);
+                expect(
+                    JSON.stringify({
+                        M1: snapshot.kerning.M1,
+                        M2: snapshot.kerning.M2
+                    }),
+                    'kerning stayed attached to station IDs across reorder'
+                ).toBe(kerningBeforeReorder);
                 record('station lifecycle: O2 removes it');
                 await ownerSecondPage.evaluate(async (id) => {
                     const w = window as any;
@@ -4200,6 +4469,125 @@ test.describe('cloud collaboration fuzz', () => {
                     ),
                     'only the fixture stations are left'
                 ).toEqual(FUZZ_STATIONS.map((station) => station.id));
+            }
+
+            // ── Phase 2e: 5 windows edit the same glyph concurrently ─────
+            // Five orthogonal mutations on `p` (two different nodes on M1,
+            // an anchor on M1, M2 width, and a drawing guide on M1) must all
+            // merge without clobbering or late child-map creation.
+            {
+                const pM1Before = (snapshot.glyphs[P] as any)?.M1;
+                const pM2Before = (snapshot.glyphs[P] as any)?.M2;
+                const firstContourIdx = contoursOf(P)[0];
+                const firstNodes =
+                    firstContourIdx !== undefined
+                        ? (pM1Before?.shapes?.[firstContourIdx]?.nodes ?? [])
+                        : [];
+                if (firstContourIdx !== undefined && firstNodes.length >= 3) {
+                    const node0Before = [...firstNodes[0]];
+                    const node2Before = [...firstNodes[2]];
+                    const widthM2Before = pM2Before.width;
+                    const pAnchors: string[] = (pM1Before?.anchors ?? []).map(
+                        (a: any) => a[0]
+                    );
+                    const anchorEditForO2: FuzzEdit = pAnchors.length
+                        ? {
+                              kind: 'anchor',
+                              glyph: P,
+                              master: 'M1',
+                              anchor: pAnchors[0],
+                              dx: 13,
+                              dy: -7
+                          }
+                        : {
+                              kind: 'anchor-add',
+                              glyph: P,
+                              master: 'M1',
+                              name: 'center',
+                              x: 155,
+                              y: 255
+                          };
+                    const plan: Array<[FuzzWindow, FuzzEdit]> = [
+                        [
+                            windows[0],
+                            {
+                                kind: 'outline',
+                                glyph: P,
+                                master: 'M1',
+                                shape: firstContourIdx,
+                                node: 0,
+                                dx: 7,
+                                dy: 3
+                            }
+                        ],
+                        [
+                            windows[3],
+                            {
+                                kind: 'outline',
+                                glyph: P,
+                                master: 'M1',
+                                shape: firstContourIdx,
+                                node: 2,
+                                dx: -5,
+                                dy: 9
+                            }
+                        ],
+                        [windows[2], anchorEditForO2],
+                        [
+                            windows[1],
+                            { kind: 'width', glyph: P, master: 'M2', dw: 13 }
+                        ],
+                        [
+                            windows[4],
+                            {
+                                kind: 'guide',
+                                scope: 'drawing',
+                                glyph: P,
+                                master: 'M1',
+                                op: 'add',
+                                index: 0,
+                                name: 'concurrent',
+                                x: 123,
+                                y: 456,
+                                angle: 0
+                            }
+                        ]
+                    ];
+                    for (const [win, edit] of plan) {
+                        record(
+                            `same glyph burst: ${win.name} ${describeFuzzEdit(edit)}`
+                        );
+                    }
+                    await paintTiles();
+                    await Promise.all(
+                        plan.map(([win, edit]) => applyFuzzEdit(win.page, edit))
+                    );
+                    snapshot = await checkAll('same glyph concurrent burst');
+                    const pM1After = (snapshot.glyphs[P] as any).M1;
+                    const pM2After = (snapshot.glyphs[P] as any).M2;
+                    expect(
+                        pM1After.shapes[firstContourIdx].nodes[0].slice(0, 2),
+                        'same glyph burst: M node 0 survived'
+                    ).toEqual([node0Before[0] + 7, node0Before[1] + 3]);
+                    expect(
+                        pM1After.shapes[firstContourIdx].nodes[2].slice(0, 2),
+                        'same glyph burst: I node 2 survived'
+                    ).toEqual([node2Before[0] - 5, node2Before[1] + 9]);
+                    expect(
+                        pM2After.width,
+                        'same glyph burst: L1 M2 width survived'
+                    ).toBe(widthM2Before + 13);
+                    expect(
+                        (pM1After.guides ?? []).some(
+                            (g: any) =>
+                                g[0] === 'concurrent' &&
+                                g[1] === 123 &&
+                                g[2] === 456
+                        ),
+                        'same glyph burst: L2 guide survived'
+                    ).toBe(true);
+                    step++;
+                }
             }
 
             // ── Phase 3: the second browser goes offline and catches up ──
@@ -4322,6 +4710,72 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3d: linked window edits while its main is offline ──
+            // I+L2 share inviteeContext: taking it offline tests L2's WAL
+            // relay through I while M concurrently edits another node of the
+            // same glyph online; both edits must merge on reconnect.
+            {
+                const pContour = contoursOf(P)[0];
+                const pNodesBefore =
+                    pContour !== undefined
+                        ? ((snapshot.glyphs[P] as any)?.M1?.shapes?.[pContour]
+                              ?.nodes ?? [])
+                        : [];
+                if (pContour !== undefined && pNodesBefore.length >= 3) {
+                    const n0Before = [...pNodesBefore[0]];
+                    const n2Before = [...pNodesBefore[2]];
+                    record('I+L2 offline');
+                    await inviteeContext.setOffline(true);
+                    try {
+                        record(
+                            `offline linked relay: L2 moves ${P}/M1 node 0 by (11, -7)`
+                        );
+                        await applyFuzzEdit(
+                            inviteeLinkedPage,
+                            {
+                                kind: 'outline',
+                                glyph: P,
+                                master: 'M1',
+                                shape: pContour,
+                                node: 0,
+                                dx: 11,
+                                dy: -7
+                            },
+                            { awaitCloud: false }
+                        );
+                        record(
+                            `while I+L2 offline: M moves ${P}/M1 node 2 by (-9, 5)`
+                        );
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'outline',
+                            glyph: P,
+                            master: 'M1',
+                            shape: pContour,
+                            node: 2,
+                            dx: -9,
+                            dy: 5
+                        });
+                    } finally {
+                        await inviteeContext.setOffline(false);
+                        record('I+L2 online');
+                    }
+                    await converge('after I+L2 reconnect', 180000);
+                    snapshot = await checkAll('after I+L2 offline relay');
+                    const pNodesAfter = (snapshot.glyphs[P] as any).M1.shapes[
+                        pContour
+                    ].nodes;
+                    expect(
+                        pNodesAfter[0].slice(0, 2),
+                        'I+L2 offline relay: L2 node 0 edit survived'
+                    ).toEqual([n0Before[0] + 11, n0Before[1] - 7]);
+                    expect(
+                        pNodesAfter[2].slice(0, 2),
+                        'I+L2 offline relay: M node 2 edit survived'
+                    ).toEqual([n2Before[0] - 9, n2Before[1] + 5]);
+                    step++;
+                }
+            }
+
             // ── Phase 4: the invitee’s linked window reloads ─────────────
             record('L2 reload');
             inviteeLinkedErrors.length = 0;
@@ -4418,6 +4872,19 @@ test.describe('cloud collaboration fuzz', () => {
                 ((snapshot.font as any).axes ?? []).map((axis: any) => axis[0]),
                 'the font has both axes'
             ).toEqual(['wght', 'wdth']);
+            record('axis: I updates wdth max to 150');
+            await inviteePage.evaluate(async () => {
+                const w = window as any;
+                w.fontInfoManager.commitAxisRangeValue(1, 'max', 150);
+                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+            });
+            snapshot = await checkAll('axis range edited');
+            expect(
+                ((snapshot.font as any).axes ?? []).find(
+                    (axis: any) => axis[0] === 'wdth'
+                ),
+                'wdth axis max updated'
+            ).toEqual(['wdth', 75, 100, 150]);
 
             // ── Phase 5: the cloud kept it all ───────────────────────────
             const freshContext = await newContext(ownerSession);

@@ -8,6 +8,7 @@ use babelfont::{Layer, Node, Shape};
 use fontdrasil::coords::DesignLocation;
 use kurbo::{Affine, PathEl, Point, Shape as KurboShape};
 use serde_json::Value as JsonValue;
+use smol_str::SmolStr;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
@@ -623,6 +624,7 @@ where
 
     let mut new_results: Vec<(String, JsonValue)> = Vec::with_capacity(glyphs_to_process.len());
     let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
+    let mut visited: HashSet<SmolStr> = HashSet::new();
 
     for glyph_name in &glyphs_to_process {
         // Check cache first, then interpolate (skips missing glyphs without a
@@ -646,10 +648,17 @@ where
             }
         };
 
+        let has_components = layer
+            .shapes
+            .iter()
+            .any(|shape| matches!(shape, Shape::Component(_)));
+
         let (shapes_json, bounds) = if flatten_components {
             // For flattened mode, use cached flattening with cycle detection
-            let mut visited = HashSet::new();
-            visited.insert(glyph_name.clone());
+            visited.clear();
+            if has_components {
+                visited.insert(SmolStr::from(glyph_name.as_str()));
+            }
             let (flattened, _, _) = flatten_layer_components_cached(
                 font,
                 &layer,
@@ -682,8 +691,10 @@ where
 
             // Compute bounds directly across nested components without cloning
             // `Vec<Shape>` / `Vec<Node>`.
-            let mut visited = HashSet::new();
-            visited.insert(glyph_name.clone());
+            visited.clear();
+            if has_components {
+                visited.insert(SmolStr::from(glyph_name.as_str()));
+            }
             let mut bounds_acc = BoundsAccumulator::new();
             accumulate_layer_bounds_cached(
                 font,
@@ -709,11 +720,7 @@ where
         // Store in new_results for adding to persistent cache
         new_results.push((glyph_name.clone(), result));
 
-        if layer
-            .shapes
-            .iter()
-            .any(|shape| matches!(shape, Shape::Component(_)))
-        {
+        if has_components {
             composite_dep_entries.push((glyph_name.as_str(), layer));
         }
     }
@@ -780,7 +787,7 @@ fn flatten_layer_components_cached(
     layer: &Layer,
     location: &DesignLocation,
     layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
-    visited: &mut HashSet<String>,
+    visited: &mut HashSet<SmolStr>,
     depth: u8,
 ) -> Result<(Vec<Shape>, usize, usize), JsValue> {
     if depth > 16 {
@@ -798,14 +805,13 @@ fn flatten_layer_components_cached(
             // Opaque format-specific data has no outline.
             Shape::FormatSpecific(_) => {}
             Shape::Component(component) => {
-                // Check cache first (convert SmolStr to String for cache key)
-                let ref_key = component.reference.to_string();
+                let ref_key = &component.reference;
                 if !visited.insert(ref_key.clone()) {
                     continue;
                 }
                 let ref_layer = match get_or_interpolate_cached_layer(
                     font,
-                    &ref_key,
+                    ref_key.as_str(),
                     location,
                     false,
                     layer_cache,
@@ -820,7 +826,7 @@ fn flatten_layer_components_cached(
                     }
                     Err(e) => {
                         comp_misses += 1;
-                        visited.remove(&ref_key);
+                        visited.remove(ref_key);
                         web_sys::console::warn_1(&JsValue::from_str(&format!(
                             "Failed to interpolate component '{}': {}",
                             component.reference, e
@@ -838,7 +844,7 @@ fn flatten_layer_components_cached(
                     visited,
                     depth + 1,
                 );
-                visited.remove(&ref_key);
+                visited.remove(ref_key);
                 let (ref_shapes, sub_hits, sub_misses) = flatten_res?;
                 comp_hits += sub_hits;
                 comp_misses += sub_misses;
@@ -942,7 +948,7 @@ fn accumulate_layer_bounds_cached(
     location: &DesignLocation,
     layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
     affine: Affine,
-    visited: &mut HashSet<String>,
+    visited: &mut HashSet<SmolStr>,
     depth: u8,
     bounds: &mut BoundsAccumulator,
 ) {
@@ -956,14 +962,19 @@ fn accumulate_layer_bounds_cached(
             }
             Shape::FormatSpecific(_) => {}
             Shape::Component(component) => {
-                let ref_key = component.reference.to_string();
+                let ref_key = &component.reference;
                 if !visited.insert(ref_key.clone()) {
                     continue;
                 }
-                let ref_layer =
-                    get_or_interpolate_cached_layer(font, &ref_key, location, false, layer_cache)
-                        .ok()
-                        .map(|(l, _)| l);
+                let ref_layer = get_or_interpolate_cached_layer(
+                    font,
+                    ref_key.as_str(),
+                    location,
+                    false,
+                    layer_cache,
+                )
+                .ok()
+                .map(|(l, _)| l);
                 if let Some(ref_layer) = ref_layer {
                     let child_affine = affine * component.transform.as_affine();
                     accumulate_layer_bounds_cached(
@@ -977,7 +988,7 @@ fn accumulate_layer_bounds_cached(
                         bounds,
                     );
                 }
-                visited.remove(&ref_key);
+                visited.remove(ref_key);
             }
         }
     }
@@ -1191,7 +1202,7 @@ fn collect_overview_binary_shapes(
     layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
     affine: Affine,
     fill_kind: u8,
-    visited: &mut HashSet<String>,
+    visited: &mut HashSet<SmolStr>,
     depth: u8,
     builder: &mut OverviewGlyphBuilder,
 ) -> usize {
@@ -1217,16 +1228,21 @@ fn collect_overview_binary_shapes(
             Shape::FormatSpecific(_) => {}
             Shape::Component(component) => {
                 builder.has_components = true;
-                let ref_key = component.reference.to_string();
+                let ref_key = &component.reference;
                 if !visited.insert(ref_key.clone()) {
                     continue;
                 }
-                let ref_layer =
-                    get_or_interpolate_cached_layer(font, &ref_key, location, false, layer_cache)
-                        .ok()
-                        .map(|(layer, _)| layer);
+                let ref_layer = get_or_interpolate_cached_layer(
+                    font,
+                    ref_key.as_str(),
+                    location,
+                    false,
+                    layer_cache,
+                )
+                .ok()
+                .map(|(layer, _)| layer);
                 let Some(ref_layer) = ref_layer else {
-                    visited.remove(&ref_key);
+                    visited.remove(ref_key);
                     builder.has_empty_component = true;
                     continue;
                 };
@@ -1243,7 +1259,7 @@ fn collect_overview_binary_shapes(
                     depth + 1,
                     builder,
                 );
-                visited.remove(&ref_key);
+                visited.remove(ref_key);
                 if child_count == 0 {
                     builder.has_empty_component = true;
                 } else {
@@ -1357,6 +1373,7 @@ where
         let layer_cache = &layer_cache_guard.layers;
         newly_encoded.reserve(glyphs_to_process.len());
         let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
+        let mut visited: HashSet<SmolStr> = HashSet::new();
 
         for glyph_name in &glyphs_to_process {
             let Ok((layer, _)) = get_or_interpolate_cached_layer(
@@ -1369,9 +1386,15 @@ where
                 continue;
             };
 
+            let has_components = layer
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape, Shape::Component(_)));
             let mut builder = OverviewGlyphBuilder::new();
-            let mut visited = HashSet::new();
-            visited.insert(glyph_name.clone());
+            if has_components {
+                visited.clear();
+                visited.insert(SmolStr::from(glyph_name.as_str()));
+            }
             collect_overview_binary_shapes(
                 font,
                 &layer,
@@ -1385,11 +1408,7 @@ where
             );
             let record = builder.encode_record(glyph_name, layer.width);
             newly_encoded.push((glyph_name.clone(), record));
-            if layer
-                .shapes
-                .iter()
-                .any(|shape| matches!(shape, Shape::Component(_)))
-            {
+            if has_components {
                 composite_dep_entries.push((glyph_name.as_str(), layer));
             }
         }
@@ -1409,14 +1428,11 @@ where
     // borrowed cache slices (zero per-record Vec<u8> clones), and evict LRU
     // overflow afterward so a batch never drops its own results.
     let mut cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
-    if cache_guard.is_none() {
-        *cache_guard = Some(OverviewBinaryCache {
-            location_json: normalized_location.to_string(),
-            records: HashMap::new(),
-            order: VecDeque::new(),
-        });
-    }
-    let cache = cache_guard.as_mut().unwrap();
+    let cache = cache_guard.get_or_insert_with(|| OverviewBinaryCache {
+        location_json: normalized_location.to_string(),
+        records: HashMap::new(),
+        order: VecDeque::new(),
+    });
     for (name, record) in newly_encoded {
         if !cache.records.contains_key(&name) {
             cache.order.push_back(name.clone());
@@ -1529,7 +1545,7 @@ mod tests {
 
         let layer_cache = RefCell::new(HashMap::new());
         let mut visited = HashSet::new();
-        visited.insert("A".to_string());
+        visited.insert(SmolStr::from("A"));
         let (shapes, _, _) = flatten_layer_components_cached(
             &font,
             &l_a,

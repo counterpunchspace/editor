@@ -2319,6 +2319,10 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
 
             try {
                 timelineMark('font.worker.openFontSparse.started');
+                // Mirror openFont (CW-53): clear Rust Y.Doc/caches before
+                // input conversion so a malformed entry map cannot leave the
+                // worker holding the previous font after main-thread reset.
+                reset_ydoc_set();
                 resetWorkerClosureSentinels('bump');
 
                 const payload =
@@ -2340,13 +2344,8 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 timelineMark('font.worker.openFontSparse.success');
             } catch (e: unknown) {
                 timelineMark('font.worker.openFontSparse.failed');
-                const normalizedError = normalizeWorkerError(e);
                 console.error('[Fontc Worker] Error opening font (sparse):', e);
-                self.postMessage({
-                    id,
-                    type: 'openFontSparse',
-                    error: normalizedError.message
-                });
+                postTypedWorkerError(id, 'openFontSparse', e);
             } finally {
                 timelineSpanEnd(openFontSpanId);
             }
@@ -2372,13 +2371,8 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     glyphsJson
                 });
             } catch (e: unknown) {
-                const normalizedError = normalizeWorkerError(e);
                 console.error('[Fontc Worker] Error hydrating glyph batch:', e);
-                self.postMessage({
-                    id,
-                    type: 'getGlyphsJsonBatch',
-                    error: normalizedError.message
-                });
+                postTypedWorkerError(id, 'getGlyphsJsonBatch', e);
             } finally {
                 timelineSpanEnd(batchSpanId);
             }
@@ -2598,13 +2592,8 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     result
                 });
             } catch (e: unknown) {
-                const normalizedError = normalizeWorkerError(e);
                 console.error(`[Fontc Worker] sourceWasmOp(${op}) error:`, e);
-                self.postMessage({
-                    id,
-                    type: 'sourceWasmOp',
-                    error: normalizedError.message
-                });
+                postTypedWorkerError(id, 'sourceWasmOp', e);
             }
             return;
         }
