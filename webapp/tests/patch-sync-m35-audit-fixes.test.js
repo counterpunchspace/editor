@@ -7,6 +7,7 @@ const {
     stabilizeIndexedMapPath
 } = require('../js/change-bridge-ydoc');
 const { recomposeStaleComposites } = require('../js/change-bridge-init');
+const { remapFeatureVariationAxisRules } = require('../js/font-info');
 const { WindowSync } = require('../js/window-sync');
 
 function makeFontJson() {
@@ -487,5 +488,30 @@ describe('Mega-Round 35 sync/bridge audit fixes', () => {
         } finally {
             window.patchSyncEngine = prevBridge;
         }
+    });
+
+    test('remapFeatureVariationAxisRules permutes positional axisRules with {} placeholders on axis reorder and removal', () => {
+        const wghtFirst = [{ tag: 'wght' }, { tag: 'wdth' }];
+        const wdthFirst = [{ tag: 'wdth' }, { tag: 'wght' }];
+
+        // Moving wdth ahead of wght shifts wght rule from index 0 to index 1 with {} at index 0
+        const reordered = remapFeatureVariationAxisRules(
+            [{ min: 600, max: 750 }],
+            wghtFirst,
+            wdthFirst
+        );
+        expect(reordered).toEqual([{}, { min: 600, max: 750 }]);
+
+        // Moving wght back to index 0 trims trailing {} and restores original array
+        expect(
+            remapFeatureVariationAxisRules(reordered, wdthFirst, wghtFirst)
+        ).toEqual([{ min: 600, max: 750 }]);
+
+        // Deleting wdth (index 0) shifts wght rule back to index 0
+        expect(
+            remapFeatureVariationAxisRules(reordered, wdthFirst, [
+                { tag: 'wght' }
+            ])
+        ).toEqual([{ min: 600, max: 750 }]);
     });
 });
