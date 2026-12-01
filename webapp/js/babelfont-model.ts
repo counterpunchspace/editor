@@ -5732,11 +5732,38 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
 
     set closed(value: boolean) {
         assertModelMutationAllowed();
+        const nextClosed = Boolean(value);
+        if (this.data.closed === nextClosed) {
+            return;
+        }
         this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
             const old = this.data.closed;
-            this.data.closed = value;
-            recordAndMarkDirty(this, 'closed', old, value);
+            const nodeArray = this.getMutableNodeArray();
+            const oldNodes = nodeArray.map((node) => cloneNodeData(node));
+            const normalizedNodes = normalizePathNodeArray(
+                oldNodes,
+                nextClosed
+            );
+            const nodesChanged = !isDeepEqual(oldNodes, normalizedNodes);
+            withBridgeTransaction(
+                nextClosed ? 'Close contour' : 'Open contour',
+                'keyboard-outline',
+                'outline',
+                () => {
+                    if (nodesChanged) {
+                        this.data.nodes = normalizedNodes;
+                        this._nodeWrappers = null;
+                        recordGranularNodesChange(
+                            this.getPath(),
+                            oldNodes,
+                            normalizedNodes
+                        );
+                    }
+                    this.data.closed = nextClosed;
+                    recordAndMarkDirty(this, 'closed', old, nextClosed);
+                }
+            );
         });
     }
 

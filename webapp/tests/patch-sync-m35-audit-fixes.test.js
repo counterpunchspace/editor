@@ -395,4 +395,97 @@ describe('Mega-Round 35 sync/bridge audit fixes', () => {
             [500, 0, 'Line']
         ]);
     });
+
+    test('Path.closed = false normalizes node 0 to Move, strips trailing cubic closing offcurves, and undo restores both', () => {
+        const fontJson = makeFontJson();
+        fontJson.glyphs[0].layers[0].shapes = [
+            {
+                id: 'path-cubic-close',
+                closed: true,
+                nodes: [
+                    {
+                        id: 'n0',
+                        x: 60,
+                        y: -200,
+                        nodetype: 'Curve',
+                        smooth: false
+                    },
+                    {
+                        id: 'n1',
+                        x: 60,
+                        y: 150,
+                        nodetype: 'Line',
+                        smooth: false
+                    },
+                    {
+                        id: 'n2',
+                        x: 60,
+                        y: 500,
+                        nodetype: 'Line',
+                        smooth: false
+                    },
+                    {
+                        id: 'n3',
+                        x: 160,
+                        y: -200,
+                        nodetype: 'Line',
+                        smooth: false
+                    },
+                    {
+                        id: 'c1',
+                        x: 127,
+                        y: -200,
+                        nodetype: 'OffCurve',
+                        smooth: false
+                    },
+                    {
+                        id: 'c2',
+                        x: 93,
+                        y: -200,
+                        nodetype: 'OffCurve',
+                        smooth: false
+                    }
+                ]
+            }
+        ];
+
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(fontJson);
+        const prevBridge = window.patchSyncEngine;
+        window.patchSyncEngine = engine;
+        try {
+            const font = new Font(engine.getFontJsonSnapshot());
+            const path = font.findGlyph('a').drawings[0].shapes[0].asPath();
+
+            path.closed = false;
+            expect(path.closed).toBe(false);
+            expect(path.nodes.map((n) => [n.x, n.y, n.nodetype])).toEqual([
+                [60, -200, 'Move'],
+                [60, 150, 'Line'],
+                [60, 500, 'Line'],
+                [160, -200, 'Line']
+            ]);
+
+            // Undo atomically restores closed=true AND the closing cubic offcurves
+            const undoResult = engine.undo('a', 'M1');
+            expect(undoResult).not.toBeNull();
+            const restoredFont = new Font(engine.getFontJsonSnapshot());
+            const restoredPath = restoredFont
+                .findGlyph('a')
+                .drawings[0].shapes[0].asPath();
+            expect(restoredPath.closed).toBe(true);
+            expect(
+                restoredPath.nodes.map((n) => [n.x, n.y, n.nodetype])
+            ).toEqual([
+                [60, -200, 'Curve'],
+                [60, 150, 'Line'],
+                [60, 500, 'Line'],
+                [160, -200, 'Line'],
+                [127, -200, 'OffCurve'],
+                [93, -200, 'OffCurve']
+            ]);
+        } finally {
+            window.patchSyncEngine = prevBridge;
+        }
+    });
 });
