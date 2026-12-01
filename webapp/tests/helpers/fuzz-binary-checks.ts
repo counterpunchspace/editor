@@ -631,18 +631,13 @@ export async function collectBinaryFacts(
                     };
                 }
                 if (onlyFixedOutlines) {
-                    const rawFixed = await outlinesRawAt(fixedLocation);
+                    const atFixed = await outlinesAt(fixedLocation);
+                    const atFixedByName = new Map(
+                        atFixed.map(
+                            (outline) => [outline.name, outline] as const
+                        )
+                    );
                     if (mode === 'state') {
-                        const atFixed = JSON.parse(rawFixed) as Array<{
-                            name: string;
-                            shapes: unknown;
-                            width: unknown;
-                        }>;
-                        const atFixedByName = new Map(
-                            atFixed.map(
-                                (outline) => [outline.name, outline] as const
-                            )
-                        );
                         return {
                             staleNames: [],
                             outlinesHash: null,
@@ -653,7 +648,13 @@ export async function collectBinaryFacts(
                             }))
                         };
                     }
-                    const encoded = new TextEncoder().encode(rawFixed);
+                    const canonical = JSON.stringify(
+                        names.map((name) => ({
+                            name,
+                            outline: drawable(atFixedByName.get(name))
+                        }))
+                    );
+                    const encoded = new TextEncoder().encode(canonical);
                     return {
                         staleNames: [],
                         outlinesHash: await hashBytes(encoded)
@@ -766,7 +767,21 @@ export async function collectBinaryFacts(
                     (sameLocation && atTileRawOrNull !== null
                         ? atTileRawOrNull
                         : await outlinesRawAt(fixedLocation));
-                const encoded = new TextEncoder().encode(rawFixed);
+                const atFixed = JSON.parse(rawFixed) as Array<{
+                    name: string;
+                    shapes: unknown;
+                    width: unknown;
+                }>;
+                const atFixedByName = new Map(
+                    atFixed.map((outline) => [outline.name, outline] as const)
+                );
+                const canonical = JSON.stringify(
+                    names.map((name) => ({
+                        name,
+                        outline: drawable(atFixedByName.get(name))
+                    }))
+                );
+                const encoded = new TextEncoder().encode(canonical);
                 return {
                     staleNames,
                     outlinesHash: await hashBytes(encoded)
