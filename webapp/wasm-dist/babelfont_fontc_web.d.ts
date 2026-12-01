@@ -487,6 +487,13 @@ export function store_font(babelfont_json: string): void;
  */
 export function ufo_glyph_files_for_paths(layout_entries_json: string, paths_json: string): string;
 
+/**
+ * Drop unloaded `glyph:<id>` shards from the worker's Y.Doc store and caches
+ * when JS sparse residency unloads clean or deleted glyph documents.
+ * Returns the number of glyph shards that were present and removed.
+ */
+export function unload_ydoc_documents(document_ids_json: string): number;
+
 export function validate_feature_source_with_full_filter_pipeline(options: any): void;
 
 /**
@@ -555,6 +562,7 @@ export interface InitOutput {
     readonly set_preview_kerning_overlay: (a: number, b: number) => [number, number, number, number];
     readonly store_font: (a: number, b: number) => [number, number];
     readonly ufo_glyph_files_for_paths: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly unload_ydoc_documents: (a: number, b: number) => [number, number, number];
     readonly validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
     readonly version: () => [number, number];
     readonly get_font_axes: (a: number, b: number) => [number, number, number, number];

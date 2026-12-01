@@ -1852,6 +1852,8 @@ export class PatchSyncEngine {
      */
     private _workerDocumentReplaceCallback:
         ((documentId: string, state: YjsUpdate) => void) | null = null;
+    private _workerDocumentUnloadCallback:
+        ((documentIds: string[]) => void) | null = null;
     /** Flag: suppress Y.Doc sync (during initFromJson) */
     private _isSyncing = false;
     /** Callback when a remote change arrives (for UI refresh) */
@@ -6199,6 +6201,7 @@ export class PatchSyncEngine {
                 preserveLiveExisting: true
             });
             this._emitAfterSync();
+            this._workerDocumentUnloadCallback?.(unloaded.map(glyphDocumentId));
         }
         return unloaded;
     }
@@ -13798,6 +13801,12 @@ export class PatchSyncEngine {
         cb: ((documentId: string, state: YjsUpdate) => void) | null
     ): void {
         this._workerDocumentReplaceCallback = cb;
+    }
+
+    setWorkerDocumentUnloadCallback(
+        cb: ((documentIds: string[]) => void) | null
+    ): void {
+        this._workerDocumentUnloadCallback = cb;
     }
 
     /**

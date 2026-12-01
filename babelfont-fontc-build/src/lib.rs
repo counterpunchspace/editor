@@ -6527,6 +6527,108 @@ pub(crate) fn has_any_glyph_shards() -> bool {
     !lock_unpoisoned(&GLYPH_DOCS).is_empty() || !lock_unpoisoned(&DORMANT_GLYPH_STATES).is_empty()
 }
 
+/// Drop unloaded `glyph:<id>` shards from the worker's Y.Doc store and caches
+/// when JS sparse residency unloads clean or deleted glyph documents.
+/// Returns the number of glyph shards that were present and removed.
+#[wasm_bindgen]
+pub fn unload_ydoc_documents(document_ids_json: &str) -> Result<u32, JsValue> {
+    let document_ids: Vec<String> = serde_json::from_str(document_ids_json)
+        .map_err(|e| JsValue::from_str(&format!("unload_ydoc_documents: parse failed: {e}")))?;
+    if document_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut glyph_ids: HashSet<String> = HashSet::new();
+    for doc_id in &document_ids {
+        if let Some(glyph_id) = glyph_id_from_document_id(doc_id) {
+            glyph_ids.insert(glyph_id.to_string());
+        }
+    }
+    if glyph_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut removed_glyph_ids: HashSet<String> = HashSet::new();
+    {
+        let mut docs = lock_unpoisoned(&GLYPH_DOCS);
+        for glyph_id in &glyph_ids {
+            if docs.remove(glyph_id).is_some() {
+                removed_glyph_ids.insert(glyph_id.clone());
+            }
+        }
+    }
+    {
+        let mut dormant = lock_unpoisoned(&DORMANT_GLYPH_STATES);
+        for glyph_id in &glyph_ids {
+            if dormant.remove(glyph_id).is_some() {
+                removed_glyph_ids.insert(glyph_id.clone());
+            }
+        }
+    }
+    {
+        let mut lru = lock_unpoisoned(&GLYPH_DOC_LRU);
+        lru.retain(|id| !glyph_ids.contains(id));
+    }
+    let mut removed_names: HashSet<String> = HashSet::new();
+    {
+        let mut id_by_name = lock_unpoisoned(&GLYPH_ID_BY_NAME);
+        id_by_name.retain(|name, id| {
+            if glyph_ids.contains(id) {
+                removed_names.insert(name.clone());
+                removed_glyph_ids.insert(id.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    {
+        let mut prev_names = lock_unpoisoned(&PENDING_SHARD_PREV_NAMES);
+        for glyph_id in &glyph_ids {
+            if let Some(prev) = prev_names.remove(glyph_id) {
+                removed_names.insert(prev);
+            }
+        }
+    }
+    for glyph_id in &glyph_ids {
+        update_integrity::clear_broken_document(&format!("glyph:{}", glyph_id));
+    }
+
+    if removed_glyph_ids.is_empty() && removed_names.is_empty() {
+        return Ok(0);
+    }
+
+    if !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) && !removed_names.is_empty() {
+        {
+            let mut font_guard = lock_unpoisoned(&FONT_CACHE);
+            if let Some(ref mut font_arc) = *font_guard {
+                let font = Arc::make_mut(font_arc);
+                let before = font.glyphs.len();
+                font.glyphs
+                    .0
+                    .retain(|g| !removed_names.contains(g.name.as_str()));
+                if font.glyphs.len() != before {
+                    let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+                    FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
+                }
+            }
+        }
+        *lock_unpoisoned(&CANONICAL_JSON_CACHE) = None;
+        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
+        FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+        invalidate_last_compiled_ttf();
+        invalidate_feature_and_closure_caches();
+        reset_debug_font_caches_with_fingerprint(Some(next_canonical_fingerprint()));
+        glyph_outlines::clear_outline_cache_for_glyphs(removed_names.iter().map(String::as_str));
+        clear_preview_overlay_internal();
+    }
+
+    Ok(removed_glyph_ids.len() as u32)
+}
+
 fn decode_glyph_doc_from_bytes_str(glyph_id: &str, bytes: &[u8]) -> Result<yrs::Doc, String> {
     let document_id = format!("glyph:{}", glyph_id);
     let doc = yrs::Doc::new();
@@ -25230,6 +25332,92 @@ mod tests {
         let compiled = compile_cached_font_inner(CompilationOptions::default(), false, None)
             .expect("compile_cached_font_inner must strip background layers before fontir");
         assert!(!compiled.is_empty());
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m35_unload_ydoc_documents_drops_shard_and_prevents_resurrection() {
+        reset_ydoc_set();
+        let core_doc = yrs::Doc::new();
+        {
+            let font_map = core_doc.get_or_insert_map("font");
+            let mut txn = core_doc.transact_mut();
+            font_map.insert(&mut txn, "upm", 1000.0);
+            font_map.insert(&mut txn, "version", yrs::Any::from_json("[1, 0]").unwrap());
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00Z");
+            font_map.insert(
+                &mut txn,
+                "names",
+                yrs::Any::from_json(r#"{"family_name":{"dflt":"UnloadTest"}}"#).unwrap(),
+            );
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            font_map.insert(
+                &mut txn,
+                "features",
+                yrs::Any::from_json(r#"{"classes":{},"prefixes":{},"features":[]}"#).unwrap(),
+            );
+            font_map.insert(
+                &mut txn,
+                "glyphOrder",
+                yrs::ArrayPrelim::from(vec![yrs::Any::from(".notdef"), yrs::Any::from("a")]),
+            );
+            font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+        }
+        let core_bytes = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let make_glyph_shard = |name: &str| -> Vec<u8> {
+            let doc = yrs::Doc::new();
+            {
+                let glyph_map = doc.get_or_insert_map("glyph");
+                let mut txn = doc.transact_mut();
+                glyph_map.insert(&mut txn, "name", name);
+                glyph_map.insert(&mut txn, "exported", true);
+                glyph_map.insert(&mut txn, "category", "Base");
+            }
+            let bytes = doc
+                .transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default());
+            bytes
+        };
+
+        seed_ydoc_document("font-core", &core_bytes).unwrap();
+        seed_ydoc_document("glyph:id-notdef", &make_glyph_shard(".notdef")).unwrap();
+        seed_ydoc_document("glyph:id-a", &make_glyph_shard("a")).unwrap();
+        seed_ydoc_document("glyph:id-ghost", &make_glyph_shard("fuzz.g775815")).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+
+        assert!(get_or_rebuild_font_cache()
+            .unwrap()
+            .glyphs
+            .get("fuzz.g775815")
+            .is_some());
+
+        let removed =
+            unload_ydoc_documents(r#"["glyph:id-ghost"]"#).expect("unload_ydoc_documents");
+        assert_eq!(removed, 1);
+        assert!(get_or_rebuild_font_cache()
+            .unwrap()
+            .glyphs
+            .get("fuzz.g775815")
+            .is_none());
+
+        // Rebuilding from Y.Doc set must not resurrect the unloaded shard.
+        rebuild_caches_from_ydoc_set().unwrap();
+        assert!(get_or_rebuild_font_cache()
+            .unwrap()
+            .glyphs
+            .get("fuzz.g775815")
+            .is_none());
+        assert!(get_or_rebuild_font_cache()
+            .unwrap()
+            .glyphs
+            .get("a")
+            .is_some());
+
+        // Idempotent second unload returns 0.
+        assert_eq!(unload_ydoc_documents(r#"["glyph:id-ghost"]"#).unwrap(), 0);
         reset_ydoc_set();
     }
 }

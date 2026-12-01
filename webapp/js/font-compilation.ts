@@ -1047,6 +1047,36 @@ export class FontCompilation {
     }
 
     /**
+     * Drop unloaded `glyph:<id>` shards from the worker so sparse residency
+     * unloads and deleted glyphs cannot be resurrected during compilation.
+     */
+    async unloadWorkerDocuments(documentIds: string[]): Promise<void> {
+        const ids = Array.from(
+            new Set(
+                (documentIds || []).filter(
+                    (id): id is string =>
+                        typeof id === 'string' && id.startsWith('glyph:')
+                )
+            )
+        );
+        if (!ids.length) {
+            return;
+        }
+        for (const id of ids) {
+            this.workerLoadedDocumentIds.delete(id);
+            this.pendingWorkerDocumentReplaces.delete(id);
+            this.pendingWorkerDocumentReaders.delete(id);
+        }
+        if (!this.worker || !this.hasSeededWorkerDocuments()) {
+            return;
+        }
+        await this.sendMessage({
+            type: 'unloadYdocDocuments',
+            documentIds: ids
+        });
+    }
+
+    /**
      * Fetch serialized Babelfont glyph JSON objects directly from the worker's
      * complete resident `FONT_CACHE` for on-demand local sparse hydration.
      */
@@ -1812,6 +1842,7 @@ export class FontCompilation {
             messageType === 'storeFontJson' ||
             messageType === 'seedYdoc' ||
             messageType === 'replaceYdocDocuments' ||
+            messageType === 'unloadYdocDocuments' ||
             messageType === 'applyYjsUpdate';
         if (isDocumentMutation) {
             // These messages mutate the Rust worker's document/cache state and

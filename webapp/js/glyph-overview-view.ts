@@ -2878,6 +2878,14 @@ export class GlyphOverviewView {
         }
 
         if (!this.outlinePaintAllowed && !options?.force) {
+            // Even while outline painting is deferred (e.g. Editor view after
+            // reload), drop cached tile outlines populated by `glyphChanged` so
+            // font-wide updates (such as axis reorders) never leave stale data.
+            this.tiles.forEach((tile) => {
+                tile.cachedData = undefined;
+            });
+            this.pendingGlyphIds.clear();
+            this.markViewportFullRepaint();
             return;
         }
 

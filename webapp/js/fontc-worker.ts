@@ -15,6 +15,7 @@ import init, {
     reset_ydoc_set,
     reset_ydoc_set_preserving_font_cache,
     seed_ydoc_document,
+    unload_ydoc_documents,
     rebuild_caches_from_ydoc_set,
     merge_ydoc_set_into_font_cache,
     patch_seeded_glyph_shards_into_font_cache,
@@ -1790,6 +1791,44 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 }
                 console.error('[Fontc Worker] replaceYdocDocuments error:', e);
                 postTypedWorkerError(id, 'replaceYdocDocuments', e, {
+                    success: false
+                });
+            }
+            return;
+        }
+
+        if (data.type === 'unloadYdocDocuments') {
+            const { id, documentIds } = data;
+            try {
+                const ids = Array.isArray(documentIds)
+                    ? documentIds.filter(
+                          (docId): docId is string =>
+                              typeof docId === 'string' &&
+                              docId.startsWith('glyph:')
+                      )
+                    : [];
+                if (!initialized || !ids.length) {
+                    self.postMessage({
+                        id,
+                        type: 'unloadYdocDocuments',
+                        success: true,
+                        removedCount: 0
+                    });
+                    return;
+                }
+                const removedCount = unload_ydoc_documents(JSON.stringify(ids));
+                if (removedCount > 0) {
+                    resetWorkerClosureSentinels('bump');
+                }
+                self.postMessage({
+                    id,
+                    type: 'unloadYdocDocuments',
+                    success: true,
+                    removedCount
+                });
+            } catch (e: unknown) {
+                console.error('[Fontc Worker] unloadYdocDocuments error:', e);
+                postTypedWorkerError(id, 'unloadYdocDocuments', e, {
                     success: false
                 });
             }

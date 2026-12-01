@@ -8,6 +8,7 @@ const {
 } = require('../js/change-bridge-ydoc');
 const { recomposeStaleComposites } = require('../js/change-bridge-init');
 const { remapFeatureVariationAxisRules } = require('../js/font-info');
+const { GlyphOverviewView } = require('../js/glyph-overview-view');
 const { WindowSync } = require('../js/window-sync');
 
 function makeFontJson() {
@@ -513,5 +514,61 @@ describe('Mega-Round 35 sync/bridge audit fixes', () => {
                 { tag: 'wght' }
             ])
         ).toEqual([{ min: 600, max: 750 }]);
+    });
+
+    test('PatchSyncEngine.unloadCleanGlyphDocuments notifies worker unload callback with unloaded glyph document IDs', () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeFontJson());
+
+        const unloadedBatches = [];
+        engine.setWorkerDocumentUnloadCallback((documentIds) => {
+            unloadedBatches.push(documentIds);
+        });
+
+        const unloaded = engine.unloadCleanGlyphDocuments(
+            ['glyph-a', 'glyph-dieresis'],
+            { ignorePeers: true }
+        );
+        expect(unloaded).toEqual(['glyph-adieresis']);
+        expect(unloadedBatches).toEqual([['glyph:glyph-adieresis']]);
+
+        // No callback when nothing is unloaded
+        unloadedBatches.length = 0;
+        expect(
+            engine.unloadCleanGlyphDocuments(['glyph-a', 'glyph-dieresis'], {
+                ignorePeers: true
+            })
+        ).toEqual([]);
+        expect(unloadedBatches).toEqual([]);
+    });
+
+    test('GlyphOverviewView.renderGlyphOutlines clears cached tile data even when outlinePaintAllowed is false', async () => {
+        const tileO = { glyphName: 'o', cachedData: { width: 500 } };
+        const tileOdieresis = {
+            glyphName: 'odieresis',
+            cachedData: { width: 499 }
+        };
+        const fakeOverview = {
+            container: {},
+            outlinePaintAllowed: false,
+            outlineRenderGeneration: 0,
+            tiles: new Map([
+                ['o', tileO],
+                ['odieresis', tileOdieresis]
+            ]),
+            pendingGlyphIds: new Set(['o']),
+            markViewportFullRepaint: jest.fn()
+        };
+
+        await GlyphOverviewView.prototype.renderGlyphOutlines.call(
+            fakeOverview,
+            {}
+        );
+
+        expect(tileO.cachedData).toBeUndefined();
+        expect(tileOdieresis.cachedData).toBeUndefined();
+        expect(fakeOverview.pendingGlyphIds.size).toBe(0);
+        expect(fakeOverview.markViewportFullRepaint).toHaveBeenCalledTimes(1);
+        expect(fakeOverview.outlineRenderGeneration).toBe(0);
     });
 });

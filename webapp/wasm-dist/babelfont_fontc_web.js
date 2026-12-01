@@ -1591,6 +1591,23 @@ export function ufo_glyph_files_for_paths(layout_entries_json, paths_json) {
 }
 
 /**
+ * Drop unloaded `glyph:<id>` shards from the worker's Y.Doc store and caches
+ * when JS sparse residency unloads clean or deleted glyph documents.
+ * Returns the number of glyph shards that were present and removed.
+ * @param {string} document_ids_json
+ * @returns {number}
+ */
+export function unload_ydoc_documents(document_ids_json) {
+    const ptr0 = passStringToWasm0(document_ids_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.unload_ydoc_documents(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
  * @param {any} options
  */
 export function validate_feature_source_with_full_filter_pipeline(options) {

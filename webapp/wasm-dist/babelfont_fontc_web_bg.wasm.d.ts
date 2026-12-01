@@ -58,6 +58,7 @@ export const set_debug_font_cache_max_bytes: (a: number) => void;
 export const set_preview_kerning_overlay: (a: number, b: number) => [number, number, number, number];
 export const store_font: (a: number, b: number) => [number, number];
 export const ufo_glyph_files_for_paths: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const unload_ydoc_documents: (a: number, b: number) => [number, number, number];
 export const validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
 export const version: () => [number, number];
 export const get_font_axes: (a: number, b: number) => [number, number, number, number];

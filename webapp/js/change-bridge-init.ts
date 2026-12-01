@@ -3849,6 +3849,22 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         }
     });
 
+    bridge.setWorkerDocumentUnloadCallback((documentIds) => {
+        if (!documentIds.length) {
+            return;
+        }
+        void (
+            fontCompilation as typeof fontCompilation & {
+                unloadWorkerDocuments?: (ids: string[]) => Promise<void>;
+            }
+        ).unloadWorkerDocuments?.(documentIds);
+        void (
+            fullFontCompilation as typeof fullFontCompilation & {
+                unloadWorkerDocuments?: (ids: string[]) => Promise<void>;
+            }
+        ).unloadWorkerDocuments?.(documentIds);
+    });
+
     bridge.setYjsWorkerCallback(
         (update, changeLogEntries, documentId, options) => {
             // The worker validates a rename against every renamed shard at once,
