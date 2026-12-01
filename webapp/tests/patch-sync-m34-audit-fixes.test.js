@@ -1,4 +1,5 @@
 const Y = require('yjs');
+const { Font } = require('../js/babelfont-model');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const {
     replaceYMapContents,
@@ -461,5 +462,82 @@ describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes'
 
         docA.destroy();
         docB.destroy();
+    });
+
+    test('#1547 Drawing.moveShapes settles automatic component alignment across all linked drawings in-place', () => {
+        const fontJson = makeTwoStationFontJson();
+        // Make `ab` an automatic-aligned 2-component composite across both M1 and M2.
+        const makeAutoComponents = (secondX) => [
+            {
+                id: 'comp-a',
+                reference: 'a',
+                transform: {
+                    translation: [0, 0],
+                    scale: [1, 1],
+                    rotation: 0,
+                    skew: [0, 0],
+                    order: 'RestOfTheWorld'
+                },
+                format_specific: { 'com.schriftgestalt.Glyphs.alignment': 1 }
+            },
+            {
+                id: 'comp-b',
+                reference: 'b',
+                transform: {
+                    translation: [secondX, 0],
+                    scale: [1, 1],
+                    rotation: 0,
+                    skew: [0, 0],
+                    order: 'RestOfTheWorld'
+                },
+                format_specific: { 'com.schriftgestalt.Glyphs.alignment': 1 }
+            }
+        ];
+        fontJson.glyphs[2].layers[0].shapes = makeAutoComponents(500);
+        fontJson.glyphs[2].layers[1].shapes = makeAutoComponents(550);
+
+        const font = new Font(fontJson);
+        const ab = font.findGlyph('ab');
+        const m1 = ab.findDrawingById('M1');
+        const m2 = ab.findDrawingById('M2');
+
+        // Reorder component 1 (`b`) backward before component 0 (`a`).
+        m1.moveShapes([1], 'backward');
+
+        // Both M1 and M2 must now have `[b, a]` AND settled automatic placements
+        // (component 0 preserves its anchor origin; component 1 advances by width(b)).
+        for (const [drawing, expectedFirstX, expectedSecondX] of [
+            [m1, 500, 1100],
+            [m2, 550, 1190]
+        ]) {
+            expect(drawing.components.map((c) => c.reference)).toEqual([
+                'b',
+                'a'
+            ]);
+            expect(drawing.components[0].transform.translation).toEqual([
+                expectedFirstX,
+                0
+            ]);
+            expect(drawing.components[1].transform.translation).toEqual([
+                expectedSecondX,
+                0
+            ]);
+            const layout = drawing.getAutomaticCompositionLayout();
+            expect(layout).not.toBeNull();
+            drawing.components.forEach((comp, idx) => {
+                expect(comp.transform.translation[0]).toBeCloseTo(
+                    layout.placements[idx].translationX,
+                    3
+                );
+                expect(comp.transform.translation[1]).toBeCloseTo(
+                    layout.placements[idx].translationY,
+                    3
+                );
+            });
+            expect(drawing.width).toBeCloseTo(
+                drawing.getAutomaticCompositionDerivedWidth(layout),
+                3
+            );
+        }
     });
 });

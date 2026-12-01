@@ -10516,16 +10516,28 @@ export class Drawing extends ArrayElementBase {
     ): Map<number, number> {
         assertModelMutationAllowed();
         const linkedDrawings = [...this._getLinkedDrawings()];
-        const mapping = this.applyShapeZOrderMove(indexes, command);
+        let rebuiltAnyAutomatic = false;
+        const mapping = this.applyShapeZOrderMove(indexes, command, () => {
+            rebuiltAnyAutomatic = true;
+        });
         for (const linkedDrawing of linkedDrawings) {
-            linkedDrawing.applyShapeZOrderMove(indexes, command);
+            linkedDrawing.applyShapeZOrderMove(indexes, command, () => {
+                rebuiltAnyAutomatic = true;
+            });
+        }
+        if (rebuiltAnyAutomatic) {
+            const glyphName = this.getGlyphName();
+            if (glyphName) {
+                this.getFont()?.recomputeMetricsKeys(new Set([glyphName]));
+            }
         }
         return mapping;
     }
 
     private applyShapeZOrderMove(
         indexes: number[],
-        command: ShapeZOrderCommand
+        command: ShapeZOrderCommand,
+        onAutomaticRebuilt?: () => void
     ): Map<number, number> {
         return this.withFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
@@ -10609,7 +10621,12 @@ export class Drawing extends ArrayElementBase {
             const oldShapes = cloneForHistory(shapes);
             this.data.shapes = order.map((oldIndex) => shapes[oldIndex]);
             this._shapeWrappers = null;
+            this.invalidateLayoutCache();
             recordAndMarkDirty(this, 'shapes', oldShapes, this.data.shapes);
+            if (this.isAutomaticAlignedDrawing()) {
+                this.rebuildAutomaticComposition();
+                onAutomaticRebuilt?.();
+            }
             return mapping;
         });
     }
