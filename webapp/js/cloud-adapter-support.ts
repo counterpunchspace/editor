@@ -61,11 +61,12 @@ export class CloudProtocolError extends Error {
  * does not precede the last row. Throws `CloudProtocolError` before returning
  * any update, and returns the assembled updates in log order.
  */
-export function assertAndAssembleContiguousTailFrames(
+function walkContiguousTailFrames(
     documentId: string,
-    frames: Array<{ type: number; logId: number; payload: Uint8Array }>,
+    frames: Array<{ type: number; logId: number; payload?: Uint8Array }>,
     afterLogId: number | null,
-    throughLogId: number
+    throughLogId: number,
+    assemble: boolean
 ): Uint8Array[] {
     let previous = afterLogId;
     const pending = new Map<
@@ -90,6 +91,10 @@ export function assertAndAssembleContiguousTailFrames(
             );
         }
         previous = frame.logId;
+        const payload = frame.payload;
+        if (!payload && !assemble) {
+            continue;
+        }
         let chunkIndex: number;
         let totalChunks: number;
         let transactionId: string;
@@ -98,7 +103,7 @@ export function assertAndAssembleContiguousTailFrames(
             ({ chunkIndex, totalChunks, transactionId, blob } =
                 parseTailChunkHeader({
                     logId: frame.logId,
-                    payload: frame.payload
+                    payload: payload ?? new Uint8Array(0)
                 }));
         } catch (error) {
             throw new CloudProtocolError(
@@ -109,7 +114,9 @@ export function assertAndAssembleContiguousTailFrames(
             );
         }
         if (totalChunks <= 1) {
-            updates.push(blob);
+            if (assemble) {
+                updates.push(blob);
+            }
             continue;
         }
         const key = transactionId || String(frame.logId);
@@ -133,17 +140,19 @@ export function assertAndAssembleContiguousTailFrames(
             state.received += 1;
         }
         if (state.received === state.total) {
-            const totalLen = state.chunks.reduce(
-                (sum, chunk) => sum + (chunk ? chunk.byteLength : 0),
-                0
-            );
-            const combined = new Uint8Array(totalLen);
-            let offset = 0;
-            for (const chunk of state.chunks) {
-                combined.set(chunk as Uint8Array, offset);
-                offset += (chunk as Uint8Array).byteLength;
+            if (assemble) {
+                const totalLen = state.chunks.reduce(
+                    (sum, chunk) => sum + (chunk ? chunk.byteLength : 0),
+                    0
+                );
+                const combined = new Uint8Array(totalLen);
+                let offset = 0;
+                for (const chunk of state.chunks) {
+                    combined.set(chunk as Uint8Array, offset);
+                    offset += (chunk as Uint8Array).byteLength;
+                }
+                updates.push(combined);
             }
-            updates.push(combined);
             pending.delete(key);
         }
     }
@@ -167,6 +176,21 @@ export function assertAndAssembleContiguousTailFrames(
     return updates;
 }
 
+export function assertAndAssembleContiguousTailFrames(
+    documentId: string,
+    frames: Array<{ type: number; logId: number; payload: Uint8Array }>,
+    afterLogId: number | null,
+    throughLogId: number
+): Uint8Array[] {
+    return walkContiguousTailFrames(
+        documentId,
+        frames,
+        afterLogId,
+        throughLogId,
+        true
+    );
+}
+
 /**
  * Check a page of journal rows before any of it applies: rows follow one
  * another from `afterLogId + 1` (when known), each row frame is whole, a
@@ -180,81 +204,13 @@ export function assertContiguousTailFrames(
     afterLogId: number | null,
     throughLogId: number
 ): void {
-    let previous = afterLogId;
-    const chunked = new Map<string, { total: number; seen: Set<number> }>();
-    for (const frame of frames) {
-        if (frame.type !== 2) {
-            continue;
-        }
-        if (!Number.isInteger(frame.logId) || frame.logId <= 0) {
-            throw new CloudProtocolError(
-                documentId,
-                'sync page row without a log id'
-            );
-        }
-        if (previous !== null && frame.logId !== previous + 1) {
-            throw new CloudProtocolError(
-                documentId,
-                `sync page row ${frame.logId} does not follow ${previous}`
-            );
-        }
-        previous = frame.logId;
-        const payload = frame.payload;
-        if (!payload) {
-            continue;
-        }
-        let chunkIndex: number;
-        let totalChunks: number;
-        let transactionId: string;
-        try {
-            ({ chunkIndex, totalChunks, transactionId } = parseTailChunkHeader({
-                logId: frame.logId,
-                payload
-            }));
-        } catch (error) {
-            throw new CloudProtocolError(
-                documentId,
-                error instanceof Error
-                    ? error.message
-                    : `sync page row ${frame.logId} is truncated`
-            );
-        }
-        if (totalChunks <= 1) {
-            continue;
-        }
-        const key = transactionId || String(frame.logId);
-        const state = chunked.get(key) || {
-            total: totalChunks,
-            seen: new Set<number>()
-        };
-        if (state.total !== totalChunks) {
-            throw new CloudProtocolError(
-                documentId,
-                `sync page row ${frame.logId} says ${totalChunks} chunks, earlier chunks of transaction ${key} said ${state.total}`
-            );
-        }
-        state.seen.add(chunkIndex);
-        chunked.set(key, state);
-    }
-    for (const [key, state] of chunked) {
-        if (state.seen.size < state.total) {
-            throw new CloudProtocolError(
-                documentId,
-                `sync page carries ${state.seen.size} of ${state.total} chunks of transaction ${key}`
-            );
-        }
-    }
-    if (
-        previous !== null &&
-        Number.isInteger(throughLogId) &&
-        throughLogId > 0 &&
-        throughLogId < previous
-    ) {
-        throw new CloudProtocolError(
-            documentId,
-            `sync page ends at ${throughLogId} but carries row ${previous}`
-        );
-    }
+    walkContiguousTailFrames(
+        documentId,
+        frames,
+        afterLogId,
+        throughLogId,
+        false
+    );
 }
 
 /**

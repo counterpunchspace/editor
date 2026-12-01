@@ -762,15 +762,27 @@ export type FuzzConvergeDigestState = Omit<FuzzConvergeState, 'snapshot'> & {
  */
 export async function readFuzzConvergeState(
     page: Page,
-    options?: { includeRoomMeta?: boolean; digestOnly?: false }
+    options?: {
+        includeRoomMeta?: boolean;
+        digestOnly?: false;
+        skipSnapshotIfHash?: string;
+    }
 ): Promise<FuzzConvergeState>;
 export async function readFuzzConvergeState(
     page: Page,
-    options: { includeRoomMeta?: boolean; digestOnly: true }
+    options: {
+        includeRoomMeta?: boolean;
+        digestOnly: true;
+        skipSnapshotIfHash?: string;
+    }
 ): Promise<FuzzConvergeDigestState>;
 export async function readFuzzConvergeState(
     page: Page,
-    options?: { includeRoomMeta?: boolean; digestOnly?: boolean }
+    options?: {
+        includeRoomMeta?: boolean;
+        digestOnly?: boolean;
+        skipSnapshotIfHash?: string;
+    }
 ): Promise<FuzzConvergeDigestState> {
     return page.evaluate(
         async ({
@@ -778,7 +790,8 @@ export async function readFuzzConvergeState(
             featureTag,
             newPrefix,
             includeRoomMeta,
-            digestOnly
+            digestOnly,
+            skipSnapshotIfHash
         }) => {
             const w = window as any;
             const round = (value: unknown) =>
@@ -1145,7 +1158,12 @@ export async function readFuzzConvergeState(
                 snapshotHash = `fnv32:${encoded.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
             }
             return {
-                snapshot: digestOnly ? null : snapshot,
+                snapshot:
+                    digestOnly ||
+                    (skipSnapshotIfHash !== null &&
+                        snapshotHash === skipSnapshotIfHash)
+                        ? null
+                        : snapshot,
                 snapshotHash,
                 broken,
                 pendingTargets,
@@ -1159,7 +1177,8 @@ export async function readFuzzConvergeState(
             featureTag: FUZZ_FEATURE_TAG,
             newPrefix: FUZZ_NEW_GLYPH_PREFIX,
             includeRoomMeta: options?.includeRoomMeta === true,
-            digestOnly: options?.digestOnly === true
+            digestOnly: options?.digestOnly === true,
+            skipSnapshotIfHash: options?.skipSnapshotIfHash ?? null
         }
     );
 }

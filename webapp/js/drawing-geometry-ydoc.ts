@@ -11,12 +11,13 @@ import * as Y from 'yjs';
 import { recordCollabTrace } from './collab-trace';
 import {
     isPlainObject,
+    isYArray,
     isYMap,
     yArrayToArray,
     yMapForEach,
     yMapGet,
     yMapHas,
-    yMapKeys
+    yMapSize
 } from './yjs-prelim';
 
 /**
@@ -437,50 +438,93 @@ export function reconstructShapesFromGeometry(
     );
 }
 
-function isDeepEqualJson(a: unknown, b: unknown): boolean {
-    if (a === b) {
-        return true;
-    }
-    if (a === null || b === null || typeof a !== typeof b) {
-        return false;
-    }
-    if (typeof a !== 'object') {
-        return false;
-    }
-    if (Array.isArray(a)) {
-        if (!Array.isArray(b) || a.length !== b.length) {
+/**
+ * Zero-allocation, prelim-safe equality between a Yjs value (`Y.Map`,
+ * `Y.Array`, or plain primitive/object) and a plain JSON value. Uses
+ * `yjs-prelim` helpers so unintegrated/prelim Y.Maps and Y.Arrays compare
+ * identically to attached ones.
+ */
+function isYValueDeepEqual(yVal: unknown, plainVal: unknown): boolean {
+    if (isYMap(yVal)) {
+        if (!isPlainObject(plainVal)) {
             return false;
         }
-        for (let i = 0; i < a.length; i += 1) {
-            if (!isDeepEqualJson(a[i], b[i])) {
+        let plainDefinedCount = 0;
+        for (const key of Object.keys(plainVal)) {
+            const pVal = plainVal[key];
+            if (pVal === undefined) {
+                continue;
+            }
+            plainDefinedCount += 1;
+            if (!yMapHas(yVal, key)) {
+                return false;
+            }
+            if (!isYValueDeepEqual(yMapGet(yVal, key), pVal)) {
+                return false;
+            }
+        }
+        return yMapSize(yVal) === plainDefinedCount;
+    }
+    if (isYArray(yVal)) {
+        if (!Array.isArray(plainVal)) {
+            return false;
+        }
+        const yItems = yArrayToArray(yVal);
+        if (yItems.length !== plainVal.length) {
+            return false;
+        }
+        for (let i = 0; i < yItems.length; i += 1) {
+            if (!isYValueDeepEqual(yItems[i], plainVal[i])) {
                 return false;
             }
         }
         return true;
     }
-    if (Array.isArray(b)) {
+    if (yVal === plainVal) {
+        return true;
+    }
+    if (
+        yVal === null ||
+        plainVal === null ||
+        typeof yVal !== typeof plainVal ||
+        typeof yVal !== 'object'
+    ) {
         return false;
     }
-    const aRec = a as Record<string, unknown>;
-    const bRec = b as Record<string, unknown>;
-    let aDefinedCount = 0;
-    for (const key of Object.keys(aRec)) {
-        const aVal = aRec[key];
-        if (aVal === undefined) {
+    if (Array.isArray(yVal)) {
+        if (!Array.isArray(plainVal) || yVal.length !== plainVal.length) {
+            return false;
+        }
+        for (let i = 0; i < yVal.length; i += 1) {
+            if (!isYValueDeepEqual(yVal[i], plainVal[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (Array.isArray(plainVal)) {
+        return false;
+    }
+    const yRec = yVal as Record<string, unknown>;
+    const pRec = plainVal as Record<string, unknown>;
+    let yDefinedCount = 0;
+    for (const key of Object.keys(yRec)) {
+        const val = yRec[key];
+        if (val === undefined) {
             continue;
         }
-        aDefinedCount += 1;
-        if (!isDeepEqualJson(aVal, bRec[key])) {
+        yDefinedCount += 1;
+        if (!isYValueDeepEqual(val, pRec[key])) {
             return false;
         }
     }
-    let bDefinedCount = 0;
-    for (const key of Object.keys(bRec)) {
-        if (bRec[key] !== undefined) {
-            bDefinedCount += 1;
+    let pDefinedCount = 0;
+    for (const key of Object.keys(pRec)) {
+        if (pRec[key] !== undefined) {
+            pDefinedCount += 1;
         }
     }
-    return aDefinedCount === bDefinedCount;
+    return yDefinedCount === pDefinedCount;
 }
 
 function yValueToJson(value: unknown): unknown {
@@ -670,15 +714,12 @@ function writeDrawingGeometryInTransaction(
         const current = yMapGet(shapeDataMap, key);
         if (
             isYMap(current) &&
-            current.size === 0 &&
+            yMapSize(current) === 0 &&
             Object.keys(value).length === 0
         ) {
             continue;
         }
-        if (
-            current !== undefined &&
-            isDeepEqualJson(yValueToJson(current), value)
-        ) {
+        if (current !== undefined && isYValueDeepEqual(current, value)) {
             continue;
         }
         if (isYMap(current) && updateYMap) {

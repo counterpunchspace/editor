@@ -798,13 +798,21 @@ test.describe('cloud collaboration fuzz', () => {
                 const reference = windows[0];
                 const deadline = Date.now() + timeout;
                 let attempt = 0;
+                let lastMainHash: string | undefined;
+                let lastMainSnapshot: FuzzSnapshot | null = null;
                 for (;;) {
                     const states = await Promise.all(
                         windows.map((window) =>
                             withinTime(
                                 window === reference
                                     ? readFuzzConvergeState(window.page, {
-                                          includeRoomMeta: true
+                                          includeRoomMeta: true,
+                                          ...(lastMainHash
+                                              ? {
+                                                    skipSnapshotIfHash:
+                                                        lastMainHash
+                                                }
+                                              : {})
                                       })
                                     : readFuzzConvergeState(window.page, {
                                           digestOnly: true
@@ -814,8 +822,24 @@ test.describe('cloud collaboration fuzz', () => {
                             )
                         )
                     );
-                    const snapshot = states[0].snapshot!;
                     const referenceHash = states[0].snapshotHash;
+                    if (states[0].snapshot) {
+                        lastMainHash = referenceHash;
+                        lastMainSnapshot = states[0].snapshot;
+                    }
+                    const snapshot =
+                        states[0].snapshot ??
+                        (referenceHash === lastMainHash
+                            ? lastMainSnapshot!
+                            : (
+                                  await withinTime(
+                                      readFuzzConvergeState(reference.page, {
+                                          includeRoomMeta: true
+                                      }),
+                                      60000,
+                                      `${reference.name}: reading its font`
+                                  )
+                              ).snapshot!);
                     const differences: string[] = [];
                     const mismatchedPeerIndices: number[] = [];
                     for (let index = 1; index < windows.length; index++) {

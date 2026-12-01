@@ -155,10 +155,28 @@ function kernGroupsFromY(value: unknown): Record<string, string[]> {
     return result;
 }
 
+function indexFeatureIdsByTag(byIdMap: Y.Map<unknown>): Map<unknown, string[]> {
+    const idsByTag = new Map<unknown, string[]>();
+    yMapForEach(byIdMap, (entry, existingId) => {
+        if (!isYMap(entry)) {
+            return;
+        }
+        const tag = yMapGet(entry, 'tag');
+        let list = idsByTag.get(tag);
+        if (!list) {
+            list = [];
+            idsByTag.set(tag, list);
+        }
+        list.push(existingId);
+    });
+    return idsByTag;
+}
+
 function featureEntryRecord(
     item: unknown,
     byIdMap: Y.Map<unknown>,
-    usedIds: Set<string>
+    usedIds: Set<string>,
+    existingIdsByTag?: Map<unknown, string[]>
 ): Record<string, unknown> {
     const tag = Array.isArray(item)
         ? item[0]
@@ -172,14 +190,27 @@ function featureEntryRecord(
           : undefined;
     let id = isPlainObject(item) && typeof item.id === 'string' ? item.id : '';
     if (!id) {
-        yMapForEach(byIdMap, (entry, existingId) => {
-            if (id || usedIds.has(existingId) || !isYMap(entry)) {
-                return;
+        if (existingIdsByTag) {
+            const candidates = existingIdsByTag.get(tag);
+            if (candidates) {
+                for (let i = 0; i < candidates.length; i += 1) {
+                    const candidate = candidates[i];
+                    if (!usedIds.has(candidate)) {
+                        id = candidate;
+                        break;
+                    }
+                }
             }
-            if (yMapGet(entry, 'tag') === tag) {
-                id = existingId;
-            }
-        });
+        } else {
+            yMapForEach(byIdMap, (entry, existingId) => {
+                if (id || usedIds.has(existingId) || !isYMap(entry)) {
+                    return;
+                }
+                if (yMapGet(entry, 'tag') === tag) {
+                    id = existingId;
+                }
+            });
+        }
     }
     if (tag === undefined || code === undefined) {
         // A feature without its tag or code is refused, never written as
@@ -803,6 +834,8 @@ export function applyIndexedMapArray(
         : [];
     const nextIds: string[] = [];
     const seenIds = new Set<string>();
+    const existingFeatureIdsByTag =
+        arrayKey === 'features' ? indexFeatureIdsByTag(byIdMap) : undefined;
 
     for (const item of nextArray) {
         if (
@@ -817,7 +850,12 @@ export function applyIndexedMapArray(
         }
         const inner =
             arrayKey === 'features'
-                ? featureEntryRecord(item, byIdMap, seenIds)
+                ? featureEntryRecord(
+                      item,
+                      byIdMap,
+                      seenIds,
+                      existingFeatureIdsByTag
+                  )
                 : item;
         const id = (inner as { id?: string })?.id ?? generateStableId();
         if (seenIds.has(id)) {

@@ -790,10 +790,12 @@ export class CloudLiveSession {
     markAccessRevoked(detail = 'Access revoked'): void {
         this._accessRevoked = true;
         this._clearHttpOutboxRetryTimers();
+        this._clearDegradedBarrierTimer();
         for (const documentId of [...this._connectRetryTimers.keys()]) {
             this._cancelConnectRetryTimer(documentId);
         }
         this._notifyHttpFlushWaiters();
+        this._notifyTransportSyncWaiters();
         this._emitTransferActivity();
         for (const adapter of this._allAdapters()) {
             adapter.markAccessRevoked?.(detail);
@@ -812,7 +814,8 @@ export class CloudLiveSession {
         for (const documentId of this._desiredDocumentIds) {
             if (
                 documentId !== FONT_CORE_DOCUMENT_ID &&
-                !this._adapters.has(documentId)
+                !this._adapters.has(documentId) &&
+                !this._connectingAdapters.has(documentId)
             ) {
                 void this._connectDocument(documentId, {
                     loadRoomState: isLayoutDocumentId(documentId)
@@ -2022,10 +2025,12 @@ export class CloudLiveSession {
             if (isSignedOutCloudCredentialError(error)) {
                 this._signedOut = true;
                 this._clearHttpOutboxRetryTimers();
+                this._clearDegradedBarrierTimer();
                 for (const documentId of [...this._connectRetryTimers.keys()]) {
                     this._cancelConnectRetryTimer(documentId);
                 }
                 this._notifyHttpFlushWaiters();
+                this._notifyTransportSyncWaiters();
                 this._emitTransferActivity();
                 for (const adapter of this._allAdapters()) {
                     adapter.markSignedOut?.();
@@ -2736,6 +2741,10 @@ export class CloudLiveSession {
         if (isCore && checkpointLogId !== undefined) {
             connectOptions.checkpointLogId = checkpointLogId;
         }
+        const previousConnecting = this._connectingAdapters.get(documentId);
+        if (previousConnecting && previousConnecting !== adapter) {
+            previousConnecting.disconnect?.();
+        }
         this._connectingAdapters.set(documentId, adapter);
         let connectTimer: ReturnType<typeof setTimeout> | null = null;
         let handOffToHttp = false;
@@ -2770,9 +2779,12 @@ export class CloudLiveSession {
                     }
                 }
             }
+            const isCurrentAttempt =
+                this._connectingAdapters.get(documentId) === adapter;
             if (
                 !this._disconnected &&
                 !this._accessRevoked &&
+                isCurrentAttempt &&
                 this._desiredDocumentIds.has(documentId)
             ) {
                 if (this._signedOut) {
@@ -2780,6 +2792,10 @@ export class CloudLiveSession {
                 }
                 if (this._writeAccessLost) {
                     adapter.keepUnsentEditsWhileReadOnly?.();
+                }
+                const existingAdapter = this._adapters.get(documentId);
+                if (existingAdapter && existingAdapter !== adapter) {
+                    existingAdapter.disconnect();
                 }
                 this._adapters.set(documentId, adapter);
                 this._connectAttempts.delete(documentId);
@@ -2791,6 +2807,7 @@ export class CloudLiveSession {
                 if (
                     !this._disconnected &&
                     !this._accessRevoked &&
+                    isCurrentAttempt &&
                     documentId.startsWith('glyph:')
                 ) {
                     handOffToHttp = true;
@@ -2974,7 +2991,7 @@ export class CloudLiveSession {
                 }
             }
             await this.flushPendingHttpPublishes();
-            if (this._disconnected) {
+            if (this._disconnected || this._signedOut || this._accessRevoked) {
                 return;
             }
             const needsRebaseline = this.coreAdapter?.needsVisibleRebaseline;
@@ -3013,7 +3030,7 @@ export class CloudLiveSession {
                 }
             }
         } catch (error) {
-            if (this._disconnected) {
+            if (this._disconnected || this._signedOut || this._accessRevoked) {
                 return;
             }
             const detail =
@@ -3058,7 +3075,7 @@ export class CloudLiveSession {
      * up, so retry until it completes.
      */
     private _scheduleDegradedBarrierRetry(): void {
-        if (this._disconnected) {
+        if (this._disconnected || this._signedOut || this._accessRevoked) {
             return;
         }
         this._clearDegradedBarrierTimer();
@@ -3710,11 +3727,21 @@ export class CloudLiveSession {
         if (this._disconnected) {
             throw new Error('cloud session disconnected');
         }
+        if (this._accessRevoked) {
+            throw new Error('cloud access revoked');
+        }
+        if (this._signedOut) {
+            throw new Error('cloud session signed out');
+        }
         if (!this._pendingLiveTransportDocumentIds().length) {
             return;
         }
         const deadline = Date.now() + timeoutMs;
-        while (!this._disconnected) {
+        while (
+            !this._disconnected &&
+            !this._signedOut &&
+            !this._accessRevoked
+        ) {
             const remaining = deadline - Date.now();
             if (remaining <= 0) {
                 break;
@@ -3743,6 +3770,8 @@ export class CloudLiveSession {
             });
             if (
                 !this._disconnected &&
+                !this._signedOut &&
+                !this._accessRevoked &&
                 !this._pendingLiveTransportDocumentIds().length
             ) {
                 return;
@@ -3750,6 +3779,12 @@ export class CloudLiveSession {
         }
         if (this._disconnected) {
             throw new Error('cloud session disconnected');
+        }
+        if (this._accessRevoked) {
+            throw new Error('cloud access revoked');
+        }
+        if (this._signedOut) {
+            throw new Error('cloud session signed out');
         }
         console.warn(
             'CloudLiveSession: live shard sync timed out; continuing with HTTP catch-up'

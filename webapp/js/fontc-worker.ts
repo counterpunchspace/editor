@@ -122,6 +122,7 @@ let hasStagedPreviewKerningOverlay = false;
 let fontCacheEpoch = 0;
 let lastAppliedCompileFeatureOverlay: string | null = null;
 const PERF_TRACE_CONTEXT_GLOBAL_KEY = '__cpPerfTraceContext';
+const PERF_TRACE_SUFFIX_GLOBAL_KEY = '__cpPerfTraceSuffix';
 const MAX_DUMP_DRAWING_TARGETS = 256;
 
 const SOURCE_WASM_OPS: Record<string, (...opArgs: string[]) => string> = {
@@ -409,17 +410,38 @@ function withProcess(
     };
 }
 
+function sanitizeTracePart(value: unknown): string {
+    if (typeof value !== 'string') {
+        return '';
+    }
+    return value.trim().replace(/[|=:# \t\n\r]/g, '_');
+}
+
+function formatPerfTraceSuffix(context: TimelineTraceContext): string {
+    const parts: string[] = [];
+    const proc = sanitizeTracePart(context.process);
+    if (proc) parts.push(`proc=${proc}`);
+    const trace = sanitizeTracePart(context.traceId);
+    if (trace) parts.push(`trace=${trace}`);
+    const parent = sanitizeTracePart(context.parentSpanId);
+    if (parent) parts.push(`parent=${parent}`);
+    const req = sanitizeTracePart(context.requestId);
+    if (req) parts.push(`req=${req}`);
+    const rev = sanitizeTracePart(context.fontRevisionKey);
+    if (rev) parts.push(`rev=${rev}`);
+    return parts.length > 0 ? `|${parts.join('|')}` : '';
+}
+
 function setWasmPerfTraceContext(context: TimelineTraceContext | null): void {
     try {
+        const g = globalThis as Record<string, unknown>;
         if (context) {
-            (globalThis as Record<string, unknown>)[
-                PERF_TRACE_CONTEXT_GLOBAL_KEY
-            ] = context;
+            g[PERF_TRACE_CONTEXT_GLOBAL_KEY] = context;
+            g[PERF_TRACE_SUFFIX_GLOBAL_KEY] = formatPerfTraceSuffix(context);
             return;
         }
-        delete (globalThis as Record<string, unknown>)[
-            PERF_TRACE_CONTEXT_GLOBAL_KEY
-        ];
+        delete g[PERF_TRACE_CONTEXT_GLOBAL_KEY];
+        delete g[PERF_TRACE_SUFFIX_GLOBAL_KEY];
     } catch {
         // Best-effort tracing only
     }
@@ -588,6 +610,21 @@ function postWorkerError(id: unknown, error: unknown): void {
     });
 }
 
+function postTypedWorkerError(
+    id: unknown,
+    type: string,
+    error: unknown,
+    extra?: Record<string, unknown>
+): void {
+    const normalizedError = normalizeWorkerError(error);
+    self.postMessage({
+        id,
+        type,
+        ...(extra || {}),
+        error: normalizedError.message
+    });
+}
+
 function requireInitialized(id: unknown): boolean {
     if (initialized) {
         return true;
@@ -668,14 +705,21 @@ export function prepareOpenFontWasmInput(
     throw new Error(`Expected Uint8Array|string, got ${typeof contents}`);
 }
 
-/** Serialize an optional location map to JSON without crashing on null/undefined. */
+/** Serialize an optional location map to canonical key-sorted JSON without crashing on null/undefined. */
 export function serializeLocationJson(location: unknown): string {
-    return location &&
-        typeof location === 'object' &&
-        !Array.isArray(location) &&
-        Object.keys(location).length > 0
-        ? JSON.stringify(location)
-        : '{}';
+    if (!location || typeof location !== 'object' || Array.isArray(location)) {
+        return '{}';
+    }
+    const keys = Object.keys(location).sort();
+    if (keys.length === 0) {
+        return '{}';
+    }
+    const sorted: Record<string, unknown> = {};
+    const record = location as Record<string, unknown>;
+    for (const key of keys) {
+        sorted[key] = record[key];
+    }
+    return JSON.stringify(sorted);
 }
 
 function postCompiledResult(
@@ -1599,11 +1643,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     errorText
                 );
 
-                self.postMessage({
-                    id,
-                    type: 'storeFontJson',
-                    error: e.toString()
-                });
+                postTypedWorkerError(id, 'storeFontJson', e);
             } finally {
                 timelineSpanEnd(storeSpanId);
             }
@@ -1666,12 +1706,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     }
                 }
                 console.error('[Fontc Worker] seedYdoc error:', e);
-                self.postMessage({
-                    id,
-                    type: 'seedYdoc',
-                    success: false,
-                    error: e.toString()
-                });
+                postTypedWorkerError(id, 'seedYdoc', e, { success: false });
             }
             return;
         }
@@ -1754,11 +1789,8 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     }
                 }
                 console.error('[Fontc Worker] replaceYdocDocuments error:', e);
-                self.postMessage({
-                    id,
-                    type: 'replaceYdocDocuments',
-                    success: false,
-                    error: e.toString()
+                postTypedWorkerError(id, 'replaceYdocDocuments', e, {
+                    success: false
                 });
             }
             return;
@@ -1860,11 +1892,8 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 // dropping closure and preview caches; mirror that reset here.
                 resetWorkerClosureSentinels('bump');
                 console.error('[Fontc Worker] applyYjsUpdate error:', e);
-                self.postMessage({
-                    id,
-                    type: 'applyYjsUpdate',
-                    success: false,
-                    error: e.toString()
+                postTypedWorkerError(id, 'applyYjsUpdate', e, {
+                    success: false
                 });
             }
             return;
@@ -1905,11 +1934,8 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     '[Fontc Worker] applyPreviewDrawingOverlay error:',
                     e
                 );
-                self.postMessage({
-                    id,
-                    type: 'applyPreviewDrawingOverlay',
-                    success: false,
-                    error: e.toString()
+                postTypedWorkerError(id, 'applyPreviewDrawingOverlay', e, {
+                    success: false
                 });
             }
             return;
@@ -1936,11 +1962,8 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     '[Fontc Worker] clearPreviewDrawingOverlay error:',
                     e
                 );
-                self.postMessage({
-                    id,
-                    type: 'clearPreviewDrawingOverlay',
-                    success: false,
-                    error: e.toString()
+                postTypedWorkerError(id, 'clearPreviewDrawingOverlay', e, {
+                    success: false
                 });
             }
             return;
@@ -1969,11 +1992,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
             } catch (e: any) {
                 timelineMark('font.worker.clearCache.failed');
                 console.error('[Fontc Worker] Error clearing cache:', e);
-                self.postMessage({
-                    id,
-                    type: 'clearCache',
-                    error: e.toString()
-                });
+                postTypedWorkerError(id, 'clearCache', e);
             } finally {
                 timelineSpanEnd(clearCacheSpanId);
             }
@@ -2068,7 +2087,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
 
             try {
                 timelineMark('font.worker.interpolate.started');
-                const locationJson = JSON.stringify(location);
+                const locationJson = serializeLocationJson(location);
                 const drawingJson = interpolate_glyph(
                     glyphName,
                     locationJson,
@@ -2083,15 +2102,10 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     glyphName
                 });
                 timelineMark('font.worker.interpolate.success');
-            } catch (e: any) {
+            } catch (e: unknown) {
                 timelineMark('font.worker.interpolate.failed');
                 console.error('[Fontc Worker] Interpolation error:', e);
-                self.postMessage({
-                    id,
-                    type: 'interpolate',
-                    error: e.toString(),
-                    glyphName
-                });
+                postTypedWorkerError(id, 'interpolate', e, { glyphName });
             } finally {
                 timelineSpanEnd(interpolateSpanId);
             }
@@ -2277,11 +2291,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                         ? payloadDebugPrefix(payloadForDebug)
                         : 'payload-unavailable'
                 });
-                self.postMessage({
-                    id,
-                    type: 'openFont',
-                    error: e.toString()
-                });
+                postTypedWorkerError(id, 'openFont', e);
             } finally {
                 timelineSpanEnd(openFontSpanId);
             }
@@ -2403,9 +2413,9 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     outlinesJson
                 });
                 timelineMark('font.worker.getGlyphOutlines.success');
-            } catch (e: any) {
+            } catch (e: unknown) {
                 timelineMark('font.worker.getGlyphOutlines.failed');
-                const error = e.toString();
+                const error = normalizeWorkerError(e).message;
                 // Opening a font drops the previous one before the new one is
                 // stored; a request in between is expected, not an error.
                 if (!error.includes('No font loaded')) {
@@ -2490,11 +2500,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 });
             } catch (e: any) {
                 console.error('[Fontc Worker] dumpDrawingState error:', e);
-                self.postMessage({
-                    id,
-                    type: 'dumpDrawingState',
-                    error: e.toString()
-                });
+                postTypedWorkerError(id, 'dumpDrawingState', e);
             } finally {
                 timelineSpanEnd(dumpSpanId);
             }
@@ -2515,11 +2521,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 });
             } catch (e: any) {
                 console.error('[Fontc Worker] dumpWorkerCacheState error:', e);
-                self.postMessage({
-                    id,
-                    type: 'dumpWorkerCacheState',
-                    error: e.toString()
-                });
+                postTypedWorkerError(id, 'dumpWorkerCacheState', e);
             } finally {
                 timelineSpanEnd(dumpSpanId);
             }
@@ -2549,11 +2551,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 });
             } catch (e: any) {
                 console.error('[Fontc Worker] booleanOpPaths error:', e);
-                self.postMessage({
-                    id,
-                    type: 'booleanOpPaths',
-                    error: e?.toString?.() || String(e)
-                });
+                postTypedWorkerError(id, 'booleanOpPaths', e);
             }
             return;
         }
@@ -2572,11 +2570,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     '[Fontc Worker] filteredBooleanFingerprints error:',
                     e
                 );
-                self.postMessage({
-                    id,
-                    type: 'filteredBooleanFingerprints',
-                    error: e?.toString?.() || String(e)
-                });
+                postTypedWorkerError(id, 'filteredBooleanFingerprints', e);
             }
             return;
         }

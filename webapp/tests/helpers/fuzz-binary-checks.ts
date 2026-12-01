@@ -80,7 +80,10 @@ export type RawFacts = {
     binary: {
         glyphNames: string[];
         /** By location key, per glyph id: [svg path, advance]. */
-        outlines: Record<string, Array<[string, number]>>;
+        outlines: Record<
+            string,
+            Array<[string, number]> | Record<number, [string, number]>
+        >;
         unicodes: number[];
         /** Codepoint to glyph id, shaped alone at the default location. */
         cmap: Record<string, number>;
@@ -1657,22 +1660,73 @@ export async function collectBinaryFacts(
                 const numGlyphs =
                     maxp?.length >= 6 ? (maxp[4] << 8) | maxp[5] : 0;
                 const glyphNames: string[] = [];
+                const gidByBinaryName = new Map<string, number>();
                 for (let gid = 0; gid < numGlyphs; gid += 1) {
-                    glyphNames.push(String(reference.glyphName(gid) ?? ''));
-                }
-                // Where outlines are read: every station, every free drawing.
-                const locations = new Map<string, Record<string, number>>();
-                for (const station of stations) {
-                    locations.set(key(station.location), station.location);
-                }
-                for (const glyph of glyphs) {
-                    for (const drawing of glyph.free) {
-                        locations.set(key(drawing.location), drawing.location);
+                    const binaryGlyphName = String(
+                        reference.glyphName(gid) ?? ''
+                    );
+                    glyphNames.push(binaryGlyphName);
+                    if (
+                        binaryGlyphName &&
+                        !gidByBinaryName.has(binaryGlyphName)
+                    ) {
+                        gidByBinaryName.set(binaryGlyphName, gid);
                     }
                 }
-                const outlines: Record<string, Array<[string, number]>> = {};
-                for (const [locationKey, location] of locations) {
-                    const instance = fontAt(location);
+                // Where outlines are read: every station (full row), plus every
+                // non-station free drawing (only the referenced glyph GIDs,
+                // falling back to a full row if a glyph's binary name differs).
+                const stationLocations = new Map<
+                    string,
+                    Record<string, number>
+                >();
+                for (const station of stations) {
+                    stationLocations.set(
+                        key(station.location),
+                        station.location
+                    );
+                }
+                const freeOnlyLocations = new Map<
+                    string,
+                    {
+                        location: Record<string, number>;
+                        gids: Set<number> | null;
+                    }
+                >();
+                for (const glyph of glyphs) {
+                    if (!glyph.free.length) {
+                        continue;
+                    }
+                    const resolvedGid =
+                        (glyph.productionName
+                            ? gidByBinaryName.get(glyph.productionName)
+                            : undefined) ?? gidByBinaryName.get(glyph.name);
+                    for (const drawing of glyph.free) {
+                        const locKey = key(drawing.location);
+                        if (stationLocations.has(locKey)) {
+                            continue;
+                        }
+                        let entry = freeOnlyLocations.get(locKey);
+                        if (!entry) {
+                            entry = {
+                                location: drawing.location,
+                                gids: new Set<number>()
+                            };
+                            freeOnlyLocations.set(locKey, entry);
+                        }
+                        if (resolvedGid === undefined) {
+                            entry.gids = null;
+                        } else if (entry.gids !== null) {
+                            entry.gids.add(resolvedGid);
+                        }
+                    }
+                }
+                const outlines: Record<
+                    string,
+                    Array<[string, number]> | Record<number, [string, number]>
+                > = {};
+                for (const [locationKey, location] of stationLocations) {
+                    const instance = fontAt(location, locationKey);
                     const row: Array<[string, number]> = [];
                     for (let gid = 0; gid < numGlyphs; gid += 1) {
                         row.push([
@@ -1681,6 +1735,28 @@ export async function collectBinaryFacts(
                         ]);
                     }
                     outlines[locationKey] = row;
+                }
+                for (const [locationKey, entry] of freeOnlyLocations) {
+                    const instance = fontAt(entry.location, locationKey);
+                    if (entry.gids === null) {
+                        const row: Array<[string, number]> = [];
+                        for (let gid = 0; gid < numGlyphs; gid += 1) {
+                            row.push([
+                                String(instance.glyphToPath(gid) ?? ''),
+                                Number(instance.glyphHAdvance(gid))
+                            ]);
+                        }
+                        outlines[locationKey] = row;
+                    } else {
+                        const sparseRow: Record<number, [string, number]> = {};
+                        for (const gid of entry.gids) {
+                            sparseRow[gid] = [
+                                String(instance.glyphToPath(gid) ?? ''),
+                                Number(instance.glyphHAdvance(gid))
+                            ];
+                        }
+                        outlines[locationKey] = sparseRow;
+                    }
                 }
                 const shapeWithInstance = (
                     instance: any,

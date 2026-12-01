@@ -721,6 +721,7 @@ export class FontCompilation {
             return Promise.resolve();
         }
         const startEpoch = this.documentTrackingEpoch;
+        const startReplaceEpoch = this.replaceFlushEpoch;
         const previous = this.pendingWorkerDocumentSync;
         const documentId =
             typeof message.documentId === 'string'
@@ -730,6 +731,7 @@ export class FontCompilation {
             await previous.catch(() => undefined);
             if (
                 this.documentTrackingEpoch !== startEpoch ||
+                this.replaceFlushEpoch !== startReplaceEpoch ||
                 !this.hasSeededWorkerDocuments()
             ) {
                 return;
@@ -739,6 +741,7 @@ export class FontCompilation {
             });
             if (
                 this.documentTrackingEpoch !== startEpoch ||
+                this.replaceFlushEpoch !== startReplaceEpoch ||
                 !this.hasSeededWorkerDocuments()
             ) {
                 return;

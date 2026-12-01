@@ -188,6 +188,11 @@ export function assertDocumentWritable(
 // bundle is minified, so Yjs’s `Item` and `Skip` carry mangled names there.
 type DecodedStruct = Y.Item | Y.GC | Y.Skip;
 
+export type DecodedYjsUpdate = {
+    structs: DecodedStruct[];
+    ds: { clients: Map<number, Array<{ clock: number; len: number }>> };
+};
+
 function isItemId(value: unknown): value is { client: number; clock: number } {
     return (
         !!value &&
@@ -207,16 +212,15 @@ function isItemId(value: unknown): value is { client: number; clock: number } {
 export function assertUpdateIntegrates(
     doc: Y.Doc,
     update: Uint8Array,
-    documentId: string
+    documentId: string,
+    preDecoded?: DecodedYjsUpdate
 ): void {
     if (!update?.byteLength) {
         return;
     }
     assertNoPendingState(doc, documentId);
-    const decoded = Y.decodeUpdate(update) as {
-        structs: DecodedStruct[];
-        ds: { clients: Map<number, Array<{ clock: number; len: number }>> };
-    };
+    const decoded =
+        preDecoded ?? (Y.decodeUpdate(update) as unknown as DecodedYjsUpdate);
     const next = new Map<number, number>();
     const getKnown = (client: number): number => {
         const updated = next.get(client);
@@ -267,24 +271,25 @@ export function assertUpdateIntegrates(
         }
         next.set(client, reach);
     }
-    const known = (id: { client: number; clock: number }) =>
-        id.clock < getKnown(id.client);
+    const checkDependency = (
+        dependency: { client: number; clock: number } | null | undefined
+    ): void => {
+        if (dependency && dependency.clock >= getKnown(dependency.client)) {
+            throw new ClockGapError(
+                documentId,
+                'a change it builds on is missing',
+                dependency.client,
+                dependency.clock + 1,
+                getKnown(dependency.client)
+            );
+        }
+    };
     for (const struct of decoded.structs) {
         if (!(struct instanceof Y.Item)) continue;
-        for (const dependency of [
-            struct.origin,
-            struct.rightOrigin,
-            isItemId(struct.parent) ? struct.parent : null
-        ]) {
-            if (dependency && !known(dependency)) {
-                throw new ClockGapError(
-                    documentId,
-                    'a change it builds on is missing',
-                    dependency.client,
-                    dependency.clock + 1,
-                    getKnown(dependency.client)
-                );
-            }
+        checkDependency(struct.origin);
+        checkDependency(struct.rightOrigin);
+        if (isItemId(struct.parent)) {
+            checkDependency(struct.parent);
         }
     }
     for (const [client, ranges] of decoded.ds.clients) {

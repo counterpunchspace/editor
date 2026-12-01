@@ -246,7 +246,8 @@ import fontManager from './font-manager';
             isEnabled,
             isCompiling,
             loopRunning,
-            isStartupBlocked
+            isStartupBlocked,
+            isCurrentRequestFailureLatched: isCurrentRequestFailureLatched()
         })
     };
 

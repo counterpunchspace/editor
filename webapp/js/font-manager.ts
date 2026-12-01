@@ -6319,22 +6319,36 @@ class FontManager {
     }> | null {
         const bridge = window.patchSyncEngine as
             | (typeof window.patchSyncEngine & {
-                  encodeDocumentSet?: () => Array<{
+                  encodeDocumentSet?: (options?: {
+                      excludeGlyphIds?: ReadonlySet<string>;
+                  }) => Array<{
                       documentId: string;
                       bytes: Uint8Array;
                   }>;
                   getFontJsonSnapshot?: () => Record<string, unknown> | null;
               })
             | undefined;
-        const shards = bridge?.encodeDocumentSet?.();
+        const fontJson = bridge?.getFontJsonSnapshot?.() ?? null;
+        const catalog = fontJson ? catalogFromCoreJson(fontJson) : null;
+        let excludeGlyphIds: Set<string> | undefined;
+        if (catalog?.glyphCatalog) {
+            for (const [glyphId, entry] of Object.entries(
+                catalog.glyphCatalog
+            )) {
+                if (entry?.deleted === true) {
+                    (excludeGlyphIds ??= new Set()).add(glyphId);
+                }
+            }
+        }
+        const shards = bridge?.encodeDocumentSet?.(
+            excludeGlyphIds ? { excludeGlyphIds } : undefined
+        );
         if (!shards?.length) {
             return null;
         }
-        const fontJson = bridge?.getFontJsonSnapshot?.() ?? null;
         if (!fontJson) {
             return shards;
         }
-        const catalog = catalogFromCoreJson(fontJson);
         const glyphs = Array.isArray(fontJson.glyphs) ? fontJson.glyphs : null;
         let liveGlyphIds: Set<string> | null = null;
         if (glyphs && glyphs.length > 0) {

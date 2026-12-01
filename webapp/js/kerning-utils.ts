@@ -259,24 +259,22 @@ export function setKerningPairValueOnStation(
     nextValue: number | null,
     isRTL: boolean = false
 ): void {
-    try {
-        const flatKey = getFlatKerningPairKey(firstKey, secondKey);
-        const liveKerning = isRTL ? station.kerning_rtl : station.kerning;
-        if (
-            liveKerning &&
-            typeof liveKerning === 'object' &&
-            !(liveKerning instanceof Map)
-        ) {
-            // Both directions are stored flat per station: change just this
-            // pair, so the edit (and its undo and sync packet) is one key,
-            // not the whole map.
-            if (nextValue === null) {
-                delete liveKerning[flatKey];
-            } else {
-                liveKerning[flatKey] = nextValue;
-            }
-            return;
+    const flatKey = getFlatKerningPairKey(firstKey, secondKey);
+    const liveKerning = isRTL ? station.kerning_rtl : station.kerning;
+    if (
+        liveKerning &&
+        typeof liveKerning === 'object' &&
+        !(liveKerning instanceof Map)
+    ) {
+        // Both directions are stored flat per station: change just this
+        // pair, so the edit (and its undo and sync packet) is one key,
+        // not the whole map.
+        if (nextValue === null) {
+            delete liveKerning[flatKey];
+        } else {
+            liveKerning[flatKey] = nextValue;
         }
+    } else {
         const nextKerning = flattenKerningMap(
             isRTL ? station.kerning_rtl : station.kerning
         );
@@ -290,14 +288,13 @@ export function setKerningPairValueOnStation(
         } else {
             station.kerning = nextKerning;
         }
-    } finally {
-        rebuildAutomaticLigaturesAfterKerningPair(
-            station,
-            firstKey,
-            secondKey,
-            isRTL
-        );
     }
+    rebuildAutomaticLigaturesAfterKerningPair(
+        station,
+        firstKey,
+        secondKey,
+        isRTL
+    );
 }
 
 export function getStationDisplayLabel(station: Station): string {

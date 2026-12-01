@@ -820,22 +820,38 @@ export function computeDrawingRecompositionClosure(options: {
                 (glyphName) => !sourceGlyphNames.has(glyphName)
             ));
     if (shouldPersistAutomaticDependents) {
-        const automaticCandidateSeed = new Set<string>([
-            ...sourceGlyphNames,
-            ...invalidateGlyphNames,
-            ...recomposeGlyphNames
-        ]);
         const automaticCandidates = new Set<string>([
             ...invalidateGlyphNames,
             ...recomposeGlyphNames
         ]);
         if (typeof fontModel.collectComponentDependentGlyphs === 'function') {
-            for (const depGlyphName of fontModel.collectComponentDependentGlyphs(
-                automaticCandidateSeed
-            )) {
-                if (!sourceGlyphNames.has(depGlyphName)) {
-                    automaticCandidates.add(depGlyphName);
-                    invalidateGlyphNames.add(depGlyphName);
+            // When `touchesGeometry` is true, lines 620-632 already computed
+            // the full transitive component-dependent closure of
+            // `sourceGlyphNames` into `invalidateGlyphNames`. Only newly
+            // discovered `recomposeGlyphNames` (e.g. metrics-key dependents)
+            // can add further transitive component dependents.
+            const newSeedGlyphs: string[] = [];
+            if (!touchesGeometry) {
+                for (const glyphName of sourceGlyphNames) {
+                    newSeedGlyphs.push(glyphName);
+                }
+            }
+            for (const glyphName of recomposeGlyphNames) {
+                if (
+                    !sourceGlyphNames.has(glyphName) &&
+                    !invalidateGlyphNames.has(glyphName)
+                ) {
+                    newSeedGlyphs.push(glyphName);
+                }
+            }
+            if (newSeedGlyphs.length > 0) {
+                for (const depGlyphName of fontModel.collectComponentDependentGlyphs(
+                    newSeedGlyphs
+                )) {
+                    if (!sourceGlyphNames.has(depGlyphName)) {
+                        automaticCandidates.add(depGlyphName);
+                        invalidateGlyphNames.add(depGlyphName);
+                    }
                 }
             }
         }

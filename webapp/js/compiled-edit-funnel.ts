@@ -37,14 +37,16 @@ type CommittedCompilingEditType = EditingCompileContext['editType'];
 function waitForEditingFontRevision(
     targetRevision: number,
     timeoutMs: number = 4000
-): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
+): { promise: Promise<boolean>; cancel: () => void } {
+    let cancelWait = () => {};
+    const promise = new Promise<boolean>((resolve) => {
         let settled = false;
         let timeoutId: number | null = null;
 
         const cleanup = () => {
             if (timeoutId !== null) {
                 window.clearTimeout(timeoutId);
+                timeoutId = null;
             }
             window.removeEventListener('editingFontCompiled', handler);
         };
@@ -78,9 +80,11 @@ function waitForEditingFontRevision(
             resolve(false);
         };
 
+        cancelWait = fail;
         timeoutId = window.setTimeout(fail, timeoutMs);
         window.addEventListener('editingFontCompiled', handler);
     });
+    return { promise, cancel: cancelWait };
 }
 
 function shouldArmDeferredFullCompile(
@@ -154,11 +158,25 @@ export async function processCommittedEdit(
 
     const canForceTrigger =
         typeof window.autoCompileManager?.forceTrigger === 'function';
+    const getAutoCompileStatus = () =>
+        window.autoCompileManager?.getStatus?.() as
+            | {
+                  isEnabled?: boolean;
+                  isStartupBlocked?: boolean;
+                  isCurrentRequestFailureLatched?: boolean;
+              }
+            | undefined;
+    const isAutoCompileUnavailable = () => {
+        const status = getAutoCompileStatus();
+        return status?.isEnabled === false || status?.isStartupBlocked === true;
+    };
     const targetRevision = fm.currentFont.compileRequestVersion;
-    const completionPromise =
-        options?.waitForCompletion && canForceTrigger
-            ? waitForEditingFontRevision(targetRevision)
-            : null;
+    const shouldWaitForCompletion =
+        Boolean(options?.waitForCompletion && canForceTrigger) &&
+        !isAutoCompileUnavailable();
+    const completionWait = shouldWaitForCompletion
+        ? waitForEditingFontRevision(targetRevision)
+        : null;
 
     // Force-trigger for remote, undo, redo.
     if (options?.forceTrigger && canForceTrigger) {
@@ -168,16 +186,28 @@ export async function processCommittedEdit(
             // Compile errors are reported through normal error handling.
         }
         if (fm.currentFont !== startedFont) {
+            completionWait?.cancel();
+            return;
+        }
+        if (
+            isAutoCompileUnavailable() ||
+            getAutoCompileStatus()?.isCurrentRequestFailureLatched === true
+        ) {
+            completionWait?.cancel();
             return;
         }
     }
 
-    if (completionPromise) {
-        const completed = await completionPromise;
+    if (completionWait) {
+        const completed = await completionWait.promise;
         if (fm.currentFont !== startedFont) {
             return;
         }
-        if (!completed) {
+        if (
+            !completed &&
+            !isAutoCompileUnavailable() &&
+            getAutoCompileStatus()?.isCurrentRequestFailureLatched !== true
+        ) {
             console.warn(
                 `Timed out waiting for editing font revision ${targetRevision}; retrying committed compile with a fresh revision.`
             );
@@ -193,7 +223,7 @@ export async function processCommittedEdit(
                 window.autoCompileManager?.checkAndSchedule?.();
             }
 
-            const retryCompletionPromise =
+            const retryCompletionWait =
                 waitForEditingFontRevision(retryRevision);
 
             if (canForceTrigger) {
@@ -203,9 +233,18 @@ export async function processCommittedEdit(
                 } catch {
                     // Compile errors are reported through normal error handling.
                 }
+                if (
+                    fm.currentFont !== startedFont ||
+                    isAutoCompileUnavailable() ||
+                    getAutoCompileStatus()?.isCurrentRequestFailureLatched ===
+                        true
+                ) {
+                    retryCompletionWait.cancel();
+                    return;
+                }
             }
 
-            const retryCompleted = await retryCompletionPromise;
+            const retryCompleted = await retryCompletionWait.promise;
             if (fm.currentFont !== startedFont) {
                 return;
             }

@@ -2427,6 +2427,15 @@ export class CloudAdapter implements FileSystemAdapter {
                         .then(() => {
                             dispatchSocketMessage(data);
                         })
+                        .catch((err) => {
+                            if (this._ws !== ws) return;
+                            this._failDocument(
+                                err instanceof Error
+                                    ? err
+                                    : new Error(String(err)),
+                                'protocol-error'
+                            );
+                        })
                         .finally(() => {
                             if (blobQueue === next) {
                                 blobQueue = null;
@@ -2504,10 +2513,12 @@ export class CloudAdapter implements FileSystemAdapter {
                 if (terminalDetail) {
                     this._reconnectForbidden = true;
                     this._ws = null;
+                    this._clearReconnectTimer();
                     this._localUpdateUnsubscribe?.();
                     this._localUpdateUnsubscribe = null;
                     this._terminalCloseDetail = null;
                     this._setStatus('error', terminalDetail);
+                    this._flushDurableWaiters();
                     return;
                 }
                 if (
@@ -2699,12 +2710,17 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
         this._glyphRevisionRequestInFlight = true;
-        this._ws.send(
-            JSON.stringify({
-                type: 'glyph-revisions-request',
-                afterSeq: this._glyphRevisionSeq
-            })
-        );
+        try {
+            this._ws.send(
+                JSON.stringify({
+                    type: 'glyph-revisions-request',
+                    afterSeq: this._glyphRevisionSeq
+                })
+            );
+        } catch (error) {
+            this._glyphRevisionRequestInFlight = false;
+            console.warn('CloudAdapter: glyph-revisions request failed', error);
+        }
     }
 
     private _handleGlyphRevisions(msg: Record<string, unknown>): void {

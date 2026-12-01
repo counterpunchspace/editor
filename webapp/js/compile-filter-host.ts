@@ -1180,14 +1180,20 @@ export async function prepareCompileFilters(
         inherited?: DrawingJob['inherited'];
     }> = [];
     if (needsDrawingData) {
+        const depthByGlyph = new Map<string, number>();
         for (const glyph of included) {
+            let depth = depthByGlyph.get(glyph.name);
+            if (depth === undefined) {
+                depth = componentDepth(glyph.name, glyphs, new Set());
+                depthByGlyph.set(glyph.name, depth);
+            }
             for (const drawing of glyph.drawings || []) {
                 if (drawing.is_background) {
                     continue;
                 }
                 jobs.push({
                     glyphName: glyph.name,
-                    depth: componentDepth(glyph.name, glyphs, new Set()),
+                    depth,
                     drawing: drawingRecord(drawing),
                     inherited: wantsAnchors
                         ? drawing.computedAnchors?.() || {}
@@ -1260,17 +1266,12 @@ export async function prepareCompileFilters(
             ...boundsOnly.map((glyph) => drawingJson(glyph, true))
         ]
     };
-    const payload = {
-        ids: active.map((info) => info.id),
-        font: fontJson,
-        drawings: jobs.map((job) => ({
-            glyphName: job.glyphName,
-            drawing: job.drawing,
-            inherited: job.inherited
-        }))
-    };
+    const activeIds = active.map((info) => info.id);
     if (!needsDrawingData) {
-        const featureKeyHash = hashString(JSON.stringify(fontJson));
+        const fontJsonStr = JSON.stringify(fontJson);
+        const featureKeyHash = hashString(
+            `${activeIds.join(',')}\u001f${fontJsonStr}`
+        );
         if (featureKeyHash === cachedFeatureKeyHash) {
             return {
                 drawingUpdates: anchorShiftDrawingUpdates(
@@ -1280,8 +1281,9 @@ export async function prepareCompileFilters(
                 features: cachedFeatures
             };
         }
+        const payloadJson = `{"ids":${JSON.stringify(activeIds)},"font":${fontJsonStr},"drawings":[]}`;
         const raw = await runHostPythonAsync(
-            `_cp_compile_filters_run(${pythonString(JSON.stringify(payload))})`
+            `_cp_compile_filters_run(${pythonString(payloadJson)})`
         );
         const parsed = JSON.parse(String(raw)) as {
             drawings: Record<string, unknown>;
@@ -1296,6 +1298,15 @@ export async function prepareCompileFilters(
             features: cachedFeatures
         };
     }
+    const payload = {
+        ids: activeIds,
+        font: fontJson,
+        drawings: jobs.map((job) => ({
+            glyphName: job.glyphName,
+            drawing: job.drawing,
+            inherited: job.inherited
+        }))
+    };
     const raw = await runHostPythonAsync(
         `_cp_compile_filters_run(${pythonString(JSON.stringify(payload))})`
     );

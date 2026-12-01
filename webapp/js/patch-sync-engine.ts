@@ -1671,6 +1671,7 @@ export class PatchSyncEngine {
     /** True while a room-layout move writes font-core. */
     private _capturingLayoutCore = false;
     private _lastEncodedShardBytes = new Map<string, number>();
+    private _encodedDocCache = new WeakMap<Y.Doc, Uint8Array>();
     private _docUpdateUnsubById = new Map<string, () => void>();
     /** Glyph names touched by forward change-log entries (unload guard). */
     private _historyGlyphNames: {
@@ -2143,8 +2144,21 @@ export class PatchSyncEngine {
 
     private _isLocalEditOrigin: (origin: unknown) => boolean = () => false;
 
+    private _encodeDocCached(doc: Y.Doc): Uint8Array {
+        let bytes = this._encodedDocCache.get(doc);
+        if (!bytes) {
+            bytes = Y.encodeStateAsUpdate(doc);
+            this._encodedDocCache.set(doc, bytes);
+        }
+        return bytes;
+    }
+
     private _bindDocUpdates(doc: Y.Doc, documentId: string): void {
+        this._encodedDocCache.delete(doc);
         const handler = (update: YjsUpdate, origin: unknown) => {
+            // Invalidate before the NETWORK_ORIGINS early return so both local
+            // and remote updates always drop stale cached shard bytes.
+            this._encodedDocCache.delete(doc);
             if (NETWORK_ORIGINS.has(origin)) {
                 return;
             }
@@ -2161,6 +2175,7 @@ export class PatchSyncEngine {
         doc.on('update', handler);
         this._docUpdateUnsubById.set(documentId, () => {
             doc.off('update', handler);
+            this._encodedDocCache.delete(doc);
         });
     }
 
@@ -4209,7 +4224,7 @@ export class PatchSyncEngine {
             if (!doc) {
                 return 0;
             }
-            const byteLength = Y.encodeStateAsUpdate(doc).byteLength;
+            const byteLength = this._encodeDocCached(doc).byteLength;
             this._lastEncodedShardBytes.set(documentId, byteLength);
             return byteLength;
         };
@@ -5756,30 +5771,41 @@ export class PatchSyncEngine {
         return wrote;
     }
 
-    encodeDocumentSet(): EncodedShard[] {
+    encodeDocumentSet(options?: {
+        excludeGlyphIds?: ReadonlySet<string>;
+    }): EncodedShard[] {
+        const excludeGlyphIds = options?.excludeGlyphIds;
         const shards: EncodedShard[] = [
             {
                 documentId: FONT_CORE_DOCUMENT_ID,
-                bytes: Y.encodeStateAsUpdate(this.yDoc)
+                bytes: this._encodeDocCached(this.yDoc).slice()
             },
             {
                 documentId: FONT_DEPS_DOCUMENT_ID,
-                bytes: Y.encodeStateAsUpdate(this.depsDoc)
+                bytes: this._encodeDocCached(this.depsDoc).slice()
             }
         ];
         for (const documentId of this.layoutDocumentIds()) {
             shards.push({
                 documentId,
-                bytes: Y.encodeStateAsUpdate(this._ensureLayoutDoc(documentId))
+                bytes: this._encodeDocCached(
+                    this._ensureLayoutDoc(documentId)
+                ).slice()
             });
         }
         for (const [glyphId, doc] of this._glyphDocs) {
+            if (excludeGlyphIds?.has(glyphId)) {
+                continue;
+            }
             shards.push({
                 documentId: glyphDocumentId(glyphId),
-                bytes: Y.encodeStateAsUpdate(doc)
+                bytes: this._encodeDocCached(doc).slice()
             });
         }
         for (const [glyphId, bytes] of this._dormantGlyphStates) {
+            if (excludeGlyphIds?.has(glyphId)) {
+                continue;
+            }
             shards.push({
                 documentId: glyphDocumentId(glyphId),
                 bytes: bytes.slice()
@@ -9032,7 +9058,8 @@ export class PatchSyncEngine {
      * Used to preflight renames before model mutation.
      */
     hasGlyphInYDoc(glyphName: string): boolean {
-        return this._readNormalizedGlyphSnapshotFromYDoc(glyphName) != null;
+        const glyphMap = this._glyphMapForName(glyphName);
+        return glyphMap instanceof Y.Map && glyphMap.size > 0;
     }
 
     /**

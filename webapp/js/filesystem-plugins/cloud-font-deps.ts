@@ -611,45 +611,49 @@ export function invertForwardEdges(
     return reverse;
 }
 
-function forwardAdjacencyOfKind(
-    edges: Record<string, Record<string, FontDepEdgeKind>>,
-    kind: 'component' | 'metrics-key',
-    exact = false
-): Record<string, string[]> {
-    const adjacency: Record<string, string[]> = {};
+function invertForwardEdgesAll(
+    edges: Record<string, Record<string, FontDepEdgeKind>>
+): {
+    component: Record<string, string[]>;
+    metricsKey: Record<string, string[]>;
+    all: Record<string, string[]>;
+} {
+    const component: Record<string, string[]> = {};
+    const metricsKey: Record<string, string[]> = {};
+    const all: Record<string, string[]> = {};
     for (const [source, targets] of Object.entries(edges)) {
         for (const [target, edgeKind] of Object.entries(targets)) {
-            if (!edgeHasKind(edgeKind, kind, exact)) {
-                continue;
-            }
-            if (!adjacency[source]) {
-                adjacency[source] = [target];
+            const allList = all[target];
+            if (allList) {
+                allList.push(source);
             } else {
-                adjacency[source].push(target);
+                all[target] = [source];
+            }
+            if (edgeHasKind(edgeKind, 'component')) {
+                const compList = component[target];
+                if (compList) {
+                    compList.push(source);
+                } else {
+                    component[target] = [source];
+                }
+            }
+            if (edgeHasKind(edgeKind, 'metrics-key')) {
+                const metricsList = metricsKey[target];
+                if (metricsList) {
+                    metricsList.push(source);
+                } else {
+                    metricsKey[target] = [source];
+                }
             }
         }
     }
-    return adjacency;
-}
-
-function mergeAdjacency(
-    left: Record<string, string[]>,
-    right: Record<string, string[]>
-): Record<string, string[]> {
-    const merged: Record<string, string[]> = {};
-    for (const source of [left, right]) {
-        for (const [glyphId, targets] of Object.entries(source)) {
-            merged[glyphId] = [
-                ...new Set([...(merged[glyphId] || []), ...targets])
-            ];
-        }
-    }
-    return merged;
+    return { component, metricsKey, all };
 }
 
 function closeSet(
     seeds: string[],
-    adjacency: Record<string, string[] | Record<string, FontDepEdgeKind>>
+    adjacency: Record<string, string[] | Record<string, FontDepEdgeKind>>,
+    filter?: { kind: 'component' | 'metrics-key'; exact?: boolean }
 ): Set<string> {
     const closed = new Set(seeds);
     const queue = [...seeds];
@@ -659,13 +663,29 @@ function closeSet(
         if (!neighbors) {
             continue;
         }
-        const ids = Array.isArray(neighbors)
-            ? neighbors
-            : Object.keys(neighbors);
-        for (const id of ids) {
-            if (!closed.has(id)) {
-                closed.add(id);
-                queue.push(id);
+        if (Array.isArray(neighbors)) {
+            for (const id of neighbors) {
+                if (!closed.has(id)) {
+                    closed.add(id);
+                    queue.push(id);
+                }
+            }
+        } else if (filter) {
+            for (const [id, edgeKind] of Object.entries(neighbors)) {
+                if (
+                    edgeHasKind(edgeKind, filter.kind, filter.exact) &&
+                    !closed.has(id)
+                ) {
+                    closed.add(id);
+                    queue.push(id);
+                }
+            }
+        } else {
+            for (const id of Object.keys(neighbors)) {
+                if (!closed.has(id)) {
+                    closed.add(id);
+                    queue.push(id);
+                }
             }
         }
     }
@@ -685,10 +705,14 @@ function closeSet(
 function metricsWriteTargets(options: {
     editableIds: Iterable<string>;
     edges: Record<string, Record<string, FontDepEdgeKind>>;
+    reverseMetrics?: Record<string, string[]>;
+    reverseAll?: Record<string, string[]>;
 }): Set<string> {
     const editable = new Set(options.editableIds);
-    const reverseMetrics = invertForwardEdges(options.edges, 'metrics-key');
-    const reverseAll = invertForwardEdges(options.edges);
+    const reverseMetrics =
+        options.reverseMetrics ??
+        invertForwardEdges(options.edges, 'metrics-key');
+    const reverseAll = options.reverseAll ?? invertForwardEdges(options.edges);
     const targets = new Set<string>();
     const queue: string[] = [];
     const reach = (id: string) => {
@@ -781,30 +805,16 @@ export function computeSparseHydrationPartition(options: {
         }),
         ...layoutIds
     ];
-    const reverseWorking = closeSet(
-        reverseOrigins,
-        invertForwardEdges(edges, 'component')
-    );
-    const nestedParts = closeSet(
-        [...reverseWorking],
-        forwardAdjacencyOfKind(edges, 'component', true)
-    );
+    const reverseEdges = invertForwardEdgesAll(edges);
+    const reverseWorking = closeSet(reverseOrigins, reverseEdges.component);
+    const nestedParts = closeSet([...reverseWorking], edges, {
+        kind: 'component',
+        exact: true
+    });
     const seedIds = new Set(options.seedIds.filter(Boolean));
     const layoutSet = new Set(layoutIds);
-    const metricsAdj = forwardAdjacencyOfKind(options.edges, 'metrics-key');
-    const metricsParents = new Map<string, Set<string>>();
-    for (const [source, targets] of Object.entries(metricsAdj)) {
-        for (const target of targets) {
-            let parents = metricsParents.get(target);
-            if (!parents) {
-                parents = new Set();
-                metricsParents.set(target, parents);
-            }
-            parents.add(source);
-        }
-    }
     const isMetricsStemOf = (id: string, family: Set<string>): boolean => {
-        const parents = metricsParents.get(id);
+        const parents = reverseEdges.metricsKey[id];
         if (!parents) {
             return false;
         }
@@ -842,22 +852,24 @@ export function computeSparseHydrationPartition(options: {
         }
         working.add(id);
     }
-    const metricsPool = closeSet([...working], metricsAdj);
-    const writeTargets = metricsWriteTargets({ editableIds: working, edges });
-    const forwardComponentAdj = forwardAdjacencyOfKind(edges, 'component');
-    const inheritorParts = closeSet([...writeTargets], forwardComponentAdj);
+    const metricsPool = closeSet([...working], options.edges, {
+        kind: 'metrics-key'
+    });
+    const writeTargets = metricsWriteTargets({
+        editableIds: working,
+        edges,
+        reverseMetrics: reverseEdges.metricsKey,
+        reverseAll: reverseEdges.all
+    });
+    const inheritorParts = closeSet([...writeTargets], edges, {
+        kind: 'component'
+    });
     const hiddenSeeds = [
         ...new Set([...metricsPool, ...writeTargets, ...inheritorParts])
     ].filter((id) => !working.has(id));
     // Hidden support still needs all of its own forward prerequisites. Keep it
     // hidden unless it was independently promoted into the working set.
-    const hiddenDependencies = closeSet(
-        hiddenSeeds,
-        mergeAdjacency(
-            forwardComponentAdj,
-            forwardAdjacencyOfKind(edges, 'metrics-key')
-        )
-    );
+    const hiddenDependencies = closeSet(hiddenSeeds, edges);
     const hidden = [...hiddenDependencies].filter((id) => !working.has(id));
     const workingIds = [...working];
     return {
@@ -898,13 +910,7 @@ export function planCompileHydration(options: {
         };
     }
     const edges = mergeHydrationEdges(options.edges, options.catalog);
-    const forward = closeSet(
-        working,
-        mergeAdjacency(
-            forwardAdjacencyOfKind(edges, 'component'),
-            forwardAdjacencyOfKind(edges, 'metrics-key')
-        )
-    );
+    const forward = closeSet(working, edges);
     const workingSet = new Set(working);
     const hiddenIds = [...forward].filter(
         (id) => catalog.has(id) && !workingSet.has(id)

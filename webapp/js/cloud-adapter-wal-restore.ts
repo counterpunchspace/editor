@@ -12,7 +12,11 @@
  * does not fit once the room’s complete state is in is a real gap.
  */
 import * as Y from 'yjs';
-import { ClockGapError, assertUpdateIntegrates } from './yjs-update-integrity';
+import {
+    ClockGapError,
+    assertUpdateIntegrates,
+    type DecodedYjsUpdate
+} from './yjs-update-integrity';
 
 export type UnsentRowVerdict =
     /** Every change it carries is in the document already. */
@@ -47,7 +51,8 @@ export function documentInstanceOf(
 export function unsentRowIsIntegrated(
     doc: Y.Doc,
     update: Uint8Array,
-    docState?: Map<number, number>
+    docState?: Map<number, number>,
+    preDecoded?: DecodedYjsUpdate
 ): boolean {
     if (!update?.byteLength) {
         return true;
@@ -55,8 +60,10 @@ export function unsentRowIsIntegrated(
     // Where each client's changes in the row end. Y's own
     // `encodeStateVectorFromUpdate` leaves out clients whose changes in
     // the update do not start at clock 0, which is every delta.
+    const decoded =
+        preDecoded ?? (Y.decodeUpdate(update) as unknown as DecodedYjsUpdate);
     const rowState = new Map<number, number>();
-    for (const struct of Y.decodeUpdate(update).structs) {
+    for (const struct of decoded.structs) {
         if (struct instanceof Y.Skip) {
             continue;
         }
@@ -68,9 +75,11 @@ export function unsentRowIsIntegrated(
     if (rowState.size === 0) {
         return false;
     }
-    const state = docState ?? Y.decodeStateVector(Y.encodeStateVector(doc));
     for (const [client, clock] of rowState) {
-        if ((state.get(client) ?? 0) < clock) {
+        const have = docState
+            ? (docState.get(client) ?? 0)
+            : Y.getState(doc.store, client);
+        if (have < clock) {
             return false;
         }
     }
@@ -91,11 +100,15 @@ export function classifyUnsentRow(
     if (!doc) {
         return { verdict: 'waiting' };
     }
-    if (unsentRowIsIntegrated(doc, update, docState)) {
+    if (!update?.byteLength) {
+        return { verdict: 'integrated' };
+    }
+    const decoded = Y.decodeUpdate(update) as unknown as DecodedYjsUpdate;
+    if (unsentRowIsIntegrated(doc, update, docState, decoded)) {
         return { verdict: 'integrated' };
     }
     try {
-        assertUpdateIntegrates(doc, update, documentId);
+        assertUpdateIntegrates(doc, update, documentId, decoded);
     } catch (error) {
         if (error instanceof ClockGapError) {
             return { verdict: 'waiting', gap: error };
@@ -140,8 +153,6 @@ export function applyUnsentRowsInOrder<T>(
         skipped: [],
         waiting: []
     };
-    let cachedDoc: Y.Doc | null = null;
-    let cachedDocState: Map<number, number> | undefined;
     for (let index = 0; index < rows.length; index += 1) {
         const row = rows[index];
         const update = options.update(row);
@@ -155,17 +166,10 @@ export function applyUnsentRowsInOrder<T>(
             continue;
         }
         const currentDoc = options.doc();
-        if (currentDoc !== cachedDoc || !cachedDocState) {
-            cachedDoc = currentDoc;
-            cachedDocState = currentDoc
-                ? Y.decodeStateVector(Y.encodeStateVector(currentDoc))
-                : undefined;
-        }
         const { verdict, gap } = classifyUnsentRow(
             currentDoc,
             update,
-            options.documentId,
-            cachedDocState
+            options.documentId
         );
         if (verdict === 'integrated') {
             result.skipped.push(row);
@@ -177,7 +181,6 @@ export function applyUnsentRowsInOrder<T>(
             return result;
         }
         options.apply(row, update);
-        cachedDocState = undefined;
         result.applied.push(row);
     }
     return result;

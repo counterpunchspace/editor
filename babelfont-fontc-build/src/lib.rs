@@ -4556,20 +4556,45 @@ fn zero_head_timestamps(mut font_data: Vec<u8>) -> Vec<u8> {
             // Offset 18: unitsPerEm    (2 bytes, uint16)
             // Offset 20: created       (8 bytes, LONGDATETIME)
             // Offset 28: modified      (8 bytes, LONGDATETIME)
+            let old_dir_csum = u32::from_be_bytes([
+                font_data[entry_offset + 4],
+                font_data[entry_offset + 5],
+                font_data[entry_offset + 6],
+                font_data[entry_offset + 7],
+            ]);
+            let adjustment = offset + 8..offset + 12;
+            let old_adj = u32::from_be_bytes([
+                font_data[adjustment.start],
+                font_data[adjustment.start + 1],
+                font_data[adjustment.start + 2],
+                font_data[adjustment.start + 3],
+            ]);
+            let old_ts_sum = sfnt_checksum(&font_data[offset + 20..timestamps_end]);
+
             font_data[offset + 20..offset + 28].fill(0);
             font_data[offset + 28..timestamps_end].fill(0);
             // The checksums fontc wrote cover the real timestamps; recompute
             // them so they match the file (and do not depend on the clock).
-            let adjustment = offset + 8..offset + 12;
             font_data[adjustment.clone()].fill(0);
+            let mut incremental_adj: Option<u32> = None;
             if let Some(table_end) = offset.checked_add(length) {
                 if table_end <= font_data.len() {
                     let head_checksum = sfnt_checksum(&font_data[offset..table_end]);
                     font_data[entry_offset + 4..entry_offset + 8]
                         .copy_from_slice(&head_checksum.to_be_bytes());
+                    // O(1) incremental checkSumAdjustment when head is 4-byte aligned
+                    // and the incoming directory checksum matches the pre-zero head table.
+                    if offset % 4 == 0
+                        && old_adj != 0
+                        && old_dir_csum == head_checksum.wrapping_add(old_ts_sum)
+                    {
+                        incremental_adj =
+                            Some(old_adj.wrapping_add(old_ts_sum).wrapping_add(old_ts_sum));
+                    }
                 }
             }
-            let file_adjustment = 0xB1B0_AFBAu32.wrapping_sub(sfnt_checksum(&font_data));
+            let file_adjustment = incremental_adj
+                .unwrap_or_else(|| 0xB1B0_AFBAu32.wrapping_sub(sfnt_checksum(&font_data)));
             font_data[adjustment].copy_from_slice(&file_adjustment.to_be_bytes());
             return font_data;
         }
@@ -4581,6 +4606,52 @@ fn zero_head_timestamps(mut font_data: Vec<u8>) -> Vec<u8> {
 const PERF_PREFIX: &str = "cp:wasm";
 #[cfg(target_arch = "wasm32")]
 const PERF_TRACE_CONTEXT_GLOBAL_KEY: &str = "__cpPerfTraceContext";
+#[cfg(target_arch = "wasm32")]
+const PERF_TRACE_SUFFIX_GLOBAL_KEY: &str = "__cpPerfTraceSuffix";
+
+#[cfg(target_arch = "wasm32")]
+struct CachedJsPerformance {
+    performance: JsValue,
+    mark_fn: Option<js_sys::Function>,
+    measure_fn: Option<js_sys::Function>,
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static CACHED_JS_PERFORMANCE: std::cell::RefCell<Option<CachedJsPerformance>> =
+        const { std::cell::RefCell::new(None) };
+    static JS_KEY_PERF_TRACE_SUFFIX: JsValue = JsValue::from_str(PERF_TRACE_SUFFIX_GLOBAL_KEY);
+    static JS_KEY_PERF_TRACE_CONTEXT: JsValue = JsValue::from_str(PERF_TRACE_CONTEXT_GLOBAL_KEY);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn with_cached_js_performance<F: FnOnce(&CachedJsPerformance)>(f: F) {
+    CACHED_JS_PERFORMANCE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow.is_none() {
+            let global = js_sys::global();
+            let performance = match js_sys::Reflect::get(&global, &JsValue::from_str("performance"))
+            {
+                Ok(value) if !value.is_null() && !value.is_undefined() => value,
+                _ => return,
+            };
+            let mark_fn = js_sys::Reflect::get(&performance, &JsValue::from_str("mark"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+            let measure_fn = js_sys::Reflect::get(&performance, &JsValue::from_str("measure"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+            *borrow = Some(CachedJsPerformance {
+                performance,
+                mark_fn,
+                measure_fn,
+            });
+        }
+        if let Some(ref perf) = *borrow {
+            f(perf);
+        }
+    });
+}
 
 #[cfg(target_arch = "wasm32")]
 fn sanitize_trace_part(value: &str) -> String {
@@ -4609,11 +4680,23 @@ fn get_trace_context_value(context: &JsValue, key: &str) -> Option<String> {
 #[cfg(target_arch = "wasm32")]
 fn current_perf_trace_suffix() -> String {
     let global = js_sys::global();
-    let context =
-        match js_sys::Reflect::get(&global, &JsValue::from_str(PERF_TRACE_CONTEXT_GLOBAL_KEY)) {
-            Ok(value) if !value.is_null() && !value.is_undefined() => value,
-            _ => return String::new(),
-        };
+    // Fast path: read the pre-formatted suffix written by `setWasmPerfTraceContext`
+    // in a single Reflect::get (cleared on `setWasmPerfTraceContext(null)`).
+    if let Some(preformatted) = JS_KEY_PERF_TRACE_SUFFIX.with(|key| {
+        js_sys::Reflect::get(&global, key)
+            .ok()
+            .and_then(|value| value.as_string())
+    }) {
+        return preformatted;
+    }
+
+    let context = JS_KEY_PERF_TRACE_CONTEXT.with(|key| match js_sys::Reflect::get(&global, key) {
+        Ok(value) if !value.is_null() && !value.is_undefined() => Some(value),
+        _ => None,
+    });
+    let Some(context) = context else {
+        return String::new();
+    };
 
     let mut parts: Vec<String> = Vec::new();
     if let Some(process) = get_trace_context_value(&context, "process") {
@@ -4646,22 +4729,11 @@ fn current_perf_trace_suffix() -> String {
 
 #[cfg(target_arch = "wasm32")]
 fn perf_mark(label: &str) {
-    let global = js_sys::global();
-    let performance = match js_sys::Reflect::get(&global, &JsValue::from_str("performance")) {
-        Ok(value) if !value.is_null() && !value.is_undefined() => value,
-        _ => return,
-    };
-
-    let mark_fn = match js_sys::Reflect::get(&performance, &JsValue::from_str("mark")) {
-        Ok(value) => value,
-        Err(_) => return,
-    };
-
-    let Some(mark_fn) = mark_fn.dyn_ref::<js_sys::Function>() else {
-        return;
-    };
-
-    let _ = mark_fn.call1(&performance, &JsValue::from_str(label));
+    with_cached_js_performance(|perf| {
+        if let Some(ref mark_fn) = perf.mark_fn {
+            let _ = mark_fn.call1(&perf.performance, &JsValue::from_str(label));
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4669,27 +4741,16 @@ fn perf_mark(_label: &str) {}
 
 #[cfg(target_arch = "wasm32")]
 fn perf_measure(name: &str, start: &str, end: &str) {
-    let global = js_sys::global();
-    let performance = match js_sys::Reflect::get(&global, &JsValue::from_str("performance")) {
-        Ok(value) if !value.is_null() && !value.is_undefined() => value,
-        _ => return,
-    };
-
-    let measure_fn = match js_sys::Reflect::get(&performance, &JsValue::from_str("measure")) {
-        Ok(value) => value,
-        Err(_) => return,
-    };
-
-    let Some(measure_fn) = measure_fn.dyn_ref::<js_sys::Function>() else {
-        return;
-    };
-
-    let _ = measure_fn.call3(
-        &performance,
-        &JsValue::from_str(name),
-        &JsValue::from_str(start),
-        &JsValue::from_str(end),
-    );
+    with_cached_js_performance(|perf| {
+        if let Some(ref measure_fn) = perf.measure_fn {
+            let _ = measure_fn.call3(
+                &perf.performance,
+                &JsValue::from_str(name),
+                &JsValue::from_str(start),
+                &JsValue::from_str(end),
+            );
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4781,15 +4842,15 @@ fn canonical_subset_key_from_sorted_unique(glyph_names: &[String]) -> String {
 /// This function walks every glyph in the closure, collects `Shape::Component`
 /// references, and transitively adds them — guaranteeing that component glyphs
 /// stay in the subset and their references remain live for incremental patching.
-fn expand_closure_with_component_deps_with_index(
-    glyph_index: &HashMap<&str, &babelfont::Glyph>,
+fn expand_closure_with_component_deps_lookup<'a>(
+    lookup: impl Fn(&str) -> Option<&'a babelfont::Glyph>,
     result: &mut Vec<String>,
 ) {
     let mut closure_set: HashSet<String> = result.iter().cloned().collect();
     let mut queue: Vec<String> = result.clone();
 
     while let Some(glyph_name) = queue.pop() {
-        let Some(glyph) = glyph_index.get(glyph_name.as_str()) else {
+        let Some(glyph) = lookup(glyph_name.as_str()) else {
             continue;
         };
         for layer in &glyph.layers {
@@ -4809,12 +4870,92 @@ fn expand_closure_with_component_deps_with_index(
     }
 }
 
-fn expand_closure_with_component_deps(font: &babelfont::Font, result: &mut Vec<String>) {
-    // A5: Build O(1) name → glyph index up-front so the inner loop does a
-    // HashMap lookup instead of an O(total_glyphs) iter().find() per glyph.
-    let glyph_index: HashMap<&str, &babelfont::Glyph> =
-        font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
-    expand_closure_with_component_deps_with_index(&glyph_index, result);
+fn expand_closure_with_component_deps_with_index(
+    glyph_index: &HashMap<&str, &babelfont::Glyph>,
+    result: &mut Vec<String>,
+) {
+    expand_closure_with_component_deps_lookup(|name| glyph_index.get(name).copied(), result);
+}
+
+/// Shared GSUB layout-closure + transitive component-dependency expansion.
+/// Uses `CANONICAL_GLYPH_INDEX_CACHE` (when populated) for O(1) glyph lookups
+/// without building an O(|font|) `HashMap` on every miss (CW-05: caller must
+/// not hold `FONT_CACHE` or any other cache lock).
+fn close_and_expand_glyph_names(
+    font: &babelfont::Font,
+    glyph_set: HashSet<SmolStr>,
+    filter_to_loaded: bool,
+    fallback_to_seeds_on_err: bool,
+) -> Result<Vec<String>, JsValue> {
+    let _close_layout_span = PerfSpan::start("layout_closure_cached.compute.close_layout");
+    let closure_set = if let Some(graph) = get_or_build_gsub_closure_graph(font) {
+        graph.close(&glyph_set)
+    } else if fallback_to_seeds_on_err {
+        match babelfont::close_layout(font, glyph_set.clone()) {
+            Ok(set) => set,
+            Err(_) => glyph_set,
+        }
+    } else {
+        babelfont::close_layout(font, glyph_set).map_err(|e| {
+            JsValue::from_str(&format!("Layout closure computation failed: {:?}", e))
+        })?
+    };
+    drop(_close_layout_span);
+
+    let _normalize_span = PerfSpan::start("layout_closure_cached.normalize");
+    // CW-05: acquire CANONICAL_GLYPH_INDEX_CACHE alone (no other lock held).
+    let index_guard = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
+    let mut result: Vec<String> = if let Some(index_map) = index_guard.as_ref() {
+        let lookup = |name: &str| -> Option<&babelfont::Glyph> {
+            if let Some(&idx) = index_map.get(name) {
+                if let Some(glyph) = font
+                    .glyphs
+                    .get_by_index(idx)
+                    .filter(|glyph| glyph.name.as_str() == name)
+                {
+                    return Some(glyph);
+                }
+            }
+            font.glyphs.get(name)
+        };
+        let mut res: Vec<String> = if filter_to_loaded {
+            closure_set
+                .into_iter()
+                .filter(|name| lookup(name.as_str()).is_some())
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            closure_set.into_iter().map(|s| s.to_string()).collect()
+        };
+        let _component_deps_span =
+            PerfSpan::start("layout_closure_cached.normalize.component_deps");
+        expand_closure_with_component_deps_lookup(lookup, &mut res);
+        drop(_component_deps_span);
+        res
+    } else {
+        drop(index_guard);
+        let glyph_index: HashMap<&str, &babelfont::Glyph> =
+            font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
+        let mut res: Vec<String> = if filter_to_loaded {
+            closure_set
+                .into_iter()
+                .filter(|name| glyph_index.contains_key(name.as_str()))
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            closure_set.into_iter().map(|s| s.to_string()).collect()
+        };
+        let _component_deps_span =
+            PerfSpan::start("layout_closure_cached.normalize.component_deps");
+        expand_closure_with_component_deps_with_index(&glyph_index, &mut res);
+        drop(_component_deps_span);
+        res
+    };
+
+    result.sort();
+    result.dedup();
+    drop(_normalize_span);
+    Ok(result)
 }
 
 /// P3: Return the cached precomputed GSUB closure graph (in-memory integer BFS,
@@ -4873,40 +5014,8 @@ fn compute_layout_closure_cached_internal(
     drop(_to_set_span);
 
     let _compute_span = PerfSpan::start("layout_closure_cached.compute");
-    // Phase A1+A2+A3 benchmark point: FEA parse, glyph-class expansion, multi-round loop.
-    let _close_layout_span = PerfSpan::start("layout_closure_cached.compute.close_layout");
-    let closure_set = if let Some(graph) = get_or_build_gsub_closure_graph(&font) {
-        graph.close(&glyph_set)
-    } else {
-        match babelfont::close_layout(&font, glyph_set.clone()) {
-            Ok(set) => set,
-            Err(_) => glyph_set,
-        }
-    };
-    drop(_close_layout_span);
+    let result = close_and_expand_glyph_names(&font, glyph_set, true, true)?;
     drop(_compute_span);
-
-    let _normalize_span = PerfSpan::start("layout_closure_cached.normalize");
-    // Build a single borrowed name -> Glyph index (zero String clones) and reuse
-    // it for both loaded-glyph filtering and transitive component expansion.
-    let glyph_index: HashMap<&str, &babelfont::Glyph> =
-        font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
-    let mut result: Vec<String> = closure_set
-        .into_iter()
-        .filter(|name| glyph_index.contains_key(name.as_str()))
-        .map(|s| s.to_string())
-        .collect();
-
-    // Phase A5 benchmark point: index-based glyph lookup for component dependencies.
-    let _component_deps_span = PerfSpan::start("layout_closure_cached.normalize.component_deps");
-    // Expand closure to include transitively referenced component glyphs
-    // so that RetainGlyphs does not decompose them out of the subset.
-    expand_closure_with_component_deps_with_index(&glyph_index, &mut result);
-    drop(_component_deps_span);
-
-    result.sort();
-    result.dedup();
-    drop(_normalize_span);
 
     let _store_span = PerfSpan::start("layout_closure_cached.store");
     // CW-05: snapshot pinned keys before locking LAYOUT_CLOSURE_CACHE so no
@@ -10107,24 +10216,10 @@ pub fn get_layout_closure(glyph_names_json: &str) -> Result<String, JsValue> {
     // Compute the layout closure using the precomputed GSUB closure graph cache
     // (<0.1 ms), falling back to `babelfont::close_layout` only on unparseable FEA.
     let _compute_span = PerfSpan::start("get_layout_closure.compute");
-    let closure_set = if let Some(graph) = get_or_build_gsub_closure_graph(&font) {
-        graph.close(&glyph_set)
-    } else {
-        babelfont::close_layout(&font, glyph_set).map_err(|e| {
-            JsValue::from_str(&format!("Layout closure computation failed: {:?}", e))
-        })?
-    };
+    let result = close_and_expand_glyph_names(&font, glyph_set, false, false)?;
     drop(_compute_span);
 
-    // Convert HashSet<SmolStr> back to sorted Vec<String> for consistent output
     let _result_span = PerfSpan::start("get_layout_closure.result_serialize");
-    let mut result: Vec<String> = closure_set.into_iter().map(|s| s.to_string()).collect();
-
-    // Expand closure to include transitively referenced component glyphs
-    expand_closure_with_component_deps(&font, &mut result);
-
-    result.sort();
-
     // Serialize to JSON array
     let output = serde_json::to_string(&result)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize closure result: {}", e)))?;
@@ -23939,5 +24034,107 @@ mod tests {
             has_first,
             has_second
         ));
+    }
+
+    #[test]
+    fn m31_zero_head_timestamps_incremental_matches_full_checksum() {
+        // Build a minimal valid TTF via write_fonts::FontBuilder so `head` has
+        // real non-zero timestamps and valid directory checksum + checkSumAdjustment.
+        let mut head_bytes = vec![0u8; 54];
+        head_bytes[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head_bytes[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head_bytes[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head_bytes[20..36].copy_from_slice(&[
+            0x00, 0x00, 0x00, 0x00, 0xE1, 0x23, 0x45, 0x67, 0x00, 0x00, 0x00, 0x00, 0xE2, 0x34,
+            0x56, 0x78,
+        ]);
+        let mut builder = write_fonts::FontBuilder::new();
+        builder.add_raw(read_fonts::types::Tag::new(b"head"), head_bytes);
+        builder.add_raw(
+            read_fonts::types::Tag::new(b"maxp"),
+            vec![0x00, 0x00, 0x50, 0x00, 0x00, 0x01],
+        );
+        builder.add_raw(
+            read_fonts::types::Tag::new(b"name"),
+            vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+        );
+        let raw_ttf = builder.build();
+
+        let num_tables = u16::from_be_bytes([raw_ttf[4], raw_ttf[5]]) as usize;
+        let mut head_off = 0usize;
+        let mut head_len = 0usize;
+        let mut head_dir = 0usize;
+        for i in 0..num_tables {
+            let entry = 12 + i * 16;
+            if &raw_ttf[entry..entry + 4] == b"head" {
+                head_dir = entry;
+                head_off =
+                    u32::from_be_bytes(raw_ttf[entry + 8..entry + 12].try_into().unwrap()) as usize;
+                head_len = u32::from_be_bytes(raw_ttf[entry + 12..entry + 16].try_into().unwrap())
+                    as usize;
+                break;
+            }
+        }
+        assert!(head_off > 0 && head_off % 4 == 0 && head_len == 54);
+        assert_eq!(sfnt_checksum(&raw_ttf), 0xB1B0_AFBAu32);
+
+        // Compare incremental `zero_head_timestamps` against full-file reference.
+        let incremental = zero_head_timestamps(raw_ttf.clone());
+        let mut reference = raw_ttf;
+        reference[head_off + 20..head_off + 36].fill(0);
+        reference[head_off + 8..head_off + 12].fill(0);
+        let ref_head_csum = sfnt_checksum(&reference[head_off..head_off + head_len]);
+        reference[head_dir + 4..head_dir + 8].copy_from_slice(&ref_head_csum.to_be_bytes());
+        let ref_adj = 0xB1B0_AFBAu32.wrapping_sub(sfnt_checksum(&reference));
+        reference[head_off + 8..head_off + 12].copy_from_slice(&ref_adj.to_be_bytes());
+
+        assert_eq!(incremental, reference);
+        assert_eq!(sfnt_checksum(&incremental), 0xB1B0_AFBAu32);
+    }
+
+    #[test]
+    fn m31_close_and_expand_glyph_names_matches_with_and_without_canonical_index() {
+        clear_font_cache();
+        let mut font = babelfont::Font::new();
+        let mut base = babelfont::Glyph::new("A");
+        base.layers.push(babelfont::Layer::new(500.0));
+        font.glyphs.push(base);
+
+        let mut comp = babelfont::Glyph::new("A.sc");
+        let mut comp_layer = babelfont::Layer::new(500.0);
+        comp_layer
+            .shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("A"),
+                ..Default::default()
+            }));
+        comp.layers.push(comp_layer);
+        font.glyphs.push(comp);
+
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["features"] = serde_json::json!([
+            ["smcp", { "code": "sub A by A.sc;", "automatic": false }]
+        ]);
+        let font: babelfont::Font = serde_json::from_value(font_val).unwrap();
+
+        let seeds: HashSet<SmolStr> = [SmolStr::from("A")].into_iter().collect();
+
+        // Cold CANONICAL_GLYPH_INDEX_CACHE (None -> HashMap fallback)
+        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
+        let cold = close_and_expand_glyph_names(&font, seeds.clone(), true, true).unwrap();
+
+        // Warm CANONICAL_GLYPH_INDEX_CACHE (O(1) lookup path)
+        let idx: HashMap<String, usize> = font
+            .glyphs
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.name.to_string(), i))
+            .collect();
+        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = Some(idx);
+        let warm = close_and_expand_glyph_names(&font, seeds, true, true).unwrap();
+
+        assert_eq!(cold, vec!["A".to_string(), "A.sc".to_string()]);
+        assert_eq!(warm, cold);
+        clear_font_cache();
     }
 }

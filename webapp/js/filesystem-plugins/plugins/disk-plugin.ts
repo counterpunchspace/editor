@@ -34,6 +34,7 @@ type FileSystemObserverConstructor = new (
 export class DiskPlugin extends FilesystemPlugin {
     private documentAdapter: DocumentRootAdapter;
     private fileSystemObserver: FileSystemObserverLike | null = null;
+    private watchGeneration = 0;
 
     constructor() {
         const adapter = new DocumentRootAdapter();
@@ -72,6 +73,7 @@ export class DiskPlugin extends FilesystemPlugin {
     /** Report outside changes to the font's files, as paths below `/`. */
     private async watch(): Promise<void> {
         this.disconnectObserver();
+        const generation = this.watchGeneration;
         const Observer = (
             window as unknown as {
                 FileSystemObserver?: FileSystemObserverConstructor;
@@ -87,6 +89,9 @@ export class DiskPlugin extends FilesystemPlugin {
         const prefix = doc.parent ? [] : [doc.name];
         try {
             const observer = new Observer((records) => {
+                if (generation !== this.watchGeneration) {
+                    return;
+                }
                 const rooted = records.map((record) => ({
                     ...record,
                     relativePathComponents: [
@@ -107,6 +112,14 @@ export class DiskPlugin extends FilesystemPlugin {
                 });
             });
             await observer.observe(handle, { recursive: true });
+            if (generation !== this.watchGeneration) {
+                try {
+                    observer.disconnect();
+                } catch {
+                    // Already gone.
+                }
+                return;
+            }
             this.fileSystemObserver = observer;
         } catch (error) {
             console.warn('[DiskPlugin] Could not watch', doc.name, error);
@@ -114,6 +127,7 @@ export class DiskPlugin extends FilesystemPlugin {
     }
 
     private disconnectObserver(): void {
+        this.watchGeneration += 1;
         try {
             this.fileSystemObserver?.disconnect();
         } catch {

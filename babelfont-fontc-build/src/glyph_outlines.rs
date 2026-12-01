@@ -138,14 +138,11 @@ fn persist_layer_cache(
     }
 }
 
-/// Record which glyphs this glyph's result depends on, down every level of
+/// Record which glyphs each glyph's result depends on, down every level of
 /// nested components: a cached `Aacute.ss01` holds the outline of `A` inside
 /// `Aacute`, so a change to `A` must reach it even when `Aacute` itself was
 /// never fetched.
 fn record_component_dependencies(font: &babelfont::Font, layer: &Layer, glyph_name: &str) {
-    // Fast path: path-only glyphs (~70%+ of a font) have no component
-    // dependencies. Stale reverse edges when a glyph's last component is
-    // removed are pruned in `clear_outline_cache_for_glyph`.
     if !layer
         .shapes
         .iter()
@@ -153,13 +150,30 @@ fn record_component_dependencies(font: &babelfont::Font, layer: &Layer, glyph_na
     {
         return;
     }
+    record_component_dependencies_batch(font, &[(glyph_name, layer)]);
+}
+
+/// Batched component-dependency recorder: locks `COMPONENT_DEPENDENTS` once
+/// per batch, shares a single `visited` set across the batch, and builds a
+/// lazy O(1) `HashMap<&str, &Glyph>` index once instead of running O(N)
+/// `font.glyphs.get` scans per component reference.
+fn record_component_dependencies_batch(font: &babelfont::Font, entries: &[(&str, &Layer)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut glyph_index: Option<HashMap<&str, &babelfont::Glyph>> = None;
     let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
     let dep_map = deps.get_or_insert_with(HashMap::new);
     let mut visited: HashSet<String> = HashSet::new();
-    let mut pending: Vec<(String, Vec<String>)> = vec![(
-        glyph_name.to_string(),
-        component_references(layer.shapes.iter()),
-    )];
+    let mut pending: Vec<(String, Vec<String>)> = Vec::with_capacity(entries.len());
+
+    for &(glyph_name, layer) in entries {
+        let refs = component_references(layer.shapes.iter());
+        if !refs.is_empty() {
+            pending.push((glyph_name.to_string(), refs));
+        }
+    }
+
     while let Some((dependent, references)) = pending.pop() {
         for reference in references {
             dep_map
@@ -169,7 +183,9 @@ fn record_component_dependencies(font: &babelfont::Font, layer: &Layer, glyph_na
             if !visited.insert(reference.clone()) {
                 continue;
             }
-            if let Some(glyph) = font.glyphs.get(&reference) {
+            let index = glyph_index
+                .get_or_insert_with(|| font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
+            if let Some(glyph) = index.get(reference.as_str()) {
                 let nested = component_references(
                     glyph
                         .layers
@@ -594,6 +610,7 @@ where
     let json_cache: RefCell<HashMap<String, JsonValue>> = RefCell::new(HashMap::new());
 
     let mut new_results: Vec<(String, JsonValue)> = Vec::with_capacity(glyphs_to_process.len());
+    let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
 
     for glyph_name in &glyphs_to_process {
         // Check cache first, then interpolate (skips missing glyphs without a
@@ -680,11 +697,24 @@ where
         // Store in new_results for adding to persistent cache
         new_results.push((glyph_name.clone(), result));
 
-        record_component_dependencies(font, &layer, glyph_name);
+        if layer
+            .shapes
+            .iter()
+            .any(|shape| matches!(shape, Shape::Component(_)))
+        {
+            composite_dep_entries.push((glyph_name.as_str(), layer));
+        }
     }
 
-    // CW-05: drop LAYER_CACHE guard before locking OUTLINE_CACHE.
+    // CW-05: drop LAYER_CACHE guard before locking COMPONENT_DEPENDENTS / OUTLINE_CACHE.
     drop(layer_cache_guard);
+    if !composite_dep_entries.is_empty() {
+        let dep_refs: Vec<(&str, &Layer)> = composite_dep_entries
+            .iter()
+            .map(|(name, layer)| (*name, layer.as_ref()))
+            .collect();
+        record_component_dependencies_batch(font, &dep_refs);
+    }
 
     // Insert newly computed results, serialize directly from borrowed cache
     // entries in original order (zero JsonValue clones), and evict LRU overflow
@@ -1314,6 +1344,7 @@ where
         let layer_cache_guard = LayerCacheGuard::take(&current_layer_cache_key);
         let layer_cache = &layer_cache_guard.layers;
         newly_encoded.reserve(glyphs_to_process.len());
+        let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
 
         for glyph_name in &glyphs_to_process {
             let Ok((layer, _)) = get_or_interpolate_cached_layer(
@@ -1342,11 +1373,24 @@ where
             );
             let record = builder.encode_record(glyph_name, layer.width);
             newly_encoded.push((glyph_name.clone(), record));
-            record_component_dependencies(font, &layer, glyph_name);
+            if layer
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape, Shape::Component(_)))
+            {
+                composite_dep_entries.push((glyph_name.as_str(), layer));
+            }
         }
 
-        // CW-05: drop LAYER_CACHE guard before locking OVERVIEW_BINARY_CACHE.
+        // CW-05: drop LAYER_CACHE guard before locking COMPONENT_DEPENDENTS / OVERVIEW_BINARY_CACHE.
         drop(layer_cache_guard);
+        if !composite_dep_entries.is_empty() {
+            let dep_refs: Vec<(&str, &Layer)> = composite_dep_entries
+                .iter()
+                .map(|(name, layer)| (*name, layer.as_ref()))
+                .collect();
+            record_component_dependencies_batch(font, &dep_refs);
+        }
     }
 
     // Insert newly encoded records, assemble the response packet directly from
@@ -2115,6 +2159,62 @@ mod tests {
             assert_eq!(cache.order.len(), MAX_LAYER_CACHE_ENTRIES);
             assert!(!cache.layers.contains_key("g0"));
         }
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m31_record_component_dependencies_batch_tracks_shared_and_nested_composites() {
+        clear_outline_cache();
+        let mut font = babelfont::Font::new();
+
+        let mut base = babelfont::Glyph::new("A");
+        base.layers.push(Layer::new(500.0));
+        font.glyphs.push(base);
+
+        let mut mark = babelfont::Glyph::new("acute");
+        mark.layers.push(Layer::new(0.0));
+        font.glyphs.push(mark);
+
+        let mut aacute = babelfont::Glyph::new("Aacute");
+        let mut aacute_layer = Layer::new(500.0);
+        aacute_layer
+            .shapes
+            .push(Shape::Component(babelfont::Component {
+                reference: smol_str::SmolStr::from("A"),
+                ..Default::default()
+            }));
+        aacute_layer
+            .shapes
+            .push(Shape::Component(babelfont::Component {
+                reference: smol_str::SmolStr::from("acute"),
+                ..Default::default()
+            }));
+        aacute.layers.push(aacute_layer.clone());
+        font.glyphs.push(aacute);
+
+        let mut nested = babelfont::Glyph::new("Aacute.ss01");
+        let mut nested_layer = Layer::new(500.0);
+        nested_layer
+            .shapes
+            .push(Shape::Component(babelfont::Component {
+                reference: smol_str::SmolStr::from("Aacute"),
+                ..Default::default()
+            }));
+        nested.layers.push(nested_layer.clone());
+        font.glyphs.push(nested);
+
+        record_component_dependencies_batch(
+            &font,
+            &[("Aacute", &aacute_layer), ("Aacute.ss01", &nested_layer)],
+        );
+
+        let deps = COMPONENT_DEPENDENTS.lock().unwrap();
+        let dep_map = deps.as_ref().expect("COMPONENT_DEPENDENTS populated");
+        assert!(dep_map["A"].contains("Aacute"));
+        assert!(dep_map["acute"].contains("Aacute"));
+        assert!(dep_map["Aacute"].contains("Aacute.ss01"));
+        drop(deps);
+
         clear_outline_cache();
     }
 }

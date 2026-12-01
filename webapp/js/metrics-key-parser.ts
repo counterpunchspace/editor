@@ -62,6 +62,7 @@ export function matchGlyphNamePrefix(
         }
         return null;
     }
+    let bestMatch: { glyphName: string; rest: string } | null = null;
     for (const glyphName of glyphNames) {
         if (!glyphName) {
             continue;
@@ -69,15 +70,18 @@ export function matchGlyphNamePrefix(
         if (text === glyphName) {
             return { glyphName, rest: '' };
         }
+        if (bestMatch && glyphName.length <= bestMatch.glyphName.length) {
+            continue;
+        }
         const nextChar = text[glyphName.length];
         if (
             text.startsWith(glyphName) &&
             METRICS_KEY_SUFFIX_OPERATORS.has(nextChar)
         ) {
-            return { glyphName, rest: text.slice(glyphName.length) };
+            bestMatch = { glyphName, rest: text.slice(glyphName.length) };
         }
     }
-    return null;
+    return bestMatch;
 }
 
 export function parseMetricsKeyText(
