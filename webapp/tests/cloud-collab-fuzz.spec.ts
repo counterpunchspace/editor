@@ -4487,6 +4487,25 @@ test.describe('cloud collaboration fuzz', () => {
                     const node0Before = [...firstNodes[0]];
                     const node2Before = [...firstNodes[2]];
                     const widthM2Before = pM2Before.width;
+                    const pProps = (snapshot.props[P] ?? {}) as any;
+                    const pHasMetricsKey = Boolean(
+                        pProps.leftMetricsKey || pProps.rightMetricsKey
+                    );
+                    const m2Node0Before = [
+                        ...(pM2Before?.shapes?.[firstContourIdx]?.nodes?.[0] ??
+                            [])
+                    ];
+                    const l1Edit: FuzzEdit = pHasMetricsKey
+                        ? {
+                              kind: 'outline',
+                              glyph: P,
+                              master: 'M2',
+                              shape: firstContourIdx,
+                              node: 0,
+                              dx: 0,
+                              dy: 13
+                          }
+                        : { kind: 'width', glyph: P, master: 'M2', dw: 13 };
                     const pAnchors: string[] = (pM1Before?.anchors ?? []).map(
                         (a: any) => a[0]
                     );
@@ -4533,10 +4552,7 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         ],
                         [windows[2], anchorEditForO2],
-                        [
-                            windows[1],
-                            { kind: 'width', glyph: P, master: 'M2', dw: 13 }
-                        ],
+                        [windows[1], l1Edit],
                         [
                             windows[4],
                             {
@@ -4573,10 +4589,20 @@ test.describe('cloud collaboration fuzz', () => {
                         pM1After.shapes[firstContourIdx].nodes[2].slice(0, 2),
                         'same glyph burst: I node 2 survived'
                     ).toEqual([node2Before[0] - 5, node2Before[1] + 9]);
-                    expect(
-                        pM2After.width,
-                        'same glyph burst: L1 M2 width survived'
-                    ).toBe(widthM2Before + 13);
+                    if (pHasMetricsKey) {
+                        expect(
+                            pM2After.shapes[firstContourIdx].nodes[0].slice(
+                                0,
+                                2
+                            ),
+                            'same glyph burst: L1 M2 node 0 survived'
+                        ).toEqual([m2Node0Before[0], m2Node0Before[1] + 13]);
+                    } else {
+                        expect(
+                            pM2After.width,
+                            'same glyph burst: L1 M2 width survived'
+                        ).toBe(widthM2Before + 13);
+                    }
                     expect(
                         (pM1After.guides ?? []).some(
                             (g: any) =>
