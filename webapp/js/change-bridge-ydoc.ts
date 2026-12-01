@@ -56,6 +56,40 @@ const MEMBERSHIP_DICT_KEYS = new Set([
     'second_kern_groups',
     'codepointIndex'
 ]);
+/**
+ * Fixed-arity tuple arrays (`(f64, f64)` / `(u16, u16)` in Babelfont).
+ * Mutating these in place via `diffYArray` merges concurrent inserts into
+ * 3+ element `Y.Array`s, which corrupts `[x, y]` coordinates and causes Rust
+ * serde to reject `Component` (falling through `#[serde(untagged)] Shape` to
+ * `Shape::FormatSpecific`). Replacing the `Y.Map` key atomically uses LWW so
+ * concurrent updates always resolve to a single 2-element `Y.Array`.
+ */
+const ATOMIC_TUPLE_ARRAY_KEYS = new Set([
+    'translation',
+    'scale',
+    'skew',
+    'version'
+]);
+
+function updateYMapArrayEntry(
+    targetMap: Y.Map<unknown>,
+    key: string,
+    existing: Y.Array<unknown>,
+    nextValues: unknown[]
+): void {
+    if (ATOMIC_TUPLE_ARRAY_KEYS.has(key)) {
+        const current = yArrayToArray(existing);
+        if (
+            current.length === nextValues.length &&
+            current.every((item, index) => item === nextValues[index])
+        ) {
+            return;
+        }
+        targetMap.set(key, toYType(nextValues));
+        return;
+    }
+    diffYArray(existing, nextValues);
+}
 const RESTING_DRAWING_IDENTITY_KEY_SET = new Set<string>(
     RESTING_DRAWING_IDENTITY_KEYS
 );
@@ -693,7 +727,7 @@ export function mergeDrawingDeltaIntoYMap(
             if (isYMap(existing) && isPlainObject(value)) {
                 replaceYMapContents(existing, value as Record<string, unknown>);
             } else if (isYArray(existing) && Array.isArray(value)) {
-                diffYArray(existing, value);
+                updateYMapArrayEntry(drawingMap, key, existing, value);
             } else if (existing === value) {
                 // An equal value is not written again: each rewrite makes a
                 // new item and deletes the old one, and a receiver that
@@ -1011,7 +1045,7 @@ function replaceYMapContentsInternal(
                 value as Record<string, unknown>
             );
         } else if (isYArray(current) && Array.isArray(value)) {
-            diffYArray(current, value);
+            updateYMapArrayEntry(targetMap, key, current, value);
         } else if (current !== value) {
             targetMap.set(key, toYType(value));
         }
@@ -3802,7 +3836,7 @@ export function setYPath(
     if (current instanceof Y.Map) {
         const existing = current.get(lastSegStr);
         if (isYArray(existing) && Array.isArray(value)) {
-            diffYArray(existing, value);
+            updateYMapArrayEntry(current, lastSegStr, existing, value);
             return;
         }
         if (isYMap(existing) && isPlainObject(value)) {

@@ -1,6 +1,10 @@
 const Y = require('yjs');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
-const { setYPath, toYType } = require('../js/change-bridge-ydoc');
+const {
+    replaceYMapContents,
+    setYPath,
+    toYType
+} = require('../js/change-bridge-ydoc');
 const {
     readFontDepsIndex
 } = require('../js/filesystem-plugins/cloud-font-deps');
@@ -389,5 +393,73 @@ describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes'
         );
 
         engine.destroy();
+    });
+
+    test('#1536 concurrent updates to fixed-arity tuple arrays (translation, scale, skew, version) stay length 2 via atomic LWW', () => {
+        const docA = new Y.Doc();
+        const docB = new Y.Doc();
+        const fontA = docA.getMap('font');
+        const fontB = docB.getMap('font');
+
+        docA.transact(() => {
+            fontA.set('version', toYType([1, 0]));
+            fontA.set(
+                'transform',
+                toYType({
+                    translation: [0, 0],
+                    scale: [1, 1],
+                    rotation: 0,
+                    skew: [0, 0],
+                    order: 'RestOfTheWorld'
+                })
+            );
+        });
+        Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
+
+        const svA = Y.encodeStateVector(docA);
+        const svB = Y.encodeStateVector(docB);
+
+        const nextTransform = {
+            translation: [757, 0],
+            scale: [1.1, 1],
+            rotation: 0,
+            skew: [5, 0],
+            order: 'RestOfTheWorld'
+        };
+
+        // Both peers concurrently write the same new tuple values (e.g. Settle collaborator cascade).
+        docA.transact(() => {
+            replaceYMapContents(fontA.get('transform'), nextTransform);
+            setYPath(fontA, ['version'], [2, 0]);
+        });
+        docB.transact(() => {
+            replaceYMapContents(fontB.get('transform'), nextTransform);
+            setYPath(fontB, ['version'], [2, 0]);
+        });
+
+        const deltaA = Y.encodeStateAsUpdate(docA, svB);
+        const deltaB = Y.encodeStateAsUpdate(docB, svA);
+        Y.applyUpdate(docA, deltaB);
+        Y.applyUpdate(docB, deltaA);
+
+        for (const fontMap of [fontA, fontB]) {
+            const tr = fontMap.get('transform');
+            expect(tr.get('translation').toArray()).toEqual([757, 0]);
+            expect(tr.get('scale').toArray()).toEqual([1.1, 1]);
+            expect(tr.get('skew').toArray()).toEqual([5, 0]);
+            expect(fontMap.get('version').toArray()).toEqual([2, 0]);
+        }
+
+        // No-op rewrites must emit zero Yjs updates.
+        const noopUpdates = [];
+        docA.on('update', (u) => noopUpdates.push(u));
+        docA.transact(() => {
+            replaceYMapContents(fontA.get('transform'), nextTransform);
+            setYPath(fontA, ['version'], [2, 0]);
+        });
+        expect(noopUpdates).toHaveLength(0);
+
+        docA.destroy();
+        docB.destroy();
     });
 });
