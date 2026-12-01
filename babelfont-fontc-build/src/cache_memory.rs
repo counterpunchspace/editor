@@ -241,13 +241,17 @@ fn yrs_value_bytes<T: ReadTxn>(value: yrs::types::Value, txn: &T) -> u64 {
     }
 }
 
-pub fn yrs_doc_bytes(doc: &yrs::Doc) -> u64 {
+pub fn yrs_doc_map_bytes(doc: &yrs::Doc, root_map: &str) -> u64 {
     let txn = doc.transact();
-    let Some(font_map) = txn.get_map("font") else {
+    let Some(map) = txn.get_map(root_map) else {
         return 0;
     };
-    HDR + font_map
+    HDR + map
         .iter(&txn)
         .map(|(key, value)| str_bytes(key.as_ref()) + yrs_value_bytes(value, &txn))
         .sum::<u64>()
+}
+
+pub fn yrs_doc_bytes(doc: &yrs::Doc) -> u64 {
+    yrs_doc_map_bytes(doc, "font")
 }

@@ -28,14 +28,17 @@ import {
 } from './filesystem-plugins/cloud-shard-pack';
 import { throwIfAborted, yieldToUi } from './yield-to-ui';
 import {
-    checkpointLogIdFromHeaders,
-    fetchCloudShardStateResponse,
+    fetchCloudShardStateBytes,
     normalizeCloudShardHttpUrl,
     normalizeCloudShardPackUrl
 } from './cloud-adapter-bootstrap';
 import {
+    cloudRefusalFromBody,
+    CloudRoomHttpError,
     emitShardIoProgress,
     getCloudRequestHeaders,
+    isTransientRoomHttpAnswer,
+    readRoomErrorBody,
     shardIoConcurrency,
     shardIoTotals,
     sha256Digest,
@@ -861,12 +864,12 @@ export const cloudAdapterShardIoMethods = {
         let lastError: unknown = null;
         // Initial seeding is idempotent: a successful first attempt makes
         // a retry return 409. Retrying transient browser/workerd transport
-        // failures prevents a single dropped glyph upload from abandoning
-        // the entire Save As operation.
+        // failures and transient HTTP responses (5xx/429/408) prevents a
+        // single dropped glyph upload from abandoning the entire Save As.
         for (let attempt = 0; attempt < 3; attempt += 1) {
             throwIfAborted(options?.signal);
             try {
-                response = await fetch(httpUrl, {
+                const candidate = await fetch(httpUrl, {
                     method: 'POST',
                     headers: {
                         'Authorization': `Bearer ${token}`,
@@ -876,10 +879,57 @@ export const cloudAdapterShardIoMethods = {
                     body: shard.bytes as unknown as BodyInit,
                     signal: abortSignalWithTimeout(options?.signal, 15_000)
                 });
+                if (
+                    !candidate.ok &&
+                    candidate.status !== 409 &&
+                    candidate.status !== 401 &&
+                    candidate.status !== 403 &&
+                    attempt < 2
+                ) {
+                    const errorBody = await readRoomErrorBody(candidate);
+                    const refusal = cloudRefusalFromBody(
+                        shard.documentId,
+                        errorBody,
+                        undefined
+                    );
+                    if (refusal) {
+                        throw refusal;
+                    }
+                    const answer = new CloudRoomHttpError(
+                        `shard seed failed (${shard.documentId}): ${candidate.status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}`,
+                        {
+                            status: candidate.status,
+                            code: errorBody?.code,
+                            retryable: errorBody?.retryable
+                        }
+                    );
+                    if (isTransientRoomHttpAnswer(answer)) {
+                        lastError = answer;
+                        await waitForRetry(
+                            100 * (attempt + 1),
+                            options?.signal
+                        );
+                        continue;
+                    }
+                    throw answer;
+                }
+                response = candidate;
                 break;
             } catch (error) {
                 lastError = error;
                 throwIfAborted(options?.signal);
+                if (
+                    error instanceof CloudRoomHttpError &&
+                    !isTransientRoomHttpAnswer(error)
+                ) {
+                    throw error;
+                }
+                if (
+                    error instanceof Error &&
+                    error.name === 'CloudRefusalError'
+                ) {
+                    throw error;
+                }
                 if (attempt < 2) {
                     await waitForRetry(100 * (attempt + 1), options?.signal);
                 }
@@ -1163,7 +1213,11 @@ export const cloudAdapterShardIoMethods = {
         const deferred: string[] = [];
         // Log ids named by shard receipts, by shard.
         const receiptLogIds = new Map<string, number | null>();
-        let packError: string | null = null;
+        let packError: {
+            message: string;
+            receipt: Record<string, unknown>;
+            shardId: string;
+        } | null = null;
         const parser = createPackParser();
         const reader = response.body.getReader();
         try {
@@ -1174,10 +1228,18 @@ export const cloudAdapterShardIoMethods = {
                     for (const frame of parser.push(value)) {
                         if (frame.type === PACK_FRAME_TYPE.ERROR) {
                             const receipt = frame.receipt || {};
-                            packError =
+                            const message =
                                 typeof receipt.error === 'string'
                                     ? receipt.error
                                     : 'shard pack hydrate failed';
+                            const errorShardId = String(
+                                receipt.shardId || frame.shardId || ''
+                            );
+                            packError = {
+                                message,
+                                receipt,
+                                shardId: errorShardId
+                            };
                             logCloudPackFailure('pack hydrate failed', {
                                 phase:
                                     typeof receipt.phase === 'string'
@@ -1185,8 +1247,8 @@ export const cloudAdapterShardIoMethods = {
                                         : 'pack',
                                 status: receipt.status,
                                 code: receipt.code,
-                                shardId: receipt.shardId || frame.shardId,
-                                message: packError,
+                                shardId: errorShardId,
+                                message,
                                 debug: receipt.debug
                             });
                         } else if (frame.type === PACK_FRAME_TYPE.DEFERRED) {
@@ -1267,7 +1329,29 @@ export const cloudAdapterShardIoMethods = {
             }
         }
         if (packError) {
-            throw new Error(packError);
+            const refusal = cloudRefusalFromBody(
+                packError.shardId || 'pack',
+                packError.receipt,
+                undefined
+            );
+            if (refusal) {
+                throw refusal;
+            }
+            if (
+                typeof packError.receipt.status === 'number' ||
+                typeof packError.receipt.code === 'string' ||
+                typeof packError.receipt.retryable === 'boolean'
+            ) {
+                throw new CloudRoomHttpError(packError.message, {
+                    status:
+                        typeof packError.receipt.status === 'number'
+                            ? packError.receipt.status
+                            : 500,
+                    code: packError.receipt.code,
+                    retryable: packError.receipt.retryable
+                });
+            }
+            throw new Error(packError.message);
         }
         if (deferred.length) {
             if (deferred.length >= documentIds.length) {
@@ -1313,14 +1397,14 @@ export const cloudAdapterShardIoMethods = {
                     documentId
                 );
                 this._noteTransferActivity('receiving');
-                const response = await fetchCloudShardStateResponse({
+                const fetched = await fetchCloudShardStateBytes({
                     url: httpUrl,
                     token,
                     documentId,
                     signal: options?.signal,
                     errorPrefix: `shard hydrate failed (${documentId})`
                 });
-                if (response.status === 404) {
+                if (!fetched.found) {
                     cursor.completed += 1;
                     await emitShardIoProgress(options, {
                         ...cursor,
@@ -1328,12 +1412,9 @@ export const cloudAdapterShardIoMethods = {
                     });
                     return { documentId, bytes: null as Uint8Array | null };
                 }
-                const bytes = new Uint8Array(await response.arrayBuffer());
+                const { bytes, logId } = fetched;
                 // The state holds every row through this log id.
-                this._noteHydratedLogId?.(
-                    documentId,
-                    checkpointLogIdFromHeaders(response.headers)
-                );
+                this._noteHydratedLogId?.(documentId, logId);
                 cursor.completed += 1;
                 cursor.bytesCompleted += bytes.byteLength;
                 await emitShardIoProgress(options, {

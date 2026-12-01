@@ -285,12 +285,26 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     const idByName = new Map(cachedNameIndex.idByName);
     const nameIndex = {
         idByName,
-        namesByLength: cachedNameIndex.namesByLength
+        get namesByLength(): string[] {
+            return cachedNameIndex.namesByLength;
+        }
     };
     const bodyEdgesByGlyphId = new Map<
         string,
         Record<string, FontDepEdgeKind> | null
     >();
+    let cachedDepsEdges: Record<
+        string,
+        Record<string, FontDepEdgeKind>
+    > | null = null;
+    let depsDirty = true;
+    const onDepsChanged = (): void => {
+        depsDirty = true;
+    };
+    const canObserveDeps = typeof depsMap.observeDeep === 'function';
+    if (canObserveDeps) {
+        depsMap.observeDeep(onDepsChanged);
+    }
     const indexLoadedGlyphs = (glyphs: Record<string, unknown>[]): void => {
         for (const glyph of glyphs) {
             const name = String(glyph.name || '');
@@ -301,17 +315,34 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
         for (const glyph of glyphs) {
             const glyphId = ensureImmutableGlyphId(glyph);
             const targets = buildFontDepsForGlyphWithIndex(glyph, nameIndex);
-            bodyEdgesByGlyphId.set(
-                glyphId,
-                Object.keys(targets).length ? targets : null
-            );
+            const nextEdges = Object.keys(targets).length ? targets : null;
+            bodyEdgesByGlyphId.set(glyphId, nextEdges);
+            if (cachedDepsEdges) {
+                if (nextEdges) {
+                    cachedDepsEdges[glyphId] = nextEdges;
+                } else {
+                    delete cachedDepsEdges[glyphId];
+                }
+            }
         }
     };
     const planFromLiveEdges = () => {
         if (session.isCurrent?.() === false) {
             throw new Error('Sparse hydration session changed');
         }
-        const publishedEdges = readFontDepsIndex(depsMap).edges;
+        if (!cachedDepsEdges || depsDirty || !canObserveDeps) {
+            cachedDepsEdges = readFontDepsIndex(depsMap).edges;
+            depsDirty = false;
+            // Loaded glyph bodies are authoritative. Replace only their source rows
+            // locally so stale projection entries cannot complete a sparse open.
+            for (const [glyphId, edges] of bodyEdgesByGlyphId) {
+                if (edges) {
+                    cachedDepsEdges[glyphId] = edges;
+                } else {
+                    delete cachedDepsEdges[glyphId];
+                }
+            }
+        }
         if (loadedIds.size > 0) {
             const unindexedIds: string[] = [];
             for (const glyphId of loadedIds) {
@@ -343,15 +374,8 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
                     }
                 }
             }
-            // Loaded glyph bodies are authoritative. Replace only their source rows
-            // locally so stale projection entries cannot complete a sparse open.
-            for (const [glyphId, edges] of bodyEdgesByGlyphId) {
-                delete publishedEdges[glyphId];
-                if (edges) {
-                    publishedEdges[glyphId] = edges;
-                }
-            }
         }
+        const publishedEdges = cachedDepsEdges;
         if (options.planner === 'compile') {
             return planCompileHydration({
                 catalogIds: liveCatalogIds,
@@ -373,68 +397,75 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
             catalog: hydrationCatalog
         });
     };
-    let plan = planFromLiveEdges();
+    let plan!: ReturnType<typeof planFromLiveEdges>;
+    try {
+        plan = planFromLiveEdges();
 
-    for (
-        let pass = 0;
-        pass <= Math.max(liveCatalogIds.length, catalogIds.length, 1);
-        pass++
-    ) {
-        const missing = previewAllowedIds
-            ? plan.missingIds.filter((id) => previewAllowedIds.has(id))
-            : plan.missingIds;
-        if (!missing.length) {
-            break;
-        }
-        const batch = missing.slice(0, HYDRATE_BATCH_MAX_REQUESTS);
-        fetchPasses.push(batch.slice());
-        const documentIds = batch.map(glyphDocumentId);
-        const fetched = await fetchGlyphs(documentIds);
-        if (session.isCurrent?.() === false) {
-            throw new Error('Sparse hydration session changed');
-        }
-        if (options.requireFetchedGlyphs) {
-            const missingPublished = documentIds.filter(
-                (documentId) =>
-                    !fetched.get(documentId)?.byteLength &&
-                    session.isDeletedGlyphDocument?.(documentId) !== true
-            );
-            if (missingPublished.length) {
-                throw new Error(
-                    `Published glyph shards not found: ${missingPublished.join(', ')}`
-                );
+        for (
+            let pass = 0;
+            pass <= Math.max(liveCatalogIds.length, catalogIds.length, 1);
+            pass++
+        ) {
+            const missing = previewAllowedIds
+                ? plan.missingIds.filter((id) => previewAllowedIds.has(id))
+                : plan.missingIds;
+            if (!missing.length) {
+                break;
             }
-        }
-        const appliedThisPass: string[] = [];
-        const skippedDeletedThisPass: string[] = [];
-        for (const documentId of documentIds) {
-            if (session.isDeletedGlyphDocument?.(documentId) === true) {
+            const batch = missing.slice(0, HYDRATE_BATCH_MAX_REQUESTS);
+            fetchPasses.push(batch.slice());
+            const documentIds = batch.map(glyphDocumentId);
+            const fetched = await fetchGlyphs(documentIds);
+            if (session.isCurrent?.() === false) {
+                throw new Error('Sparse hydration session changed');
+            }
+            if (options.requireFetchedGlyphs) {
+                const missingPublished = documentIds.filter(
+                    (documentId) =>
+                        !fetched.get(documentId)?.byteLength &&
+                        session.isDeletedGlyphDocument?.(documentId) !== true
+                );
+                if (missingPublished.length) {
+                    throw new Error(
+                        `Published glyph shards not found: ${missingPublished.join(', ')}`
+                    );
+                }
+            }
+            const appliedThisPass: string[] = [];
+            const skippedDeletedThisPass: string[] = [];
+            for (const documentId of documentIds) {
+                if (session.isDeletedGlyphDocument?.(documentId) === true) {
+                    const glyphId = documentId.slice('glyph:'.length);
+                    loadedIds.add(glyphId);
+                    skippedDeletedThisPass.push(glyphId);
+                    const bytes = fetched.get(documentId);
+                    if (bytes?.byteLength) {
+                        session.applyGlyphUpdate(documentId, bytes);
+                    }
+                    continue;
+                }
+                const bytes = fetched.get(documentId);
+                if (!bytes?.byteLength) {
+                    continue;
+                }
+                session.applyGlyphUpdate(documentId, bytes);
+                glyphBytes.set(documentId, bytes);
                 const glyphId = documentId.slice('glyph:'.length);
                 loadedIds.add(glyphId);
-                skippedDeletedThisPass.push(glyphId);
-                const bytes = fetched.get(documentId);
-                if (bytes?.byteLength) {
-                    session.applyGlyphUpdate(documentId, bytes);
-                }
-                continue;
+                appliedThisPass.push(glyphId);
             }
-            const bytes = fetched.get(documentId);
-            if (!bytes?.byteLength) {
-                continue;
+            if (!appliedThisPass.length && !skippedDeletedThisPass.length) {
+                throw new Error(
+                    `Sparse glyph hydration made no progress: ${documentIds.join(', ')}`
+                );
             }
-            session.applyGlyphUpdate(documentId, bytes);
-            glyphBytes.set(documentId, bytes);
-            const glyphId = documentId.slice('glyph:'.length);
-            loadedIds.add(glyphId);
-            appliedThisPass.push(glyphId);
+            appliedIds.push(...appliedThisPass);
+            plan = planFromLiveEdges();
         }
-        if (!appliedThisPass.length && !skippedDeletedThisPass.length) {
-            throw new Error(
-                `Sparse glyph hydration made no progress: ${documentIds.join(', ')}`
-            );
+    } finally {
+        if (canObserveDeps) {
+            depsMap.unobserveDeep(onDepsChanged);
         }
-        appliedIds.push(...appliedThisPass);
-        plan = planFromLiveEdges();
     }
 
     if (plan.missingIds.length && !previewOnly) {

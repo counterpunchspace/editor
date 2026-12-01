@@ -1264,16 +1264,17 @@ export async function runFuzzWindowPrep(
                         'wght',
                         openRequest.location
                     );
+                    await canvas.outlineEditor.autoSelectMatchingDrawing?.({
+                        skipRender: true
+                    });
                     await canvas.doUIUpdateAsync?.();
-                    const beforeAutoSelect =
-                        canvas.outlineEditor.selectedDrawingId;
-                    await canvas.outlineEditor.autoSelectMatchingDrawing?.();
                     if (
                         canvas.outlineEditor.selectedDrawingId !==
-                            beforeAutoSelect ||
-                        canvas.outlineEditor.selectedDrawingId !==
-                            openRequest.targetStationId
+                        openRequest.targetStationId
                     ) {
+                        await canvas.outlineEditor.autoSelectMatchingDrawing?.({
+                            skipRender: true
+                        });
                         await canvas.doUIUpdateAsync?.();
                     }
                     openedSelected =

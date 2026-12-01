@@ -155,6 +155,7 @@ export function spreadPackItems<T>(
     if (shared.length <= 1) {
         return capped;
     }
+    const itemCap = Math.min(maxItems, PACK_MAX_SHARDS);
     const groupCount = Math.min(laneCount, shared.length);
     const groups: T[][] = Array.from({ length: groupCount }, () => []);
     const used = Array.from({ length: groupCount }, () => 0);
@@ -170,7 +171,7 @@ export function spreadPackItems<T>(
         }
         if (
             counts[lane] > 0 &&
-            (counts[lane] >= maxItems || used[lane] + size > maxBytes)
+            (counts[lane] >= itemCap || used[lane] + size > maxBytes)
         ) {
             overflow.push(item);
             continue;

@@ -155,13 +155,17 @@ fn record_component_dependencies(font: &babelfont::Font, layer: &Layer, glyph_na
 
 /// Batched component-dependency recorder: locks `COMPONENT_DEPENDENTS` once
 /// per batch, shares a single `visited` set across the batch, and builds a
-/// lazy O(1) `HashMap<&str, &Glyph>` index once instead of running O(N)
-/// `font.glyphs.get` scans per component reference.
+/// lazy O(1) `HashMap<&str, &Glyph>` index only once lookup count reaches a
+/// threshold (so single-glyph slider frames on large fonts never allocate a
+/// 17k-entry HashMap for 1–3 component lookups).
+const COMPONENT_DEP_INDEX_THRESHOLD: usize = 8;
+
 fn record_component_dependencies_batch(font: &babelfont::Font, entries: &[(&str, &Layer)]) {
     if entries.is_empty() {
         return;
     }
     let mut glyph_index: Option<HashMap<&str, &babelfont::Glyph>> = None;
+    let mut lookup_count: usize = 0;
     let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
     let dep_map = deps.get_or_insert_with(HashMap::new);
     let mut visited: HashSet<String> = HashSet::new();
@@ -183,9 +187,17 @@ fn record_component_dependencies_batch(font: &babelfont::Font, entries: &[(&str,
             if !visited.insert(reference.clone()) {
                 continue;
             }
-            let index = glyph_index
-                .get_or_insert_with(|| font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
-            if let Some(glyph) = index.get(reference.as_str()) {
+            lookup_count += 1;
+            let glyph = if let Some(ref index) = glyph_index {
+                index.get(reference.as_str()).copied()
+            } else if lookup_count >= COMPONENT_DEP_INDEX_THRESHOLD {
+                let index =
+                    glyph_index.insert(font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
+                index.get(reference.as_str()).copied()
+            } else {
+                font.glyphs.get(reference.as_str())
+            };
+            if let Some(glyph) = glyph {
                 let nested = component_references(
                     glyph
                         .layers
@@ -2215,6 +2227,81 @@ mod tests {
         assert!(dep_map["Aacute"].contains("Aacute.ss01"));
         drop(deps);
 
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m32_record_component_dependencies_batch_tracks_new_nested_component_and_threshold() {
+        clear_outline_cache();
+        let mut font = babelfont::Font::new();
+        for name in ["A", "C", "B", "D"] {
+            font.glyphs.push(babelfont::Glyph::new(name));
+        }
+        // Initially B references A, D references B.
+        let mut b_layer = Layer::new(500.0);
+        b_layer.shapes.push(Shape::Component(babelfont::Component {
+            reference: smol_str::SmolStr::from("A"),
+            ..Default::default()
+        }));
+        font.glyphs.get_mut("B").unwrap().layers.push(b_layer);
+
+        let mut d_layer = Layer::new(500.0);
+        d_layer.shapes.push(Shape::Component(babelfont::Component {
+            reference: smol_str::SmolStr::from("B"),
+            ..Default::default()
+        }));
+        font.glyphs
+            .get_mut("D")
+            .unwrap()
+            .layers
+            .push(d_layer.clone());
+
+        record_component_dependencies_batch(&font, &[("D", &d_layer)]);
+        {
+            let deps = COMPONENT_DEPENDENTS.lock().unwrap();
+            let dep_map = deps.as_ref().unwrap();
+            assert!(dep_map["B"].contains("D"));
+            assert!(dep_map["A"].contains("B"));
+        }
+
+        // Now B gains a new component C while B is already a key in dep_map;
+        // re-recording D must still descend into B and record C -> B.
+        font.glyphs.get_mut("B").unwrap().layers[0]
+            .shapes
+            .push(Shape::Component(babelfont::Component {
+                reference: smol_str::SmolStr::from("C"),
+                ..Default::default()
+            }));
+        record_component_dependencies_batch(&font, &[("D", &d_layer)]);
+        {
+            let deps = COMPONENT_DEPENDENTS.lock().unwrap();
+            let dep_map = deps.as_ref().unwrap();
+            assert!(
+                dep_map.get("C").is_some_and(|set| set.contains("B")),
+                "newly added component C on existing composite B must be recorded"
+            );
+        }
+
+        // Also exercise the above-threshold HashMap index path (>= 8 lookups).
+        let mut many_layer = Layer::new(500.0);
+        for i in 0..10 {
+            let name = format!("base_{i}");
+            font.glyphs.push(babelfont::Glyph::new(&name));
+            many_layer
+                .shapes
+                .push(Shape::Component(babelfont::Component {
+                    reference: smol_str::SmolStr::from(name),
+                    ..Default::default()
+                }));
+        }
+        record_component_dependencies_batch(&font, &[("many", &many_layer)]);
+        {
+            let deps = COMPONENT_DEPENDENTS.lock().unwrap();
+            let dep_map = deps.as_ref().unwrap();
+            for i in 0..10 {
+                assert!(dep_map[&format!("base_{i}")].contains("many"));
+            }
+        }
         clear_outline_cache();
     }
 }

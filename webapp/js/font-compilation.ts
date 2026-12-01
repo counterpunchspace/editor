@@ -639,6 +639,7 @@ export class FontCompilation {
     lastEditingSubsetKey: string | null;
     workerCacheDocumentReady: boolean;
     private inFlightDocumentMutationCount: number;
+    private queuedMirrorYjsUpdateCount: number;
     private documentMutationPoisoned: boolean;
     private documentTrackingEpoch: number;
     private replaceFlushEpoch: number;
@@ -677,6 +678,7 @@ export class FontCompilation {
         this.lastEditingSubsetKey = null;
         this.workerCacheDocumentReady = false;
         this.inFlightDocumentMutationCount = 0;
+        this.queuedMirrorYjsUpdateCount = 0;
         this.documentMutationPoisoned = false;
         this.documentTrackingEpoch = 0;
         this.replaceFlushEpoch = 0;
@@ -727,49 +729,67 @@ export class FontCompilation {
             typeof message.documentId === 'string'
                 ? message.documentId
                 : undefined;
-        const work = (async () => {
-            await previous.catch(() => undefined);
-            if (
-                this.documentTrackingEpoch !== startEpoch ||
-                this.replaceFlushEpoch !== startReplaceEpoch ||
-                !this.hasSeededWorkerDocuments()
-            ) {
-                return;
-            }
-            await this.ensureWorkerHoldsDocument(documentId, undefined, {
-                skipSyncTracking: true
-            });
-            if (
-                this.documentTrackingEpoch !== startEpoch ||
-                this.replaceFlushEpoch !== startReplaceEpoch ||
-                !this.hasSeededWorkerDocuments()
-            ) {
-                return;
-            }
-            let result;
-            try {
-                result = await this.sendMessage(
-                    {
-                        ...message,
-                        type: 'applyYjsUpdate'
-                    },
-                    undefined,
-                    { skipSyncTracking: true }
+        this.queuedMirrorYjsUpdateCount += 1;
+        let handedOffToSend = false;
+        const releaseQueuedMirror = () => {
+            if (!handedOffToSend) {
+                handedOffToSend = true;
+                this.queuedMirrorYjsUpdateCount = Math.max(
+                    0,
+                    this.queuedMirrorYjsUpdateCount - 1
                 );
-            } catch (error) {
-                if (isTerminalWorkerDocumentError(error)) {
-                    throw markTerminalWorkerDocumentError(
-                        error,
-                        documentId ?? 'font-core'
+            }
+        };
+        const work = (async () => {
+            try {
+                await previous.catch(() => undefined);
+                if (
+                    this.documentTrackingEpoch !== startEpoch ||
+                    this.replaceFlushEpoch !== startReplaceEpoch ||
+                    !this.hasSeededWorkerDocuments()
+                ) {
+                    return;
+                }
+                await this.ensureWorkerHoldsDocument(documentId, undefined, {
+                    skipSyncTracking: true
+                });
+                if (
+                    this.documentTrackingEpoch !== startEpoch ||
+                    this.replaceFlushEpoch !== startReplaceEpoch ||
+                    !this.hasSeededWorkerDocuments()
+                ) {
+                    return;
+                }
+                let result;
+                try {
+                    const sendPromise = this.sendMessage(
+                        {
+                            ...message,
+                            type: 'applyYjsUpdate'
+                        },
+                        undefined,
+                        { skipSyncTracking: true }
+                    );
+                    // sendMessage synchronously closed workerCacheDocumentReady.
+                    releaseQueuedMirror();
+                    result = await sendPromise;
+                } catch (error) {
+                    if (isTerminalWorkerDocumentError(error)) {
+                        throw markTerminalWorkerDocumentError(
+                            error,
+                            documentId ?? 'font-core'
+                        );
+                    }
+                    throw error;
+                }
+                if (result?.skipped === 'ydoc_not_initialized') {
+                    this.setWorkerCacheDocumentReady(false);
+                    throw new Error(
+                        `The compile worker holds no font document, so it refused the update for ${documentId ?? 'font-core'}.`
                     );
                 }
-                throw error;
-            }
-            if (result?.skipped === 'ydoc_not_initialized') {
-                this.setWorkerCacheDocumentReady(false);
-                throw new Error(
-                    `The compile worker holds no font document, so it refused the update for ${documentId ?? 'font-core'}.`
-                );
+            } finally {
+                releaseQueuedMirror();
             }
         })();
         this.trackWorkerDocumentSync(work);
@@ -816,7 +836,11 @@ export class FontCompilation {
 
     /** Return whether the worker already holds a document suitable for editing compiles. */
     hasWorkerCacheDocument(): boolean {
-        return this.workerCacheDocumentReady;
+        return (
+            this.workerCacheDocumentReady &&
+            this.queuedMirrorYjsUpdateCount === 0 &&
+            this.pendingWorkerDocumentReplaces.size === 0
+        );
     }
 
     /** Return whether a live Web Worker is attached for fused preview+compile RPCs. */
@@ -2649,14 +2673,23 @@ async function requestWorkerFontOpen<T>(
 ): Promise<T> {
     const worker = await getReadyFontCompilationWorker();
 
-    return await new Promise<T>((resolve, reject) => {
-        const id = Math.random().toString(36);
+    // openFont / openFontSparse call clear_font_cache() in Rust, so drop
+    // JS-side worker document readiness and queued shard replaces up front (CW-30).
+    fontCompilation.resetWorkerDocumentTracking();
+
+    const openPromise = new Promise<T>((resolve, reject) => {
+        const id = fontCompilation.compilationId++;
         let settled = false;
+        const useDirectListeners =
+            !worker.onmessage && typeof worker.addEventListener === 'function';
 
         const cleanup = () => {
             clearTimeout(timeout);
-            worker.removeEventListener('message', handleMessage);
-            worker.removeEventListener('error', handleError);
+            fontCompilation.pendingCompilations.delete(id);
+            if (useDirectListeners) {
+                worker.removeEventListener('message', handleMessage);
+                worker.removeEventListener('error', handleError);
+            }
         };
 
         const resolveOnce = (value: T) => {
@@ -2677,6 +2710,20 @@ async function requestWorkerFontOpen<T>(
             reject(error instanceof Error ? error : new Error(String(error)));
         };
 
+        const handleResponseData = (data: Record<string, unknown>) => {
+            if (data.error || data.type === 'error') {
+                rejectOnce(
+                    new Error(String(data.error || `${timeoutLabel} failed`))
+                );
+                return;
+            }
+            try {
+                resolveOnce(parseResponse(data));
+            } catch (error) {
+                rejectOnce(error);
+            }
+        };
+
         const handleMessage = (e: MessageEvent) => {
             if (
                 e.data?.id !== id ||
@@ -2684,19 +2731,7 @@ async function requestWorkerFontOpen<T>(
             ) {
                 return;
             }
-
-            if (e.data.error || e.data.type === 'error') {
-                rejectOnce(
-                    new Error(String(e.data.error || `${timeoutLabel} failed`))
-                );
-                return;
-            }
-
-            try {
-                resolveOnce(parseResponse(e.data as Record<string, unknown>));
-            } catch (error) {
-                rejectOnce(error);
-            }
+            handleResponseData(e.data as Record<string, unknown>);
         };
 
         const handleError = (e: ErrorEvent) => {
@@ -2715,12 +2750,18 @@ async function requestWorkerFontOpen<T>(
             );
         }, timeoutMs);
 
-        worker.addEventListener('message', handleMessage);
-        worker.addEventListener('error', handleError);
+        fontCompilation.pendingCompilations.set(id, {
+            resolve: (data: Record<string, unknown>) =>
+                handleResponseData(data),
+            reject: (reason?: unknown) => rejectOnce(reason),
+            filename,
+            messageType
+        });
 
-        // openFont / openFontSparse call clear_font_cache() in Rust, so drop
-        // JS-side worker document readiness and queued shard replaces up front.
-        fontCompilation.resetWorkerDocumentTracking();
+        if (useDirectListeners) {
+            worker.addEventListener('message', handleMessage);
+            worker.addEventListener('error', handleError);
+        }
 
         try {
             const transferList: Transferable[] = [];
@@ -2766,6 +2807,9 @@ async function requestWorkerFontOpen<T>(
             rejectOnce(error);
         }
     });
+
+    fontCompilation.trackWorkerDocumentSync(openPromise);
+    return await openPromise;
 }
 
 async function requestOpenFontConversion({

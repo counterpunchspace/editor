@@ -362,7 +362,7 @@ export async function setupCompileFilter(pluginId: string): Promise<void> {
     if (!python || !hasPythonGlobal(python, '_cp_compile_filter_setup')) {
         return;
     }
-    await python.runPythonAsync(
+    await runHostPythonAsync(
         `_cp_compile_filter_setup(${pythonString(pluginId)})`
     );
 }
@@ -378,7 +378,7 @@ export async function takedownCompileFilter(pluginId: string): Promise<void> {
     if (!python || !hasPythonGlobal(python, '_cp_compile_filter_takedown')) {
         return;
     }
-    await python.runPythonAsync(
+    await runHostPythonAsync(
         `_cp_compile_filter_takedown(${pythonString(pluginId)})`
     );
 }
@@ -485,17 +485,21 @@ export async function onCompileFilterGuideChange(
 function componentDepth(
     glyphName: string,
     glyphs: Map<string, { drawings?: Array<Record<string, unknown>> }>,
-    seen: Set<string>
+    seen: Set<string>,
+    memo?: Map<string, number>
 ): number {
     if (seen.has(glyphName)) {
         return 0;
+    }
+    const cached = memo?.get(glyphName);
+    if (cached !== undefined) {
+        return cached;
     }
     const glyph = glyphs.get(glyphName);
     if (!glyph) {
         return 0;
     }
-    const next = new Set(seen);
-    next.add(glyphName);
+    seen.add(glyphName);
     let best = 0;
     for (const drawing of glyph.drawings || []) {
         const shapes = [
@@ -508,11 +512,13 @@ function componentDepth(
             if (shape.reference) {
                 best = Math.max(
                     best,
-                    1 + componentDepth(shape.reference, glyphs, next)
+                    1 + componentDepth(shape.reference, glyphs, seen, memo)
                 );
             }
         }
     }
+    seen.delete(glyphName);
+    memo?.set(glyphName, best);
     return best;
 }
 
@@ -1000,37 +1006,43 @@ function shiftCompileLayerX(
     }
 }
 
+type AnchorShiftGlyph = {
+    name: string;
+    drawings?: Array<{
+        id?: string;
+        toJSON?: () => {
+            anchors?: Array<{ name?: string; x?: number }>;
+            shapes?: Array<{
+                reference?: string;
+                transform?: number[] | { translation?: number[] };
+            }>;
+        };
+    }>;
+};
+
 function anchorShiftDrawingUpdates(
     font: {
-        glyphs?: Array<{
-            name: string;
-            drawings?: Array<{
-                id?: string;
-                toJSON?: () => {
-                    anchors?: Array<{ name?: string; x?: number }>;
-                    shapes?: Array<{
-                        reference?: string;
-                        transform?: number[] | { translation?: number[] };
-                    }>;
-                };
-            }>;
-        }>;
+        glyphs?: AnchorShiftGlyph[];
     },
-    shifts: Array<{ glyph: string; drawingId: string; dx: number }> | undefined
+    shifts: Array<{ glyph: string; drawingId: string; dx: number }> | undefined,
+    glyphMap?: Map<string, AnchorShiftGlyph>
 ): Array<{ glyphName: string; layerId: string; layerData: unknown }> {
     const updates = [];
     for (const shift of shifts || []) {
         if (!shift.dx) {
             continue;
         }
-        const glyph = font.glyphs?.find((item) => item.name === shift.glyph);
+        const glyph = glyphMap
+            ? glyphMap.get(shift.glyph)
+            : font.glyphs?.find((item) => item.name === shift.glyph);
         const drawing = glyph?.drawings?.find(
             (item) => item.id === shift.drawingId
         );
         if (!drawing || typeof drawing.toJSON !== 'function') {
             continue;
         }
-        const data = JSON.parse(JSON.stringify(drawing.toJSON())) as {
+        // drawing.toJSON() already allocates a fresh plain JSON object.
+        const data = drawing.toJSON() as {
             anchors?: Array<{ name?: string; x?: number }>;
             shapes?: Array<{
                 reference?: string;
@@ -1181,12 +1193,14 @@ export async function prepareCompileFilters(
     }> = [];
     if (needsDrawingData) {
         const depthByGlyph = new Map<string, number>();
+        const seen = new Set<string>();
         for (const glyph of included) {
-            let depth = depthByGlyph.get(glyph.name);
-            if (depth === undefined) {
-                depth = componentDepth(glyph.name, glyphs, new Set());
-                depthByGlyph.set(glyph.name, depth);
-            }
+            const depth = componentDepth(
+                glyph.name,
+                glyphs,
+                seen,
+                depthByGlyph
+            );
             for (const drawing of glyph.drawings || []) {
                 if (drawing.is_background) {
                     continue;
@@ -1215,45 +1229,48 @@ export async function prepareCompileFilters(
     const drawingJson = (
         glyph: (typeof included)[number],
         boundsOnlyGlyph: boolean
-    ) => ({
-        name: glyph.name,
-        exported: glyph.exported,
-        category: glyph.category,
-        codepoints: glyph.codepoints,
-        ...(boundsOnlyGlyph ? { boundsOnly: true } : {}),
-        layers: (glyph.drawings || []).map((drawing) => {
-            const record = needsDrawingData
-                ? drawingRecord(drawing)
-                : anchorOnlyDrawingRecord(
-                      drawing as {
-                          id?: string;
-                          is_background?: boolean;
-                          master?: { type?: string; master?: string };
-                          location?: Record<string, number>;
-                          anchors?: Array<{
-                              name?: string;
-                              x?: number;
-                              y?: number;
-                          }>;
-                      }
-                  );
-            if (!isAboveVowel(glyph as InkGlyph)) {
-                return record;
-            }
-            const bounds = drawingInkBounds(
-                drawing as InkGlyph['drawings'] extends
-                    Array<infer T> | undefined
-                    ? T
-                    : never,
-                glyph.name,
-                inkGlyphs,
-                new Set()
-            );
-            return bounds === undefined
-                ? record
-                : { ...record, yMin: bounds.yMin, yMax: bounds.yMax };
-        })
-    });
+    ) => {
+        const aboveVowel = boundsOnlyGlyph || isAboveVowel(glyph as InkGlyph);
+        return {
+            name: glyph.name,
+            exported: glyph.exported,
+            category: glyph.category,
+            codepoints: glyph.codepoints,
+            ...(boundsOnlyGlyph ? { boundsOnly: true } : {}),
+            layers: (glyph.drawings || []).map((drawing) => {
+                const record = needsDrawingData
+                    ? drawingRecord(drawing)
+                    : anchorOnlyDrawingRecord(
+                          drawing as {
+                              id?: string;
+                              is_background?: boolean;
+                              master?: { type?: string; master?: string };
+                              location?: Record<string, number>;
+                              anchors?: Array<{
+                                  name?: string;
+                                  x?: number;
+                                  y?: number;
+                              }>;
+                          }
+                      );
+                if (!aboveVowel) {
+                    return record;
+                }
+                const bounds = drawingInkBounds(
+                    drawing as InkGlyph['drawings'] extends
+                        Array<infer T> | undefined
+                        ? T
+                        : never,
+                    glyph.name,
+                    inkGlyphs,
+                    new Set()
+                );
+                return bounds === undefined
+                    ? record
+                    : { ...record, yMin: bounds.yMin, yMax: bounds.yMax };
+            })
+        };
+    };
 
     const fontJson = {
         upm: font.upm,
@@ -1267,6 +1284,7 @@ export async function prepareCompileFilters(
         ]
     };
     const activeIds = active.map((info) => info.id);
+    const shiftGlyphMap = glyphs as unknown as Map<string, AnchorShiftGlyph>;
     if (!needsDrawingData) {
         const fontJsonStr = JSON.stringify(fontJson);
         const featureKeyHash = hashString(
@@ -1276,7 +1294,8 @@ export async function prepareCompileFilters(
             return {
                 drawingUpdates: anchorShiftDrawingUpdates(
                     font,
-                    cachedAnchorShifts
+                    cachedAnchorShifts,
+                    shiftGlyphMap
                 ),
                 features: cachedFeatures
             };
@@ -1294,7 +1313,11 @@ export async function prepareCompileFilters(
         cachedFeatures = parsed.features || '';
         cachedAnchorShifts = parsed.anchorShifts;
         return {
-            drawingUpdates: anchorShiftDrawingUpdates(font, cachedAnchorShifts),
+            drawingUpdates: anchorShiftDrawingUpdates(
+                font,
+                cachedAnchorShifts,
+                shiftGlyphMap
+            ),
             features: cachedFeatures
         };
     }
@@ -1329,7 +1352,7 @@ export async function prepareCompileFilters(
                 layerData: drawingData
             };
         }),
-        ...anchorShiftDrawingUpdates(font, parsed.anchorShifts)
+        ...anchorShiftDrawingUpdates(font, parsed.anchorShifts, shiftGlyphMap)
     ];
     return { drawingUpdates, features: parsed.features || '' };
 }

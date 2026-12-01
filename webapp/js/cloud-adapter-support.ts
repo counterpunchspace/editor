@@ -34,9 +34,9 @@ import {
     normalizeCloudShardLiveHttpUrl
 } from './cloud-adapter-bootstrap';
 import {
+    createTailChunkAssembler,
     decodeCollabLiveFrames,
     decodeCheckpointMeta,
-    parseTailChunkHeader,
     CollabFrameError
 } from './cloud-adapter-frames';
 import {
@@ -69,10 +69,7 @@ function walkContiguousTailFrames(
     assemble: boolean
 ): Uint8Array[] {
     let previous = afterLogId;
-    const pending = new Map<
-        string,
-        { chunks: Array<Uint8Array | null>; received: number; total: number }
-    >();
+    const assembler = createTailChunkAssembler({ assemble });
     const updates: Uint8Array[] = [];
     for (const frame of frames) {
         if (frame.type !== 2) {
@@ -95,16 +92,14 @@ function walkContiguousTailFrames(
         if (!payload && !assemble) {
             continue;
         }
-        let chunkIndex: number;
-        let totalChunks: number;
-        let transactionId: string;
-        let blob: Uint8Array;
         try {
-            ({ chunkIndex, totalChunks, transactionId, blob } =
-                parseTailChunkHeader({
-                    logId: frame.logId,
-                    payload: payload ?? new Uint8Array(0)
-                }));
+            const update = assembler.push({
+                logId: frame.logId,
+                payload: payload ?? new Uint8Array(0)
+            });
+            if (update) {
+                updates.push(update);
+            }
         } catch (error) {
             throw new CloudProtocolError(
                 documentId,
@@ -113,53 +108,15 @@ function walkContiguousTailFrames(
                     : `sync page row ${frame.logId} is truncated`
             );
         }
-        if (totalChunks <= 1) {
-            if (assemble) {
-                updates.push(blob);
-            }
-            continue;
-        }
-        const key = transactionId || String(frame.logId);
-        let state = pending.get(key);
-        if (!state) {
-            state = {
-                chunks: new Array<Uint8Array | null>(totalChunks).fill(null),
-                received: 0,
-                total: totalChunks
-            };
-            pending.set(key, state);
-        }
-        if (state.total !== totalChunks) {
-            throw new CloudProtocolError(
-                documentId,
-                `sync page row ${frame.logId} says ${totalChunks} chunks, earlier chunks of transaction ${key} said ${state.total}`
-            );
-        }
-        if (!state.chunks[chunkIndex]) {
-            state.chunks[chunkIndex] = blob;
-            state.received += 1;
-        }
-        if (state.received === state.total) {
-            if (assemble) {
-                const totalLen = state.chunks.reduce(
-                    (sum, chunk) => sum + (chunk ? chunk.byteLength : 0),
-                    0
-                );
-                const combined = new Uint8Array(totalLen);
-                let offset = 0;
-                for (const chunk of state.chunks) {
-                    combined.set(chunk as Uint8Array, offset);
-                    offset += (chunk as Uint8Array).byteLength;
-                }
-                updates.push(combined);
-            }
-            pending.delete(key);
-        }
     }
-    for (const [key, state] of pending) {
+    try {
+        assembler.assertComplete();
+    } catch (error) {
         throw new CloudProtocolError(
             documentId,
-            `sync page carries ${state.received} of ${state.total} chunks of transaction ${key}`
+            error instanceof Error
+                ? error.message
+                : 'sync page carries an incomplete chunked transaction'
         );
     }
     if (
@@ -1109,9 +1066,10 @@ export async function catchUpCloudDocument(options: {
         afterLogId = cursor;
         liveUrl.searchParams.set('afterLogId', String(cursor));
     };
-    const resident =
+    const checkResident = (): boolean =>
         typeof options.bridge.hasResidentGlyphDocument !== 'function' ||
         options.bridge.hasResidentGlyphDocument(options.documentId) === true;
+    let resident = checkResident();
     // When the cursor is below the room’s checkpoint, the room answers with the
     // folded shard state (`X-Catch-Up: state`) instead of a 409 and a second
     // request to /state.
@@ -1141,6 +1099,7 @@ export async function catchUpCloudDocument(options: {
         if (afterLogId <= 0) {
             // From 0 the room answers with the whole state, which applies
             // to whichever instance holds the document.
+            resident = checkResident();
             return false;
         }
         const current = glyphDocumentInstance(
@@ -1148,15 +1107,20 @@ export async function catchUpCloudDocument(options: {
             options.documentId
         );
         if (current === cursorInstance) {
+            resident = checkResident();
             return false;
         }
-        cursorInstance = current;
+        resident = checkResident();
+        cursorInstance = resident ? current : null;
         setAfterLogId(
-            current ? glyphLogCursorFor(options.bridge, options.documentId) : 0
+            resident && current
+                ? glyphLogCursorFor(options.bridge, options.documentId)
+                : 0
         );
         return true;
     };
     const noteCursorInstance = (): void => {
+        resident = checkResident();
         cursorInstance = glyphDocumentInstance(
             options.bridge,
             options.documentId

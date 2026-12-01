@@ -80,8 +80,7 @@ import {
     normalizeCloudShardLiveHttpUrl,
     normalizeCloudShardStatusHttpUrl,
     normalizeCloudShardWebSocketUrl,
-    checkpointLogIdFromHeaders,
-    fetchCloudShardStateResponse
+    fetchCloudShardStateBytes
 } from './cloud-adapter-bootstrap';
 
 export {
@@ -2127,7 +2126,7 @@ export class CloudAdapter implements FileSystemAdapter {
             this._destroyed || generation !== this._connectGeneration;
         const httpUrl = this._shardHttpUrl(roomUrl);
         this._noteTransferActivity('receiving');
-        const response = await fetchCloudShardStateResponse({
+        const fetched = await fetchCloudShardStateBytes({
             url: httpUrl,
             token,
             documentId: this._documentId,
@@ -2138,30 +2137,26 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
 
-        if (response.status === 404) {
+        if (!fetched.found) {
             throw new Error('no checkpoint available (room may be new)');
         }
 
-        const parsedCheckpointLogId = checkpointLogIdFromHeaders(
-            response.headers
-        );
-        const stateBytes = new Uint8Array(await response.arrayBuffer());
-        if (isStale()) {
-            return;
-        }
+        const parsedCheckpointLogId = fetched.logId;
+        const stateBytes = fetched.bytes;
+        const responseHeaders = fetched.headers;
 
         if (stateBytes.length === 0) {
             throw new Error('empty checkpoint response');
         }
 
-        const expectedBytes = response.headers.get('X-Snapshot-Bytes');
+        const expectedBytes = responseHeaders.get('X-Snapshot-Bytes');
         if (
             expectedBytes !== null &&
             Number.parseInt(expectedBytes, 10) !== stateBytes.length
         ) {
             throw new Error('checkpoint size mismatch');
         }
-        const expectedSha = response.headers.get('X-Snapshot-Sha256');
+        const expectedSha = responseHeaders.get('X-Snapshot-Sha256');
         if (expectedSha) {
             const actualSha = await sha256Hex(stateBytes);
             if (isStale()) {
@@ -4016,7 +4011,6 @@ export class CloudAdapter implements FileSystemAdapter {
                     pendingTransactionIds
                 );
                 this._outboundAckSentAtBySeq.set(seq, Date.now());
-                this._armOutboundAckTimeout();
             }
 
             try {
@@ -4031,6 +4025,12 @@ export class CloudAdapter implements FileSystemAdapter {
                 });
                 this._ws.send(payload);
                 this._inFlightPackets.push(packet);
+                if (
+                    pendingTransactionIds.length &&
+                    this._outboundAckTimer === null
+                ) {
+                    this._armOutboundAckTimeout();
+                }
             } catch (error) {
                 console.warn(
                     'CloudAdapter: failed to send outbound update; will retry after reconnect:',

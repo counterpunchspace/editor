@@ -69,13 +69,15 @@ import {
     fontRoomDocumentIds,
     readRoomCounters,
     readWindowCollabWorkAndMeta,
+    settleLiveAndReadWindowCollabWorkAndMeta,
     describeStaleTiles,
     diffRoomCounters,
     expectMinimalRoomTraffic,
     liveGlyphNames,
     unsettledCollabWork,
     type CloudRoomTraffic,
-    type RoomCounters
+    type RoomCounters,
+    type WindowCollabWorkAndMeta
 } from './helpers/cloud-collab-three-window';
 import { acceptCloudInviteAndGetEditorHref } from './helpers/cloud-collab-e2e';
 import {
@@ -1760,11 +1762,21 @@ test.describe('cloud collaboration fuzz', () => {
                 if (mismatchedBinaryPeers.length > 0) {
                     await Promise.all(
                         mismatchedBinaryPeers.map(async (entry) => {
-                            const peerFresh = await withinTime(
-                                readCompiledOutlines(entry.window.page),
+                            const peerRaw = await withinTime(
+                                collectBinaryFacts(entry.window.page, {
+                                    readOutlines: {
+                                        text: FUZZ_TEXT,
+                                        location: FUZZ_COMPARE_LOCATION
+                                    }
+                                }),
                                 180000,
-                                `${entry.window.name}: compiling its font fresh (seed hash fallback)`
+                                `${entry.window.name}: compiling its font fresh & collecting binary facts (seed hash fallback)`
                             );
+                            const peerFresh = peerRaw.compiledOutlines ?? {
+                                editing: null,
+                                fresh: null,
+                                error: peerRaw.error ?? 'not compiled'
+                            };
                             expect(
                                 peerFresh.error,
                                 `${label}: fresh compile error in ${entry.window.name}`
@@ -1773,7 +1785,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 JSON.stringify(peerFresh.editing),
                                 `${label}: compiled outlines in ${entry.window.name} against its own fresh compile`
                             ).toBe(JSON.stringify(peerFresh.fresh));
-                            await checkBinaryForWindow(entry.window);
+                            await checkBinaryForWindow(entry.window, peerRaw);
                         })
                     );
                 }
@@ -2940,126 +2952,19 @@ test.describe('cloud collaboration fuzz', () => {
                             // None of it is the step’s traffic, so wait until every
                             // room the window wants has a synced socket, and read
                             // post-settle live glyphs/meta in the same evaluate.
-                            let postSettle: {
-                                liveGlyphs: string[];
-                                unsettledWork: string[];
-                                glyphNameEntries: Array<
-                                    [string, string]
-                                > | null;
-                                layoutIds: string[] | null;
-                            } | null = null;
+                            let postSettle: WindowCollabWorkAndMeta | null =
+                                null;
                             await expect
                                 .poll(
                                     async () => {
                                         const res =
-                                            await fuzzWindow.page.evaluate(
-                                                async (wantMainMeta) => {
-                                                    const w = window as any;
-                                                    const plugin =
-                                                        w.cloudPlugin;
-                                                    const session =
-                                                        plugin?._liveSession;
-                                                    const unsettledLive: string[] =
-                                                        (await session?.settleLiveDocuments?.()) ??
-                                                        [];
-                                                    if (
-                                                        unsettledLive.length > 0
-                                                    ) {
-                                                        return {
-                                                            unsettledLive,
-                                                            meta: null
-                                                        };
-                                                    }
-                                                    const bridge =
-                                                        w.changeBridge;
-                                                    const preview =
-                                                        w.remoteCascadePreview;
-                                                    const liveIds: string[] =
-                                                        session?.liveDocumentIds?.() ??
-                                                        [];
-                                                    const liveGlyphs = liveIds
-                                                        .filter((id) =>
-                                                            id.startsWith(
-                                                                'glyph:'
-                                                            )
-                                                        )
-                                                        .map(
-                                                            (id) =>
-                                                                bridge?._glyphNameById?.get(
-                                                                    id.slice(
-                                                                        'glyph:'
-                                                                            .length
-                                                                    )
-                                                                ) ?? id
-                                                        );
-                                                    const unsettledWork = [
-                                                        ...[
-                                                            ...(plugin?._glyphCatchUpInFlight ??
-                                                                [])
-                                                        ].map(
-                                                            (id: string) =>
-                                                                `catch-up ${id}`
-                                                        ),
-                                                        ...[
-                                                            ...(plugin?._glyphCatchUpAgain ??
-                                                                [])
-                                                        ].map(
-                                                            (id: string) =>
-                                                                `catch-up again ${id}`
-                                                        ),
-                                                        ...[
-                                                            ...(plugin?._glyphCatchUpRetryIds ??
-                                                                [])
-                                                        ].map(
-                                                            (id: string) =>
-                                                                `catch-up retry ${id}`
-                                                        ),
-                                                        ...(
-                                                            preview?.pendingTargets ??
-                                                            []
-                                                        ).map(
-                                                            (target: {
-                                                                glyphName: string;
-                                                                layerId: string;
-                                                            }) =>
-                                                                `preview ${target.glyphName}/${target.layerId}`
-                                                        ),
-                                                        ...(
-                                                            preview?.pendingChecks ??
-                                                            []
-                                                        ).map(
-                                                            (
-                                                                glyphName: string
-                                                            ) =>
-                                                                `check ${glyphName}`
-                                                        )
-                                                    ];
-                                                    return {
-                                                        unsettledLive,
-                                                        meta: {
-                                                            liveGlyphs,
-                                                            unsettledWork,
-                                                            glyphNameEntries:
-                                                                wantMainMeta
-                                                                    ? ([
-                                                                          ...(bridge?._glyphNameById ??
-                                                                              new Map())
-                                                                      ] as Array<
-                                                                          [
-                                                                              string,
-                                                                              string
-                                                                          ]
-                                                                      >)
-                                                                    : null,
-                                                            layoutIds:
-                                                                wantMainMeta
-                                                                    ? ((w.patchSyncEngine?.layoutDocumentIds?.() ??
-                                                                          []) as string[])
-                                                                    : null
-                                                        }
-                                                    };
-                                                },
-                                                isMain
+                                            await settleLiveAndReadWindowCollabWorkAndMeta(
+                                                fuzzWindow.page,
+                                                {
+                                                    includeLive: true,
+                                                    wantMainMeta: isMain,
+                                                    settleLiveFirst: true
+                                                }
                                             );
                                         if (res.meta) {
                                             postSettle = res.meta;

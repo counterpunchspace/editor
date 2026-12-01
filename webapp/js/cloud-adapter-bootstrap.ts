@@ -249,6 +249,91 @@ export async function fetchCloudShardStateResponse(options: {
     }
 }
 
+export type CloudShardStateBytesResult =
+    | { found: false; status: 404 }
+    | {
+          found: true;
+          status: number;
+          headers: Headers;
+          bytes: Uint8Array;
+          logId: number | null;
+      };
+
+/**
+ * Fetch a shard `/state` response and read its body inside the same retry loop,
+ * so a mid-body disconnect or timeout is retried just like a connect/header
+ * failure. Returns `{ found: false, status: 404 }` on 404.
+ */
+export async function fetchCloudShardStateBytes(options: {
+    url: string;
+    token: string;
+    documentId: string;
+    errorPrefix: string;
+    signal?: AbortSignal;
+    cache?: RequestCache;
+    accept?: string;
+}): Promise<CloudShardStateBytesResult> {
+    const headers: Record<string, string> = {
+        Authorization: `Bearer ${options.token}`
+    };
+    if (options.accept) {
+        headers.Accept = options.accept;
+    }
+    for (let attempt = 0; ; attempt += 1) {
+        try {
+            const response = await fetch(options.url, {
+                ...(options.cache ? { cache: options.cache } : {}),
+                headers,
+                signal: abortSignalWithTimeout(
+                    options.signal,
+                    HYDRATE_PACK_FETCH_TIMEOUT_MS
+                )
+            });
+            if (response.status === 404) {
+                return { found: false, status: 404 };
+            }
+            if (response.ok) {
+                const bytes = new Uint8Array(await response.arrayBuffer());
+                return {
+                    found: true,
+                    status: response.status,
+                    headers: response.headers,
+                    bytes,
+                    logId: checkpointLogIdFromHeaders(response.headers)
+                };
+            }
+            const body = await readRoomErrorBody(response);
+            const refusal = cloudRefusalFromBody(
+                options.documentId,
+                body,
+                undefined
+            );
+            if (refusal) {
+                throw refusal;
+            }
+            throw new CloudRoomHttpError(
+                `${options.errorPrefix}: ${response.status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}`,
+                {
+                    status: response.status,
+                    code: body?.code,
+                    retryable: body?.retryable
+                }
+            );
+        } catch (error) {
+            if (
+                !shouldRetryHydrateTransport(
+                    error,
+                    options.signal?.aborted === true,
+                    attempt
+                )
+            ) {
+                throw error;
+            }
+            await waitForRetry(100 * 2 ** attempt, options.signal);
+        }
+    }
+}
+
 /**
  * Like `fetchCloudDocumentState`, with the log id the state holds every row
  * through (`X-Checkpoint-Log-Id`), or null when the room named none.
@@ -267,7 +352,7 @@ export async function fetchCloudDocumentStateWithLogId(options: {
         options.assetId,
         options.documentId
     );
-    const response = await fetchCloudShardStateResponse({
+    const result = await fetchCloudShardStateBytes({
         url,
         token: options.token,
         documentId: options.documentId,
@@ -276,11 +361,10 @@ export async function fetchCloudDocumentStateWithLogId(options: {
         cache: 'no-store',
         accept: 'application/octet-stream'
     });
-    if (response.status === 404) {
+    if (!result.found) {
         return null;
     }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    return bytes.length > 2
-        ? { bytes, logId: checkpointLogIdFromHeaders(response.headers) }
+    return result.bytes.length > 2
+        ? { bytes: result.bytes, logId: result.logId }
         : null;
 }

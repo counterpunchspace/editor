@@ -1347,17 +1347,28 @@ export class CloudLiveSession {
         replaceId?: string | null
     ): Promise<boolean> {
         return this._inWalOrder(documentId, undefined, async () => {
-            const ok = await this._writeOutgoingRow(
-                update,
-                collaborationMessage,
-                documentId,
-                undefined,
-                { staged: true }
-            );
-            if (ok && replaceId) {
-                await this._dropStagedRow(documentId, replaceId);
+            try {
+                const ok = await this._writeOutgoingRow(
+                    update,
+                    collaborationMessage,
+                    documentId,
+                    undefined,
+                    { staged: true }
+                );
+                if (ok && replaceId) {
+                    await this._dropStagedRow(documentId, replaceId);
+                }
+                return ok;
+            } catch (error) {
+                if (error instanceof CloudWalPersistError && replaceId) {
+                    // The new merged row is already held in WAL memory; drop
+                    // the superseded row so both do not stay queued/recovered.
+                    await this._dropStagedRow(documentId, replaceId).catch(
+                        () => undefined
+                    );
+                }
+                throw error;
             }
-            return ok;
         });
     }
 

@@ -1094,10 +1094,42 @@ export async function readWindowCollabWorkAndMeta(
     page: Page,
     options: { includeLive?: boolean; wantMainMeta?: boolean } = {}
 ): Promise<WindowCollabWorkAndMeta> {
+    const result = await settleLiveAndReadWindowCollabWorkAndMeta(page, {
+        ...options,
+        settleLiveFirst: false
+    });
+    return result.meta!;
+}
+
+/**
+ * Optionally settle live document sockets first (short-circuiting if any remain
+ * unsettled), then inspect pending catch-ups, collaborator cascades, live glyph
+ * names, and (on main) glyph-id/layout-id metadata in one CSP-safe
+ * `page.evaluate` round-trip.
+ */
+export async function settleLiveAndReadWindowCollabWorkAndMeta(
+    page: Page,
+    options: {
+        includeLive?: boolean;
+        wantMainMeta?: boolean;
+        settleLiveFirst?: boolean;
+    } = {}
+): Promise<{
+    unsettledLive: string[];
+    meta: WindowCollabWorkAndMeta | null;
+}> {
     return page.evaluate(
-        ({ includeLive, wantMainMeta }) => {
+        async ({ includeLive, wantMainMeta, settleLiveFirst }) => {
             const w = window as any;
             const plugin = w.cloudPlugin;
+            const session = plugin?._liveSession;
+            if (settleLiveFirst) {
+                const unsettledLive: string[] =
+                    (await session?.settleLiveDocuments?.()) ?? [];
+                if (unsettledLive.length > 0) {
+                    return { unsettledLive, meta: null };
+                }
+            }
             const preview = w.remoteCascadePreview;
             const unsettledWork = [
                 ...[...(plugin?._glyphCatchUpInFlight ?? [])].map(
@@ -1119,7 +1151,6 @@ export async function readWindowCollabWorkAndMeta(
             ];
             let liveGlyphs: string[] = [];
             if (includeLive) {
-                const session = plugin?._liveSession;
                 const bridge = w.changeBridge;
                 const liveIds: string[] = session?.liveDocumentIds?.() ?? [];
                 liveGlyphs = liveIds
@@ -1132,22 +1163,26 @@ export async function readWindowCollabWorkAndMeta(
                     );
             }
             return {
-                unsettledWork,
-                liveGlyphs,
-                glyphNameEntries: wantMainMeta
-                    ? ([
-                          ...(w.changeBridge?._glyphNameById ?? new Map())
-                      ] as Array<[string, string]>)
-                    : null,
-                layoutIds: wantMainMeta
-                    ? ((w.patchSyncEngine?.layoutDocumentIds?.() ??
-                          []) as string[])
-                    : null
+                unsettledLive: [],
+                meta: {
+                    unsettledWork,
+                    liveGlyphs,
+                    glyphNameEntries: wantMainMeta
+                        ? ([
+                              ...(w.changeBridge?._glyphNameById ?? new Map())
+                          ] as Array<[string, string]>)
+                        : null,
+                    layoutIds: wantMainMeta
+                        ? ((w.patchSyncEngine?.layoutDocumentIds?.() ??
+                              []) as string[])
+                        : null
+                }
             };
         },
         {
             includeLive: options.includeLive === true,
-            wantMainMeta: options.wantMainMeta === true
+            wantMainMeta: options.wantMainMeta === true,
+            settleLiveFirst: options.settleLiveFirst !== false
         }
     );
 }

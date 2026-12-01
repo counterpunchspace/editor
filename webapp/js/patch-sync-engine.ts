@@ -4448,6 +4448,31 @@ export class PatchSyncEngine {
         }
     }
 
+    private _rollbackCreatedLayoutDoc(documentId: string): void {
+        this._docUpdateUnsubById.get(documentId)?.();
+        this._docUpdateUnsubById.delete(documentId);
+        const doc = this._layoutDocs.get(documentId);
+        this._layoutDocs.delete(documentId);
+        doc?.destroy();
+        this._stateLoadedDocumentIds.delete(documentId);
+        this._documentsLoadedPendingNotice.delete(documentId);
+    }
+
+    private static _transactionDidChange(transaction: Y.Transaction): boolean {
+        if (
+            transaction.changed.size > 0 ||
+            transaction.deleteSet.clients.size > 0
+        ) {
+            return true;
+        }
+        for (const [client, clock] of transaction.afterState) {
+            if (clock > (transaction.beforeState.get(client) ?? 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private _removeEmptiedGlyphFromFontJson(
         glyphId: string,
         glyphNameBefore: string | null
@@ -4534,8 +4559,10 @@ export class PatchSyncEngine {
             if (!this._fontJson) this._fontJson = {};
             let doc = this._docForId(documentId);
             let createdGlyphId: string | null = null;
+            let createdLayoutDocId: string | null = null;
             if (!doc && isLayoutDocumentId(documentId)) {
                 doc = this._ensureLayoutDoc(documentId);
+                createdLayoutDocId = documentId;
             }
             if (!doc && isGlyphDoc) {
                 this._assertCompleteGlyphState(state, documentId);
@@ -4558,12 +4585,7 @@ export class PatchSyncEngine {
                 transaction: Y.Transaction
             ) => {
                 didChange ||=
-                    transaction.changed.size > 0 ||
-                    transaction.deleteSet.clients.size > 0 ||
-                    [...transaction.afterState].some(
-                        ([client, clock]) =>
-                            clock > (transaction.beforeState.get(client) ?? 0)
-                    );
+                    PatchSyncEngine._transactionDidChange(transaction);
             };
             doc.on('afterTransaction', observeCheckpointTransaction);
             try {
@@ -4577,6 +4599,9 @@ export class PatchSyncEngine {
             } catch (error) {
                 if (createdGlyphId) {
                     this._rollbackCreatedGlyphDoc(createdGlyphId, null);
+                }
+                if (createdLayoutDocId) {
+                    this._rollbackCreatedLayoutDoc(createdLayoutDocId);
                 }
                 throw error;
             } finally {
@@ -12015,8 +12040,10 @@ export class PatchSyncEngine {
                 glyphName: string;
                 previousOwnerId: string | undefined;
             } | null = null;
+            let createdLayoutDocId: string | null = null;
             if (!targetDoc && isLayoutDocumentId(resolvedDocumentId)) {
                 targetDoc = this._ensureLayoutDoc(resolvedDocumentId);
+                createdLayoutDocId = resolvedDocumentId;
             }
             if (!targetDoc && resolvedDocumentId.startsWith('glyph:')) {
                 const glyphId = resolvedDocumentId.slice('glyph:'.length);
@@ -12067,12 +12094,7 @@ export class PatchSyncEngine {
             let didChange = false;
             const observeRemoteTransaction = (transaction: Y.Transaction) => {
                 didChange ||=
-                    transaction.changed.size > 0 ||
-                    transaction.deleteSet.clients.size > 0 ||
-                    [...transaction.afterState].some(
-                        ([client, clock]) =>
-                            clock > (transaction.beforeState.get(client) ?? 0)
-                    );
+                    PatchSyncEngine._transactionDidChange(transaction);
             };
             targetDoc.on('afterTransaction', observeRemoteTransaction);
             try {
@@ -12091,6 +12113,9 @@ export class PatchSyncEngine {
                         createdGlyphRollback.previousOwnerId
                     );
                 }
+                if (createdLayoutDocId) {
+                    this._rollbackCreatedLayoutDoc(createdLayoutDocId);
+                }
                 throw error;
             } finally {
                 targetDoc.off('afterTransaction', observeRemoteTransaction);
@@ -12098,15 +12123,18 @@ export class PatchSyncEngine {
             if (!didChange) {
                 // This document already had every byte (the integrity gate
                 // refuses an update that would wait for an earlier one).
-                // If we created a fresh placeholder glyph doc for this update,
-                // roll it back so we never leave a ghost empty doc or clobber
-                // `_glyphIdByName`.
+                // If we created a fresh placeholder glyph or layout doc for
+                // this update, roll it back so we never leave a ghost empty
+                // doc or clobber `_glyphIdByName`.
                 if (createdGlyphRollback) {
                     this._rollbackCreatedGlyphDoc(
                         createdGlyphRollback.glyphId,
                         createdGlyphRollback.glyphName,
                         createdGlyphRollback.previousOwnerId
                     );
+                }
+                if (createdLayoutDocId) {
+                    this._rollbackCreatedLayoutDoc(createdLayoutDocId);
                 }
                 if (isCollabTraceOn()) {
                     this._traceRemoteUpdate(
@@ -18352,121 +18380,151 @@ export class PatchSyncEngine {
 
         const glyphRecord = glyphSnapshot as Record<string, unknown>;
         const glyphId = ensureImmutableGlyphId(glyphRecord);
+        const existedBefore = this._glyphDocs.has(glyphId);
+        const previousOwnerId = this._glyphIdByName.get(glyphName);
         this._ensureGlyphDoc(glyphId, glyphName);
-        const glyphMap = this._glyphMapForName(glyphName);
-        if (!(glyphMap instanceof Y.Map)) {
-            throw new Error(
-                `[PatchSyncEngine] Refusing the snapshot of glyph ${glyphName}: its document has no glyph map`
-            );
-        }
-        // A glyph this snapshot creates gets its drawings map now, in the
-        // same transaction as its name, so its first packet is whole.
-        if (glyphMap.size === 0) {
-            createGlyphDrawingsMap(glyphMap);
-        }
+        const createdGlyphDoc = !existedBefore && this._glyphDocs.has(glyphId);
+        try {
+            const glyphMap = this._glyphMapForName(glyphName);
+            if (!(glyphMap instanceof Y.Map)) {
+                throw new Error(
+                    `[PatchSyncEngine] Refusing the snapshot of glyph ${glyphName}: its document has no glyph map`
+                );
+            }
 
-        const fontGlyphs = (this._fontJson as Unsafe)?.glyphs;
-        const existingGlyphSnapshot =
-            fromYType(glyphMap) ??
-            (Array.isArray(fontGlyphs)
-                ? this._findFontJsonGlyphByName(fontGlyphs, glyphName)
-                : undefined);
-        const glyphJson = this._normalizeGlyphSnapshot(
-            glyphSnapshot,
-            existingGlyphSnapshot
-        ) as Record<string, unknown>;
-        // Every glyph writer stores a category (Rust always serializes it,
-        // and glyphs created in the editor get one). A snapshot is merged
-        // over the stored glyph above, so a glyph that still has none lost
-        // it; it is refused, never filled in.
-        if (typeof glyphJson.category !== 'string' || !glyphJson.category) {
-            throw new Error(
-                `[PatchSyncEngine] Refusing the snapshot of glyph ${glyphName}: it has no category`
-            );
-        }
-        for (const [gk, gv] of Object.entries(glyphJson)) {
-            if (gk === 'layers' && Array.isArray(gv)) {
-                // Created with the glyph; any other state is refused.
-                const drawingsMap = ensureGlyphDrawingsMap(glyphMap);
+            const existingFromYDoc =
+                glyphMap.size > 0 ? fromYType(glyphMap) : undefined;
+            const fontGlyphs = (this._fontJson as Unsafe)?.glyphs;
+            const existingGlyphSnapshot =
+                existingFromYDoc ??
+                (Array.isArray(fontGlyphs)
+                    ? this._findFontJsonGlyphByName(fontGlyphs, glyphName)
+                    : undefined);
+            const glyphJson = this._normalizeGlyphSnapshot(
+                glyphSnapshot,
+                existingGlyphSnapshot,
+                { cloneExisting: !existingFromYDoc }
+            ) as Record<string, unknown>;
+            // Every glyph writer stores a category (Rust always serializes it,
+            // and glyphs created in the editor get one). A snapshot is merged
+            // over the stored glyph above, so a glyph that still has none lost
+            // it; it is refused, never filled in.
+            if (typeof glyphJson.category !== 'string' || !glyphJson.category) {
+                throw new Error(
+                    `[PatchSyncEngine] Refusing the snapshot of glyph ${glyphName}: it has no category`
+                );
+            }
+            // A glyph this snapshot creates gets its drawings map now, in the
+            // same transaction as its name, so its first packet is whole.
+            if (glyphMap.size === 0) {
+                createGlyphDrawingsMap(glyphMap);
+            }
+            const layersAlreadyNormalized =
+                Object.prototype.hasOwnProperty.call(glyphRecord, 'layers');
+            for (const [gk, gv] of Object.entries(glyphJson)) {
+                if (gk === 'layers' && Array.isArray(gv)) {
+                    // Created with the glyph; any other state is refused.
+                    const drawingsMap = ensureGlyphDrawingsMap(glyphMap);
 
-                const nextDrawingIds = new Set<string>();
-                // Every drawing is normalized and checked before any map is
-                // written, so a bad one leaves the glyph as it was.
-                const normalizedDrawings = (
-                    gv as Record<string, unknown>[]
-                ).map((drawingJson) => {
-                    const drawingId =
-                        typeof drawingJson.id === 'string'
-                            ? drawingJson.id
-                            : '';
-                    if (!drawingId) {
-                        throw new DrawingInvariantError(
-                            '',
-                            'has no id',
-                            `glyph snapshot ${glyphName}`
-                        );
-                    }
-                    const existing = drawingsMap.get(drawingId);
-                    return {
-                        drawingId,
-                        existing:
-                            existing instanceof Y.Map ? existing : undefined,
-                        json: this._normalizeDrawingSnapshot(
+                    const nextDrawingIds = new Set<string>();
+                    // Every drawing is normalized and checked before any map is
+                    // written, so a bad one leaves the glyph as it was.
+                    const normalizedDrawings = (
+                        gv as Record<string, unknown>[]
+                    ).map((drawingJson) => {
+                        const drawingId =
+                            typeof drawingJson.id === 'string'
+                                ? drawingJson.id
+                                : '';
+                        if (!drawingId) {
+                            throw new DrawingInvariantError(
+                                '',
+                                'has no id',
+                                `glyph snapshot ${glyphName}`
+                            );
+                        }
+                        const existing = drawingsMap.get(drawingId);
+                        const existingYMap =
+                            existing instanceof Y.Map ? existing : undefined;
+                        return {
                             drawingId,
-                            drawingJson,
-                            existing instanceof Y.Map
-                                ? fromYType(existing)
-                                : undefined
-                        ) as Record<string, unknown>
-                    };
-                });
-                for (const {
-                    drawingId,
-                    existing,
-                    json
-                } of normalizedDrawings) {
-                    nextDrawingIds.add(drawingId);
-                    if (existing) {
-                        // Patch the existing drawing in place so the
-                        // snapshot produces minimal Yjs deltas.
-                        this._replaceDrawingMapContents(existing, json);
-                        continue;
+                            existing: existingYMap,
+                            json: (layersAlreadyNormalized
+                                ? drawingJson
+                                : this._normalizeDrawingSnapshot(
+                                      drawingId,
+                                      drawingJson,
+                                      existingYMap
+                                          ? fromYType(existingYMap)
+                                          : undefined,
+                                      true,
+                                      true,
+                                      false,
+                                      true
+                                  )) as Record<string, unknown>
+                        };
+                    });
+                    for (const {
+                        drawingId,
+                        existing,
+                        json
+                    } of normalizedDrawings) {
+                        nextDrawingIds.add(drawingId);
+                        if (existing) {
+                            // Patch the existing drawing in place so the
+                            // snapshot produces minimal Yjs deltas.
+                            this._replaceDrawingMapContents(existing, json);
+                            continue;
+                        }
+                        // A new drawing is built whole while detached, then
+                        // inserted, so it never exists half-written.
+                        drawingsMap.set(drawingId, drawingToYMap(json));
                     }
-                    // A new drawing is built whole while detached, then
-                    // inserted, so it never exists half-written.
-                    drawingsMap.set(drawingId, drawingToYMap(json));
+
+                    // Remove drawings that are no longer in the snapshot
+                    drawingsMap.forEach((_value: unknown, key: string) => {
+                        if (!nextDrawingIds.has(key)) {
+                            drawingsMap.delete(key);
+                        }
+                    });
+                    setYPath(
+                        glyphMap,
+                        ['layerOrder'],
+                        Array.from(nextDrawingIds)
+                    );
+                    continue;
+                }
+                if (gk === 'codepoints' && Array.isArray(gv)) {
+                    // Keep codepoints stored as a CRDT membership Y.Map rather
+                    // than replacing it with a Y.Array via _replaceYMapEntry.
+                    setYPath(glyphMap, ['codepoints'], gv);
+                    continue;
                 }
 
-                // Remove drawings that are no longer in the snapshot
-                drawingsMap.forEach((_value: unknown, key: string) => {
-                    if (!nextDrawingIds.has(key)) {
-                        drawingsMap.delete(key);
-                    }
-                });
-                setYPath(glyphMap, ['layerOrder'], Array.from(nextDrawingIds));
-                continue;
-            }
-            if (gk === 'codepoints' && Array.isArray(gv)) {
-                // Keep codepoints stored as a CRDT membership Y.Map rather
-                // than replacing it with a Y.Array via _replaceYMapEntry.
-                setYPath(glyphMap, ['codepoints'], gv);
-                continue;
+                this._replaceYMapEntry(glyphMap, gk, gv);
             }
 
-            this._replaceYMapEntry(glyphMap, gk, gv);
+            // Remove glyph-level keys no longer in the snapshot. The drawings
+            // map and its order are created once, with the glyph, and never
+            // deleted: a snapshot without `layers` leaves the drawings alone.
+            const glyphKeys = new Set(Object.keys(glyphJson));
+            glyphKeys.add('layers');
+            glyphKeys.add('layerOrder');
+            glyphMap.forEach((_value: unknown, key: string) => {
+                if (!glyphKeys.has(key)) {
+                    glyphMap.delete(key);
+                }
+            });
+        } catch (error) {
+            if (createdGlyphDoc) {
+                this._rollbackCreatedGlyphDoc(
+                    glyphId,
+                    glyphName,
+                    previousOwnerId
+                );
+            }
+            throw error;
         }
-
-        // Remove glyph-level keys no longer in the snapshot. The drawings
-        // map and its order are created once, with the glyph, and never
-        // deleted: a snapshot without `layers` leaves the drawings alone.
-        const glyphKeys = new Set(Object.keys(glyphJson));
-        glyphKeys.add('layers');
-        glyphKeys.add('layerOrder');
-        glyphMap.forEach((_value: unknown, key: string) => {
-            if (!glyphKeys.has(key)) {
-                glyphMap.delete(key);
-            }
-        });
     }
 
     private _applyFontSnapshot(fontSnapshot: unknown): void {
@@ -18655,6 +18713,7 @@ export class PatchSyncEngine {
             strictDrawings?: boolean;
             ignoreExisting?: boolean;
             cloneIncoming?: boolean;
+            cloneExisting?: boolean;
         }
     ): unknown {
         if (
@@ -18671,10 +18730,12 @@ export class PatchSyncEngine {
             existingGlyphSnapshot &&
             typeof existingGlyphSnapshot === 'object' &&
             !Array.isArray(existingGlyphSnapshot)
-                ? (cloneHistoryValue(existingGlyphSnapshot) as Record<
-                      string,
-                      unknown
-                  >)
+                ? options?.cloneExisting === false
+                    ? (existingGlyphSnapshot as Record<string, unknown>)
+                    : (cloneHistoryValue(existingGlyphSnapshot) as Record<
+                          string,
+                          unknown
+                      >)
                 : {};
         const incomingGlyphRecord = (
             options?.cloneIncoming === false
@@ -18726,8 +18787,9 @@ export class PatchSyncEngine {
                             ? undefined
                             : existingDrawingsById.get(drawingId),
                         !ignoreExisting,
-                        undefined,
-                        options?.strictDrawings === true
+                        true,
+                        options?.strictDrawings === true,
+                        true
                     );
                 })
                 .filter(

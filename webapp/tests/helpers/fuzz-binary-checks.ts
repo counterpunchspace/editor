@@ -1051,6 +1051,64 @@ export async function collectBinaryFacts(
                     }
                 };
             }
+            const FRESH_COMPILE_LRU_MAX = 12;
+            const getFreshCacheStore = (): {
+                last: any;
+                bySeedHash: Map<string, any>;
+            } => {
+                const existing = w[cacheKey];
+                if (
+                    existing &&
+                    typeof existing === 'object' &&
+                    existing.bySeedHash instanceof Map
+                ) {
+                    return existing;
+                }
+                const store = {
+                    last:
+                        existing && existing.bytes instanceof Uint8Array
+                            ? existing
+                            : null,
+                    bySeedHash: new Map<string, any>()
+                };
+                if (store.last?.seedHash) {
+                    store.bySeedHash.set(store.last.seedHash, store.last);
+                }
+                w[cacheKey] = store;
+                return store;
+            };
+            const lookupFreshBySeedHash = (hash: string | null) => {
+                if (!hash) {
+                    return null;
+                }
+                const store = getFreshCacheStore();
+                const hit = store.bySeedHash.get(hash);
+                if (!hit) {
+                    return null;
+                }
+                store.bySeedHash.delete(hash);
+                store.bySeedHash.set(hash, hit);
+                return hit;
+            };
+            const storeFreshEntry = (entry: any) => {
+                const store = getFreshCacheStore();
+                store.last = entry;
+                if (typeof entry?.seedHash === 'string' && entry.seedHash) {
+                    store.bySeedHash.delete(entry.seedHash);
+                    store.bySeedHash.set(entry.seedHash, entry);
+                    while (store.bySeedHash.size > FRESH_COMPILE_LRU_MAX) {
+                        const oldestKey = store.bySeedHash.keys().next().value;
+                        if (oldestKey === undefined) {
+                            break;
+                        }
+                        store.bySeedHash.delete(oldestKey);
+                    }
+                }
+            };
+            const clearLastFreshEntry = () => {
+                const store = getFreshCacheStore();
+                store.last = null;
+            };
             const compileReadyPromise = awaitCompileReadyIfNeeded();
             const tilesPromise = compileReadyPromise.then(() =>
                 readOverviewTiles()
@@ -1167,7 +1225,7 @@ export async function collectBinaryFacts(
                     const freshBytes = new Uint8Array(compiled.result);
                     const freshHash = await hashBytes(freshBytes);
                     const freshOutlines = shapeBytes(freshBytes, readOutlines);
-                    w[cacheKey] = {
+                    storeFreshEntry({
                         seedHash,
                         bytes: freshBytes,
                         hash: freshHash,
@@ -1176,7 +1234,7 @@ export async function collectBinaryFacts(
                             readOutlines.location
                         ]),
                         freshOutlines
-                    };
+                    });
                     const editingOutlines = shapeBytes(
                         editingBytes,
                         readOutlines
@@ -1195,7 +1253,7 @@ export async function collectBinaryFacts(
                         ...(tiles ? { tiles } : {})
                     };
                 } catch (error) {
-                    w[cacheKey] = null;
+                    clearLastFreshEntry();
                     const errMsg =
                         error instanceof Error ? error.message : String(error);
                     const tiles = await tilesPromise;
@@ -1226,9 +1284,10 @@ export async function collectBinaryFacts(
             const outlinesKey = readOutlines
                 ? JSON.stringify([readOutlines.text, readOutlines.location])
                 : null;
-            const existingCache = w[cacheKey];
+            const cacheStore = getFreshCacheStore();
             const cachedFresh =
-                reuseFreshCompile && !readOutlines ? existingCache : null;
+                reuseFreshCompile && !readOutlines ? cacheStore.last : null;
+            let matchedSeedCacheEntry: any = null;
             if (cachedFresh?.bytes instanceof Uint8Array) {
                 bytes = cachedFresh.bytes;
                 if (typeof cachedFresh.hash === 'string') {
@@ -1240,6 +1299,7 @@ export async function collectBinaryFacts(
                 if (cachedFresh.binary) {
                     reusedBinaryFromSeedCache = cachedFresh.binary;
                 }
+                matchedSeedCacheEntry = cachedFresh;
             } else {
                 try {
                     const documents =
@@ -1247,25 +1307,25 @@ export async function collectBinaryFacts(
                     if (readOutlines) {
                         seedHash = await hashDocumentSet(documents);
                     }
-                    if (
-                        readOutlines &&
-                        seedHash &&
-                        existingCache?.seedHash === seedHash &&
-                        existingCache?.bytes instanceof Uint8Array
-                    ) {
-                        bytes = existingCache.bytes;
-                        if (typeof existingCache.hash === 'string') {
-                            binaryHash = existingCache.hash;
+                    const seedHit = readOutlines
+                        ? lookupFreshBySeedHash(seedHash)
+                        : null;
+                    if (readOutlines && seedHit?.bytes instanceof Uint8Array) {
+                        bytes = seedHit.bytes;
+                        if (typeof seedHit.hash === 'string') {
+                            binaryHash = seedHit.hash;
                         }
-                        if (existingCache.binary) {
-                            reusedBinaryFromSeedCache = existingCache.binary;
+                        if (seedHit.binary) {
+                            reusedBinaryFromSeedCache = seedHit.binary;
                         }
                         if (
-                            existingCache.freshOutlinesKey === outlinesKey &&
-                            Array.isArray(existingCache.freshOutlines)
+                            seedHit.freshOutlinesKey === outlinesKey &&
+                            Array.isArray(seedHit.freshOutlines)
                         ) {
-                            reusedFreshOutlines = existingCache.freshOutlines;
+                            reusedFreshOutlines = seedHit.freshOutlines;
                         }
+                        cacheStore.last = seedHit;
+                        matchedSeedCacheEntry = seedHit;
                     } else {
                         await w.fullFontCompilation.seedWorkerDocumentSet(
                             documents
@@ -1282,7 +1342,7 @@ export async function collectBinaryFacts(
                     }
                 } catch (error) {
                     if (readOutlines) {
-                        w[cacheKey] = null;
+                        clearLastFreshEntry();
                     }
                     compileError =
                         error instanceof Error ? error.message : String(error);
@@ -1591,9 +1651,10 @@ export async function collectBinaryFacts(
                         const freshOutlines =
                             reusedFreshOutlines ??
                             shapeBytes(bytes, readOutlines);
-                        if (w[cacheKey] && !reusedFreshOutlines) {
-                            w[cacheKey].freshOutlinesKey = outlinesKey;
-                            w[cacheKey].freshOutlines = freshOutlines;
+                        if (matchedSeedCacheEntry && !reusedFreshOutlines) {
+                            matchedSeedCacheEntry.freshOutlinesKey =
+                                outlinesKey;
+                            matchedSeedCacheEntry.freshOutlines = freshOutlines;
                         }
                         compiledOutlines = {
                             editing: editingOutlines,
@@ -2279,14 +2340,14 @@ export async function collectBinaryFacts(
                     tables
                 };
                 if (readOutlines && bytes && binaryHash) {
-                    w[cacheKey] = {
+                    storeFreshEntry({
                         seedHash,
                         bytes,
                         hash: binaryHash,
                         binary: extractedBinary,
                         freshOutlinesKey: outlinesKey,
                         freshOutlines: compiledOutlines?.fresh ?? null
-                    };
+                    });
                 }
                 const tiles = await tilesPromise;
                 return {

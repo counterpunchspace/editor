@@ -179,44 +179,59 @@ export function parseTailChunkHeader(frame: {
     };
 }
 
-export function assembleTailTransactionsFromFrames(
-    frames: Array<{ type: number; logId: number; payload: Uint8Array }>
-): Uint8Array[] {
+export type TailChunkAssembler = {
+    push(frame: { logId: number; payload: Uint8Array }): Uint8Array | null;
+    assertComplete(): void;
+};
+
+/**
+ * Shared chunked-transaction reassembler for room tail rows (frame type 2).
+ * Throws `CollabFrameError` on malformed headers, inconsistent `totalChunks`,
+ * or incomplete transactions at `assertComplete()`.
+ */
+export function createTailChunkAssembler(options?: {
+    assemble?: boolean;
+}): TailChunkAssembler {
+    const assemble = options?.assemble !== false;
     const pending = new Map<
         string,
         { chunks: Array<Uint8Array | null>; received: number; total: number }
     >();
-    const updates: Uint8Array[] = [];
-    for (const frame of frames) {
-        if (frame.type !== 2) {
-            continue;
-        }
-        const { chunkIndex, totalChunks, transactionId, blob } =
-            parseTailChunkHeader(frame);
-        if (totalChunks <= 1) {
-            updates.push(blob);
-            continue;
-        }
-        const key = transactionId || String(frame.logId);
-        let state = pending.get(key);
-        if (!state) {
-            state = {
-                chunks: new Array(totalChunks).fill(null),
-                received: 0,
-                total: totalChunks
-            };
-            pending.set(key, state);
-        }
-        if (state.total !== totalChunks) {
-            throw new CollabFrameError(
-                `row ${frame.logId} says ${totalChunks} chunks, earlier chunks of its transaction said ${state.total}`
-            );
-        }
-        if (!state.chunks[chunkIndex]) {
-            state.chunks[chunkIndex] = blob;
-            state.received++;
-        }
-        if (state.received === state.total) {
+    return {
+        push(frame: { logId: number; payload: Uint8Array }): Uint8Array | null {
+            const { chunkIndex, totalChunks, transactionId, blob } =
+                parseTailChunkHeader(frame);
+            if (totalChunks <= 1) {
+                return assemble ? blob : null;
+            }
+            const key = transactionId || String(frame.logId);
+            let state = pending.get(key);
+            if (!state) {
+                state = {
+                    chunks: new Array<Uint8Array | null>(totalChunks).fill(
+                        null
+                    ),
+                    received: 0,
+                    total: totalChunks
+                };
+                pending.set(key, state);
+            }
+            if (state.total !== totalChunks) {
+                throw new CollabFrameError(
+                    `row ${frame.logId} says ${totalChunks} chunks, earlier chunks of its transaction said ${state.total}`
+                );
+            }
+            if (!state.chunks[chunkIndex]) {
+                state.chunks[chunkIndex] = blob;
+                state.received += 1;
+            }
+            if (state.received !== state.total) {
+                return null;
+            }
+            pending.delete(key);
+            if (!assemble) {
+                return null;
+            }
             const totalLen = state.chunks.reduce(
                 (sum, chunk) => sum + (chunk ? chunk.byteLength : 0),
                 0
@@ -227,15 +242,33 @@ export function assembleTailTransactionsFromFrames(
                 combined.set(chunk as Uint8Array, offset);
                 offset += (chunk as Uint8Array).byteLength;
             }
-            updates.push(combined);
-            pending.delete(key);
+            return combined;
+        },
+        assertComplete(): void {
+            for (const [key, state] of pending) {
+                throw new CollabFrameError(
+                    `transaction ${key} ended with ${state.received} of ${state.total} chunks`
+                );
+            }
+        }
+    };
+}
+
+export function assembleTailTransactionsFromFrames(
+    frames: Array<{ type: number; logId: number; payload: Uint8Array }>
+): Uint8Array[] {
+    const assembler = createTailChunkAssembler({ assemble: true });
+    const updates: Uint8Array[] = [];
+    for (const frame of frames) {
+        if (frame.type !== 2) {
+            continue;
+        }
+        const update = assembler.push(frame);
+        if (update) {
+            updates.push(update);
         }
     }
-    for (const [key, state] of pending) {
-        throw new CollabFrameError(
-            `transaction ${key} ended with ${state.received} of ${state.total} chunks`
-        );
-    }
+    assembler.assertComplete();
     return updates;
 }
 
