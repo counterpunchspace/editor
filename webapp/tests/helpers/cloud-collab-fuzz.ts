@@ -1015,17 +1015,30 @@ export async function readFuzzConvergeState(
                         )
                         .sort(),
                     layers: Object.fromEntries(
-                        layers.map((layer) => [
-                            layer.id,
-                            [
-                                layer.is_background === true
-                                    ? 'background'
-                                    : (layer.master?.type ?? 'none'),
-                                layer.master?.master ?? null,
-                                layer.location ?? null,
-                                layer.background_layer_id ?? null
-                            ]
-                        ])
+                        layers.map((layer) => {
+                            const drawing = drawingById.get(layer.id);
+                            return [
+                                layer.id,
+                                [
+                                    layer.is_background === true
+                                        ? 'background'
+                                        : (layer.master?.type ?? 'none'),
+                                    layer.master?.master ?? null,
+                                    layer.location ?? null,
+                                    layer.background_layer_id ?? null,
+                                    drawing?.leftMetricsKey ??
+                                        layer.format_specific?.[
+                                            'com.schriftgestalt.Glyphs.metricLeft'
+                                        ] ??
+                                        null,
+                                    drawing?.rightMetricsKey ??
+                                        layer.format_specific?.[
+                                            'com.schriftgestalt.Glyphs.metricRight'
+                                        ] ??
+                                        null
+                                ]
+                            ];
+                        })
                     )
                 };
             }
@@ -1072,7 +1085,13 @@ export async function readFuzzConvergeState(
                     axis.tag ?? null,
                     axis.min ?? null,
                     axis.default ?? null,
-                    axis.max ?? null
+                    axis.max ?? null,
+                    Boolean(axis.hidden),
+                    plainDefined(
+                        Array.isArray(axis.map) && axis.map.length > 0
+                            ? axis.map
+                            : null
+                    )
                 ]),
                 stations: (font?.stations ?? []).map((station: any) => {
                     const raw = station.data ?? station;
@@ -1596,7 +1615,12 @@ export type FuzzEdit =
     | ExtendedFuzzEdit
     | { kind: 'feature'; master: FuzzStationId; value: number }
     | { kind: 'unicode'; master: FuzzStationId; glyph: string; add: boolean }
-    | { kind: 'undo' | 'redo'; glyph: string; master: FuzzStationId };
+    | {
+          kind: 'undo' | 'redo';
+          glyph: string;
+          master: FuzzStationId;
+          historyTargetKey?: string | null;
+      };
 
 /**
  * Edits beyond the first ten kinds: outline structure, transforms,
@@ -1613,6 +1637,14 @@ export type ExtendedFuzzEdit =
           master: FuzzStationId;
           shape: number;
           node: number;
+      }
+    | {
+          kind: 'segment-curve';
+          glyph: string;
+          master: FuzzStationId;
+          shape: number;
+          segment: number;
+          bow: number;
       }
     | {
           kind: 'contour-add';
@@ -1734,6 +1766,7 @@ export type ExtendedFuzzEdit =
           master: FuzzStationId;
           side: 'left' | 'right';
           value: string | null;
+          scope?: 'glyph' | 'drawing';
       }
     | {
           kind: 'free-drawing';
@@ -1810,6 +1843,7 @@ const EXTENDED_KINDS = new Set<string>([
     'node-insert',
     'node-remove',
     'smooth',
+    'segment-curve',
     'contour-add',
     'contour-remove',
     'contour-reverse',
@@ -1857,6 +1891,8 @@ function describeExtendedFuzzEdit(edit: ExtendedFuzzEdit): string {
         case 'node-remove':
         case 'smooth':
             return `${edit.kind} ${at} shape ${edit.shape} node ${edit.node}`;
+        case 'segment-curve':
+            return `segment-curve ${at} shape ${edit.shape} seg ${edit.segment} bow ${edit.bow}`;
         case 'contour-add':
             return `contour-add ${at} [${edit.rect.join(', ')}]`;
         case 'contour-remove':
@@ -1889,7 +1925,7 @@ function describeExtendedFuzzEdit(edit: ExtendedFuzzEdit): string {
         case 'glyph-property':
             return `glyph-property ${edit.glyph} ${edit.property} = ${JSON.stringify(edit.value)}`;
         case 'metrics-key':
-            return `metrics-key ${edit.glyph} ${edit.side} = ${JSON.stringify(edit.value)}`;
+            return `metrics-key ${edit.scope === 'drawing' ? at : edit.glyph} ${edit.side} = ${JSON.stringify(edit.value)}`;
         case 'free-drawing':
             return `free-drawing ${edit.op} ${edit.glyph} at wght ${edit.wght}${edit.op === 'edit' ? ` by (${edit.dx}, ${edit.dy})` : ''}`;
         case 'background':
@@ -1942,7 +1978,7 @@ export function describeFuzzEdit(edit: FuzzEdit): string {
         case 'unicode':
             return `${edit.add ? 'add' : 'remove'} U+${FUZZ_EXTRA_CODEPOINT.toString(16).toUpperCase()} ${edit.add ? 'to' : 'from'} ${edit.glyph}`;
         default:
-            return `${edit.kind} ${edit.glyph}/${edit.master}`;
+            return `${edit.kind} ${edit.historyTargetKey ? `${edit.historyTargetKey} ` : ''}${edit.glyph}/${edit.master}`;
     }
 }
 
@@ -2040,7 +2076,7 @@ async function applyFuzzEditUnguarded(
                         step.glyph,
                         step.glyph,
                         step.master,
-                        null
+                        step.historyTargetKey ?? null
                     );
                 } catch (error) {
                     await new Promise((resolve) => setTimeout(resolve, 15000));
@@ -2510,6 +2546,65 @@ async function applyExtendedFuzzEdit(
                         }
                     });
                     break;
+                case 'segment-curve':
+                    outline('Convert segment to curve', () => {
+                        for (const drawing of compatible()) {
+                            const path = pathAt(drawing, step.shape);
+                            if (
+                                !path._convertLineSegmentToCurve(step.segment)
+                            ) {
+                                continue;
+                            }
+                            const nodes = path.nodes;
+                            const total = nodes.length;
+                            // Round inserted handle coordinates to grid, and
+                            // bow the converted segment's two OffCurve handles
+                            // in Y so X-extrema remain unchanged while the
+                            // compiled curve visibly differs from a line.
+                            for (const node of nodes) {
+                                node.x = Math.round(node.x);
+                                node.y = Math.round(node.y);
+                            }
+                            const firstOnCurve = nodes.findIndex(
+                                (n: any) => n.nodetype !== 'OffCurve'
+                            );
+                            if (firstOnCurve >= 0) {
+                                const segCount = path.closed
+                                    ? total
+                                    : total - 1;
+                                let segIdx = 0;
+                                let offs: any[] = [];
+                                for (
+                                    let stepIdx = 1;
+                                    stepIdx <= segCount;
+                                    stepIdx += 1
+                                ) {
+                                    const idx =
+                                        (firstOnCurve + stepIdx) % total;
+                                    const node = nodes[idx];
+                                    if (node.nodetype === 'OffCurve') {
+                                        offs.push(node);
+                                        continue;
+                                    }
+                                    if (
+                                        segIdx === step.segment &&
+                                        offs.length === 2
+                                    ) {
+                                        offs[0].y = Math.round(
+                                            offs[0].y + step.bow
+                                        );
+                                        offs[1].y = Math.round(
+                                            offs[1].y + step.bow
+                                        );
+                                        break;
+                                    }
+                                    segIdx += 1;
+                                    offs = [];
+                                }
+                            }
+                        }
+                    });
+                    break;
                 case 'contour-add':
                     outline('Add contour', () => {
                         for (const drawing of compatible()) {
@@ -2865,10 +2960,17 @@ async function applyExtendedFuzzEdit(
                         'keyboard-sidebearing',
                         null,
                         () => {
-                            glyph[`${step.side}MetricsKey`] =
-                                step.value ?? undefined;
-                            for (const drawing of glyph.drawings ?? []) {
+                            if (step.scope === 'drawing') {
+                                const drawing = atStation(step.master);
+                                drawing[`${step.side}MetricsKey`] =
+                                    step.value ?? undefined;
                                 drawing.recomputeOwnMetricsKeys?.();
+                            } else {
+                                glyph[`${step.side}MetricsKey`] =
+                                    step.value ?? undefined;
+                                for (const drawing of glyph.drawings ?? []) {
+                                    drawing.recomputeOwnMetricsKeys?.();
+                                }
                             }
                         }
                     );
@@ -3260,12 +3362,12 @@ export async function readCompositionMismatches(page: Page): Promise<string[]> {
 }
 
 /**
- * A glyph-level metrics key the check can evaluate (`=name`, `=name+10`,
- * `=name-5`), as [source glyph, offset]; null for anything else.
+ * A glyph- or drawing-level metrics key the check can evaluate (`=name`,
+ * `==name`, `=name+10`, `=name-5`), as [source glyph, offset]; null otherwise.
  */
 export function parseMetricsKey(value: unknown): [string, number] | null {
     const match =
-        /^=?\s*([A-Za-z0-9._-]+?)\s*(?:([+-])\s*(\d+(?:\.\d+)?))?$/.exec(
+        /^={0,2}\s*([A-Za-z0-9._-]+?)\s*(?:([+-])\s*(\d+(?:\.\d+)?))?$/.exec(
             String(value ?? '')
         );
     if (!match || !value) {
@@ -3279,33 +3381,112 @@ export function parseMetricsKey(value: unknown): [string, number] | null {
 
 /** Keyed sidebearings that no longer match their source glyph. */
 export function metricsKeyMismatches(snapshot: FuzzSnapshot): string[] {
-    // Bounds from contours only; a drawing with components is skipped.
+    // Bounds from contours only (exact for lines and cubic curves); a drawing
+    // with components is skipped.
     const bounds = (glyph: string, station: string) => {
         const drawing = (snapshot.glyphs[glyph] as any)?.[station];
         const shapes = drawing?.shapes ?? [];
         if (shapes.some((shape: any) => shape.reference)) {
             return null;
         }
-        const xs = shapes.flatMap((shape: any) =>
-            (shape.nodes ?? []).map((node: any) => node[0])
-        );
-        if (!xs.length) {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        const addX = (x: number) => {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+        };
+        for (const shape of shapes) {
+            const nodes: any[] = shape?.nodes ?? [];
+            const n = nodes.length;
+            if (!n) continue;
+            const firstOn = nodes.findIndex((node) => node[2] !== 'O');
+            if (firstOn < 0) continue;
+            let prev = nodes[firstOn];
+            addX(prev[0]);
+            let offs: any[] = [];
+            const steps = shape.closed !== false ? n : n - 1;
+            for (let s = 1; s <= steps; s += 1) {
+                const cur = nodes[(firstOn + s) % n];
+                if (cur[2] === 'O') {
+                    offs.push(cur);
+                    continue;
+                }
+                addX(cur[0]);
+                if (offs.length === 2) {
+                    // Exact cubic Bezier X extrema for (p0, c0, c1, p1).
+                    const p0 = prev[0];
+                    const c0 = offs[0][0];
+                    const c1 = offs[1][0];
+                    const p1 = cur[0];
+                    const a = -p0 + 3 * c0 - 3 * c1 + p1;
+                    const b = 2 * (p0 - 2 * c0 + c1);
+                    const c = c0 - p0;
+                    const ts: number[] = [];
+                    if (Math.abs(a) < 1e-12) {
+                        if (Math.abs(b) > 1e-12) ts.push(-c / b);
+                    } else {
+                        const disc = b * b - 4 * a * c;
+                        if (disc >= 0) {
+                            const sq = Math.sqrt(disc);
+                            ts.push((-b + sq) / (2 * a), (-b - sq) / (2 * a));
+                        }
+                    }
+                    for (const t of ts) {
+                        if (t > 0 && t < 1) {
+                            const u = 1 - t;
+                            addX(
+                                u * u * u * p0 +
+                                    3 * u * u * t * c0 +
+                                    3 * u * t * t * c1 +
+                                    t * t * t * p1
+                            );
+                        }
+                    }
+                } else if (offs.length === 1) {
+                    const p0 = prev[0];
+                    const c0 = offs[0][0];
+                    const p1 = cur[0];
+                    const denom = p0 - 2 * c0 + p1;
+                    if (Math.abs(denom) > 1e-12) {
+                        const t = (p0 - c0) / denom;
+                        if (t > 0 && t < 1) {
+                            const u = 1 - t;
+                            addX(u * u * p0 + 2 * u * t * c0 + t * t * p1);
+                        }
+                    }
+                }
+                prev = cur;
+                offs = [];
+            }
+        }
+        if (!Number.isFinite(minX)) {
             return null;
         }
         return {
-            left: Math.min(...xs),
-            right: drawing.width - Math.max(...xs)
+            left: minX,
+            right: drawing.width - maxX
         };
     };
     const mismatches: string[] = [];
     for (const [glyph, props] of Object.entries(snapshot.props)) {
+        if (!props) {
+            continue;
+        }
+        const layerMeta = ((props as any).layers ?? {}) as Record<
+            string,
+            unknown[]
+        >;
         for (const side of ['left', 'right'] as const) {
-            const key = parseMetricsKey((props as any)?.[`${side}MetricsKey`]);
-            if (!key) {
-                continue;
-            }
-            const [source, offset] = key;
+            const layerKeyIdx = side === 'left' ? 4 : 5;
             for (const { id } of FUZZ_STATIONS) {
+                const rawKey =
+                    layerMeta[id]?.[layerKeyIdx] ??
+                    (props as any)?.[`${side}MetricsKey`];
+                const key = parseMetricsKey(rawKey);
+                if (!key) {
+                    continue;
+                }
+                const [source, offset] = key;
                 const keyed = bounds(glyph, id);
                 const from = bounds(source, id);
                 if (!keyed || !from) {
@@ -3325,8 +3506,8 @@ export function metricsKeyMismatches(snapshot: FuzzSnapshot): string[] {
 
 /**
  * Expected `font-deps` edges derived directly from the live model snapshot
- * (components across every drawing + glyph-level metrics keys), matching
- * `buildFontDepsIndex` (`filesystem-plugins/cloud-font-deps.ts`).
+ * (components across every drawing + glyph- and drawing-level metrics keys),
+ * matching `buildFontDepsIndex` (`filesystem-plugins/cloud-font-deps.ts`).
  */
 export function expectedFontDepsFromSnapshot(
     snapshot: FuzzSnapshot
@@ -3357,11 +3538,20 @@ export function expectedFontDepsFromSnapshot(
             }
         }
         const glyphProps = snapshot.props[name] as any;
-        for (const side of ['leftMetricsKey', 'rightMetricsKey'] as const) {
-            const parsed = parseMetricsKey(glyphProps?.[side]);
+        const addMetricsKeyDep = (rawKey: unknown) => {
+            const parsed = parseMetricsKey(rawKey);
             if (parsed && parsed[0] !== name && liveNames.has(parsed[0])) {
                 targets[parsed[0]] = merge(targets[parsed[0]], 'metrics-key');
             }
+        };
+        for (const side of ['leftMetricsKey', 'rightMetricsKey'] as const) {
+            addMetricsKeyDep(glyphProps?.[side]);
+        }
+        for (const layerEntry of Object.values(
+            (glyphProps?.layers ?? {}) as Record<string, unknown[]>
+        )) {
+            addMetricsKeyDep(layerEntry?.[4]);
+            addMetricsKeyDep(layerEntry?.[5]);
         }
         const sortedTargets = Object.entries(targets).sort(([a], [b]) =>
             a.localeCompare(b)

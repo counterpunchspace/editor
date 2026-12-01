@@ -134,7 +134,15 @@ export class GitHubPlugin extends FilesystemPlugin {
     }
 
     private load(): Promise<void> {
-        this.loading ??= this.refresh();
+        if (!this.loading) {
+            const pending = this.refresh().catch((error: unknown) => {
+                if (this.loading === pending) {
+                    this.loading = null;
+                }
+                throw error;
+            });
+            this.loading = pending;
+        }
         return this.loading;
     }
 

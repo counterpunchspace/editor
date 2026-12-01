@@ -13,7 +13,6 @@ use babelfont::{Layer, LayerType, Master};
 use js_sys::{Array as JsArray, Object, Reflect, Uint8Array};
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -59,6 +58,7 @@ struct BatchMetadata {
 
 #[derive(Clone, Debug)]
 struct ReinterpolationTarget {
+    glyph_index: usize,
     glyph_name: String,
     layer_id: String,
     layer: Layer,
@@ -168,7 +168,7 @@ fn clone_current_ydoc() -> Result<(Doc, EditRecorder), JsValue> {
     // CW-05: drop `Y_DOC` lock before decoding / `apply_update_with_integrity`
     // (which acquires `BROKEN_DOCUMENTS`).
     let full_state = {
-        let guard = Y_DOC.lock().unwrap();
+        let guard = crate::lock_unpoisoned(&Y_DOC);
         let doc = guard
             .as_ref()
             .ok_or_else(|| JsValue::from_str("Y.Doc not initialized"))?;
@@ -195,7 +195,7 @@ fn clone_glyph_doc_by_id(glyph_id: &str, name: &str) -> Result<Option<ClonedGlyp
     // CW-05: snapshot state bytes under `GLYPH_DOCS` lock and drop it before
     // decoding / `apply_update_with_integrity` (`BROKEN_DOCUMENTS`).
     let live_state = {
-        let docs = GLYPH_DOCS.lock().unwrap();
+        let docs = crate::lock_unpoisoned(&GLYPH_DOCS);
         docs.get(glyph_id).map(|src| {
             src.transact()
                 .encode_state_as_update_v1(&StateVector::default())
@@ -210,7 +210,9 @@ fn clone_glyph_doc_by_id(glyph_id: &str, name: &str) -> Result<Option<ClonedGlyp
             edits,
         }));
     }
-    let dormant_bytes = DORMANT_GLYPH_STATES.lock().unwrap().get(glyph_id).cloned();
+    let dormant_bytes = crate::lock_unpoisoned(&DORMANT_GLYPH_STATES)
+        .get(glyph_id)
+        .cloned();
     if let Some(bytes) = dormant_bytes {
         // `decode_glyph_doc_from_bytes` already returns a fresh, integrity-gated
         // `yrs::Doc`; attach `EditRecorder` directly instead of re-encoding and
@@ -228,7 +230,7 @@ fn clone_glyph_doc_by_id(glyph_id: &str, name: &str) -> Result<Option<ClonedGlyp
 }
 
 fn clone_all_glyph_docs() -> Result<Vec<ClonedGlyphDoc>, JsValue> {
-    let ids = GLYPH_ID_BY_NAME.lock().unwrap().clone();
+    let ids = crate::lock_unpoisoned(&GLYPH_ID_BY_NAME).clone();
     let mut clones = Vec::new();
     for (name, glyph_id) in ids.iter() {
         if let Some(cloned) = clone_glyph_doc_by_id(glyph_id, name)? {
@@ -242,7 +244,7 @@ fn clone_named_glyph_docs(names: &HashSet<String>) -> Result<Vec<ClonedGlyphDoc>
     // CW-05: snapshot only the requested `(name, glyph_id)` pairs while holding
     // `GLYPH_ID_BY_NAME` (O(|names|)) and drop the lock before cloning docs.
     let targets: Vec<(String, String)> = {
-        let ids = GLYPH_ID_BY_NAME.lock().unwrap();
+        let ids = crate::lock_unpoisoned(&GLYPH_ID_BY_NAME);
         names
             .iter()
             .filter_map(|name| ids.get(name).map(|id| (name.clone(), id.clone())))
@@ -1572,7 +1574,7 @@ fn collect_reinterpolation_targets(
 ) -> Result<Vec<ReinterpolationTarget>, String> {
     let mut targets = Vec::new();
 
-    for glyph in font.glyphs.iter() {
+    for (glyph_index, glyph) in font.glyphs.iter().enumerate() {
         let glyph_name = glyph.name.to_string();
         if glyph_name.is_empty() {
             continue;
@@ -1593,6 +1595,7 @@ fn collect_reinterpolation_targets(
             let layer_id = layer_id_for_batch(&glyph_name, layer)?;
 
             targets.push(ReinterpolationTarget {
+                glyph_index,
                 glyph_name: glyph_name.clone(),
                 layer_id,
                 layer: layer.clone(),
@@ -1608,13 +1611,18 @@ fn find_reinterpolation_target(
     glyph_name: &str,
     layer_id: &str,
 ) -> Option<ReinterpolationTarget> {
-    let glyph = font.glyphs.iter().find(|glyph| glyph.name == glyph_name)?;
+    let (glyph_index, glyph) = font
+        .glyphs
+        .iter()
+        .enumerate()
+        .find(|(_, glyph)| glyph.name == glyph_name)?;
     let layer = glyph
         .layers
         .iter()
         .find(|layer| layer.id.as_deref() == Some(layer_id))?;
 
     Some(ReinterpolationTarget {
+        glyph_index,
         glyph_name: glyph_name.to_string(),
         layer_id: layer_id.to_string(),
         layer: layer.clone(),
@@ -1664,6 +1672,33 @@ where
 /// which reads only `axes`, `masters` (id + location), and the target glyph.
 /// Avoids O(N²) full-font deep clones during station reinterpolation and
 /// variation interpolation.
+/// Build one reusable kerning-free interpolation stub font (with optional
+/// extended `next_axes`) so whole-font station add/reinterpolate never clones
+/// the entire font or performs O(N) `font.glyphs.get(name)` lookups per glyph.
+fn interpolation_stub_font(
+    font: &babelfont::Font,
+    next_axes: Option<&JsonValue>,
+) -> Result<babelfont::Font, JsValue> {
+    let mut stub = babelfont::Font::new();
+    stub.upm = font.upm;
+    stub.axes = match next_axes {
+        Some(axes_json) => serde_json::from_value(axes_json.clone()).map_err(|error| {
+            JsValue::from_str(&format!(
+                "Failed to apply extended axes for add-master interpolation: {}",
+                error
+            ))
+        })?,
+        None => font.axes.clone(),
+    };
+    stub.masters = font
+        .masters
+        .iter()
+        .map(clone_master_without_kerning)
+        .collect();
+    Ok(stub)
+}
+
+#[cfg(test)]
 fn single_glyph_interpolation_font(
     font: &babelfont::Font,
     glyph: Option<babelfont::Glyph>,
@@ -1682,6 +1717,7 @@ fn single_glyph_interpolation_font(
     stub
 }
 
+#[cfg(test)]
 fn clone_font_without_target_layer(
     font: &babelfont::Font,
     glyph_name: &str,
@@ -1693,23 +1729,6 @@ fn clone_font_without_target_layer(
         g
     });
     single_glyph_interpolation_font(font, glyph)
-}
-
-fn font_with_axes<'a>(
-    font: &'a babelfont::Font,
-    next_axes: Option<&JsonValue>,
-) -> Result<Cow<'a, babelfont::Font>, JsValue> {
-    let Some(axes_json) = next_axes else {
-        return Ok(Cow::Borrowed(font));
-    };
-    let mut cloned = font.clone();
-    cloned.axes = serde_json::from_value(axes_json.clone()).map_err(|error| {
-        JsValue::from_str(&format!(
-            "Failed to apply extended axes for add-master interpolation: {}",
-            error
-        ))
-    })?;
-    Ok(Cow::Owned(cloned))
 }
 
 /// A glyph's variations: its feature-variation layers (see
@@ -1728,22 +1747,18 @@ fn variation_families(glyph: &babelfont::Glyph) -> Vec<Vec<&Layer>> {
     families.into_iter().map(|(_, layers)| layers).collect()
 }
 
-/// A copy of the font whose `glyph_name` holds only the layers of the
-/// variation with these axis rules, as the variation glyph the compile makes
-/// of them: interpolating that glyph interpolates the variation.
-fn font_with_variation_as_glyph(
-    font: &babelfont::Font,
-    glyph_name: &str,
-    rules: &[JsonValue],
+fn prepare_glyph_for_interpolation(
+    glyph: &babelfont::Glyph,
+    variation_rules: Option<&[JsonValue]>,
     excluded_layer_id: Option<&str>,
-) -> babelfont::Font {
-    let glyph = font.glyphs.get(glyph_name).cloned().map(|mut g| {
-        let family: Vec<Layer> = g
+) -> babelfont::Glyph {
+    let mut prepared = glyph.clone();
+    if let Some(rules) = variation_rules {
+        prepared.layers = prepared
             .layers
-            .iter()
+            .into_iter()
             .filter(|layer| layer.feature_variation_rules().map(Vec::as_slice) == Some(rules))
             .filter(|layer| excluded_layer_id.is_none() || layer.id.as_deref() != excluded_layer_id)
-            .cloned()
             .map(|mut layer| {
                 layer
                     .format_specific
@@ -1756,10 +1771,12 @@ fn font_with_variation_as_glyph(
                 layer
             })
             .collect();
-        g.layers = family;
-        g
-    });
-    single_glyph_interpolation_font(font, glyph)
+    } else if let Some(layer_id) = excluded_layer_id {
+        prepared
+            .layers
+            .retain(|candidate| candidate.id.as_deref() != Some(layer_id));
+    }
+    prepared
 }
 
 /// A new layer id for a glyph, from `base`, that none of its layers has.
@@ -1781,8 +1798,19 @@ fn unused_layer_id(glyph: &babelfont::Glyph, base: &str) -> String {
 
 /// The layers a new master gives a glyph: its master layer, and one layer of
 /// each of its variations, each interpolated from its own layers.
+#[cfg(test)]
 fn layers_for_new_master(
     font: &babelfont::Font,
+    glyph: &babelfont::Glyph,
+    new_master: &Master,
+    forced_location: fontdrasil::coords::DesignLocation,
+) -> Result<Vec<(String, JsonValue)>, JsValue> {
+    let mut stub = interpolation_stub_font(font, None)?;
+    layers_for_new_master_with_stub(&mut stub, glyph, new_master, forced_location)
+}
+
+fn layers_for_new_master_with_stub(
+    stub: &mut babelfont::Font,
     glyph: &babelfont::Glyph,
     new_master: &Master,
     forced_location: fontdrasil::coords::DesignLocation,
@@ -1797,8 +1825,9 @@ fn layers_for_new_master(
     };
     let mut layers = vec![(
         layer_id.clone(),
-        build_reinterpolated_layer(
-            font,
+        build_reinterpolated_layer_with_stub(
+            stub,
+            glyph,
             &glyph_name,
             &prototype_layer,
             &layer_id,
@@ -1820,8 +1849,9 @@ fn layers_for_new_master(
         };
         layers.push((
             variation_id.clone(),
-            build_reinterpolated_layer(
-                font,
+            build_reinterpolated_layer_with_stub(
+                stub,
+                glyph,
                 &glyph_name,
                 &prototype,
                 &variation_id,
@@ -1834,8 +1864,10 @@ fn layers_for_new_master(
     Ok(layers)
 }
 
-fn build_reinterpolated_layer(
-    font: &babelfont::Font,
+#[allow(clippy::too_many_arguments)]
+fn build_reinterpolated_layer_with_stub(
+    stub: &mut babelfont::Font,
+    glyph: &babelfont::Glyph,
     glyph_name: &str,
     source_layer: &Layer,
     forced_layer_id: &str,
@@ -1844,7 +1876,7 @@ fn build_reinterpolated_layer(
     excluded_layer_id: Option<&str>,
 ) -> Result<JsonValue, JsValue> {
     let target_location =
-        target_location_for_layer(font, source_layer, &forced_master, forced_location.as_ref())
+        target_location_for_layer(stub, source_layer, &forced_master, forced_location.as_ref())
             .ok_or_else(|| {
                 JsValue::from_str(&format!(
                     "No target design location for {}::{}",
@@ -1855,26 +1887,18 @@ fn build_reinterpolated_layer(
     // A variation layer interpolates from its variation's layers, never from
     // the glyph's master layers.
     let variation_rules = source_layer.feature_variation_rules().cloned();
-    let interpolation_font = match &variation_rules {
-        Some(rules) => Some(font_with_variation_as_glyph(
-            font,
-            glyph_name,
-            rules,
-            excluded_layer_id,
-        )),
-        None => excluded_layer_id
-            .map(|layer_id| clone_font_without_target_layer(font, glyph_name, layer_id)),
-    };
-    let interpolation_font_ref = interpolation_font.as_ref().unwrap_or(font);
+    let prepared_glyph =
+        prepare_glyph_for_interpolation(glyph, variation_rules.as_deref(), excluded_layer_id);
+    stub.glyphs.0.clear();
+    stub.glyphs.0.push(prepared_glyph);
 
-    let mut interpolated =
-        interpolate_glyph_layer(interpolation_font_ref, glyph_name, &target_location, true)
-            .map_err(|error| {
-                JsValue::from_str(&format!(
-                    "Interpolate {}::{} failed: {}",
-                    glyph_name, forced_layer_id, error
-                ))
-            })?;
+    let mut interpolated = interpolate_glyph_layer(stub, glyph_name, &target_location, true)
+        .map_err(|error| {
+            JsValue::from_str(&format!(
+                "Interpolate {}::{} failed: {}",
+                glyph_name, forced_layer_id, error
+            ))
+        })?;
 
     interpolated.id = Some(forced_layer_id.to_string());
     interpolated.master = forced_master;
@@ -2259,9 +2283,20 @@ pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsVal
     // Every drawing is rebuilt before anything is written: one that cannot
     // be rebuilt refuses the whole station edit, so it is never applied to
     // only some drawings.
+    let mut interpolation_stub = interpolation_stub_font(&font, None)?;
     let regenerated = regenerate_reinterpolation_targets(targets, |target| {
-        build_reinterpolated_layer(
-            &font,
+        let glyph = font
+            .glyphs
+            .get_by_index(target.glyph_index)
+            .ok_or_else(|| {
+                format!(
+                    "Missing glyph index {} for {}",
+                    target.glyph_index, target.glyph_name
+                )
+            })?;
+        build_reinterpolated_layer_with_stub(
+            &mut interpolation_stub,
+            glyph,
             &target.glyph_name,
             &target.layer,
             &target.layer_id,
@@ -2334,8 +2369,19 @@ fn build_reinterpolate_layer_batch(
     let target = require_reinterpolation_target(&font, glyph_name, layer_id)
         .map_err(|error| JsValue::from_str(&error))?;
 
-    let regenerated_value = build_reinterpolated_layer(
-        &font,
+    let mut interpolation_stub = interpolation_stub_font(&font, None)?;
+    let glyph = font
+        .glyphs
+        .get_by_index(target.glyph_index)
+        .ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "Missing glyph index {} for {}",
+                target.glyph_index, target.glyph_name
+            ))
+        })?;
+    let regenerated_value = build_reinterpolated_layer_with_stub(
+        &mut interpolation_stub,
+        glyph,
         &target.glyph_name,
         &target.layer,
         &target.layer_id,
@@ -2466,7 +2512,7 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
     let (new_master, interpolation_locations, next_axes) =
         parse_add_master_batch_payload(master_json).map_err(|error| JsValue::from_str(&error))?;
     let font = get_or_rebuild_font_cache()?;
-    let interpolation_font = font_with_axes(&font, next_axes.as_ref())?;
+    let mut interpolation_stub = interpolation_stub_font(&font, next_axes.as_ref())?;
     let (clone_doc, edits) = clone_current_ydoc()?;
 
     // The station list comes from the cloned document, never from the
@@ -2540,7 +2586,7 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
         }
     };
 
-    for glyph in interpolation_font.glyphs.iter() {
+    for glyph in font.glyphs.iter() {
         let glyph_name = glyph.name.to_string();
         // A glyph the worker holds no drawings for gets none at the new
         // station; one with drawings must have its document loaded.
@@ -2552,9 +2598,12 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
             .get(&glyph_name)
             .cloned()
             .unwrap_or_else(|| new_master.location.clone());
-        for (layer_id, new_value) in
-            layers_for_new_master(&interpolation_font, glyph, &new_master, forced_location)?
-        {
+        for (layer_id, new_value) in layers_for_new_master_with_stub(
+            &mut interpolation_stub,
+            glyph,
+            &new_master,
+            forced_location,
+        )? {
             store.upsert_layer(&glyph_name, &layer_id, &new_value)?;
             recorder.record(glyph_name.clone(), layer_id, None, Some(new_value));
         }
@@ -5186,6 +5235,7 @@ mod tests {
 
     fn reinterpolation_target(glyph_name: &str, layer_id: &str) -> ReinterpolationTarget {
         ReinterpolationTarget {
+            glyph_index: 0,
             glyph_name: glyph_name.to_string(),
             layer_id: layer_id.to_string(),
             layer: serde_json::from_value(json!({
@@ -6075,9 +6125,16 @@ mod tests {
         font.glyphs.push(glyph_a);
         font.glyphs.push(babelfont::Glyph::new("B"));
 
-        // `font_with_axes(&font, None)` must borrow without cloning.
-        let borrowed = font_with_axes(&font, None).unwrap();
-        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        // `interpolation_stub_font` must build a reusable 0-glyph, kerning-free stub
+        // without cloning the font's glyphs or kerning (even when `next_axes` is Some).
+        let stub_base = interpolation_stub_font(&font, None).unwrap();
+        assert!(stub_base.glyphs.is_empty());
+        assert!(stub_base.masters[0].kerning.is_empty());
+        let next_axes = serde_json::to_value(&font.axes).unwrap();
+        let stub_ext = interpolation_stub_font(&font, Some(&next_axes)).unwrap();
+        assert!(stub_ext.glyphs.is_empty());
+        assert!(stub_ext.masters[0].kerning.is_empty());
+        assert_eq!(stub_ext.axes.len(), font.axes.len());
 
         // `clone_font_without_target_layer` must build a 1-glyph, kerning-free stub
         // whose interpolation matches full-font interpolation bit-for-bit.

@@ -141,6 +141,7 @@ fn master_bytes(master: &Master) -> u64 {
         + master
             .kerning
             .iter()
+            .chain(master.kerning_rtl.iter())
             .map(|((left, right), _)| str_bytes(left.as_str()) + str_bytes(right.as_str()) + 2)
             .sum::<u64>()
         + format_specific_bytes(&master.format_specific)

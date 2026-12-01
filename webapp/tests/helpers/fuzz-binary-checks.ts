@@ -52,7 +52,14 @@ export type RawFacts = {
     /** SHA-256 (or FNV fallback) hex hash of the compiled TTF bytes. */
     binaryHash?: string;
     model: {
-        axes: Array<{ tag: string; min: number; default: number; max: number }>;
+        axes: Array<{
+            tag: string;
+            min: number;
+            default: number;
+            max: number;
+            hidden?: boolean;
+            map?: Array<[number, number]> | null;
+        }>;
         stations: Array<{
             id: string;
             location: Location;
@@ -1209,7 +1216,9 @@ export async function collectBinaryFacts(
             };
             const compileReadyPromise = awaitCompileReadyIfNeeded();
             const tilesPromise = compileReadyPromise.then(() =>
-                readOverviewTiles()
+                awaitCompileReady && !isCompileReady()
+                    ? undefined
+                    : readOverviewTiles()
             );
             if (skipBinary) {
                 await compileReadyPromise;
@@ -1517,7 +1526,15 @@ export async function collectBinaryFacts(
                 tag: String(axis.tag),
                 min: Number(axis.min),
                 default: Number(axis.default),
-                max: Number(axis.max)
+                max: Number(axis.max),
+                hidden: Boolean(axis.hidden),
+                map:
+                    Array.isArray(axis.map) && axis.map.length > 0
+                        ? axis.map.map((pair: any) => [
+                              Number(pair[0]),
+                              Number(pair[1])
+                          ])
+                        : null
             }));
             const full = (location: Record<string, number> | undefined) => {
                 const result: Record<string, number> = {};
@@ -1830,6 +1847,21 @@ export async function collectBinaryFacts(
                 }
                 return map;
             })();
+            const sfntHashEncoder = new TextEncoder();
+            const tableSliceHashByTag = new Map<string, Promise<string>>();
+            const getTableSliceHash = (tag: string): Promise<string> | null => {
+                if (!sfntTableSlices) {
+                    return null;
+                }
+                const cached = tableSliceHashByTag.get(tag);
+                if (cached) {
+                    return cached;
+                }
+                const data = sfntTableSlices.get(tag) ?? null;
+                const promise = data ? hashBytes(data) : Promise.resolve('');
+                tableSliceHashByTag.set(tag, promise);
+                return promise;
+            };
             const hashSfntInputs = async (
                 tags: string[],
                 metaJson: string
@@ -1837,48 +1869,12 @@ export async function collectBinaryFacts(
                 if (!sfntTableSlices) {
                     return null;
                 }
-                const encoder = new TextEncoder();
-                const metaBytes = encoder.encode(metaJson);
-                const slices: Array<{
-                    tagBytes: Uint8Array;
-                    data: Uint8Array | null;
-                }> = [];
-                let totalLen = 4 + metaBytes.byteLength;
+                const parts: string[] = [metaJson];
                 for (const tag of tags) {
-                    const tagBytes = encoder.encode(tag);
-                    const data = sfntTableSlices.get(tag) ?? null;
-                    slices.push({ tagBytes, data });
-                    totalLen +=
-                        4 +
-                        tagBytes.byteLength +
-                        1 +
-                        (data ? 4 + data.byteLength : 0);
+                    const digest = (await getTableSliceHash(tag)) ?? '';
+                    parts.push(`${tag}:${digest}`);
                 }
-                const combined = new Uint8Array(totalLen);
-                const view = new DataView(combined.buffer);
-                let pos = 0;
-                view.setUint32(pos, metaBytes.byteLength, true);
-                pos += 4;
-                combined.set(metaBytes, pos);
-                pos += metaBytes.byteLength;
-                for (const { tagBytes, data } of slices) {
-                    view.setUint32(pos, tagBytes.byteLength, true);
-                    pos += 4;
-                    combined.set(tagBytes, pos);
-                    pos += tagBytes.byteLength;
-                    if (data) {
-                        combined[pos] = 1;
-                        pos += 1;
-                        view.setUint32(pos, data.byteLength, true);
-                        pos += 4;
-                        combined.set(data, pos);
-                        pos += data.byteLength;
-                    } else {
-                        combined[pos] = 0;
-                        pos += 1;
-                    }
-                }
-                return hashBytes(combined);
+                return hashBytes(sfntHashEncoder.encode(parts.join('\u0000')));
             };
             const TABLE_CACHE_LRU_MAX = 4;
             const tableCache: {
@@ -2496,6 +2492,9 @@ export async function collectBinaryFacts(
                 );
                 const marks: Record<string, [number, number, number, number]> =
                     cachedMarks ?? {};
+                const canFastShape =
+                    typeof sharedBuffer?.getGlyphInfos === 'function' &&
+                    typeof sharedBuffer?.getGlyphPositions === 'function';
                 if (!cachedMarks) {
                     for (const base of bases) {
                         const baseChar = String.fromCodePoint(
@@ -2513,6 +2512,42 @@ export async function collectBinaryFacts(
                                 continue;
                             }
                             for (const ctx of stationContexts) {
+                                if (canFastShape) {
+                                    const buffer = canReuseSharedBuffer
+                                        ? sharedBuffer
+                                        : hb.createBuffer();
+                                    if (canReuseSharedBuffer) {
+                                        buffer.clearContents();
+                                    }
+                                    buffer.addText(text);
+                                    buffer.guessSegmentProperties();
+                                    hb.shape(ctx.instance, buffer);
+                                    const infos = buffer.getGlyphInfos();
+                                    if (infos.length === 2) {
+                                        const positions =
+                                            buffer.getGlyphPositions();
+                                        marks[
+                                            `${base.name}+${mark.name}@${ctx.locKey}`
+                                        ] = [
+                                            Number(infos[0].codepoint),
+                                            Number(infos[1].codepoint),
+                                            Math.round(
+                                                Number(
+                                                    positions[1]?.x_offset ?? 0
+                                                )
+                                            ),
+                                            Math.round(
+                                                Number(
+                                                    positions[1]?.y_offset ?? 0
+                                                )
+                                            )
+                                        ];
+                                    }
+                                    if (!canReuseSharedBuffer) {
+                                        buffer.destroy();
+                                    }
+                                    continue;
+                                }
                                 const shaped = shapeWithInstance(
                                     ctx.instance,
                                     text
@@ -2561,9 +2596,7 @@ export async function collectBinaryFacts(
                 const kerning: Record<string, [number, number]> =
                     cachedKerning ?? {};
                 if (!cachedKerning) {
-                    const canFastShapeKern =
-                        typeof sharedBuffer?.getGlyphInfos === 'function' &&
-                        typeof sharedBuffer?.getGlyphPositions === 'function';
+                    const canFastShapeKern = canFastShape;
                     for (const ctx of stationContexts) {
                         const { locKey, instance, outlineRow } = ctx;
                         for (const left of kernGlyphEntries) {
@@ -2663,7 +2696,14 @@ export async function collectBinaryFacts(
                     }
                 }
                 const tables: Record<string, string | null> = {};
-                for (const tag of ['OS/2', 'MVAR', 'fvar', 'head', 'GDEF']) {
+                for (const tag of [
+                    'OS/2',
+                    'MVAR',
+                    'fvar',
+                    'avar',
+                    'head',
+                    'GDEF'
+                ]) {
                     tables[tag] = table(tag);
                 }
                 let compiledOutlines: RawFacts['compiledOutlines'];
@@ -3168,7 +3208,13 @@ export function parseGdefClasses(base64: string | null): Map<number, number> {
 }
 
 export type FvarFacts = {
-    axes: Array<{ tag: string; min: number; default: number; max: number }>;
+    axes: Array<{
+        tag: string;
+        min: number;
+        default: number;
+        max: number;
+        hidden: boolean;
+    }>;
     instances: Array<{ nameId: number; coordinates: Location }>;
 };
 
@@ -3184,6 +3230,7 @@ export function parseFvar(base64: string | null): FvarFacts {
     const fixed = (at: number) => view.getInt32(at) / 65536;
     for (let index = 0; index < axisCount; index += 1) {
         const at = axesOffset + index * axisSize;
+        const flags = axisSize >= 18 ? view.getUint16(at + 16) : 0;
         result.axes.push({
             tag: String.fromCharCode(
                 view.getUint8(at),
@@ -3193,7 +3240,8 @@ export function parseFvar(base64: string | null): FvarFacts {
             ),
             min: fixed(at + 4),
             default: fixed(at + 8),
-            max: fixed(at + 12)
+            max: fixed(at + 12),
+            hidden: (flags & 0x0001) !== 0
         });
     }
     const instancesOffset = axesOffset + axisCount * axisSize;
@@ -3206,6 +3254,35 @@ export function parseFvar(base64: string | null): FvarFacts {
         result.instances.push({ nameId: view.getUint16(at), coordinates });
     }
     return result;
+}
+
+/**
+ * Parse OpenType `avar` v1.0 segment maps: one array of `[from, to]` F2DOT14
+ * normalized coordinate pairs per axis, or `null` if absent/unreadable.
+ */
+export function parseAvar(
+    base64: string | null | undefined
+): Array<Array<[number, number]>> | null {
+    const view = bytesOf(base64);
+    if (!view || view.byteLength < 8) return null;
+    const axisCount = view.getUint16(6);
+    let offset = 8;
+    const maps: Array<Array<[number, number]>> = [];
+    for (let axis = 0; axis < axisCount; axis += 1) {
+        if (offset + 2 > view.byteLength) return null;
+        const pairCount = view.getUint16(offset);
+        offset += 2;
+        if (offset + pairCount * 4 > view.byteLength) return null;
+        const pairs: Array<[number, number]> = [];
+        for (let i = 0; i < pairCount; i += 1) {
+            const from = view.getInt16(offset) / 16384;
+            const to = view.getInt16(offset + 2) / 16384;
+            offset += 4;
+            pairs.push([from, to]);
+        }
+        maps.push(pairs);
+    }
+    return maps;
 }
 
 export function normalize(
@@ -4025,6 +4102,84 @@ export function compareBinaryWithModel(
     }
     digest.names = `${designer}|${binary.names['5']}|${os2?.vendor}|${revision}`;
 
+    // Axes: fvar axis order, min/default/max, hidden flag, and avar segment maps.
+    if (binary.tables.fvar) {
+        const expectedAxes = model.axes.filter((axis) => axis.min !== axis.max);
+        const actualTags = fvar.axes.map((axis) => axis.tag);
+        const expectedTags = expectedAxes.map((axis) => axis.tag);
+        if (JSON.stringify(actualTags) !== JSON.stringify(expectedTags)) {
+            problems.push(
+                `fvar axes ${actualTags.join(', ') || 'none'}, model ${expectedTags.join(', ') || 'none'}`
+            );
+        } else {
+            for (let i = 0; i < expectedAxes.length; i += 1) {
+                const exp = expectedAxes[i];
+                const act = fvar.axes[i];
+                if (
+                    Math.abs(act.min - exp.min) > 0.01 ||
+                    Math.abs(act.default - exp.default) > 0.01 ||
+                    Math.abs(act.max - exp.max) > 0.01
+                ) {
+                    problems.push(
+                        `fvar axis ${exp.tag} range [${act.min}, ${act.default}, ${act.max}], model [${exp.min}, ${exp.default}, ${exp.max}]`
+                    );
+                }
+                if (act.hidden !== Boolean(exp.hidden)) {
+                    problems.push(
+                        `fvar axis ${exp.tag} hidden=${act.hidden}, model ${Boolean(exp.hidden)}`
+                    );
+                }
+            }
+        }
+        const avarMaps = parseAvar(binary.tables.avar);
+        const norm1d = (v: number, lo: number, def: number, hi: number) => {
+            if (v === def) return 0;
+            if (v < def)
+                return def === lo ? 0 : Math.max(-1, (v - def) / (def - lo));
+            return hi === def ? 0 : Math.min(1, (v - def) / (hi - def));
+        };
+        for (let i = 0; i < expectedAxes.length; i += 1) {
+            const exp = expectedAxes[i];
+            if (!Array.isArray(exp.map) || exp.map.length < 2) {
+                continue;
+            }
+            const sorted = [...exp.map].sort((a, b) => a[0] - b[0]);
+            const dMin = sorted[0][1];
+            const dMax = sorted[sorted.length - 1][1];
+            const dDef =
+                sorted.find(([u]) => u === exp.default)?.[1] ?? exp.default;
+            const normalized = sorted.map(([u, d]): [number, number] => [
+                norm1d(u, exp.min, exp.default, exp.max),
+                norm1d(d, dMin, dDef, dMax)
+            ]);
+            const nonIdentity = normalized.filter(
+                ([from, to]) => Math.abs(from - to) > 0.001
+            );
+            if (!nonIdentity.length) {
+                continue;
+            }
+            const actualMap = avarMaps?.[i] ?? null;
+            if (!actualMap) {
+                problems.push(
+                    `avar missing segment map for axis ${exp.tag} with non-identity mapping`
+                );
+                continue;
+            }
+            for (const [expFrom, expTo] of nonIdentity) {
+                const matched = actualMap.some(
+                    ([actFrom, actTo]) =>
+                        Math.abs(actFrom - expFrom) <= 0.002 &&
+                        Math.abs(actTo - expTo) <= 0.002
+                );
+                if (!matched) {
+                    problems.push(
+                        `avar axis ${exp.tag} missing mapping (${expFrom.toFixed(3)} -> ${expTo.toFixed(3)}), got ${actualMap.map(([f, t]) => `${f.toFixed(3)}->${t.toFixed(3)}`).join(', ')}`
+                    );
+                }
+            }
+        }
+    }
+
     // Instances: fvar named instances, by name and coordinates.
     const actualInstances = fvar.instances
         .map(
@@ -4083,6 +4238,7 @@ export function confirmEditChanged(
     switch (edit.kind) {
         case 'outline':
         case 'width':
+        case 'segment-curve':
         case 'contour-add':
         case 'contour-remove':
         case 'contour-reverse':

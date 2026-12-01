@@ -1,8 +1,10 @@
 const {
     activeCompileFilterIds,
     discoverCompileFilters,
+    invalidateCompileFilterCache,
     linkedCompileFilterIds,
     linkedCompileFilters,
+    prepareCompileFilters,
     setLinkedCompileFilters
 } = require('../js/compile-filter-host.ts');
 
@@ -100,6 +102,86 @@ describe('compile filter links', () => {
             expect(result).toHaveLength(1);
             expect(result[0].id).toBe('de.yanone.harakat');
         } finally {
+            delete window.pyodide;
+        }
+    });
+
+    test('prepareCompileFilters strips station kerning and guides so kerning edits keep cachedFeatureKeyHash warm', async () => {
+        invalidateCompileFilterCache();
+        const runPythonAsync = jest.fn(async (code) => {
+            if (code.startsWith('_cp_compile_filters_discover')) {
+                return JSON.stringify([
+                    {
+                        id: 'de.yanone.harakat',
+                        name: 'Harakat',
+                        description: 'Positions Arabic marks',
+                        hasDrawing: false,
+                        hasPropagated: false,
+                        hasFont: true,
+                        hasSetup: false,
+                        hasTakedown: false,
+                        hasGuide: false
+                    }
+                ]);
+            }
+            return JSON.stringify({
+                drawings: {},
+                features: 'feature mkmk { } mkmk;'
+            });
+        });
+        const globals = new Map([
+            ['_cp_compile_filters_discover', () => '[]'],
+            ['_cp_compile_filters_run', () => '{}']
+        ]);
+        window.pyodide = {
+            runPythonAsync,
+            globals: {
+                has: (name) => globals.has(name),
+                get: (name) => globals.get(name)
+            }
+        };
+        const station = {
+            id: 'm1',
+            name: { dflt: 'Regular' },
+            location: { wght: 400 },
+            metrics: { Ascender: 800 },
+            format_specific: { keep: 1 },
+            kerning: { 'a,b': -40 },
+            kerning_rtl: { 'alef-ar,beh-ar': -50 },
+            guides: [{ x: 0, y: 500, angle: 0 }]
+        };
+        window.currentFontModel = {
+            upm: 1000,
+            format_specific: {
+                [KEY]: [{ id: 'de.yanone.harakat', active: true }]
+            },
+            axes: [],
+            features: {},
+            stations: [station],
+            glyphs: []
+        };
+        try {
+            await discoverCompileFilters();
+            runPythonAsync.mockClear();
+
+            const first = await prepareCompileFilters(null);
+            expect(first.features).toBe('feature mkmk { } mkmk;');
+            expect(runPythonAsync).toHaveBeenCalledTimes(1);
+            const firstCallArg = runPythonAsync.mock.calls[0][0];
+            expect(firstCallArg).not.toContain('kerning_rtl');
+            expect(firstCallArg).not.toContain('alef-ar,beh-ar');
+            expect(firstCallArg).not.toContain('"guides"');
+
+            // Mutate kerning and guides; cache hash must stay identical (0 extra Python calls).
+            station.kerning['a,b'] = -90;
+            station.kerning_rtl['alef-ar,beh-ar'] = -120;
+            station.guides.push({ x: 10, y: 200, angle: 0 });
+            const second = await prepareCompileFilters(null);
+            expect(second.features).toBe('feature mkmk { } mkmk;');
+            expect(runPythonAsync).toHaveBeenCalledTimes(1);
+        } finally {
+            invalidateCompileFilterCache();
+            delete window.currentFontModel;
             delete window.pyodide;
         }
     });

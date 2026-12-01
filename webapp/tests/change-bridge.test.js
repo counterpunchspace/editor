@@ -8501,7 +8501,9 @@ describe('syncGlyphFromJson', () => {
             transactionLabel: 'Drag anchor',
             oldValue: 700,
             newValue: 725,
-            expectedPath: 'glyphs.A:layers.layer-1:anchors.0.y',
+            expectedPath: expect.stringMatching(
+                /^glyphs\.A:layers\.layer-1:anchors\.[^.]+\.y$/
+            ),
             expectedVisualAnchorSide: null
         },
         {

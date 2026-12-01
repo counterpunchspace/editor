@@ -56,6 +56,8 @@ function pushFormatSpecificMetricKeys(
     pushKey(format.metric_left);
     pushKey(format.metric_right);
     pushKey(format.metric_width);
+    pushKey(format['com.schriftgestalt.Glyphs.metricLeft']);
+    pushKey(format['com.schriftgestalt.Glyphs.metricRight']);
 }
 
 function collectMetricsKeyStrings(glyph: Record<string, unknown>): string[] {
@@ -1810,7 +1812,9 @@ export function depsNeedUpdate(path: Array<string | number>): boolean {
         changedField === 'widthMetricsKey' ||
         changedField === 'metric_left' ||
         changedField === 'metric_right' ||
-        changedField === 'metric_width'
+        changedField === 'metric_width' ||
+        changedField === 'com.schriftgestalt.Glyphs.metricLeft' ||
+        changedField === 'com.schriftgestalt.Glyphs.metricRight'
     ) {
         return true;
     }

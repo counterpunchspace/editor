@@ -273,17 +273,20 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
 }
 
 fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice = bytes.get(offset..offset + 2)?;
+    let end = offset.checked_add(2)?;
+    let slice = bytes.get(offset..end)?;
     Some(u16::from_be_bytes([slice[0], slice[1]]))
 }
 
 fn read_i16_be(bytes: &[u8], offset: usize) -> Option<i16> {
-    let slice = bytes.get(offset..offset + 2)?;
+    let end = offset.checked_add(2)?;
+    let slice = bytes.get(offset..end)?;
     Some(i16::from_be_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset + 4)?;
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
@@ -486,7 +489,8 @@ fn parse_gvar(bytes: &[u8]) -> Option<ParsedGvar<'_>> {
     let data_array_offset = read_u32_be(bytes, 16)? as usize;
 
     let shared_len = shared_tuple_count.checked_mul(axis_count)?.checked_mul(2)?;
-    let shared_tuples_raw = bytes.get(shared_tuples_offset..shared_tuples_offset + shared_len)?;
+    let shared_end = shared_tuples_offset.checked_add(shared_len)?;
+    let shared_tuples_raw = bytes.get(shared_tuples_offset..shared_end)?;
     let data_array = bytes.get(data_array_offset..)?;
 
     let is_long = (flags & 1) != 0;
@@ -530,27 +534,29 @@ fn rewrite_gvar_glyph_data(
         return None;
     }
     let tuple_count = (tuple_var_count_raw & TUPLE_INDEX_MASK) as usize;
-    let tuple_bytes = axis_count * 2;
+    let tuple_bytes = axis_count.checked_mul(2)?;
 
     let mut new_headers = Vec::with_capacity(orig_data_offset);
     let mut pos = 4usize;
 
     for _ in 0..tuple_count {
         let var_data_size = read_u16_be(mini_data, pos)?;
-        let mut tuple_index = read_u16_be(mini_data, pos + 2)?;
-        pos += 4;
+        let mut tuple_index = read_u16_be(mini_data, pos.checked_add(2)?)?;
+        pos = pos.checked_add(4)?;
 
         let has_embedded_peak = (tuple_index & EMBEDDED_PEAK_TUPLE) != 0;
         let has_intermediate = (tuple_index & INTERMEDIATE_REGION) != 0;
 
         let peak_slice: Option<&[u8]> = if has_embedded_peak {
-            let s = mini_data.get(pos..pos + tuple_bytes)?;
-            pos += tuple_bytes;
+            let peak_end = pos.checked_add(tuple_bytes)?;
+            let s = mini_data.get(pos..peak_end)?;
+            pos = peak_end;
             Some(s)
         } else {
             let shared_idx = (tuple_index & TUPLE_INDEX_MASK) as usize;
             let start = shared_idx.checked_mul(tuple_bytes)?;
-            let mini_peak = mini_shared_tuples.get(start..start + tuple_bytes)?;
+            let end = start.checked_add(tuple_bytes)?;
+            let mini_peak = mini_shared_tuples.get(start..end)?;
             if let Some(&base_idx) = base_shared_map.get(mini_peak) {
                 tuple_index = (tuple_index & !TUPLE_INDEX_MASK) | base_idx;
                 None
@@ -561,8 +567,10 @@ fn rewrite_gvar_glyph_data(
         };
 
         let intermediate_slice: Option<&[u8]> = if has_intermediate {
-            let s = mini_data.get(pos..pos + tuple_bytes * 2)?;
-            pos += tuple_bytes * 2;
+            let inter_len = tuple_bytes.checked_mul(2)?;
+            let inter_end = pos.checked_add(inter_len)?;
+            let s = mini_data.get(pos..inter_end)?;
+            pos = inter_end;
             Some(s)
         } else {
             None
@@ -617,7 +625,7 @@ fn splice_gvar(
         None => None,
     };
 
-    let tuple_bytes = base.axis_count * 2;
+    let tuple_bytes = base.axis_count.checked_mul(2)?;
     let base_shared_map: HashMap<&[u8], u16> = if mini.is_some() {
         // TupleVariationHeader's shared-tuple index is 12 bits (`TUPLE_INDEX_MASK = 0x0FFF`);
         // indices >= 4096 would collide with EMBEDDED_PEAK_TUPLE / INTERMEDIATE_REGION /
@@ -626,10 +634,13 @@ fn splice_gvar(
             base.shared_tuple_count.min((TUPLE_INDEX_MASK as usize) + 1);
         let mut map = HashMap::with_capacity(addressable_shared_tuples);
         for idx in 0..addressable_shared_tuples {
-            if let Some(slice) = base
-                .shared_tuples_raw
-                .get(idx * tuple_bytes..(idx + 1) * tuple_bytes)
-            {
+            let Some(start) = idx.checked_mul(tuple_bytes) else {
+                break;
+            };
+            let Some(end) = start.checked_add(tuple_bytes) else {
+                break;
+            };
+            if let Some(slice) = base.shared_tuples_raw.get(start..end) {
                 map.entry(slice).or_insert(idx as u16);
             }
         }
@@ -1066,6 +1077,24 @@ mod tests {
             rewrite_gvar_glyph_data(&malformed, 1, &shared, &base_shared_map),
             None,
             "malformed gvar header extending past orig_data_offset must return None"
+        );
+    }
+
+    #[test]
+    fn m35_fast_ttf_patch_guards_overflowing_offsets() {
+        assert_eq!(read_u16_be(&[0, 1], usize::MAX), None);
+        assert_eq!(read_i16_be(&[0, 1], usize::MAX - 1), None);
+        assert_eq!(read_u32_be(&[0, 1, 2, 3], usize::MAX - 2), None);
+
+        // Overflowing axis_count * 2 in rewrite_gvar_glyph_data must return None.
+        let mut mini = Vec::new();
+        mini.extend_from_slice(&1u16.to_be_bytes());
+        mini.extend_from_slice(&8u16.to_be_bytes());
+        mini.extend_from_slice(&0u16.to_be_bytes());
+        mini.extend_from_slice(&EMBEDDED_PEAK_TUPLE.to_be_bytes());
+        assert_eq!(
+            rewrite_gvar_glyph_data(&mini, usize::MAX, &[], &HashMap::new()),
+            None
         );
     }
 }

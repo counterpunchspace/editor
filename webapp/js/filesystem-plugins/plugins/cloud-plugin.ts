@@ -169,11 +169,9 @@ export {
     glyphNameForCloudDocument,
     escapeCloudTooltipText,
     formatCloudStatusTooltipHtml,
-    canonicalizeCloudExportFontJson,
     validateCloudExportForFontOpen,
     glyphIdsFromCoreJson,
     catalogEntriesFromCoreJson,
-    glyphDocumentIdsFromCoreJson,
     getCloudFontJsonFromBridge,
     assertCloudBridgeStateCanBeSaved,
     estimateCloudTransferTimeoutMs,
@@ -2826,6 +2824,9 @@ export class CloudPlugin extends FilesystemPlugin {
         const idToName = new Map(
             catalog.map((entry) => [entry.glyphId, entry.name])
         );
+        const nameToId = new Map(
+            catalog.map((entry) => [entry.name, entry.glyphId])
+        );
         const previousWorkingIds = (
             bridge.listSparseWorkingGlyphIds?.() ?? []
         ).filter((glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId)));
@@ -3022,13 +3023,13 @@ export class CloudPlugin extends FilesystemPlugin {
                 planner: input.purpose === 'compile' ? 'compile' : 'ui',
                 visibleIds:
                     input.purpose === 'compile'
-                        ? resolveHydrationSeeds({
-                              fontJson,
-                              glyphNames: input.glyphNames
-                          }).seedIds.filter(
-                              (glyphId) =>
-                                  !isDeletedOrEmptied(glyphDocumentId(glyphId))
-                          )
+                        ? [
+                              ...new Set(
+                                  (input.glyphNames || [])
+                                      .map((name) => nameToId.get(name))
+                                      .filter((id): id is string => Boolean(id))
+                              )
+                          ]
                         : undefined,
                 fetchGlyphs: async (documentIds) => {
                     if (!credentials) {

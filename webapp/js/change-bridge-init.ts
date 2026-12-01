@@ -1982,7 +1982,13 @@ export function recomposeStaleComposites(
         builtFromResidentInner(glyphName, new Set<string>()).value;
     const skippedKeys = new Set(stillPending.map(cascadeTargetKey));
     const rebuilt: CascadeDrawingTarget[] = [];
+    const sourceDataCache = new WeakMap<object, unknown>();
     for (const glyphName of candidates) {
+        // Only from glyphs whose documents this window holds, at
+        // every level of nesting.
+        if (!builtFromResident(glyphName)) {
+            continue;
+        }
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
             const target = { glyphName, layerId: String(drawing?.id ?? '') };
@@ -2019,21 +2025,23 @@ export function recomposeStaleComposites(
                 skippedKeys.add(key);
                 continue;
             }
-            if (
-                !drawing.isAutomaticAlignedDrawing?.() ||
-                // Only from glyphs whose documents this window holds, at
-                // every level of nesting.
-                !builtFromResident(glyphName)
-            ) {
+            if (!drawing.isAutomaticAlignedDrawing?.()) {
                 continue;
             }
             let mutated = false;
             withSuppressedModelRecording(() => {
                 drawing.invalidateContentCaches?.();
                 drawing.invalidateLayoutCache?.();
-                mutated = drawing.rebuildAutomaticComposition?.() === true;
+                mutated =
+                    drawing.rebuildAutomaticComposition?.(sourceDataCache) ===
+                    true;
             });
             if (mutated) {
+                const cacheKey =
+                    drawing.getAutomaticCompositionSourceCacheKey?.();
+                if (cacheKey && typeof cacheKey === 'object') {
+                    sourceDataCache.delete(cacheKey);
+                }
                 rebuilt.push(target);
             }
         }

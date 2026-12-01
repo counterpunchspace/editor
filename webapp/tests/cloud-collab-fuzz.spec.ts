@@ -1299,7 +1299,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             glyphNames: FUZZ_GLYPHS,
                                             fixedLocation:
                                                 FUZZ_COMPARE_LOCATION,
-                                            deferFixedOutlinesUntilClean: true,
+                                            deferFixedOutlinesUntilClean: false,
                                             awaitCleanMs: 1200
                                         }
                                     }),
@@ -1329,7 +1329,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             glyphNames: FUZZ_GLYPHS,
                                             fixedLocation:
                                                 FUZZ_COMPARE_LOCATION,
-                                            deferFixedOutlinesUntilClean: true,
+                                            deferFixedOutlinesUntilClean: false,
                                             awaitCleanMs: 1200
                                         }
                                     }),
@@ -2070,23 +2070,133 @@ test.describe('cloud collaboration fuzz', () => {
             const nodeEdit = (
                 kind: 'node-insert' | 'node-remove' | 'smooth'
             ): FuzzEdit => {
-                const contours = contoursOf(P).filter(
-                    (index) =>
-                        kind !== 'node-remove' ||
-                        shapesOf(P, 'M1')[index].nodes.length > 3
-                );
+                if (kind === 'node-remove') {
+                    // Only remove Line nodes (never OffCurve/Curve) so cubic
+                    // curves on P never lose a single handle.
+                    const removable: Array<{ shape: number; node: number }> =
+                        [];
+                    for (const shape of contoursOf(P)) {
+                        const nodes: any[] = shapesOf(P, 'M1')[shape].nodes;
+                        const onCurves = nodes.filter(
+                            (n) => n[2] !== 'O'
+                        ).length;
+                        if (onCurves <= 3) continue;
+                        nodes.forEach((n, idx) => {
+                            const prev =
+                                nodes[(idx - 1 + nodes.length) % nodes.length];
+                            const next = nodes[(idx + 1) % nodes.length];
+                            if (
+                                n[2] === 'L' &&
+                                prev[2] !== 'O' &&
+                                next[2] !== 'O'
+                            ) {
+                                removable.push({ shape, node: idx });
+                            }
+                        });
+                    }
+                    if (!removable.length) {
+                        return contourAddEdit();
+                    }
+                    const chosen = pick(removable);
+                    return {
+                        kind,
+                        glyph: P,
+                        master: pick(FUZZ_STATIONS).id,
+                        shape: chosen.shape,
+                        node: chosen.node
+                    };
+                }
+                if (kind === 'node-insert') {
+                    // Only insert a Line node before a Line node whose
+                    // predecessor is not OffCurve, so cubic segments stay intact.
+                    const insertable: Array<{ shape: number; node: number }> =
+                        [];
+                    for (const shape of contoursOf(P)) {
+                        const nodes: any[] = shapesOf(P, 'M1')[shape].nodes;
+                        nodes.forEach((n, idx) => {
+                            const prev =
+                                nodes[(idx - 1 + nodes.length) % nodes.length];
+                            if (n[2] === 'L' && prev[2] !== 'O') {
+                                insertable.push({ shape, node: idx });
+                            }
+                        });
+                    }
+                    if (!insertable.length) {
+                        return contourAddEdit();
+                    }
+                    const chosen = pick(insertable);
+                    return {
+                        kind,
+                        glyph: P,
+                        master: pick(FUZZ_STATIONS).id,
+                        shape: chosen.shape,
+                        node: chosen.node
+                    };
+                }
+                const contours = contoursOf(P);
                 if (!contours.length) {
                     return contourAddEdit();
                 }
                 const shape = pick(contours);
+                const nodes: any[] = shapesOf(P, 'M1')[shape].nodes;
+                const candidates = nodes
+                    .map((n, idx) => (n[2] !== 'O' ? idx : -1))
+                    .filter((idx) => idx >= 0);
                 return {
                     kind,
                     glyph: P,
                     master: pick(FUZZ_STATIONS).id,
                     shape,
-                    node: Math.floor(
-                        random() * shapesOf(P, 'M1')[shape].nodes.length
-                    )
+                    node: candidates.length
+                        ? pick(candidates)
+                        : Math.floor(random() * nodes.length)
+                };
+            };
+            const segmentCurveEdit = (): FuzzEdit => {
+                // Convert a horizontal line segment on P to a cubic curve with
+                // a deterministic Y-bow on its two OffCurve handles.
+                const candidates: Array<{ shape: number; segment: number }> =
+                    [];
+                for (const shape of contoursOf(P)) {
+                    const shapeObj = shapesOf(P, 'M1')[shape];
+                    const nodes: any[] = shapeObj.nodes ?? [];
+                    const n = nodes.length;
+                    const firstOn = nodes.findIndex((node) => node[2] !== 'O');
+                    if (firstOn < 0 || n < 3) continue;
+                    const steps = shapeObj.closed !== false ? n : n - 1;
+                    let prev = nodes[firstOn];
+                    let segIdx = 0;
+                    let sawOff = false;
+                    for (let s = 1; s <= steps; s += 1) {
+                        const cur = nodes[(firstOn + s) % n];
+                        if (cur[2] === 'O') {
+                            sawOff = true;
+                            continue;
+                        }
+                        if (
+                            !sawOff &&
+                            cur[2] === 'L' &&
+                            Math.abs(prev[1] - cur[1]) < 1e-3 &&
+                            Math.abs(prev[0] - cur[0]) >= 20
+                        ) {
+                            candidates.push({ shape, segment: segIdx });
+                        }
+                        prev = cur;
+                        segIdx += 1;
+                        sawOff = false;
+                    }
+                }
+                if (!candidates.length) {
+                    return contourAddEdit();
+                }
+                const chosen = pick(candidates);
+                return {
+                    kind: 'segment-curve',
+                    glyph: P,
+                    master: pick(FUZZ_STATIONS).id,
+                    shape: chosen.shape,
+                    segment: chosen.segment,
+                    bow: pick([-20, 20])
                 };
             };
             const contourEdit = (
@@ -2384,13 +2494,29 @@ test.describe('cloud collaboration fuzz', () => {
                     value
                 };
             };
-            const metricsKeyEdit = (): FuzzEdit => ({
-                kind: 'metrics-key',
-                glyph: P,
-                master: FUZZ_STATIONS[0].id,
-                side: 'right',
-                value: (snapshot.props[P] as any)?.rightMetricsKey ? null : '=o'
-            });
+            const metricsKeyEdit = (): FuzzEdit => {
+                const side = pick(['left', 'right'] as const);
+                const scope = pick(['glyph', 'drawing'] as const);
+                const master = pick(FUZZ_STATIONS).id;
+                const pProps = (snapshot.props[P] ?? {}) as any;
+                const current =
+                    scope === 'drawing'
+                        ? pProps.layers?.[master]?.[side === 'left' ? 4 : 5]
+                        : pProps[`${side}MetricsKey`];
+                const nextValue = current
+                    ? null
+                    : scope === 'drawing'
+                      ? '==o'
+                      : '=o';
+                return {
+                    kind: 'metrics-key',
+                    glyph: P,
+                    master,
+                    side,
+                    scope,
+                    value: nextValue
+                };
+            };
             const freeDrawingEdit = (): FuzzEdit => {
                 const free = Object.entries(layersOf(P))
                     .filter(([, layer]) => layer[0] === 'FreeFloating')
@@ -2610,6 +2736,11 @@ test.describe('cloud collaboration fuzz', () => {
                     weight: 1,
                     make: () => nodeEdit('smooth')
                 },
+                {
+                    kinds: ['segment-curve'],
+                    weight: 2,
+                    make: segmentCurveEdit
+                },
                 { kinds: ['contour-add'], weight: 2, make: contourAddEdit },
                 {
                     kinds: ['contour-remove'],
@@ -2782,6 +2913,7 @@ test.describe('cloud collaboration fuzz', () => {
             const isClean = (item: HistoryItem) => {
                 const structural = structurallyEditedGlyphs(item);
                 const drawingSet = drawingSetChangedGlyphs(item);
+                const touchesFeatureCode = item.changed.includes('features');
                 return changeLog.every(
                     (change) =>
                         change.step <= item.step ||
@@ -2789,6 +2921,10 @@ test.describe('cloud collaboration fuzz', () => {
                         (!change.keys.some((key) =>
                             item.changed.includes(key)
                         ) &&
+                            !(
+                                touchesFeatureCode &&
+                                change.keys.includes('featureset')
+                            ) &&
                             !change.keys.some(
                                 (key) =>
                                     !item.changed.includes(key) &&
@@ -3416,7 +3552,14 @@ test.describe('cloud collaboration fuzz', () => {
                         !item.undone &&
                         undoableFromGlyphs(item)
                 );
-                // Undone edits redoable from their own surface.
+                const ownFeature = items.filter(
+                    (item) =>
+                        item.group === group &&
+                        !item.undone &&
+                        item.historyGlyph === '#feature'
+                );
+                // Undone edits redoable from their own surface (FH-30:
+                // `#feature` is isolated from canvas surfaces).
                 const redoable = (redoStacks.get(group) ?? []).filter(
                     (undone) =>
                         undoableFromGlyphs(undone) &&
@@ -3426,27 +3569,67 @@ test.describe('cloud collaboration fuzz', () => {
                             undone.master
                         ).includes(undone)
                 );
+                const redoableFeature = (redoStacks.get(group) ?? []).filter(
+                    (undone) =>
+                        undone.historyGlyph === '#feature' &&
+                        !items.some(
+                            (other) =>
+                                other.group === group &&
+                                other.historyGlyph === '#feature' &&
+                                other.step > (undone.undoneAt ?? -1)
+                        )
+                );
                 let edit: FuzzEdit;
                 let target: HistoryItem | null = null;
                 let crossUser = false;
-                if (roll < 0.2 && own.length) {
-                    // Undo this history’s latest edit on a glyph, or its
-                    // latest font-wide edit, whichever came last.
-                    const picked = pick(own);
-                    const glyph = picked.historyGlyph ?? 'a';
-                    target = undoTargetIn(own, glyph)!;
-                    edit = { kind: 'undo', glyph, master: target.master };
-                } else if (roll < 0.28 && redoable.length) {
-                    target = redoable.reduce((latest, item) =>
-                        (item.undoneAt ?? 0) > (latest.undoneAt ?? 0)
-                            ? item
-                            : latest
-                    );
-                    edit = {
-                        kind: 'redo',
-                        glyph: target.historyGlyph ?? 'a',
-                        master: target.master
-                    };
+                if (roll < 0.2 && (own.length || ownFeature.length)) {
+                    if (ownFeature.length && (!own.length || random() < 0.2)) {
+                        target = ownFeature.at(-1)!;
+                        edit = {
+                            kind: 'undo',
+                            glyph: 'a',
+                            master: target.master,
+                            historyTargetKey: 'feature:ss01:1'
+                        };
+                    } else {
+                        // Undo this history’s latest edit on a glyph, or its
+                        // latest font-wide edit, whichever came last.
+                        const picked = pick(own);
+                        const glyph = picked.historyGlyph ?? 'a';
+                        target = undoTargetIn(own, glyph)!;
+                        edit = { kind: 'undo', glyph, master: target.master };
+                    }
+                } else if (
+                    roll < 0.28 &&
+                    (redoable.length || redoableFeature.length)
+                ) {
+                    if (
+                        redoableFeature.length &&
+                        (!redoable.length || random() < 0.25)
+                    ) {
+                        target = redoableFeature.reduce((latest, item) =>
+                            (item.undoneAt ?? 0) > (latest.undoneAt ?? 0)
+                                ? item
+                                : latest
+                        );
+                        edit = {
+                            kind: 'redo',
+                            glyph: 'a',
+                            master: target.master,
+                            historyTargetKey: 'feature:ss01:1'
+                        };
+                    } else {
+                        target = redoable.reduce((latest, item) =>
+                            (item.undoneAt ?? 0) > (latest.undoneAt ?? 0)
+                                ? item
+                                : latest
+                        );
+                        edit = {
+                            kind: 'redo',
+                            glyph: target.historyGlyph ?? 'a',
+                            master: target.master
+                        };
+                    }
                 } else if (roll < 0.36) {
                     // Undo on a glyph whose history this window does not own:
                     // the collaborators’ edits there must stay.
@@ -3624,12 +3807,16 @@ test.describe('cloud collaboration fuzz', () => {
                     );
 
                 if (edit.kind === 'undo' || edit.kind === 'redo') {
-                    const ownItems =
-                        edit.kind === 'undo'
-                            ? items.filter(
-                                  (item) => item.group === group && !item.undone
-                              )
-                            : redoableFrom(group, edit.glyph, edit.master);
+                    const isFeatureSurface = Boolean(edit.historyTargetKey);
+                    const ownItems = isFeatureSurface
+                        ? edit.kind === 'undo'
+                            ? ownFeature
+                            : redoableFeature
+                        : edit.kind === 'undo'
+                          ? items.filter(
+                                (item) => item.group === group && !item.undone
+                            )
+                          : redoableFrom(group, edit.glyph, edit.master);
                     // A replay also recomposes automatic composites built on
                     // the glyph it restores, even ones its edit did not
                     // touch: keys that changed only in what alignment
@@ -3639,6 +3826,19 @@ test.describe('cloud collaboration fuzz', () => {
                     // the current reference glyph (already checked by
                     // `metricsKeyMismatches`).
                     const metricsKeyChangedGlyphs = new Set<string>();
+                    const layerMetricsKeysOf = (propsObj: any) =>
+                        Object.entries(
+                            (propsObj?.layers ?? {}) as Record<
+                                string,
+                                unknown[]
+                            >
+                        )
+                            .sort(([a], [b]) => a.localeCompare(b))
+                            .map(([id, entry]) => [
+                                id,
+                                entry?.[4] ?? null,
+                                entry?.[5] ?? null
+                            ]);
                     for (const key of changed) {
                         if (!key.startsWith('props:')) {
                             continue;
@@ -3653,7 +3853,9 @@ test.describe('cloud collaboration fuzz', () => {
                             prevProps?.leftMetricsKey !==
                                 nextProps?.leftMetricsKey ||
                             prevProps?.rightMetricsKey !==
-                                nextProps?.rightMetricsKey
+                                nextProps?.rightMetricsKey ||
+                            JSON.stringify(layerMetricsKeysOf(prevProps)) !==
+                                JSON.stringify(layerMetricsKeysOf(nextProps))
                         ) {
                             metricsKeyChangedGlyphs.add(
                                 key.slice('props:'.length)
@@ -3680,21 +3882,26 @@ test.describe('cloud collaboration fuzz', () => {
                         for (const [glyph, glyphProps] of Object.entries(
                             snapshot.props
                         )) {
-                            const leftKey = parseMetricsKey(
+                            const glyphLeftKey = parseMetricsKey(
                                 (glyphProps as any)?.leftMetricsKey
                             );
-                            const rightKey = parseMetricsKey(
+                            const glyphRightKey = parseMetricsKey(
                                 (glyphProps as any)?.rightMetricsKey
                             );
-                            if (!leftKey && !rightKey) {
-                                continue;
-                            }
+                            const layerMeta = ((glyphProps as any)?.layers ??
+                                {}) as Record<string, unknown[]>;
                             const prefix = `${glyph}/`;
                             for (const key of changedLayers) {
                                 if (!key.startsWith(prefix)) {
                                     continue;
                                 }
                                 const layer = key.slice(prefix.length);
+                                const leftKey =
+                                    parseMetricsKey(layerMeta[layer]?.[4]) ??
+                                    glyphLeftKey;
+                                const rightKey =
+                                    parseMetricsKey(layerMeta[layer]?.[5]) ??
+                                    glyphRightKey;
                                 const leftHit =
                                     !!leftKey &&
                                     changedLayers.has(`${leftKey[0]}/${layer}`);
@@ -3871,7 +4078,9 @@ test.describe('cloud collaboration fuzz', () => {
                     // and font-wide scopes; there only the author rule holds.
                     const certain =
                         !!target &&
-                        target.historyGlyph === edit.glyph &&
+                        (isFeatureSurface
+                            ? target.historyGlyph === '#feature'
+                            : target.historyGlyph === edit.glyph) &&
                         ownItems.at(-1) === target;
                     if (
                         target &&
@@ -4489,8 +4698,16 @@ test.describe('cloud collaboration fuzz', () => {
                     const widthM2Before = pM2Before.width;
                     const pProps = (snapshot.props[P] ?? {}) as any;
                     const pHasMetricsKey = Boolean(
-                        pProps.leftMetricsKey || pProps.rightMetricsKey
+                        pProps.leftMetricsKey ||
+                        pProps.rightMetricsKey ||
+                        pProps.layers?.M2?.[4] ||
+                        pProps.layers?.M2?.[5]
                     );
+                    const pHasM1LeftKey = Boolean(
+                        pProps.leftMetricsKey || pProps.layers?.M1?.[4]
+                    );
+                    const m1Node0Dx = pHasM1LeftKey ? 0 : 7;
+                    const m1Node2Dx = pHasM1LeftKey ? 0 : -5;
                     const m2Node0Before = [
                         ...(pM2Before?.shapes?.[firstContourIdx]?.nodes?.[0] ??
                             [])
@@ -4535,7 +4752,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 master: 'M1',
                                 shape: firstContourIdx,
                                 node: 0,
-                                dx: 7,
+                                dx: m1Node0Dx,
                                 dy: 3
                             }
                         ],
@@ -4547,7 +4764,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 master: 'M1',
                                 shape: firstContourIdx,
                                 node: 2,
-                                dx: -5,
+                                dx: m1Node2Dx,
                                 dy: 9
                             }
                         ],
@@ -4584,11 +4801,11 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         pM1After.shapes[firstContourIdx].nodes[0].slice(0, 2),
                         'same glyph burst: M node 0 survived'
-                    ).toEqual([node0Before[0] + 7, node0Before[1] + 3]);
+                    ).toEqual([node0Before[0] + m1Node0Dx, node0Before[1] + 3]);
                     expect(
                         pM1After.shapes[firstContourIdx].nodes[2].slice(0, 2),
                         'same glyph burst: I node 2 survived'
-                    ).toEqual([node2Before[0] - 5, node2Before[1] + 9]);
+                    ).toEqual([node2Before[0] + m1Node2Dx, node2Before[1] + 9]);
                     if (pHasMetricsKey) {
                         expect(
                             pM2After.shapes[firstContourIdx].nodes[0].slice(
@@ -4750,11 +4967,17 @@ test.describe('cloud collaboration fuzz', () => {
                 if (pContour !== undefined && pNodesBefore.length >= 3) {
                     const n0Before = [...pNodesBefore[0]];
                     const n2Before = [...pNodesBefore[2]];
+                    const pProps = (snapshot.props[P] ?? {}) as any;
+                    const pHasM1LeftKey = Boolean(
+                        pProps.leftMetricsKey || pProps.layers?.M1?.[4]
+                    );
+                    const n0Dx = pHasM1LeftKey ? 0 : 11;
+                    const n2Dx = pHasM1LeftKey ? 0 : -9;
                     record('I+L2 offline');
                     await inviteeContext.setOffline(true);
                     try {
                         record(
-                            `offline linked relay: L2 moves ${P}/M1 node 0 by (11, -7)`
+                            `offline linked relay: L2 moves ${P}/M1 node 0 by (${n0Dx}, -7)`
                         );
                         await applyFuzzEdit(
                             inviteeLinkedPage,
@@ -4764,13 +4987,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 master: 'M1',
                                 shape: pContour,
                                 node: 0,
-                                dx: 11,
+                                dx: n0Dx,
                                 dy: -7
                             },
                             { awaitCloud: false }
                         );
                         record(
-                            `while I+L2 offline: M moves ${P}/M1 node 2 by (-9, 5)`
+                            `while I+L2 offline: M moves ${P}/M1 node 2 by (${n2Dx}, 5)`
                         );
                         await applyFuzzEdit(mainPage, {
                             kind: 'outline',
@@ -4778,7 +5001,7 @@ test.describe('cloud collaboration fuzz', () => {
                             master: 'M1',
                             shape: pContour,
                             node: 2,
-                            dx: -9,
+                            dx: n2Dx,
                             dy: 5
                         });
                     } finally {
@@ -4793,11 +5016,11 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         pNodesAfter[0].slice(0, 2),
                         'I+L2 offline relay: L2 node 0 edit survived'
-                    ).toEqual([n0Before[0] + 11, n0Before[1] - 7]);
+                    ).toEqual([n0Before[0] + n0Dx, n0Before[1] - 7]);
                     expect(
                         pNodesAfter[2].slice(0, 2),
                         'I+L2 offline relay: M node 2 edit survived'
-                    ).toEqual([n2Before[0] - 9, n2Before[1] + 5]);
+                    ).toEqual([n2Before[0] + n2Dx, n2Before[1] + 5]);
                     step++;
                 }
             }
@@ -4871,7 +5094,53 @@ test.describe('cloud collaboration fuzz', () => {
             await applyFuzzEdit(inviteeLinkedPage, afterReload);
             snapshot = await checkAll('edit after L2 reload');
 
-            // ── Phase 4b: an axis is added ───────────────────────────────
+            // ── Phase 4a: main window I reloads while linked L2 stays open ─
+            record('I reload while L2 stays open');
+            inviteeErrors.length = 0;
+            await inviteePage.reload();
+            await waitForCanvasReady(inviteePage);
+            await waitForFontLoaded(inviteePage);
+            await waitForOpenSessionReady(inviteePage, assetId);
+            await waitForBridgeReady(inviteePage);
+            await inviteePage.waitForFunction(
+                () =>
+                    (window as any).cloudPlugin?.connectionStatus ===
+                    'connected',
+                undefined,
+                { timeout: 60000 }
+            );
+            await installEditingFontCompileTracker(inviteePage);
+            await waitForEditingCompile(inviteePage);
+            await openEditor(inviteePage);
+            await loadCatalogGlyphs(inviteePage);
+            await waitForWindowSyncPeers(inviteePage, inviteeLinkedPage);
+            await expect
+                .poll(
+                    () =>
+                        inviteeLinkedPage.evaluate(() => ({
+                            canMutate:
+                                (
+                                    window as any
+                                ).cloudPlugin?.canMutateCurrentAsset?.() ===
+                                true,
+                            hasBanner: !!document.getElementById(
+                                'linked-make-main-banner'
+                            )
+                        })),
+                    {
+                        timeout: 30000,
+                        message:
+                            'L2 clears main-missing banner and regains editability after I reloads'
+                    }
+                )
+                .toEqual({ canMutate: true, hasBanner: false });
+            const afterMainReload = outlineEdit('o');
+            record(`after I reload: L2 ${describeFuzzEdit(afterMainReload)}`);
+            await paintTiles();
+            await applyFuzzEdit(inviteeLinkedPage, afterMainReload);
+            snapshot = await checkAll('edit on L2 after I reload');
+
+            // ── Phase 4b: an axis is added, edited, mapped and reordered ───
             // Font Info's Add axis without station copies: every station and
             // instance sits at the new axis's default, so no glyph changes.
             record('axis: O2 adds a width axis');
@@ -4906,11 +5175,58 @@ test.describe('cloud collaboration fuzz', () => {
             });
             snapshot = await checkAll('axis range edited');
             expect(
-                ((snapshot.font as any).axes ?? []).find(
-                    (axis: any) => axis[0] === 'wdth'
-                ),
+                ((snapshot.font as any).axes ?? [])
+                    .find((axis: any) => axis[0] === 'wdth')
+                    ?.slice(0, 4),
                 'wdth axis max updated'
             ).toEqual(['wdth', 75, 100, 150]);
+            record('axis: M hides wdth axis');
+            await mainPage.evaluate(async () => {
+                const w = window as any;
+                w.fontInfoManager.commitAxisHiddenValue(1, true);
+                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+            });
+            snapshot = await checkAll('axis hidden edited');
+            expect(
+                ((snapshot.font as any).axes ?? []).find(
+                    (axis: any) => axis[0] === 'wdth'
+                )?.[4],
+                'wdth axis hidden flag updated'
+            ).toBe(true);
+            record('axis: L1 sets non-linear wdth mapping (avar)');
+            await linkedPage.evaluate(async () => {
+                const w = window as any;
+                w.fontInfoManager.commitAxisMapValue(1, [
+                    [75, 75],
+                    [100, 100],
+                    [125, 110],
+                    [150, 150]
+                ]);
+                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+            });
+            snapshot = await checkAll('axis mapping edited');
+            expect(
+                ((snapshot.font as any).axes ?? []).find(
+                    (axis: any) => axis[0] === 'wdth'
+                )?.[5],
+                'wdth axis mapping updated'
+            ).toEqual([
+                [75, 75],
+                [100, 100],
+                [125, 110],
+                [150, 150]
+            ]);
+            record('axis: O2 reorders wdth ahead of wght');
+            await reopenedSecond.evaluate(async () => {
+                const w = window as any;
+                w.fontInfoManager.reorderAxesList(1, 0);
+                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+            });
+            snapshot = await checkAll('axes reordered');
+            expect(
+                ((snapshot.font as any).axes ?? []).map((axis: any) => axis[0]),
+                'axes reordered with wdth first'
+            ).toEqual(['wdth', 'wght']);
 
             // ── Phase 5: the cloud kept it all ───────────────────────────
             const freshContext = await newContext(ownerSession);

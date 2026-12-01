@@ -1699,7 +1699,7 @@ export class WindowSync {
                         return;
                     }
                 }
-                const toRelay = requested.length ? requested : names;
+                const toRelay = [...new Set([...requested, ...names])];
                 // Only relay font-core when main actually resolved/hydrated at
                 // least one requested glyph; relaying font-core for deleted or
                 // absent glyphs triggers redundant full model rebuilds on

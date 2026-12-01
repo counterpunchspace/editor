@@ -6,6 +6,10 @@
 // Every request goes through bounded concurrency limiters, and API responses
 // update the live rate-limit tracker.
 
+import { bytesToBase64 } from '../cloud-durable-wal';
+
+export { bytesToBase64 };
+
 const API_BASE = 'https://api.github.com';
 const RAW_BASE = 'https://raw.githubusercontent.com';
 const API_VERSION = '2022-11-28';
@@ -228,18 +232,6 @@ function nextPagePath(link: string | null): string | null {
     if (!next) return null;
     const url = new URL(next);
     return url.origin === API_BASE ? `${url.pathname}${url.search}` : null;
-}
-
-/** Bytes as base64, in chunks so long files do not overflow the stack. */
-export function bytesToBase64(bytes: Uint8Array): string {
-    const chunkSize = 0x8000;
-    let binary = '';
-    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-        binary += String.fromCharCode(
-            ...bytes.subarray(offset, offset + chunkSize)
-        );
-    }
-    return btoa(binary);
 }
 
 function formatResetTime(resetAt: number | null): string {

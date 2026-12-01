@@ -2271,10 +2271,13 @@ export class CloudAdapter implements FileSystemAdapter {
             },
             body: bridgeState as unknown as BodyInit,
             signal: abortSignalWithTimeout(
-                undefined,
+                this._connectAbortController?.signal,
                 HYDRATE_PACK_FETCH_TIMEOUT_MS
             )
         });
+        if (this._destroyed) {
+            return null;
+        }
 
         if (response.status === 409) {
             console.log(
@@ -4635,22 +4638,27 @@ export class CloudAdapter implements FileSystemAdapter {
             // This editor reads room layout 2 (features, catalog and kerning
             // rooms); the website refuses older editors for such fonts.
             body: JSON.stringify({ roomLayout: ROOM_LAYOUT_VERSION }),
-            signal: abortSignalWithTimeout(undefined, 15_000)
+            signal: abortSignalWithTimeout(
+                this._connectAbortController?.signal,
+                15_000
+            )
         });
 
         if (!resp.ok) {
-            if (resp.status === 401) {
-                this.markSignedOut();
-            } else if (resp.status === 403) {
-                this.markAccessRevoked('Access revoked');
-            }
             const body = await resp.text().catch(() => '');
             const error = new Error(
                 `room-token request failed: ${resp.status} ${body}`
             );
-            const lapsed = subscriptionLapsedDetail(error);
-            if (lapsed) {
-                this.markAccessRevoked(lapsed);
+            if (!this._destroyed) {
+                if (resp.status === 401) {
+                    this.markSignedOut();
+                } else if (resp.status === 403) {
+                    this.markAccessRevoked('Access revoked');
+                }
+                const lapsed = subscriptionLapsedDetail(error);
+                if (lapsed) {
+                    this.markAccessRevoked(lapsed);
+                }
             }
             throw error;
         }
@@ -4814,7 +4822,10 @@ export class CloudAdapter implements FileSystemAdapter {
             );
             const response = await fetch(statusUrl, {
                 headers: { Authorization: `Bearer ${connection.token}` },
-                signal: abortSignalWithTimeout(undefined, 15_000)
+                signal: abortSignalWithTimeout(
+                    this._connectAbortController?.signal,
+                    15_000
+                )
             });
             if (
                 this._destroyed ||

@@ -1,0 +1,338 @@
+const Y = require('yjs');
+const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const {
+    getYPath,
+    readLiveIndexedPairIds,
+    stabilizeIndexedMapPath
+} = require('../js/change-bridge-ydoc');
+const { recomposeStaleComposites } = require('../js/change-bridge-init');
+const { WindowSync } = require('../js/window-sync');
+
+function makeFontJson() {
+    return {
+        upm: 1000,
+        axes: [{ tag: 'wght', min: 100, default: 400, max: 900 }],
+        masters: [
+            {
+                id: 'M1',
+                name: { dflt: 'Regular' },
+                location: { wght: 400 },
+                metrics: { XHeight: 500 },
+                kerning: {},
+                kerning_rtl: {}
+            }
+        ],
+        glyphOrder: ['a', 'dieresiscomb', 'adieresis'],
+        glyphs: [
+            {
+                id: 'glyph-a',
+                name: 'a',
+                codepoints: [97],
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 500,
+                        shapes: [],
+                        anchors: [
+                            { id: 'anc-top', name: 'top', x: 250, y: 500 }
+                        ]
+                    }
+                ]
+            },
+            {
+                id: 'glyph-dieresis',
+                name: 'dieresiscomb',
+                codepoints: [776],
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 0,
+                        shapes: [],
+                        anchors: [
+                            { id: 'anc-mark', name: '_top', x: 0, y: 500 }
+                        ]
+                    }
+                ]
+            },
+            {
+                id: 'glyph-adieresis',
+                name: 'adieresis',
+                codepoints: [228],
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 500,
+                        shapes: []
+                    }
+                ]
+            }
+        ],
+        features: {
+            features: [
+                ['liga', { code: 'sub f i by fi;' }],
+                ['ss01', { code: 'sub a by a.ss01;' }]
+            ],
+            prefixes: {},
+            classes: {}
+        }
+    };
+}
+
+describe('Mega-Round 35 sync/bridge audit fixes', () => {
+    afterEach(() => {
+        delete window.windowRole;
+        delete window.fontManager;
+    });
+
+    test('#1543.1 WindowSync._serveHydrationRequest relays dependency-closure glyphs returned by ensureSparseHydration', async () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeFontJson());
+
+        const originalBC = global.BroadcastChannel;
+        class FakeBroadcastChannel {
+            constructor() {
+                this.onmessage = null;
+            }
+            postMessage() {}
+            close() {}
+        }
+        global.BroadcastChannel = FakeBroadcastChannel;
+
+        let sync;
+        try {
+            window.windowRole = {
+                isMainWindow: () => true,
+                isLinkedWindow: () => false
+            };
+            window.fontManager = {
+                ensureSparseHydration: jest
+                    .fn()
+                    .mockResolvedValue(['adieresis', 'a', 'dieresiscomb'])
+            };
+
+            sync = new WindowSync(engine, 'm35-hydration-test');
+            const relayedBatches = [];
+            sync.broadcastDocumentCatchUpBatch = jest.fn((batch) => {
+                relayedBatches.push(batch.map((item) => item.documentId));
+            });
+            sync._relayFontCoreCatalog = jest.fn();
+            const sentMessages = [];
+            sync._send = jest.fn((msg) => {
+                sentMessages.push(msg);
+                return true;
+            });
+
+            sync._serveHydrationRequest({
+                type: 'hydration-request',
+                requestId: 'req-1',
+                glyphNames: ['adieresis'],
+                purpose: 'ui',
+                windowId: 'linked-1',
+                sessionId: sync._sessionId
+            });
+            await sync._hydrationServeChain;
+
+            expect(relayedBatches).toHaveLength(1);
+            expect(relayedBatches[0]).toEqual(
+                expect.arrayContaining([
+                    'glyph:glyph-adieresis',
+                    'glyph:glyph-a',
+                    'glyph:glyph-dieresis'
+                ])
+            );
+            expect(relayedBatches[0]).toHaveLength(3);
+            expect(sentMessages).toEqual(
+                expect.arrayContaining([
+                    expect.objectContaining({
+                        type: 'hydration-result',
+                        requestId: 'req-1',
+                        glyphNames: ['adieresis', 'a', 'dieresiscomb']
+                    })
+                ])
+            );
+        } finally {
+            sync?.destroy();
+            global.BroadcastChannel = originalBC;
+        }
+    });
+
+    test('#1543.2 _deriveHistoryTarget uses live deduplicated featureOrder when stale/duplicate IDs precede target', () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeFontJson());
+
+        const featuresMap = engine.fontMap.get('features');
+        const byId = featuresMap.get('featuresById');
+        const order = featuresMap.get('featureOrder');
+        const [firstId, secondId] = order.toArray();
+
+        // Simulate concurrent delete + duplicate move entries before secondId
+        engine.yDoc.transact(() => {
+            order.insert(0, ['deleted-stale-id', firstId]);
+        });
+
+        expect(readLiveIndexedPairIds(byId, order, 'features')).toEqual([
+            firstId,
+            secondId
+        ]);
+
+        const target = engine._deriveHistoryTarget([
+            'features',
+            'features',
+            secondId,
+            1,
+            'code'
+        ]);
+        expect(target).toEqual({
+            type: 'feature',
+            key: 'feature:ss01:1',
+            label: 'ss01'
+        });
+    });
+
+    test('#1543.3 getYPath unwraps terminal feature entry to [tag, code] for stabilized string IDs', () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeFontJson());
+
+        const numericPath = ['features', 'features', 1];
+        const stabilizedPath = stabilizeIndexedMapPath(
+            engine.fontMap,
+            numericPath
+        );
+        expect(typeof stabilizedPath[2]).toBe('string');
+
+        const byIndex = getYPath(engine.fontMap, numericPath);
+        const byId = getYPath(engine.fontMap, stabilizedPath);
+        expect(byId).toEqual(byIndex);
+        expect(byId).toEqual(['ss01', { code: 'sub a by a.ss01;' }]);
+
+        // Non-terminal path still resolves inside the Y.Map
+        const codeValue = getYPath(engine.fontMap, [...stabilizedPath, 1]);
+        expect(codeValue instanceof Y.Map).toBe(true);
+        expect(codeValue.get('code')).toBe('sub a by a.ss01;');
+    });
+
+    test('#1543.4 applySyntheticChangeSet stabilizes indexed-map numeric paths for set operations', () => {
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(makeFontJson());
+
+        const order = engine.fontMap.get('features').get('featureOrder');
+        const secondFeatureId = order.toArray()[1];
+
+        engine.applySyntheticChangeSet(
+            'Update feature & anchor',
+            [
+                {
+                    op: 'set',
+                    path: ['features', 'features', 1, 1, 'code'],
+                    oldValue: 'sub a by a.ss01;',
+                    newValue: 'sub a by a.alt;'
+                },
+                {
+                    op: 'set',
+                    path: ['glyphs', 'a', 'layers', 'M1', 'anchors', 0, 'x'],
+                    oldValue: 250,
+                    newValue: 275
+                }
+            ],
+            { compileChangeSource: 'font-info', compileEditType: 'feature' }
+        );
+
+        const paths = engine.getChangeLog().map((entry) => entry.path);
+        expect(paths).toContain(`features.features.${secondFeatureId}.1.code`);
+        expect(paths).toContain('glyphs.a:layers.M1:anchors.anc-top.x');
+    });
+
+    test('#1543.5 recomposeStaleComposites skips non-resident glyphs before drawing loop and shares/evicts sourceDataCache', () => {
+        const seenCaches = [];
+        const mutatedCacheKey = {};
+        const drawAdieresis = {
+            id: 'M1',
+            components: [{ reference: 'a' }],
+            getMatchingDrawingOnGlyph: jest.fn(() => ({ id: 'M1' })),
+            isAutomaticAlignedDrawing: () => true,
+            invalidateContentCaches: jest.fn(),
+            invalidateLayoutCache: jest.fn(),
+            getAutomaticCompositionSourceCacheKey: () => mutatedCacheKey,
+            rebuildAutomaticComposition: jest.fn((cache) => {
+                seenCaches.push(cache);
+                cache.set(mutatedCacheKey, { cached: true });
+                return true;
+            })
+        };
+        const drawAacute = {
+            id: 'M1',
+            components: [{ reference: 'a' }],
+            getMatchingDrawingOnGlyph: jest.fn(() => ({ id: 'M1' })),
+            isAutomaticAlignedDrawing: () => true,
+            invalidateContentCaches: jest.fn(),
+            invalidateLayoutCache: jest.fn(),
+            getAutomaticCompositionSourceCacheKey: () => ({}),
+            rebuildAutomaticComposition: jest.fn((cache) => {
+                seenCaches.push(cache);
+                return false;
+            })
+        };
+        const drawNonResidentDep = {
+            id: 'M1',
+            components: [{ reference: 'missingBase' }],
+            getMatchingDrawingOnGlyph: jest.fn(() => ({ id: 'M1' })),
+            isAutomaticAlignedDrawing: jest.fn(() => true),
+            invalidateContentCaches: jest.fn(),
+            invalidateLayoutCache: jest.fn(),
+            rebuildAutomaticComposition: jest.fn(() => true)
+        };
+
+        const glyphsByName = new Map([
+            ['a', { drawings: [{ id: 'M1', components: [] }] }],
+            ['missingBase', { drawings: [{ id: 'M1', components: [] }] }],
+            ['adieresis', { drawings: [drawAdieresis] }],
+            ['aacute', { drawings: [drawAacute] }],
+            ['brokenComp', { drawings: [drawNonResidentDep] }]
+        ]);
+
+        window.fontManager = {
+            currentFont: {
+                fontModel: {
+                    collectComponentDependentGlyphs: () =>
+                        new Set(['adieresis', 'aacute', 'brokenComp']),
+                    findGlyph: (name) => glyphsByName.get(name)
+                }
+            }
+        };
+
+        const residentIds = new Set([
+            'glyph:a',
+            'glyph:adieresis',
+            'glyph:aacute',
+            'glyph:brokenComp'
+        ]);
+        const fakeBridge = {
+            glyphDocumentIdForName: (name) => `glyph:${name}`,
+            hasResidentGlyphDocument: (docId) => residentIds.has(docId),
+            livePreviewDrawingDiffers: () => true,
+            revertLivePreviewDrawings: jest.fn()
+        };
+
+        const stale = recomposeStaleComposites(fakeBridge, ['a']);
+
+        // Non-resident dependency composite was skipped before per-drawing resolution
+        expect(
+            drawNonResidentDep.getMatchingDrawingOnGlyph
+        ).not.toHaveBeenCalled();
+        expect(
+            drawNonResidentDep.rebuildAutomaticComposition
+        ).not.toHaveBeenCalled();
+
+        // Both resident composites received the same WeakMap cache instance
+        expect(seenCaches).toHaveLength(2);
+        expect(seenCaches[0]).toBeInstanceOf(WeakMap);
+        expect(seenCaches[0]).toBe(seenCaches[1]);
+
+        // Mutated drawing evicted its cache key from the shared WeakMap
+        expect(seenCaches[0].has(mutatedCacheKey)).toBe(false);
+        expect(stale).toEqual([{ glyphName: 'adieresis', layerId: 'M1' }]);
+    });
+});

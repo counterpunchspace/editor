@@ -59,6 +59,34 @@ struct LayerCache {
     order: VecDeque<String>,
 }
 
+fn collect_missing_unique_glyphs<V>(
+    glyph_names: &[String],
+    cached: Option<&HashMap<String, V>>,
+) -> Vec<String> {
+    let mut glyphs_to_process: Vec<String> = Vec::new();
+    let mut seen_missing: HashSet<&str> = HashSet::new();
+    for glyph_name in glyph_names {
+        let is_cached = cached.is_some_and(|map| map.contains_key(glyph_name));
+        if !is_cached && seen_missing.insert(glyph_name.as_str()) {
+            glyphs_to_process.push(glyph_name.clone());
+        }
+    }
+    glyphs_to_process
+}
+
+fn evict_lru_overflow<V>(
+    map: &mut HashMap<String, V>,
+    order: &mut VecDeque<String>,
+    max_entries: usize,
+) {
+    while map.len() > max_entries {
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
 fn layer_cache_key(location_json: &str, extrapolate: bool, domain: &str) -> String {
     format!(
         "{}\u{1e}extrapolate={}\u{1e}domain={}",
@@ -67,7 +95,7 @@ fn layer_cache_key(location_json: &str, extrapolate: bool, domain: &str) -> Stri
 }
 
 fn ensure_layer_cache_for_key(cache_key: &str) -> RefCell<HashMap<String, Arc<Layer>>> {
-    let mut cache_guard = LAYER_CACHE.lock().unwrap();
+    let mut cache_guard = crate::lock_unpoisoned(&LAYER_CACHE);
     if let Some(ref mut cache) = *cache_guard {
         if cache.cache_key == cache_key {
             // Move the map out in O(1) instead of deep-cloning every Layer on each lookup.
@@ -93,7 +121,7 @@ fn persist_layer_cache(
         return;
     }
 
-    let mut cache_guard = LAYER_CACHE.lock().unwrap();
+    let mut cache_guard = crate::lock_unpoisoned(&LAYER_CACHE);
     if cache_guard
         .as_ref()
         .map_or(true, |cache| cache.cache_key != cache_key)
@@ -130,12 +158,7 @@ fn persist_layer_cache(
                 cache.layers.insert(name, layer);
             }
         }
-        while cache.layers.len() > MAX_LAYER_CACHE_ENTRIES {
-            let Some(oldest) = cache.order.pop_front() else {
-                break;
-            };
-            cache.layers.remove(&oldest);
-        }
+        evict_lru_overflow(&mut cache.layers, &mut cache.order, MAX_LAYER_CACHE_ENTRIES);
     }
 }
 
@@ -167,7 +190,7 @@ fn record_component_dependencies_batch(font: &babelfont::Font, entries: &[(&str,
     }
     let mut glyph_index: Option<HashMap<&str, &babelfont::Glyph>> = None;
     let mut lookup_count: usize = 0;
-    let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
+    let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
     let dep_map = deps.get_or_insert_with(HashMap::new);
     let mut visited: HashSet<String> = HashSet::new();
     let mut pending: Vec<(String, Vec<String>)> = Vec::with_capacity(entries.len());
@@ -233,7 +256,7 @@ pub fn outline_cache_memory_stats() -> (u64, usize, u64, usize) {
         let mut total_bytes = 0u64;
         let mut total_entries = 0usize;
         {
-            let cache = OUTLINE_CACHE.lock().unwrap();
+            let cache = crate::lock_unpoisoned(&OUTLINE_CACHE);
             if let Some(cache) = cache.as_ref() {
                 total_bytes += crate::cache_memory::str_bytes(&cache.location_json)
                     + cache
@@ -248,7 +271,7 @@ pub fn outline_cache_memory_stats() -> (u64, usize, u64, usize) {
             }
         }
         {
-            let cache = OVERVIEW_BINARY_CACHE.lock().unwrap();
+            let cache = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
             if let Some(cache) = cache.as_ref() {
                 total_bytes += crate::cache_memory::str_bytes(&cache.location_json)
                     + cache
@@ -264,7 +287,7 @@ pub fn outline_cache_memory_stats() -> (u64, usize, u64, usize) {
         (total_bytes, total_entries)
     };
     let (layer_bytes, layer_entries) = {
-        let cache = LAYER_CACHE.lock().unwrap();
+        let cache = crate::lock_unpoisoned(&LAYER_CACHE);
         match cache.as_ref() {
             Some(cache) => (
                 crate::cache_memory::str_bytes(&cache.cache_key)
@@ -287,19 +310,19 @@ pub fn outline_cache_memory_stats() -> (u64, usize, u64, usize) {
 /// Clear all caches (call when font changes)
 pub fn clear_outline_cache() {
     {
-        let mut cache = OUTLINE_CACHE.lock().unwrap();
+        let mut cache = crate::lock_unpoisoned(&OUTLINE_CACHE);
         *cache = None;
     }
     {
-        let mut cache = OVERVIEW_BINARY_CACHE.lock().unwrap();
+        let mut cache = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
         *cache = None;
     }
     {
-        let mut cache = LAYER_CACHE.lock().unwrap();
+        let mut cache = crate::lock_unpoisoned(&LAYER_CACHE);
         *cache = None;
     }
     {
-        let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
+        let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
         *deps = None;
     }
 }
@@ -323,7 +346,7 @@ pub fn clear_outline_cache_for_glyphs<'a>(glyph_names: impl IntoIterator<Item = 
     }
 
     {
-        let mut deps = COMPONENT_DEPENDENTS.lock().unwrap();
+        let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
         if let Some(ref mut dep_map) = *deps {
             // BFS to find transitive dependents (e.g. A -> Aacute -> Aacute.ss01)
             while let Some(base) = queue.pop() {
@@ -350,7 +373,7 @@ pub fn clear_outline_cache_for_glyphs<'a>(glyph_names: impl IntoIterator<Item = 
 
     // Remove from OUTLINE_CACHE
     {
-        let mut cache = OUTLINE_CACHE.lock().unwrap();
+        let mut cache = crate::lock_unpoisoned(&OUTLINE_CACHE);
         if let Some(ref mut c) = *cache {
             for name in &to_invalidate {
                 c.results.remove(name);
@@ -361,7 +384,7 @@ pub fn clear_outline_cache_for_glyphs<'a>(glyph_names: impl IntoIterator<Item = 
 
     // Remove from OVERVIEW_BINARY_CACHE
     {
-        let mut cache = OVERVIEW_BINARY_CACHE.lock().unwrap();
+        let mut cache = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
         if let Some(ref mut c) = *cache {
             for name in &to_invalidate {
                 c.records.remove(name);
@@ -372,7 +395,7 @@ pub fn clear_outline_cache_for_glyphs<'a>(glyph_names: impl IntoIterator<Item = 
 
     // Remove from LAYER_CACHE (interpolated layers)
     {
-        let mut cache = LAYER_CACHE.lock().unwrap();
+        let mut cache = crate::lock_unpoisoned(&LAYER_CACHE);
         if let Some(ref mut c) = *cache {
             for name in &to_invalidate {
                 c.layers.remove(name);
@@ -417,7 +440,7 @@ fn normalize_location_json(location_json: &str) -> &str {
 }
 
 fn invalidate_layer_cache_if_key_changed(current_key: &str) {
-    let mut cache_guard = LAYER_CACHE.lock().unwrap();
+    let mut cache_guard = crate::lock_unpoisoned(&LAYER_CACHE);
     if let Some(ref cache) = *cache_guard {
         if cache.cache_key != current_key {
             *cache_guard = None;
@@ -557,7 +580,7 @@ where
 
     // Check if location or flatten mode changed - clear cache if so
     {
-        let mut cache_guard = OUTLINE_CACHE.lock().unwrap();
+        let mut cache_guard = crate::lock_unpoisoned(&OUTLINE_CACHE);
         if let Some(ref cache) = *cache_guard {
             if cache.location_json != normalized_location
                 || cache.flatten_components != flatten_components
@@ -571,10 +594,8 @@ where
 
     // Check how many glyphs are already in persistent cache (deduplicating
     // repeated glyph names so we never interpolate/encode the same glyph twice).
-    let mut glyphs_to_process: Vec<String> = Vec::new();
-    {
-        let cache_guard = OUTLINE_CACHE.lock().unwrap();
-        let mut seen_missing: HashSet<&str> = HashSet::new();
+    let glyphs_to_process: Vec<String> = {
+        let cache_guard = crate::lock_unpoisoned(&OUTLINE_CACHE);
         if let Some(ref cache) = *cache_guard {
             // Fast path: full cache hit — borrow cached JsonValues directly and
             // serialize with zero deep clones and zero font loading.
@@ -590,21 +611,11 @@ where
                     JsValue::from_str(&format!("Failed to serialize results: {}", e))
                 });
             }
-            for glyph_name in glyph_names {
-                if !cache.results.contains_key(glyph_name)
-                    && seen_missing.insert(glyph_name.as_str())
-                {
-                    glyphs_to_process.push(glyph_name.clone());
-                }
-            }
+            collect_missing_unique_glyphs(glyph_names, Some(&cache.results))
         } else {
-            for glyph_name in glyph_names {
-                if seen_missing.insert(glyph_name.as_str()) {
-                    glyphs_to_process.push(glyph_name.clone());
-                }
-            }
+            collect_missing_unique_glyphs::<JsonValue>(glyph_names, None)
         }
-    }
+    };
 
     let font_ref = load_font(&glyphs_to_process)?;
     let font: &babelfont::Font = &font_ref;
@@ -739,7 +750,7 @@ where
     // entries in original order (zero JsonValue clones), and evict LRU overflow
     // afterward so a batch never drops its own results.
     let result_json = {
-        let mut cache_guard = OUTLINE_CACHE.lock().unwrap();
+        let mut cache_guard = crate::lock_unpoisoned(&OUTLINE_CACHE);
         if cache_guard.is_none() {
             *cache_guard = Some(OutlineCache {
                 location_json: normalized_location.to_string(),
@@ -763,12 +774,11 @@ where
             }
             let encoded = serde_json::to_string(&final_results)
                 .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)));
-            while cache.results.len() > MAX_OUTLINE_CACHE_ENTRIES {
-                let Some(oldest) = cache.order.pop_front() else {
-                    break;
-                };
-                cache.results.remove(&oldest);
-            }
+            evict_lru_overflow(
+                &mut cache.results,
+                &mut cache.order,
+                MAX_OUTLINE_CACHE_ENTRIES,
+            );
             encoded
         } else {
             Ok("[]".to_string())
@@ -1276,7 +1286,6 @@ fn collect_overview_binary_shapes(
 /// same fill kind, and returns a single packed `Vec<u8>` ready for zero-copy
 /// `Transferable` handoff to the main thread.
 #[cfg(test)]
-#[allow(dead_code)]
 pub fn get_glyphs_overview_binary(
     font: &babelfont::Font,
     glyph_names: &[String],
@@ -1312,7 +1321,7 @@ where
     let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
 
     {
-        let mut cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
+        let mut cache_guard = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
         if let Some(ref cache) = *cache_guard {
             if cache.location_json != normalized_location {
                 *cache_guard = None;
@@ -1321,10 +1330,8 @@ where
     }
     invalidate_layer_cache_if_key_changed(&current_layer_cache_key);
 
-    let mut glyphs_to_process: Vec<String> = Vec::new();
-    {
-        let cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
-        let mut seen_missing: HashSet<&str> = HashSet::new();
+    let glyphs_to_process: Vec<String> = {
+        let cache_guard = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
         if let Some(ref cache) = *cache_guard {
             // Fast path: full cache hit — assemble output packet directly from
             // OVERVIEW_BINARY_CACHE with zero per-record Vec<u8> clones and zero
@@ -1348,21 +1355,11 @@ where
                 }
                 return Ok(packet);
             }
-            for glyph_name in glyph_names {
-                if !cache.records.contains_key(glyph_name)
-                    && seen_missing.insert(glyph_name.as_str())
-                {
-                    glyphs_to_process.push(glyph_name.clone());
-                }
-            }
+            collect_missing_unique_glyphs(glyph_names, Some(&cache.records))
         } else {
-            for glyph_name in glyph_names {
-                if seen_missing.insert(glyph_name.as_str()) {
-                    glyphs_to_process.push(glyph_name.clone());
-                }
-            }
+            collect_missing_unique_glyphs::<Vec<u8>>(glyph_names, None)
         }
-    }
+    };
 
     let mut newly_encoded: Vec<(String, Vec<u8>)> = Vec::new();
     if !glyphs_to_process.is_empty() {
@@ -1427,7 +1424,7 @@ where
     // Insert newly encoded records, assemble the response packet directly from
     // borrowed cache slices (zero per-record Vec<u8> clones), and evict LRU
     // overflow afterward so a batch never drops its own results.
-    let mut cache_guard = OVERVIEW_BINARY_CACHE.lock().unwrap();
+    let mut cache_guard = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
     let cache = cache_guard.get_or_insert_with(|| OverviewBinaryCache {
         location_json: normalized_location.to_string(),
         records: HashMap::new(),
@@ -1457,12 +1454,11 @@ where
         }
     }
 
-    while cache.records.len() > MAX_OVERVIEW_BINARY_CACHE_ENTRIES {
-        let Some(oldest) = cache.order.pop_front() else {
-            break;
-        };
-        cache.records.remove(&oldest);
-    }
+    evict_lru_overflow(
+        &mut cache.records,
+        &mut cache.order,
+        MAX_OVERVIEW_BINARY_CACHE_ENTRIES,
+    );
 
     Ok(packet)
 }

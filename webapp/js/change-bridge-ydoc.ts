@@ -1771,6 +1771,18 @@ function readKeyedPairOrder(
 }
 
 /**
+ * Read the live, deduplicated id order of a keyed pair without mutating or
+ * recording collab trace noise (for read-only lookups such as history targets).
+ */
+export function readLiveIndexedPairIds(
+    byId: Y.Map<unknown>,
+    order: Y.Array<unknown>,
+    arrayKey: string
+): string[] {
+    return readKeyedPairOrder(byId, order, arrayKey).ids;
+}
+
+/**
  * The ids of a keyed pair (`*ById` and `*Order`) in order, each once and
  * each with its entry; see `readKeyedPairOrder` for what is skipped and
  * what throws `MissingDrawingError`.
@@ -1969,8 +1981,14 @@ export function getYPath(
                 getIndexedByIdMap(current, segStr)
             ) {
                 const nextSeg = path[i + 1];
-                if (typeof nextSeg === 'number') {
-                    current = navigateIndexedMap(current, segStr, nextSeg);
+                if (
+                    typeof nextSeg === 'number' ||
+                    typeof nextSeg === 'string'
+                ) {
+                    current =
+                        typeof nextSeg === 'number'
+                            ? navigateIndexedMap(current, segStr, nextSeg)
+                            : getIndexedByIdMap(current, segStr)!.get(nextSeg);
                     i += 2;
                     if (current === null || current === undefined)
                         return undefined;
@@ -1985,12 +2003,6 @@ export function getYPath(
                         >;
                         return [record.tag, record.code];
                     }
-                    continue;
-                } else if (typeof nextSeg === 'string') {
-                    const byIdMap = getIndexedByIdMap(current, segStr)!;
-                    current = byIdMap.get(nextSeg);
-                    i += 2;
-                    if (current === undefined) return undefined;
                     continue;
                 } else {
                     // Terminal indexed-map key (no next segment):

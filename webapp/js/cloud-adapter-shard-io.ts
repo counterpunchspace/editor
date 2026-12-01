@@ -40,6 +40,7 @@ import {
     getCloudRequestHeaders,
     isTransientRoomHttpAnswer,
     readRoomErrorBody,
+    TRANSIENT_ROOM_HTTP_CODES,
     shardIoConcurrency,
     shardIoTotals,
     sha256Digest,
@@ -110,6 +111,53 @@ async function throwPackHttpError(
         code: body?.code,
         retryable: body?.retryable
     });
+}
+
+type PackStreamError = {
+    message: string;
+    receipt: Record<string, unknown>;
+    shardId: string;
+};
+
+function errorFromPackErrorFrame(
+    packError: PackStreamError,
+    options?: { fallbackStatus?: number; requireTransientCode?: boolean }
+): Error {
+    const refusal = cloudRefusalFromBody(
+        packError.shardId || 'pack',
+        packError.receipt,
+        undefined
+    );
+    if (refusal) {
+        return refusal;
+    }
+    if (
+        typeof packError.receipt.status === 'number' ||
+        typeof packError.receipt.code === 'string' ||
+        typeof packError.receipt.retryable === 'boolean'
+    ) {
+        const code =
+            typeof packError.receipt.code === 'string'
+                ? packError.receipt.code
+                : undefined;
+        const retryable =
+            typeof packError.receipt.retryable === 'boolean'
+                ? packError.receipt.retryable
+                : options?.requireTransientCode &&
+                    code &&
+                    !TRANSIENT_ROOM_HTTP_CODES.has(code)
+                  ? false
+                  : undefined;
+        return new CloudRoomHttpError(packError.message, {
+            status:
+                typeof packError.receipt.status === 'number'
+                    ? packError.receipt.status
+                    : (options?.fallbackStatus ?? 500),
+            code: packError.receipt.code,
+            retryable
+        });
+    }
+    return new Error(packError.message);
 }
 
 function parseSeedAttestation(
@@ -215,7 +263,7 @@ export interface CloudAdapterShardIoHost {
     _collectPackSeedFrame(
         frame: PackFrame,
         rows: SeedRowResult[],
-        onError: (message: string) => void
+        onError: (error: PackStreamError) => void
     ): void;
     _seedOneShard(
         token: string,
@@ -751,7 +799,7 @@ export const cloudAdapterShardIoMethods = {
                         (shard) => !existingIds.has(shard.documentId)
                     );
                 };
-                let packError: string | null = null;
+                let packError: PackStreamError | null = null;
                 const parser = createPackParser();
                 const reader = response.body.getReader();
                 try {
@@ -764,8 +812,8 @@ export const cloudAdapterShardIoMethods = {
                                 this._collectPackSeedFrame(
                                     frame,
                                     rows,
-                                    (message) => {
-                                        packError = message;
+                                    (error) => {
+                                        packError = error;
                                     }
                                 );
                                 if (rows.length > before) {
@@ -807,10 +855,10 @@ export const cloudAdapterShardIoMethods = {
                     commitLandedSeedRows();
                 }
                 if (packError) {
-                    throw new Error(
-                        packError ||
-                            `shard pack seed failed: ${response.status}`
-                    );
+                    throw errorFromPackErrorFrame(packError, {
+                        fallbackStatus: response.status,
+                        requireTransientCode: true
+                    });
                 }
                 if (!state.remaining.length) {
                     encodedFramesById.clear();
@@ -858,7 +906,7 @@ export const cloudAdapterShardIoMethods = {
             coreCheckpointLogId: number | null;
             attestation: CloudSeededShardAttestation | null;
         }>,
-        onError: (message: string) => void
+        onError: (error: PackStreamError) => void
     ): void {
         if (frame.type === PACK_FRAME_TYPE.ERROR) {
             const receipt = frame.receipt || {};
@@ -866,16 +914,17 @@ export const cloudAdapterShardIoMethods = {
                 typeof receipt.error === 'string'
                     ? receipt.error
                     : 'shard pack seed failed';
+            const errorShardId = String(receipt.shardId || frame.shardId || '');
             logCloudPackFailure('pack seed failed', {
                 phase:
                     typeof receipt.phase === 'string' ? receipt.phase : 'pack',
                 status: receipt.status,
                 code: receipt.code,
-                shardId: receipt.shardId || frame.shardId,
+                shardId: errorShardId,
                 message,
                 debug: receipt.debug
             });
-            onError(message);
+            onError({ message, receipt, shardId: errorShardId });
             return;
         }
         if (frame.type !== PACK_FRAME_TYPE.RECEIPT || !frame.receipt) {
@@ -932,8 +981,7 @@ export const cloudAdapterShardIoMethods = {
                     !candidate.ok &&
                     candidate.status !== 409 &&
                     candidate.status !== 401 &&
-                    candidate.status !== 403 &&
-                    attempt < 2
+                    candidate.status !== 403
                 ) {
                     const errorBody = await readRoomErrorBody(candidate);
                     const refusal = cloudRefusalFromBody(
@@ -952,7 +1000,7 @@ export const cloudAdapterShardIoMethods = {
                             retryable: errorBody?.retryable
                         }
                     );
-                    if (isTransientRoomHttpAnswer(answer)) {
+                    if (isTransientRoomHttpAnswer(answer) && attempt < 2) {
                         lastError = answer;
                         await waitForRetry(
                             100 * (attempt + 1),
@@ -969,7 +1017,7 @@ export const cloudAdapterShardIoMethods = {
                 throwIfAborted(options?.signal);
                 if (
                     error instanceof CloudRoomHttpError &&
-                    !isTransientRoomHttpAnswer(error)
+                    (!isTransientRoomHttpAnswer(error) || attempt >= 2)
                 ) {
                     throw error;
                 }
@@ -1373,29 +1421,7 @@ export const cloudAdapterShardIoMethods = {
             }
         }
         if (packError) {
-            const refusal = cloudRefusalFromBody(
-                packError.shardId || 'pack',
-                packError.receipt,
-                undefined
-            );
-            if (refusal) {
-                throw refusal;
-            }
-            if (
-                typeof packError.receipt.status === 'number' ||
-                typeof packError.receipt.code === 'string' ||
-                typeof packError.receipt.retryable === 'boolean'
-            ) {
-                throw new CloudRoomHttpError(packError.message, {
-                    status:
-                        typeof packError.receipt.status === 'number'
-                            ? packError.receipt.status
-                            : 500,
-                    code: packError.receipt.code,
-                    retryable: packError.receipt.retryable
-                });
-            }
-            throw new Error(packError.message);
+            throw errorFromPackErrorFrame(packError);
         }
         if (deferred.length) {
             if (deferred.length >= documentIds.length) {

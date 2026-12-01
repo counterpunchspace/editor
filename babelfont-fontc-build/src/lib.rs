@@ -58,6 +58,15 @@ mod cache_memory;
 // Quality gate for outside Yjs update bytes
 mod update_integrity;
 
+/// Acquire a global cache mutex, recovering from `PoisonError` so a single
+/// unexpected panic never permanently wedges subsequent WASM calls or tests.
+/// Callers must still preserve CW-05 non-nested lock discipline.
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 // Precomputed GSUB layout closure graph (P3)
 mod gsub_closure;
 
@@ -108,6 +117,11 @@ struct CompiledTtfCacheEntry {
     /// Non-empty when `ttf_bytes` was compiled from a preview overlay; a later
     /// preview patch may reuse this base only if it overwrites every glyph listed here.
     overlay_dirty_glyphs: Vec<SmolStr>,
+    /// True when `ttf_bytes` was compiled from a cold pure-kerning preview
+    /// (authoritative outlines, transient `GPOS`). Reusable by
+    /// `try_fast_patch_kerning_gpos`, rejected by outline splicing, and dropped
+    /// by `clear_preview_overlay_internal`.
+    has_kerning_overlay: bool,
 }
 
 fn build_glyph_name_to_gid_map(glyph_order: &[SmolStr]) -> HashMap<SmolStr, u16> {
@@ -347,16 +361,16 @@ struct GlyphRename {
 }
 
 fn clear_preview_overlay_internal() {
-    *PREVIEW_OVERLAY.lock().unwrap() = None;
-    *PREVIEW_KERNING_OVERLAY.lock().unwrap() = None;
-    *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+    *lock_unpoisoned(&PREVIEW_OVERLAY) = None;
+    *lock_unpoisoned(&PREVIEW_KERNING_OVERLAY) = None;
+    *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = None;
     // CW-05: acquire LAST_COMPILED_TTF_CACHE sequentially after dropping the
     // preview locks, and drop only preview-only TTF entries (leaving
     // authoritative committed entries intact).
-    let mut ttf_guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
+    let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     if ttf_guard
         .as_ref()
-        .is_some_and(|entry| !entry.overlay_dirty_glyphs.is_empty())
+        .is_some_and(|entry| !entry.overlay_dirty_glyphs.is_empty() || entry.has_kerning_overlay)
     {
         *ttf_guard = None;
     }
@@ -365,7 +379,7 @@ fn clear_preview_overlay_internal() {
 fn snapshot_active_preview_layer_overrides_with_generation(
     current_base_epoch: u64,
 ) -> Option<(u64, Vec<(LayerTarget, serde_json::Value)>)> {
-    let mut preview_lock = PREVIEW_OVERLAY.lock().unwrap();
+    let mut preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
     if preview_lock
         .as_ref()
         .is_some_and(|overlay| overlay.base_font_cache_epoch != current_base_epoch)
@@ -396,7 +410,7 @@ fn snapshot_active_preview_layer_overrides(
 fn snapshot_active_preview_kerning_entries(
     current_base_epoch: u64,
 ) -> Vec<PreviewKerningOverlayEntry> {
-    let mut kern_lock = PREVIEW_KERNING_OVERLAY.lock().unwrap();
+    let mut kern_lock = lock_unpoisoned(&PREVIEW_KERNING_OVERLAY);
     if kern_lock
         .as_ref()
         .is_some_and(|overlay| overlay.base_font_cache_epoch != current_base_epoch)
@@ -874,7 +888,7 @@ fn patch_filtered_font_cache_for_visual_commit_for_subset(
     // Clone the Arc handle out of FILTERED_FONT_CACHE so all fallible parsing
     // and topology checks happen without holding the mutex (CW-05).
     let (base_arc, snapshot_filter_epoch, snapshot_cache_epoch) = {
-        let cache = FILTERED_FONT_CACHE.lock().unwrap();
+        let cache = lock_unpoisoned(&FILTERED_FONT_CACHE);
         let Some(entry) = cache.as_ref() else {
             return Ok(false);
         };
@@ -939,7 +953,7 @@ fn patch_filtered_font_cache_for_visual_commit_for_subset(
     // with zero full-font clone.
     drop(base_arc);
 
-    let mut cache = FILTERED_FONT_CACHE.lock().unwrap();
+    let mut cache = lock_unpoisoned(&FILTERED_FONT_CACHE);
     if let Some(entry) = cache.as_mut() {
         if entry.subset_key == subset_key
             && entry.filter_epoch == snapshot_filter_epoch
@@ -991,15 +1005,15 @@ fn glyph_has_variation_glyphs(font: &babelfont::Font, glyph_name: &str) -> bool 
 }
 
 fn reset_debug_font_caches_with_fingerprint(committed_font_fingerprint: Option<String>) {
-    *COMMITTED_FONT_FINGERPRINT.lock().unwrap() = committed_font_fingerprint;
-    *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-    DEBUG_SETTINGS_TO_FONT_HASH_CACHE.lock().unwrap().clear();
-    DEBUG_FONT_BYTES_CACHE.lock().unwrap().clear();
+    *lock_unpoisoned(&COMMITTED_FONT_FINGERPRINT) = committed_font_fingerprint;
+    *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).clear();
+    lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
 }
 
 #[cfg(test)]
 fn refresh_debug_font_caches_from_canonical_cache() -> Result<(), JsValue> {
-    let has_canonical = CANONICAL_JSON_CACHE.lock().unwrap().is_some();
+    let has_canonical = lock_unpoisoned(&CANONICAL_JSON_CACHE).is_some();
     reset_debug_font_caches_with_fingerprint(has_canonical.then(next_canonical_fingerprint));
     Ok(())
 }
@@ -1045,8 +1059,8 @@ fn next_canonical_fingerprint() -> String {
 }
 
 fn set_canonical_json_cache(json_value: serde_json::Value) {
-    *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = Some(build_glyph_index(&json_value));
-    *CANONICAL_JSON_CACHE.lock().unwrap() = Some(json_value);
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(build_glyph_index(&json_value));
+    *lock_unpoisoned(&CANONICAL_JSON_CACHE) = Some(json_value);
     reset_debug_font_caches_with_fingerprint(Some(next_canonical_fingerprint()));
 }
 
@@ -1057,9 +1071,7 @@ fn stable_hash_bytes(bytes: &[u8]) -> String {
 }
 
 fn get_committed_font_fingerprint() -> Result<String, JsValue> {
-    COMMITTED_FONT_FINGERPRINT
-        .lock()
-        .unwrap()
+    lock_unpoisoned(&COMMITTED_FONT_FINGERPRINT)
         .clone()
         .ok_or_else(|| JsValue::from_str("No committed font fingerprint available."))
 }
@@ -1070,7 +1082,7 @@ fn store_subset_font_cache(
 ) -> Result<u64, JsValue> {
     let subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
 
-    let mut subset_font_cache = SUBSET_FONT_CACHE.lock().unwrap();
+    let mut subset_font_cache = lock_unpoisoned(&SUBSET_FONT_CACHE);
     *subset_font_cache = Some((subset_key.to_string(), subset_epoch, subset_font.clone()));
     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
 
@@ -2078,12 +2090,10 @@ fn apply_glyph_rename_transaction<T: ReadTxn>(
         .map(|key| top_level_json_or_js(key, txn).map(|value| (key, value)))
         .collect::<Result<_, _>>()?;
 
-    let had_canonical_json = CANONICAL_JSON_CACHE.lock().unwrap().is_some();
+    let had_canonical_json = lock_unpoisoned(&CANONICAL_JSON_CACHE).is_some();
     let mut rebuilt_from_post_rename_ydoc = false;
     let mut candidate_canonical = if had_canonical_json {
-        CANONICAL_JSON_CACHE
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&CANONICAL_JSON_CACHE)
             .clone()
             .ok_or_else(|| {
                 JsValue::from_str("glyph rename transaction: canonical cache is not initialized")
@@ -2092,7 +2102,7 @@ fn apply_glyph_rename_transaction<T: ReadTxn>(
         let cached_native = if FONT_CACHE_EPOCH.load(Ordering::Relaxed)
             == FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed)
         {
-            FONT_CACHE.lock().unwrap().as_ref().cloned()
+            lock_unpoisoned(&FONT_CACHE).as_ref().cloned()
         } else {
             None
         };
@@ -2231,10 +2241,10 @@ fn apply_glyph_rename_transaction<T: ReadTxn>(
     validate_feature_font(&candidate_native)?;
 
     if had_canonical_json {
-        *CANONICAL_JSON_CACHE.lock().unwrap() = Some(candidate_canonical);
+        *lock_unpoisoned(&CANONICAL_JSON_CACHE) = Some(candidate_canonical);
     }
-    *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = Some(candidate_index);
-    *FONT_CACHE.lock().unwrap() = Some(Arc::new(candidate_native));
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(candidate_index);
+    *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(candidate_native));
     clear_active_subset_caches_for_closure_invalidation();
     let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
@@ -2439,7 +2449,7 @@ fn get_or_rebuild_font_cache() -> Result<Arc<babelfont::Font>, JsValue> {
     let built_epoch = FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
 
     if current_epoch == built_epoch {
-        let cache = FONT_CACHE.lock().unwrap();
+        let cache = lock_unpoisoned(&FONT_CACHE);
         return cache
             .as_ref()
             .cloned()
@@ -2447,9 +2457,9 @@ fn get_or_rebuild_font_cache() -> Result<Arc<babelfont::Font>, JsValue> {
     }
 
     let _rebuild_span = PerfSpan::start("rebuild_font_cache");
-    let has_canonical = CANONICAL_JSON_CACHE.lock().unwrap().is_some();
+    let has_canonical = lock_unpoisoned(&CANONICAL_JSON_CACHE).is_some();
     let font: babelfont::Font = if has_canonical {
-        let mut canonical = CANONICAL_JSON_CACHE.lock().unwrap();
+        let mut canonical = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         let json_value = canonical
             .as_mut()
             .ok_or_else(|| JsValue::from_str("No font loaded. Open a font first."))?;
@@ -2461,13 +2471,12 @@ fn get_or_rebuild_font_cache() -> Result<Arc<babelfont::Font>, JsValue> {
             Ok(font) => font,
             Err(_) => deserialize_font_from_value(json_value)?,
         }
-    } else if Y_DOC.lock().unwrap().is_some() {
-        if LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) && FONT_CACHE.lock().unwrap().is_some()
+    } else if lock_unpoisoned(&Y_DOC).is_some() {
+        if LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed)
+            && lock_unpoisoned(&FONT_CACHE).is_some()
         {
             merge_ydoc_set_into_font_cache()?;
-            return FONT_CACHE
-                .lock()
-                .unwrap()
+            return lock_unpoisoned(&FONT_CACHE)
                 .as_ref()
                 .cloned()
                 .ok_or_else(|| JsValue::from_str("No font loaded. Open a font first."));
@@ -2478,7 +2487,7 @@ fn get_or_rebuild_font_cache() -> Result<Arc<babelfont::Font>, JsValue> {
     };
 
     let font = Arc::new(font);
-    let mut cache = FONT_CACHE.lock().unwrap();
+    let mut cache = lock_unpoisoned(&FONT_CACHE);
     *cache = Some(Arc::clone(&font));
     FONT_CACHE_BUILT_AT_EPOCH.store(current_epoch, Ordering::Relaxed);
 
@@ -2553,20 +2562,107 @@ fn collect_component_closure<'a, S: AsRef<str>>(
 /// decomposed from), every other glyph by name only. Those are dropped, and
 /// feature subsetting reads only their names, so copying them is wasted work.
 fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsValue> {
-    cached_font_with_glyphs(|glyphs| {
-        let needed = collect_component_closure(glyphs, closure_subset, true);
-        babelfont::GlyphList(
-            glyphs
+    let cached = get_or_rebuild_font_cache()?;
+    let needed = collect_component_closure(&cached.glyphs, closure_subset, true);
+    let glyphs = babelfont::GlyphList(
+        cached
+            .glyphs
+            .iter()
+            .map(|glyph| {
+                if needed.contains(glyph.name.as_str()) {
+                    glyph.clone()
+                } else {
+                    babelfont::Glyph::new(glyph.name.as_str())
+                }
+            })
+            .collect(),
+    );
+    let mut retained: HashSet<SmolStr> = closure_subset
+        .iter()
+        .map(|name| SmolStr::from(name.as_str()))
+        .collect();
+    retained.insert(SmolStr::from(".notdef"));
+    let first_kern_groups = cached
+        .first_kern_groups
+        .iter()
+        .filter_map(|(group, members)| {
+            let filtered: Vec<SmolStr> = members
                 .iter()
-                .map(|glyph| {
-                    if needed.contains(glyph.name.as_str()) {
-                        glyph.clone()
-                    } else {
-                        babelfont::Glyph::new(glyph.name.as_str())
-                    }
+                .filter(|g| retained.contains(*g))
+                .cloned()
+                .collect();
+            (!filtered.is_empty()).then(|| (group.clone(), filtered))
+        })
+        .collect::<BTreeMap<SmolStr, Vec<SmolStr>>>();
+    let second_kern_groups = cached
+        .second_kern_groups
+        .iter()
+        .filter_map(|(group, members)| {
+            let filtered: Vec<SmolStr> = members
+                .iter()
+                .filter(|g| retained.contains(*g))
+                .cloned()
+                .collect();
+            (!filtered.is_empty()).then(|| (group.clone(), filtered))
+        })
+        .collect::<BTreeMap<SmolStr, Vec<SmolStr>>>();
+    let masters: Vec<babelfont::Master> = cached
+        .masters
+        .iter()
+        .map(|master| {
+            let mut copy = clone_master_without_kerning(master);
+            copy.guides = master.guides.clone();
+            copy.kerning = master
+                .kerning
+                .iter()
+                .filter(|((left, right), _)| {
+                    kerning_pair_retained(
+                        false,
+                        left,
+                        right,
+                        &retained,
+                        |name| first_kern_groups.contains_key(name),
+                        |name| second_kern_groups.contains_key(name),
+                    )
                 })
-                .collect(),
-        )
+                .map(|(pair, &val)| (pair.clone(), val))
+                .collect();
+            copy.kerning_rtl = master
+                .kerning_rtl
+                .iter()
+                .filter(|((left, right), _)| {
+                    kerning_pair_retained(
+                        true,
+                        left,
+                        right,
+                        &retained,
+                        |name| first_kern_groups.contains_key(name),
+                        |name| second_kern_groups.contains_key(name),
+                    )
+                })
+                .map(|(pair, &val)| (pair.clone(), val))
+                .collect();
+            copy
+        })
+        .collect();
+    Ok(babelfont::Font {
+        upm: cached.upm,
+        version: cached.version,
+        axes: cached.axes.clone(),
+        cross_axis_mappings: cached.cross_axis_mappings.clone(),
+        instances: cached.instances.clone(),
+        masters,
+        glyphs,
+        note: cached.note.clone(),
+        date: cached.date,
+        names: cached.names.clone(),
+        custom_ot_values: cached.custom_ot_values.clone(),
+        variation_sequences: cached.variation_sequences.clone(),
+        features: cached.features.clone(),
+        first_kern_groups: first_kern_groups.into_iter().collect(),
+        second_kern_groups: second_kern_groups.into_iter().collect(),
+        format_specific: cached.format_specific.clone(),
+        source: cached.source.clone(),
     })
 }
 
@@ -2619,7 +2715,7 @@ fn make_debug_compile_settings_key(
     options: &CompilationOptions,
 ) -> String {
     let overlay_hash = {
-        let guard = COMPILE_FEATURE_OVERLAY.lock().unwrap();
+        let guard = lock_unpoisoned(&COMPILE_FEATURE_OVERLAY);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         guard.hash(&mut hasher);
         hasher.finish()
@@ -3523,11 +3619,11 @@ fn validate_feature_source_with_full_filter_pipeline_internal(
     options: &CompilationOptions,
 ) -> Result<(), String> {
     let validation_key = feature_validation_key(options);
-    if *FEATURE_VALIDATION_PASSED.lock().unwrap() == Some(validation_key) {
+    if *lock_unpoisoned(&FEATURE_VALIDATION_PASSED) == Some(validation_key) {
         return Ok(());
     }
     validate_feature_source_uncached(options)?;
-    *FEATURE_VALIDATION_PASSED.lock().unwrap() = Some(validation_key);
+    *lock_unpoisoned(&FEATURE_VALIDATION_PASSED) = Some(validation_key);
     Ok(())
 }
 
@@ -3626,7 +3722,7 @@ fn drop_unresolved_components(font: &mut babelfont::Font) {
 }
 
 fn apply_compile_feature_overlay(font: &mut babelfont::Font) {
-    let extra = COMPILE_FEATURE_OVERLAY.lock().unwrap().clone();
+    let extra = lock_unpoisoned(&COMPILE_FEATURE_OVERLAY).clone();
     if extra.trim().is_empty() {
         return;
     }
@@ -3656,12 +3752,12 @@ fn apply_compile_feature_overlay(font: &mut babelfont::Font) {
 
 #[wasm_bindgen]
 pub fn set_compile_feature_overlay(text: &str) {
-    let mut guard = COMPILE_FEATURE_OVERLAY.lock().unwrap();
+    let mut guard = lock_unpoisoned(&COMPILE_FEATURE_OVERLAY);
     if *guard != text {
         *guard = text.to_string();
         drop(guard);
         invalidate_last_compiled_ttf();
-        DEBUG_SETTINGS_TO_FONT_HASH_CACHE.lock().unwrap().clear();
+        lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).clear();
     }
 }
 
@@ -3748,7 +3844,7 @@ fn compiled_ttf_options_compatible(cached_fp: u64, requested_fp: u64) -> bool {
 }
 
 fn invalidate_last_compiled_ttf() {
-    *LAST_COMPILED_TTF_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = None;
 }
 
 fn anchor_partner_names(name: &str) -> Vec<String> {
@@ -3914,7 +4010,7 @@ fn overlay_layers_change_anchors_in_subset_cache(
     }
     // Fallback to FILTERED_FONT_CACHE (same subset, exact filter & base epochs).
     {
-        let guard = FILTERED_FONT_CACHE.lock().unwrap();
+        let guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
         if let Some(entry) = guard.as_ref() {
             if entry.subset_key == subset_key
                 && entry.filter_epoch == current_filter_epoch
@@ -3929,7 +4025,7 @@ fn overlay_layers_change_anchors_in_subset_cache(
     if current_base_epoch > 0
         && FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed) == current_base_epoch
     {
-        let guard = FONT_CACHE.lock().unwrap();
+        let guard = lock_unpoisoned(&FONT_CACHE);
         if let Some(font) = guard.as_deref() {
             return overlay_layers_change_anchors(font, overlay_layers);
         }
@@ -3998,10 +4094,13 @@ fn lookup_patchable_ttf_base(
     current_compile_fp: u64,
     dirty_glyph_names: Option<&[SmolStr]>,
 ) -> Option<(Arc<Vec<u8>>, Arc<Vec<SmolStr>>, Arc<HashMap<SmolStr, u16>>)> {
-    let ttf_guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
+    let ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     ttf_guard.as_ref().and_then(|entry| {
         let overlay_compatible = match dirty_glyph_names {
-            Some(dirty) => entry.overlay_dirty_glyphs.iter().all(|g| dirty.contains(g)),
+            Some(dirty) => {
+                !entry.has_kerning_overlay
+                    && entry.overlay_dirty_glyphs.iter().all(|g| dirty.contains(g))
+            }
             None => entry.overlay_dirty_glyphs.is_empty(),
         };
         if entry.subset_key == prepared_subset_key
@@ -4026,6 +4125,7 @@ fn store_last_compiled_ttf_with_overlay(
     options: &CompilationOptions,
     ttf_bytes: &[u8],
     overlay_dirty_glyphs: Vec<SmolStr>,
+    has_kerning_overlay: bool,
 ) {
     if options.skip_outlines {
         return;
@@ -4034,7 +4134,7 @@ fn store_last_compiled_ttf_with_overlay(
         return;
     };
     let name_to_gid = build_glyph_name_to_gid_map(&glyph_order);
-    *LAST_COMPILED_TTF_CACHE.lock().unwrap() = Some(CompiledTtfCacheEntry {
+    *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = Some(CompiledTtfCacheEntry {
         subset_key: subset_key.to_string(),
         base_font_cache_epoch,
         options_compile_fp: options_compile_fingerprint(options),
@@ -4042,6 +4142,7 @@ fn store_last_compiled_ttf_with_overlay(
         name_to_gid: Arc::new(name_to_gid),
         ttf_bytes: Arc::new(ttf_bytes.to_vec()),
         overlay_dirty_glyphs,
+        has_kerning_overlay,
     });
 }
 
@@ -4057,6 +4158,7 @@ fn store_last_compiled_ttf(
         options,
         ttf_bytes,
         Vec::new(),
+        false,
     );
 }
 
@@ -4069,11 +4171,12 @@ fn store_preview_compiled_ttf_if_needed(
 ) {
     let requested_fp = options_compile_fingerprint(options);
     let should_store = {
-        let guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
+        let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
         !guard.as_ref().is_some_and(|e| {
             e.subset_key == subset_key
                 && e.base_font_cache_epoch == base_font_cache_epoch
                 && e.overlay_dirty_glyphs.is_empty()
+                && !e.has_kerning_overlay
                 && compiled_ttf_options_compatible(e.options_compile_fp, requested_fp)
         })
     };
@@ -4084,6 +4187,36 @@ fn store_preview_compiled_ttf_if_needed(
             options,
             ttf_bytes,
             overlay_dirty_glyphs,
+            false,
+        );
+    }
+}
+
+fn store_kerning_preview_compiled_ttf_if_needed(
+    subset_key: &str,
+    base_font_cache_epoch: u64,
+    options: &CompilationOptions,
+    ttf_bytes: &[u8],
+) {
+    let requested_fp = options_compile_fingerprint(options);
+    let should_store = {
+        let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+        !guard.as_ref().is_some_and(|e| {
+            e.subset_key == subset_key
+                && e.base_font_cache_epoch == base_font_cache_epoch
+                && e.overlay_dirty_glyphs.is_empty()
+                && !e.has_kerning_overlay
+                && compiled_ttf_options_compatible(e.options_compile_fp, requested_fp)
+        })
+    };
+    if should_store {
+        store_last_compiled_ttf_with_overlay(
+            subset_key,
+            base_font_cache_epoch,
+            options,
+            ttf_bytes,
+            Vec::new(),
+            true,
         );
     }
 }
@@ -5056,7 +5189,7 @@ fn close_and_expand_glyph_names(
 
     let _normalize_span = PerfSpan::start("layout_closure_cached.normalize");
     // CW-05: acquire CANONICAL_GLYPH_INDEX_CACHE alone (no other lock held).
-    let index_guard = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
+    let index_guard = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
     let mut result: Vec<String> = if let Some(index_map) = index_guard.as_ref() {
         let lookup = |name: &str| -> Option<&babelfont::Glyph> {
             if let Some(&idx) = index_map.get(name) {
@@ -5119,14 +5252,14 @@ fn close_and_expand_glyph_names(
 fn get_or_build_gsub_closure_graph(
     font: &babelfont::Font,
 ) -> Option<Arc<gsub_closure::GsubClosureGraph>> {
-    let existing = GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap().clone();
+    let existing = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).clone();
     if let Some(graph) = existing {
         return Some(graph);
     }
     let universe_names = collect_fea_parse_universe_names_from_caches(font);
     if let Ok(graph) = gsub_closure::GsubClosureGraph::build_with_universe(font, &universe_names) {
         let arc = Arc::new(graph);
-        *GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap() = Some(Arc::clone(&arc));
+        *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = Some(Arc::clone(&arc));
         Some(arc)
     } else {
         None
@@ -5150,7 +5283,7 @@ fn compute_layout_closure_cached_internal(
     drop(_key_span);
 
     let _lookup_span = PerfSpan::start("layout_closure_cached.lookup");
-    if let Some(cached) = LAYOUT_CLOSURE_CACHE.lock().unwrap().get(&cache_key) {
+    if let Some(cached) = lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).get(&cache_key) {
         let output = cached.clone();
         drop(_lookup_span);
         return Ok((cache_key, output));
@@ -5172,18 +5305,15 @@ fn compute_layout_closure_cached_internal(
     let _store_span = PerfSpan::start("layout_closure_cached.store");
     // CW-05: snapshot pinned keys before locking LAYOUT_CLOSURE_CACHE so no
     // cache mutex is ever acquired while holding LAYOUT_CLOSURE_CACHE.
-    let pinned_main = LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-    let pinned_debug = LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-    let pinned_preview = LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY
-        .lock()
-        .unwrap()
-        .clone();
+    let pinned_main = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).clone();
+    let pinned_debug = lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY).clone();
+    let pinned_preview = lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY).clone();
     let pinned_refs = [
         pinned_main.as_deref(),
         pinned_debug.as_deref(),
         pinned_preview.as_deref(),
     ];
-    let mut closure_cache = LAYOUT_CLOSURE_CACHE.lock().unwrap();
+    let mut closure_cache = lock_unpoisoned(&LAYOUT_CLOSURE_CACHE);
     prune_layout_closure_cache_for_subset(&mut closure_cache, &subset_key, &pinned_refs);
     closure_cache.insert(cache_key.clone(), result.clone());
     if closure_cache.len() > MAX_LAYOUT_CLOSURE_CACHE_ENTRIES {
@@ -6330,7 +6460,7 @@ fn extract_glyph_name(doc: &yrs::Doc) -> Option<String> {
 /// sequentially; callers must NOT hold `GLYPH_DOCS` or any other cache mutex.
 fn record_glyph_name(glyph_id: &str, current: Option<String>) {
     let prev_name = {
-        let mut ids = GLYPH_ID_BY_NAME.lock().unwrap();
+        let mut ids = lock_unpoisoned(&GLYPH_ID_BY_NAME);
         // O(1) steady-state fast path: this module maintains a strict 1-to-1
         // `name -> glyph_id` mapping on every insert/rename/delete, so if
         // `current` already maps to `glyph_id`, no stale alias exists.
@@ -6350,9 +6480,7 @@ fn record_glyph_name(glyph_id: &str, current: Option<String>) {
     };
     if prev_name != current {
         if let Some(old_name) = prev_name {
-            PENDING_SHARD_PREV_NAMES
-                .lock()
-                .unwrap()
+            lock_unpoisoned(&PENDING_SHARD_PREV_NAMES)
                 .entry(glyph_id.to_string())
                 .or_insert(old_name);
         }
@@ -6384,19 +6512,19 @@ pub fn reset_ydoc_set() {
 /// local glyphs resident in `FONT_CACHE`.
 #[wasm_bindgen]
 pub fn reset_ydoc_set_preserving_font_cache() {
-    GLYPH_DOCS.lock().unwrap().clear();
-    DORMANT_GLYPH_STATES.lock().unwrap().clear();
-    GLYPH_DOC_LRU.lock().unwrap().clear();
-    GLYPH_ID_BY_NAME.lock().unwrap().clear();
-    PENDING_SHARD_PREV_NAMES.lock().unwrap().clear();
-    *FEATURES_DOC.lock().unwrap() = None;
-    KERNING_DOCS.lock().unwrap().clear();
-    *Y_DOC.lock().unwrap() = None;
+    lock_unpoisoned(&GLYPH_DOCS).clear();
+    lock_unpoisoned(&DORMANT_GLYPH_STATES).clear();
+    lock_unpoisoned(&GLYPH_DOC_LRU).clear();
+    lock_unpoisoned(&GLYPH_ID_BY_NAME).clear();
+    lock_unpoisoned(&PENDING_SHARD_PREV_NAMES).clear();
+    *lock_unpoisoned(&FEATURES_DOC) = None;
+    lock_unpoisoned(&KERNING_DOCS).clear();
+    *lock_unpoisoned(&Y_DOC) = None;
     update_integrity::clear_all_broken_documents();
 }
 
 pub(crate) fn has_any_glyph_shards() -> bool {
-    !GLYPH_DOCS.lock().unwrap().is_empty() || !DORMANT_GLYPH_STATES.lock().unwrap().is_empty()
+    !lock_unpoisoned(&GLYPH_DOCS).is_empty() || !lock_unpoisoned(&DORMANT_GLYPH_STATES).is_empty()
 }
 
 fn decode_glyph_doc_from_bytes_str(glyph_id: &str, bytes: &[u8]) -> Result<yrs::Doc, String> {
@@ -6418,7 +6546,7 @@ pub(crate) fn decode_glyph_doc_from_bytes(
 }
 
 fn touch_glyph_doc_lru(glyph_id: &str) {
-    let mut lru = GLYPH_DOC_LRU.lock().unwrap();
+    let mut lru = lock_unpoisoned(&GLYPH_DOC_LRU);
     if let Some(pos) = lru.iter().position(|id| id == glyph_id) {
         lru.remove(pos);
     }
@@ -6429,7 +6557,7 @@ fn evict_idle_live_glyph_docs(keep_glyph_id: &str) {
     // CW-05: acquire GLYPH_DOCS, GLYPH_DOC_LRU, and DORMANT_GLYPH_STATES strictly
     // sequentially, and encode evicted Y.Docs outside all mutex locks.
     let excess = {
-        let docs = GLYPH_DOCS.lock().unwrap();
+        let docs = lock_unpoisoned(&GLYPH_DOCS);
         docs.len().saturating_sub(MAX_LIVE_GLYPH_DOCS)
     };
     if excess == 0 {
@@ -6438,7 +6566,7 @@ fn evict_idle_live_glyph_docs(keep_glyph_id: &str) {
 
     let mut candidates: Vec<String> = Vec::with_capacity(excess);
     {
-        let mut lru = GLYPH_DOC_LRU.lock().unwrap();
+        let mut lru = lock_unpoisoned(&GLYPH_DOC_LRU);
         let max_scans = lru.len();
         let mut scanned = 0usize;
         while candidates.len() < excess && scanned < max_scans {
@@ -6458,7 +6586,7 @@ fn evict_idle_live_glyph_docs(keep_glyph_id: &str) {
     }
 
     let evicted_docs: Vec<(String, yrs::Doc)> = {
-        let mut docs = GLYPH_DOCS.lock().unwrap();
+        let mut docs = lock_unpoisoned(&GLYPH_DOCS);
         let mut removed = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             if docs.len() <= MAX_LIVE_GLYPH_DOCS {
@@ -6484,24 +6612,26 @@ fn evict_idle_live_glyph_docs(keep_glyph_id: &str) {
         })
         .collect();
 
-    let mut dormant = DORMANT_GLYPH_STATES.lock().unwrap();
+    let mut dormant = lock_unpoisoned(&DORMANT_GLYPH_STATES);
     for (glyph_id, encoded) in encoded_entries {
         dormant.insert(glyph_id, encoded);
     }
 }
 
 fn wake_glyph_doc_into_live_str(glyph_id: &str) -> Result<bool, String> {
-    if GLYPH_DOCS.lock().unwrap().contains_key(glyph_id) {
+    if lock_unpoisoned(&GLYPH_DOCS).contains_key(glyph_id) {
         touch_glyph_doc_lru(glyph_id);
         return Ok(true);
     }
-    let maybe_bytes = DORMANT_GLYPH_STATES.lock().unwrap().get(glyph_id).cloned();
+    let maybe_bytes = lock_unpoisoned(&DORMANT_GLYPH_STATES)
+        .get(glyph_id)
+        .cloned();
     let Some(bytes) = maybe_bytes else {
         return Ok(false);
     };
     let doc = decode_glyph_doc_from_bytes_str(glyph_id, &bytes)?;
-    DORMANT_GLYPH_STATES.lock().unwrap().remove(glyph_id);
-    GLYPH_DOCS.lock().unwrap().insert(glyph_id.to_string(), doc);
+    lock_unpoisoned(&DORMANT_GLYPH_STATES).remove(glyph_id);
+    lock_unpoisoned(&GLYPH_DOCS).insert(glyph_id.to_string(), doc);
     touch_glyph_doc_lru(glyph_id);
     evict_idle_live_glyph_docs(glyph_id);
     Ok(true)
@@ -6516,12 +6646,14 @@ where
     F: FnOnce(&yrs::Doc) -> Result<R, String>,
 {
     {
-        let docs = GLYPH_DOCS.lock().unwrap();
+        let docs = lock_unpoisoned(&GLYPH_DOCS);
         if let Some(doc) = docs.get(glyph_id) {
             return f(doc).map(Some);
         }
     }
-    let maybe_bytes = DORMANT_GLYPH_STATES.lock().unwrap().get(glyph_id).cloned();
+    let maybe_bytes = lock_unpoisoned(&DORMANT_GLYPH_STATES)
+        .get(glyph_id)
+        .cloned();
     let Some(bytes) = maybe_bytes else {
         return Ok(None);
     };
@@ -6547,7 +6679,7 @@ fn is_catalog_document_id(document_id: &str) -> bool {
 
 /// `font.features` from the features document, when the asset has one.
 fn layout_features_json() -> Result<Option<serde_json::Value>, String> {
-    let guard = FEATURES_DOC.lock().unwrap();
+    let guard = lock_unpoisoned(&FEATURES_DOC);
     let Some(doc) = guard.as_ref() else {
         return Ok(None);
     };
@@ -6590,7 +6722,7 @@ fn layout_kerning_range<T: ReadTxn>(txn: &T) -> Option<std::ops::Range<u32>> {
 fn layout_kerning_by_master(
     range: Option<std::ops::Range<u32>>,
 ) -> Result<Option<HashMap<String, MasterKerning>>, String> {
-    let docs = KERNING_DOCS.lock().unwrap();
+    let docs = lock_unpoisoned(&KERNING_DOCS);
     if docs.is_empty() {
         return Ok(None);
     }
@@ -6701,23 +6833,20 @@ pub fn seed_ydoc_document(document_id: &str, state_update: &[u8]) -> Result<(), 
     if let Some(glyph_id) = glyph_id_from_document_id(document_id) {
         remember_glyph_name(glyph_id, &doc);
         drop(doc);
-        GLYPH_DOCS.lock().unwrap().remove(glyph_id);
-        GLYPH_DOC_LRU.lock().unwrap().retain(|id| id != glyph_id);
-        DORMANT_GLYPH_STATES
-            .lock()
-            .unwrap()
-            .insert(glyph_id.to_string(), state_update.to_vec());
+        lock_unpoisoned(&GLYPH_DOCS).remove(glyph_id);
+        lock_unpoisoned(&GLYPH_DOC_LRU).retain(|id| id != glyph_id);
+        lock_unpoisoned(&DORMANT_GLYPH_STATES).insert(glyph_id.to_string(), state_update.to_vec());
         return Ok(());
     }
     if document_id == FONT_DEPS_DOCUMENT_ID || is_catalog_document_id(document_id) {
         return Ok(());
     }
     if document_id == FONT_FEATURES_DOCUMENT_ID {
-        *FEATURES_DOC.lock().unwrap() = Some(doc);
+        *lock_unpoisoned(&FEATURES_DOC) = Some(doc);
         return Ok(());
     }
     if let Some(bucket) = layout_bucket(document_id, KERNING_DOCUMENT_PREFIX) {
-        KERNING_DOCS.lock().unwrap().insert(bucket, doc);
+        lock_unpoisoned(&KERNING_DOCS).insert(bucket, doc);
         return Ok(());
     }
     if document_id != FONT_CORE_DOCUMENT_ID {
@@ -6726,7 +6855,7 @@ pub fn seed_ydoc_document(document_id: &str, state_update: &[u8]) -> Result<(), 
             document_id
         )));
     }
-    *Y_DOC.lock().unwrap() = Some(doc);
+    *lock_unpoisoned(&Y_DOC) = Some(doc);
     Ok(())
 }
 
@@ -6766,8 +6895,8 @@ fn deserialize_glyph_from_shard(
 }
 
 fn install_font_and_feature_caches(font: babelfont::Font) {
-    *FONT_CACHE.lock().unwrap() = Some(Arc::new(font));
-    *GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(font));
+    *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
     invalidate_last_compiled_ttf();
 
     let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
@@ -6777,12 +6906,12 @@ fn install_font_and_feature_caches(font: babelfont::Font) {
 }
 
 fn invalidate_feature_and_closure_caches() {
-    *GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
     invalidate_last_compiled_ttf();
-    LAYOUT_CLOSURE_CACHE.lock().unwrap().clear();
-    *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-    *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-    *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+    lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).clear();
+    *lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = None;
 }
 
 /// Stream a `babelfont::Font` directly from `Y_DOC` + dormant/live glyph shards
@@ -6792,7 +6921,7 @@ fn invalidate_feature_and_closure_caches() {
 /// nested under `Y_DOC`.
 fn stream_native_font_from_ydoc_set() -> Result<babelfont::Font, JsValue> {
     let core_json = {
-        let core_guard = Y_DOC.lock().unwrap();
+        let core_guard = lock_unpoisoned(&Y_DOC);
         let Some(core) = core_guard.as_ref() else {
             return Err(JsValue::from_str("No font loaded. Open a font first."));
         };
@@ -6832,8 +6961,8 @@ fn stream_native_font_from_core_json(
                 .filter_map(|item| item.as_str().map(str::to_string))
                 .collect()
         })
-        .unwrap_or_else(|| GLYPH_ID_BY_NAME.lock().unwrap().keys().cloned().collect());
-    let id_by_name = GLYPH_ID_BY_NAME.lock().unwrap().clone();
+        .unwrap_or_else(|| lock_unpoisoned(&GLYPH_ID_BY_NAME).keys().cloned().collect());
+    let id_by_name = lock_unpoisoned(&GLYPH_ID_BY_NAME).clone();
     let order = complete_glyph_order(order, &id_by_name);
 
     core_json["glyphs"] = serde_json::Value::Array(Vec::new());
@@ -6863,8 +6992,8 @@ fn install_native_font_cache(font: babelfont::Font) {
         .map(|(idx, g)| (g.name.to_string(), idx))
         .collect();
 
-    *CANONICAL_JSON_CACHE.lock().unwrap() = None;
-    *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = Some(glyph_index);
+    *lock_unpoisoned(&CANONICAL_JSON_CACHE) = None;
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(glyph_index);
     reset_debug_font_caches_with_fingerprint(Some(next_canonical_fingerprint()));
     install_font_and_feature_caches(font);
 }
@@ -6873,10 +7002,10 @@ fn install_native_font_cache(font: babelfont::Font) {
 /// glyph outlines, and preview overlays) so stale data is never reused and WASM
 /// linear memory is released before installing a new font.
 fn clear_derived_font_caches() {
-    *SUBSET_FONT_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-    *FILTERED_FONT_CACHE.lock().unwrap() = None;
-    *GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
+    *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
     invalidate_last_compiled_ttf();
     glyph_outlines::clear_outline_cache();
     clear_preview_overlay_internal();
@@ -6886,9 +7015,9 @@ fn invalidate_caches_before_ydoc_rebuild() {
     LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
     // Drop stale caches BEFORE streaming the new native Font so WASM linear
     // memory never holds two full fonts or a full-font serde_json::Value tree.
-    *CANONICAL_JSON_CACHE.lock().unwrap() = None;
-    *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
-    *FONT_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&CANONICAL_JSON_CACHE) = None;
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
+    *lock_unpoisoned(&FONT_CACHE) = None;
     FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
     FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
     clear_derived_font_caches();
@@ -6898,7 +7027,7 @@ fn invalidate_caches_before_ydoc_rebuild() {
 pub fn rebuild_caches_from_ydoc_set() -> Result<(), JsValue> {
     let _span = PerfSpan::start("rebuild_caches_from_ydoc_set.total");
     invalidate_caches_before_ydoc_rebuild();
-    PENDING_SHARD_PREV_NAMES.lock().unwrap().clear();
+    lock_unpoisoned(&PENDING_SHARD_PREV_NAMES).clear();
 
     let font = stream_native_font_from_ydoc_set()?;
     install_native_font_cache(font);
@@ -6915,13 +7044,13 @@ pub fn merge_ydoc_set_into_font_cache() -> Result<(), JsValue> {
 
 fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
     let _span = PerfSpan::start("merge_ydoc_set_into_font_cache.total");
-    if FONT_CACHE.lock().unwrap().is_none() {
+    if lock_unpoisoned(&FONT_CACHE).is_none() {
         return rebuild_caches_from_ydoc_set()
             .map_err(|err| err.as_string().unwrap_or_else(|| format!("{:?}", err)));
     }
 
     let mut core_json = {
-        let core_guard = Y_DOC.lock().unwrap();
+        let core_guard = lock_unpoisoned(&Y_DOC);
         let Some(core) = core_guard.as_ref() else {
             return Err("No font loaded. Open a font first.".to_string());
         };
@@ -6946,7 +7075,7 @@ fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
         })
         .unwrap_or_default();
 
-    let id_by_name = GLYPH_ID_BY_NAME.lock().unwrap().clone();
+    let id_by_name = lock_unpoisoned(&GLYPH_ID_BY_NAME).clone();
     let mut order: Vec<String> = core_json
         .get("glyphOrder")
         .and_then(|value| value.as_array())
@@ -6981,12 +7110,12 @@ fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
 
     // Take FONT_CACHE only after core and shard deserialization succeeded so
     // an error never leaves FONT_CACHE empty.
-    let Some(previous_font_arc) = FONT_CACHE.lock().unwrap().take() else {
+    let Some(previous_font_arc) = lock_unpoisoned(&FONT_CACHE).take() else {
         return rebuild_caches_from_ydoc_set()
             .map_err(|err| err.as_string().unwrap_or_else(|| format!("{:?}", err)));
     };
-    *CANONICAL_JSON_CACHE.lock().unwrap() = None;
-    *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&CANONICAL_JSON_CACHE) = None;
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
     clear_derived_font_caches();
 
     // Unwrap without cloning when we hold the sole Arc reference (the normal case).
@@ -7030,7 +7159,7 @@ fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
     }
 
     install_native_font_cache(merged_font);
-    PENDING_SHARD_PREV_NAMES.lock().unwrap().clear();
+    lock_unpoisoned(&PENDING_SHARD_PREV_NAMES).clear();
     LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -7047,7 +7176,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
 
     let current_font_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     let built_font_epoch = FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
-    if FONT_CACHE.lock().unwrap().is_none() {
+    if lock_unpoisoned(&FONT_CACHE).is_none() {
         return rebuild_caches_from_ydoc_set();
     }
     if built_font_epoch != current_font_epoch {
@@ -7062,7 +7191,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     // fallible shard decoding never happens under a held mutex or leaves caches
     // half-mutated on error.
     let pending_prev_names: HashMap<String, String> = {
-        let mut pending = PENDING_SHARD_PREV_NAMES.lock().unwrap();
+        let mut pending = lock_unpoisoned(&PENDING_SHARD_PREV_NAMES);
         glyph_ids
             .iter()
             .filter_map(|glyph_id| {
@@ -7083,9 +7212,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     let id_to_prev_name: HashMap<String, String> = if unresolved_ids.is_empty() {
         HashMap::new()
     } else {
-        GLYPH_ID_BY_NAME
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&GLYPH_ID_BY_NAME)
             .iter()
             .filter(|(_, id)| unresolved_ids.contains(id.as_str()))
             .map(|(name, id)| (id.clone(), name.clone()))
@@ -7126,7 +7253,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     // targets a station pruned from `subset_font.masters`. Off-subset glyphs
     // then move into FONT_CACHE by value with zero deep `Glyph::clone()`s.
     let (subset_present_names, subset_lacks_patched_station): (HashSet<String>, bool) = {
-        let subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
+        let subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
         match subset_guard.as_ref() {
             Some((_, _, subset_font)) => {
                 let stations: HashSet<&str> =
@@ -7159,13 +7286,13 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
 
     // CW-05: take CANONICAL_GLYPH_INDEX_CACHE before locking FONT_CACHE so the
     // two mutexes are never nested.
-    let mut taken_index = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap().take();
+    let mut taken_index = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).take();
     let mut subset_patches: Vec<babelfont::Glyph> = Vec::with_capacity(subset_present_names.len());
     let (added_new_glyph, components_changed, exported_changed) = {
-        let mut font_guard = FONT_CACHE.lock().unwrap();
+        let mut font_guard = lock_unpoisoned(&FONT_CACHE);
         let Some(font_arc) = font_guard.as_mut() else {
             drop(font_guard);
-            *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = taken_index;
+            *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_index;
             return rebuild_caches_from_ydoc_set();
         };
         let font = Arc::make_mut(font_arc);
@@ -7247,7 +7374,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         }
         (added_new_glyph, components_changed, exported_changed)
     };
-    *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = taken_index;
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_index;
 
     // Keep SUBSET_FONT_CACHE coherent in-place after dropping FONT_CACHE.
     // Deletions, renames, newly inserted glyphs, component-graph changes,
@@ -7255,7 +7382,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     // drawing at a station previously pruned from `subset_font.masters` all
     // require rebuilding the subset rather than patching in place.
     let (subset_cleared, patched_subset) = {
-        let mut subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
+        let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
         if !names_to_remove.is_empty()
             || added_new_glyph
             || components_changed
@@ -7285,14 +7412,14 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     };
 
     glyph_outlines::clear_outline_cache_for_glyphs(touched_names.iter().map(String::as_str));
-    *CANONICAL_JSON_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&CANONICAL_JSON_CACHE) = None;
     clear_preview_overlay_internal();
 
     // CW-05: check FILTERED_FONT_CACHE sequentially (after SUBSET_FONT_CACHE
     // was dropped) so even when SUBSET_FONT_CACHE is None, any touched glyph
     // present in FILTERED_FONT_CACHE still invalidates it.
     let filtered_cache_touched = {
-        let guard = FILTERED_FONT_CACHE.lock().unwrap();
+        let guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
         guard.as_ref().is_some_and(|entry| {
             touched_names
                 .iter()
@@ -7319,7 +7446,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         // and does not contain any touched glyph (CW-05 sequential locks,
         // CW-86/CW-89 exact epoch check).
         let preserved_filtered_subset_key: Option<String> = {
-            let mut filtered_guard = FILTERED_FONT_CACHE.lock().unwrap();
+            let mut filtered_guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
             if let Some(ref mut entry) = *filtered_guard {
                 if entry.cache_epoch == prev_epoch {
                     entry.cache_epoch = next_epoch;
@@ -7333,7 +7460,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             }
         };
         {
-            let mut ttf_guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
+            let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
             if let Some(ref mut entry) = *ttf_guard {
                 let ttf_touched = touched_names.iter().any(|name| {
                     entry
@@ -7352,7 +7479,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             }
         }
     } else {
-        *FILTERED_FONT_CACHE.lock().unwrap() = None;
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
         if added_new_glyph || !names_to_remove.is_empty() {
             invalidate_feature_and_closure_caches();
         } else {
@@ -7361,10 +7488,10 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             // LAYOUT_CLOSURE_CACHE if a patched glyph's component references changed.
             invalidate_last_compiled_ttf();
             if components_changed {
-                LAYOUT_CLOSURE_CACHE.lock().unwrap().clear();
-                *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-                *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-                *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+                lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).clear();
+                *lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY) = None;
+                *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = None;
+                *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = None;
             }
         }
         FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -7384,7 +7511,7 @@ fn apply_update_to_glyph_doc(glyph_id: &str, update: &[u8]) -> Result<(), String
         ));
     }
     let current_name = {
-        let mut docs = GLYPH_DOCS.lock().unwrap();
+        let mut docs = lock_unpoisoned(&GLYPH_DOCS);
         let doc = docs.get_mut(glyph_id).ok_or_else(|| {
             format!(
                 "apply_yjs_update: {}: document {} is not loaded; seed it with its whole state first",
@@ -7414,12 +7541,12 @@ fn apply_yjs_update_shard(document_id: &str, update: &[u8]) -> Result<bool, Stri
         apply_update_to_glyph_doc(glyph_id, update)?;
         return Ok(true);
     } else if document_id == FONT_FEATURES_DOCUMENT_ID {
-        let mut guard = FEATURES_DOC.lock().unwrap();
+        let mut guard = lock_unpoisoned(&FEATURES_DOC);
         let doc = guard.get_or_insert_with(yrs::Doc::new);
         gated_apply(&mut doc.transact_mut(), document_id)?;
         return Ok(true);
     } else if let Some(bucket) = layout_bucket(document_id, KERNING_DOCUMENT_PREFIX) {
-        let mut docs = KERNING_DOCS.lock().unwrap();
+        let mut docs = lock_unpoisoned(&KERNING_DOCS);
         let doc = docs.entry(bucket).or_insert_with(yrs::Doc::new);
         gated_apply(&mut doc.transact_mut(), document_id)?;
         return Ok(true);
@@ -7454,7 +7581,7 @@ fn with_named_glyph_shard_readonly<T>(
         return Ok(None);
     }
     let glyph_id = {
-        let ids = GLYPH_ID_BY_NAME.lock().unwrap();
+        let ids = lock_unpoisoned(&GLYPH_ID_BY_NAME);
         ids.get(glyph_name).cloned()
     };
     let Some(glyph_id) = glyph_id else {
@@ -7511,8 +7638,8 @@ fn complete_glyph_order(
 }
 
 fn clear_active_subset_caches_for_closure_invalidation() {
-    *SUBSET_FONT_CACHE.lock().unwrap() = None;
-    *FILTERED_FONT_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+    *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
     invalidate_feature_and_closure_caches();
     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
     FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -7668,8 +7795,8 @@ fn clone_pruned_masters_for_subset(
 fn refresh_masters_related_caches_from_ydoc<T: ReadTxn>(txn: &T) -> Result<(), JsValue> {
     let masters_json = top_level_json_or_js("masters", txn)?;
 
-    let has_native = FONT_CACHE.lock().unwrap().is_some();
-    let has_subset = SUBSET_FONT_CACHE.lock().unwrap().is_some();
+    let has_native = lock_unpoisoned(&FONT_CACHE).is_some();
+    let has_subset = lock_unpoisoned(&SUBSET_FONT_CACHE).is_some();
     // CW-05: deserialize masters once BEFORE mutating CANONICAL_JSON_CACHE or
     // locking FONT_CACHE / SUBSET_FONT_CACHE so malformed JSON never leaves
     // caches half-mutated.
@@ -7681,7 +7808,7 @@ fn refresh_masters_related_caches_from_ydoc<T: ReadTxn>(txn: &T) -> Result<(), J
 
     let mut canonical_missing = false;
     {
-        let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
+        let mut canonical_lock = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         if let Some(ref mut canonical) = *canonical_lock {
             replace_top_level_json_entry(canonical, "masters", masters_json.clone());
         } else if !has_native {
@@ -7695,19 +7822,19 @@ fn refresh_masters_related_caches_from_ydoc<T: ReadTxn>(txn: &T) -> Result<(), J
 
     if let Some(masters) = parsed_masters {
         if let Some((_, ref mut cached_epoch, ref mut subset_font)) =
-            *SUBSET_FONT_CACHE.lock().unwrap()
+            *lock_unpoisoned(&SUBSET_FONT_CACHE)
         {
             subset_font.masters = clone_pruned_masters_for_subset(&masters, subset_font);
             let next_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
             *cached_epoch = next_epoch;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
         }
-        if let Some(ref mut font_cache) = *FONT_CACHE.lock().unwrap() {
+        if let Some(ref mut font_cache) = *lock_unpoisoned(&FONT_CACHE) {
             Arc::make_mut(font_cache).masters = masters;
         }
     }
 
-    *FILTERED_FONT_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
     invalidate_last_compiled_ttf();
     FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
     glyph_outlines::clear_outline_cache();
@@ -7768,10 +7895,10 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
         None
     };
 
-    let has_native = FONT_CACHE.lock().unwrap().is_some();
+    let has_native = lock_unpoisoned(&FONT_CACHE).is_some();
     let mut canonical_missing = false;
     {
-        let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
+        let mut canonical_lock = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         if let Some(ref mut canonical) = *canonical_lock {
             if refresh_master_kerning {
                 replace_masters_kerning_in_json(canonical, masters_json.as_ref());
@@ -7824,7 +7951,7 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
         )
         .is_some();
     if !patched_font_cache && !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
-        *FONT_CACHE.lock().unwrap() = None;
+        *lock_unpoisoned(&FONT_CACHE) = None;
     }
     invalidate_last_compiled_ttf();
 
@@ -7845,7 +7972,7 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
     let mut patched_subset_font_cache = false;
     let mut patched_filtered_font_cache = false;
     if patched_font_cache {
-        let font_arc = FONT_CACHE.lock().unwrap().as_ref().map(Arc::clone);
+        let font_arc = lock_unpoisoned(&FONT_CACHE).as_ref().map(Arc::clone);
         if let Some(src_font) = font_arc {
             const GLYPHS_KERNING_RTL_KEY: &str = "com.schriftgestalt.Glyphs.kerningRTL";
             let apply_to_font = |target: &mut babelfont::Font| -> bool {
@@ -7939,7 +8066,7 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
                 true
             };
             {
-                let mut subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
+                let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
                 if let Some((_, ref mut sub_epoch, ref mut sub_font)) = *subset_guard {
                     if apply_to_font(sub_font) {
                         let next_subset_epoch =
@@ -7955,7 +8082,7 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
                 }
             }
             {
-                let mut filtered_guard = FILTERED_FONT_CACHE.lock().unwrap();
+                let mut filtered_guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
                 if let Some(ref mut entry) = *filtered_guard {
                     // Verify `FILTERED_FONT_CACHE` matched the pre-increment
                     // `FONT_CACHE_EPOCH` even when `SUBSET_FONT_CACHE` is `None`.
@@ -7975,11 +8102,11 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
         }
     }
     if !patched_subset_font_cache {
-        *SUBSET_FONT_CACHE.lock().unwrap() = None;
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
     }
     if !patched_filtered_font_cache {
-        *FILTERED_FONT_CACHE.lock().unwrap() = None;
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
     }
 
     Ok(())
@@ -8002,7 +8129,7 @@ fn patch_native_font_kerning_from_canonical(
     refresh_kern_groups: bool,
 ) -> Option<()> {
     let (masters_json, format_specific_json, first_kern_groups_json, second_kern_groups_json) = {
-        let canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
+        let canonical_lock = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         let canonical = canonical_lock.as_ref()?;
         (
             refresh_master_kerning
@@ -8101,7 +8228,7 @@ fn patch_native_font_kerning_from_json(
         None
     };
 
-    let mut font_lock = FONT_CACHE.lock().unwrap();
+    let mut font_lock = lock_unpoisoned(&FONT_CACHE);
     let font_arc = font_lock.as_mut()?;
     if let Some(ref incoming) = incoming_masters {
         if font_arc.masters.len() != incoming.len()
@@ -8149,9 +8276,9 @@ fn refresh_top_level_caches_from_ydoc<T: ReadTxn>(txn: &T, keys: &[&str]) -> Res
         .map(|key| top_level_json_or_js(key, txn).map(|value| (*key, value)))
         .collect::<Result<_, _>>()?;
 
-    let has_native = FONT_CACHE.lock().unwrap().is_some();
+    let has_native = lock_unpoisoned(&FONT_CACHE).is_some();
     {
-        let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
+        let mut canonical_lock = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         if let Some(canonical) = canonical_lock.as_mut() {
             for (key, value) in &values {
                 replace_top_level_json_entry(canonical, key, value.clone());
@@ -8164,10 +8291,10 @@ fn refresh_top_level_caches_from_ydoc<T: ReadTxn>(txn: &T, keys: &[&str]) -> Res
     }
 
     if !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
-        *FONT_CACHE.lock().unwrap() = None;
+        *lock_unpoisoned(&FONT_CACHE) = None;
     }
-    *SUBSET_FONT_CACHE.lock().unwrap() = None;
-    *FILTERED_FONT_CACHE.lock().unwrap() = None;
+    *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+    *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
     invalidate_feature_and_closure_caches();
     glyph_outlines::clear_outline_cache();
 
@@ -8182,10 +8309,10 @@ fn refresh_top_level_caches_from_ydoc<T: ReadTxn>(txn: &T, keys: &[&str]) -> Res
 fn refresh_feature_related_caches_from_ydoc<T: ReadTxn>(txn: &T) -> Result<(), JsValue> {
     let features_json = top_level_json_or_js("features", txn)?;
 
-    let has_native = FONT_CACHE.lock().unwrap().is_some();
+    let has_native = lock_unpoisoned(&FONT_CACHE).is_some();
     let mut canonical_missing = false;
     {
-        let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
+        let mut canonical_lock = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         if let Some(ref mut canonical) = *canonical_lock {
             replace_top_level_json_entry(canonical, "features", features_json.clone());
         } else if !has_native {
@@ -8206,14 +8333,14 @@ fn refresh_feature_related_caches_from_ydoc<T: ReadTxn>(txn: &T) -> Result<(), J
             .as_ref()
             .and_then(native_features_from_json)
             .and_then(|features| {
-                let mut font_lock = FONT_CACHE.lock().unwrap();
+                let mut font_lock = lock_unpoisoned(&FONT_CACHE);
                 let font = Arc::make_mut(font_lock.as_mut()?);
                 font.features = features;
                 Some(())
             })
             .is_some();
     if !patched_font_cache && !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
-        *FONT_CACHE.lock().unwrap() = None;
+        *lock_unpoisoned(&FONT_CACHE) = None;
     }
     // A subset holds feature source already pruned by RetainGlyphs. Replacing
     // its feature payload with the full source reintroduces references to
@@ -8289,10 +8416,10 @@ fn store_font_from_value(mut json_value: serde_json::Value) -> Result<(), JsValu
     // Release stale derived caches BEFORE allocating the new babelfont::Font
     // and FeatureFile so WASM linear memory does not double at peak.
     LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
-    *FONT_CACHE.lock().unwrap() = None;
-    LAYOUT_CLOSURE_CACHE.lock().unwrap().clear();
-    *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-    *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+    *lock_unpoisoned(&FONT_CACHE) = None;
+    lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).clear();
+    *lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = None;
     clear_derived_font_caches();
 
     // Deserialize into babelfont::Font straight from the value (no string
@@ -8357,7 +8484,7 @@ pub fn seed_ydoc(state_update: &[u8]) -> Result<(), JsValue> {
         )
         .map_err(|error| JsValue::from_str(&format!("seed_ydoc: {}", error)))?;
     }
-    *Y_DOC.lock().unwrap() = Some(doc);
+    *lock_unpoisoned(&Y_DOC) = Some(doc);
     clear_preview_overlay_internal();
     Ok(())
 }
@@ -8399,7 +8526,7 @@ pub fn init_ydoc_from_state(state_update: &[u8]) -> Result<(), JsValue> {
         ydoc_to_babelfont_json_with_txn(&txn).map_err(|error| JsValue::from_str(&error))?
     };
 
-    *Y_DOC.lock().unwrap() = Some(doc);
+    *lock_unpoisoned(&Y_DOC) = Some(doc);
 
     store_font_from_value(json_value)
 }
@@ -8459,7 +8586,7 @@ fn apply_preview_layer_overlay_internal(
     }
 
     let current_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
-    let mut preview_lock = PREVIEW_OVERLAY.lock().unwrap();
+    let mut preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
     let needs_reset = preview_lock.as_ref().map_or(true, |overlay| {
         overlay.base_font_cache_epoch != current_epoch
     });
@@ -8593,7 +8720,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
     // Otherwise a glyph/feature/kerning update arriving pre-seed or after an
     // error teardown would either mutate an orphaned shard or fail with a
     // terminal ClockGapError instead of returning `ydoc_not_initialized`.
-    if Y_DOC.lock().unwrap().is_none() {
+    if lock_unpoisoned(&Y_DOC).is_none() {
         let result = serde_json::json!({
             "changedGlyphs": [],
             "changedLayerIds": [],
@@ -8622,7 +8749,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))
         };
 
-        let ydoc_lock = Y_DOC.lock().unwrap();
+        let ydoc_lock = lock_unpoisoned(&Y_DOC);
         let doc = match ydoc_lock.as_ref() {
             Some(doc) => doc,
             None => {
@@ -8767,9 +8894,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         let known_glyph_names: HashSet<String> = if changed_glyphs.is_empty() {
             HashSet::new()
         } else {
-            CANONICAL_GLYPH_INDEX_CACHE
-                .lock()
-                .unwrap()
+            lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE)
                 .as_ref()
                 .map(|index| {
                     changed_glyphs
@@ -8907,14 +9032,14 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     // CW-05: probe cache presence sequentially so CANONICAL_JSON_CACHE
                     // is never held while locking FONT_CACHE, CANONICAL_GLYPH_INDEX_CACHE,
                     // or clear_derived_font_caches().
-                    let had_canonical_json = CANONICAL_JSON_CACHE.lock().unwrap().is_some();
-                    let has_native_font = FONT_CACHE.lock().unwrap().is_some();
+                    let had_canonical_json = lock_unpoisoned(&CANONICAL_JSON_CACHE).is_some();
+                    let has_native_font = lock_unpoisoned(&FONT_CACHE).is_some();
                     if had_canonical_json || has_native_font {
                         if had_canonical_json {
                             let mut taken_index =
-                                CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap().take();
+                                lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).take();
                             let patch_result: Result<(), JsValue> = {
-                                let mut canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
+                                let mut canonical_lock = lock_unpoisoned(&CANONICAL_JSON_CACHE);
                                 if let Some(ref mut canonical) = *canonical_lock {
                                     let glyph_index = taken_index
                                         .get_or_insert_with(|| build_glyph_index(canonical));
@@ -8967,7 +9092,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     Ok(())
                                 }
                             };
-                            *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = taken_index;
+                            *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_index;
                             patch_result?;
                         }
 
@@ -8985,32 +9110,42 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         // Probe SUBSET_FONT_CACHE once for station coverage, touched
                         // subset glyphs, and cache presence instead of locking 3 times.
                         let (subset_lacks_layer_station, mut subset_cache_absent) = {
-                            let native_subset = SUBSET_FONT_CACHE.lock().unwrap();
+                            let native_subset = lock_unpoisoned(&SUBSET_FONT_CACHE);
                             match native_subset.as_ref() {
                                 None => (false, true),
                                 Some((subset_key, _, subset_font)) => {
                                     let stations: HashSet<&str> =
                                         subset_font.masters.iter().map(|m| m.id.as_str()).collect();
-                                    let lacks_station = changed_layer_snapshots.iter().any(
-                                        |(target, layer_json)| {
+                                    let layer_lacks_station = |layer: &babelfont::Layer| -> bool {
+                                        if layer.is_background {
+                                            return false;
+                                        }
+                                        match &layer.master {
+                                            LayerType::DefaultForMaster(id)
+                                            | LayerType::AssociatedWithMaster(id) => {
+                                                !stations.contains(id.as_str())
+                                            }
+                                            LayerType::FreeFloating => false,
+                                        }
+                                    };
+                                    let lacks_station =
+                                        validated_layer_snapshots.iter().any(|(target, layer)| {
                                             subset_font
                                                 .glyphs
                                                 .get(target.glyph_name.as_str())
                                                 .is_some()
-                                                && layer_json
-                                                    .as_ref()
-                                                    .and_then(|layer| layer.get("master"))
-                                                    .filter(|master| {
-                                                        master
-                                                            .get("type")
-                                                            .and_then(|kind| kind.as_str())
-                                                            == Some("DefaultForMaster")
+                                                && layer.as_ref().is_some_and(layer_lacks_station)
+                                        }) || validated_glyph_snapshots.iter().any(
+                                            |(glyph_name, glyph)| {
+                                                subset_font
+                                                    .glyphs
+                                                    .get(glyph_name.as_str())
+                                                    .is_some()
+                                                    && glyph.as_ref().is_some_and(|g| {
+                                                        g.layers.iter().any(layer_lacks_station)
                                                     })
-                                                    .and_then(|master| master.get("master"))
-                                                    .and_then(|id| id.as_str())
-                                                    .is_some_and(|id| !stations.contains(id))
-                                        },
-                                    );
+                                            },
+                                        );
                                     if !invalidate_layout_closure && !lacks_station {
                                         let mut seen_touched: HashSet<&str> = HashSet::new();
                                         let mut touched_subset_glyphs: Vec<String> = Vec::new();
@@ -9072,9 +9207,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         // CW-05: take CANONICAL_GLYPH_INDEX_CACHE before locking
                         // FONT_CACHE so O(1) indexed patching never nests mutexes.
                         let mut taken_native_glyph_index =
-                            CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap().take();
+                            lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).take();
                         {
-                            let mut font_cache_guard = FONT_CACHE.lock().unwrap();
+                            let mut font_cache_guard = lock_unpoisoned(&FONT_CACHE);
                             if let Some(ref mut font_cache_arc) = *font_cache_guard {
                                 let font_cache = Arc::make_mut(font_cache_arc);
                                 if let Some(masters) = parsed_masters {
@@ -9126,7 +9261,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                 }
                             }
                         }
-                        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = taken_native_glyph_index;
+                        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_native_glyph_index;
 
                         // Feature parsing resolves glyph names through the native font
                         // cache. Apply and validate rename records before rebuilding it.
@@ -9140,7 +9275,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         let filtered_cache_directly_touched = subset_cache_refresh.is_none()
                             && has_glyph_or_layer_updates
                             && (subset_cache_absent
-                                || FILTERED_FONT_CACHE.lock().unwrap().as_ref().is_some_and(
+                                || lock_unpoisoned(&FILTERED_FONT_CACHE).as_ref().is_some_and(
                                     |entry| {
                                         changed_layer_snapshots.iter().any(|(target, _)| {
                                             entry
@@ -9162,7 +9297,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         if refresh_masters || refresh_axes {
                             // Drop SUBSET_FONT_CACHE rather than injecting unpruned
                             // full-font masters/kerning or stale axis definitions.
-                            *SUBSET_FONT_CACHE.lock().unwrap() = None;
+                            *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
                             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                         } else if let Some((subset_key, subset_epoch, subset_glyphs)) =
                             subset_cache_refresh.as_ref()
@@ -9178,7 +9313,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                 ref cached_key,
                                 ref mut cached_epoch,
                                 ref mut subset_font,
-                            )) = *SUBSET_FONT_CACHE.lock().unwrap()
+                            )) = *lock_unpoisoned(&SUBSET_FONT_CACHE)
                             {
                                 if cached_key == subset_key {
                                     for (target, parsed_layer) in &validated_layer_snapshots {
@@ -9247,7 +9382,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     false
                                 };
                             if !patched {
-                                *FILTERED_FONT_CACHE.lock().unwrap() = None;
+                                *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
                                 FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -9281,9 +9416,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         // from `font-core`; invalidate caches so the next
                         // `get_or_rebuild_font_cache()` streams the full sharded font
                         // via `stream_native_font_from_ydoc_set()`.
-                        *CANONICAL_JSON_CACHE.lock().unwrap() = None;
-                        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
-                        *FONT_CACHE.lock().unwrap() = None;
+                        *lock_unpoisoned(&CANONICAL_JSON_CACHE) = None;
+                        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
+                        *lock_unpoisoned(&FONT_CACHE) = None;
                         clear_derived_font_caches();
                         FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
                         FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
@@ -9294,9 +9429,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         let json_value = ydoc_to_babelfont_json_with_txn(&txn)
                             .map_err(|error| JsValue::from_str(&error))?;
                         let glyph_index = build_glyph_index(&json_value);
-                        *CANONICAL_JSON_CACHE.lock().unwrap() = Some(json_value);
-                        *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = Some(glyph_index);
-                        *FONT_CACHE.lock().unwrap() = None;
+                        *lock_unpoisoned(&CANONICAL_JSON_CACHE) = Some(json_value);
+                        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(glyph_index);
+                        *lock_unpoisoned(&FONT_CACHE) = None;
                         clear_derived_font_caches();
                         FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
                         FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
@@ -9348,12 +9483,10 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 "documentEpoch": document_epoch,
                 "fontCacheEpoch": FONT_CACHE_EPOCH.load(Ordering::Relaxed),
                 "filterEpoch": FILTER_EPOCH.load(Ordering::Relaxed),
-                "subsetCacheEpoch": SUBSET_FONT_CACHE
-                    .lock()
-                    .unwrap()
+                "subsetCacheEpoch": lock_unpoisoned(&SUBSET_FONT_CACHE)
                     .as_ref()
                     .map(|(_, epoch, _)| *epoch),
-                "layoutClosureCleared": LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().is_none()
+                "layoutClosureCleared": lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).is_none()
             }
         });
         serde_json::to_string(&result).map_err(|e| {
@@ -9373,14 +9506,14 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
 #[wasm_bindgen]
 pub fn clear_font_cache() {
     LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
-    *FONT_CACHE.lock().unwrap() = None;
-    *CANONICAL_JSON_CACHE.lock().unwrap() = None;
-    *CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap() = None;
-    PENDING_SHARD_PREV_NAMES.lock().unwrap().clear();
-    LAYOUT_CLOSURE_CACHE.lock().unwrap().clear();
-    *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-    *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-    COMPILE_FEATURE_OVERLAY.lock().unwrap().clear();
+    *lock_unpoisoned(&FONT_CACHE) = None;
+    *lock_unpoisoned(&CANONICAL_JSON_CACHE) = None;
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
+    lock_unpoisoned(&PENDING_SHARD_PREV_NAMES).clear();
+    lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).clear();
+    *lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    lock_unpoisoned(&COMPILE_FEATURE_OVERLAY).clear();
     clear_derived_font_caches();
     reset_debug_font_caches_with_fingerprint(None);
     FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -9753,7 +9886,7 @@ pub fn get_glyphs_json_batch(glyph_names_json: &str) -> Result<String, JsValue> 
     }
     let font = get_or_rebuild_font_cache()?;
     let matched: Vec<&babelfont::Glyph> = {
-        let index_guard = CANONICAL_GLYPH_INDEX_CACHE.lock().unwrap();
+        let index_guard = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
         let mut out = Vec::with_capacity(glyph_names.len());
         for name in &glyph_names {
             if let Some(idx) = index_guard.as_ref().and_then(|map| map.get(name)).copied() {
@@ -10095,23 +10228,22 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
         (has_subset_cache, subset_metadata, layers)
     };
 
-    let last_layout_closure_key = LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-    let last_layout_closure_glyph_count = last_layout_closure_key
-        .as_ref()
-        .and_then(|key| LAYOUT_CLOSURE_CACHE.lock().unwrap().get(key).map(Vec::len));
-    let last_debug_key = LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-    let last_preview_key = LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY
-        .lock()
-        .unwrap()
-        .clone();
-    let preview_overlay_json = PREVIEW_OVERLAY.lock().unwrap().as_ref().map(|overlay| {
+    let last_layout_closure_key = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).clone();
+    let last_layout_closure_glyph_count = last_layout_closure_key.as_ref().and_then(|key| {
+        lock_unpoisoned(&LAYOUT_CLOSURE_CACHE)
+            .get(key)
+            .map(Vec::len)
+    });
+    let last_debug_key = lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY).clone();
+    let last_preview_key = lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY).clone();
+    let preview_overlay_json = lock_unpoisoned(&PREVIEW_OVERLAY).as_ref().map(|overlay| {
         serde_json::json!({
             "generation": overlay.generation,
             "targetCount": overlay.layer_overrides.len(),
             "baseFontCacheEpoch": overlay.base_font_cache_epoch,
         })
     });
-    let committed_font_fingerprint = COMMITTED_FONT_FINGERPRINT.lock().unwrap().clone();
+    let committed_font_fingerprint = lock_unpoisoned(&COMMITTED_FONT_FINGERPRINT).clone();
 
     let dumps: Vec<serde_json::Value> = targets
         .iter()
@@ -10279,12 +10411,9 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
         })
     };
 
-    let last_layout_closure_key = LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-    let last_debug_key = LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-    let last_preview_key = LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY
-        .lock()
-        .unwrap()
-        .clone();
+    let last_layout_closure_key = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).clone();
+    let last_debug_key = lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY).clone();
+    let last_preview_key = lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY).clone();
     let (layout_closure_count, last_layout_closure_glyphs) = {
         let layout_closures_lock = LAYOUT_CLOSURE_CACHE
             .lock()
@@ -10804,7 +10933,7 @@ pub fn prime_layout_closure_cache(
     let _prime_span = PerfSpan::start("prime_layout_closure_cache.total");
     let (cache_key, result) =
         compute_layout_closure_cached_internal(font_revision, glyph_names_json)?;
-    *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = Some(cache_key.clone());
+    *lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY) = Some(cache_key.clone());
 
     Ok(result.len() as u32)
 }
@@ -10818,7 +10947,7 @@ pub fn prime_preview_layout_closure_cache(
     let _prime_span = PerfSpan::start("prime_preview_layout_closure_cache.total");
     let (cache_key, result) =
         compute_layout_closure_cached_internal(font_revision, glyph_names_json)?;
-    *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = Some(cache_key);
+    *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = Some(cache_key);
 
     Ok(result.len() as u32)
 }
@@ -10829,10 +10958,10 @@ pub fn prime_preview_layout_closure_cache(
 /// rebuild a different subset and scramble HarfBuzz glyph IDs.
 #[wasm_bindgen]
 pub fn adopt_preview_layout_closure_from_last() -> bool {
-    let last = LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
+    let last = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).clone();
     match last {
         Some(key) => {
-            *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = Some(key);
+            *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = Some(key);
             true
         }
         None => false,
@@ -10847,7 +10976,7 @@ pub fn prime_debug_layout_closure_cache(glyph_names_json: &str) -> Result<u32, J
     let committed_font_fingerprint = get_committed_font_fingerprint()?;
     let (cache_key, result) =
         compute_layout_closure_cached_internal(&committed_font_fingerprint, glyph_names_json)?;
-    *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = Some(cache_key);
+    *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = Some(cache_key);
 
     Ok(result.len() as u32)
 }
@@ -10856,9 +10985,7 @@ fn load_primed_closure_subset(
     cache_key: &str,
     missing_msg: &str,
 ) -> Result<(Vec<String>, String), JsValue> {
-    let closure_subset = LAYOUT_CLOSURE_CACHE
-        .lock()
-        .unwrap()
+    let closure_subset = lock_unpoisoned(&LAYOUT_CLOSURE_CACHE)
         .get(cache_key)
         .cloned()
         .ok_or_else(|| JsValue::from_str(missing_msg))?;
@@ -10895,7 +11022,7 @@ fn materialize_preview_overlay_compile_font(
     skip_layers: &HashSet<LayerTarget>,
 ) -> Result<babelfont::Font, JsValue> {
     let cached_subset = {
-        let preview_lock = PREVIEW_OVERLAY.lock().unwrap();
+        let preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
         preview_lock.as_ref().and_then(|overlay| {
             overlay.subset_font_cache.as_ref().and_then(|entry| {
                 (entry.subset_key == prepared_subset_key
@@ -10931,7 +11058,7 @@ fn materialize_preview_overlay_compile_font(
                     Some(layer_json),
                 )?;
             }
-            if let Some(overlay) = PREVIEW_OVERLAY.lock().unwrap().as_mut() {
+            if let Some(overlay) = lock_unpoisoned(&PREVIEW_OVERLAY).as_mut() {
                 if overlay.base_font_cache_epoch == current_base_epoch
                     && overlay.generation == overlay_generation
                 {
@@ -11067,8 +11194,8 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
         PerfSpan::start("compile_preview_cached_font_from_last_layout_closure.total");
 
     let cache_key = {
-        let last_layout = LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().clone();
-        let mut preview_key = LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap();
+        let last_layout = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).clone();
+        let mut preview_key = lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY);
         if preview_key.is_none() {
             *preview_key = last_layout;
         }
@@ -11209,6 +11336,13 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                 dirty_glyphs,
             );
         }
+    } else if preview_dirty_glyphs_for_cache.is_none() && !kerning_overlay_entries.is_empty() {
+        store_kerning_preview_compiled_ttf_if_needed(
+            &prepared_subset_key,
+            current_base_epoch,
+            &compilation_options,
+            &compiled,
+        );
     }
     Ok(compiled)
 }
@@ -11283,7 +11417,7 @@ fn get_or_populate_filtered_base_font(
     closure_subset: &[String],
 ) -> Result<(Arc<babelfont::Font>, bool), JsValue> {
     {
-        let guard = FILTERED_FONT_CACHE.lock().unwrap();
+        let guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
         if let Some(entry) = guard.as_ref() {
             if entry.subset_key == prepared_subset_key
                 && entry.filter_epoch == current_filter_epoch
@@ -11298,7 +11432,7 @@ fn get_or_populate_filtered_base_font(
     let base_compile = prepare_compile_facing_font(base_subset, &[])?;
     let filtered = apply_filter_pipeline_owned(base_compile, compilation_options, false)?;
     let arc = Arc::new(filtered);
-    *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
+    *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
         subset_key: prepared_subset_key.to_string(),
         filter_epoch: current_filter_epoch,
         cache_epoch: current_base_epoch,
@@ -11409,7 +11543,7 @@ pub fn set_preview_kerning_overlay(entries_json: &str) -> Result<String, JsValue
         })?;
     let count = entries.len();
     let current_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
-    *PREVIEW_KERNING_OVERLAY.lock().unwrap() = if entries.is_empty() {
+    *lock_unpoisoned(&PREVIEW_KERNING_OVERLAY) = if entries.is_empty() {
         None
     } else {
         Some(PreviewKerningOverlay {
@@ -11423,7 +11557,7 @@ pub fn set_preview_kerning_overlay(entries_json: &str) -> Result<String, JsValue
 /// Drop transient live kerning preview overrides.
 #[wasm_bindgen]
 pub fn clear_preview_kerning_overlay() {
-    *PREVIEW_KERNING_OVERLAY.lock().unwrap() = None;
+    *lock_unpoisoned(&PREVIEW_KERNING_OVERLAY) = None;
 }
 
 /// Drop all transient live-drag preview overlay state.
@@ -11445,9 +11579,7 @@ fn compile_cached_font_from_last_layout_closure_with_options(
 
     let _closure_fetch_span =
         PerfSpan::start("compile_cached_font_from_last_layout_closure.fetch_last_closure");
-    let cache_key = LAST_LAYOUT_CLOSURE_CACHE_KEY
-        .lock()
-        .unwrap()
+    let cache_key = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY)
         .clone()
         .ok_or_else(|| {
             JsValue::from_str("No primed layout closure. Call prime_layout_closure_cache() first.")
@@ -11570,24 +11702,15 @@ fn compile_cached_font_from_last_layout_closure_with_options(
 /// cache. The caller should pass one eighth of the app memory budget.
 #[wasm_bindgen]
 pub fn set_debug_font_cache_max_bytes(max_bytes: u32) {
-    DEBUG_FONT_BYTES_CACHE
-        .lock()
-        .unwrap()
-        .set_max_bytes(max_bytes as usize);
+    lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).set_max_bytes(max_bytes as usize);
 }
 
 /// CW-05: non-nested debug cache lookup (drop settings lock before bytes lock).
 fn lookup_debug_cached_font_hash(settings_key: &str) -> Option<String> {
-    let font_hash = DEBUG_SETTINGS_TO_FONT_HASH_CACHE
-        .lock()
-        .unwrap()
+    let font_hash = lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE)
         .get(settings_key)
         .cloned()?;
-    if DEBUG_FONT_BYTES_CACHE
-        .lock()
-        .unwrap()
-        .touch_if_present(&font_hash)
-    {
+    if lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).touch_if_present(&font_hash) {
         Some(font_hash)
     } else {
         None
@@ -11597,15 +11720,9 @@ fn lookup_debug_cached_font_hash(settings_key: &str) -> Option<String> {
 /// CW-05: non-nested debug cache insert (drop bytes lock before settings lock).
 fn store_debug_cached_font(settings_key: Option<String>, compiled_font: Vec<u8>) -> String {
     let font_hash = stable_hash_bytes(&compiled_font);
-    DEBUG_FONT_BYTES_CACHE
-        .lock()
-        .unwrap()
-        .insert(font_hash.clone(), compiled_font);
+    lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).insert(font_hash.clone(), compiled_font);
     if let Some(key) = settings_key {
-        DEBUG_SETTINGS_TO_FONT_HASH_CACHE
-            .lock()
-            .unwrap()
-            .insert(key, font_hash.clone());
+        lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).insert(key, font_hash.clone());
     }
     font_hash
 }
@@ -11619,9 +11736,7 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
 ) -> Result<String, JsValue> {
     let _compile_span = PerfSpan::start("compile_debug_cached_font_from_last_layout_closure.total");
 
-    let cache_key = LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY
-        .lock()
-        .unwrap()
+    let cache_key = lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY)
         .clone()
         .ok_or_else(|| {
             JsValue::from_str(
@@ -11664,9 +11779,7 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
 }
 
 fn get_debug_cached_font_bytes_arc(font_hash: &str) -> Result<Arc<Vec<u8>>, JsValue> {
-    DEBUG_FONT_BYTES_CACHE
-        .lock()
-        .unwrap()
+    lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE)
         .get_arc(font_hash)
         .ok_or_else(|| {
             JsValue::from_str(&format!(
@@ -11818,7 +11931,6 @@ pub fn compile_cached_font(options: &JsValue) -> Result<Vec<u8>, JsValue> {
     if !kerning_overlay_entries.is_empty() {
         apply_kerning_overlay_entries_to_font(&mut font_clone, &kerning_overlay_entries);
     }
-    remove_background_layers_for_generation(&mut font_clone);
     drop(_cache_read_span);
 
     // Handle subset_glyphs option if present
@@ -20411,6 +20523,7 @@ mod tests {
             name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[SmolStr::from("A")])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             overlay_dirty_glyphs: Vec::new(),
+            has_kerning_overlay: false,
         });
         let filter_epoch_before = FILTER_EPOCH.load(Ordering::Relaxed);
 
@@ -21629,6 +21742,7 @@ mod tests {
             name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[SmolStr::from("A")])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             overlay_dirty_glyphs: Vec::new(),
+            has_kerning_overlay: false,
         });
 
         // Re-seed existing glyph shard "gid-a" with no membership or component changes.
@@ -24313,6 +24427,7 @@ mod tests {
             ])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             overlay_dirty_glyphs: vec![SmolStr::from("A")],
+            has_kerning_overlay: false,
         });
         clear_preview_overlay_internal();
         assert!(
@@ -24332,6 +24447,7 @@ mod tests {
             ])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             overlay_dirty_glyphs: Vec::new(),
+            has_kerning_overlay: false,
         });
         clear_preview_overlay_internal();
         assert!(
@@ -24705,6 +24821,7 @@ mod tests {
             ])),
             ttf_bytes: Arc::new(vec![0u8; 2048]),
             overlay_dirty_glyphs: Vec::new(),
+            has_kerning_overlay: false,
         });
 
         let stats_json = get_cache_memory_stats().expect("get_cache_memory_stats");
@@ -24913,5 +25030,140 @@ mod tests {
         );
         drop(subset_guard);
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn m35_subset_source_font_prunes_kerning_and_groups_preserving_format_specific() {
+        reset_ydoc_set();
+        let mut font = babelfont::Font::new();
+        font.glyphs.push(babelfont::Glyph::new(".notdef"));
+        font.glyphs.push(babelfont::Glyph::new("a"));
+        font.glyphs.push(babelfont::Glyph::new("b"));
+        font.glyphs.push(babelfont::Glyph::new("z"));
+        font.first_kern_groups.insert(
+            SmolStr::from("G_a"),
+            vec![SmolStr::from("a"), SmolStr::from("z")],
+        );
+        font.first_kern_groups
+            .insert(SmolStr::from("G_z"), vec![SmolStr::from("z")]);
+        font.second_kern_groups
+            .insert(SmolStr::from("G_b"), vec![SmolStr::from("b")]);
+        let mut master = babelfont::Master::new("Regular", "m1", Default::default());
+        master
+            .kerning
+            .insert((SmolStr::from("a"), SmolStr::from("b")), -20);
+        master
+            .kerning
+            .insert((SmolStr::from("a"), SmolStr::from("z")), -40);
+        master
+            .kerning
+            .insert((SmolStr::from("@G_a"), SmolStr::from("@G_b")), -15);
+        master
+            .kerning
+            .insert((SmolStr::from("@G_z"), SmolStr::from("@G_b")), -35);
+        master
+            .kerning_rtl
+            .insert((SmolStr::from("a"), SmolStr::from("b")), 12);
+        master
+            .kerning_rtl
+            .insert((SmolStr::from("z"), SmolStr::from("b")), 22);
+        font.masters.push(master);
+        font.format_specific.insert(
+            "com.counterpunch.testFlag".to_string(),
+            serde_json::json!(true),
+        );
+        install_native_font_cache(font);
+
+        let subset =
+            subset_source_font(&["a".to_string(), "b".to_string()]).expect("subset_source_font");
+        assert_eq!(
+            subset.first_kern_groups.get("G_a"),
+            Some(&vec![SmolStr::from("a")])
+        );
+        assert!(!subset.first_kern_groups.contains_key("G_z"));
+        assert!(subset.masters[0]
+            .kerning
+            .contains_key(&(SmolStr::from("a"), SmolStr::from("b"))));
+        assert!(subset.masters[0]
+            .kerning
+            .contains_key(&(SmolStr::from("@G_a"), SmolStr::from("@G_b"))));
+        assert!(!subset.masters[0]
+            .kerning
+            .contains_key(&(SmolStr::from("a"), SmolStr::from("z"))));
+        assert!(!subset.masters[0]
+            .kerning
+            .contains_key(&(SmolStr::from("@G_z"), SmolStr::from("@G_b"))));
+        assert!(subset.masters[0]
+            .kerning_rtl
+            .contains_key(&(SmolStr::from("a"), SmolStr::from("b"))));
+        assert!(!subset.masters[0]
+            .kerning_rtl
+            .contains_key(&(SmolStr::from("z"), SmolStr::from("b"))));
+        assert_eq!(
+            subset.format_specific.get("com.counterpunch.testFlag"),
+            Some(&serde_json::json!(true)),
+            "CW-102: format_specific must be preserved"
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m35_kerning_preview_ttf_cache_reusable_for_gpos_rejected_for_outline_dropped_on_clear() {
+        reset_ydoc_set();
+        let opts = CompilationOptions::default();
+        let fp = options_compile_fingerprint(&opts);
+        *LAST_COMPILED_TTF_CACHE.lock().unwrap() = Some(CompiledTtfCacheEntry {
+            subset_key: "a\u{1f}b".to_string(),
+            base_font_cache_epoch: 7,
+            options_compile_fp: fp,
+            glyph_order: Arc::new(vec![SmolStr::from(".notdef"), SmolStr::from("a")]),
+            name_to_gid: Arc::new(HashMap::new()),
+            ttf_bytes: Arc::new(vec![1, 2, 3]),
+            overlay_dirty_glyphs: Vec::new(),
+            has_kerning_overlay: true,
+        });
+        assert!(
+            lookup_patchable_ttf_base("a\u{1f}b", 7, fp, None).is_some(),
+            "kerning GPOS splice must reuse a cold-populated kerning-preview TTF base"
+        );
+        assert!(
+            lookup_patchable_ttf_base("a\u{1f}b", 7, fp, Some(&[SmolStr::from("a")])).is_none(),
+            "outline splice must reject a kerning-preview TTF base"
+        );
+        clear_preview_overlay_internal();
+        assert!(
+            LAST_COMPILED_TTF_CACHE.lock().unwrap().is_none(),
+            "clear_preview_overlay_internal must drop has_kerning_overlay entries"
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m35_lock_unpoisoned_recovers_after_panic() {
+        let mutex = Mutex::new(41u32);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = mutex.lock().unwrap();
+            *guard = 42;
+            panic!("simulated panic while holding lock");
+        }));
+        assert!(mutex.is_poisoned());
+        let recovered = lock_unpoisoned(&mutex);
+        assert_eq!(*recovered, 42);
+    }
+
+    #[test]
+    fn m35_cache_memory_counts_kerning_rtl() {
+        let mut font_without = babelfont::Font::new();
+        font_without
+            .masters
+            .push(babelfont::Master::new("Regular", "m1", Default::default()));
+        let mut font_with = font_without.clone();
+        font_with.masters[0]
+            .kerning_rtl
+            .insert((SmolStr::from("alef-ar"), SmolStr::from("beh-ar")), -45);
+        assert!(
+            cache_memory::font_bytes(&font_with) > cache_memory::font_bytes(&font_without),
+            "master_bytes must count master.kerning_rtl"
+        );
     }
 }

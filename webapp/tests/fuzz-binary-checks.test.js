@@ -8,6 +8,8 @@ const {
     compareBinaryWithModel,
     confirmEditChanged,
     locationKey,
+    parseFvar,
+    parseAvar,
     serializeDrawableOutline,
     sfntHasGsubFeatureVariations
 } = require('./helpers/fuzz-binary-checks');
@@ -781,5 +783,190 @@ describe('confirmEditChanged RTL kerning and guides', () => {
                 baseSnap({})
             )
         ).toBe('a guide changed the compiled font');
+    });
+
+    it('requires segment-curve edits to change the compiled glyph outline', () => {
+        const edit = {
+            kind: 'segment-curve',
+            glyph: 'p',
+            master: 'M1',
+            shape: 0,
+            segment: 0,
+            bow: 20
+        };
+        const before = { ...baseDigest(), glyphs: { p: 'M1:480:line' } };
+        const afterSame = { ...baseDigest(), glyphs: { p: 'M1:480:line' } };
+        const afterCurve = { ...baseDigest(), glyphs: { p: 'M1:480:curve' } };
+        expect(
+            confirmEditChanged(
+                edit,
+                before,
+                afterCurve,
+                baseSnap({}),
+                baseSnap({})
+            )
+        ).toBeNull();
+        expect(
+            confirmEditChanged(
+                edit,
+                before,
+                afterSame,
+                baseSnap({}),
+                baseSnap({})
+            )
+        ).toContain('the compiled font did not change');
+    });
+});
+
+describe('fvar axes and avar checks', () => {
+    const buildFvar = (axes) => {
+        const axisSize = 20;
+        const headerSize = 16;
+        const buf = Buffer.alloc(headerSize + axes.length * axisSize);
+        buf.writeUInt16BE(1, 0);
+        buf.writeUInt16BE(0, 2);
+        buf.writeUInt16BE(headerSize, 4);
+        buf.writeUInt16BE(2, 6);
+        buf.writeUInt16BE(axes.length, 8);
+        buf.writeUInt16BE(axisSize, 10);
+        buf.writeUInt16BE(0, 12);
+        buf.writeUInt16BE(0, 14);
+        axes.forEach((axis, i) => {
+            const at = headerSize + i * axisSize;
+            buf.write(axis.tag, at, 4, 'ascii');
+            buf.writeInt32BE(Math.round(axis.min * 65536), at + 4);
+            buf.writeInt32BE(Math.round(axis.default * 65536), at + 8);
+            buf.writeInt32BE(Math.round(axis.max * 65536), at + 12);
+            buf.writeUInt16BE(axis.hidden ? 1 : 0, at + 16);
+            buf.writeUInt16BE(256 + i, at + 18);
+        });
+        return buf.toString('base64');
+    };
+
+    const buildAvar = (maps) => {
+        const pairBytes = maps.reduce((sum, m) => sum + 2 + m.length * 4, 0);
+        const buf = Buffer.alloc(8 + pairBytes);
+        buf.writeUInt16BE(1, 0);
+        buf.writeUInt16BE(0, 2);
+        buf.writeUInt16BE(0, 4);
+        buf.writeUInt16BE(maps.length, 6);
+        let offset = 8;
+        for (const pairs of maps) {
+            buf.writeUInt16BE(pairs.length, offset);
+            offset += 2;
+            for (const [from, to] of pairs) {
+                buf.writeInt16BE(Math.round(from * 16384), offset);
+                buf.writeInt16BE(Math.round(to * 16384), offset + 2);
+                offset += 4;
+            }
+        }
+        return buf.toString('base64');
+    };
+
+    it('parses fvar hidden flag and checks axis order, range, hidden, and avar', () => {
+        const fvarB64 = buildFvar([
+            { tag: 'wght', min: 100, default: 100, max: 900, hidden: false },
+            { tag: 'wdth', min: 75, default: 100, max: 150, hidden: true }
+        ]);
+        const parsedFvar = parseFvar(fvarB64);
+        expect(parsedFvar.axes).toEqual([
+            { tag: 'wght', min: 100, default: 100, max: 900, hidden: false },
+            { tag: 'wdth', min: 75, default: 100, max: 150, hidden: true }
+        ]);
+
+        const avarB64 = buildAvar([
+            [
+                [-1, -1],
+                [0, 0],
+                [1, 1]
+            ],
+            [
+                [-1, -1],
+                [0, 0],
+                [0.5, 0.2],
+                [1, 1]
+            ]
+        ]);
+        const parsedAvar = parseAvar(avarB64);
+        expect(parsedAvar[1][2][0]).toBeCloseTo(0.5, 3);
+        expect(parsedAvar[1][2][1]).toBeCloseTo(0.2, 3);
+
+        const matching = rawFacts({
+            model: {
+                axes: [
+                    {
+                        tag: 'wght',
+                        min: 100,
+                        default: 100,
+                        max: 900,
+                        hidden: false,
+                        map: null
+                    },
+                    {
+                        tag: 'wdth',
+                        min: 75,
+                        default: 100,
+                        max: 150,
+                        hidden: true,
+                        map: [
+                            [75, 75],
+                            [100, 100],
+                            [125, 110],
+                            [150, 150]
+                        ]
+                    }
+                ]
+            },
+            binary: { tables: { fvar: fvarB64, avar: avarB64 } }
+        });
+        expect(
+            compareBinaryWithModel(matching, defaults).problems.filter(
+                (p) => p.startsWith('fvar') || p.startsWith('avar')
+            )
+        ).toEqual([]);
+
+        const mismatched = rawFacts({
+            model: {
+                axes: [
+                    {
+                        tag: 'wght',
+                        min: 100,
+                        default: 100,
+                        max: 900,
+                        hidden: false,
+                        map: null
+                    },
+                    {
+                        tag: 'wdth',
+                        min: 75,
+                        default: 100,
+                        max: 125,
+                        hidden: false,
+                        map: [
+                            [75, 75],
+                            [100, 100],
+                            [125, 110],
+                            [150, 150]
+                        ]
+                    }
+                ]
+            },
+            binary: { tables: { fvar: fvarB64 } }
+        });
+        const axisProblems = compareBinaryWithModel(
+            mismatched,
+            defaults
+        ).problems.filter((p) => p.startsWith('fvar') || p.startsWith('avar'));
+        expect(axisProblems).toEqual(
+            expect.arrayContaining([
+                expect.stringContaining('fvar axis wdth range'),
+                expect.stringContaining(
+                    'fvar axis wdth hidden=true, model false'
+                ),
+                expect.stringContaining(
+                    'avar missing segment map for axis wdth'
+                )
+            ])
+        );
     });
 });

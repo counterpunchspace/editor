@@ -22,6 +22,7 @@ import {
     getYPath,
     normalizeValueForYDocWrite,
     INDEXED_MAP_KEYS,
+    readLiveIndexedPairIds,
     stabilizeIndexedMapPath,
     diffYArray,
     applyIndexedMapArray as applyIndexedMapArrayToYMap,
@@ -9281,19 +9282,23 @@ export class PatchSyncEngine {
 
         this._queueOrCommitOperations(
             operations.map((operation) => {
+                const path =
+                    operation.op === 'set'
+                        ? this._stabilizeRecordedPath(operation.path)
+                        : operation.path;
                 const isObjectValue =
                     !!operation.newValue &&
                     typeof operation.newValue === 'object' &&
                     !Array.isArray(operation.newValue);
-                const isGlyphRoot = this._isGlyphRootPath(operation.path);
+                const isGlyphRoot = this._isGlyphRootPath(path);
                 const isDrawingRoot =
-                    operation.path.length === 4 &&
-                    operation.path[0] === 'glyphs' &&
-                    operation.path[2] === 'layers';
+                    path.length === 4 &&
+                    path[0] === 'glyphs' &&
+                    path[2] === 'layers';
 
                 return {
                     op: operation.op,
-                    path: operation.path,
+                    path,
                     oldValue: cloneHistoryValue(operation.oldValue),
                     newValue: cloneHistoryValue(operation.newValue),
                     editSource: operation.editSource ?? null,
@@ -16539,8 +16544,15 @@ export class PatchSyncEngine {
         } else if (typeof path[2] === 'string') {
             const featuresMap = this._featuresYMap();
             if (featuresMap instanceof Y.Map) {
+                const byId = featuresMap.get('featuresById');
                 const order = featuresMap.get('featureOrder');
-                if (order instanceof Y.Array) {
+                if (byId instanceof Y.Map && order instanceof Y.Array) {
+                    featureIndex = readLiveIndexedPairIds(
+                        byId,
+                        order,
+                        'features'
+                    ).indexOf(path[2]);
+                } else if (order instanceof Y.Array) {
                     featureIndex = (order.toArray() as string[]).indexOf(
                         path[2]
                     );

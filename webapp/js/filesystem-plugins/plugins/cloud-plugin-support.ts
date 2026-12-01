@@ -499,24 +499,6 @@ function forEachCloudExportShape(
     }
 }
 
-export function canonicalizeCloudExportFontJson(
-    fontJson: Record<string, unknown>
-): Record<string, unknown> {
-    forEachCloudExportShape(fontJson, (shape) => {
-        const componentShape = shape as {
-            reference?: unknown;
-            transform?: unknown;
-        };
-        if (typeof componentShape.reference === 'string') {
-            componentShape.transform = normalizeCloudComponentTransform(
-                componentShape.transform
-            );
-        }
-    });
-
-    return fontJson;
-}
-
 function isCanonicalNumericPair(
     actual: unknown,
     expected: readonly number[]
@@ -639,12 +621,6 @@ export function catalogEntriesFromCoreJson(
     coreJson: Record<string, unknown>
 ): Array<{ glyphId: string; name: string; componentIds?: string[] }> {
     return catalogEntriesForDepsParse(coreJson);
-}
-
-export function glyphDocumentIdsFromCoreJson(
-    coreJson: Record<string, unknown>
-): string[] {
-    return glyphIdsFromCoreJson(coreJson).map(glyphDocumentId);
 }
 
 export function getCloudFontJsonFromBridge(

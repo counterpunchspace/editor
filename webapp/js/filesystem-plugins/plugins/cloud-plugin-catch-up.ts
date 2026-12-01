@@ -30,11 +30,29 @@ import {
 import { isCollabTraceOn, recordCollabTrace } from '../../collab-trace';
 import {
     buildGlyphRevisionTokenMap,
+    createMicrotaskRevisionLookup,
     isTerminalDocumentError
 } from '../../cloud-adapter-support';
 import { Logger } from '../../logger';
 
 const console = new Logger('CloudPlugin');
+
+const revisionLookupsByBridge = new WeakMap<
+    PatchSyncEngine,
+    (glyphId: string) => string | undefined
+>();
+
+function lookupGlyphRevisionToken(
+    bridge: PatchSyncEngine,
+    glyphId: string
+): string | undefined {
+    let lookup = revisionLookupsByBridge.get(bridge);
+    if (!lookup) {
+        lookup = createMicrotaskRevisionLookup(bridge);
+        revisionLookupsByBridge.set(bridge, lookup);
+    }
+    return lookup(glyphId);
+}
 
 function hasCoreGlyphTopologyEntry(entries: unknown): boolean {
     if (!Array.isArray(entries)) {
@@ -120,10 +138,7 @@ export const cloudPluginCatchUpMethods = {
                 if (bridge && glyphId) {
                     const expectedRevision =
                         this._seenGlyphRevisions?.get(glyphId) ||
-                        (bridge.listGlyphRevisionTokens?.() ?? []).find(
-                            (entry) =>
-                                entry?.glyphId === glyphId && entry.revision
-                        )?.revision;
+                        lookupGlyphRevisionToken(bridge, glyphId);
                     if (expectedRevision) {
                         const docRevision = bridge
                             .getDocumentInstance?.(context.documentId)

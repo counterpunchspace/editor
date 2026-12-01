@@ -1089,6 +1089,28 @@ function anchorOnlyDrawingRecord(drawing: {
     };
 }
 
+function compileFilterStationRecord(station: unknown): Record<string, unknown> {
+    if (!station || typeof station !== 'object') {
+        return {};
+    }
+    const raw = station as Record<string, unknown>;
+    const record: Record<string, unknown> = {};
+    for (const key of [
+        'id',
+        'name',
+        'location',
+        'metrics',
+        'active',
+        'format_specific',
+        'custom_ot_values'
+    ]) {
+        if (raw[key] !== undefined) {
+            record[key] = raw[key];
+        }
+    }
+    return record;
+}
+
 function drawingRecord(drawing: {
     toJSON?: () => Record<string, unknown>;
     id?: string;
@@ -1274,7 +1296,7 @@ export async function prepareCompileFilters(
 
     const fontJson = {
         upm: font.upm,
-        masters: font.stations,
+        masters: (font.stations || []).map(compileFilterStationRecord),
         axes: font.axes,
         features: font.features,
         format_specific: font.format_specific,
