@@ -11795,8 +11795,39 @@ export class Drawing extends ArrayElementBase {
             return [];
         }
 
+        let candidates: Drawing[];
+        if (this.isVariationDrawing()) {
+            const owningVariation = (glyph.featureVariations || []).find(
+                (variation) =>
+                    variation.drawings.some((drawing) =>
+                        areSameModelObject(drawing, this)
+                    )
+            );
+            candidates = owningVariation ? [...owningVariation.drawings] : [];
+        } else {
+            candidates = [...(glyph.drawings || [])];
+            const layersData = glyph.toJSON()?.layers;
+            if (Array.isArray(layersData)) {
+                const seenData = new Set<object>(
+                    candidates.map((drawing) => drawing.data)
+                );
+                for (let index = 0; index < layersData.length; index++) {
+                    const layer = layersData[index];
+                    if (
+                        !layer ||
+                        seenData.has(layer) ||
+                        layer.is_background ||
+                        isFeatureVariationLayer(layer)
+                    ) {
+                        continue;
+                    }
+                    candidates.push(new Drawing(layersData, index, glyph));
+                }
+            }
+        }
+
         const referenceFingerprint = this.fingerprint;
-        const linkedDrawings = (glyph.drawings || []).filter(
+        const linkedDrawings = candidates.filter(
             (drawing) =>
                 !areSameModelObject(drawing, this) &&
                 !drawing.is_background &&

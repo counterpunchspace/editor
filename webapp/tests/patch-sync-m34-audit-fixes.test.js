@@ -540,4 +540,133 @@ describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes'
             );
         }
     });
+
+    test('#1559 Drawing._getLinkedDrawings includes FreeFloating drawings and sibling variation drawings without crossing cohorts or touching backgrounds', () => {
+        const makeTwoPaths = (prefix) => [
+            {
+                id: `${prefix}-p0`,
+                closed: true,
+                nodes: [
+                    { id: `${prefix}-n0`, x: 0, y: 0, nodetype: 'Line' },
+                    { id: `${prefix}-n1`, x: 100, y: 0, nodetype: 'Line' },
+                    { id: `${prefix}-n2`, x: 100, y: 100, nodetype: 'Line' },
+                    { id: `${prefix}-n3`, x: 0, y: 100, nodetype: 'Line' }
+                ]
+            },
+            {
+                id: `${prefix}-p1`,
+                closed: true,
+                nodes: [
+                    { id: `${prefix}-n4`, x: 200, y: 0, nodetype: 'Line' },
+                    { id: `${prefix}-n5`, x: 300, y: 0, nodetype: 'Line' },
+                    { id: `${prefix}-n6`, x: 300, y: 100, nodetype: 'Line' }
+                ]
+            }
+        ];
+
+        const fontJson = makeTwoStationFontJson();
+        fontJson.glyphs[0].layers = [
+            {
+                id: 'M1',
+                master: { type: 'DefaultForMaster', master: 'M1' },
+                width: 500,
+                shapes: makeTwoPaths('m1')
+            },
+            {
+                id: 'M2',
+                master: { type: 'DefaultForMaster', master: 'M2' },
+                width: 550,
+                shapes: makeTwoPaths('m2')
+            },
+            {
+                id: 'free-1',
+                master: { type: 'FreeFloating' },
+                location: { wght: 600 },
+                width: 525,
+                shapes: makeTwoPaths('f1')
+            },
+            {
+                id: 'bg-1',
+                master: { type: 'DefaultForMaster', master: 'M1' },
+                is_background: true,
+                width: 500,
+                shapes: makeTwoPaths('bg')
+            },
+            {
+                id: 'var1-m1',
+                master: { type: 'AssociatedWithMaster', master: 'M1' },
+                width: 500,
+                shapes: makeTwoPaths('v1m1'),
+                format_specific: {
+                    'com.schriftgestalt.Glyphs.attr': {
+                        axisRules: [{ min: 600, max: 900 }]
+                    }
+                }
+            },
+            {
+                id: 'var1-m2',
+                master: { type: 'AssociatedWithMaster', master: 'M2' },
+                width: 550,
+                shapes: makeTwoPaths('v1m2'),
+                format_specific: {
+                    'com.schriftgestalt.Glyphs.attr': {
+                        axisRules: [{ min: 600, max: 900 }]
+                    }
+                }
+            },
+            {
+                id: 'var2-m1',
+                master: { type: 'AssociatedWithMaster', master: 'M1' },
+                width: 500,
+                shapes: makeTwoPaths('v2m1'),
+                format_specific: {
+                    'com.schriftgestalt.Glyphs.attr': {
+                        axisRules: [{ min: 100, max: 300 }]
+                    }
+                }
+            }
+        ];
+
+        const font = new Font(fontJson);
+        const glyphA = font.findGlyph('a');
+        const m1 = glyphA.findDrawingById('M1');
+        const m2 = glyphA.findDrawingById('M2');
+        const free1 = glyphA.findDrawingById('free-1');
+        const bg1 = glyphA.findDrawingById('bg-1');
+        const var1M1 = glyphA.findDrawingById('var1-m1');
+        const var1M2 = glyphA.findDrawingById('var1-m2');
+        const var2M1 = glyphA.findDrawingById('var2-m1');
+
+        // Base cohort: M1 links to M2 and free-1, NOT bg-1 or any variation.
+        expect(m1._getLinkedDrawings().map((d) => d.id)).toEqual([
+            'M2',
+            'free-1'
+        ]);
+        expect(free1._getLinkedDrawings().map((d) => d.id)).toEqual([
+            'M1',
+            'M2'
+        ]);
+        expect(bg1._getLinkedDrawings()).toEqual([]);
+
+        // Variation 1 cohort: var1-m1 links strictly to var1-m2 (not base, bg, or var2).
+        expect(var1M1._getLinkedDrawings().map((d) => d.id)).toEqual([
+            'var1-m2'
+        ]);
+        expect(var2M1._getLinkedDrawings()).toEqual([]);
+
+        // moveShapes on M1 reorders M1, M2, and free-1, leaving bg-1 and variations untouched.
+        m1.moveShapes([1], 'backward');
+        expect(m1.paths.map((p) => p.nodes.length)).toEqual([3, 4]);
+        expect(m2.paths.map((p) => p.nodes.length)).toEqual([3, 4]);
+        expect(free1.paths.map((p) => p.nodes.length)).toEqual([3, 4]);
+        expect(bg1.paths.map((p) => p.nodes.length)).toEqual([4, 3]);
+        expect(var1M1.paths.map((p) => p.nodes.length)).toEqual([4, 3]);
+        expect(var1M2.paths.map((p) => p.nodes.length)).toEqual([4, 3]);
+
+        // moveShapes on var1-m1 reorders var1-m1 and var1-m2, leaving var2-m1 untouched.
+        var1M1.moveShapes([1], 'backward');
+        expect(var1M1.paths.map((p) => p.nodes.length)).toEqual([3, 4]);
+        expect(var1M2.paths.map((p) => p.nodes.length)).toEqual([3, 4]);
+        expect(var2M1.paths.map((p) => p.nodes.length)).toEqual([4, 3]);
+    });
 });
