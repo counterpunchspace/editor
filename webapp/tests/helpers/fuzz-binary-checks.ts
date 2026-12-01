@@ -135,6 +135,74 @@ export function locationKey(location: Location): string {
  * `false` only when the SFNT directory is valid and `GSUB` is absent, v1.0, or
  * v1.1 with `featureVariationsOffset === 0`.
  */
+/**
+ * Canonical JSON serialization for overview tile outline comparisons.
+ * Sorts nested component `layerData.anchors` (recursively through nested
+ * component `shapes`) so CRDT `anchorsById` iteration order never causes
+ * false diffs while keeping `JSON.stringify` on V8's C++ fast path.
+ */
+export function serializeDrawableOutline(outline?: {
+    shapes: unknown;
+    width: unknown;
+}): string | null {
+    if (!outline) {
+        return null;
+    }
+    const normalizeShapes = (shapes: unknown): unknown => {
+        if (!Array.isArray(shapes)) {
+            return shapes;
+        }
+        let changed = false;
+        const out = shapes.map((shape) => {
+            if (
+                !shape ||
+                typeof shape !== 'object' ||
+                !('layerData' in shape)
+            ) {
+                return shape;
+            }
+            const layerData = (shape as { layerData?: unknown }).layerData;
+            if (!layerData || typeof layerData !== 'object') {
+                return shape;
+            }
+            const rec = layerData as {
+                anchors?: unknown;
+                shapes?: unknown;
+            };
+            const nextShapes = normalizeShapes(rec.shapes);
+            const hasAnchors =
+                Array.isArray(rec.anchors) && rec.anchors.length > 1;
+            if (!hasAnchors && nextShapes === rec.shapes) {
+                return shape;
+            }
+            changed = true;
+            return {
+                ...(shape as Record<string, unknown>),
+                layerData: {
+                    ...(rec as Record<string, unknown>),
+                    ...(hasAnchors
+                        ? {
+                              anchors: [
+                                  ...(rec.anchors as Array<{ name?: unknown }>)
+                              ].sort((left, right) =>
+                                  String(left?.name).localeCompare(
+                                      String(right?.name)
+                                  )
+                              )
+                          }
+                        : {}),
+                    ...(nextShapes !== rec.shapes ? { shapes: nextShapes } : {})
+                }
+            };
+        });
+        return changed ? out : shapes;
+    };
+    return JSON.stringify({
+        shapes: normalizeShapes(outline.shapes),
+        width: outline.width
+    });
+}
+
 export function sfntHasGsubFeatureVariations(bytes: Uint8Array): boolean {
     if (bytes.byteLength < 12) {
         return true;
@@ -496,13 +564,68 @@ export async function collectBinaryFacts(
                     }
                     return digests;
                 };
+                const normalizeShapes = (shapes: unknown): unknown => {
+                    if (!Array.isArray(shapes)) {
+                        return shapes;
+                    }
+                    let changed = false;
+                    const out = shapes.map((shape) => {
+                        if (
+                            !shape ||
+                            typeof shape !== 'object' ||
+                            !('layerData' in shape)
+                        ) {
+                            return shape;
+                        }
+                        const layerData = (shape as { layerData?: unknown })
+                            .layerData;
+                        if (!layerData || typeof layerData !== 'object') {
+                            return shape;
+                        }
+                        const rec = layerData as {
+                            anchors?: unknown;
+                            shapes?: unknown;
+                        };
+                        const nextShapes = normalizeShapes(rec.shapes);
+                        const hasAnchors =
+                            Array.isArray(rec.anchors) &&
+                            rec.anchors.length > 1;
+                        if (!hasAnchors && nextShapes === rec.shapes) {
+                            return shape;
+                        }
+                        changed = true;
+                        return {
+                            ...(shape as Record<string, unknown>),
+                            layerData: {
+                                ...(rec as Record<string, unknown>),
+                                ...(hasAnchors
+                                    ? {
+                                          anchors: [
+                                              ...(rec.anchors as Array<{
+                                                  name?: unknown;
+                                              }>)
+                                          ].sort((left, right) =>
+                                              String(left?.name).localeCompare(
+                                                  String(right?.name)
+                                              )
+                                          )
+                                      }
+                                    : {}),
+                                ...(nextShapes !== rec.shapes
+                                    ? { shapes: nextShapes }
+                                    : {})
+                            }
+                        };
+                    });
+                    return changed ? out : shapes;
+                };
                 const drawable = (outline?: {
                     shapes: unknown;
                     width: unknown;
                 }) =>
                     outline
                         ? JSON.stringify({
-                              shapes: outline.shapes,
+                              shapes: normalizeShapes(outline.shapes),
                               width: outline.width
                           })
                         : null;

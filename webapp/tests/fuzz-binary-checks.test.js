@@ -8,6 +8,7 @@ const {
     compareBinaryWithModel,
     confirmEditChanged,
     locationKey,
+    serializeDrawableOutline,
     sfntHasGsubFeatureVariations
 } = require('./helpers/fuzz-binary-checks');
 
@@ -609,5 +610,76 @@ describe('sfntHasGsubFeatureVariations', () => {
         );
         const badMagic = new Uint8Array(16);
         expect(sfntHasGsubFeatureVariations(badMagic)).toBe(true);
+    });
+});
+
+describe('serializeDrawableOutline', () => {
+    it('produces identical output when nested component layerData.anchors are in different orders', () => {
+        const makeOutline = (outerAnchors, innerAnchors) => ({
+            width: 560,
+            shapes: [
+                {
+                    reference: 'o',
+                    transform: { translation: [0, 0] },
+                    layerData: {
+                        width: 560,
+                        anchors: outerAnchors,
+                        shapes: [
+                            {
+                                reference: 'dot',
+                                transform: { translation: [10, 20] },
+                                layerData: {
+                                    width: 100,
+                                    anchors: innerAnchors,
+                                    shapes: [
+                                        { nodes: [[0, 0, 'l']], closed: true }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        const a = makeOutline(
+            [
+                { name: 'bottom', x: 119, y: -11 },
+                { name: 'top', x: 283, y: 499.5 }
+            ],
+            [
+                { name: '_top', x: 50, y: 0 },
+                { name: '_bottom', x: 50, y: -10 }
+            ]
+        );
+        const b = makeOutline(
+            [
+                { name: 'top', x: 283, y: 499.5 },
+                { name: 'bottom', x: 119, y: -11 }
+            ],
+            [
+                { name: '_bottom', x: 50, y: -10 },
+                { name: '_top', x: 50, y: 0 }
+            ]
+        );
+
+        expect(serializeDrawableOutline(a)).toBe(serializeDrawableOutline(b));
+        expect(serializeDrawableOutline(a)).toContain(
+            '"anchors":[{"name":"bottom","x":119,"y":-11},{"name":"top","x":283,"y":499.5}]'
+        );
+        expect(serializeDrawableOutline(a)).toContain(
+            '"anchors":[{"name":"_bottom","x":50,"y":-10},{"name":"_top","x":50,"y":0}]'
+        );
+    });
+
+    it('returns null for missing outline and preserves plain path shapes without mutation', () => {
+        expect(serializeDrawableOutline(undefined)).toBeNull();
+        const plain = {
+            width: 500,
+            shapes: [{ nodes: [[0, 0, 'l']], closed: true }]
+        };
+        expect(serializeDrawableOutline(plain)).toBe(
+            '{"shapes":[{"nodes":[[0,0,"l"]],"closed":true}],"width":500}'
+        );
     });
 });
