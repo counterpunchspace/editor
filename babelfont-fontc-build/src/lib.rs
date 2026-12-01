@@ -344,6 +344,16 @@ fn clear_preview_overlay_internal() {
     *PREVIEW_OVERLAY.lock().unwrap() = None;
     *PREVIEW_KERNING_OVERLAY.lock().unwrap() = None;
     *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+    // CW-05: acquire LAST_COMPILED_TTF_CACHE sequentially after dropping the
+    // preview locks, and drop only preview-only TTF entries (leaving
+    // authoritative committed entries intact).
+    let mut ttf_guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
+    if ttf_guard
+        .as_ref()
+        .is_some_and(|entry| !entry.overlay_dirty_glyphs.is_empty())
+    {
+        *ttf_guard = None;
+    }
 }
 
 fn snapshot_active_preview_layer_overrides_with_generation(
@@ -774,6 +784,7 @@ where
     Ok(Some(font))
 }
 
+#[cfg(test)]
 fn patch_filtered_font_cache_for_visual_commit(
     subset_key: &str,
     changed_layer_snapshots: &[(LayerTarget, Option<serde_json::Value>)],
@@ -10271,11 +10282,9 @@ fn try_fast_patch_or_build_filtered_overlay(
     overlay_layers: &[(LayerTarget, serde_json::Value)],
     skip_layers: &HashSet<LayerTarget>,
     anchors_changed_by_overlay: bool,
+    touches_feature_variation: bool,
 ) -> Result<OverlayCompileOutcome, JsValue> {
     let dirty_glyph_names = collect_overlay_dirty_glyphs(overlay_layers);
-    let touches_feature_variation = overlay_layers
-        .iter()
-        .any(|(_, layer_json)| layer_json_is_feature_variation(layer_json));
     let current_compile_fp = options_compile_fingerprint(compilation_options);
     let cached_base_ttf = if anchors_changed_by_overlay || touches_feature_variation {
         None
@@ -10398,7 +10407,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
     let kerning_overlay_entries = snapshot_active_preview_kerning_entries(current_base_epoch);
 
     let mut preview_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
-    let mut gpos_mutated_by_preview = !kerning_overlay_entries.is_empty();
+    let mut gpos_or_variation_mutated_by_preview = !kerning_overlay_entries.is_empty();
     let preview_snapshot =
         snapshot_active_preview_layer_overrides_with_generation(current_base_epoch);
 
@@ -10419,7 +10428,11 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                     current_base_epoch,
                     &overlay_layers,
                 );
-            gpos_mutated_by_preview = anchors_changed_by_overlay;
+            let touches_feature_variation = overlay_layers
+                .iter()
+                .any(|(_, layer_json)| layer_json_is_feature_variation(layer_json));
+            gpos_or_variation_mutated_by_preview =
+                anchors_changed_by_overlay || touches_feature_variation;
             match try_fast_patch_or_build_filtered_overlay(
                 &prepared_subset_key,
                 current_filter_epoch,
@@ -10430,6 +10443,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                 &overlay_layers,
                 &skip_layers,
                 anchors_changed_by_overlay,
+                touches_feature_variation,
             )? {
                 OverlayCompileOutcome::Patched(patched) => return Ok(patched),
                 OverlayCompileOutcome::Filtered(filtered, dirty_glyph_names) => {
@@ -10500,9 +10514,9 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
     // glyph hydration invalidated the previous cache) so nudges #2..#N all
     // hit the fast binary TTF patch path. Never overwrite an existing full
     // committed cache for the same (subset_key, base_epoch), and never store
-    // a preview TTF whose GPOS was mutated by anchor or kerning overrides
-    // (overlay_dirty_glyphs tracks glyf glyphs only, not GPOS).
-    if !gpos_mutated_by_preview {
+    // a preview TTF whose GPOS or feature-variation glyphs/GSUB were mutated
+    // (overlay_dirty_glyphs tracks base glyf glyphs only).
+    if !gpos_or_variation_mutated_by_preview {
         if let Some(dirty_glyphs) = preview_dirty_glyphs_for_cache {
             store_preview_compiled_ttf_if_needed(
                 &prepared_subset_key,
@@ -10620,21 +10634,20 @@ fn get_or_populate_filtered_base_font(
     Ok((arc, false))
 }
 
-/// Clone a filtered `babelfont::Font` without any `layer.shapes` (paths/components),
+/// Clone a filtered `babelfont::Font` without any `layer.shapes` (paths/components)
+/// or unused metadata (`instances`, `names`, `note`, `layer.guides`, `layer.format_specific`),
 /// keeping every glyph's `name`, `exported`, `production_name`, `category`,
 /// `codepoints`, `anchors`, `width`, `master`, `location`, and all `Font`-level
-/// `masters`, `axes`, `kerning`, `kern_groups`, and `features` intact so
-/// `skip_outlines = true` GPOS/GDEF compilation produces 100% byte-identical
-/// output without cloning outline geometry.
+/// `masters`, `axes`, `kerning`, `kern_groups`, `features`, and `font.format_specific`
+/// (which carries RTL kerning `kerningRTL`) intact so `skip_outlines = true`
+/// GPOS/GDEF compilation produces 100% byte-identical output without cloning
+/// outline geometry or unused metadata.
 fn clone_font_without_shapes(src: &babelfont::Font) -> babelfont::Font {
     let mut font = babelfont::Font::new();
     font.upm = src.upm;
     font.version = src.version;
     font.axes = src.axes.clone();
-    font.instances = src.instances.clone();
     font.masters = src.masters.clone();
-    font.names = src.names.clone();
-    font.note = src.note.clone();
     font.date = src.date;
     font.first_kern_groups = src.first_kern_groups.clone();
     font.second_kern_groups = src.second_kern_groups.clone();
@@ -10662,7 +10675,6 @@ fn clone_font_without_shapes(src: &babelfont::Font) -> babelfont::Font {
                         l.name = layer.name.clone();
                         l.id = layer.id.clone();
                         l.master = layer.master.clone();
-                        l.guides = layer.guides.clone();
                         l.anchors = layer.anchors.clone();
                         l.color = layer.color;
                         l.layer_index = layer.layer_index;
@@ -10670,7 +10682,6 @@ fn clone_font_without_shapes(src: &babelfont::Font) -> babelfont::Font {
                         l.background_layer_id = layer.background_layer_id.clone();
                         l.location = layer.location.clone();
                         l.smart_component_location = layer.smart_component_location.clone();
-                        l.format_specific = layer.format_specific.clone();
                         l
                     })
                     .collect();
@@ -23605,5 +23616,83 @@ mod tests {
             COMPILE_FEATURE_OVERLAY.lock().unwrap().is_empty(),
             "clear_font_cache must clear COMPILE_FEATURE_OVERLAY"
         );
+    }
+
+    #[test]
+    fn m29_clear_preview_overlay_drops_preview_only_ttf_and_keeps_committed_ttf() {
+        clear_font_cache();
+        let epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let opts = CompilationOptions::default();
+
+        // Install a preview-only LAST_COMPILED_TTF_CACHE entry.
+        *LAST_COMPILED_TTF_CACHE.lock().unwrap() = Some(CompiledTtfCacheEntry {
+            subset_key: "A".to_string(),
+            base_font_cache_epoch: epoch,
+            options_compile_fp: options_compile_fingerprint(&opts),
+            glyph_order: Arc::new(vec![SmolStr::from(".notdef"), SmolStr::from("A")]),
+            ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
+            overlay_dirty_glyphs: vec![SmolStr::from("A")],
+            patchable: true,
+        });
+        clear_preview_overlay_internal();
+        assert!(
+            LAST_COMPILED_TTF_CACHE.lock().unwrap().is_none(),
+            "clear_preview_overlay_internal must drop preview-only TTF entries"
+        );
+
+        // Install an authoritative committed LAST_COMPILED_TTF_CACHE entry.
+        *LAST_COMPILED_TTF_CACHE.lock().unwrap() = Some(CompiledTtfCacheEntry {
+            subset_key: "A".to_string(),
+            base_font_cache_epoch: epoch,
+            options_compile_fp: options_compile_fingerprint(&opts),
+            glyph_order: Arc::new(vec![SmolStr::from(".notdef"), SmolStr::from("A")]),
+            ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
+            overlay_dirty_glyphs: Vec::new(),
+            patchable: true,
+        });
+        clear_preview_overlay_internal();
+        assert!(
+            LAST_COMPILED_TTF_CACHE.lock().unwrap().is_some(),
+            "clear_preview_overlay_internal must preserve authoritative committed TTF entries"
+        );
+        clear_font_cache();
+    }
+
+    #[test]
+    fn m29_clone_font_without_shapes_keeps_font_format_specific_and_omits_unused_metadata() {
+        let mut font = babelfont::Font::new();
+        font.note = Some("design note".to_string());
+        font.names
+            .family_name
+            .0
+            .insert("dflt".to_string(), "Test".to_string());
+        font.instances.push(babelfont::Instance::default());
+        font.format_specific.insert(
+            "com.schriftgestalt.Glyphs.kerningRTL".to_string(),
+            serde_json::json!({ "m0": { "alef-ar": { "beh-ar": -30 } } }),
+        );
+        let mut g = babelfont::Glyph::new("A");
+        let mut l = babelfont::Layer::new(500.0);
+        l.guides.push(babelfont::Guide::default());
+        l.format_specific
+            .insert("com.test.layerOnly".to_string(), serde_json::json!(123));
+        g.layers.push(l);
+        font.glyphs.push(g);
+
+        let cloned = clone_font_without_shapes(&font);
+        assert!(
+            cloned
+                .format_specific
+                .contains_key("com.schriftgestalt.Glyphs.kerningRTL"),
+            "clone_font_without_shapes MUST preserve font.format_specific for RTL kerning parity"
+        );
+        assert!(cloned.instances.is_empty());
+        assert!(cloned.names.family_name.0.is_empty());
+        assert!(cloned.note.is_none());
+        let cloned_layer = &cloned.glyphs.get("A").expect("glyph A").layers[0];
+        assert!(cloned_layer.guides.is_empty());
+        assert!(babelfont::FormatSpecific::is_empty(
+            &cloned_layer.format_specific
+        ));
     }
 }

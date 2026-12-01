@@ -3090,19 +3090,50 @@ export class PatchSyncEngine {
     ): void {
         const wanted = next ?? {};
         const current = this._readKerningPairs(stationId, direction);
+        type BucketOp =
+            | { op: 'delete'; key: string }
+            | { op: 'set'; key: string; value: number };
+        const opsByBucket = new Map<Y.Map<unknown>, BucketOp[]>();
+        const queueOp = (pair: string, op: BucketOp) => {
+            const bucket = this._kerningBucketMap(pair);
+            let list = opsByBucket.get(bucket);
+            if (!list) {
+                list = [];
+                opsByBucket.set(bucket, list);
+            }
+            list.push(op);
+        };
         for (const pair of Object.keys(current)) {
             if (!(pair in wanted)) {
-                this._kerningBucketMap(pair).delete(
-                    kerningKey(stationId, direction, pair)
-                );
+                queueOp(pair, {
+                    op: 'delete',
+                    key: kerningKey(stationId, direction, pair)
+                });
             }
         }
         for (const [pair, value] of Object.entries(wanted)) {
             if (current[pair] !== value) {
-                this._kerningBucketMap(pair).set(
-                    kerningKey(stationId, direction, pair),
+                queueOp(pair, {
+                    op: 'set',
+                    key: kerningKey(stationId, direction, pair),
                     value
-                );
+                });
+            }
+        }
+        for (const [bucket, ops] of opsByBucket) {
+            const apply = () => {
+                for (const op of ops) {
+                    if (op.op === 'delete') {
+                        bucket.delete(op.key);
+                    } else {
+                        bucket.set(op.key, op.value);
+                    }
+                }
+            };
+            if (bucket.doc) {
+                bucket.doc.transact(apply);
+            } else {
+                apply();
             }
         }
     }
@@ -3116,8 +3147,18 @@ export class PatchSyncEngine {
                     keysToDelete.push(key);
                 }
             });
-            for (const key of keysToDelete) {
-                map.delete(key);
+            if (!keysToDelete.length) {
+                continue;
+            }
+            const apply = () => {
+                for (const key of keysToDelete) {
+                    map.delete(key);
+                }
+            };
+            if (map.doc) {
+                map.doc.transact(apply);
+            } else {
+                apply();
             }
         }
     }
@@ -6009,7 +6050,8 @@ export class PatchSyncEngine {
             }
             this._syncAllGlyphsFromYDoc(false, {
                 dropGlyphIds: unloaded,
-                preserveDormantExisting: true
+                preserveDormantExisting: true,
+                preserveLiveExisting: true
             });
             this._emitAfterSync();
         }
@@ -12888,6 +12930,7 @@ export class PatchSyncEngine {
         options?: {
             dropGlyphIds?: Iterable<string>;
             preserveDormantExisting?: boolean;
+            preserveLiveExisting?: boolean;
         }
     ): void {
         if (!this._fontJson) {
@@ -12902,6 +12945,7 @@ export class PatchSyncEngine {
         options?: {
             dropGlyphIds?: Iterable<string>;
             preserveDormantExisting?: boolean;
+            preserveLiveExisting?: boolean;
         }
     ): void {
         if (!this._fontJson) {
@@ -12911,11 +12955,13 @@ export class PatchSyncEngine {
         const dropGlyphIds = new Set(options?.dropGlyphIds || []);
         const preserveDormantExisting =
             options?.preserveDormantExisting === true;
+        const preserveLiveExisting = options?.preserveLiveExisting === true;
 
         const fontRecord = this._fontJson as Record<string, unknown>;
-        const catalog = preserveDormantExisting
-            ? catalogFromCoreJson(fontRecord)?.glyphCatalog
-            : undefined;
+        const catalog =
+            preserveDormantExisting || preserveLiveExisting
+                ? catalogFromCoreJson(fontRecord)?.glyphCatalog
+                : undefined;
         const existingGlyphs = Array.isArray(fontRecord.glyphs)
             ? (fontRecord.glyphs as Unsafe[])
             : [];
@@ -12956,13 +13002,14 @@ export class PatchSyncEngine {
                 existingGlyphsByName.get(glyphName) ||
                 (glyphId ? existingGlyphsById.get(String(glyphId)) : undefined);
             if (
-                preserveDormantExisting &&
                 glyphId &&
-                !this._glyphDocs.has(glyphId) &&
-                this._dormantGlyphStates.has(glyphId) &&
                 existingGlyph &&
                 !dropGlyphIds.has(glyphId) &&
-                !isCatalogTombstone(catalog, glyphId)
+                !isCatalogTombstone(catalog, glyphId) &&
+                ((preserveDormantExisting &&
+                    !this._glyphDocs.has(glyphId) &&
+                    this._dormantGlyphStates.has(glyphId)) ||
+                    (preserveLiveExisting && this._glyphDocs.has(glyphId)))
             ) {
                 reconstructed.push({
                     glyphName,

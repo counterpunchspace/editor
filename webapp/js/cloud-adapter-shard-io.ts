@@ -147,7 +147,7 @@ export interface CloudAdapterShardIoHost {
     _saveGrant: unknown;
     _noteTransferActivity(activity: 'sending' | 'receiving'): void;
     _noteHydratedLogId?(documentId: string, logId: number | null): void;
-    _ensureSaveGrant(glyphCount: number): Promise<void>;
+    _ensureSaveGrant(glyphCount: number, signal?: AbortSignal): Promise<void>;
     _runPackSlots<T, R>(
         batches: T[][],
         byteLengthOf: (batch: T[]) => number,
@@ -210,11 +210,13 @@ export interface CloudAdapterShardIoHost {
 export const cloudAdapterShardIoMethods = {
     async _ensureSaveGrant(
         this: CloudAdapterShardIoHost,
-        glyphCount: number
+        glyphCount: number,
+        signal?: AbortSignal
     ): Promise<void> {
         if (this._saveGrant || !this._assetId || !this._websiteBaseUrl) {
             return;
         }
+        throwIfAborted(signal);
         try {
             const response = await fetch(
                 `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(this._assetId)}/seed-grant`,
@@ -225,7 +227,8 @@ export const cloudAdapterShardIoMethods = {
                     headers: getCloudRequestHeaders({
                         'Content-Type': 'application/json'
                     }),
-                    body: JSON.stringify({ glyphCount })
+                    body: JSON.stringify({ glyphCount }),
+                    signal: abortSignalWithTimeout(signal, 15_000)
                 }
             );
             if (!response.ok) {
@@ -235,7 +238,10 @@ export const cloudAdapterShardIoMethods = {
             if (data?.grant) {
                 this._saveGrant = data.grant;
             }
-        } catch {
+        } catch (error) {
+            if (signal?.aborted) {
+                throw error;
+            }
             /* The room still accepts a per-pack authorize grant. */
         }
     },
@@ -404,7 +410,7 @@ export const cloudAdapterShardIoMethods = {
         glyphCount: number,
         options?: CloudShardIoOptions
     ): Promise<CloudSeedDocumentSetResult> {
-        await this._ensureSaveGrant(glyphCount);
+        await this._ensureSaveGrant(glyphCount, options?.signal);
         const seedStartedAt = performance.now();
         const batches = spreadPackItems(
             shards,

@@ -390,7 +390,8 @@ fn splice_glyf_and_loca(
     let mut new_loca = Vec::with_capacity((num_glyphs + 1) * 4);
 
     for gid in 0..num_glyphs {
-        new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+        let loca_off = u32::try_from(new_glyf.len()).ok()?;
+        new_loca.extend_from_slice(&loca_off.to_be_bytes());
         if let Some(&mini_gid) = dirty_base_to_mini.get(&(gid as u16)) {
             let m = mini_gid as usize;
             let start = *mini_offsets.get(m)?;
@@ -415,7 +416,8 @@ fn splice_glyf_and_loca(
             }
         }
     }
-    new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+    let final_loca_off = u32::try_from(new_glyf.len()).ok()?;
+    new_loca.extend_from_slice(&final_loca_off.to_be_bytes());
 
     // OpenType spec requires a non-empty glyf table (at least 1 byte when all glyphs empty).
     if new_glyf.is_empty() {
@@ -602,7 +604,7 @@ fn splice_gvar(
     let mut new_offsets: Vec<u32> = Vec::with_capacity(num_glyphs + 1);
 
     for gid in 0..num_glyphs {
-        new_offsets.push(new_data_array.len() as u32);
+        new_offsets.push(u32::try_from(new_data_array.len()).ok()?);
         if let Some(&mini_gid) = dirty_base_to_mini.get(&(gid as u16)) {
             if let Some(ref mini) = mini {
                 let m = mini_gid as usize;
@@ -632,23 +634,28 @@ fn splice_gvar(
             }
         }
     }
-    new_offsets.push(new_data_array.len() as u32);
+    new_offsets.push(u32::try_from(new_data_array.len()).ok()?);
 
     // Emit long-offset gvar (flags = 1):
     // header (20) + offsets ((num_glyphs + 1) * 4) + sharedTuples + dataArray
-    let offsets_bytes_len = (num_glyphs + 1) * 4;
-    let shared_tuples_offset = 20 + offsets_bytes_len;
-    let data_array_offset = shared_tuples_offset + base.shared_tuples_raw.len();
+    let offsets_bytes_len = (num_glyphs + 1).checked_mul(4)?;
+    let shared_tuples_offset = 20usize.checked_add(offsets_bytes_len)?;
+    let data_array_offset = shared_tuples_offset.checked_add(base.shared_tuples_raw.len())?;
+    let axis_count_u16 = u16::try_from(base.axis_count).ok()?;
+    let shared_tuple_count_u16 = u16::try_from(base.shared_tuple_count).ok()?;
+    let shared_tuples_offset_u32 = u32::try_from(shared_tuples_offset).ok()?;
+    let num_glyphs_u16 = u16::try_from(num_glyphs).ok()?;
+    let data_array_offset_u32 = u32::try_from(data_array_offset).ok()?;
 
-    let mut out = Vec::with_capacity(data_array_offset + new_data_array.len());
+    let mut out = Vec::with_capacity(data_array_offset.checked_add(new_data_array.len())?);
     out.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
     out.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
-    out.extend_from_slice(&(base.axis_count as u16).to_be_bytes());
-    out.extend_from_slice(&(base.shared_tuple_count as u16).to_be_bytes());
-    out.extend_from_slice(&(shared_tuples_offset as u32).to_be_bytes());
-    out.extend_from_slice(&(num_glyphs as u16).to_be_bytes());
+    out.extend_from_slice(&axis_count_u16.to_be_bytes());
+    out.extend_from_slice(&shared_tuple_count_u16.to_be_bytes());
+    out.extend_from_slice(&shared_tuples_offset_u32.to_be_bytes());
+    out.extend_from_slice(&num_glyphs_u16.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // flags = long offsets
-    out.extend_from_slice(&(data_array_offset as u32).to_be_bytes());
+    out.extend_from_slice(&data_array_offset_u32.to_be_bytes());
     for off in new_offsets {
         out.extend_from_slice(&off.to_be_bytes());
     }
@@ -698,13 +705,16 @@ fn extract_hvar_advance_deltas(
     regions: &[VariationRegion],
     gid: u16,
 ) -> Option<Vec<(VariationRegion, i32)>> {
-    let idx = match hvar.advance_width_mapping() {
-        Some(Ok(map)) => map.get(gid as u32).ok()?,
+    let (idx, explicit_mapping) = match hvar.advance_width_mapping() {
+        Some(Ok(map)) => (map.get(gid as u32).ok()?, true),
         Some(Err(_)) => return None,
-        None => DeltaSetIndex {
-            outer: 0,
-            inner: gid,
-        },
+        None => (
+            DeltaSetIndex {
+                outer: 0,
+                inner: gid,
+            },
+            false,
+        ),
     };
     if idx == DeltaSetIndex::NO_VARIATION_INDEX {
         return Some(Vec::new());
@@ -713,6 +723,13 @@ fn extract_hvar_advance_deltas(
         Some(d) => d.ok()?,
         None => return Some(Vec::new()),
     };
+    if idx.inner >= data.item_count() {
+        return if explicit_mapping {
+            None
+        } else {
+            Some(Vec::new())
+        };
+    }
     let region_indices = data.region_indexes();
     let mut deltas = Vec::with_capacity(region_indices.len());
     for (region_idx, delta) in region_indices.iter().zip(data.delta_set(idx.inner)) {
@@ -938,6 +955,60 @@ mod tests {
             &rec[8..10],
             &target_peak,
             "embedded peak bytes must match target_peak"
+        );
+    }
+
+    #[test]
+    fn m29_extract_hvar_advance_deltas_guards_item_count_bounds() {
+        use read_fonts::FontRead;
+        use write_fonts::types::F2Dot14;
+
+        let region = VariationRegion::new(vec![RegionAxisCoordinates::new(
+            F2Dot14::from_f32(0.0),
+            F2Dot14::from_f32(1.0),
+            F2Dot14::from_f32(1.0),
+        )]);
+        let mut builder = VariationStoreBuilder::new(1);
+        let _idx0 = builder.add_deltas(vec![(region.clone(), 40)]);
+        let (varstore, _) = builder.build();
+
+        // Direct-GID HVAR (no advance_width_mapping) with 1 item (gid 0).
+        let direct_hvar_bytes =
+            write_fonts::dump_table(&Hvar::new(varstore.clone(), None, None, None))
+                .expect("dump direct HVAR");
+        let direct_hvar =
+            read_fonts::tables::hvar::Hvar::read(read_fonts::FontData::new(&direct_hvar_bytes))
+                .expect("read direct HVAR");
+        let direct_ivs = direct_hvar.item_variation_store().expect("ivs");
+        let direct_regions =
+            convert_variation_regions(&direct_ivs.variation_region_list().expect("region list"))
+                .expect("regions");
+        assert_eq!(
+            extract_hvar_advance_deltas(&direct_hvar, &direct_ivs, &direct_regions, 0),
+            Some(vec![(region, 40)])
+        );
+        assert_eq!(
+            extract_hvar_advance_deltas(&direct_hvar, &direct_ivs, &direct_regions, 5),
+            Some(Vec::new()),
+            "unmapped trailing GID in direct HVAR must return empty deltas"
+        );
+
+        // Explicit mapping pointing past item_count (outer=0, inner=99) must return None (fallback).
+        let bad_map: DeltaSetIndexMap = [99u32].into_iter().collect();
+        let bad_hvar_bytes =
+            write_fonts::dump_table(&Hvar::new(varstore, Some(bad_map), None, None))
+                .expect("dump explicit HVAR");
+        let bad_hvar =
+            read_fonts::tables::hvar::Hvar::read(read_fonts::FontData::new(&bad_hvar_bytes))
+                .expect("read explicit HVAR");
+        let bad_ivs = bad_hvar.item_variation_store().expect("ivs");
+        let bad_regions =
+            convert_variation_regions(&bad_ivs.variation_region_list().expect("region list"))
+                .expect("regions");
+        assert_eq!(
+            extract_hvar_advance_deltas(&bad_hvar, &bad_ivs, &bad_regions, 0),
+            None,
+            "out-of-bounds explicit HVAR mapping must return None to trigger fallback"
         );
     }
 }

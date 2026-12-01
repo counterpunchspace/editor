@@ -1705,6 +1705,7 @@ export class CloudLiveSession {
         for (const documentId of [...this._erroredDocuments.keys()]) {
             if (
                 documentId !== READY_BARRIER_ERROR_KEY &&
+                documentId !== WRITE_ACCESS_ERROR_KEY &&
                 !documentId.startsWith('http:') &&
                 !desired.has(documentId)
             ) {
@@ -3193,6 +3194,10 @@ export class CloudLiveSession {
             if (settled || this._glyphSocketDrains.get(documentId) !== drain) {
                 return;
             }
+            if (adapter.isTransportSynced?.() !== true) {
+                settle('timeout');
+                return;
+            }
             const chain = this._walWriteChains.get(documentId);
             if (chain) {
                 void chain.then(checkSettled);
@@ -3218,7 +3223,10 @@ export class CloudLiveSession {
             this._glyphSocketDrainMs
         );
         this._glyphSocketDrains.set(documentId, drain);
-        if (this._walWriteChains.has(documentId)) {
+        if (
+            this._walWriteChains.has(documentId) ||
+            this._wal.pendingCountFor(documentId) === 0
+        ) {
             this._scheduleTimer(checkSettled, 0);
         }
         recordCollabTrace('glyph-socket-drain', [], {

@@ -1620,11 +1620,11 @@ export class CloudPlugin extends FilesystemPlugin {
             if (this._coreHydratedListener) {
                 previousBridge.offCoreHydrated?.(this._coreHydratedListener);
             }
-            this._glyphRevisionFeedUnsubscribe?.();
-            this._glyphRevisionFeedUnsubscribe = null;
-            this._seenGlyphRevisions.clear();
-            this._glyphRevisionSnapshotReady = false;
         }
+        this._glyphRevisionFeedUnsubscribe?.();
+        this._glyphRevisionFeedUnsubscribe = null;
+        this._seenGlyphRevisions.clear();
+        this._glyphRevisionSnapshotReady = false;
         this._activeAssetSizeBridge = null;
         this._activeAssetSizeListener = null;
         this._catalogListener = null;
@@ -4724,11 +4724,12 @@ export class CloudPlugin extends FilesystemPlugin {
         // A session that holds one glyph socket keeps the last name, so the
         // glyph open in the editor goes last: collaborators’ edits to it then
         // arrive live instead of by catch-up.
-        const names = [
-            ...((window as any).glyphCanvas?.textRunEditor?.glyphNameBuffer ||
-                []),
-            ...activeEditorGlyphNames()
-        ].filter(
+        const textRunNames =
+            (
+                window.glyphCanvas?.textRunEditor as
+                    { glyphNameBuffer?: string[] } | undefined
+            )?.glyphNameBuffer ?? [];
+        const names = [...textRunNames, ...activeEditorGlyphNames()].filter(
             (name): name is string =>
                 typeof name === 'string' && !!name && name !== 'undefined'
         );
@@ -5023,7 +5024,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     ? shards.map((shard) => shard.documentId)
                     : receipts.map((receipt) => receipt.shardId),
                 receipts
-            })
+            }),
+            signal: abortSignalWithTimeout(undefined, 30_000)
         });
         if (!resp.ok) {
             const failBody = await resp.text().catch(() => '');
@@ -5042,7 +5044,8 @@ export class CloudPlugin extends FilesystemPlugin {
             headers: getCloudRequestHeaders({
                 'Content-Type': 'application/json'
             }),
-            body: JSON.stringify({ reason: 'bootstrap_failed' })
+            body: JSON.stringify({ reason: 'bootstrap_failed' }),
+            signal: abortSignalWithTimeout(undefined, 15_000)
         });
         if (resp.status === 404 || resp.ok) {
             // One attempt. A partial purge finishes via resumeAbandonedCloudPurges.

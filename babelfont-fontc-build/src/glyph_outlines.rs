@@ -82,7 +82,11 @@ fn ensure_layer_cache_for_key(cache_key: &str) -> RefCell<HashMap<String, Arc<La
     RefCell::new(HashMap::new())
 }
 
-fn persist_layer_cache(cache_key: &str, layer_cache: &RefCell<HashMap<String, Arc<Layer>>>) {
+fn persist_layer_cache(
+    cache_key: &str,
+    initial_len: usize,
+    layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
+) {
     let incoming = std::mem::take(&mut *layer_cache.borrow_mut());
     if incoming.is_empty() {
         return;
@@ -103,12 +107,19 @@ fn persist_layer_cache(cache_key: &str, layer_cache: &RefCell<HashMap<String, Ar
     if let Some(ref mut cache) = *cache_guard {
         if cache.layers.is_empty() {
             cache.layers = incoming;
-            cache.order.retain(|name| cache.layers.contains_key(name));
-            let known: HashSet<String> = cache.order.iter().cloned().collect();
-            for name in cache.layers.keys() {
-                if !known.contains(name) {
-                    cache.order.push_back(name.clone());
-                }
+            // Steady-state cache hit: no layers were added or evicted while taken.
+            if cache.layers.len() != initial_len || cache.order.len() != initial_len {
+                cache.order.retain(|name| cache.layers.contains_key(name));
+                let new_keys: Vec<String> = {
+                    let known: HashSet<&str> = cache.order.iter().map(String::as_str).collect();
+                    cache
+                        .layers
+                        .keys()
+                        .filter(|name| !known.contains(name.as_str()))
+                        .cloned()
+                        .collect()
+                };
+                cache.order.extend(new_keys);
             }
         } else {
             for (name, layer) in incoming {
@@ -175,12 +186,12 @@ fn record_component_dependencies(font: &babelfont::Font, layer: &Layer, glyph_na
 }
 
 fn component_references<'a>(shapes: impl Iterator<Item = &'a Shape>) -> Vec<String> {
+    let mut seen: HashSet<&'a str> = HashSet::new();
     let mut references: Vec<String> = Vec::new();
     for shape in shapes {
         if let Shape::Component(component) = shape {
-            let reference = component.reference.to_string();
-            if !references.contains(&reference) {
-                references.push(reference);
+            if seen.insert(component.reference.as_str()) {
+                references.push(component.reference.to_string());
             }
         }
     }
@@ -387,12 +398,25 @@ fn invalidate_layer_cache_if_key_changed(current_key: &str) {
 
 struct LayerCacheGuard<'a> {
     cache_key: &'a str,
+    initial_len: usize,
     layers: RefCell<HashMap<String, Arc<Layer>>>,
+}
+
+impl<'a> LayerCacheGuard<'a> {
+    fn take(cache_key: &'a str) -> Self {
+        let layers = ensure_layer_cache_for_key(cache_key);
+        let initial_len = layers.borrow().len();
+        Self {
+            cache_key,
+            initial_len,
+            layers,
+        }
+    }
 }
 
 impl Drop for LayerCacheGuard<'_> {
     fn drop(&mut self) {
-        persist_layer_cache(self.cache_key, &self.layers);
+        persist_layer_cache(self.cache_key, self.initial_len, &self.layers);
     }
 }
 
@@ -407,10 +431,7 @@ fn interpolate_glyph_json_cached_for_domain_inner(
     let cache_key = layer_cache_key(normalized_location, extrapolate, domain);
     let (location_map, design_location) =
         parse_userspace_location(font, normalized_location).map_err(|e| format!("{e:?}"))?;
-    let layer_cache_guard = LayerCacheGuard {
-        cache_key: &cache_key,
-        layers: ensure_layer_cache_for_key(&cache_key),
-    };
+    let layer_cache_guard = LayerCacheGuard::take(&cache_key);
 
     let (layer, _) = get_or_interpolate_cached_layer(
         font,
@@ -566,10 +587,7 @@ where
 
     // Get or create persistent layer cache wrapped in RAII guard so early `?`
     // errors never drop the taken cache (CW-36).
-    let layer_cache_guard = LayerCacheGuard {
-        cache_key: &current_layer_cache_key,
-        layers: ensure_layer_cache_for_key(&current_layer_cache_key),
-    };
+    let layer_cache_guard = LayerCacheGuard::take(&current_layer_cache_key);
     let layer_cache = &layer_cache_guard.layers;
 
     // Per-request JSON cache (not persisted, just for this batch)
@@ -599,7 +617,7 @@ where
             }
         };
 
-        let (shapes, shapes_json) = if flatten_components {
+        let (shapes_json, bounds) = if flatten_components {
             // For flattened mode, use cached flattening with cycle detection
             let mut visited = HashSet::new();
             visited.insert(glyph_name.clone());
@@ -613,7 +631,8 @@ where
             )?;
             let json = serde_json::to_value(&flattened)
                 .map_err(|e| JsValue::from_str(&format!("Serialization failed: {}", e)))?;
-            (flattened, json)
+            let bounds = calculate_bounds(&flattened);
+            (json, bounds)
         } else {
             // For non-flattened mode, use cached serialization
             let layer_json = serialize_layer_with_components_cached(
@@ -632,23 +651,23 @@ where
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!([]));
 
-            // For bounds calculation, we need flattened shapes
+            // Compute bounds directly across nested components without cloning
+            // `Vec<Shape>` / `Vec<Node>`.
             let mut visited = HashSet::new();
             visited.insert(glyph_name.clone());
-            let (flattened_for_bounds, _, _) = flatten_layer_components_cached(
+            let mut bounds_acc = BoundsAccumulator::new();
+            accumulate_layer_bounds_cached(
                 font,
                 &layer,
                 &design_location,
                 layer_cache,
+                Affine::IDENTITY,
                 &mut visited,
                 0,
-            )?;
-
-            (flattened_for_bounds, shapes_json)
+                &mut bounds_acc,
+            );
+            (shapes_json, bounds_acc.to_json())
         };
-
-        // Calculate bounds from the actual shapes (flattened paths)
-        let bounds = calculate_bounds(&shapes);
 
         // Build result object with the appropriate shapes JSON
         let result = serde_json::json!({
@@ -807,53 +826,130 @@ fn transform_nodes_in_place(nodes: &mut [Node], transform: &Affine) {
     }
 }
 
-/// Calculate bounding box for shapes
-fn calculate_bounds(shapes: &[Shape]) -> serde_json::Value {
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+struct BoundsAccumulator {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
 
-    let mut include_point = |x: f64, y: f64| {
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
-    };
+impl BoundsAccumulator {
+    fn new() -> Self {
+        Self {
+            min_x: f64::INFINITY,
+            min_y: f64::INFINITY,
+            max_x: f64::NEG_INFINITY,
+            max_y: f64::NEG_INFINITY,
+        }
+    }
 
-    for shape in shapes {
-        if let Shape::Path(path) = shape {
-            match path.to_kurbo() {
-                Ok(bez_path) => {
-                    let bbox = bez_path.bounding_box();
-                    include_point(bbox.min_x(), bbox.min_y());
-                    include_point(bbox.max_x(), bbox.max_y());
+    fn include_point(&mut self, x: f64, y: f64) {
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+    }
+
+    fn include_path(&mut self, path: &babelfont::Path, affine: &Affine) {
+        match path.to_kurbo() {
+            Ok(mut bez_path) => {
+                if *affine != Affine::IDENTITY {
+                    bez_path.apply_affine(*affine);
                 }
-                Err(_) => {
-                    // Fall back to raw node bounds if the path is malformed.
-                    for node in &path.nodes {
-                        include_point(node.x, node.y);
-                    }
+                let bbox = bez_path.bounding_box();
+                self.include_point(bbox.min_x(), bbox.min_y());
+                self.include_point(bbox.max_x(), bbox.max_y());
+            }
+            Err(_) => {
+                // Fall back to raw node bounds if the path is malformed.
+                for node in &path.nodes {
+                    let pt = if *affine != Affine::IDENTITY {
+                        *affine * Point::new(node.x, node.y)
+                    } else {
+                        Point::new(node.x, node.y)
+                    };
+                    self.include_point(pt.x, pt.y);
                 }
             }
         }
     }
 
-    if min_x.is_finite() {
-        serde_json::json!({
-            "xMin": min_x,
-            "yMin": min_y,
-            "xMax": max_x,
-            "yMax": max_y,
-        })
-    } else {
-        serde_json::json!({
-            "xMin": 0,
-            "yMin": 0,
-            "xMax": 0,
-            "yMax": 0,
-        })
+    fn to_json(&self) -> serde_json::Value {
+        if self.min_x.is_finite() {
+            serde_json::json!({
+                "xMin": self.min_x,
+                "yMin": self.min_y,
+                "xMax": self.max_x,
+                "yMax": self.max_y,
+            })
+        } else {
+            serde_json::json!({
+                "xMin": 0,
+                "yMin": 0,
+                "xMax": 0,
+                "yMax": 0,
+            })
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_layer_bounds_cached(
+    font: &babelfont::Font,
+    layer: &Layer,
+    location: &DesignLocation,
+    layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
+    affine: Affine,
+    visited: &mut HashSet<String>,
+    depth: u8,
+    bounds: &mut BoundsAccumulator,
+) {
+    if depth > 16 {
+        return;
+    }
+    for shape in &layer.shapes {
+        match shape {
+            Shape::Path(path) => {
+                bounds.include_path(path, &affine);
+            }
+            Shape::FormatSpecific(_) => {}
+            Shape::Component(component) => {
+                let ref_key = component.reference.to_string();
+                if !visited.insert(ref_key.clone()) {
+                    continue;
+                }
+                let ref_layer =
+                    get_or_interpolate_cached_layer(font, &ref_key, location, false, layer_cache)
+                        .ok()
+                        .map(|(l, _)| l);
+                if let Some(ref_layer) = ref_layer {
+                    let child_affine = affine * component.transform.as_affine();
+                    accumulate_layer_bounds_cached(
+                        font,
+                        &ref_layer,
+                        location,
+                        layer_cache,
+                        child_affine,
+                        visited,
+                        depth + 1,
+                        bounds,
+                    );
+                }
+                visited.remove(&ref_key);
+            }
+        }
+    }
+}
+
+/// Calculate bounding box for shapes
+fn calculate_bounds(shapes: &[Shape]) -> serde_json::Value {
+    let mut bounds = BoundsAccumulator::new();
+    for shape in shapes {
+        if let Shape::Path(path) = shape {
+            bounds.include_path(path, &Affine::IDENTITY);
+        }
+    }
+    bounds.to_json()
 }
 
 const OVERVIEW_CMD_MOVE_TO: u8 = 0;
@@ -1215,10 +1311,7 @@ where
         let font_ref = load_font(&glyphs_to_process)?;
         let font: &babelfont::Font = &font_ref;
         let (_, design_location) = parse_userspace_location(font, normalized_location)?;
-        let layer_cache_guard = LayerCacheGuard {
-            cache_key: &current_layer_cache_key,
-            layers: ensure_layer_cache_for_key(&current_layer_cache_key),
-        };
+        let layer_cache_guard = LayerCacheGuard::take(&current_layer_cache_key);
         let layer_cache = &layer_cache_guard.layers;
         newly_encoded.reserve(glyphs_to_process.len());
 
@@ -1893,5 +1986,135 @@ mod tests {
             })
             .expect("empty glyph_names should return empty binary header");
         assert_eq!(binary, 0u32.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn m29_non_flattened_bounds_match_flattened_bounds_for_nested_composites() {
+        clear_outline_cache();
+
+        let mut font = babelfont::Font::new();
+        font.masters.push(babelfont::Master::new(
+            "Regular",
+            "m0",
+            DesignLocation::new(),
+        ));
+
+        let mut base = babelfont::Glyph::new("base");
+        let mut base_layer = babelfont::Layer::new(500.0);
+        base_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        base_layer.shapes.push(Shape::Path(babelfont::Path {
+            nodes: vec![
+                Node {
+                    x: 10.0,
+                    y: 20.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+                Node {
+                    x: 110.0,
+                    y: 20.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+                Node {
+                    x: 110.0,
+                    y: 220.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+                Node {
+                    x: 10.0,
+                    y: 220.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        base.layers.push(base_layer);
+
+        let mut mid = babelfont::Glyph::new("mid");
+        let mut mid_layer = babelfont::Layer::new(600.0);
+        mid_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        let mut mid_comp = babelfont::Component {
+            reference: "base".into(),
+            ..Default::default()
+        };
+        mid_comp.transform.translation = (50.0, 100.0);
+        mid_layer.shapes.push(Shape::Component(mid_comp));
+        mid.layers.push(mid_layer);
+
+        let mut top = babelfont::Glyph::new("top");
+        let mut top_layer = babelfont::Layer::new(700.0);
+        top_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        let mut top_comp = babelfont::Component {
+            reference: "mid".into(),
+            ..Default::default()
+        };
+        top_comp.transform.translation = (25.0, -40.0);
+        top_layer.shapes.push(Shape::Component(top_comp));
+        top.layers.push(top_layer);
+
+        font.glyphs.push(base);
+        font.glyphs.push(mid);
+        font.glyphs.push(top);
+
+        let flat_json = get_glyphs_outlines(&font, &["top".to_string()], "{}", true)
+            .expect("flattened outlines");
+        let unflat_json = get_glyphs_outlines(&font, &["top".to_string()], "{}", false)
+            .expect("non-flattened outlines");
+
+        let flat_val: JsonValue = serde_json::from_str(&flat_json).unwrap();
+        let unflat_val: JsonValue = serde_json::from_str(&unflat_json).unwrap();
+        assert_eq!(
+            flat_val[0]["bounds"], unflat_val[0]["bounds"],
+            "non-flattened zero-clone bounds must match flattened bounds"
+        );
+        assert_eq!(unflat_val[0]["bounds"]["xMin"].as_f64(), Some(85.0));
+        assert_eq!(unflat_val[0]["bounds"]["yMin"].as_f64(), Some(80.0));
+        assert_eq!(unflat_val[0]["bounds"]["xMax"].as_f64(), Some(185.0));
+        assert_eq!(unflat_val[0]["bounds"]["yMax"].as_f64(), Some(280.0));
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m29_persist_layer_cache_preserves_order_on_hit_and_evicts_oldest_on_overflow() {
+        clear_outline_cache();
+        let key = layer_cache_key("{}", false, "");
+        {
+            let guard = LayerCacheGuard::take(&key);
+            let mut layers = guard.layers.borrow_mut();
+            layers.insert("g0".to_string(), Arc::new(Layer::default()));
+            layers.insert("g1".to_string(), Arc::new(Layer::default()));
+        }
+        // Steady-state hit: no new entries inserted.
+        {
+            let guard = LayerCacheGuard::take(&key);
+            assert_eq!(guard.initial_len, 2);
+            assert!(guard.layers.borrow().contains_key("g0"));
+        }
+        {
+            let cache_guard = LAYER_CACHE.lock().unwrap();
+            let cache = cache_guard.as_ref().expect("LAYER_CACHE populated");
+            assert_eq!(cache.layers.len(), 2);
+            assert_eq!(cache.order.len(), 2);
+        }
+        // Overflow past MAX_LAYER_CACHE_ENTRIES: must evict down to cap.
+        {
+            let guard = LayerCacheGuard::take(&key);
+            let mut layers = guard.layers.borrow_mut();
+            for i in 2..=(MAX_LAYER_CACHE_ENTRIES + 5) {
+                layers.insert(format!("g{i}"), Arc::new(Layer::default()));
+            }
+        }
+        {
+            let cache_guard = LAYER_CACHE.lock().unwrap();
+            let cache = cache_guard.as_ref().expect("LAYER_CACHE populated");
+            assert_eq!(cache.layers.len(), MAX_LAYER_CACHE_ENTRIES);
+            assert_eq!(cache.order.len(), MAX_LAYER_CACHE_ENTRIES);
+            assert!(!cache.layers.contains_key("g0"));
+        }
+        clear_outline_cache();
     }
 }

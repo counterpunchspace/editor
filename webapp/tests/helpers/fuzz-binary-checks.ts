@@ -501,17 +501,10 @@ export async function collectBinaryFacts(
                     width: unknown;
                 }) =>
                     outline
-                        ? JSON.stringify(
-                              { shapes: outline.shapes, width: outline.width },
-                              (k, v) =>
-                                  k === 'anchors' && Array.isArray(v)
-                                      ? [...v].sort((left, right) =>
-                                            String(left?.name).localeCompare(
-                                                String(right?.name)
-                                            )
-                                        )
-                                      : v
-                          )
+                        ? JSON.stringify({
+                              shapes: outline.shapes,
+                              width: outline.width
+                          })
                         : null;
                 if (mode === 'describe') {
                     const tileLocation = overview?.currentLocation ?? {};
@@ -2822,6 +2815,20 @@ export function compareBinaryWithModel(
 
     // Variations: inside a range the glyph shapes to its variation glyph,
     // whose outlines at the stations are the variation's drawings.
+    const parsedLocationByKey = new Map<string, Location>();
+    const parseSampleLocation = (sampleKey: string): Location => {
+        let parsed = parsedLocationByKey.get(sampleKey);
+        if (!parsed) {
+            parsed = Object.fromEntries(
+                sampleKey.split(',').map((pair) => {
+                    const [axis, value] = pair.split('=');
+                    return [axis, Number(value)];
+                })
+            ) as Location;
+            parsedLocationByKey.set(sampleKey, parsed);
+        }
+        return parsed;
+    };
     for (const glyph of model.glyphs) {
         const samples = binary.variationSamples[glyph.name];
         const baseGid = gidOfGlyph(glyph.name);
@@ -2829,12 +2836,7 @@ export function compareBinaryWithModel(
         const parts: string[] = [];
         const checkedVariationGids = new Map<string, string[]>();
         for (const [sampleKey, gid] of samples) {
-            const location = Object.fromEntries(
-                sampleKey.split(',').map((pair) => {
-                    const [axis, value] = pair.split('=');
-                    return [axis, Number(value)];
-                })
-            ) as Location;
+            const location = parseSampleLocation(sampleKey);
             const activeIndex = glyph.variations.findIndex((variation) =>
                 variation.rules.every(
                     (rule) =>
@@ -3114,10 +3116,32 @@ export function compareBinaryWithModel(
                 .join(' ') || 'none'
         }`;
     };
-    const groupOf = (groups: Record<string, string[]>, name: string) =>
-        Object.entries(groups).find(([, members]) =>
-            members.includes(name)
-        )?.[0];
+    const buildGroupByGlyph = (groups: Record<string, string[]>) => {
+        const map = new Map<string, string>();
+        for (const [groupName, members] of Object.entries(groups)) {
+            for (const member of members) {
+                if (!map.has(member)) {
+                    map.set(member, groupName);
+                }
+            }
+        }
+        return map;
+    };
+    const firstGroupByGlyph = buildGroupByGlyph(model.firstGroups);
+    const secondGroupByGlyph = buildGroupByGlyph(model.secondGroups);
+    const stationByLocationKey = new Map<
+        string,
+        { station: (typeof model.stations)[number]; hasKerning: boolean }
+    >();
+    for (const station of model.stations) {
+        const locKey = locationKey(station.location);
+        if (!stationByLocationKey.has(locKey)) {
+            stationByLocationKey.set(locKey, {
+                station,
+                hasKerning: Object.keys(station.kerning).length > 0
+            });
+        }
+    }
     // Glyphs in right-to-left kerning kern first with their left group and
     // second with their right group (glyphsLib, fontc, babelfont).
     const rtlGlyphs = new Set<string>();
@@ -3139,13 +3163,11 @@ export function compareBinaryWithModel(
         }
     }
     const firstGroupOf = (name: string) =>
-        groupOf(
-            rtlGlyphs.has(name) ? model.secondGroups : model.firstGroups,
+        (rtlGlyphs.has(name) ? secondGroupByGlyph : firstGroupByGlyph).get(
             name
         );
     const secondGroupOf = (name: string) =>
-        groupOf(
-            rtlGlyphs.has(name) ? model.firstGroups : model.secondGroups,
+        (rtlGlyphs.has(name) ? firstGroupByGlyph : secondGroupByGlyph).get(
             name
         );
     const kernParts: string[] = [];
@@ -3153,10 +3175,9 @@ export function compareBinaryWithModel(
         kernParts.push(`${pairKey}:${kern}`);
         const [names, atKey] = pairKey.split('@');
         const [left, right] = names.split(':');
-        const station = model.stations.find(
-            (entry) => locationKey(entry.location) === atKey
-        );
-        if (!station || !Object.keys(station.kerning).length) continue;
+        const stationEntry = stationByLocationKey.get(atKey);
+        if (!stationEntry || !stationEntry.hasKerning) continue;
+        const station = stationEntry.station;
         if (leftGid !== gidOfGlyph(left)) continue;
         const leftGroup = firstGroupOf(left);
         const rightGroup = secondGroupOf(right);

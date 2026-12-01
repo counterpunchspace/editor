@@ -1,7 +1,9 @@
 import { getCloudRequestHeaders } from './cloud-website-api';
+import { abortSignalWithTimeout } from './cloud-adapter-support';
 
 export const CLOUD_DELETE_MAX_MS = 15 * 60 * 1000;
 const POLL_DELAY_MS = 150;
+const DELETE_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_CONSECUTIVE_TRANSPORT_FAILURES = 5;
 
 export interface DeleteCloudAssetOptions {
@@ -39,13 +41,18 @@ export async function deleteCloudAssetUntilComplete(
         }
         let resp: Response;
         try {
+            const timeoutMs = Math.min(
+                DELETE_REQUEST_TIMEOUT_MS,
+                Math.max(1_000, deadline - now())
+            );
             resp = await fetchImpl(url, {
                 method: 'DELETE',
                 credentials: 'include',
                 headers: getCloudRequestHeaders({
                     'Content-Type': 'application/json'
                 }),
-                body: '{}'
+                body: '{}',
+                signal: abortSignalWithTimeout(undefined, timeoutMs)
             });
         } catch (error) {
             transportFailures += 1;

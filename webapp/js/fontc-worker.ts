@@ -120,7 +120,7 @@ let cachedPreviewClosureGlyphCount: number | null = null;
 let hasStagedPreviewDrawingOverlay = false;
 let hasStagedPreviewKerningOverlay = false;
 let fontCacheEpoch = 0;
-let lastAppliedCompileFeatureOverlay = '';
+let lastAppliedCompileFeatureOverlay: string | null = null;
 const PERF_TRACE_CONTEXT_GLOBAL_KEY = '__cpPerfTraceContext';
 const MAX_DUMP_DRAWING_TARGETS = 256;
 
@@ -151,7 +151,10 @@ function resetWorkerClosureSentinels(
     cachedPreviewClosureGlyphCount = null;
     hasStagedPreviewDrawingOverlay = false;
     hasStagedPreviewKerningOverlay = false;
-    lastAppliedCompileFeatureOverlay = '';
+    // Force the next compile to resynchronize Rust's COMPILE_FEATURE_OVERLAY,
+    // because some reset paths (storeFontJson, seedYdoc with preserveLocalFont,
+    // replaceYdocDocuments) do not call clear_font_cache() in Rust.
+    lastAppliedCompileFeatureOverlay = null;
     if (epochAction === 'bump') {
         fontCacheEpoch += 1;
     } else if (epochAction === 'zero') {
@@ -205,6 +208,14 @@ function handleDebugFontQuery(
     } finally {
         timelineSpanEnd(spanId);
     }
+}
+
+function normalizeSeedDocumentBytes(
+    documentId: string,
+    state: Uint8Array | ArrayBufferLike
+): Uint8Array {
+    const raw = state instanceof Uint8Array ? state : new Uint8Array(state);
+    return documentId === 'font-core' ? ensureCoreUpdateHasGlyphsMap(raw) : raw;
 }
 
 function applyCompileFeatureOverlay(data: { featureOverlay?: unknown }): void {
@@ -1625,15 +1636,13 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                         reset_ydoc_set();
                     }
                     for (const document of documents) {
-                        const raw =
-                            document.state instanceof Uint8Array
-                                ? document.state
-                                : new Uint8Array(document.state);
-                        const bytes =
-                            document.documentId === 'font-core'
-                                ? ensureCoreUpdateHasGlyphsMap(raw)
-                                : raw;
-                        seed_ydoc_document(document.documentId, bytes);
+                        seed_ydoc_document(
+                            document.documentId,
+                            normalizeSeedDocumentBytes(
+                                document.documentId,
+                                document.state
+                            )
+                        );
                     }
                     if (preserveLocalFont === true) {
                         merge_ydoc_set_into_font_cache();
@@ -1711,15 +1720,13 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     hasStagedPreviewKerningOverlay = false;
                 }
                 for (const document of documents) {
-                    const raw =
-                        document.state instanceof Uint8Array
-                            ? document.state
-                            : new Uint8Array(document.state);
-                    const bytes =
-                        document.documentId === 'font-core'
-                            ? ensureCoreUpdateHasGlyphsMap(raw)
-                            : raw;
-                    seed_ydoc_document(document.documentId, bytes);
+                    seed_ydoc_document(
+                        document.documentId,
+                        normalizeSeedDocumentBytes(
+                            document.documentId,
+                            document.state
+                        )
+                    );
                 }
                 if (hasNonGlyphShard) {
                     if (preserveLocalFont === true) {

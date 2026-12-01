@@ -151,7 +151,7 @@ function isPathShape(shape: Unsafe): boolean {
 }
 
 function isComponentShape(shape: Unsafe): boolean {
-    return typeof shape.reference === 'string';
+    return typeof shape.reference === 'string' && shape.reference.length > 0;
 }
 
 export function encodePackedXY(x: unknown, y: unknown): string {

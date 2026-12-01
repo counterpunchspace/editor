@@ -641,6 +641,7 @@ export class FontCompilation {
     private inFlightDocumentMutationCount: number;
     private documentMutationPoisoned: boolean;
     private documentTrackingEpoch: number;
+    private replaceFlushEpoch: number;
     /**
      * The worker holds the bridge's documents (it was seeded from them), so
      * the bridge's Yjs updates apply on top. Unlike `workerCacheDocumentReady`
@@ -678,6 +679,7 @@ export class FontCompilation {
         this.inFlightDocumentMutationCount = 0;
         this.documentMutationPoisoned = false;
         this.documentTrackingEpoch = 0;
+        this.replaceFlushEpoch = 0;
         this.workerDocumentsSeeded = false;
         this.pendingWorkerDocumentSync = Promise.resolve();
         this.pendingWorkerDocumentSyncCount = 0;
@@ -824,6 +826,8 @@ export class FontCompilation {
     }
 
     trackWorkerDocumentSync(syncPromise: Promise<unknown>): Promise<unknown> {
+        const startEpoch = this.documentTrackingEpoch;
+        const startReplaceEpoch = this.replaceFlushEpoch;
         this.pendingWorkerDocumentSyncCount += 1;
         const settledCurrent = this.pendingWorkerDocumentSync.catch(
             () => undefined
@@ -831,7 +835,12 @@ export class FontCompilation {
         const settledNext = Promise.resolve(syncPromise)
             .then(() => undefined)
             .catch((error) => {
-                this.workerCacheDocumentReady = false;
+                if (
+                    this.documentTrackingEpoch === startEpoch &&
+                    this.replaceFlushEpoch === startReplaceEpoch
+                ) {
+                    this.workerCacheDocumentReady = false;
+                }
                 throw error;
             })
             .finally(() => {
@@ -1105,6 +1114,10 @@ export class FontCompilation {
             return;
         }
         const flushEpoch = this.documentTrackingEpoch;
+        const flushReplaceEpoch = this.replaceFlushEpoch;
+        const isCurrentFlush = () =>
+            this.documentTrackingEpoch === flushEpoch &&
+            this.replaceFlushEpoch === flushReplaceEpoch;
         const flush = (async () => {
             await Promise.resolve();
             try {
@@ -1113,11 +1126,11 @@ export class FontCompilation {
                 // so it still goes: waiting on a failed sync would hold every
                 // later replace back, and rerunning on it would never end.
                 await this.awaitWorkerDocumentSync().catch(() => undefined);
-                if (this.documentTrackingEpoch !== flushEpoch) {
+                if (!isCurrentFlush()) {
                     return;
                 }
                 while (this.pendingWorkerDocumentReplaces.size > 0) {
-                    if (this.documentTrackingEpoch !== flushEpoch) {
+                    if (!isCurrentFlush()) {
                         return;
                     }
                     // Take the batch before reading it: an entry left queued
@@ -1168,7 +1181,7 @@ export class FontCompilation {
                             bytes: current?.length ? current : bytes
                         });
                     }
-                    if (this.documentTrackingEpoch !== flushEpoch) {
+                    if (!isCurrentFlush()) {
                         return;
                     }
                     if (documents.length) {
@@ -1187,7 +1200,7 @@ export class FontCompilation {
         })();
         this.workerDocumentReplaceFlush = flush;
         void flush.catch((error) => {
-            if (this.documentTrackingEpoch === flushEpoch) {
+            if (isCurrentFlush()) {
                 // The worker kept its old documents: compiles stop on them
                 // (awaitWorkerDocumentReadyForCompile rethrows this failure, and
                 // readiness stays off). Nothing reseeds behind the failure.
@@ -1614,6 +1627,7 @@ export class FontCompilation {
     /** Clear JS-side tracking of worker documents and any queued shard replaces. */
     resetWorkerDocumentTracking(): void {
         this.documentTrackingEpoch += 1;
+        this.replaceFlushEpoch += 1;
         this.inFlightDocumentMutationCount = 0;
         this.workerCacheDocumentReady = false;
         this.workerDocumentsSeeded = false;
@@ -1787,10 +1801,17 @@ export class FontCompilation {
             this.workerCacheDocumentReady = false;
             if (messageType === 'seedYdoc') {
                 // A full seed replaces the worker's document set; discard any
-                // older queued shard replaces so they cannot flush on top of it.
+                // older queued shard replaces and fence any already-flushing
+                // pre-seed replace so it cannot poison readiness or add stale
+                // shard ids after this seed.
+                this.replaceFlushEpoch += 1;
                 this.pendingWorkerDocumentReplaces.clear();
                 this.pendingWorkerDocumentReaders.clear();
             }
+        } else if (messageType === 'clearCache') {
+            // Close the ready gate synchronously before posting so same-turn
+            // compiles wait for the cache wipe instead of racing ahead of it.
+            this.workerCacheDocumentReady = false;
         }
 
         const spanId = timelineSpanStart(
@@ -1800,6 +1821,7 @@ export class FontCompilation {
         );
 
         const mutationEpoch = this.documentTrackingEpoch;
+        const mutationReplaceEpoch = this.replaceFlushEpoch;
         let postMessageThrew = false;
         const requestPromise = new Promise((resolve, reject) => {
             const id = requestId;
@@ -1807,6 +1829,9 @@ export class FontCompilation {
             const wrappedResolve = (value: any) => {
                 const isCurrentEpoch =
                     mutationEpoch === this.documentTrackingEpoch;
+                const isSupersededReplace =
+                    messageType === 'replaceYdocDocuments' &&
+                    mutationReplaceEpoch !== this.replaceFlushEpoch;
                 if (isCurrentEpoch) {
                     if (messageType === 'storeFontJson') {
                         const payload =
@@ -1821,7 +1846,8 @@ export class FontCompilation {
                     }
                     if (
                         messageType === 'seedYdoc' ||
-                        messageType === 'replaceYdocDocuments'
+                        (messageType === 'replaceYdocDocuments' &&
+                            !isSupersededReplace)
                     ) {
                         this.noteWorkerDocumentsLoaded(messageType, data);
                         this.lastStoredFontJson = null;
@@ -1863,13 +1889,23 @@ export class FontCompilation {
             const wrappedReject = (reason?: any) => {
                 const isCurrentEpoch =
                     mutationEpoch === this.documentTrackingEpoch;
+                const isSupersededReplace =
+                    messageType === 'replaceYdocDocuments' &&
+                    mutationReplaceEpoch !== this.replaceFlushEpoch;
                 if (isDocumentMutation && isCurrentEpoch) {
                     this.inFlightDocumentMutationCount = Math.max(
                         0,
                         this.inFlightDocumentMutationCount - 1
                     );
-                    this.documentMutationPoisoned = true;
-                    this.workerCacheDocumentReady = false;
+                    if (!isSupersededReplace) {
+                        this.documentMutationPoisoned = true;
+                        this.workerCacheDocumentReady = false;
+                    } else if (
+                        this.inFlightDocumentMutationCount === 0 &&
+                        !this.documentMutationPoisoned
+                    ) {
+                        this.workerCacheDocumentReady = true;
+                    }
                 }
                 if (isCurrentEpoch && messageType === 'storeFontJson') {
                     this.pendingStoreFontJsonPromise = null;
@@ -1877,6 +1913,7 @@ export class FontCompilation {
                 }
                 if (
                     isCurrentEpoch &&
+                    !isSupersededReplace &&
                     (messageType === 'seedYdoc' ||
                         messageType === 'replaceYdocDocuments' ||
                         messageType === 'applyYjsUpdate')
@@ -1967,7 +2004,10 @@ export class FontCompilation {
             }
         });
 
-        if (isDocumentMutation && !options?.skipSyncTracking) {
+        if (
+            (isDocumentMutation || messageType === 'clearCache') &&
+            !options?.skipSyncTracking
+        ) {
             this.trackWorkerDocumentSync(requestPromise);
         }
 

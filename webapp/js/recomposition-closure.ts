@@ -244,6 +244,7 @@ export function deriveEditKindsFromOperations(
             path[0] === 'glyphs' &&
             path[2] === 'layers' &&
             (path[4] === 'shapes' ||
+                path[4] === 'geometryTopology' ||
                 path[4] === 'shapeDataById' ||
                 path[4] === 'shapeOrder')
         ) {

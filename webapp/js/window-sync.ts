@@ -6,6 +6,7 @@
  * the full Y.Doc state; existing windows respond.
  */
 
+import * as Y from 'yjs';
 import type { PatchSyncEngine } from './patch-sync-engine';
 import type { ChangeLogEntry } from './change-log';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
@@ -1939,6 +1940,10 @@ export class WindowSync {
         this._pendingResidency = null;
         this._pendingHistoryTakeBacks = [];
         this._heldUntilLoaded.clear();
+        this._refusedWhileReadOnly.clear();
+        this._stoppedDocuments.clear();
+        this._peers.clear();
+        this._mainWindowClosingListeners.clear();
         this._inboundFlushScheduled = false;
         if (
             this._fullStateBootstrapResolve ||
@@ -2493,41 +2498,60 @@ export class WindowSync {
         }
         let applied = 0;
         let skipped = 0;
-        while (kept.length) {
-            const packet = kept[0];
-            const update = toUint8Array(packet.update);
-            const doc = documentInstanceOf(this._bridge, documentId);
-            if (!doc) {
-                // Document was unloaded while read-only: move remaining kept
-                // packets to `_heldUntilLoaded` so they apply once hydrated
-                // instead of throwing DocumentStateNotLoadedError.
-                for (const remaining of kept) {
-                    this._heldUntilLoaded.hold(documentId, remaining);
+        let index = 0;
+        let cachedDoc: Y.Doc | null = null;
+        let cachedDocState: Map<number, number> | null = null;
+        try {
+            while (index < kept.length) {
+                const packet = kept[index];
+                const update = toUint8Array(packet.update);
+                const doc = documentInstanceOf(this._bridge, documentId);
+                if (!doc) {
+                    // Document was unloaded while read-only: move remaining kept
+                    // packets to `_heldUntilLoaded` so they apply once hydrated
+                    // instead of throwing DocumentStateNotLoadedError.
+                    for (let i = index; i < kept.length; i += 1) {
+                        this._heldUntilLoaded.hold(documentId, kept[i]);
+                    }
+                    kept.length = 0;
+                    index = 0;
+                    this._refusedWhileReadOnly.delete(documentId);
+                    if (documentId.startsWith('glyph:')) {
+                        queueMicrotask(() => {
+                            this._requestHydrationForHeldGlyph(documentId);
+                        });
+                    }
+                    return;
                 }
-                kept.length = 0;
-                this._refusedWhileReadOnly.delete(documentId);
-                if (documentId.startsWith('glyph:')) {
-                    queueMicrotask(() => {
-                        this._requestHydrationForHeldGlyph(documentId);
-                    });
+                if (doc !== cachedDoc || cachedDocState === null) {
+                    cachedDoc = doc;
+                    cachedDocState = Y.decodeStateVector(
+                        Y.encodeStateVector(doc)
+                    );
                 }
-                return;
+                if (unsentRowIsIntegrated(doc, update, cachedDocState)) {
+                    skipped += 1;
+                } else {
+                    this._bridge.applyRemoteUpdate(
+                        update,
+                        undefined,
+                        isCollaborationMessageEnvelope(
+                            packet.collaborationMessage
+                        )
+                            ? [packet.collaborationMessage]
+                            : undefined,
+                        packet.documentId,
+                        { fromLinkedWindow: true }
+                    );
+                    cachedDocState = null;
+                    applied += 1;
+                }
+                index += 1;
             }
-            if (unsentRowIsIntegrated(doc, update)) {
-                skipped += 1;
-            } else {
-                this._bridge.applyRemoteUpdate(
-                    update,
-                    undefined,
-                    isCollaborationMessageEnvelope(packet.collaborationMessage)
-                        ? [packet.collaborationMessage]
-                        : undefined,
-                    packet.documentId,
-                    { fromLinkedWindow: true }
-                );
-                applied += 1;
+        } finally {
+            if (index > 0 && kept.length) {
+                kept.splice(0, index);
             }
-            kept.shift();
         }
         this._refusedWhileReadOnly.delete(documentId);
         recordCollabTrace('linked-edit-kept-replayed', [], {
@@ -2547,19 +2571,26 @@ export class WindowSync {
         if (this._destroyed) {
             return;
         }
-        for (const documentId of [...this._refusedWhileReadOnly.keys()]) {
-            if (this._stoppedDocuments.has(documentId)) {
-                this._refusedWhileReadOnly.delete(documentId);
-                continue;
-            }
-            try {
-                this._replayRefusedLinkedPackets(documentId);
-            } catch (error) {
-                if (isReadOnlyFontError(error)) {
-                    return;
+        const replayAll = () => {
+            for (const documentId of [...this._refusedWhileReadOnly.keys()]) {
+                if (this._stoppedDocuments.has(documentId)) {
+                    this._refusedWhileReadOnly.delete(documentId);
+                    continue;
                 }
-                this._stopDocument(documentId, error);
+                try {
+                    this._replayRefusedLinkedPackets(documentId);
+                } catch (error) {
+                    if (isReadOnlyFontError(error)) {
+                        return;
+                    }
+                    this._stopDocument(documentId, error);
+                }
             }
+        };
+        if (typeof this._bridge.runWithBatchedRemoteAfterSync === 'function') {
+            this._bridge.runWithBatchedRemoteAfterSync(replayAll);
+        } else {
+            replayAll();
         }
         this._applyHistoryTakeBacks();
     }

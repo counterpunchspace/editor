@@ -2740,6 +2740,78 @@ function checkDrawingIdentityLeafWrite(
     return !isYMap(stored) && !isYArray(stored) && stored === value;
 }
 
+/**
+ * Shared fast path for non-topology shape metadata reads/writes/deletes
+ * (`shapes.<idx>.<field>...` where `<field>` is not `nodes`, `closed`, or
+ * `id`): updates only that shape's `shapeDataById` entry in place instead of
+ * reconstructing and rewriting every path and node in the drawing.
+ */
+function mutateNormalizedShapeData(
+    drawingMap: Y.Map<unknown>,
+    rest: (string | number)[],
+    mutate: (
+        nextData: Record<string, unknown>,
+        subPath: (string | number)[]
+    ) => boolean,
+    throwOnOutOfRange: boolean
+): boolean {
+    const topology = getDrawingTopology(drawingMap);
+    const shapeIndex = Number(rest[1]);
+    if (
+        !Number.isInteger(shapeIndex) ||
+        shapeIndex < 0 ||
+        shapeIndex >= topology.shapes.length
+    ) {
+        if (throwOnOutOfRange) {
+            throw new MissingDrawingError(
+                `Cannot write shapes.${rest.slice(1).join('.')}: the drawing has no shape ${String(rest[1])}.`
+            );
+        }
+        return false;
+    }
+    const topoShape = topology.shapes[shapeIndex];
+    const shapeDataMap = yMapGet(drawingMap, DRAWING_SHAPE_DATA_KEY);
+    if (!isYMap(shapeDataMap)) {
+        throw new DrawingGeometryIntegrityError(
+            shapeDataMap === undefined
+                ? `The drawing’s geometry has no ${DRAWING_SHAPE_DATA_KEY} map.`
+                : `The drawing’s ${DRAWING_SHAPE_DATA_KEY} is not a map.`
+        );
+    }
+    const currentEntry = yMapGet(shapeDataMap, topoShape.id);
+    const currentPlain =
+        currentEntry === undefined ? undefined : fromYType(currentEntry);
+    if (!isPlainObject(currentPlain)) {
+        throw new DrawingGeometryIntegrityError(
+            currentEntry === undefined
+                ? `Missing data for ${topoShape.k === 'P' ? 'path' : 'component'} ${topoShape.id}.`
+                : `The data of shape ${topoShape.id} is not a map.`
+        );
+    }
+    const nextData: Record<string, unknown> = { ...currentPlain };
+    if (mutate(nextData, rest.slice(2))) {
+        const normalized = normalizeValueForYDocWrite(nextData) as Record<
+            string,
+            unknown
+        >;
+        if (
+            topoShape.k === 'C' &&
+            (typeof normalized.reference !== 'string' || !normalized.reference)
+        ) {
+            throw new TypeError(
+                'Shape must be a path with nodes or a component with reference.'
+            );
+        }
+        delete normalized.id;
+        if (isYMap(currentEntry)) {
+            replaceYMapContents(currentEntry, normalized);
+        } else {
+            shapeDataMap.set(topoShape.id, toYType(normalized));
+        }
+    }
+    return true;
+}
+
 function deleteNormalizedShapePath(
     drawingMap: Y.Map<unknown>,
     rest: (string | number)[]
@@ -2755,66 +2827,18 @@ function deleteNormalizedShapePath(
         return true;
     }
 
-    // Fast path for non-topology shape metadata deletes (mirrors
-    // `writeNormalizedShapePath`): update only that shape's `shapeDataById`
-    // entry in place instead of reconstructing and rewriting every path and
-    // node in the drawing.
     if (
         rest.length >= 3 &&
         rest[2] !== 'nodes' &&
         rest[2] !== 'closed' &&
         rest[2] !== 'id'
     ) {
-        const topology = getDrawingTopology(drawingMap);
-        const shapeIndex = Number(rest[1]);
-        if (
-            !Number.isInteger(shapeIndex) ||
-            shapeIndex < 0 ||
-            shapeIndex >= topology.shapes.length
-        ) {
-            return false;
-        }
-        const topoShape = topology.shapes[shapeIndex];
-        const shapeDataMap = yMapGet(drawingMap, DRAWING_SHAPE_DATA_KEY);
-        if (!isYMap(shapeDataMap)) {
-            throw new DrawingGeometryIntegrityError(
-                shapeDataMap === undefined
-                    ? `The drawing’s geometry has no ${DRAWING_SHAPE_DATA_KEY} map.`
-                    : `The drawing’s ${DRAWING_SHAPE_DATA_KEY} is not a map.`
-            );
-        }
-        const currentEntry = yMapGet(shapeDataMap, topoShape.id);
-        const currentPlain =
-            currentEntry === undefined ? undefined : fromYType(currentEntry);
-        if (!isPlainObject(currentPlain)) {
-            throw new DrawingGeometryIntegrityError(
-                currentEntry === undefined
-                    ? `Missing data for ${topoShape.k === 'P' ? 'path' : 'component'} ${topoShape.id}.`
-                    : `The data of shape ${topoShape.id} is not a map.`
-            );
-        }
-        const nextData: Record<string, unknown> = { ...currentPlain };
-        if (deleteDeepValue(nextData, rest.slice(2))) {
-            const normalized = normalizeValueForYDocWrite(nextData) as Record<
-                string,
-                unknown
-            >;
-            if (
-                topoShape.k === 'C' &&
-                typeof normalized.reference !== 'string'
-            ) {
-                throw new TypeError(
-                    'Shape must be a path with nodes or a component with reference.'
-                );
-            }
-            delete normalized.id;
-            if (isYMap(currentEntry)) {
-                replaceYMapContents(currentEntry, normalized);
-            } else {
-                shapeDataMap.set(topoShape.id, toYType(normalized));
-            }
-        }
-        return true;
+        return mutateNormalizedShapeData(
+            drawingMap,
+            rest,
+            (nextData, subPath) => deleteDeepValue(nextData, subPath),
+            false
+        );
     }
 
     const shapes = readDrawingGeometry(drawingMap);
@@ -3030,64 +3054,21 @@ function writeNormalizedShapePath(
         return true;
     }
 
-    // Fast path for non-topology shape metadata writes (e.g. component
-    // transform, reference, or format_specific): update only that shape's
-    // `shapeDataById` entry in place instead of reconstructing and rewriting
-    // every path and node in the drawing.
     if (
         rest.length >= 3 &&
         rest[2] !== 'nodes' &&
         rest[2] !== 'closed' &&
         rest[2] !== 'id'
     ) {
-        const topology = getDrawingTopology(drawingMap);
-        const shapeIndex = Number(rest[1]);
-        if (
-            !Number.isInteger(shapeIndex) ||
-            shapeIndex < 0 ||
-            shapeIndex >= topology.shapes.length
-        ) {
-            throw new MissingDrawingError(
-                `Cannot write shapes.${rest.slice(1).join('.')}: the drawing has no shape ${String(rest[1])}.`
-            );
-        }
-        const topoShape = topology.shapes[shapeIndex];
-        const shapeDataMap = yMapGet(drawingMap, DRAWING_SHAPE_DATA_KEY);
-        if (!isYMap(shapeDataMap)) {
-            throw new DrawingGeometryIntegrityError(
-                shapeDataMap === undefined
-                    ? `The drawing’s geometry has no ${DRAWING_SHAPE_DATA_KEY} map.`
-                    : `The drawing’s ${DRAWING_SHAPE_DATA_KEY} is not a map.`
-            );
-        }
-        const currentEntry = yMapGet(shapeDataMap, topoShape.id);
-        const currentPlain =
-            currentEntry === undefined ? undefined : fromYType(currentEntry);
-        if (!isPlainObject(currentPlain)) {
-            throw new DrawingGeometryIntegrityError(
-                currentEntry === undefined
-                    ? `Missing data for ${topoShape.k === 'P' ? 'path' : 'component'} ${topoShape.id}.`
-                    : `The data of shape ${topoShape.id} is not a map.`
-            );
-        }
-        const nextData: Record<string, unknown> = { ...currentPlain };
-        setDeepValue(nextData, rest.slice(2), value);
-        const normalized = normalizeValueForYDocWrite(nextData) as Record<
-            string,
-            unknown
-        >;
-        if (topoShape.k === 'C' && typeof normalized.reference !== 'string') {
-            throw new TypeError(
-                'Shape must be a path with nodes or a component with reference.'
-            );
-        }
-        delete normalized.id;
-        if (isYMap(currentEntry)) {
-            replaceYMapContents(currentEntry, normalized);
-        } else {
-            shapeDataMap.set(topoShape.id, toYType(normalized));
-        }
-        return true;
+        return mutateNormalizedShapeData(
+            drawingMap,
+            rest,
+            (nextData, subPath) => {
+                setDeepValue(nextData, subPath, value);
+                return true;
+            },
+            true
+        );
     }
 
     const shapes = readDrawingGeometry(drawingMap);

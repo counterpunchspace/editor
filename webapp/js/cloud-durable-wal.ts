@@ -959,14 +959,14 @@ export class CloudDurableWal {
         const probe = persistableRecord({
             assetId: '__wal_probe__',
             documentId: 'wal-probe',
-            clientTransactionId: `probe:${Date.now()}`,
+            clientTransactionId: 'probe',
             updateBytes: new Uint8Array([1]),
             state: 'applied',
             createdAt: Date.now(),
             attempts: 0
         });
         await this._putRowsWithRetry([probe]);
-        await this._deleteKeys([probe.key]);
+        await this._deleteKeysWithRetry([probe.key]);
     }
 
     async verifyWritable(): Promise<void> {

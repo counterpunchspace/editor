@@ -164,10 +164,12 @@ export type SparseHydrationSession = {
 };
 
 export function sparseHydrationSessionFromDocumentSet(
-    documentSet: CloudDocumentSet
+    documentSet: CloudDocumentSet,
+    prebuiltCoreJson?: Record<string, unknown>
 ): SparseHydrationSession {
     return {
-        assembleFontJson: () => documentSet.assembleFontJson(),
+        assembleFontJson: () =>
+            prebuiltCoreJson ?? documentSet.assembleFontJson(),
         getGlyphRecord: (glyphId) => {
             const glyphDoc = documentSet.glyphDocs.get(glyphId);
             if (!glyphDoc) {
@@ -203,6 +205,7 @@ export function sparseHydrationSessionFromDocumentSet(
  */
 export async function hydrateSparseGlyphsToFixedPoint(options: {
     documentSet?: CloudDocumentSet;
+    coreJson?: Record<string, unknown>;
     session?: SparseHydrationSession;
     catalogIds: string[];
     seedIds: string[];
@@ -225,7 +228,10 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     const session =
         options.session ||
         (options.documentSet
-            ? sparseHydrationSessionFromDocumentSet(options.documentSet)
+            ? sparseHydrationSessionFromDocumentSet(
+                  options.documentSet,
+                  options.coreJson
+              )
             : null);
     if (!session) {
         throw new TypeError(

@@ -509,6 +509,7 @@ export const cloudPluginOpenMethods = {
                                 const hydrateResult =
                                     await hydrateSparseGlyphsToFixedPoint({
                                         documentSet,
+                                        coreJson,
                                         catalogIds,
                                         seedIds,
                                         layoutIds,

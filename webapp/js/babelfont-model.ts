@@ -14002,8 +14002,12 @@ function remapFlatKerningPairKeys(
     const next: Record<string, number> = {};
     for (const [pair, value] of Object.entries(kerning)) {
         const separator = pair.indexOf(':');
-        const left = separator < 0 ? pair : pair.slice(0, separator);
-        const right = separator < 0 ? '' : pair.slice(separator + 1);
+        if (separator < 0) {
+            next[replaceName(pair)] = value;
+            continue;
+        }
+        const left = pair.slice(0, separator);
+        const right = pair.slice(separator + 1);
         next[`${replaceName(left)}:${replaceName(right)}`] = value;
     }
     return next;
@@ -15716,24 +15720,21 @@ export class Font extends ModelBase {
             }
 
             for (const station of this.stations || []) {
-                station.kerning = remapFlatKerningPairKeys(
+                const nextKerning = remapFlatKerningPairKeys(
                     flattenKerningMap(station.kerning),
                     replaceName
                 );
-
-                const rtlKerning: Record<string, number> = {};
-                for (const [pair, value] of Object.entries(
-                    station.kerning_rtl || {}
-                )) {
-                    const separator = pair.indexOf(':');
-                    const left =
-                        separator < 0 ? pair : pair.slice(0, separator);
-                    const right =
-                        separator < 0 ? '' : pair.slice(separator + 1);
-                    rtlKerning[`${replaceName(left)}:${replaceName(right)}`] =
-                        value;
+                if (!isDeepEqual(station.kerning, nextKerning)) {
+                    station.kerning = nextKerning;
                 }
-                station.kerning_rtl = rtlKerning;
+
+                const nextRtlKerning = remapFlatKerningPairKeys(
+                    flattenKerningMap(station.kerning_rtl),
+                    replaceName
+                );
+                if (!isDeepEqual(station.kerning_rtl, nextRtlKerning)) {
+                    station.kerning_rtl = nextRtlKerning;
+                }
             }
 
             const renameGroups = (
@@ -15746,32 +15747,86 @@ export class Font extends ModelBase {
                         members.map(replaceName)
                     ])
                 );
-            this.first_kern_groups = renameGroups(this.first_kern_groups);
-            this.second_kern_groups = renameGroups(this.second_kern_groups);
+            const nextFirstGroups = renameGroups(this.first_kern_groups);
+            if (!kerningGroupsEqual(this.first_kern_groups, nextFirstGroups)) {
+                this.first_kern_groups = nextFirstGroups;
+            }
+            const nextSecondGroups = renameGroups(this.second_kern_groups);
+            if (
+                !kerningGroupsEqual(this.second_kern_groups, nextSecondGroups)
+            ) {
+                this.second_kern_groups = nextSecondGroups;
+            }
 
             if (this._data.features) {
-                const oldFeatures = cloneForHistory(this._data.features);
-                const features = cloneForHistory(this._data.features);
-                for (const classData of Object.values(features.classes || {})) {
-                    const codeData = classData as { code?: string };
-                    if (codeData.code) {
-                        codeData.code = replaceFeatureCode(codeData.code);
-                    }
-                }
-                for (const [, featureData] of features.features || []) {
-                    if (featureData?.code)
-                        featureData.code = replaceFeatureCode(featureData.code);
-                }
-                for (const prefixData of Object.values(
-                    features.prefixes || {}
+                const rawFeatures = this._data.features;
+                let featuresChanged = false;
+                for (const classData of Object.values(
+                    rawFeatures.classes || {}
                 )) {
-                    const codeData = prefixData as { code?: string };
-                    if (codeData.code) {
-                        codeData.code = replaceFeatureCode(codeData.code);
+                    const codeData = classData as { code?: string };
+                    if (
+                        codeData.code &&
+                        replaceFeatureCode(codeData.code) !== codeData.code
+                    ) {
+                        featuresChanged = true;
+                        break;
                     }
                 }
-                this._data.features = features;
-                recordAndMarkDirty(this, 'features', oldFeatures, features);
+                if (!featuresChanged) {
+                    for (const [, featureData] of rawFeatures.features || []) {
+                        if (
+                            featureData?.code &&
+                            replaceFeatureCode(featureData.code) !==
+                                featureData.code
+                        ) {
+                            featuresChanged = true;
+                            break;
+                        }
+                    }
+                }
+                if (!featuresChanged) {
+                    for (const prefixData of Object.values(
+                        rawFeatures.prefixes || {}
+                    )) {
+                        const codeData = prefixData as { code?: string };
+                        if (
+                            codeData.code &&
+                            replaceFeatureCode(codeData.code) !== codeData.code
+                        ) {
+                            featuresChanged = true;
+                            break;
+                        }
+                    }
+                }
+                if (featuresChanged) {
+                    const oldFeatures = cloneForHistory(rawFeatures);
+                    const features = cloneForHistory(rawFeatures);
+                    for (const classData of Object.values(
+                        features.classes || {}
+                    )) {
+                        const codeData = classData as { code?: string };
+                        if (codeData.code) {
+                            codeData.code = replaceFeatureCode(codeData.code);
+                        }
+                    }
+                    for (const [, featureData] of features.features || []) {
+                        if (featureData?.code)
+                            featureData.code = replaceFeatureCode(
+                                featureData.code
+                            );
+                    }
+                    for (const prefixData of Object.values(
+                        features.prefixes || {}
+                    )) {
+                        const codeData = prefixData as { code?: string };
+                        if (codeData.code) {
+                            codeData.code = replaceFeatureCode(codeData.code);
+                        }
+                    }
+                    this._data.features = features;
+                    recordAndMarkDirty(this, 'features', oldFeatures, features);
+                }
             }
 
             const glyphRenames = this._data.glyphs.flatMap(
@@ -17540,12 +17595,14 @@ export class Font extends ModelBase {
                 hit.values[stationIndex] = value;
             });
             forEachKerningPair(station.kerning_rtl, (left, right, value) => {
+                // RTL kerning pairs use second_kern_groups on the first side
+                // and first_kern_groups on the second side.
                 if (
                     !kerningPairIsAffected(
                         left,
                         right,
-                        relatedLeftKeys,
-                        relatedRightKeys
+                        relatedRightKeys,
+                        relatedLeftKeys
                     )
                 ) {
                     return;
@@ -17560,8 +17617,8 @@ export class Font extends ModelBase {
                         willRemove: kerningPairIsAffected(
                             left,
                             right,
-                            removedLeftKeys,
-                            removedRightKeys
+                            removedRightKeys,
+                            removedLeftKeys
                         )
                     };
                     rtlHits.set(key, hit);
@@ -17611,11 +17668,7 @@ export class Font extends ModelBase {
 
         const deletedNames = new Set<string>();
         for (const name of names) {
-            if (
-                typeof name === 'string' &&
-                name &&
-                this._data.glyphs.some((glyph: Unsafe) => glyph.name === name)
-            ) {
+            if (typeof name === 'string' && name && this.findGlyph(name)) {
                 deletedNames.add(name);
             }
         }
@@ -17679,16 +17732,24 @@ export class Font extends ModelBase {
                         this.second_kern_groups
                     );
                 for (const station of this.stations || []) {
-                    station.kerning = filterKerningMap(
+                    const nextKerning = filterKerningMap(
                         station.kerning,
                         removedLeftKeys,
                         removedRightKeys
                     );
-                    station.kerning_rtl = filterKerningMap(
+                    if (!isDeepEqual(station.kerning, nextKerning)) {
+                        station.kerning = nextKerning;
+                    }
+                    // RTL kerning pairs use second_kern_groups on the first
+                    // side and first_kern_groups on the second side.
+                    const nextRtlKerning = filterKerningMap(
                         station.kerning_rtl,
-                        removedLeftKeys,
-                        removedRightKeys
+                        removedRightKeys,
+                        removedLeftKeys
                     );
+                    if (!isDeepEqual(station.kerning_rtl, nextRtlKerning)) {
+                        station.kerning_rtl = nextRtlKerning;
+                    }
                 }
 
                 const filterKernGroups = (
@@ -17706,51 +17767,120 @@ export class Font extends ModelBase {
                     }
                     return next;
                 };
-                this.first_kern_groups = filterKernGroups(
+                const nextFirstGroups = filterKernGroups(
                     this.first_kern_groups
                 );
-                this.second_kern_groups = filterKernGroups(
+                if (
+                    !kerningGroupsEqual(this.first_kern_groups, nextFirstGroups)
+                ) {
+                    this.first_kern_groups = nextFirstGroups;
+                }
+                const nextSecondGroups = filterKernGroups(
                     this.second_kern_groups
                 );
+                if (
+                    !kerningGroupsEqual(
+                        this.second_kern_groups,
+                        nextSecondGroups
+                    )
+                ) {
+                    this.second_kern_groups = nextSecondGroups;
+                }
 
                 if (this._data.features) {
-                    const oldFeatures = cloneForHistory(this._data.features);
-                    const features = cloneForHistory(this._data.features);
+                    const rawFeatures = this._data.features;
+                    let featuresChanged = false;
                     for (const classData of Object.values(
-                        features.classes || {}
+                        rawFeatures.classes || {}
                     )) {
                         const codeData = classData as { code?: string };
-                        if (codeData.code) {
-                            codeData.code =
-                                stripDeletedGlyphTokensFromClassCode(
-                                    codeData.code,
-                                    deletedNames
-                                );
+                        if (
+                            codeData.code &&
+                            stripDeletedGlyphTokensFromClassCode(
+                                codeData.code,
+                                deletedNames
+                            ) !== codeData.code
+                        ) {
+                            featuresChanged = true;
+                            break;
                         }
                     }
-                    for (const [, featureData] of features.features || []) {
-                        if (featureData?.code) {
-                            featureData.code =
+                    if (!featuresChanged) {
+                        for (const [, featureData] of rawFeatures.features ||
+                            []) {
+                            if (
+                                featureData?.code &&
                                 commentOutFeatureLinesReferencingDeletedGlyphs(
                                     featureData.code,
                                     deletedNames
-                                );
+                                ) !== featureData.code
+                            ) {
+                                featuresChanged = true;
+                                break;
+                            }
                         }
                     }
-                    for (const prefixData of Object.values(
-                        features.prefixes || {}
-                    )) {
-                        const codeData = prefixData as { code?: string };
-                        if (codeData.code) {
-                            codeData.code =
+                    if (!featuresChanged) {
+                        for (const prefixData of Object.values(
+                            rawFeatures.prefixes || {}
+                        )) {
+                            const codeData = prefixData as { code?: string };
+                            if (
+                                codeData.code &&
                                 commentOutFeatureLinesReferencingDeletedGlyphs(
                                     codeData.code,
                                     deletedNames
-                                );
+                                ) !== codeData.code
+                            ) {
+                                featuresChanged = true;
+                                break;
+                            }
                         }
                     }
-                    this._data.features = features;
-                    recordAndMarkDirty(this, 'features', oldFeatures, features);
+                    if (featuresChanged) {
+                        const oldFeatures = cloneForHistory(rawFeatures);
+                        const features = cloneForHistory(rawFeatures);
+                        for (const classData of Object.values(
+                            features.classes || {}
+                        )) {
+                            const codeData = classData as { code?: string };
+                            if (codeData.code) {
+                                codeData.code =
+                                    stripDeletedGlyphTokensFromClassCode(
+                                        codeData.code,
+                                        deletedNames
+                                    );
+                            }
+                        }
+                        for (const [, featureData] of features.features || []) {
+                            if (featureData?.code) {
+                                featureData.code =
+                                    commentOutFeatureLinesReferencingDeletedGlyphs(
+                                        featureData.code,
+                                        deletedNames
+                                    );
+                            }
+                        }
+                        for (const prefixData of Object.values(
+                            features.prefixes || {}
+                        )) {
+                            const codeData = prefixData as { code?: string };
+                            if (codeData.code) {
+                                codeData.code =
+                                    commentOutFeatureLinesReferencingDeletedGlyphs(
+                                        codeData.code,
+                                        deletedNames
+                                    );
+                            }
+                        }
+                        this._data.features = features;
+                        recordAndMarkDirty(
+                            this,
+                            'features',
+                            oldFeatures,
+                            features
+                        );
+                    }
                 }
 
                 const deletedNameSet = new Set(deletedNames);

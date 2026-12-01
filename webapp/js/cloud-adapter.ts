@@ -437,6 +437,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _durableWaiters: Array<() => void> = [];
     private _walUnsubscribe: (() => void) | null = null;
     private _wal: CloudDurableWal;
+    private readonly _ownsWal: boolean;
     private _pendingInboundUpdates: CloudLiveUpdateMessage[] = [];
     private _inboundFlushScheduled = false;
     private _bootstrappedRoomState = false;
@@ -537,6 +538,7 @@ export class CloudAdapter implements FileSystemAdapter {
             options.onPendingSyncCountChange ?? null;
         this._onTransferActivityChange =
             options.onTransferActivityChange ?? null;
+        this._ownsWal = !options.wal;
         this._wal = options.wal ?? new CloudDurableWal();
         this._refreshCredentials = options.refreshCredentials ?? null;
         this._onWriteAccessLost = options.onWriteAccessLost ?? null;
@@ -1025,6 +1027,13 @@ export class CloudAdapter implements FileSystemAdapter {
         this._inFlightPackets = [];
         this._outboundFlushScheduled = false;
         this._outboundPendingTransactionIds.clear();
+        this._pendingDurabilityMessages = [];
+        this._partedOutboundProgress.clear();
+        this._hydratedLogIds.clear();
+        this._lastSyncCollaborationMessages = undefined;
+        this._lastAppliedServerUpdate = null;
+        this._glyphRevisionSnapshotPages = [];
+        this._seqByTransactionId.clear();
         // They stay in the write-ahead log for the next connect.
         this._unsentRowsAwaitingRoomState = [];
         this._pendingInboundUpdates = [];
@@ -1050,6 +1059,9 @@ export class CloudAdapter implements FileSystemAdapter {
         this._setStatus('disconnected');
         this._walUnsubscribe?.();
         this._walUnsubscribe = null;
+        if (this._ownsWal) {
+            this._wal.close?.();
+        }
         this._flushDurableWaiters();
     }
 
@@ -4690,7 +4702,8 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._documentId
             );
             const response = await fetch(statusUrl, {
-                headers: { Authorization: `Bearer ${connection.token}` }
+                headers: { Authorization: `Bearer ${connection.token}` },
+                signal: abortSignalWithTimeout(undefined, 15_000)
             });
             if (
                 this._destroyed ||

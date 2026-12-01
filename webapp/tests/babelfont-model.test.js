@@ -7508,7 +7508,7 @@ describe('Babelfont Object Model', () => {
                             '@A': { 'T': -80, '@T': -60 },
                             'B': { C: -5 }
                         },
-                        kerning_rtl: { '@A:T': -30 }
+                        kerning_rtl: { 'T:@A': -30 }
                     },
                     {
                         name: { dflt: 'Bold' },
@@ -7577,8 +7577,8 @@ describe('Babelfont Object Model', () => {
             ]);
             expect(preflight.kerningRtlHits).toEqual([
                 {
-                    left: '@A',
-                    right: 'T',
+                    left: 'T',
+                    right: '@A',
                     values: [-30, null],
                     willRemove: true
                 }

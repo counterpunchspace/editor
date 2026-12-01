@@ -11,6 +11,19 @@
  */
 import { recordCollabTrace } from '../../collab-trace';
 import { CloudWalPersistError } from '../../cloud-durable-wal';
+import {
+    CloudReadOnlyError,
+    MissingEnvelopeError
+} from '../../cloud-adapter-outbox';
+import { EnvelopeTooLargeError } from '../../cloud-envelope-budget';
+
+function isTerminalRowRefusal(error: unknown): boolean {
+    return (
+        error instanceof MissingEnvelopeError ||
+        error instanceof EnvelopeTooLargeError ||
+        error instanceof CloudReadOnlyError
+    );
+}
 
 type KeptRow<S> = {
     assetId: string | null;
@@ -142,6 +155,15 @@ export function writeKeptRowsIntoSession<S>(
                     written += 1;
                     row.settle({ value });
                 } catch (error) {
+                    if (!options.isCurrent() && !isTerminalRowRefusal(error)) {
+                        // Session closed/replaced while this write was in
+                        // flight: re-keep this row and everything behind it
+                        // for the next session instead of marking broken.
+                        state.rows = [...mine.slice(index), ...state.rows];
+                        state.writing = [];
+                        stopped = true;
+                        break;
+                    }
                     state.writing = state.writing.filter(
                         (held) => held !== row
                     );
