@@ -1,4 +1,5 @@
 const Y = require('yjs');
+const { Font } = require('../js/babelfont-model');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const {
     getYPath,
@@ -334,5 +335,64 @@ describe('Mega-Round 35 sync/bridge audit fixes', () => {
         // Mutated drawing evicted its cache key from the shared WeakMap
         expect(seenCaches[0].has(mutatedCacheKey)).toBe(false);
         expect(stale).toEqual([{ glyphName: 'adieresis', layerId: 'M1' }]);
+    });
+
+    test('Path._reverseDirection normalizes closed cubic contour node types (no Curve with 0 offcurves or Line after 2 offcurves)', () => {
+        const fontJson = makeFontJson();
+        fontJson.glyphs[0].layers[0].shapes = [
+            {
+                id: 'path-1',
+                closed: true,
+                nodes: [
+                    { id: 'n0', x: 0, y: 0, nodetype: 'Line', smooth: false },
+                    { id: 'n1', x: 0, y: 500, nodetype: 'Line', smooth: false },
+                    {
+                        id: 'c1',
+                        x: 150,
+                        y: 520,
+                        nodetype: 'OffCurve',
+                        smooth: false
+                    },
+                    {
+                        id: 'c2',
+                        x: 350,
+                        y: 520,
+                        nodetype: 'OffCurve',
+                        smooth: false
+                    },
+                    {
+                        id: 'n2',
+                        x: 500,
+                        y: 500,
+                        nodetype: 'Curve',
+                        smooth: false
+                    },
+                    { id: 'n3', x: 500, y: 0, nodetype: 'Line', smooth: false }
+                ]
+            }
+        ];
+        const font = new Font(fontJson);
+        const path = font.findGlyph('a').drawings[0].shapes[0].asPath();
+
+        expect(path._reverseDirection()).toBe(true);
+        expect(path.nodes.map((n) => [n.x, n.y, n.nodetype])).toEqual([
+            [0, 0, 'Line'],
+            [500, 0, 'Line'],
+            [500, 500, 'Line'],
+            [350, 520, 'OffCurve'],
+            [150, 520, 'OffCurve'],
+            [0, 500, 'Curve']
+        ]);
+
+        // Reversing a second time restores original direction and node types
+        expect(path._reverseDirection()).toBe(true);
+        expect(path.nodes.map((n) => [n.x, n.y, n.nodetype])).toEqual([
+            [0, 0, 'Line'],
+            [0, 500, 'Line'],
+            [150, 520, 'OffCurve'],
+            [350, 520, 'OffCurve'],
+            [500, 500, 'Curve'],
+            [500, 0, 'Line']
+        ]);
     });
 });

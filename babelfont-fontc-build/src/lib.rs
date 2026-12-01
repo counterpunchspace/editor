@@ -11910,11 +11910,21 @@ pub fn compile_cached_font_to_debug_hash(options: &JsValue) -> Result<String, Js
 /// * `Vec<u8>` - Compiled TTF font bytes
 #[wasm_bindgen]
 pub fn compile_cached_font(options: &JsValue) -> Result<Vec<u8>, JsValue> {
+    let apply_preview = get_option(options, "apply_preview_overlay", false);
+    let subset_glyphs = extract_subset_glyphs_option(options);
+    let compilation_options = parse_compilation_options(options);
+    compile_cached_font_inner(compilation_options, apply_preview, subset_glyphs)
+}
+
+fn compile_cached_font_inner(
+    compilation_options: CompilationOptions,
+    apply_preview: bool,
+    subset_glyphs: Option<Vec<String>>,
+) -> Result<Vec<u8>, JsValue> {
     let _compile_span = PerfSpan::start("compile_cached_font.total");
 
     let _cache_read_span = PerfSpan::start("compile_cached_font.cache_read");
     let mut font_clone = get_or_rebuild_font_cache_owned()?;
-    let apply_preview = get_option(options, "apply_preview_overlay", false);
     let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     let (overlay_layers, kerning_overlay_entries) = if apply_preview {
         (
@@ -11931,12 +11941,17 @@ pub fn compile_cached_font(options: &JsValue) -> Result<Vec<u8>, JsValue> {
     if !kerning_overlay_entries.is_empty() {
         apply_kerning_overlay_entries_to_font(&mut font_clone, &kerning_overlay_entries);
     }
+    // Required: `compile_cached_with_feature_debug_context` invokes
+    // `BabelfontIrSource::compile` directly (bypassing `apply_filter_pipeline_inner`),
+    // so background layers at a station location would otherwise fail fontir with
+    // `BadGlyph(DuplicateLocation)`.
+    remove_background_layers_for_generation(&mut font_clone);
     drop(_cache_read_span);
 
     // Handle subset_glyphs option if present
     let _subset_span = PerfSpan::start("compile_cached_font.extract_subset_options");
     let mut subset_applied = false;
-    if let Some(subset_glyphs) = extract_subset_glyphs_option(options) {
+    if let Some(subset_glyphs) = subset_glyphs {
         let _retain_span = PerfSpan::start("compile_cached_font.retain_glyphs");
         subset_font_using_cached_fea(&mut font_clone, &subset_glyphs)?;
         subset_applied = true;
@@ -11951,8 +11966,6 @@ pub fn compile_cached_font(options: &JsValue) -> Result<Vec<u8>, JsValue> {
         prepare_font_for_layout_subset_from_caches(&mut font_clone);
     }
     drop(_subset_span);
-
-    let compilation_options = parse_compilation_options(options);
 
     let _ir_compile_span = PerfSpan::start("compile_cached_font.ir_compile");
     let compiled_font = compile_cached_with_feature_debug_context(
@@ -25165,5 +25178,58 @@ mod tests {
             cache_memory::font_bytes(&font_with) > cache_memory::font_bytes(&font_without),
             "master_bytes must count master.kerning_rtl"
         );
+    }
+
+    #[test]
+    fn m35_compile_cached_font_strips_background_layers_at_same_station_location() {
+        reset_ydoc_set();
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01T00:00:00Z",
+            "names": { "family_name": { "dflt": "BgTest" } },
+            "features": { "classes": {}, "prefixes": {}, "features": [] },
+            "axes": [
+                {
+                    "tag": "wght",
+                    "name": { "dflt": "Weight" },
+                    "min": 400.0,
+                    "default": 400.0,
+                    "max": 700.0
+                }
+            ],
+            "masters": [
+                { "id": "m1", "name": { "dflt": "Regular" }, "location": { "wght": 400.0 }, "metrics": {}, "kerning": {} },
+                { "id": "m2", "name": { "dflt": "Bold" }, "location": { "wght": 700.0 }, "metrics": {}, "kerning": {} }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        { "id": "m1", "width": 500.0, "master": { "type": "DefaultForMaster", "master": "m1" }, "shapes": [] },
+                        { "id": "m2", "width": 500.0, "master": { "type": "DefaultForMaster", "master": "m2" }, "shapes": [] }
+                    ]
+                },
+                {
+                    "name": "p",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        { "id": "m1", "width": 600.0, "master": { "type": "DefaultForMaster", "master": "m1" }, "shapes": [] },
+                        { "id": "m2", "width": 650.0, "master": { "type": "DefaultForMaster", "master": "m2" }, "shapes": [], "background_layer_id": "m2-bg" },
+                        { "id": "m2-bg", "width": 650.0, "master": { "type": "AssociatedWithMaster", "master": "m2" }, "is_background": true, "location": { "wght": 700.0 }, "shapes": [] }
+                    ]
+                }
+            ]
+        });
+        let font: babelfont::Font = serde_json::from_value(font_json).expect("valid font");
+        install_native_font_cache(font);
+
+        let compiled = compile_cached_font_inner(CompilationOptions::default(), false, None)
+            .expect("compile_cached_font_inner must strip background layers before fontir");
+        assert!(!compiled.is_empty());
+        reset_ydoc_set();
     }
 }

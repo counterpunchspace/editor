@@ -2623,24 +2623,7 @@ async function applyExtendedFuzzEdit(
                 case 'contour-reverse':
                     outline('Reverse contour direction', () => {
                         for (const drawing of compatible()) {
-                            const path = pathAt(drawing, step.shape);
-                            const nodes = path.nodes.map((node: any) => [
-                                node.x,
-                                node.y,
-                                node.nodetype,
-                                node.smooth
-                            ]);
-                            while (path.nodes.length) {
-                                path.removeNode(0);
-                            }
-                            for (const [
-                                x,
-                                y,
-                                type,
-                                smooth
-                            ] of nodes.reverse()) {
-                                path.appendNode(x, y, type, smooth);
-                            }
+                            pathAt(drawing, step.shape)._reverseDirection();
                         }
                     });
                     break;

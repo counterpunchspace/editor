@@ -2590,14 +2590,12 @@ function normalizePathNodeArray<T extends Babelfont.Node>(
                     normalizedNodes.length;
             }
 
-            if (!offCurveCount) {
-                continue;
-            }
-
             const expectedNodeType =
-                offCurveCount === 2
-                    ? ('Curve' as Babelfont.NodeType)
-                    : ('QCurve' as Babelfont.NodeType);
+                offCurveCount === 0
+                    ? ('Line' as Babelfont.NodeType)
+                    : offCurveCount === 2
+                      ? ('Curve' as Babelfont.NodeType)
+                      : ('QCurve' as Babelfont.NodeType);
 
             if (node.nodetype !== expectedNodeType) {
                 normalizedNodes[index] = cloneNodeData(node, {
