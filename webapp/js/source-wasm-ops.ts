@@ -31,6 +31,7 @@ export async function callSourceWasmOp(
                   window as Window & {
                       fontCompilation?: {
                           worker?: unknown;
+                          initialize?: () => Promise<boolean>;
                           sendMessage?: (
                               message: Record<string, unknown>
                           ) => Promise<{ result?: string; error?: string }>;
@@ -38,6 +39,14 @@ export async function callSourceWasmOp(
                   }
               ).fontCompilation
             : undefined;
+
+    if (
+        workerBridge &&
+        !workerBridge.worker &&
+        typeof workerBridge.initialize === 'function'
+    ) {
+        await workerBridge.initialize();
+    }
 
     if (
         workerBridge?.worker &&

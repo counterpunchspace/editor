@@ -3191,7 +3191,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(assetId)}/limits`,
                 {
                     credentials: 'include',
-                    headers: getCloudRequestHeaders()
+                    headers: getCloudRequestHeaders(),
+                    signal: abortSignalWithTimeout(undefined, 15_000)
                 }
             );
             if (!resp.ok) {
@@ -3255,35 +3256,56 @@ export class CloudPlugin extends FilesystemPlugin {
         // brings it back: the catalog follows what the replay did, exactly
         // as it follows a delete or an add.
         const entries = committedEntries.map(committedEntryAsApplied);
+        const parsedPaths = entries.map(pathFromCommittedEntry);
         let catalogDirty = false;
         let catalogFullRebuild = false;
+        let hasGlyphRemove = false;
         const catalogGlyphSet = new Set<string>();
-        for (const entry of entries) {
-            const path = pathFromCommittedEntry(entry);
+        // Glyphs this commit added, by name: their catalog entry is keyed by
+        // the id the add gave them. Keep the added record as a fallback in case
+        // a racing catch-up for an older glyph with the same name clobbers the
+        // body before deferred catalog projection flushes.
+        const addedGlyphIds: Record<string, string> = {};
+        const addedGlyphRecords: Record<string, Record<string, unknown>> = {};
+        for (let index = 0; index < entries.length; index += 1) {
+            const entry = entries[index];
+            const path = parsedPaths[index];
+            if (
+                entry.op === 'remove' &&
+                path[0] === 'glyphs' &&
+                path.length === 2 &&
+                Boolean(path[1])
+            ) {
+                hasGlyphRemove = true;
+            } else if (
+                entry.op === 'add' &&
+                path[0] === 'glyphs' &&
+                path.length === 2
+            ) {
+                const value = entry.newValue as Record<string, unknown> | null;
+                const id = value?.id;
+                if (typeof id === 'string' && id) {
+                    addedGlyphIds[String(path[1])] = id;
+                    addedGlyphRecords[id] = value;
+                }
+            }
             if (!catalogNeedsUpdate(path)) {
                 continue;
             }
             catalogDirty = true;
-            const glyphName = catalogGlyphNameFromCommittedEntry(entry);
+            const glyphName = catalogGlyphNameFromCommittedEntry(entry, path);
             if (glyphName) {
                 catalogGlyphSet.add(glyphName);
             } else if (path[0] === 'glyphs') {
                 catalogFullRebuild = true;
             }
         }
-        const depsGlyphs = new Set(depsGlyphNamesFromCommittedEntries(entries));
+        const depsGlyphs = new Set(
+            depsGlyphNamesFromCommittedEntries(entries, parsedPaths)
+        );
         if (!catalogDirty && depsGlyphs.size === 0) {
             return;
         }
-        const hasGlyphRemove = entries.some((entry) => {
-            if (entry.op !== 'remove') {
-                return false;
-            }
-            const path = pathFromCommittedEntry(entry);
-            return (
-                path[0] === 'glyphs' && path.length === 2 && Boolean(path[1])
-            );
-        });
         let deletedGlyphIds: string[] = [];
         if (hasGlyphRemove) {
             const fontJson = this._currentFontJson();
@@ -3293,31 +3315,11 @@ export class CloudPlugin extends FilesystemPlugin {
             deletedGlyphIds = deletedGlyphIdsFromCommittedEntries(
                 entries,
                 fontJson,
-                context.documentId
+                context.documentId,
+                parsedPaths
             );
         }
         const catalogGlyphs = [...catalogGlyphSet];
-        // Glyphs this commit added, by name: their catalog entry is keyed by
-        // the id the add gave them. Keep the added record as a fallback in case
-        // a racing catch-up for an older glyph with the same name clobbers the
-        // body before deferred catalog projection flushes.
-        const addedGlyphIds: Record<string, string> = {};
-        const addedGlyphRecords: Record<string, Record<string, unknown>> = {};
-        for (const entry of entries) {
-            const path = pathFromCommittedEntry(entry);
-            const value = entry.newValue as Record<string, unknown> | null;
-            const id = value?.id;
-            if (
-                entry.op === 'add' &&
-                path[0] === 'glyphs' &&
-                path.length === 2 &&
-                typeof id === 'string' &&
-                id
-            ) {
-                addedGlyphIds[String(path[1])] = id;
-                addedGlyphRecords[id] = value;
-            }
-        }
         // Every packet of a multi-document commit carries the whole commit,
         // and rebuilding the projection reads the whole font. Queue until the
         // commit's last packet instead of rebuilding once per glyph shard.
@@ -4059,7 +4061,8 @@ export class CloudPlugin extends FilesystemPlugin {
                             headers: getCloudRequestHeaders({
                                 'Content-Type': 'application/json'
                             }),
-                            body: JSON.stringify({ glyphCount })
+                            body: JSON.stringify({ glyphCount }),
+                            signal: abortSignalWithTimeout(undefined, 15_000)
                         }
                     );
                     if (!resp.ok) {
@@ -4612,7 +4615,8 @@ export class CloudPlugin extends FilesystemPlugin {
                         headers: getCloudRequestHeaders({
                             'Content-Type': 'application/json'
                         }),
-                        body: JSON.stringify(body)
+                        body: JSON.stringify(body),
+                        signal: abortSignalWithTimeout(undefined, 15_000)
                     }
                 );
                 if (options.onResponse) {

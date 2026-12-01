@@ -1071,7 +1071,7 @@ test.describe('cloud collaboration fuzz', () => {
                             `${label}: windows did not converge\n${differences.join('\n')}\n${logs.join('\n')}`
                         );
                     }
-                    const pollDelay = [50, 100, 150, 250, 500][
+                    const pollDelay = [25, 50, 100, 200, 500][
                         Math.min(attempt, 4)
                     ];
                     attempt++;
@@ -1425,7 +1425,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         },
                                         {
                                             timeout: 60000,
-                                            intervals: [100, 200, 500, 1000],
+                                            intervals: [25, 50, 100, 250, 500],
                                             message: `${label}: compiled outlines in ${window.name} are stale`
                                         }
                                     )
@@ -1514,7 +1514,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         },
                                         {
                                             timeout: 30000,
-                                            intervals: [100, 200, 500, 1000],
+                                            intervals: [25, 50, 100, 250, 500],
                                             message: `${label}: stale overview tiles in ${window.name}`
                                         }
                                     )
@@ -1611,7 +1611,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 },
                                 {
                                     timeout: 60000,
-                                    intervals: [100, 200, 500, 1000],
+                                    intervals: [25, 50, 100, 250, 500],
                                     message: `${label}: compiled outlines in ${entry.window.name} are stale`
                                 }
                             )
@@ -2750,6 +2750,14 @@ test.describe('cloud collaboration fuzz', () => {
                 };
             }) => {
                 const tIdle = performance.now();
+                const baseline = settledTrafficBaseline;
+                settledTrafficBaseline = null;
+                const beforePrepSig = baseline
+                    ? roomTrafficQuietSignature(roomTraffic)
+                    : null;
+                const prepRequestCountBefore = roomTraffic.map(
+                    (traffic) => traffic.requests.length
+                );
                 const paintGlyphNames = options?.paintGlyphNames ?? null;
                 const openTarget = options?.openTarget ?? null;
                 const openTargetWght = openTarget
@@ -2950,23 +2958,77 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 // Reuse the settled room baseline from the end of the previous
                 // step whenever zero traffic moved and no collab work is
-                // pending; otherwise wait for a full quiet window.
+                // pending. If traffic was quiet before `runFuzzWindowPrep` and
+                // prep only performed read-only socket opens/syncs (no write
+                // HTTP requests), verify with a single bracketed room-counter
+                // read that zero `updatesApplied` landed instead of sleeping
+                // 500ms + reading twice; otherwise wait for a full quiet window.
                 const tSettle = performance.now();
-                const baseline = settledTrafficBaseline;
-                settledTrafficBaseline = null;
                 let rooms: Record<string, RoomCounters>;
                 let mark: number[][];
                 let baselineHit = false;
+                const allDocsInBaseline =
+                    !!baseline &&
+                    roomDocs.every((docId) => docId in baseline.rooms);
                 if (
                     baseline &&
                     !anyUnsettledWork &&
+                    allDocsInBaseline &&
                     roomTrafficQuietSignature(roomTraffic) ===
-                        baseline.signature &&
-                    roomDocs.every((docId) => docId in baseline.rooms)
+                        baseline.signature
                 ) {
                     rooms = baseline.rooms;
                     mark = baseline.mark;
                     baselineHit = true;
+                } else if (
+                    baseline &&
+                    !anyUnsettledWork &&
+                    allDocsInBaseline &&
+                    beforePrepSig === baseline.signature &&
+                    roomTraffic.every((traffic, idx) => {
+                        const start = prepRequestCountBefore[idx] ?? 0;
+                        for (
+                            let i = start;
+                            i < traffic.requests.length;
+                            i += 1
+                        ) {
+                            const method = traffic.requests[i]?.method;
+                            if (
+                                method &&
+                                method !== 'GET' &&
+                                method !== 'HEAD'
+                            ) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    })
+                ) {
+                    const beforeReadSig =
+                        roomTrafficQuietSignature(roomTraffic);
+                    const verifiedRooms = await readRoomCounters(
+                        mainPage,
+                        roomDocs,
+                        cachedMainRoomSession
+                    );
+                    const afterReadSig = roomTrafficQuietSignature(roomTraffic);
+                    const updatesUnchanged = roomDocs.every(
+                        (docId) =>
+                            verifiedRooms[docId]?.updatesApplied ===
+                            baseline.rooms[docId]?.updatesApplied
+                    );
+                    if (afterReadSig === beforeReadSig && updatesUnchanged) {
+                        rooms = verifiedRooms;
+                        mark = markCloudRoomTraffic(...roomTraffic);
+                        baselineHit = true;
+                    } else {
+                        ({ rooms, mark } = await settledRoomTrafficStart(
+                            mainPage,
+                            roomDocs,
+                            roomTraffic,
+                            { quietMs: 500, session: cachedMainRoomSession }
+                        ));
+                    }
                 } else {
                     ({ rooms, mark } = await settledRoomTrafficStart(
                         mainPage,

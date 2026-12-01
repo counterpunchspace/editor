@@ -1116,6 +1116,38 @@ export function fillGlyphYMap(
     }
 }
 
+function writeFontMapCommonEntry(
+    fontMap: Y.Map<unknown>,
+    key: string,
+    value: unknown
+): boolean {
+    if (key === 'masters' && Array.isArray(value)) {
+        fontMap.set(
+            key,
+            toYType(
+                value.map((station) => {
+                    if (!isPlainObject(station)) {
+                        return station;
+                    }
+                    return {
+                        ...station,
+                        kerning: flattenKerningMap(station.kerning),
+                        kerning_rtl: flattenKerningMap(station.kerning_rtl)
+                    };
+                })
+            )
+        );
+        return true;
+    }
+    if (MEMBERSHIP_DICT_KEYS.has(key) && isPlainObject(value)) {
+        const groups = new Y.Map<unknown>();
+        writeKernGroupsMap(groups, value as Record<string, unknown>);
+        fontMap.set(key, groups);
+        return true;
+    }
+    return false;
+}
+
 /**
  * Populate font-core: every non-glyph field, plus `glyphOrder`.
  * Outline bodies belong in per-glyph Y.Docs, not here.
@@ -1165,28 +1197,7 @@ export function jsonToCoreFontMap(
             }
             continue;
         }
-        if (key === 'masters' && Array.isArray(value)) {
-            fontMap.set(
-                key,
-                toYType(
-                    value.map((station) => {
-                        if (!isPlainObject(station)) {
-                            return station;
-                        }
-                        return {
-                            ...station,
-                            kerning: flattenKerningMap(station.kerning),
-                            kerning_rtl: flattenKerningMap(station.kerning_rtl)
-                        };
-                    })
-                )
-            );
-            continue;
-        }
-        if (MEMBERSHIP_DICT_KEYS.has(key) && isPlainObject(value)) {
-            const groups = new Y.Map<unknown>();
-            writeKernGroupsMap(groups, value as Record<string, unknown>);
-            fontMap.set(key, groups);
+        if (writeFontMapCommonEntry(fontMap, key, value)) {
             continue;
         }
         fontMap.set(key, toYType(value));
@@ -1221,27 +1232,7 @@ export function jsonToYDoc(
             }
             fontMap.set('glyphs', glyphsMap);
             fontMap.set('glyphOrder', glyphOrder);
-        } else if (key === 'masters' && Array.isArray(value)) {
-            fontMap.set(
-                key,
-                toYType(
-                    value.map((station) => {
-                        if (!isPlainObject(station)) {
-                            return station;
-                        }
-                        return {
-                            ...station,
-                            kerning: flattenKerningMap(station.kerning),
-                            kerning_rtl: flattenKerningMap(station.kerning_rtl)
-                        };
-                    })
-                )
-            );
-        } else if (MEMBERSHIP_DICT_KEYS.has(key) && isPlainObject(value)) {
-            const groups = new Y.Map<unknown>();
-            writeKernGroupsMap(groups, value as Record<string, unknown>);
-            fontMap.set(key, groups);
-        } else {
+        } else if (!writeFontMapCommonEntry(fontMap, key, value)) {
             fontMap.set(key, toYType(value));
         }
     }
@@ -1844,9 +1835,10 @@ export function ensureCoreUpdateHasGlyphsMap(update: Uint8Array): Uint8Array {
         Y.applyUpdate(doc, update);
         const font = doc.getMap('font');
         const glyphs = font.get('glyphs');
-        if (!(glyphs instanceof Y.Map)) {
-            font.set('glyphs', new Y.Map());
+        if (glyphs instanceof Y.Map) {
+            return update;
         }
+        font.set('glyphs', new Y.Map());
         return Y.encodeStateAsUpdate(doc);
     } finally {
         doc.destroy();
@@ -2868,6 +2860,7 @@ function writeNormalizedShapePath(
     if (rest[0] !== 'shapes') {
         if (rest[0] === DRAWING_NODE_POSITIONS_KEY && rest.length === 2) {
             const packed = typeof value === 'string' ? value : String(value);
+            decodePackedXY(packed);
             const positionMap = drawingMap.get(DRAWING_NODE_POSITIONS_KEY);
             if (!isYMap(positionMap)) {
                 // The positions map is created with the drawing's geometry.
@@ -2961,7 +2954,9 @@ function writeNormalizedShapePath(
         }
         const packed = yMapGet(positionMap, nodeId);
         if (packed === undefined) {
-            throw new TypeError(`Missing position for node ${nodeId}.`);
+            throw new DrawingGeometryIntegrityError(
+                `Missing position for node ${nodeId}.`
+            );
         }
         const { x, y } = decodePackedXY(packed);
         const property = String(rest[4]);
@@ -3215,7 +3210,11 @@ export function setYPath(
             throw new TypeError('Y.Doc path nodes must be arrays.');
         }
         // No placeholder nodes are invented to hold this write.
-        if (!Number.isInteger(nodeIndex) || nodeIndex >= nodes.length) {
+        if (
+            !Number.isInteger(nodeIndex) ||
+            nodeIndex < 0 ||
+            nodeIndex >= nodes.length
+        ) {
             throw new MissingDrawingError(
                 `Cannot write ${path.join('.')}: the path has no node ${nodeIndex}.`
             );

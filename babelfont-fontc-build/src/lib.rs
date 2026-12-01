@@ -780,13 +780,37 @@ fn patch_filtered_font_cache_for_visual_commit(
     changed_glyph_snapshots: &[(String, Option<serde_json::Value>)],
     layer_target_glyphs: &HashSet<String>,
 ) -> Result<bool, JsValue> {
-    // Whole-glyph updates can toggle `exported`, add/remove background layers,
-    // or alter glyph-level metadata that the filter pipeline (`RetainGlyphs`,
-    // `DropIncompatiblePaths`, `GlyphsData`, `GlyphsBracketLayers`) processes.
-    // Re-run filters rather than injecting raw unfiltered glyphs.
+    patch_filtered_font_cache_for_visual_commit_for_subset(
+        subset_key,
+        None,
+        changed_layer_snapshots,
+        changed_glyph_snapshots,
+        layer_target_glyphs,
+    )
+}
+
+fn patch_filtered_font_cache_for_visual_commit_for_subset(
+    subset_key: &str,
+    subset_glyphs: Option<&[String]>,
+    changed_layer_snapshots: &[(LayerTarget, Option<serde_json::Value>)],
+    changed_glyph_snapshots: &[(String, Option<serde_json::Value>)],
+    layer_target_glyphs: &HashSet<String>,
+) -> Result<bool, JsValue> {
+    let subset_glyph_set: Option<HashSet<&str>> =
+        subset_glyphs.map(|glyphs| glyphs.iter().map(String::as_str).collect());
+    let in_subset = |name: &str| {
+        subset_glyph_set
+            .as_ref()
+            .map_or(true, |set| set.contains(name))
+    };
+    // Whole-glyph updates for glyphs in the active subset can toggle `exported`,
+    // add/remove background layers, or alter glyph-level metadata that the
+    // filter pipeline (`RetainGlyphs`, `DropIncompatiblePaths`, `GlyphsData`,
+    // `GlyphsBracketLayers`) processes. Re-run filters rather than injecting
+    // raw unfiltered glyphs. Off-subset glyphs do not affect the filtered subset.
     if changed_glyph_snapshots
         .iter()
-        .any(|(name, _)| !layer_target_glyphs.contains(name))
+        .any(|(name, _)| in_subset(name.as_str()) && !layer_target_glyphs.contains(name))
     {
         return Ok(false);
     }
@@ -813,13 +837,24 @@ fn patch_filtered_font_cache_for_visual_commit(
         )
     };
 
+    // Only patch drawings belonging to glyphs in `SUBSET_FONT_CACHE`: off-subset
+    // cascading composites (e.g. `aacute`, `adieresis` during an `a` commit) are
+    // absent from the filtered subset and must not force a full filter rebuild.
+    // In-subset unexported/decomposed glyphs remain in `subset_glyph_set` and
+    // still bail cleanly via `base_arc.glyphs.get(...) == None`.
     let mut layer_updates: Vec<(&LayerTarget, &serde_json::Value)> =
         Vec::with_capacity(changed_layer_snapshots.len());
     for (target, layer_json) in changed_layer_snapshots {
+        if !in_subset(target.glyph_name.as_str()) {
+            continue;
+        }
         let Some(layer_json) = layer_json.as_ref() else {
             return Ok(false);
         };
         layer_updates.push((target, layer_json));
+    }
+    if layer_updates.is_empty() && subset_glyph_set.is_some() {
+        return Ok(false);
     }
 
     let Some(parsed_layers) =
@@ -2287,21 +2322,7 @@ fn get_or_rebuild_font_cache() -> Result<Arc<babelfont::Font>, JsValue> {
 
         match deserialize_json(json_value) {
             Ok(font) => font,
-            Err(error) => {
-                let path_diagnostic = serde_json::to_string(json_value)
-                    .ok()
-                    .and_then(|json_text| {
-                        let mut deserializer = serde_json::Deserializer::from_str(&json_text);
-                        serde_path_to_error::deserialize::<_, babelfont::Font>(&mut deserializer)
-                            .err()
-                            .map(|path_error| format!(" (path: {})", path_error.path()))
-                    })
-                    .unwrap_or_default();
-                return Err(JsValue::from_str(&format!(
-                    "Font deserialization error: {}{}",
-                    error, path_diagnostic
-                )));
-            }
+            Err(_) => deserialize_font_from_value(json_value)?,
         }
     } else if Y_DOC.lock().unwrap().is_some() {
         if LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) && FONT_CACHE.lock().unwrap().is_some()
@@ -6825,7 +6846,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     // `exported` toggles (which change `RetainGlyphs` feature pruning), or a
     // drawing at a station previously pruned from `subset_font.masters` all
     // require rebuilding the subset rather than patching in place.
-    {
+    let (subset_cleared, patched_subset) = {
         let mut subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
         let subset_lacks_patched_station =
             subset_guard.as_ref().is_some_and(|(_, _, subset_font)| {
@@ -6852,6 +6873,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         {
             *subset_guard = None;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+            (true, false)
         } else if let Some((_, ref mut cached_epoch, ref mut subset_font)) = *subset_guard {
             let mut patched_subset = false;
             for (_, maybe_glyph) in &decoded_shards {
@@ -6867,33 +6889,99 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                 *cached_epoch = next_subset_epoch;
                 SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_subset_epoch, Ordering::Relaxed);
             }
+            (false, patched_subset)
+        } else {
+            (false, false)
         }
-    }
+    };
 
     for name in &touched_names {
         glyph_outlines::clear_outline_cache_for_glyph(name);
     }
     *CANONICAL_JSON_CACHE.lock().unwrap() = None;
-    *FILTERED_FONT_CACHE.lock().unwrap() = None;
     clear_preview_overlay_internal();
-    if added_new_glyph || !names_to_remove.is_empty() {
-        invalidate_feature_and_closure_caches();
-    } else {
-        // Glyph name universe and features are unchanged: always drop the
-        // cached compiled TTF, retain GSUB_CLOSURE_GRAPH_CACHE, and only clear
-        // LAYOUT_CLOSURE_CACHE if a patched glyph's component references changed.
-        invalidate_last_compiled_ttf();
-        if components_changed {
-            LAYOUT_CLOSURE_CACHE.lock().unwrap().clear();
-            *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-            *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-            *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
-        }
-    }
+
+    // CW-05: check FILTERED_FONT_CACHE sequentially (after SUBSET_FONT_CACHE
+    // was dropped) so even when SUBSET_FONT_CACHE is None, any touched glyph
+    // present in FILTERED_FONT_CACHE still invalidates it.
+    let filtered_cache_touched = {
+        let guard = FILTERED_FONT_CACHE.lock().unwrap();
+        guard.as_ref().is_some_and(|entry| {
+            touched_names
+                .iter()
+                .any(|name| entry.font.glyphs.get(name.as_str()).is_some())
+        })
+    };
+    let subset_untouched = !subset_cleared
+        && !patched_subset
+        && !filtered_cache_touched
+        && names_to_remove.is_empty()
+        && !added_new_glyph
+        && !components_changed
+        && !exported_changed;
+
     reset_debug_font_caches_with_fingerprint(Some(next_canonical_fingerprint()));
-    let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    let prev_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    let next_epoch = prev_epoch + 1;
     FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
-    FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+
+    if subset_untouched {
+        // Off-subset shard update: keep FILTERED_FONT_CACHE warm when its epoch
+        // matches `prev_epoch`, and keep LAST_COMPILED_TTF_CACHE warm only when
+        // it matches the preserved FILTERED_FONT_CACHE subset key, `prev_epoch`,
+        // and does not contain any touched glyph (CW-05 sequential locks,
+        // CW-86/CW-89 exact epoch check).
+        let preserved_filtered_subset_key: Option<String> = {
+            let mut filtered_guard = FILTERED_FONT_CACHE.lock().unwrap();
+            if let Some(ref mut entry) = *filtered_guard {
+                if entry.cache_epoch == prev_epoch {
+                    entry.cache_epoch = next_epoch;
+                    Some(entry.subset_key.clone())
+                } else {
+                    *filtered_guard = None;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        {
+            let mut ttf_guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
+            if let Some(ref mut entry) = *ttf_guard {
+                let ttf_touched = touched_names.iter().any(|name| {
+                    entry
+                        .glyph_order
+                        .iter()
+                        .any(|glyph| glyph.as_str() == name.as_str())
+                });
+                if preserved_filtered_subset_key.as_deref() == Some(entry.subset_key.as_str())
+                    && entry.base_font_cache_epoch == prev_epoch
+                    && !ttf_touched
+                {
+                    entry.base_font_cache_epoch = next_epoch;
+                } else {
+                    *ttf_guard = None;
+                }
+            }
+        }
+    } else {
+        *FILTERED_FONT_CACHE.lock().unwrap() = None;
+        if added_new_glyph || !names_to_remove.is_empty() {
+            invalidate_feature_and_closure_caches();
+        } else {
+            // Glyph name universe and features are unchanged: always drop the
+            // cached compiled TTF, retain GSUB_CLOSURE_GRAPH_CACHE, and only clear
+            // LAYOUT_CLOSURE_CACHE if a patched glyph's component references changed.
+            invalidate_last_compiled_ttf();
+            if components_changed {
+                LAYOUT_CLOSURE_CACHE.lock().unwrap().clear();
+                *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+                *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+                *LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+            }
+        }
+        FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -7635,19 +7723,27 @@ fn native_features_from_json(features_json: &serde_json::Value) -> Option<babelf
 // ── store_font internal helpers ──────────────────────────────────────────────
 
 /// Deserialize a babelfont JSON value into `babelfont::Font`, reporting the
-/// failing path.
-fn deserialize_font_from_value(json_value: &serde_json::Value) -> Result<babelfont::Font, JsValue> {
+/// failing path and glyph name as a `String` (callable on both wasm and native).
+fn deserialize_font_from_value_str(
+    json_value: &serde_json::Value,
+) -> Result<babelfont::Font, String> {
     serde_path_to_error::deserialize(json_value).map_err(|e| {
         let path = e.path().to_string();
-        JsValue::from_str(&format!(
+        format!(
             "Font deserialization error: {} (path: {}{})",
             e.inner(),
             path,
             glyph_name_for_error_path(json_value, &path)
                 .map(|name| format!(", glyph {}", name))
                 .unwrap_or_default()
-        ))
+        )
     })
+}
+
+/// Deserialize a babelfont JSON value into `babelfont::Font`, reporting the
+/// failing path.
+fn deserialize_font_from_value(json_value: &serde_json::Value) -> Result<babelfont::Font, JsValue> {
+    deserialize_font_from_value_str(json_value).map_err(|msg| JsValue::from_str(&msg))
 }
 
 /// The glyph a `glyphs[N]…` error path points into, so the error names it.
@@ -8563,10 +8659,12 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         if filtered_cache_source_changed && !invalidate_layout_closure {
                             let patched =
                                 if !refresh_feature_caches && !refresh_masters && !refresh_axes {
-                                    if let Some((subset_key, _, _)) = subset_cache_refresh.as_ref()
+                                    if let Some((subset_key, _, subset_glyphs)) =
+                                        subset_cache_refresh.as_ref()
                                     {
-                                        patch_filtered_font_cache_for_visual_commit(
+                                        patch_filtered_font_cache_for_visual_commit_for_subset(
                                             subset_key,
+                                            Some(subset_glyphs),
                                             &changed_layer_snapshots,
                                             &changed_glyph_snapshots,
                                             &layer_target_glyphs,
@@ -23041,6 +23139,235 @@ mod tests {
         Fip001Boolean.apply(&mut scoped).expect("scoped boolean");
         let scoped_fp = layer_outline_fingerprint(&scoped.glyphs.get("cut").unwrap().layers[0]);
         assert_eq!(scoped_fp, expected_fp);
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m26_visual_commit_with_off_subset_composite_preserves_filtered_cache() {
+        reset_ydoc_set();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.masters
+            .push(babelfont::Master::new("Regular", "m1", Default::default()));
+        for name in [".notdef", "a", "adieresis"] {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = true;
+            let mut layer = babelfont::Layer::new(500.0);
+            layer.id = Some("m1".to_string());
+            layer.master = LayerType::DefaultForMaster("m1".to_string());
+            g.layers.push(layer);
+            font.glyphs.push(g);
+        }
+
+        install_native_font_cache(font.clone());
+        let subset_key = "m26-sub";
+        let mut subset_font = font.clone();
+        subset_font.glyphs.0.retain(|g| g.name != "adieresis");
+        store_subset_font_cache(subset_key, &subset_font).expect("store subset");
+
+        let opts = CompilationOptions {
+            skip_kerning: false,
+            skip_features: false,
+            skip_metrics: false,
+            skip_outlines: false,
+            dont_use_production_names: true,
+            drop_incompatible_paths: true,
+            produce_varc_table: false,
+            debug_feature_file: None,
+        };
+        let filtered =
+            apply_filter_pipeline_owned(subset_font.clone(), &opts, false).expect("filter subset");
+        let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        let cache_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
+            subset_key: subset_key.to_string(),
+            filter_epoch,
+            cache_epoch,
+            options_fingerprint: options_filter_fingerprint(&opts),
+            skip_features: opts.skip_features,
+            produce_varc_table: opts.produce_varc_table,
+            font: Arc::new(filtered),
+        });
+
+        let mut updated_a_layer = babelfont::Layer::new(540.0);
+        updated_a_layer.id = Some("m1".to_string());
+        updated_a_layer.master = LayerType::DefaultForMaster("m1".to_string());
+        let mut updated_ad_layer = babelfont::Layer::new(540.0);
+        updated_ad_layer.id = Some("m1".to_string());
+        updated_ad_layer.master = LayerType::DefaultForMaster("m1".to_string());
+
+        let changed_layers = vec![
+            (
+                LayerTarget {
+                    glyph_name: "a".to_string(),
+                    layer_id: "m1".to_string(),
+                },
+                Some(serde_json::to_value(&updated_a_layer).unwrap()),
+            ),
+            (
+                LayerTarget {
+                    glyph_name: "adieresis".to_string(),
+                    layer_id: "m1".to_string(),
+                },
+                Some(serde_json::to_value(&updated_ad_layer).unwrap()),
+            ),
+        ];
+        let subset_glyphs = vec!["a".to_string()];
+        let layer_target_glyphs: HashSet<String> = ["a".to_string(), "adieresis".to_string()]
+            .into_iter()
+            .collect();
+
+        let patched = patch_filtered_font_cache_for_visual_commit_for_subset(
+            subset_key,
+            Some(&subset_glyphs),
+            &changed_layers,
+            &[],
+            &layer_target_glyphs,
+        )
+        .expect("patch should not error");
+        assert!(
+            patched,
+            "off-subset composite in changed_layers must not force FILTERED_FONT_CACHE drop"
+        );
+        assert_eq!(FILTER_EPOCH.load(Ordering::Relaxed), filter_epoch);
+        let guard = FILTERED_FONT_CACHE.lock().unwrap();
+        let entry = guard.as_ref().expect("FILTERED_FONT_CACHE must stay warm");
+        assert_eq!(entry.font.glyphs.get("a").unwrap().layers[0].width, 540.0);
+        assert!(entry.font.glyphs.get("adieresis").is_none());
+        drop(guard);
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m26_deserialize_font_from_value_reports_path_and_glyph_name() {
+        let malformed = serde_json::json!({
+            "upm": 1000,
+            "glyphs": [
+                {
+                    "name": "badglyph",
+                    "layers": [
+                        { "width": "not-a-number" }
+                    ]
+                }
+            ]
+        });
+
+        let msg = deserialize_font_from_value_str(&malformed)
+            .expect_err("malformed glyph must fail deserialization");
+        assert!(
+            msg.contains("glyph badglyph") && msg.contains("glyphs[0]"),
+            "error should report path and glyph name without string round-trip, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn m26_off_subset_shard_replace_keeps_filtered_and_ttf_caches_warm() {
+        reset_ydoc_set();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.masters
+            .push(babelfont::Master::new("Regular", "m1", Default::default()));
+        for name in [".notdef", "a", "z"] {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = true;
+            let mut layer = babelfont::Layer::new(500.0);
+            layer.id = Some("m1".to_string());
+            layer.master = LayerType::DefaultForMaster("m1".to_string());
+            g.layers.push(layer);
+            font.glyphs.push(g);
+        }
+
+        install_native_font_cache(font.clone());
+        let subset_key = "m26-shard-sub";
+        let mut subset_font = font.clone();
+        subset_font.glyphs.0.retain(|g| g.name != "z");
+        store_subset_font_cache(subset_key, &subset_font).expect("store subset");
+
+        let opts = CompilationOptions {
+            skip_kerning: false,
+            skip_features: false,
+            skip_metrics: false,
+            skip_outlines: false,
+            dont_use_production_names: true,
+            drop_incompatible_paths: true,
+            produce_varc_table: false,
+            debug_feature_file: None,
+        };
+        let filtered =
+            apply_filter_pipeline_owned(subset_font.clone(), &opts, false).expect("filter subset");
+        let prev_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let prev_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
+            subset_key: subset_key.to_string(),
+            filter_epoch: prev_filter_epoch,
+            cache_epoch: prev_epoch,
+            options_fingerprint: options_filter_fingerprint(&opts),
+            skip_features: opts.skip_features,
+            produce_varc_table: opts.produce_varc_table,
+            font: Arc::new(filtered),
+        });
+        let base_ttf =
+            BabelfontIrSource::compile(subset_font.clone(), opts.clone()).expect("compile subset");
+        store_last_compiled_ttf(subset_key, prev_epoch, &opts, &base_ttf);
+
+        // Seed a glyph shard for off-subset glyph `z` with updated width.
+        let z_doc = yrs::Doc::new();
+        {
+            let mut txn = z_doc.transact_mut();
+            let glyph_map = txn.get_or_insert_map("glyph");
+            glyph_map.insert(&mut txn, "name", "z");
+            glyph_map.insert(&mut txn, "category", "Base");
+            glyph_map.insert(&mut txn, "exported", true);
+            let layers = glyph_map.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let l_map = layers.insert(&mut txn, "m1", yrs::MapPrelim::<yrs::Any>::new());
+            l_map.insert(&mut txn, "id", "m1");
+            l_map.insert(&mut txn, "width", 620.0_f64);
+            let master_map = l_map.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            master_map.insert(&mut txn, "type", "DefaultForMaster");
+            master_map.insert(&mut txn, "master", "m1");
+            let _ = l_map.insert(&mut txn, "shapes", yrs::ArrayPrelim::default());
+        }
+        let z_bytes = z_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:z-id", &z_bytes).expect("seed z shard");
+
+        patch_seeded_glyph_shards_into_font_cache(r#"["z-id"]"#).expect("patch off-subset shard");
+
+        let next_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        assert_eq!(next_epoch, prev_epoch + 1);
+        assert_eq!(
+            FILTER_EPOCH.load(Ordering::Relaxed),
+            prev_filter_epoch,
+            "off-subset shard replace must not bump FILTER_EPOCH"
+        );
+        {
+            let filtered_guard = FILTERED_FONT_CACHE.lock().unwrap();
+            let entry = filtered_guard
+                .as_ref()
+                .expect("FILTERED_FONT_CACHE must stay warm");
+            assert_eq!(entry.cache_epoch, next_epoch);
+        }
+        {
+            let ttf_guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
+            let entry = ttf_guard
+                .as_ref()
+                .expect("LAST_COMPILED_TTF_CACHE must stay warm");
+            assert_eq!(entry.base_font_cache_epoch, next_epoch);
+        }
+        assert_eq!(
+            FONT_CACHE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .glyphs
+                .get("z")
+                .unwrap()
+                .layers[0]
+                .width,
+            620.0
+        );
         reset_ydoc_set();
     }
 }

@@ -59,6 +59,7 @@ import { Logger } from './logger';
 import { pushCollabIntegrityEvent } from './cloud-collab-integrity-debug';
 import { mapPool } from './filesystem-plugins/cloud-bounded-io';
 import {
+    abortSignalWithTimeout,
     CloudRefusalError,
     CloudRoomHttpError,
     createMicrotaskRevisionLookup,
@@ -401,6 +402,7 @@ export class CloudLiveSession {
     _glyphSocketDrainMs = OUTBOUND_ACK_TIMEOUT_MS;
     private _walLoad: Promise<void> | null = null;
     private _walLoadAttempts = 0;
+    private _walLoadRetryTimer: ReturnType<typeof setTimeout> | null = null;
     /**
      * Unsent HTTP rows per glyph that do not fit on what the glyph holds
      * yet (it is not loaded, or lacks the room's state the row builds on),
@@ -1219,6 +1221,7 @@ export class CloudLiveSession {
         this._readyOnce = false;
         this._degradedRetries = 0;
         this._degradedBarrierTimer = null;
+        this._walLoadRetryTimer = null;
         this._barrierPromise = null;
         this._httpReceivingCount = 0;
         // Their rows stay in the WAL and go out with the next session.
@@ -1877,12 +1880,21 @@ export class CloudLiveSession {
         return handedOver;
     }
 
+    private _clearWalLoadRetryTimer(): void {
+        if (this._walLoadRetryTimer !== null) {
+            clearTimeout(this._walLoadRetryTimer);
+            this._timers.delete(this._walLoadRetryTimer);
+            this._walLoadRetryTimer = null;
+        }
+    }
+
     private async _ensureWalLoaded(): Promise<void> {
         if (!this._walLoad) {
             this._walLoad = this._wal
                 .load(this._options.assetId)
                 .then(() => {
                     this._walLoadAttempts = 0;
+                    this._clearWalLoadRetryTimer();
                 })
                 .catch((error) => {
                     console.warn(
@@ -1891,15 +1903,33 @@ export class CloudLiveSession {
                     );
                     // A failed open must not lock editing for the session.
                     this._walLoad = null;
+                    if (
+                        this._disconnected ||
+                        this._walLoadRetryTimer !== null
+                    ) {
+                        return;
+                    }
                     const delay = Math.min(
                         60_000,
                         1_000 * 2 ** Math.min(this._walLoadAttempts, 6)
                     );
                     this._walLoadAttempts += 1;
-                    this._scheduleTimer(() => {
-                        void this._ensureWalLoaded().then(() =>
-                            this._emitPendingSyncCount()
-                        );
+                    this._walLoadRetryTimer = this._scheduleTimer(() => {
+                        this._walLoadRetryTimer = null;
+                        void this._ensureWalLoaded().then(() => {
+                            if (this._disconnected || !this._wal.isLoaded) {
+                                return;
+                            }
+                            this._emitPendingSyncCount();
+                            if (this._wal.pendingCount > 0) {
+                                for (const adapter of this._adapters.values()) {
+                                    adapter.noteOutboundWalReady?.();
+                                }
+                                void this._replayPendingHttpWal({
+                                    includeLiveAdapters: false
+                                }).catch(() => undefined);
+                            }
+                        });
                     }, delay);
                 });
         }
@@ -3548,7 +3578,13 @@ export class CloudLiveSession {
                     const response = await fetch(url, {
                         cache: 'no-store',
                         headers: { Authorization: `Bearer ${this._token}` },
-                        signal: this._abortSignal
+                        signal: abortSignalWithTimeout(
+                            this._abortSignal,
+                            Math.min(
+                                15_000,
+                                Math.max(1_000, deadline - Date.now())
+                            )
+                        )
                     }).catch(() => null);
                     if (response?.status === 401 || response?.status === 403) {
                         const refreshed = await this._refreshCredentialsOnce({

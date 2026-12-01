@@ -106,6 +106,29 @@ const CLIENT_PACK_CONCURRENCY = 6;
 const CLIENT_PACK_INFLIGHT_BYTES = 48 * 1024 * 1024;
 const SEED_PACK_FETCH_TIMEOUT_MS = HYDRATE_PACK_FETCH_TIMEOUT_MS;
 
+async function recordPackShardProgress(
+    shardId: string,
+    bytes: number,
+    countedShards: Set<string>,
+    cursor: CloudShardIoProgress,
+    options: CloudShardIoOptions | undefined
+): Promise<void> {
+    if (!countedShards.has(shardId)) {
+        countedShards.add(shardId);
+        cursor.completed += 1;
+        cursor.bytesCompleted += bytes;
+    }
+    throwIfAborted(options?.signal);
+    await options?.onProgress?.({
+        ...cursor,
+        shardId
+    });
+    if (cursor.completed % 64 === 0) {
+        await yieldToUi();
+    }
+    throwIfAborted(options?.signal);
+}
+
 type SeedRowResult = {
     coreCheckpointLogId: number | null;
     attestation: CloudSeededShardAttestation | null;
@@ -538,6 +561,9 @@ export const cloudAdapterShardIoMethods = {
             `seed-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         let idempotencyKey = makeIdempotencyKey();
         let idempotencyRemainingCount = state.remaining.length;
+        const saveGrantHeader = this._saveGrant
+            ? JSON.stringify(this._saveGrant)
+            : null;
         let lastError: unknown = null;
         const attempts = Math.max(1, maxAttempts);
         for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -599,11 +625,9 @@ export const cloudAdapterShardIoMethods = {
                             'Content-Type': 'application/octet-stream',
                             'X-Glyph-Count': String(glyphCount),
                             'X-Collab-Idempotency-Key': idempotencyKey,
-                            ...(this._saveGrant
+                            ...(saveGrantHeader
                                 ? {
-                                      'X-Collab-Save-Grant': JSON.stringify(
-                                          this._saveGrant
-                                      )
+                                      'X-Collab-Save-Grant': saveGrantHeader
                                   }
                                 : {})
                         },
@@ -695,30 +719,18 @@ export const cloudAdapterShardIoMethods = {
                                         await options?.onShardLanded?.(
                                             row.attestation
                                         );
-                                        if (
-                                            !countedShards.has(
+                                        await recordPackShardProgress(
+                                            row.attestation.shardId,
+                                            bytesById.get(
                                                 row.attestation.shardId
-                                            )
-                                        ) {
-                                            countedShards.add(
-                                                row.attestation.shardId
-                                            );
-                                            cursor.completed += 1;
-                                            cursor.bytesCompleted +=
-                                                bytesById.get(
-                                                    row.attestation.shardId
-                                                ) ||
+                                            ) ||
                                                 row.attestation
                                                     .checkpointByteLength ||
-                                                0;
-                                        }
-                                        await options?.onProgress?.({
-                                            ...cursor,
-                                            shardId: row.attestation.shardId
-                                        });
-                                        if (cursor.completed % 64 === 0) {
-                                            await yieldToUi();
-                                        }
+                                                0,
+                                            countedShards,
+                                            cursor,
+                                            options
+                                        );
                                     }
                                 }
                             }
@@ -1201,19 +1213,13 @@ export const cloudAdapterShardIoMethods = {
                             frame.missing
                         ) {
                             missingShards?.add(frame.shardId);
-                            if (!countedShards.has(frame.shardId)) {
-                                countedShards.add(frame.shardId);
-                                cursor.completed += 1;
-                            }
-                            throwIfAborted(options?.signal);
-                            await options?.onProgress?.({
-                                ...cursor,
-                                shardId: frame.shardId
-                            });
-                            if (cursor.completed % 64 === 0) {
-                                await yieldToUi();
-                            }
-                            throwIfAborted(options?.signal);
+                            await recordPackShardProgress(
+                                frame.shardId,
+                                0,
+                                countedShards,
+                                cursor,
+                                options
+                            );
                         } else if (
                             frame.type === PACK_FRAME_TYPE.SHARD &&
                             !frame.missing
@@ -1224,21 +1230,13 @@ export const cloudAdapterShardIoMethods = {
                                     frame.payload.slice()
                                 );
                             }
-                            if (!countedShards.has(frame.shardId)) {
-                                countedShards.add(frame.shardId);
-                                cursor.completed += 1;
-                                cursor.bytesCompleted +=
-                                    frame.payload.byteLength;
-                            }
-                            throwIfAborted(options?.signal);
-                            await options?.onProgress?.({
-                                ...cursor,
-                                shardId: frame.shardId
-                            });
-                            if (cursor.completed % 64 === 0) {
-                                await yieldToUi();
-                            }
-                            throwIfAborted(options?.signal);
+                            await recordPackShardProgress(
+                                frame.shardId,
+                                frame.payload.byteLength,
+                                countedShards,
+                                cursor,
+                                options
+                            );
                         }
                     }
                 }

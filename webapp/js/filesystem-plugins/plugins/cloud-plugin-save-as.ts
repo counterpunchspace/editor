@@ -3,7 +3,11 @@ import {
     CloudAdapter,
     type CloudSeededShardAttestation
 } from '../../cloud-adapter';
-import type { CloudAssetRole } from '../../cloud-adapter-support';
+import {
+    rememberLoadedDocumentLogCursors,
+    roomTokenExpiresAt,
+    type CloudAssetRole
+} from '../../cloud-adapter-support';
 import type { PatchSyncEngine } from '../../patch-sync-engine';
 import type { EncodedShard } from '../cloud-document-set';
 import { seedDocumentSetWithProgress } from '../cancellable-shard-transfer';
@@ -133,11 +137,26 @@ export const cloudPluginSaveAsMethods = {
         let attachMs = 0;
         let finalizeMs = 0;
         try {
+            if (seedReceipts.length) {
+                rememberLoadedDocumentLogCursors(
+                    seed.bridge,
+                    seedReceipts.map(
+                        (receipt) =>
+                            [receipt.shardId, receipt.checkpointLogId] as const
+                    ),
+                    'save-as-seed'
+                );
+            }
+            const tokenExp = roomTokenExpiresAt(token);
+            const attachCredentials =
+                tokenExp > 0 && tokenExp <= Date.now() + 120_000
+                    ? await host._fetchRoomToken(assetId)
+                    : { token, roomUrl };
             const attachStartedAt = performance.now();
             await host._attachLiveSession({
                 assetId,
-                token,
-                roomUrl,
+                token: attachCredentials.token,
+                roomUrl: attachCredentials.roomUrl,
                 bridge: seed.bridge,
                 bootstrapMode: 'skip',
                 ...(seededCheckpointLogId !== null

@@ -836,10 +836,10 @@ pub fn splice_gpos_into_ttf(
     let gpos_has_gdef = gpos_font.table_data(TAG_GDEF).is_some();
 
     if let Some(gpos_data) = gpos_font.table_data(TAG_GPOS) {
-        builder.add_raw(TAG_GPOS, gpos_data.as_bytes().to_vec());
+        builder.add_raw(TAG_GPOS, gpos_data.as_bytes());
     }
     if let Some(gdef_data) = gpos_font.table_data(TAG_GDEF) {
-        builder.add_raw(TAG_GDEF, gdef_data.as_bytes().to_vec());
+        builder.add_raw(TAG_GDEF, gdef_data.as_bytes());
     }
 
     for record in base_font.table_directory.table_records() {
@@ -857,7 +857,7 @@ pub fn splice_gpos_into_ttf(
             head[20..36].fill(0);
             builder.add_raw(TAG_HEAD, head);
         } else {
-            builder.add_raw(tag, raw.to_vec());
+            builder.add_raw(tag, raw);
         }
     }
 

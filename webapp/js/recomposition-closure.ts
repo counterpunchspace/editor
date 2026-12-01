@@ -386,12 +386,12 @@ export function shouldResettleDerivedDrawingsOnHistoryReplay(
  * otherwise resolve via designspace location matching from the source drawing.
  * Callers must not pass the source drawing UUID as if it were the dependent's id.
  */
-export function resolveDependentDrawingTarget(
+function resolveDependentDrawing(
     fontModel: FontModelLike,
     glyphName: string,
     activeDrawingId: string | null | undefined,
     sourceDrawing: DrawingLike | null
-): WorkerReplayTarget | null {
+): DrawingLike | null {
     const glyph = fontModel.findGlyph?.(glyphName);
     if (!glyph) {
         return null;
@@ -402,6 +402,21 @@ export function resolveDependentDrawingTarget(
         sourceDrawing?.getMatchingDrawingOnGlyph?.(glyphName) ??
         null;
 
+    return matchedDrawing?.id ? matchedDrawing : null;
+}
+
+export function resolveDependentDrawingTarget(
+    fontModel: FontModelLike,
+    glyphName: string,
+    activeDrawingId: string | null | undefined,
+    sourceDrawing: DrawingLike | null
+): WorkerReplayTarget | null {
+    const matchedDrawing = resolveDependentDrawing(
+        fontModel,
+        glyphName,
+        activeDrawingId,
+        sourceDrawing
+    );
     if (!matchedDrawing?.id) {
         return null;
     }
@@ -454,18 +469,12 @@ function collectAutomaticAlignedDependentGlyphNames(
     const automaticGlyphNames = new Set<string>();
     for (const glyphName of candidateGlyphNames) {
         for (const context of sourceContexts) {
-            const target = resolveDependentDrawingTarget(
+            const drawing = resolveDependentDrawing(
                 fontModel,
                 glyphName,
                 context.activeDrawingId,
                 context.sourceDrawing
             );
-            if (!target) {
-                continue;
-            }
-            const drawing = fontModel
-                .findGlyph?.(glyphName)
-                ?.findDrawingById?.(target.layerId);
             if (drawing?.isAutomaticAlignedDrawing?.()) {
                 automaticGlyphNames.add(glyphName);
                 break;

@@ -26,7 +26,6 @@ import {
     timelineSpanStart
 } from './perf-timeline';
 import * as Y from 'yjs';
-import { ensureCoreUpdateHasGlyphsMap } from './change-bridge-ydoc';
 import {
     adoptUniqueTransferableBytes,
     toTransferableArrayBuffer
@@ -905,9 +904,7 @@ export class FontCompilation {
 
         const seedResult = await this.sendMessage({
             type: 'seedYdoc',
-            state: ensureCoreUpdateHasGlyphsMap(
-                state instanceof Uint8Array ? state : new Uint8Array(state)
-            )
+            state: state instanceof Uint8Array ? state : new Uint8Array(state)
         });
 
         if (seedResult?.error) {
@@ -932,15 +929,6 @@ export class FontCompilation {
         this.workerCacheDocumentReady = false;
 
         const seedWork = (async () => {
-            const seededDocuments = documents.map((document) => {
-                if (document.documentId !== 'font-core') {
-                    return document;
-                }
-                return {
-                    ...document,
-                    bytes: ensureCoreUpdateHasGlyphsMap(document.bytes)
-                };
-            });
             // Updates the bridge sends from now on queue behind this seed.
             this.workerDocumentsSeeded = true;
             const preserveLocalFont =
@@ -952,7 +940,7 @@ export class FontCompilation {
                     ...(preserveLocalFont
                         ? { preserveLocalFont: true }
                         : undefined),
-                    documents: seededDocuments.map((document) => ({
+                    documents: documents.map((document) => ({
                         documentId: document.documentId,
                         state: document.bytes
                     }))
@@ -1629,6 +1617,7 @@ export class FontCompilation {
         this.workerDocumentsSeeded = false;
         this.workerLoadedDocumentIds = new Set();
         this.lastStoredFontJson = null;
+        this.lastEditingSubsetKey = null;
         this.pendingStoreFontJsonPromise = null;
         this.pendingStoreFontJsonPayload = null;
         this.pendingWorkerDocumentReplaces.clear();
@@ -1644,10 +1633,7 @@ export class FontCompilation {
             `Font compilation worker error: ${e.message || 'unknown error'}`
         );
         this.resetWorkerDocumentTracking();
-        this.inFlightDocumentMutationCount = 0;
         this.documentMutationPoisoned = true;
-        this.pendingStoreFontJsonPromise = null;
-        this.pendingStoreFontJsonPayload = null;
         const pending = Array.from(this.pendingCompilations.values());
         this.pendingCompilations.clear();
         for (const entry of pending) {
@@ -1844,11 +1830,12 @@ export class FontCompilation {
                     ) {
                         this.documentMutationPoisoned = false;
                     }
-                    if (
-                        messageType === 'applyYjsUpdate' &&
-                        value?.skipped === 'ydoc_not_initialized'
-                    ) {
-                        this.documentMutationPoisoned = true;
+                    if (messageType === 'applyYjsUpdate') {
+                        if (value?.skipped === 'ydoc_not_initialized') {
+                            this.documentMutationPoisoned = true;
+                        } else if (!value?.skipped) {
+                            this.lastStoredFontJson = null;
+                        }
                     }
                 }
                 if (isDocumentMutation) {

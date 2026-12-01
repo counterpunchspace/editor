@@ -81,7 +81,8 @@ import {
     normalizeCloudShardLiveHttpUrl,
     normalizeCloudShardStatusHttpUrl,
     normalizeCloudShardWebSocketUrl,
-    checkpointLogIdFromHeaders
+    checkpointLogIdFromHeaders,
+    fetchCloudShardStateResponse
 } from './cloud-adapter-bootstrap';
 
 export {
@@ -1352,18 +1353,7 @@ export class CloudAdapter implements FileSystemAdapter {
         );
         this._requeueUnackedOutboxPackets();
 
-        const bridge = this._bridge as
-            | (PatchSyncEngine & {
-                  getCollaborationLog?: () => Array<{ id?: string }>;
-              })
-            | null;
-        const existingCollaborationIds = new Set(
-            bridge
-                ?.getCollaborationLog?.()
-                ?.map((item) => item.id)
-                .filter((item): item is string => typeof item === 'string') ??
-                []
-        );
+        const shownIds = this._shownCollaborationIds();
 
         // The document may not hold the room's state yet (it loads after
         // this): a row that builds on an acknowledged edit of this window
@@ -1379,20 +1369,7 @@ export class CloudAdapter implements FileSystemAdapter {
             {
                 final: false,
                 stage: 'restore',
-                apply: (row) => {
-                    const id = row.clientTransactionId ?? '';
-                    bridge?.applyRemoteUpdate(
-                        row.update,
-                        undefined,
-                        row.collaborationMessage &&
-                            !existingCollaborationIds.has(id)
-                            ? [row.collaborationMessage]
-                            : [],
-                        this._documentId,
-                        { captureInUndo: false }
-                    );
-                    existingCollaborationIds.add(id);
-                }
+                apply: (row) => this._applyUnsentRowToBridge(row, shownIds)
             }
         );
 
@@ -2136,13 +2113,12 @@ export class CloudAdapter implements FileSystemAdapter {
             this._destroyed || generation !== this._connectGeneration;
         const httpUrl = this._shardHttpUrl(roomUrl);
         this._noteTransferActivity('receiving');
-        const response = await fetch(httpUrl, {
-            cache: 'no-store',
-            headers: { Authorization: `Bearer ${token}` },
-            signal: abortSignalWithTimeout(
-                undefined,
-                HYDRATE_PACK_FETCH_TIMEOUT_MS
-            )
+        const response = await fetchCloudShardStateResponse({
+            url: httpUrl,
+            token,
+            documentId: this._documentId,
+            errorPrefix: 'R2 bootstrap failed',
+            cache: 'no-store'
         });
         if (isStale()) {
             return;
@@ -2152,11 +2128,9 @@ export class CloudAdapter implements FileSystemAdapter {
             throw new Error('no checkpoint available (room may be new)');
         }
 
-        if (!response.ok) {
-            throw new Error(`R2 bootstrap failed: ${response.status}`);
-        }
-
-        const checkpointLogId = response.headers.get('X-Checkpoint-Log-Id');
+        const parsedCheckpointLogId = checkpointLogIdFromHeaders(
+            response.headers
+        );
         const stateBytes = new Uint8Array(await response.arrayBuffer());
         if (isStale()) {
             return;
@@ -2203,12 +2177,9 @@ export class CloudAdapter implements FileSystemAdapter {
             }
         }
 
-        this._checkpointLogId =
-            checkpointLogId !== null
-                ? Number.parseInt(checkpointLogId, 10)
-                : null;
-        if (Number.isInteger(this._checkpointLogId)) {
-            this._appliedLogId = this._checkpointLogId;
+        this._checkpointLogId = parsedCheckpointLogId;
+        if (parsedCheckpointLogId !== null) {
+            this._appliedLogId = parsedCheckpointLogId;
         }
         if (this._bridge && stateApplied) {
             // The document holds the state through this log id; an HTTP
@@ -2217,7 +2188,7 @@ export class CloudAdapter implements FileSystemAdapter {
             rememberLoadedDocumentLogCursor(
                 this._bridge,
                 this._documentId,
-                checkpointLogIdFromHeaders(response.headers),
+                parsedCheckpointLogId,
                 'socket-state-bootstrap'
             );
         }

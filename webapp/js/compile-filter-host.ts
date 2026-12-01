@@ -40,9 +40,16 @@ interface DrawingJob {
     inherited?: Record<string, { x: number; y: number }>;
 }
 
+type CachedAnchorShift = {
+    glyph: string;
+    drawingId: string;
+    dx: number;
+};
+
 const discovered: CompileFilterInfo[] = [];
 let cachedFeatureKeyHash = '';
 let cachedFeatures = '';
+let cachedAnchorShifts: CachedAnchorShift[] | undefined = undefined;
 
 function hashString(input: string): string {
     // Dual 32-bit FNV-1a hash + length so we never retain a multi-MB font JSON string as a cache key.
@@ -379,6 +386,7 @@ export async function takedownCompileFilter(pluginId: string): Promise<void> {
 export function invalidateCompileFilterCache(): void {
     cachedFeatureKeyHash = '';
     cachedFeatures = '';
+    cachedAnchorShifts = undefined;
 }
 
 export async function onCompileFilterGuideChange(
@@ -1264,7 +1272,13 @@ export async function prepareCompileFilters(
     if (!needsDrawingData) {
         const featureKeyHash = hashString(JSON.stringify(fontJson));
         if (featureKeyHash === cachedFeatureKeyHash) {
-            return { drawingUpdates: [], features: cachedFeatures };
+            return {
+                drawingUpdates: anchorShiftDrawingUpdates(
+                    font,
+                    cachedAnchorShifts
+                ),
+                features: cachedFeatures
+            };
         }
         const raw = await runHostPythonAsync(
             `_cp_compile_filters_run(${pythonString(JSON.stringify(payload))})`
@@ -1272,19 +1286,13 @@ export async function prepareCompileFilters(
         const parsed = JSON.parse(String(raw)) as {
             drawings: Record<string, unknown>;
             features: string;
-            anchorShifts?: Array<{
-                glyph: string;
-                drawingId: string;
-                dx: number;
-            }>;
+            anchorShifts?: CachedAnchorShift[];
         };
         cachedFeatureKeyHash = featureKeyHash;
         cachedFeatures = parsed.features || '';
+        cachedAnchorShifts = parsed.anchorShifts;
         return {
-            drawingUpdates: anchorShiftDrawingUpdates(
-                font,
-                parsed.anchorShifts
-            ),
+            drawingUpdates: anchorShiftDrawingUpdates(font, cachedAnchorShifts),
             features: cachedFeatures
         };
     }

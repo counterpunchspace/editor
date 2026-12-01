@@ -207,14 +207,14 @@ export function assembleTailTransactionsFromFrames(
             };
             pending.set(key, state);
         }
-        if (!state.chunks[chunkIndex]) {
-            state.chunks[chunkIndex] = blob;
-            state.received++;
-        }
         if (state.total !== totalChunks) {
             throw new CollabFrameError(
                 `row ${frame.logId} says ${totalChunks} chunks, earlier chunks of its transaction said ${state.total}`
             );
+        }
+        if (!state.chunks[chunkIndex]) {
+            state.chunks[chunkIndex] = blob;
+            state.received++;
         }
         if (state.received === state.total) {
             const totalLen = state.chunks.reduce(

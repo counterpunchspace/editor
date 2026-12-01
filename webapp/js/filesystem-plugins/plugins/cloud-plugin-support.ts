@@ -90,14 +90,18 @@ export function committedEntryAsApplied<T extends ChangeLogEntry>(entry: T): T {
 export function deletedGlyphIdsFromCommittedEntries(
     entries: Array<{ op?: string; path?: string | Array<string | number> }>,
     fontJson: Record<string, unknown>,
-    documentId?: string
+    documentId?: string,
+    preParsedPaths?: ReadonlyArray<Array<string | number>>
 ): string[] {
     const removedNames: string[] = [];
-    for (const entry of entries) {
+    for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index];
         if (entry.op !== 'remove') {
             continue;
         }
-        const path = pathFromCommittedEntry(entry);
+        const path = preParsedPaths
+            ? preParsedPaths[index]
+            : pathFromCommittedEntry(entry);
         if (path[0] !== 'glyphs' || path.length !== 2 || !path[1]) {
             continue;
         }
@@ -146,11 +150,14 @@ export function deletedGlyphIdsFromCommittedEntries(
     return [...ids];
 }
 
-export function catalogGlyphNameFromCommittedEntry(entry: {
-    path?: string | Array<string | number>;
-    newValue?: unknown;
-}): string | null {
-    const path = pathFromCommittedEntry(entry);
+export function catalogGlyphNameFromCommittedEntry(
+    entry: {
+        path?: string | Array<string | number>;
+        newValue?: unknown;
+    },
+    preParsedPath?: Array<string | number>
+): string | null {
+    const path = preParsedPath ?? pathFromCommittedEntry(entry);
     if (
         !catalogNeedsUpdate(path) ||
         path[0] !== 'glyphs' ||
@@ -183,7 +190,8 @@ export function depsGlyphNamesFromCommittedEntries(
     entries: Array<{
         path?: string | Array<string | number>;
         glyphRenames?: Array<{ oldName?: string; newName?: string }>;
-    }>
+    }>,
+    preParsedPaths?: ReadonlyArray<Array<string | number>>
 ): string[] {
     const renamedTo = new Map<string, string>();
     for (const entry of entries) {
@@ -198,8 +206,10 @@ export function depsGlyphNamesFromCommittedEntries(
         }
     }
     const names = new Set<string>();
-    for (const entry of entries) {
-        const path = pathFromCommittedEntry(entry);
+    for (let index = 0; index < entries.length; index += 1) {
+        const path = preParsedPaths
+            ? preParsedPaths[index]
+            : pathFromCommittedEntry(entries[index]);
         if (depsNeedUpdate(path) && path[0] === 'glyphs' && path[1]) {
             const name = String(path[1]);
             names.add(renamedTo.get(name) || name);

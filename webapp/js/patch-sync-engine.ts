@@ -1184,14 +1184,18 @@ function historyEntryChangesInterpolationStructure(
     if (area === 'geometryTopology') {
         return true;
     }
-    if (area === 'anchors') {
+    if (area === 'anchors' || area === 'anchorsById') {
         if (rest.length === 0) {
+            const normalizeAnchorList = (value: unknown) =>
+                area === 'anchorsById' && isPlainRecord(value)
+                    ? Object.values(value)
+                    : value;
             return (
                 addsOrRemoves ||
                 structureSignaturesDiffer(
                     anchorsStructureSignature,
-                    oldValue,
-                    newValue
+                    normalizeAnchorList(oldValue),
+                    normalizeAnchorList(newValue)
                 )
             );
         }
@@ -1208,6 +1212,28 @@ function historyEntryChangesInterpolationStructure(
         return (
             rest.length === 2 &&
             rest[1] === 'name' &&
+            (addsOrRemoves || oldValue !== newValue)
+        );
+    }
+    if (area === 'shapeDataById') {
+        if (rest.length === 0) {
+            return true;
+        }
+        if (rest.length === 1) {
+            if (addsOrRemoves) {
+                return true;
+            }
+            const oldRef = isPlainRecord(oldValue)
+                ? oldValue.reference
+                : undefined;
+            const newRef = isPlainRecord(newValue)
+                ? newValue.reference
+                : undefined;
+            return oldRef !== newRef;
+        }
+        return (
+            rest.length === 2 &&
+            rest[1] === 'reference' &&
             (addsOrRemoves || oldValue !== newValue)
         );
     }
@@ -14660,7 +14686,8 @@ export class PatchSyncEngine {
                 operation.applyNewValue === undefined
                     ? operation.newValue
                     : operation.applyNewValue;
-            const size = byDocument.get(this.documentIdForPath(applyPath)) ?? {
+            const docId = this.documentIdForPath(applyPath);
+            const size = byDocument.get(docId) ?? {
                 total: 0,
                 leaf: 0,
                 replaced: 0
@@ -14672,7 +14699,7 @@ export class PatchSyncEngine {
                     ? operation.oldValue
                     : operation.applyOldValue
             );
-            byDocument.set(this.documentIdForPath(applyPath), size);
+            byDocument.set(docId, size);
         }
         return [...byDocument].map(([documentId, size]) => {
             const doc = this._docForId(documentId);
@@ -15099,17 +15126,53 @@ export class PatchSyncEngine {
                 token.revision
             ])
         );
+        const opsByDocumentId = new Map<
+            string,
+            TransactionBufferedOperation[]
+        >();
+        const entriesByDocumentId = new Map<string, ChangeLogEntry[]>();
+        for (let index = 0; index < routedOperations.length; index += 1) {
+            const operation = routedOperations[index];
+            const applyPath = this._toYDocPath(
+                operation.applyPath ?? operation.path
+            );
+            const primaryDocId = this.documentIdForPath(applyPath);
+            let docOps = opsByDocumentId.get(primaryDocId);
+            if (!docOps) {
+                docOps = [];
+                opsByDocumentId.set(primaryDocId, docOps);
+            }
+            docOps.push(operation);
+            const entry = changeLogEntries[index];
+            if (entry) {
+                let docEntries = entriesByDocumentId.get(primaryDocId);
+                if (!docEntries) {
+                    docEntries = [];
+                    entriesByDocumentId.set(primaryDocId, docEntries);
+                }
+                docEntries.push(entry);
+                for (const extraDocId of this._extraLayoutDocumentIds(
+                    applyPath
+                )) {
+                    if (extraDocId === primaryDocId) {
+                        continue;
+                    }
+                    let extraEntries = entriesByDocumentId.get(extraDocId);
+                    if (!extraEntries) {
+                        extraEntries = [];
+                        entriesByDocumentId.set(extraDocId, extraEntries);
+                    }
+                    extraEntries.push(entry);
+                }
+            }
+        }
+
         let renewedGlyphOrder = false;
         this._pushApplyKind(ApplyKind.ManualEmit);
         try {
             for (const documentId of [...docsTouched]) {
                 const doc = this._requireDocForId(documentId);
-                const opsForDoc = routedOperations.filter((operation) => {
-                    const applyPath = this._toYDocPath(
-                        operation.applyPath ?? operation.path
-                    );
-                    return this.documentIdForPath(applyPath) === documentId;
-                });
+                const opsForDoc = opsByDocumentId.get(documentId) ?? [];
                 const geometryOps = this._dropObsoletePositionWrites(opsForDoc);
                 const glyphIdForDoc = glyphIdFromDocumentId(documentId);
                 const stampRevision = glyphIdForDoc
@@ -15208,21 +15271,8 @@ export class PatchSyncEngine {
                                 measured.shardBytes
                             );
                         }
-                        const docEntries = changeLogEntries.filter(
-                            (_entry, index) => {
-                                const operation = routedOperations[index];
-                                const applyPath = this._toYDocPath(
-                                    operation.applyPath ?? operation.path
-                                );
-                                return (
-                                    this.documentIdForPath(applyPath) ===
-                                        documentId ||
-                                    this._extraLayoutDocumentIds(
-                                        applyPath
-                                    ).includes(documentId)
-                                );
-                            }
-                        );
+                        const docEntries =
+                            entriesByDocumentId.get(documentId) ?? [];
                         const fallbackEntries =
                             documentId === FONT_CORE_DOCUMENT_ID &&
                             renewedGlyphOrder

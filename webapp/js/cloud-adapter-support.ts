@@ -114,6 +114,12 @@ export function assertContiguousTailFrames(
             total: totalChunks,
             seen: new Set<number>()
         };
+        if (state.total !== totalChunks) {
+            throw new CloudProtocolError(
+                documentId,
+                `sync page row ${frame.logId} says ${totalChunks} chunks, earlier chunks of transaction ${key} said ${state.total}`
+            );
+        }
         state.seen.add(chunkIndex);
         chunked.set(key, state);
     }

@@ -1,4 +1,5 @@
 import * as Y from 'yjs';
+import { getPathSegments } from '../change-log';
 import { applyUpdateWithIntegrity } from '../yjs-update-integrity';
 import {
     applyCloudOwnedData,
@@ -115,7 +116,7 @@ function glyphIdsFromPathEntries(
         const segments = Array.isArray(raw)
             ? raw.map(String)
             : typeof raw === 'string'
-              ? raw.replace(/^\./, '').split('.')
+              ? getPathSegments(raw.replace(/^\./, ''))
               : [];
         if (segments[0] === rootKey && segments[1]) {
             ids.add(String(segments[1]));

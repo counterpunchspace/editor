@@ -2346,7 +2346,7 @@ export class WindowSync {
                                     { fromLinkedWindow: true }
                                   : undefined
                         );
-                        if (window.windowRole?.isMainWindow()) {
+                        if (fromLinkedWindow) {
                             this._relayLinkedPacketToCloud(packet, update);
                         }
                     }

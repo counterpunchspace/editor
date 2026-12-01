@@ -1725,11 +1725,56 @@ export async function collectBinaryFacts(
                         arabic: isArabic(glyph.codepoints[0])
                     }));
                 const kerning: Record<string, [number, number]> = {};
+                const canFastShapeKern =
+                    typeof sharedBuffer?.getGlyphInfos === 'function' &&
+                    typeof sharedBuffer?.getGlyphPositions === 'function';
                 for (const ctx of stationContexts) {
                     const { locKey, instance, outlineRow } = ctx;
                     for (const left of kernGlyphEntries) {
                         for (const right of kernGlyphEntries) {
                             if (left.arabic !== right.arabic) {
+                                continue;
+                            }
+                            if (canFastShapeKern) {
+                                const buffer = canReuseSharedBuffer
+                                    ? sharedBuffer
+                                    : hb.createBuffer();
+                                if (canReuseSharedBuffer) {
+                                    buffer.clearContents();
+                                }
+                                buffer.addText(left.char + right.char);
+                                buffer.guessSegmentProperties();
+                                hb.shape(instance, buffer);
+                                const infos = buffer.getGlyphInfos();
+                                if (infos.length === 2) {
+                                    const positions =
+                                        buffer.getGlyphPositions();
+                                    const gid0 = Number(infos[0].codepoint);
+                                    const gid1 = Number(infos[1].codepoint);
+                                    const firstGid =
+                                        Number(infos[0].cluster) === 0
+                                            ? gid0
+                                            : Number(infos[1].cluster) === 0
+                                              ? gid1
+                                              : -1;
+                                    const adv0 = outlineRow?.[gid0]
+                                        ? outlineRow[gid0][1]
+                                        : Number(instance.glyphHAdvance(gid0));
+                                    const adv1 = outlineRow?.[gid1]
+                                        ? outlineRow[gid1][1]
+                                        : Number(instance.glyphHAdvance(gid1));
+                                    const kern =
+                                        Number(positions[0]?.x_advance ?? 0) -
+                                        adv0 +
+                                        (Number(positions[1]?.x_advance ?? 0) -
+                                            adv1);
+                                    kerning[
+                                        `${left.name}:${right.name}@${locKey}`
+                                    ] = [firstGid, kern];
+                                }
+                                if (!canReuseSharedBuffer) {
+                                    buffer.destroy();
+                                }
                                 continue;
                             }
                             const shaped = shapeWithInstance(

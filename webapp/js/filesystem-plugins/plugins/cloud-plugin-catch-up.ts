@@ -5,7 +5,7 @@ import type {
     CommittedChangeListener,
     PatchSyncEngine
 } from '../../patch-sync-engine';
-import type { ChangeLogEntry } from '../../change-log';
+import { getPathSegments, type ChangeLogEntry } from '../../change-log';
 import type { CloudLiveSession } from '../../cloud-live-session';
 import type { CloudConnectionStatus } from '../../cloud-adapter-support';
 
@@ -40,7 +40,7 @@ function hasCoreGlyphTopologyEntry(entries: unknown): boolean {
         const head = Array.isArray(raw)
             ? String(raw[0] ?? '')
             : typeof raw === 'string'
-              ? raw.replace(/^\./, '').split('.')[0]
+              ? (getPathSegments(raw.replace(/^\./, ''))[0] ?? '')
               : '';
         if (
             head === 'glyphCatalog' ||

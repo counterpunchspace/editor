@@ -391,7 +391,9 @@ function reconstructShapesFromGeometryWithLookup(
             const nodes = entry.n.map((nodeId, index) => {
                 const packed = getPosition(nodeId);
                 if (packed === undefined) {
-                    throw new TypeError(`Missing position for node ${nodeId}.`);
+                    throw new DrawingGeometryIntegrityError(
+                        `Missing position for node ${nodeId}.`
+                    );
                 }
                 const { x, y } = decodePackedXY(packed);
                 return {
@@ -410,7 +412,7 @@ function reconstructShapesFromGeometryWithLookup(
             });
         } else {
             if (typeof data.reference !== 'string' || !data.reference) {
-                throw new TypeError(
+                throw new DrawingGeometryIntegrityError(
                     `Component ${entry.id} is missing a valid reference.`
                 );
             }
