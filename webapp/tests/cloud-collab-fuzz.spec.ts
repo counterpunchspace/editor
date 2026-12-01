@@ -5094,10 +5094,17 @@ test.describe('cloud collaboration fuzz', () => {
             await applyFuzzEdit(inviteeLinkedPage, afterReload);
             snapshot = await checkAll('edit after L2 reload');
 
-            // ── Phase 4a: main window I reloads while linked L2 stays open ─
-            record('I reload while L2 stays open');
+            // ── Phase 4a: main window I reloads (L2 auto-closes), then I reopens L2 ─
+            record('I reload while L2 is open');
             inviteeErrors.length = 0;
             await inviteePage.reload();
+            await expect
+                .poll(() => inviteeLinkedPage.isClosed(), {
+                    timeout: 15000,
+                    message:
+                        'L2 auto-closes cleanly when its main window I unloads'
+                })
+                .toBe(true);
             await waitForCanvasReady(inviteePage);
             await waitForFontLoaded(inviteePage);
             await waitForOpenSessionReady(inviteePage, assetId);
@@ -5113,32 +5120,33 @@ test.describe('cloud collaboration fuzz', () => {
             await waitForEditingCompile(inviteePage);
             await openEditor(inviteePage);
             await loadCatalogGlyphs(inviteePage);
-            await waitForWindowSyncPeers(inviteePage, inviteeLinkedPage);
+            record('I reopens fresh linked window L2 after reload');
+            const { linked: reopenedL2, errors: reopenedL2Errors } =
+                await openLinked(inviteePage);
+            windows[4].page = reopenedL2;
+            windows[4].errors = reopenedL2Errors;
+            trafficNames.set(reopenedL2, 'L2');
             await expect
                 .poll(
                     () =>
-                        inviteeLinkedPage.evaluate(() => ({
-                            canMutate:
+                        reopenedL2.evaluate(
+                            () =>
                                 (
                                     window as any
                                 ).cloudPlugin?.canMutateCurrentAsset?.() ===
-                                true,
-                            hasBanner: !!document.getElementById(
-                                'linked-make-main-banner'
-                            )
-                        })),
+                                true
+                        ),
                     {
                         timeout: 30000,
-                        message:
-                            'L2 clears main-missing banner and regains editability after I reloads'
+                        message: 'reopened L2 becomes editable after I reload'
                     }
                 )
-                .toEqual({ canMutate: true, hasBanner: false });
+                .toBe(true);
             const afterMainReload = outlineEdit('o');
             record(`after I reload: L2 ${describeFuzzEdit(afterMainReload)}`);
             await paintTiles();
-            await applyFuzzEdit(inviteeLinkedPage, afterMainReload);
-            snapshot = await checkAll('edit on L2 after I reload');
+            await applyFuzzEdit(reopenedL2, afterMainReload);
+            snapshot = await checkAll('edit on reopened L2 after I reload');
 
             // ── Phase 4b: an axis is added, edited, mapped and reordered ───
             // Font Info's Add axis without station copies: every station and
