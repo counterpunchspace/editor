@@ -2624,9 +2624,10 @@ test.describe('cloud collaboration fuzz', () => {
             const undoableFromGlyphs = (item: HistoryItem) =>
                 !item.historyGlyph?.startsWith('#');
             const reachableFrom = (item: HistoryItem, glyph: string) =>
-                item.historyGlyph === glyph ||
-                item.historyGlyph === null ||
-                item.fontWide === true;
+                undoableFromGlyphs(item) &&
+                (item.historyGlyph === glyph ||
+                    item.historyGlyph === null ||
+                    item.fontWide === true);
             // Undo in a glyph takes that glyph's latest edit, and an edit
             // that changed font-wide data only when the glyph has none.
             const undoTargetIn = (list: HistoryItem[], glyph: string) =>
@@ -2644,18 +2645,20 @@ test.describe('cloud collaboration fuzz', () => {
             // Matches `historyItemTouchesCanvasDrawing` in `change-log.ts`:
             // multi-drawing edits of the same glyph (e.g. anchor rename or
             // structural edits initiated on M1 that also write M2) belong to
-            // every drawing of that glyph they touched.
+            // every drawing of that glyph they touched. Dedicated `#...`
+            // surfaces (e.g. `#feature`) never match or clear canvas redo.
             const onSurface = (
                 item: HistoryItem,
                 glyph: string,
                 station: FuzzStationId
             ) =>
-                (item.historyGlyph === glyph &&
+                undoableFromGlyphs(item) &&
+                ((item.historyGlyph === glyph &&
                     (item.glyphWide === true ||
                         item.master === station ||
                         item.changed.includes(`${glyph}/${station}`))) ||
-                item.historyGlyph === null ||
-                item.fontWide === true;
+                    item.historyGlyph === null ||
+                    item.fontWide === true);
             const redoableFrom = (
                 group: HistoryGroup,
                 glyph: string,
@@ -3729,12 +3732,19 @@ test.describe('cloud collaboration fuzz', () => {
                     const historyGlyph = extended
                         ? historyMeta.historyGlyph
                         : staticHistoryGlyph;
+                    const isDedicatedSurface =
+                        historyGlyph !== null && historyGlyph.startsWith('#');
                     items.push({
                         group,
                         historyGlyph,
-                        fontWide: historyGlyph !== null && historyMeta.fontWide,
+                        fontWide:
+                            historyGlyph !== null &&
+                            !isDedicatedSurface &&
+                            historyMeta.fontWide,
                         glyphWide:
-                            historyGlyph !== null && historyMeta.glyphWide,
+                            historyGlyph !== null &&
+                            !isDedicatedSurface &&
+                            historyMeta.glyphWide,
                         master: edit.master,
                         description,
                         changed,
