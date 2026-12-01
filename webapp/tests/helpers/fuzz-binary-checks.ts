@@ -102,6 +102,7 @@ export type RawFacts = {
         fresh: Array<{ path: string; advance: number }> | null;
         freshHash?: string | null;
         seedHash?: string | null;
+        unchanged?: boolean;
         error?: string;
     };
     composites?: {
@@ -289,6 +290,14 @@ export type CollectBinaryFactsOptions = {
     skipFreshCompile?: boolean;
     /** Skip computing `seedHash` (used during editing-outline polling). */
     skipSeedHash?: boolean;
+    /**
+     * During editing-outline retry polls (`skipBinary: true`), short-circuit
+     * with `{ unchanged: true }` when `window.fontManager.editingFont` is
+     * still the exact same `Uint8Array` reference that was already shaped on
+     * the preceding full check, avoiding redundant HarfBuzz shaping and
+     * worker seed-set hashing until a new compile lands.
+     */
+    skipIfEditingFontUnchanged?: boolean;
     /** Only compute and return `seedHash`. */
     onlySeedHash?: boolean;
     /** Only compute and return `composites` + `compileReady`. */
@@ -336,6 +345,7 @@ export async function collectBinaryFacts(
             skipBinary,
             skipFreshCompile,
             skipSeedHash,
+            skipIfEditingFontUnchanged,
             onlySeedHash,
             onlyComposites,
             onlyTiles,
@@ -1067,6 +1077,7 @@ export async function collectBinaryFacts(
                 const editingBytes: Uint8Array | null =
                     w.fontManager?.editingFont ?? null;
                 if (!hb || !editingBytes || !readOutlines) {
+                    w.__fuzzLastShapedEditingFont = null;
                     const tiles = await tilesPromise;
                     return {
                         ...empty,
@@ -1082,12 +1093,31 @@ export async function collectBinaryFacts(
                         ...(tiles ? { tiles } : {})
                     };
                 }
+                if (
+                    skipIfEditingFontUnchanged &&
+                    w.__fuzzLastShapedEditingFont === editingBytes
+                ) {
+                    const tiles = await tilesPromise;
+                    return {
+                        ...empty,
+                        compiledOutlines: {
+                            editing: null,
+                            fresh: null,
+                            freshHash: null,
+                            seedHash: null,
+                            unchanged: true
+                        },
+                        ...(composites ? { composites } : {}),
+                        ...(tiles ? { tiles } : {})
+                    };
+                }
                 try {
                     if (skipFreshCompile && skipSeedHash) {
                         const editingOutlines = shapeBytes(
                             editingBytes,
                             readOutlines
                         );
+                        w.__fuzzLastShapedEditingFont = editingBytes;
                         const tiles = await tilesPromise;
                         return {
                             ...empty,
@@ -1109,6 +1139,7 @@ export async function collectBinaryFacts(
                             editingBytes,
                             readOutlines
                         );
+                        w.__fuzzLastShapedEditingFont = editingBytes;
                         const tiles = await tilesPromise;
                         return {
                             ...empty,
@@ -1147,6 +1178,7 @@ export async function collectBinaryFacts(
                         editingBytes,
                         readOutlines
                     );
+                    w.__fuzzLastShapedEditingFont = editingBytes;
                     const tiles = await tilesPromise;
                     return {
                         ...empty,
@@ -1539,6 +1571,7 @@ export async function collectBinaryFacts(
                     const editingBytes: Uint8Array | null =
                         w.fontManager?.editingFont ?? null;
                     if (!editingBytes) {
+                        w.__fuzzLastShapedEditingFont = null;
                         compiledOutlines = {
                             editing: null,
                             fresh: null,
@@ -1551,6 +1584,7 @@ export async function collectBinaryFacts(
                             editingBytes,
                             readOutlines
                         );
+                        w.__fuzzLastShapedEditingFont = editingBytes;
                         const freshOutlines =
                             reusedFreshOutlines ??
                             shapeBytes(bytes, readOutlines);
@@ -2137,6 +2171,7 @@ export async function collectBinaryFacts(
                             editingFont.setVariations?.(readOutlines.location);
                             editingOutlines =
                                 shapeOutlinesWithFont(editingFont);
+                            w.__fuzzLastShapedEditingFont = editingBytes;
                         } finally {
                             editingFont.destroy();
                             editingFace.destroy();
@@ -2228,6 +2263,8 @@ export async function collectBinaryFacts(
             skipBinary: options?.skipBinary === true,
             skipFreshCompile: options?.skipFreshCompile === true,
             skipSeedHash: options?.skipSeedHash === true,
+            skipIfEditingFontUnchanged:
+                options?.skipIfEditingFontUnchanged === true,
             onlySeedHash: options?.onlySeedHash === true,
             onlyComposites: options?.onlyComposites === true,
             onlyTiles: options?.onlyTiles === true,

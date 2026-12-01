@@ -3,6 +3,7 @@
  * Installed onto CloudPlugin.prototype from cloud-plugin.ts.
  */
 import {
+    abortSignalWithTimeout,
     getCloudRequestHeaders,
     type CloudAssetRole
 } from '../../cloud-adapter-support';
@@ -46,7 +47,8 @@ async function requestShareApi<T = Record<string, unknown>>(
         headers: getCloudRequestHeaders(
             hasBody ? { 'Content-Type': 'application/json' } : undefined
         ),
-        ...(hasBody ? { body: JSON.stringify(options.body) } : {})
+        ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
+        signal: abortSignalWithTimeout(undefined, 15_000)
     };
     const resp = await fetch(
         `${plugin._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(resolvedAssetId)}${pathSuffix}`,

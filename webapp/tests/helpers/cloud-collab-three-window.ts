@@ -283,25 +283,38 @@ export async function waitForCloudLiveIdle(
     try {
         // An edit made just before this call may not be queued yet, so the
         // pending count can read 0 before the edit is sent. Wait for the
-        // engine's queued cloud commits first.
-        await page.evaluate(() =>
-            (window as any).patchSyncEngine?.waitForPendingCloudCommits?.()
-        );
-        await page.waitForFunction(
-            () => {
-                const plugin = (window as any).cloudPlugin;
-                const assetId = plugin?.activeAssetId;
-                if (!plugin || !assetId) {
-                    return false;
-                }
-                return (
-                    plugin.connectionStatus === 'connected' &&
-                    plugin.getAssetPendingSyncCount(assetId) === 0
-                );
-            },
-            null,
-            { timeout: timeoutMs }
-        );
+        // engine's queued cloud commits first, and check idle status in the
+        // same evaluate to skip `waitForFunction` when already idle.
+        const alreadyIdle = await page.evaluate(async () => {
+            await (
+                window as any
+            ).patchSyncEngine?.waitForPendingCloudCommits?.();
+            const plugin = (window as any).cloudPlugin;
+            const assetId = plugin?.activeAssetId;
+            return (
+                !!plugin &&
+                !!assetId &&
+                plugin.connectionStatus === 'connected' &&
+                plugin.getAssetPendingSyncCount(assetId) === 0
+            );
+        });
+        if (!alreadyIdle) {
+            await page.waitForFunction(
+                () => {
+                    const plugin = (window as any).cloudPlugin;
+                    const assetId = plugin?.activeAssetId;
+                    if (!plugin || !assetId) {
+                        return false;
+                    }
+                    return (
+                        plugin.connectionStatus === 'connected' &&
+                        plugin.getAssetPendingSyncCount(assetId) === 0
+                    );
+                },
+                null,
+                { timeout: timeoutMs }
+            );
+        }
     } catch (error) {
         const snapshot = await page.evaluate(() => {
             const plugin = (window as any).cloudPlugin;

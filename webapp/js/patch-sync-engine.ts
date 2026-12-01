@@ -8898,6 +8898,9 @@ export class PatchSyncEngine {
             }
             return path;
         }
+        if (path[0] === 'features' && this.roomLayout) {
+            return stabilizeIndexedMapPath(this._featuresRoot(), path);
+        }
         return stabilizeIndexedMapPath(this.fontMap, path);
     }
 
@@ -8922,14 +8925,20 @@ export class PatchSyncEngine {
         this._assertSparseWriteClosureResident(path);
 
         const fullPath = this._stabilizeRecordedPath([...path, prop]);
-        this._queueOrCommitOperations([
-            {
-                op: 'set',
-                path: fullPath,
-                oldValue: cloneHistoryValue(oldVal),
-                newValue: cloneHistoryValue(newVal)
-            }
-        ]);
+        this._queueOrCommitOperations(
+            [
+                {
+                    op: 'set',
+                    path: fullPath,
+                    oldValue: cloneHistoryValue(oldVal),
+                    newValue: cloneHistoryValue(newVal)
+                }
+            ],
+            undefined,
+            false,
+            false,
+            true
+        );
     }
 
     /**
@@ -8972,7 +8981,13 @@ export class PatchSyncEngine {
             }
         }
 
-        this._queueOrCommitOperations(operations);
+        this._queueOrCommitOperations(
+            operations,
+            undefined,
+            false,
+            false,
+            true
+        );
     }
 
     /**
@@ -9003,7 +9018,13 @@ export class PatchSyncEngine {
             }
         }
 
-        this._queueOrCommitOperations(operations);
+        this._queueOrCommitOperations(
+            operations,
+            undefined,
+            false,
+            false,
+            true
+        );
     }
 
     /**
@@ -9145,7 +9166,8 @@ export class PatchSyncEngine {
             }),
             label,
             false,
-            false
+            false,
+            true
         );
     }
 
@@ -12351,7 +12373,10 @@ export class PatchSyncEngine {
             });
         }
         if (hadGlyphRenames && !glyphOrderTouched) {
-            this._syncAllGlyphsFromYDoc();
+            this._syncAllGlyphsFromYDoc(false, {
+                preserveDormantExisting: true,
+                preserveLiveExisting: true
+            });
         }
     }
 
@@ -12998,18 +13023,38 @@ export class PatchSyncEngine {
         const reconstructedNames = new Set<string>();
         for (const glyphName of orderedGlyphNames) {
             const glyphId = this._glyphIdByName.get(glyphName);
+            const existingById = glyphId
+                ? existingGlyphsById.get(String(glyphId))
+                : undefined;
+            const existingByName = existingGlyphsByName.get(glyphName);
             const existingGlyph =
-                existingGlyphsByName.get(glyphName) ||
-                (glyphId ? existingGlyphsById.get(String(glyphId)) : undefined);
+                existingById ??
+                (existingByName &&
+                (!glyphId ||
+                    !existingByName.id ||
+                    String(existingByName.id) === String(glyphId))
+                    ? existingByName
+                    : undefined);
+            const liveDoc = glyphId ? this._glyphDocs.get(glyphId) : undefined;
+            const liveLayers = liveDoc?.getMap('glyph')?.get('layers');
+            const existingIsStubForLiveDoc =
+                !!liveDoc &&
+                (!Array.isArray(existingGlyph?.layers) ||
+                    (existingGlyph.layers.length === 0 &&
+                        liveLayers instanceof Y.Map &&
+                        liveLayers.size > 0));
             if (
                 glyphId &&
                 existingGlyph &&
+                !existingIsStubForLiveDoc &&
                 !dropGlyphIds.has(glyphId) &&
                 !isCatalogTombstone(catalog, glyphId) &&
                 ((preserveDormantExisting &&
-                    !this._glyphDocs.has(glyphId) &&
+                    !liveDoc &&
                     this._dormantGlyphStates.has(glyphId)) ||
-                    (preserveLiveExisting && this._glyphDocs.has(glyphId)))
+                    (preserveLiveExisting &&
+                        !!liveDoc &&
+                        String(existingGlyph.id ?? '') === String(glyphId)))
             ) {
                 reconstructed.push({
                     glyphName,
@@ -13085,9 +13130,18 @@ export class PatchSyncEngine {
             glyphSnapshot,
             preserveExisting
         } of reconstructed) {
+            const existingById = glyphId
+                ? existingGlyphsById.get(glyphId)
+                : undefined;
+            const existingByName = existingGlyphsByName.get(glyphName);
             const existingGlyph =
-                existingGlyphsByName.get(glyphName) ||
-                (glyphId ? existingGlyphsById.get(glyphId) : undefined);
+                existingById ??
+                (existingByName &&
+                (!glyphId ||
+                    !existingByName.id ||
+                    String(existingByName.id) === String(glyphId))
+                    ? existingByName
+                    : undefined);
             if (preserveExisting && existingGlyph) {
                 this._stampOrderedGlyphName(existingGlyph, glyphName);
                 nextGlyphs.push(existingGlyph);
@@ -13117,7 +13171,14 @@ export class PatchSyncEngine {
             return;
         }
 
-        if (key === 'glyphs' || key === 'glyphOrder') {
+        if (key === 'glyphOrder') {
+            this._syncAllGlyphsFromYDoc(false, {
+                preserveDormantExisting: true,
+                preserveLiveExisting: true
+            });
+            return;
+        }
+        if (key === 'glyphs') {
             this._syncAllGlyphsFromYDoc();
             return;
         }
@@ -14856,7 +14917,8 @@ export class PatchSyncEngine {
         operations: TransactionBufferedOperation[],
         label?: string | null,
         skipTransactionFinalizer = false,
-        commitImmediately = false
+        commitImmediately = false,
+        alreadyCloned = false
     ): TransactionCommitResult | null {
         const normalizedOperations = operations
             .filter((operation) => operation.path.length > 0)
@@ -14867,11 +14929,33 @@ export class PatchSyncEngine {
 
         if (this._txDepth > 0 && !commitImmediately) {
             // Clone values before buffering — the model may mutate while the
-            // transaction is still open.
+            // transaction is still open. Callers that already deep-cloned
+            // oldValue/newValue skip the redundant second clone.
             this._txBufferedOperations.push(
-                ...normalizedOperations.map((op) =>
-                    this._cloneBufferedOperation(op)
-                )
+                ...(alreadyCloned
+                    ? normalizedOperations.map((op) =>
+                          op.applyOldValue === undefined &&
+                          op.applyNewValue === undefined
+                              ? op
+                              : {
+                                    ...op,
+                                    applyOldValue:
+                                        op.applyOldValue === undefined
+                                            ? undefined
+                                            : cloneHistoryValue(
+                                                  op.applyOldValue
+                                              ),
+                                    applyNewValue:
+                                        op.applyNewValue === undefined
+                                            ? undefined
+                                            : cloneHistoryValue(
+                                                  op.applyNewValue
+                                              )
+                                }
+                      )
+                    : normalizedOperations.map((op) =>
+                          this._cloneBufferedOperation(op)
+                      ))
             );
             return null;
         }

@@ -909,7 +909,12 @@ function replaceYMapContentsInternal(
         unknown
     >;
 
-    const nextKeys = new Set(Object.keys(normalizedRecord));
+    const nextKeys = new Set<string>();
+    for (const [key, value] of Object.entries(normalizedRecord)) {
+        if (value !== undefined || key === 'code') {
+            nextKeys.add(key);
+        }
+    }
     const targetIsDrawing = isDrawingYMap(targetMap);
     for (const key of yMapKeys(targetMap)) {
         if (
@@ -927,7 +932,7 @@ function replaceYMapContentsInternal(
     }
 
     for (const [key, value] of Object.entries(normalizedRecord)) {
-        if (value === undefined && key === 'code') {
+        if (value === undefined) {
             continue;
         }
         if (targetIsDrawing && key === DRAWING_FORMAT_SPECIFIC_KEY) {
@@ -1003,6 +1008,9 @@ export function toYType(value: unknown): unknown {
         if ('nodetype' in normalizedValue) {
             const { id: _id, ...nodeWithoutId } = normalizedValue;
             for (const [key, item] of Object.entries(nodeWithoutId)) {
+                if (item === undefined) {
+                    continue;
+                }
                 map.set(key, toYType(item));
             }
             return map;
@@ -1022,6 +1030,9 @@ export function toYType(value: unknown): unknown {
                 normalizedValue.prefixes !== undefined)
         ) {
             for (const [k, v] of Object.entries(normalizedValue)) {
+                if (v === undefined) {
+                    continue;
+                }
                 if (k === 'features' && Array.isArray(v)) {
                     applyIndexedMapArray(map, 'features', v);
                 } else {
@@ -1032,6 +1043,9 @@ export function toYType(value: unknown): unknown {
         }
 
         for (const [k, v] of Object.entries(normalizedValue)) {
+            if (v === undefined) {
+                continue;
+            }
             map.set(k, toYType(v));
         }
         return map;
@@ -1050,6 +1064,9 @@ export function fillGlyphYMap(
 ): void {
     let wroteLayers = false;
     for (const [gk, gv] of Object.entries(glyphJson)) {
+        if (gv === undefined) {
+            continue;
+        }
         if (gk === 'layers' && Array.isArray(gv)) {
             const drawingsMap = new Y.Map();
             const drawingOrder = new Y.Array<unknown>();
@@ -2043,18 +2060,6 @@ const ORDER_KEYS: Record<string, string> = {
 };
 
 const COLLECTION_ORDER_KEYS = new Set(['glyphOrder', 'layerOrder']);
-
-function replaceYArrayOrder(
-    orderArr: Y.Array<unknown>,
-    nextOrder: string[]
-): void {
-    if (orderArr.length > 0) {
-        orderArr.delete(0, orderArr.length);
-    }
-    if (nextOrder.length > 0) {
-        orderArr.insert(0, nextOrder);
-    }
-}
 
 const MAX_LCS_DP_CELLS = 4_000_000;
 
@@ -3546,7 +3551,7 @@ export function setYPath(
                 ? (value as unknown[]).map(String)
                 : [];
             if (COLLECTION_ORDER_KEYS.has(lastSegStr)) {
-                replaceYArrayOrder(existingOrder, nextIds);
+                diffYArrayOrder(existingOrder, nextIds);
                 return;
             }
             tidyKeyedPairOf(current, ORDER_KEYS[lastSegStr]!);

@@ -1410,14 +1410,11 @@ const LAYOUT_CLOSE_CACHE_LIMIT = 32;
 const LAYOUT_CLOSE_BUCKET_LIMIT = 4;
 let lastLayoutCatalogNames: string[] | null = null;
 let lastLayoutCatalogKey = '';
-const layoutCloseBuckets = new Map<
-    string,
-    {
-        featureCode: string;
-        catalogKey: string;
-        entries: Map<string, string[]>;
-    }
->();
+const layoutCloseBuckets: Array<{
+    featureCode: string;
+    catalogKey: string;
+    entries: Map<string, string[]>;
+}> = [];
 
 function layoutCatalogNamesKey(catalogNames: string[]): string {
     if (
@@ -1446,22 +1443,24 @@ function getLayoutCloseBucket(
     catalogNames: string[]
 ): Map<string, string[]> {
     const catalogKey = layoutCatalogNamesKey(catalogNames);
-    const bucketKey = `${featureCode.length}:${catalogKey.length}:${featureCode}\0${catalogKey}`;
-    const existing = layoutCloseBuckets.get(bucketKey);
-    if (
-        existing &&
-        existing.featureCode === featureCode &&
-        existing.catalogKey === catalogKey
-    ) {
-        return existing.entries;
+    for (let i = 0; i < layoutCloseBuckets.length; i += 1) {
+        const existing = layoutCloseBuckets[i];
+        if (
+            existing.featureCode === featureCode &&
+            existing.catalogKey === catalogKey
+        ) {
+            // Promote hit to MRU (tail) so eviction drops the least-recently used.
+            if (i !== layoutCloseBuckets.length - 1) {
+                layoutCloseBuckets.splice(i, 1);
+                layoutCloseBuckets.push(existing);
+            }
+            return existing.entries;
+        }
     }
     const entries = new Map<string, string[]>();
-    layoutCloseBuckets.set(bucketKey, { featureCode, catalogKey, entries });
-    if (layoutCloseBuckets.size > LAYOUT_CLOSE_BUCKET_LIMIT) {
-        const oldest = layoutCloseBuckets.keys().next().value;
-        if (oldest !== undefined) {
-            layoutCloseBuckets.delete(oldest);
-        }
+    layoutCloseBuckets.push({ featureCode, catalogKey, entries });
+    if (layoutCloseBuckets.length > LAYOUT_CLOSE_BUCKET_LIMIT) {
+        layoutCloseBuckets.shift();
     }
     return entries;
 }

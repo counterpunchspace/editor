@@ -1809,9 +1809,11 @@ export class FontCompilation {
                 this.pendingWorkerDocumentReaders.clear();
             }
         } else if (messageType === 'clearCache') {
-            // Close the ready gate synchronously before posting so same-turn
-            // compiles wait for the cache wipe instead of racing ahead of it.
-            this.workerCacheDocumentReady = false;
+            // Reset worker document tracking synchronously before posting so
+            // same-turn compiles wait for the cache wipe and any seedYdoc
+            // posted while clearCache is in flight captures the post-reset
+            // epoch rather than being invalidated when clearCache resolves.
+            this.resetWorkerDocumentTracking();
         }
 
         const spanId = timelineSpanStart(
@@ -1880,8 +1882,9 @@ export class FontCompilation {
                         }
                     }
                 } else if (messageType === 'clearCache') {
-                    this.resetWorkerDocumentTracking();
-                    this.documentMutationPoisoned = false;
+                    if (isCurrentEpoch) {
+                        this.documentMutationPoisoned = false;
+                    }
                 }
                 resolve(value);
             };

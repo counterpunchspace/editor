@@ -1394,11 +1394,20 @@ test.describe('cloud collaboration fuzz', () => {
                                             const polled = await withinTime(
                                                 readCompiledOutlines(
                                                     window.page,
-                                                    { skipFreshCompile: true }
+                                                    {
+                                                        skipFreshCompile: true,
+                                                        skipIfEditingFontUnchanged:
+                                                            !compiled.error &&
+                                                            compiled.editing !==
+                                                                null
+                                                    }
                                                 ),
                                                 180000,
                                                 `${window.name}: reading its editing font & seed hash`
                                             );
+                                            if (polled.unchanged) {
+                                                return false;
+                                            }
                                             if (
                                                 !compiled.error &&
                                                 compiled.fresh &&
@@ -1601,17 +1610,25 @@ test.describe('cloud collaboration fuzz', () => {
                             .poll(
                                 async () => {
                                     entry.outlinePolls++;
-                                    entry.compiled = await withinTime(
+                                    const polled = await withinTime(
                                         readCompiledOutlines(
                                             entry.window.page,
                                             {
                                                 skipFreshCompile: true,
-                                                skipSeedHash: true
+                                                skipSeedHash: true,
+                                                skipIfEditingFontUnchanged:
+                                                    !entry.compiled.error &&
+                                                    entry.compiled.editing !==
+                                                        null
                                             }
                                         ),
                                         180000,
                                         `${entry.window.name}: reading its editing font`
                                     );
+                                    if (polled.unchanged) {
+                                        return false;
+                                    }
+                                    entry.compiled = polled;
                                     entry.run = JSON.stringify(
                                         entry.compiled.editing
                                     );
@@ -2897,37 +2914,155 @@ test.describe('cloud collaboration fuzz', () => {
                             // and asks for the room’s status once connected. A room
                             // that joins or reconnects late also loads its state.
                             // None of it is the step’s traffic, so wait until every
-                            // room the window wants has a synced socket.
+                            // room the window wants has a synced socket, and read
+                            // post-settle live glyphs/meta in the same evaluate.
+                            let postSettle: {
+                                liveGlyphs: string[];
+                                unsettledWork: string[];
+                                glyphNameEntries: Array<
+                                    [string, string]
+                                > | null;
+                                layoutIds: string[] | null;
+                            } | null = null;
                             await expect
                                 .poll(
-                                    () =>
-                                        fuzzWindow.page.evaluate(async () => {
-                                            const session = (window as any)
-                                                .cloudPlugin?._liveSession;
-                                            return (
-                                                (await session?.settleLiveDocuments?.()) ??
-                                                []
+                                    async () => {
+                                        const res =
+                                            await fuzzWindow.page.evaluate(
+                                                async (wantMainMeta) => {
+                                                    const w = window as any;
+                                                    const plugin =
+                                                        w.cloudPlugin;
+                                                    const session =
+                                                        plugin?._liveSession;
+                                                    const unsettledLive: string[] =
+                                                        (await session?.settleLiveDocuments?.()) ??
+                                                        [];
+                                                    if (
+                                                        unsettledLive.length > 0
+                                                    ) {
+                                                        return {
+                                                            unsettledLive,
+                                                            meta: null
+                                                        };
+                                                    }
+                                                    const bridge =
+                                                        w.changeBridge;
+                                                    const preview =
+                                                        w.remoteCascadePreview;
+                                                    const liveIds: string[] =
+                                                        session?.liveDocumentIds?.() ??
+                                                        [];
+                                                    const liveGlyphs = liveIds
+                                                        .filter((id) =>
+                                                            id.startsWith(
+                                                                'glyph:'
+                                                            )
+                                                        )
+                                                        .map(
+                                                            (id) =>
+                                                                bridge?._glyphNameById?.get(
+                                                                    id.slice(
+                                                                        'glyph:'
+                                                                            .length
+                                                                    )
+                                                                ) ?? id
+                                                        );
+                                                    const unsettledWork = [
+                                                        ...[
+                                                            ...(plugin?._glyphCatchUpInFlight ??
+                                                                [])
+                                                        ].map(
+                                                            (id: string) =>
+                                                                `catch-up ${id}`
+                                                        ),
+                                                        ...[
+                                                            ...(plugin?._glyphCatchUpAgain ??
+                                                                [])
+                                                        ].map(
+                                                            (id: string) =>
+                                                                `catch-up again ${id}`
+                                                        ),
+                                                        ...[
+                                                            ...(plugin?._glyphCatchUpRetryIds ??
+                                                                [])
+                                                        ].map(
+                                                            (id: string) =>
+                                                                `catch-up retry ${id}`
+                                                        ),
+                                                        ...(
+                                                            preview?.pendingTargets ??
+                                                            []
+                                                        ).map(
+                                                            (target: {
+                                                                glyphName: string;
+                                                                layerId: string;
+                                                            }) =>
+                                                                `preview ${target.glyphName}/${target.layerId}`
+                                                        ),
+                                                        ...(
+                                                            preview?.pendingChecks ??
+                                                            []
+                                                        ).map(
+                                                            (
+                                                                glyphName: string
+                                                            ) =>
+                                                                `check ${glyphName}`
+                                                        )
+                                                    ];
+                                                    return {
+                                                        unsettledLive,
+                                                        meta: {
+                                                            liveGlyphs,
+                                                            unsettledWork,
+                                                            glyphNameEntries:
+                                                                wantMainMeta
+                                                                    ? ([
+                                                                          ...(bridge?._glyphNameById ??
+                                                                              new Map())
+                                                                      ] as Array<
+                                                                          [
+                                                                              string,
+                                                                              string
+                                                                          ]
+                                                                      >)
+                                                                    : null,
+                                                            layoutIds:
+                                                                wantMainMeta
+                                                                    ? ((w.patchSyncEngine?.layoutDocumentIds?.() ??
+                                                                          []) as string[])
+                                                                    : null
+                                                        }
+                                                    };
+                                                },
+                                                isMain
                                             );
-                                        }),
+                                        if (res.meta) {
+                                            postSettle = res.meta;
+                                        }
+                                        return res.unsettledLive;
+                                    },
                                     {
                                         timeout: 30000,
+                                        intervals: [20, 40, 80, 150, 250],
                                         message: `${fuzzWindow.name}: live sockets connected`
                                     }
                                 )
                                 .toEqual([]);
-                            const postSettle =
-                                await readWindowCollabWorkAndMeta(
+                            const settledMeta =
+                                postSettle ??
+                                (await readWindowCollabWorkAndMeta(
                                     fuzzWindow.page,
                                     {
                                         includeLive: true,
                                         wantMainMeta: isMain
                                     }
-                                );
-                            liveGlyphs = postSettle.liveGlyphs;
-                            unsettledWork = postSettle.unsettledWork;
+                                ));
+                            liveGlyphs = settledMeta.liveGlyphs;
+                            unsettledWork = settledMeta.unsettledWork;
                             if (isMain) {
-                                glyphNameEntries = postSettle.glyphNameEntries;
-                                layoutIds = postSettle.layoutIds;
+                                glyphNameEntries = settledMeta.glyphNameEntries;
+                                layoutIds = settledMeta.layoutIds;
                             }
                         }
                         return {

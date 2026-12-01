@@ -45,17 +45,48 @@ export type RecentFont = {
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 function db(): Promise<IDBDatabase> {
-    dbPromise ??= new Promise((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME, DB_VERSION);
-        request.onupgradeneeded = () => {
-            const database = request.result;
-            database.createObjectStore('disk', { keyPath: 'id' });
-            database.createObjectStore('folders', { keyPath: 'id' });
-            database.createObjectStore('recents', { keyPath: 'key' });
-        };
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-    });
+    if (!dbPromise) {
+        const opened = new Promise<IDBDatabase>((resolve, reject) => {
+            const request = indexedDB.open(DB_NAME, DB_VERSION);
+            const clearIfCurrent = () => {
+                if (dbPromise === opened) {
+                    dbPromise = null;
+                }
+            };
+            request.onupgradeneeded = () => {
+                const database = request.result;
+                if (!database.objectStoreNames.contains('disk')) {
+                    database.createObjectStore('disk', { keyPath: 'id' });
+                }
+                if (!database.objectStoreNames.contains('folders')) {
+                    database.createObjectStore('folders', { keyPath: 'id' });
+                }
+                if (!database.objectStoreNames.contains('recents')) {
+                    database.createObjectStore('recents', { keyPath: 'key' });
+                }
+            };
+            request.onsuccess = () => {
+                const database = request.result;
+                database.onclose = () => {
+                    clearIfCurrent();
+                };
+                database.onversionchange = () => {
+                    clearIfCurrent();
+                    database.close();
+                };
+                resolve(database);
+            };
+            request.onerror = () => {
+                clearIfCurrent();
+                reject(request.error);
+            };
+            request.onblocked = () => {
+                clearIfCurrent();
+                reject(new Error('IndexedDB open is blocked'));
+            };
+        });
+        dbPromise = opened;
+    }
     return dbPromise;
 }
 
@@ -71,6 +102,10 @@ async function run<T>(
         transaction.oncomplete = () =>
             resolve(request ? request.result : undefined);
         transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () =>
+            reject(
+                transaction.error ?? new Error('IndexedDB transaction aborted')
+            );
     });
 }
 

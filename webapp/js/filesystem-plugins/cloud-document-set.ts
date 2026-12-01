@@ -528,6 +528,10 @@ export class CloudDocumentSet {
             doc.destroy();
         }
         this.glyphDocs.clear();
+        for (const doc of this.layoutDocs.values()) {
+            doc.destroy();
+        }
+        this.layoutDocs.clear();
 
         for (const glyph of glyphs) {
             const glyphId = ensureImmutableGlyphId(glyph);

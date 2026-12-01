@@ -111,7 +111,8 @@ export async function processCommittedEdit(
     }
 ): Promise<void> {
     const fm = window.fontManager;
-    if (!fm?.currentFont) {
+    const startedFont = fm?.currentFont;
+    if (!startedFont) {
         return;
     }
 
@@ -166,10 +167,16 @@ export async function processCommittedEdit(
         } catch {
             // Compile errors are reported through normal error handling.
         }
+        if (fm.currentFont !== startedFont) {
+            return;
+        }
     }
 
     if (completionPromise) {
         const completed = await completionPromise;
+        if (fm.currentFont !== startedFont) {
+            return;
+        }
         if (!completed) {
             console.warn(
                 `Timed out waiting for editing font revision ${targetRevision}; retrying committed compile with a fresh revision.`
@@ -199,12 +206,19 @@ export async function processCommittedEdit(
             }
 
             const retryCompleted = await retryCompletionPromise;
+            if (fm.currentFont !== startedFont) {
+                return;
+            }
             if (!retryCompleted) {
                 throw new Error(
                     `Timed out waiting for editing font revision ${retryRevision} after committed retry`
                 );
             }
         }
+    }
+
+    if (fm.currentFont !== startedFont) {
+        return;
     }
 
     // Arm the deferred full-compile timer for local fast-path edit types.

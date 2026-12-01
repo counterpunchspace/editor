@@ -1946,6 +1946,86 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
             return;
         }
 
+        // Handle cache clear and memory stats BEFORE Protocol 2 auto-init so
+        // calling either on a cold worker (e.g. fullFontCompilation before
+        // first export) never boots the 20 MB WASM binary needlessly.
+        if (data.type === 'clearCache') {
+            const { id } = data;
+            const clearCacheSpanId = timelineSpanStart(
+                'font.worker.clearCache'
+            );
+            try {
+                timelineMark('font.worker.clearCache.started');
+                if (initialized) {
+                    reset_ydoc_set();
+                }
+                resetWorkerClosureSentinels('zero');
+                self.postMessage({
+                    id,
+                    type: 'clearCache',
+                    success: true
+                });
+                timelineMark('font.worker.clearCache.success');
+            } catch (e: any) {
+                timelineMark('font.worker.clearCache.failed');
+                console.error('[Fontc Worker] Error clearing cache:', e);
+                self.postMessage({
+                    id,
+                    type: 'clearCache',
+                    error: e.toString()
+                });
+            } finally {
+                timelineSpanEnd(clearCacheSpanId);
+            }
+            return;
+        }
+
+        if (data.type === 'getMemoryStats') {
+            const statsSpanId = timelineSpanStart('font.worker.getMemoryStats');
+            const { id } = data;
+            const perfWithMemory = performance as Performance & {
+                memory?: { usedJSHeapSize?: number };
+            };
+            const workerUsedBytes =
+                typeof perfWithMemory.memory?.usedJSHeapSize === 'number'
+                    ? perfWithMemory.memory.usedJSHeapSize
+                    : null;
+
+            try {
+                let rust = null;
+                let rustError: string | undefined;
+                if (initialized) {
+                    try {
+                        rust = JSON.parse(get_cache_memory_stats());
+                    } catch (error) {
+                        rustError = String(error);
+                    }
+                }
+
+                self.postMessage({
+                    id,
+                    type: 'getMemoryStats',
+                    workerUsedBytes,
+                    cachedBabelfontJsonChars: cachedBabelfontJson?.length || 0,
+                    rust,
+                    error: rustError
+                });
+            } catch (e: any) {
+                console.error('[Fontc Worker] getMemoryStats error:', e);
+                self.postMessage({
+                    id,
+                    type: 'getMemoryStats',
+                    workerUsedBytes,
+                    cachedBabelfontJsonChars: cachedBabelfontJson?.length || 0,
+                    rust: null,
+                    error: e.toString()
+                });
+            } finally {
+                timelineSpanEnd(statsSpanId);
+            }
+            return;
+        }
+
         // Protocol 2: Direct messages (from font-compilation.js)
         // Auto-initialize if not already done
         if (!initialized) {
@@ -2128,38 +2208,6 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                         JSON.stringify(stationIds ?? [])
                     ) as RustYjsBatchResult
             );
-            return;
-        }
-
-        // Handle cache clear request (check BEFORE compilation)
-        if (data.type === 'clearCache') {
-            const { id } = data;
-            const clearCacheSpanId = timelineSpanStart(
-                'font.worker.clearCache'
-            );
-            try {
-                timelineMark('font.worker.clearCache.started');
-                if (initialized) {
-                    reset_ydoc_set();
-                }
-                resetWorkerClosureSentinels('zero');
-                self.postMessage({
-                    id,
-                    type: 'clearCache',
-                    success: true
-                });
-                timelineMark('font.worker.clearCache.success');
-            } catch (e: any) {
-                timelineMark('font.worker.clearCache.failed');
-                console.error('[Fontc Worker] Error clearing cache:', e);
-                self.postMessage({
-                    id,
-                    type: 'clearCache',
-                    error: e.toString()
-                });
-            } finally {
-                timelineSpanEnd(clearCacheSpanId);
-            }
             return;
         }
 
@@ -2449,52 +2497,6 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 });
             } finally {
                 timelineSpanEnd(dumpSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'getMemoryStats') {
-            const statsSpanId = timelineSpanStart('font.worker.getMemoryStats');
-            const { id } = data;
-            const perfWithMemory = performance as Performance & {
-                memory?: { usedJSHeapSize?: number };
-            };
-            const workerUsedBytes =
-                typeof perfWithMemory.memory?.usedJSHeapSize === 'number'
-                    ? perfWithMemory.memory.usedJSHeapSize
-                    : null;
-
-            try {
-                let rust = null;
-                let rustError: string | undefined;
-                if (initialized) {
-                    try {
-                        rust = JSON.parse(get_cache_memory_stats());
-                    } catch (error) {
-                        rustError = String(error);
-                    }
-                }
-
-                self.postMessage({
-                    id,
-                    type: 'getMemoryStats',
-                    workerUsedBytes,
-                    cachedBabelfontJsonChars: cachedBabelfontJson?.length || 0,
-                    rust,
-                    error: rustError
-                });
-            } catch (e: any) {
-                console.error('[Fontc Worker] getMemoryStats error:', e);
-                self.postMessage({
-                    id,
-                    type: 'getMemoryStats',
-                    workerUsedBytes,
-                    cachedBabelfontJsonChars: cachedBabelfontJson?.length || 0,
-                    rust: null,
-                    error: e.toString()
-                });
-            } finally {
-                timelineSpanEnd(statsSpanId);
             }
             return;
         }

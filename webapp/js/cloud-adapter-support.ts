@@ -36,7 +36,6 @@ import {
 import {
     decodeCollabLiveFrames,
     decodeCheckpointMeta,
-    assembleTailTransactionsFromFrames,
     parseTailChunkHeader,
     CollabFrameError
 } from './cloud-adapter-frames';
@@ -52,6 +51,120 @@ export class CloudProtocolError extends Error {
         super(`Cloud collaboration protocol error in ${documentId}: ${detail}`);
         this.name = 'CloudProtocolError';
     }
+}
+
+/**
+ * Single-pass tail validation and transaction assembly: checks that rows
+ * follow one another from `afterLogId + 1` (when known), each row frame is
+ * whole (`12 + txnLen <= byteLength`), every chunked transaction has
+ * consistent `totalChunks` and every chunk in the page, and `throughLogId`
+ * does not precede the last row. Throws `CloudProtocolError` before returning
+ * any update, and returns the assembled updates in log order.
+ */
+export function assertAndAssembleContiguousTailFrames(
+    documentId: string,
+    frames: Array<{ type: number; logId: number; payload: Uint8Array }>,
+    afterLogId: number | null,
+    throughLogId: number
+): Uint8Array[] {
+    let previous = afterLogId;
+    const pending = new Map<
+        string,
+        { chunks: Array<Uint8Array | null>; received: number; total: number }
+    >();
+    const updates: Uint8Array[] = [];
+    for (const frame of frames) {
+        if (frame.type !== 2) {
+            continue;
+        }
+        if (!Number.isInteger(frame.logId) || frame.logId <= 0) {
+            throw new CloudProtocolError(
+                documentId,
+                'sync page row without a log id'
+            );
+        }
+        if (previous !== null && frame.logId !== previous + 1) {
+            throw new CloudProtocolError(
+                documentId,
+                `sync page row ${frame.logId} does not follow ${previous}`
+            );
+        }
+        previous = frame.logId;
+        let chunkIndex: number;
+        let totalChunks: number;
+        let transactionId: string;
+        let blob: Uint8Array;
+        try {
+            ({ chunkIndex, totalChunks, transactionId, blob } =
+                parseTailChunkHeader({
+                    logId: frame.logId,
+                    payload: frame.payload
+                }));
+        } catch (error) {
+            throw new CloudProtocolError(
+                documentId,
+                error instanceof Error
+                    ? error.message
+                    : `sync page row ${frame.logId} is truncated`
+            );
+        }
+        if (totalChunks <= 1) {
+            updates.push(blob);
+            continue;
+        }
+        const key = transactionId || String(frame.logId);
+        let state = pending.get(key);
+        if (!state) {
+            state = {
+                chunks: new Array<Uint8Array | null>(totalChunks).fill(null),
+                received: 0,
+                total: totalChunks
+            };
+            pending.set(key, state);
+        }
+        if (state.total !== totalChunks) {
+            throw new CloudProtocolError(
+                documentId,
+                `sync page row ${frame.logId} says ${totalChunks} chunks, earlier chunks of transaction ${key} said ${state.total}`
+            );
+        }
+        if (!state.chunks[chunkIndex]) {
+            state.chunks[chunkIndex] = blob;
+            state.received += 1;
+        }
+        if (state.received === state.total) {
+            const totalLen = state.chunks.reduce(
+                (sum, chunk) => sum + (chunk ? chunk.byteLength : 0),
+                0
+            );
+            const combined = new Uint8Array(totalLen);
+            let offset = 0;
+            for (const chunk of state.chunks) {
+                combined.set(chunk as Uint8Array, offset);
+                offset += (chunk as Uint8Array).byteLength;
+            }
+            updates.push(combined);
+            pending.delete(key);
+        }
+    }
+    for (const [key, state] of pending) {
+        throw new CloudProtocolError(
+            documentId,
+            `sync page carries ${state.received} of ${state.total} chunks of transaction ${key}`
+        );
+    }
+    if (
+        previous !== null &&
+        Number.isInteger(throughLogId) &&
+        throughLogId > 0 &&
+        throughLogId < previous
+    ) {
+        throw new CloudProtocolError(
+            documentId,
+            `sync page ends at ${throughLogId} but carries row ${previous}`
+        );
+    }
+    return updates;
 }
 
 /**
@@ -752,6 +865,22 @@ export function ackIsDurable(
 
 export const CLOUD_GLYPH_CATCH_UP_FETCH_TIMEOUT_MS = 15_000;
 
+/** Build a `glyphId -> revision` map from `bridge.listGlyphRevisionTokens()`. */
+export function buildGlyphRevisionTokenMap(
+    bridge: Pick<PatchSyncEngine, 'listGlyphRevisionTokens'> | null | undefined,
+    prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
+): Map<string, string> {
+    const map = new Map<string, string>();
+    const tokens =
+        prefetchedTokens ?? bridge?.listGlyphRevisionTokens?.() ?? [];
+    for (const entry of tokens) {
+        if (entry?.glyphId && entry.revision) {
+            map.set(entry.glyphId, entry.revision);
+        }
+    }
+    return map;
+}
+
 /**
  * Build a glyphId -> revision lookup backed by `bridge.listGlyphRevisionTokens`
  * and cached for the current microtask turn so batch loops do not rebuild it
@@ -763,13 +892,7 @@ export function createMicrotaskRevisionLookup(
     let cached: Map<string, string> | null = null;
     return (glyphId: string): string | undefined => {
         if (!cached) {
-            const map = new Map<string, string>();
-            for (const entry of bridge.listGlyphRevisionTokens?.() ?? []) {
-                if (entry?.glyphId && entry.revision) {
-                    map.set(entry.glyphId, entry.revision);
-                }
-            }
-            cached = map;
+            cached = buildGlyphRevisionTokenMap(bridge);
             queueMicrotask(() => {
                 cached = null;
             });
@@ -1336,7 +1459,7 @@ export async function catchUpCloudDocument(options: {
                     checkpoint && Number.isInteger(checkpoint.logId)
                         ? checkpoint.logId
                         : 0;
-                assertContiguousTailFrames(
+                payloadsToApply = assertAndAssembleContiguousTailFrames(
                     options.documentId,
                     frames,
                     afterLogId > 0
@@ -1344,7 +1467,6 @@ export async function catchUpCloudDocument(options: {
                         : null,
                     tailHighWater
                 );
-                payloadsToApply = assembleTailTransactionsFromFrames(frames);
                 update = payloadsToApply[0] || new Uint8Array();
             } else {
                 const payload =
@@ -1383,6 +1505,14 @@ export async function catchUpCloudDocument(options: {
                 // concurrent writer's stamp the document kept. Waiting for
                 // that stamp would hold back every later catch-up.
                 if (resident && Number.isInteger(tailHighWater)) {
+                    if (tailHighWater > afterLogId) {
+                        rememberGlyphLogCursor(
+                            options.bridge,
+                            options.documentId,
+                            tailHighWater
+                        );
+                        setAfterLogId(tailHighWater);
+                    }
                     return true;
                 }
                 lastError = new Error(

@@ -14623,6 +14623,39 @@ export class Font extends ModelBase {
     }
 
     /**
+     * Collect composite glyph names that reference any glyph matching a
+     * kerning operand (`glyphName` or `@groupName`) via the reverse component
+     * index.
+     */
+    private _collectCompositeCandidatesForKerningOperand(
+        key: string,
+        groups: Record<string, string[]> | undefined,
+        reverseIndex: Map<string, Set<string>>
+    ): ReadonlySet<string> {
+        if (!key) {
+            return new Set();
+        }
+        if (key.startsWith('@')) {
+            const members = groups?.[key.slice(1)];
+            if (!Array.isArray(members) || members.length === 0) {
+                return new Set();
+            }
+            const candidates = new Set<string>();
+            for (const member of members) {
+                const users = reverseIndex.get(member);
+                if (!users) {
+                    continue;
+                }
+                for (const user of users) {
+                    candidates.add(user);
+                }
+            }
+            return candidates;
+        }
+        return reverseIndex.get(key) ?? new Set();
+    }
+
+    /**
      * Rebuild automatic ligatures whose unattached consecutive bases resolve
      * to this kerning pair (glyph or `@group` keys, overlay precedence).
      */
@@ -14630,8 +14663,38 @@ export class Font extends ModelBase {
         firstKey: string,
         secondKey: string
     ): Set<string> {
+        const reverseIndex = this._ensureReverseComponentIndex();
+        const firstCandidates =
+            this._collectCompositeCandidatesForKerningOperand(
+                firstKey,
+                this.first_kern_groups,
+                reverseIndex
+            );
+        if (firstCandidates.size === 0) {
+            return new Set();
+        }
+        const secondCandidates =
+            this._collectCompositeCandidatesForKerningOperand(
+                secondKey,
+                this.second_kern_groups,
+                reverseIndex
+            );
+        if (secondCandidates.size === 0) {
+            return new Set();
+        }
+        const [smaller, larger] =
+            firstCandidates.size <= secondCandidates.size
+                ? [firstCandidates, secondCandidates]
+                : [secondCandidates, firstCandidates];
         const seeds = new Set<string>();
-        for (const glyph of this.glyphs) {
+        for (const candidateName of smaller) {
+            if (!larger.has(candidateName)) {
+                continue;
+            }
+            const glyph = this.findGlyph(candidateName);
+            if (!glyph) {
+                continue;
+            }
             for (const drawing of glyph.drawings || []) {
                 if (
                     drawing.usesAutomaticLigatureKerningPair(
@@ -14673,8 +14736,26 @@ export class Font extends ModelBase {
         if (normalizedGlyphNames.size === 0) {
             return new Set();
         }
+        const reverseIndex = this._ensureReverseComponentIndex();
+        const candidateNames = new Set<string>();
+        for (const name of normalizedGlyphNames) {
+            const users = reverseIndex.get(name);
+            if (!users) {
+                continue;
+            }
+            for (const user of users) {
+                candidateNames.add(user);
+            }
+        }
+        if (candidateNames.size === 0) {
+            return new Set();
+        }
         const seeds = new Set<string>();
-        for (const glyph of this.glyphs) {
+        for (const candidateName of candidateNames) {
+            const glyph = this.findGlyph(candidateName);
+            if (!glyph) {
+                continue;
+            }
             for (const drawing of glyph.drawings || []) {
                 if (
                     drawing.usesAutomaticLigatureKerningGroupMembership(

@@ -51,7 +51,6 @@ import {
 import {
     decodeCollabLiveFrames,
     decodeCheckpointMeta,
-    assembleTailTransactionsFromFrames,
     decodeLiveUpdatePayload,
     encodeLiveUpdateFrame
 } from './cloud-adapter-frames';
@@ -167,7 +166,7 @@ import {
     CloudRefusalError,
     abortSignalWithTimeout,
     ackIsDurable,
-    assertContiguousTailFrames,
+    assertAndAssembleContiguousTailFrames,
     isWebSocketOpen,
     assertEncodableDocumentState,
     base64ToU8,
@@ -2379,21 +2378,64 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._armAuthenticationTimeout(ws);
             };
 
+            let blobQueue: Promise<void> | null = null;
+            const dispatchSocketMessage = (data: unknown): void => {
+                if (this._ws !== ws) return;
+                if (data instanceof ArrayBuffer) {
+                    this._handleBinaryFanout(new Uint8Array(data));
+                    return;
+                }
+                if (typeof Blob !== 'undefined' && data instanceof Blob) {
+                    const prev = blobQueue ?? Promise.resolve();
+                    let next: Promise<void>;
+                    next = prev
+                        .then(() => data.arrayBuffer())
+                        .then((buffer) => {
+                            if (this._ws !== ws) return;
+                            this._handleBinaryFanout(new Uint8Array(buffer));
+                        })
+                        .catch((err) => {
+                            if (this._ws !== ws) return;
+                            this._failDocument(
+                                err instanceof Error
+                                    ? err
+                                    : new Error(String(err)),
+                                'protocol-error'
+                            );
+                        })
+                        .finally(() => {
+                            if (blobQueue === next) {
+                                blobQueue = null;
+                            }
+                        });
+                    blobQueue = next;
+                    return;
+                }
+                this._handleMessage(data as string);
+            };
             ws.onmessage = (event: MessageEvent) => {
                 if (this._ws !== ws) return;
                 this._recordInboundMessage();
-                if (event.data instanceof ArrayBuffer) {
-                    this._handleBinaryFanout(new Uint8Array(event.data));
+                if (blobQueue) {
+                    const data = event.data;
+                    if (typeof Blob !== 'undefined' && data instanceof Blob) {
+                        dispatchSocketMessage(data);
+                        return;
+                    }
+                    let next: Promise<void>;
+                    next = blobQueue
+                        .then(() => {
+                            dispatchSocketMessage(data);
+                        })
+                        .finally(() => {
+                            if (blobQueue === next) {
+                                blobQueue = null;
+                            }
+                        });
+                    blobQueue = next;
                     return;
                 }
-                if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
-                    void event.data.arrayBuffer().then((buffer) => {
-                        if (this._ws !== ws) return;
-                        this._handleBinaryFanout(new Uint8Array(buffer));
-                    });
-                    return;
-                }
-                this._handleMessage(event.data as string);
+                dispatchSocketMessage(event.data);
             };
 
             ws.onerror = () => {
@@ -2582,7 +2624,7 @@ export class CloudAdapter implements FileSystemAdapter {
         try {
             // The room replays from the cursor, or from its checkpoint when
             // this document holds that checkpoint and the cursor is older.
-            assertContiguousTailFrames(
+            const updates = assertAndAssembleContiguousTailFrames(
                 this._documentId,
                 frames,
                 typeof this._appliedLogId === 'number' && this._appliedLogId > 0
@@ -2593,7 +2635,6 @@ export class CloudAdapter implements FileSystemAdapter {
                     : null,
                 throughLogId
             );
-            const updates = assembleTailTransactionsFromFrames(frames);
             for (const update of updates) {
                 if (!update.length) {
                     continue;

@@ -42,6 +42,7 @@ import {
 } from '../../cloud-adapter';
 import {
     abortSignalWithTimeout,
+    buildGlyphRevisionTokenMap,
     CLOUD_SUBSCRIPTION_LAPSED_CODE,
     CLOUD_SUBSCRIPTION_LAPSED_MESSAGE,
     createMicrotaskRevisionLookup,
@@ -175,7 +176,6 @@ export {
     glyphDocumentIdsFromCoreJson,
     getCloudFontJsonFromBridge,
     assertCloudBridgeStateCanBeSaved,
-    cloneCloudFontJson,
     estimateCloudTransferTimeoutMs,
     cloneEncodedShards,
     encodedShardByteLength,
@@ -1784,13 +1784,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     Array.isArray(glyphIds) &&
                     glyphIds.length > 0
                 ) {
-                    const tokenMap = new Map<string, string>();
-                    for (const token of bridge.listGlyphRevisionTokens?.() ??
-                        []) {
-                        if (token?.glyphId && token.revision) {
-                            tokenMap.set(token.glyphId, token.revision);
-                        }
-                    }
+                    const tokenMap = buildGlyphRevisionTokenMap(bridge);
                     const changed: string[] = [];
                     const seenChanged = new Set<string>();
                     for (const glyphId of glyphIds) {

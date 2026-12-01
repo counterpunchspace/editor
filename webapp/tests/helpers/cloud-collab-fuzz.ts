@@ -2942,6 +2942,7 @@ export async function readCompiledOutlines(
     options?: {
         skipFreshCompile?: boolean;
         skipSeedHash?: boolean;
+        skipIfEditingFontUnchanged?: boolean;
         checkComposites?: boolean;
         skipReadIfNotCompileReady?: boolean;
         onlySeedHash?: boolean;
@@ -2957,6 +2958,7 @@ export async function readCompiledOutlines(
     fresh: Array<{ path: string; advance: number }> | null;
     freshHash?: string | null;
     seedHash?: string | null;
+    unchanged?: boolean;
     composites?: { mismatches: string[]; compileReady: boolean };
     tiles?: { staleNames: string[]; outlinesHash: string | null };
     error?: string;
@@ -2969,6 +2971,8 @@ export async function readCompiledOutlines(
         },
         skipFreshCompile: options?.skipFreshCompile === true,
         skipSeedHash: options?.skipSeedHash === true,
+        skipIfEditingFontUnchanged:
+            options?.skipIfEditingFontUnchanged === true,
         skipReadIfNotCompileReady: options?.skipReadIfNotCompileReady === true,
         onlySeedHash: options?.onlySeedHash === true,
         onlyComposites: options?.onlyComposites === true,

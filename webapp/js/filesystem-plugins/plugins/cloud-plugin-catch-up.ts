@@ -28,7 +28,10 @@ import {
     liveGlyphDocumentIdsFromSubset
 } from '../../cloud-live-session';
 import { isCollabTraceOn, recordCollabTrace } from '../../collab-trace';
-import { isTerminalDocumentError } from '../../cloud-adapter-support';
+import {
+    buildGlyphRevisionTokenMap,
+    isTerminalDocumentError
+} from '../../cloud-adapter-support';
 import { Logger } from '../../logger';
 
 const console = new Logger('CloudPlugin');
@@ -157,28 +160,23 @@ export const cloudPluginCatchUpMethods = {
                 ...glyphIdsFromCatalogEntries(entries)
             ])
         ];
+        let prefetchedTokens: Map<string, string> | undefined;
         if (isCatalogDoc && glyphIds.length) {
             // A layout-2 catalog entry can arrive before its glyph's revision
             // feed on a new add; wait for the revision feed so the glyph is
             // fetched once instead of twice. Only catch up here when a known
             // revision already arrived (e.g. while the glyph was tombstoned).
             const seen = this._seenGlyphRevisions;
-            let knownRevisions: Set<string> | null = null;
             glyphIds = glyphIds.filter((glyphId) => {
                 if (seen?.has(glyphId)) {
                     return true;
                 }
-                if (knownRevisions === null) {
-                    const bridge = this._activeAssetSizeBridge;
-                    knownRevisions = new Set(
-                        (bridge?.listGlyphRevisionTokens?.() ?? [])
-                            .filter((token) =>
-                                Boolean(token?.glyphId && token.revision)
-                            )
-                            .map((token) => token.glyphId)
+                if (!prefetchedTokens) {
+                    prefetchedTokens = buildGlyphRevisionTokenMap(
+                        this._activeAssetSizeBridge
                     );
                 }
-                return knownRevisions.has(glyphId);
+                return prefetchedTokens.has(glyphId);
             });
         }
         const isCoreChange =
@@ -202,7 +200,11 @@ export const cloudPluginCatchUpMethods = {
         // Catalog additions and revision stamps name glyphs this window may
         // never have opened. Fetch those shards and materialize them; a sparse
         // working-set filter would leave the peer without the owner's new glyph.
-        this._enqueueGlyphCatchUp(glyphIds, { includeUnloaded: true });
+        this._enqueueGlyphCatchUp(
+            glyphIds,
+            { includeUnloaded: true },
+            prefetchedTokens
+        );
     },
 
     _catchUpFromCoreRevisionMap(
@@ -214,12 +216,7 @@ export const cloudPluginCatchUpMethods = {
             return;
         }
         const tokens = bridge.listGlyphRevisionTokens?.() ?? [];
-        const next = new Map<string, string>();
-        for (const token of tokens) {
-            if (token?.glyphId && token.revision) {
-                next.set(token.glyphId, token.revision);
-            }
-        }
+        const next = buildGlyphRevisionTokenMap(bridge, tokens);
         const previous = this._seenGlyphRevisions;
         const snapshotReady = this._glyphRevisionSnapshotReady;
         const changed: string[] = [];
@@ -400,13 +397,7 @@ export const cloudPluginCatchUpMethods = {
             return;
         }
         const tokenByGlyphId =
-            prefetchedTokenByGlyphId ??
-            new Map(
-                (bridge.listGlyphRevisionTokens?.() ?? []).map((entry) => [
-                    entry.glyphId,
-                    entry.revision
-                ])
-            );
+            prefetchedTokenByGlyphId ?? buildGlyphRevisionTokenMap(bridge);
         const selected = requestedIds.map((glyphId) => ({
             glyphId,
             revision: this._glyphCatchUpForceBody.has(glyphId)
