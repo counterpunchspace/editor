@@ -136,15 +136,15 @@ impl EditRecorder {
     }
 }
 
-/// Load a fresh copy of `src` through the update gate, then start recording.
-fn load_batch_clone(src: &Doc, document_id: &str) -> Result<(Doc, EditRecorder), JsValue> {
-    let full_state = src
-        .transact()
-        .encode_state_as_update_v1(&StateVector::default());
+/// Decode `full_state` into a fresh `yrs::Doc` through the update gate, then start recording.
+fn load_batch_clone_from_state(
+    full_state: &[u8],
+    document_id: &str,
+) -> Result<(Doc, EditRecorder), JsValue> {
     let clone_doc = Doc::new();
     {
         let mut txn = clone_doc.transact_mut();
-        apply_update_with_integrity(&mut txn, &full_state, document_id).map_err(|error| {
+        apply_update_with_integrity(&mut txn, full_state, document_id).map_err(|error| {
             JsValue::from_str(&format!(
                 "Batch clone of {} refused: {}",
                 document_id, error
@@ -155,12 +155,29 @@ fn load_batch_clone(src: &Doc, document_id: &str) -> Result<(Doc, EditRecorder),
     Ok((clone_doc, recorder))
 }
 
+/// Load a fresh copy of `src` through the update gate, then start recording.
+#[cfg(test)]
+fn load_batch_clone(src: &Doc, document_id: &str) -> Result<(Doc, EditRecorder), JsValue> {
+    let full_state = src
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    load_batch_clone_from_state(&full_state, document_id)
+}
+
 fn clone_current_ydoc() -> Result<(Doc, EditRecorder), JsValue> {
-    let guard = Y_DOC.lock().unwrap();
-    let doc = guard
-        .as_ref()
-        .ok_or_else(|| JsValue::from_str("Y.Doc not initialized"))?;
-    load_batch_clone(doc, FONT_CORE_DOCUMENT_ID)
+    // CW-05: drop `Y_DOC` lock before decoding / `apply_update_with_integrity`
+    // (which acquires `BROKEN_DOCUMENTS`).
+    let full_state = {
+        let guard = Y_DOC.lock().unwrap();
+        let doc = guard
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("Y.Doc not initialized"))?;
+        let state = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        state
+    };
+    load_batch_clone_from_state(&full_state, FONT_CORE_DOCUMENT_ID)
 }
 
 fn glyph_shards_active() -> bool {
@@ -174,24 +191,24 @@ struct ClonedGlyphDoc {
     edits: EditRecorder,
 }
 
-fn clone_glyph_doc(glyph_id: &str, glyph_name: &str, src: &Doc) -> Result<ClonedGlyphDoc, JsValue> {
-    let (doc, edits) = load_batch_clone(src, &glyph_document_id(glyph_id))?;
-    Ok(ClonedGlyphDoc {
-        glyph_id: glyph_id.to_string(),
-        glyph_name: glyph_name.to_string(),
-        doc,
-        edits,
-    })
-}
-
 fn clone_glyph_doc_by_id(glyph_id: &str, name: &str) -> Result<Option<ClonedGlyphDoc>, JsValue> {
-    let live_clone = {
+    // CW-05: snapshot state bytes under `GLYPH_DOCS` lock and drop it before
+    // decoding / `apply_update_with_integrity` (`BROKEN_DOCUMENTS`).
+    let live_state = {
         let docs = GLYPH_DOCS.lock().unwrap();
-        docs.get(glyph_id)
-            .map(|src| clone_glyph_doc(glyph_id, name, src))
+        docs.get(glyph_id).map(|src| {
+            src.transact()
+                .encode_state_as_update_v1(&StateVector::default())
+        })
     };
-    if let Some(res) = live_clone {
-        return res.map(Some);
+    if let Some(full_state) = live_state {
+        let (doc, edits) = load_batch_clone_from_state(&full_state, &glyph_document_id(glyph_id))?;
+        return Ok(Some(ClonedGlyphDoc {
+            glyph_id: glyph_id.to_string(),
+            glyph_name: name.to_string(),
+            doc,
+            edits,
+        }));
     }
     let dormant_bytes = DORMANT_GLYPH_STATES.lock().unwrap().get(glyph_id).cloned();
     if let Some(bytes) = dormant_bytes {

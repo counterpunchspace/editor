@@ -498,6 +498,9 @@ where
     R: Deref<Target = babelfont::Font>,
     F: FnOnce(&[String]) -> Result<R, JsValue>,
 {
+    if glyph_names.is_empty() {
+        return Ok("[]".to_string());
+    }
     // Normalize location for cache key comparison
     let normalized_location = normalize_location_json(location_json);
     let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
@@ -1148,6 +1151,9 @@ where
     R: Deref<Target = babelfont::Font>,
     F: FnOnce(&[String]) -> Result<R, JsValue>,
 {
+    if glyph_names.is_empty() {
+        return Ok(0u32.to_le_bytes().to_vec());
+    }
     let normalized_location = normalize_location_json(location_json);
     let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
 
@@ -1870,5 +1876,22 @@ mod tests {
             assert_eq!(c.order[0], "C");
         }
         clear_outline_cache();
+    }
+
+    #[test]
+    fn m28_empty_glyph_names_short_circuit_without_loading_font() {
+        clear_outline_cache();
+        let json = get_glyphs_outlines_with_loader::<&babelfont::Font, _>(&[], "{}", true, |_| {
+            panic!("load_font must not be called for empty glyph_names")
+        })
+        .expect("empty glyph_names should return empty JSON array");
+        assert_eq!(json, "[]");
+
+        let binary =
+            get_glyphs_overview_binary_with_loader::<&babelfont::Font, _>(&[], "{}", |_| {
+                panic!("load_font must not be called for empty glyph_names")
+            })
+            .expect("empty glyph_names should return empty binary header");
+        assert_eq!(binary, 0u32.to_le_bytes().to_vec());
     }
 }

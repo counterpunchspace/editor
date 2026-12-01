@@ -141,10 +141,11 @@ async function rememberExportDestination(
     storageKey: string | null,
     handle: FileSystemFileHandle
 ): Promise<void> {
-    destination = { storageKey, handle };
     if (!storageKey) {
+        destination = null;
         return;
     }
+    destination = { storageKey, handle };
 
     try {
         await set(storageKey, handle);
@@ -161,7 +162,7 @@ async function getExportDestinationForFont(
     currentFont: CurrentFont
 ): Promise<FileSystemFileHandle | null> {
     const storageKey = getExportDestinationStorageKey(currentFont);
-    if (destination?.storageKey === storageKey) {
+    if (storageKey !== null && destination?.storageKey === storageKey) {
         return destination.handle;
     }
     destination = null;

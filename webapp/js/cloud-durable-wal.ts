@@ -255,12 +255,12 @@ export class CloudDurableWal {
                     if (typeof key !== 'string') {
                         continue;
                     }
+                    this._rememberAcknowledged(key);
                     const deletedRecord = this._records.delete(key);
                     const deletedPending = this._pendingDeletes.delete(key);
                     if (deletedRecord || deletedPending) {
                         this._unpersisted.delete(key);
                         this._heldStaged.delete(key);
-                        this._rememberAcknowledged(key);
                         changed = true;
                     }
                 }

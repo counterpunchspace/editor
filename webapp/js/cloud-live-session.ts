@@ -741,13 +741,7 @@ export class CloudLiveSession {
         this._writeAccessLostHandling = (async () => {
             // The queued packets stay in the write-ahead log; only the
             // in-memory sending stops.
-            for (const outbox of this._httpOutboxes.values()) {
-                if (outbox.retryTimer) {
-                    clearTimeout(outbox.retryTimer);
-                    this._timers.delete(outbox.retryTimer);
-                    outbox.retryTimer = null;
-                }
-            }
+            this._clearHttpOutboxRetryTimers();
             for (const adapter of this._allAdapters()) {
                 adapter.keepUnsentEditsWhileReadOnly?.();
             }
@@ -1703,6 +1697,20 @@ export class CloudLiveSession {
                 }
             }
         }
+        for (const documentId of [...this._connectRetryTimers.keys()]) {
+            if (!desired.has(documentId)) {
+                this._clearConnectRetry(documentId);
+            }
+        }
+        for (const documentId of [...this._erroredDocuments.keys()]) {
+            if (
+                documentId !== READY_BARRIER_ERROR_KEY &&
+                !documentId.startsWith('http:') &&
+                !desired.has(documentId)
+            ) {
+                this._clearDocumentError(documentId);
+            }
+        }
         if (droppedGlyphIds.size) {
             // Edits the closed socket had not confirmed go out over HTTP,
             // queued now so no later edit of that glyph overtakes them.
@@ -2013,6 +2021,9 @@ export class CloudLiveSession {
             if (isSignedOutCloudCredentialError(error)) {
                 this._signedOut = true;
                 this._clearHttpOutboxRetryTimers();
+                for (const documentId of [...this._connectRetryTimers.keys()]) {
+                    this._cancelConnectRetryTimer(documentId);
+                }
                 this._notifyHttpFlushWaiters();
                 this._emitTransferActivity();
                 for (const adapter of this._allAdapters()) {
@@ -2572,6 +2583,8 @@ export class CloudLiveSession {
     private _scheduleConnectRetry(documentId: string): void {
         if (
             this._disconnected ||
+            this._signedOut ||
+            this._accessRevoked ||
             !retriesConnect(documentId) ||
             !this._desiredDocumentIds.has(documentId) ||
             this._adapters.has(documentId) ||

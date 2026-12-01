@@ -1497,7 +1497,11 @@ const LAYER_SHAPES_DUMP_MAX_CHARS: usize = 8192;
 fn compact_json_for_error(value: &serde_json::Value, max_chars: usize) -> String {
     let mut dump = serde_json::to_string(value).unwrap_or_else(|_| "unserializable".to_string());
     if dump.len() > max_chars {
-        dump.truncate(max_chars);
+        let mut end = max_chars;
+        while end > 0 && !dump.is_char_boundary(end) {
+            end -= 1;
+        }
+        dump.truncate(end);
         dump.push_str("…(truncated)");
     }
     dump
@@ -6545,6 +6549,7 @@ fn install_native_font_cache(font: babelfont::Font) {
 /// linear memory is released before installing a new font.
 fn clear_derived_font_caches() {
     *SUBSET_FONT_CACHE.lock().unwrap() = None;
+    SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
     *FILTERED_FONT_CACHE.lock().unwrap() = None;
     *GSUB_CLOSURE_GRAPH_CACHE.lock().unwrap() = None;
     invalidate_last_compiled_ttf();
@@ -6925,9 +6930,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         }
     };
 
-    for name in &touched_names {
-        glyph_outlines::clear_outline_cache_for_glyph(name);
-    }
+    glyph_outlines::clear_outline_cache_for_glyphs(touched_names.iter().map(String::as_str));
     *CANONICAL_JSON_CACHE.lock().unwrap() = None;
     clear_preview_overlay_internal();
 
@@ -7377,17 +7380,15 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
     let font_cache_was_current = FONT_CACHE_EPOCH.load(Ordering::Relaxed)
         == FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
     let patched_font_cache = font_cache_was_current
-        && (patch_native_font_kerning_from_canonical(refresh_master_kerning, refresh_kern_groups)
-            .is_some()
-            || patch_native_font_kerning_from_json(
-                refresh_master_kerning,
-                refresh_kern_groups,
-                masters_json.as_ref(),
-                format_specific_json.as_ref(),
-                first_kern_groups_json.as_ref(),
-                second_kern_groups_json.as_ref(),
-            )
-            .is_some());
+        && patch_native_font_kerning_from_json(
+            refresh_master_kerning,
+            refresh_kern_groups,
+            masters_json.as_ref(),
+            format_specific_json.as_ref(),
+            first_kern_groups_json.as_ref(),
+            second_kern_groups_json.as_ref(),
+        )
+        .is_some();
     if !patched_font_cache && !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
         *FONT_CACHE.lock().unwrap() = None;
     }
@@ -7552,63 +7553,76 @@ fn deserialize_optional_or_default<T: DeserializeOwned + Default>(
     }
 }
 
-fn apply_kerning_fields_to_native_font(
-    font: &mut babelfont::Font,
-    refresh_master_kerning: bool,
-    refresh_kern_groups: bool,
-    format_specific_json: Option<&serde_json::Value>,
-    first_kern_groups_json: Option<&serde_json::Value>,
-    second_kern_groups_json: Option<&serde_json::Value>,
-) -> Option<()> {
-    if refresh_master_kerning {
-        font.format_specific = deserialize_optional_or_default(format_specific_json)?;
-    }
-    if refresh_kern_groups {
-        font.first_kern_groups = deserialize_optional_or_default(first_kern_groups_json)?;
-        font.second_kern_groups = deserialize_optional_or_default(second_kern_groups_json)?;
-    }
-    Some(())
-}
-
 /// Copy the kerning-related fields of the canonical JSON into the native font,
-/// deserialized exactly as a full rebuild would (each is a plain
-/// `#[serde(default)]` field of `babelfont::Font`).
+/// deserialized outside any `FONT_CACHE` lock (CW-05).
+#[cfg(test)]
 fn patch_native_font_kerning_from_canonical(
     refresh_master_kerning: bool,
     refresh_kern_groups: bool,
 ) -> Option<()> {
-    let (masters, format_specific, first_kern_groups, second_kern_groups) = {
+    let (masters_json, format_specific_json, first_kern_groups_json, second_kern_groups_json) = {
         let canonical_lock = CANONICAL_JSON_CACHE.lock().unwrap();
         let canonical = canonical_lock.as_ref()?;
-        let masters = if refresh_master_kerning {
-            Some(deserialize_optional_or_default(canonical.get("masters"))?)
-        } else {
-            None
-        };
-        let format_specific = refresh_master_kerning
-            .then(|| canonical.get("format_specific").cloned())
-            .flatten();
-        let first = refresh_kern_groups
-            .then(|| canonical.get("first_kern_groups").cloned())
-            .flatten();
-        let second = refresh_kern_groups
-            .then(|| canonical.get("second_kern_groups").cloned())
-            .flatten();
-        (masters, format_specific, first, second)
+        (
+            refresh_master_kerning
+                .then(|| canonical.get("masters").cloned())
+                .flatten(),
+            refresh_master_kerning
+                .then(|| canonical.get("format_specific").cloned())
+                .flatten(),
+            refresh_kern_groups
+                .then(|| canonical.get("first_kern_groups").cloned())
+                .flatten(),
+            refresh_kern_groups
+                .then(|| canonical.get("second_kern_groups").cloned())
+                .flatten(),
+        )
     };
-    let mut font_lock = FONT_CACHE.lock().unwrap();
-    let font = Arc::make_mut(font_lock.as_mut()?);
-    if let Some(masters) = masters {
-        font.masters = masters;
-    }
-    apply_kerning_fields_to_native_font(
-        font,
+    patch_native_font_kerning_from_json(
         refresh_master_kerning,
         refresh_kern_groups,
-        format_specific.as_ref(),
-        first_kern_groups.as_ref(),
-        second_kern_groups.as_ref(),
+        masters_json.as_ref(),
+        format_specific_json.as_ref(),
+        first_kern_groups_json.as_ref(),
+        second_kern_groups_json.as_ref(),
     )
+}
+
+fn deserialize_master_kerning_patches(
+    masters_val: &serde_json::Value,
+) -> Option<Vec<(Option<String>, babelfont::Master)>> {
+    let masters_arr = masters_val.as_array()?;
+    let mut out = Vec::with_capacity(masters_arr.len());
+    for master in masters_arr {
+        let obj = master.as_object()?;
+        let explicit_id = match obj.get("id") {
+            Some(val) => Some(val.as_str()?.to_string()),
+            None => None,
+        };
+        let mut minimal = serde_json::Map::with_capacity(5);
+        minimal.insert(
+            "id".to_string(),
+            serde_json::Value::String(explicit_id.clone().unwrap_or_default()),
+        );
+        minimal.insert(
+            "name".to_string(),
+            serde_json::Value::Object(serde_json::Map::new()),
+        );
+        minimal.insert(
+            "metrics".to_string(),
+            serde_json::Value::Object(serde_json::Map::new()),
+        );
+        if let Some(kerning) = obj.get("kerning") {
+            minimal.insert("kerning".to_string(), kerning.clone());
+        }
+        if let Some(kerning_rtl) = obj.get("kerning_rtl") {
+            minimal.insert("kerning_rtl".to_string(), kerning_rtl.clone());
+        }
+        let parsed: babelfont::Master =
+            deserialize_json(&serde_json::Value::Object(minimal)).ok()?;
+        out.push((explicit_id, parsed));
+    }
+    Some(out)
 }
 
 fn patch_native_font_kerning_from_json(
@@ -7619,34 +7633,67 @@ fn patch_native_font_kerning_from_json(
     first_kern_groups_json: Option<&serde_json::Value>,
     second_kern_groups_json: Option<&serde_json::Value>,
 ) -> Option<()> {
+    // CW-05: perform all fallible JSON deserialization BEFORE acquiring
+    // `FONT_CACHE.lock()` so a malformed payload never holds the lock or
+    // leaves `FONT_CACHE` half-mutated.
+    let incoming_masters = if refresh_master_kerning {
+        match masters_json {
+            Some(masters_val) => Some(deserialize_master_kerning_patches(masters_val)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let incoming_format_specific = if refresh_master_kerning {
+        Some(deserialize_optional_or_default(format_specific_json)?)
+    } else {
+        None
+    };
+    let incoming_first_kern_groups = if refresh_kern_groups {
+        Some(deserialize_optional_or_default(first_kern_groups_json)?)
+    } else {
+        None
+    };
+    let incoming_second_kern_groups = if refresh_kern_groups {
+        Some(deserialize_optional_or_default(second_kern_groups_json)?)
+    } else {
+        None
+    };
+
     let mut font_lock = FONT_CACHE.lock().unwrap();
-    let font = Arc::make_mut(font_lock.as_mut()?);
-    if refresh_master_kerning {
-        if let Some(masters_val) = masters_json {
-            let incoming_masters: Vec<babelfont::Master> = deserialize_json(masters_val).ok()?;
-            if font.masters.len() != incoming_masters.len()
-                || font
-                    .masters
-                    .iter()
-                    .zip(incoming_masters.iter())
-                    .any(|(existing, incoming)| existing.id != incoming.id)
-            {
-                return None;
-            }
-            for (existing, incoming) in font.masters.iter_mut().zip(incoming_masters.into_iter()) {
-                existing.kerning = incoming.kerning;
-                existing.kerning_rtl = incoming.kerning_rtl;
-            }
+    let font_arc = font_lock.as_mut()?;
+    if let Some(ref incoming) = incoming_masters {
+        if font_arc.masters.len() != incoming.len()
+            || font_arc
+                .masters
+                .iter()
+                .zip(incoming.iter())
+                .any(|(existing, (explicit_id, _))| {
+                    explicit_id
+                        .as_deref()
+                        .is_some_and(|id| id != existing.id.as_str())
+                })
+        {
+            return None;
         }
     }
-    apply_kerning_fields_to_native_font(
-        font,
-        refresh_master_kerning,
-        refresh_kern_groups,
-        format_specific_json,
-        first_kern_groups_json,
-        second_kern_groups_json,
-    )
+    let font = Arc::make_mut(font_arc);
+    if let Some(incoming) = incoming_masters {
+        for (existing, (_, inc)) in font.masters.iter_mut().zip(incoming.into_iter()) {
+            existing.kerning = inc.kerning;
+            existing.kerning_rtl = inc.kerning_rtl;
+        }
+    }
+    if let Some(format_specific) = incoming_format_specific {
+        font.format_specific = format_specific;
+    }
+    if let Some(first_kern_groups) = incoming_first_kern_groups {
+        font.first_kern_groups = first_kern_groups;
+    }
+    if let Some(second_kern_groups) = incoming_second_kern_groups {
+        font.second_kern_groups = second_kern_groups;
+    }
+    Some(())
 }
 
 fn refresh_top_level_caches_from_ydoc<T: ReadTxn>(txn: &T, keys: &[&str]) -> Result<(), JsValue> {
@@ -8843,6 +8890,7 @@ pub fn clear_font_cache() {
     LAYOUT_CLOSURE_CACHE.lock().unwrap().clear();
     *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
     *LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = None;
+    COMPILE_FEATURE_OVERLAY.lock().unwrap().clear();
     clear_derived_font_caches();
     reset_debug_font_caches_with_fingerprint(None);
     FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -23478,5 +23526,84 @@ mod tests {
         }
 
         clear_font_cache();
+    }
+
+    #[test]
+    fn m28_compact_json_for_error_truncates_safely_on_multibyte_utf8() {
+        // Build a string whose UTF-8 byte boundary does not align with `max_chars`
+        // (each 'ب' is 2 bytes, '—' is 3 bytes).
+        let text = format!("{}—{}", "ب".repeat(10), "ب".repeat(10));
+        let value = serde_json::json!({ "note": text });
+        // Try every small byte limit across the multi-byte sequences so we hit
+        // interior bytes of 2-byte and 3-byte UTF-8 characters.
+        for max_bytes in 1..40 {
+            let truncated = compact_json_for_error(&value, max_bytes);
+            assert!(
+                truncated.ends_with("…(truncated)"),
+                "expected truncation suffix at max_bytes={max_bytes}: {truncated}"
+            );
+        }
+    }
+
+    #[test]
+    fn m28_patch_native_font_kerning_from_json_is_atomic_on_malformed_groups() {
+        clear_font_cache();
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let font: babelfont::Font = serde_json::from_value(font_json.clone()).unwrap();
+        let original_master_id = font.masters[0].id.clone();
+        install_native_font_cache(font);
+        LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
+
+        let mut updated_masters = font_json["masters"].clone();
+        updated_masters[0]["kerning"] = serde_json::json!([["A", "A", -40]]);
+        let malformed_second_groups = serde_json::json!("not-a-map");
+
+        let res = patch_native_font_kerning_from_json(
+            true,
+            true,
+            Some(&updated_masters),
+            Some(&serde_json::json!({ "com.test.key": 1 })),
+            Some(&serde_json::json!({ "kernA": ["A"] })),
+            Some(&malformed_second_groups),
+        );
+        assert!(
+            res.is_none(),
+            "malformed second_kern_groups must fail patch"
+        );
+        let guard = FONT_CACHE.lock().unwrap();
+        let cached = guard.as_ref().expect("FONT_CACHE remains populated");
+        assert_eq!(cached.masters[0].id, original_master_id);
+        assert!(
+            cached.masters[0].kerning.is_empty(),
+            "failed kerning patch must not partially mutate master.kerning"
+        );
+        assert!(
+            cached.first_kern_groups.is_empty(),
+            "failed kerning patch must not partially mutate first_kern_groups"
+        );
+        assert!(
+            !cached.format_specific.contains_key("com.test.key"),
+            "failed kerning patch must not partially mutate format_specific"
+        );
+        drop(guard);
+        clear_font_cache();
+    }
+
+    #[test]
+    fn m28_clear_font_cache_resets_compile_feature_overlay_and_subset_epoch() {
+        clear_font_cache();
+        set_compile_feature_overlay("feature kern { pos A A -25; } kern;");
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(42, Ordering::Relaxed);
+        clear_derived_font_caches();
+        assert_eq!(
+            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
+            0,
+            "clear_derived_font_caches must reset SUBSET_FONT_CACHE_BUILT_AT_EPOCH"
+        );
+        clear_font_cache();
+        assert!(
+            COMPILE_FEATURE_OVERLAY.lock().unwrap().is_empty(),
+            "clear_font_cache must clear COMPILE_FEATURE_OVERLAY"
+        );
     }
 }

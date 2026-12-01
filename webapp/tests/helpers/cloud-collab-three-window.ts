@@ -520,7 +520,11 @@ export async function overviewTileDigest(
     page: Page,
     glyphNames: string[],
     location: Record<string, number>,
-    options?: { skipFixedOutlines?: boolean; onlyFixedOutlines?: boolean }
+    options?: {
+        skipFixedOutlines?: boolean;
+        deferFixedOutlinesUntilClean?: boolean;
+        onlyFixedOutlines?: boolean;
+    }
 ): Promise<{ staleNames: string[]; outlinesHash: string | null }> {
     const raw = await collectBinaryFacts(page, {
         onlyTiles: true,
@@ -528,6 +532,8 @@ export async function overviewTileDigest(
             glyphNames,
             fixedLocation: location,
             skipFixedOutlines: options?.skipFixedOutlines === true,
+            deferFixedOutlinesUntilClean:
+                options?.deferFixedOutlinesUntilClean === true,
             onlyFixedOutlines: options?.onlyFixedOutlines === true
         }
     });

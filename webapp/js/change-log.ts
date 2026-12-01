@@ -1429,17 +1429,33 @@ export function resolveHistoryTargetItem(
     const glyphName = options.glyphName ?? null;
     const drawingId = options.layerId ?? null;
     const historyTargetKey = options.historyTargetKey ?? null;
-
-    return selectHistoryTarget(
-        buildHistoryStackItems(entries, {
-            glyphName,
-            layerId: drawingId,
-            includeUndone: true,
-            historyTargetKey,
-            surface: options.surface ?? null
-        }),
-        options.historyAction
-    );
+    const surface = inferHistoryUndoSurface({
+        glyphName,
+        layerId: drawingId,
+        historyTargetKey,
+        surface: options.surface ?? null
+    });
+    const state = computeHistoryState(entries);
+    const matching: MutableHistoryStackItem[] = [];
+    for (const itemId of state.orderedItemIds) {
+        const item = state.itemsById.get(itemId);
+        if (!item) {
+            continue;
+        }
+        if (
+            surface &&
+            !historyItemMatchesSurface(item, surface, {
+                glyphName,
+                layerId: drawingId,
+                historyTargetKey
+            })
+        ) {
+            continue;
+        }
+        matching.push(item);
+    }
+    const selected = selectHistoryTarget(matching, options.historyAction);
+    return selected ? stripMutableHistoryItem(selected) : null;
 }
 
 type HistoryTargetCandidate = Pick<

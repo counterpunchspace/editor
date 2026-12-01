@@ -1508,7 +1508,9 @@ test.describe('cloud collaboration fuzz', () => {
                                                     window.page,
                                                     FUZZ_GLYPHS,
                                                     FUZZ_COMPARE_LOCATION,
-                                                    { skipFixedOutlines: true }
+                                                    {
+                                                        deferFixedOutlinesUntilClean: true
+                                                    }
                                                 );
                                             return tileDigest.staleNames;
                                         },
@@ -1553,11 +1555,19 @@ test.describe('cloud collaboration fuzz', () => {
                             rawBinary,
                             tileDigest: initialTileDigest
                         } = await readOutlinesAndBinary();
+                        // Start M's Node-side binary-vs-model verification as
+                        // soon as `rawBinary` arrives so its CPU work overlaps
+                        // M's `settleTiles` and all 4 peer windows.
+                        const binaryCheckPromise = isReference
+                            ? checkBinaryForWindow(window, rawBinary)
+                            : null;
+                        binaryCheckPromise?.catch(() => {});
                         const tileDigest = await settleTiles(initialTileDigest);
                         return {
                             window,
                             compiled,
                             rawBinary,
+                            binaryCheckPromise,
                             compMs,
                             waitCMs,
                             outMs,
@@ -1577,7 +1587,8 @@ test.describe('cloud collaboration fuzz', () => {
                 // peer async editing-compile catch-up polling (independent once
                 // `referenceRun` is captured).
                 await Promise.all([
-                    checkBinaryForWindow(windows[0], results[0].rawBinary),
+                    results[0].binaryCheckPromise ??
+                        checkBinaryForWindow(windows[0], results[0].rawBinary),
                     ...results.slice(1).map(async (entry) => {
                         if (
                             !entry.compiled.error &&

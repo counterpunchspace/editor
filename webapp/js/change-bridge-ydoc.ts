@@ -42,7 +42,8 @@ import {
     yMapForEach,
     yMapGet,
     yMapHas,
-    yMapKeys
+    yMapKeys,
+    yMapSize
 } from './yjs-prelim';
 
 type Unsafe = ReturnType<typeof JSON.parse>;
@@ -1246,12 +1247,12 @@ function getOrderedMapEntries(
     const included = new Set<string>();
 
     if (orderValue instanceof Y.Array) {
-        for (const value of orderValue.toArray()) {
+        for (const value of yArrayToArray(orderValue)) {
             const id = String(value);
             if (included.has(id)) {
                 continue;
             }
-            const entry = map.get(id);
+            const entry = yMapGet(map, id);
             if (entry !== undefined) {
                 entries.push([id, entry]);
                 included.add(id);
@@ -1259,7 +1260,7 @@ function getOrderedMapEntries(
         }
     }
 
-    map.forEach((entry: unknown, id: string) => {
+    yMapForEach(map, (entry: unknown, id: string) => {
         if (!included.has(id)) {
             entries.push([id, entry]);
         }
@@ -1271,7 +1272,7 @@ function getOrderedMapEntries(
 function fromYGlyphMap(glyphMap: Y.Map<unknown>): Record<string, unknown> {
     const glyphJson: Record<string, unknown> = {};
 
-    glyphMap.forEach((value: unknown, key: string) => {
+    yMapForEach(glyphMap, (value: unknown, key: string) => {
         if (key === 'codepoints' && isYMap(value)) {
             glyphJson[key] = membershipMapToArray(value, true);
         } else if (key !== 'layers' && key !== 'layerOrder') {
@@ -1279,12 +1280,12 @@ function fromYGlyphMap(glyphMap: Y.Map<unknown>): Record<string, unknown> {
         }
     });
 
-    const drawingsMap = glyphMap.get('layers');
+    const drawingsMap = yMapGet(glyphMap, 'layers');
     if (drawingsMap instanceof Y.Map) {
         const drawings: Record<string, unknown>[] = [];
         for (const [drawingId, drawingValue] of getOrderedMapEntries(
             drawingsMap,
-            glyphMap.get('layerOrder')
+            yMapGet(glyphMap, 'layerOrder')
         )) {
             const drawingJson = fromYDrawing(drawingValue);
             if (!isPlainObject(drawingJson)) {
@@ -1438,7 +1439,7 @@ function fromYDrawingMap(drawingMap: Y.Map<unknown>): Record<string, unknown> {
     const obj: Record<string, unknown> = {};
 
     // Non-indexed-map keys
-    drawingMap.forEach((v: unknown, k: string) => {
+    yMapForEach(drawingMap, (v: unknown, k: string) => {
         if (
             k !== 'anchorsById' &&
             k !== 'anchorOrder' &&
@@ -1461,7 +1462,7 @@ function fromYDrawingMap(drawingMap: Y.Map<unknown>): Record<string, unknown> {
             if (
                 k === DRAWING_FORMAT_SPECIFIC_KEY &&
                 v instanceof Y.Map &&
-                v.size === 0
+                yMapSize(v) === 0
             ) {
                 return;
             }
@@ -1470,7 +1471,7 @@ function fromYDrawingMap(drawingMap: Y.Map<unknown>): Record<string, unknown> {
     });
 
     const readShapesArray = (): unknown[] | undefined => {
-        const shapes = drawingMap.get('shapes');
+        const shapes = yMapGet(drawingMap, 'shapes');
         if (shapes instanceof Y.Array) {
             return fromYType(shapes) as unknown[];
         }
@@ -1497,7 +1498,7 @@ function fromYDrawingMap(drawingMap: Y.Map<unknown>): Record<string, unknown> {
     if (anchorOrder) {
         const anchors: unknown[] = [];
         for (const anchorId of anchorOrder.ids) {
-            const anchorVal = anchorOrder.byId.get(anchorId);
+            const anchorVal = yMapGet(anchorOrder.byId, anchorId);
             if (anchorVal === undefined) {
                 throw new MissingDrawingError(
                     `Indexed-map integrity error: anchorOrder references missing anchor id ${anchorId}.`
@@ -1532,7 +1533,7 @@ function fromYDrawingMap(drawingMap: Y.Map<unknown>): Record<string, unknown> {
     if (guideOrder) {
         const guides: unknown[] = [];
         for (const guideId of guideOrder.ids) {
-            const guideVal = guideOrder.byId.get(guideId);
+            const guideVal = yMapGet(guideOrder.byId, guideId);
             if (guideVal === undefined) {
                 throw new MissingDrawingError(
                     `Indexed-map integrity error: guideOrder references missing guide id ${guideId}.`
@@ -1562,7 +1563,7 @@ function readFlatDrawingList(
     drawingMap: Y.Map<unknown>,
     arrayKey: 'anchors' | 'guides'
 ): unknown[] | null {
-    const flat = drawingMap.get(arrayKey);
+    const flat = yMapGet(drawingMap, arrayKey);
     if (flat === undefined) {
         return null;
     }
@@ -1585,8 +1586,8 @@ function readIndexedMapOrder(
     arrayKey: 'anchors' | 'guides'
 ): { byId: Y.Map<unknown>; ids: string[] } | null {
     const mapping = INDEXED_MAP_KEYS[arrayKey]!;
-    const byId = drawingMap.get(mapping.byId);
-    const order = drawingMap.get(mapping.order);
+    const byId = yMapGet(drawingMap, mapping.byId);
+    const order = yMapGet(drawingMap, mapping.order);
     if (byId === undefined && order === undefined) {
         return null;
     }
@@ -1653,7 +1654,7 @@ function readKeyedPairOrder(
     const deleted: string[] = [];
     const repeated: string[] = [];
     const listed = new Set<string>();
-    for (const id of order.toArray()) {
+    for (const id of yArrayToArray(order)) {
         if (typeof id !== 'string') {
             throw new MissingDrawingError(
                 `The ${arrayKey} are damaged in the document: ${mapping.order} holds a value that is not an id.`
@@ -2753,6 +2754,69 @@ function deleteNormalizedShapePath(
         writeDrawingGeometry(drawingMap, [], toYType);
         return true;
     }
+
+    // Fast path for non-topology shape metadata deletes (mirrors
+    // `writeNormalizedShapePath`): update only that shape's `shapeDataById`
+    // entry in place instead of reconstructing and rewriting every path and
+    // node in the drawing.
+    if (
+        rest.length >= 3 &&
+        rest[2] !== 'nodes' &&
+        rest[2] !== 'closed' &&
+        rest[2] !== 'id'
+    ) {
+        const topology = getDrawingTopology(drawingMap);
+        const shapeIndex = Number(rest[1]);
+        if (
+            !Number.isInteger(shapeIndex) ||
+            shapeIndex < 0 ||
+            shapeIndex >= topology.shapes.length
+        ) {
+            return false;
+        }
+        const topoShape = topology.shapes[shapeIndex];
+        const shapeDataMap = yMapGet(drawingMap, DRAWING_SHAPE_DATA_KEY);
+        if (!isYMap(shapeDataMap)) {
+            throw new DrawingGeometryIntegrityError(
+                shapeDataMap === undefined
+                    ? `The drawing’s geometry has no ${DRAWING_SHAPE_DATA_KEY} map.`
+                    : `The drawing’s ${DRAWING_SHAPE_DATA_KEY} is not a map.`
+            );
+        }
+        const currentEntry = yMapGet(shapeDataMap, topoShape.id);
+        const currentPlain =
+            currentEntry === undefined ? undefined : fromYType(currentEntry);
+        if (!isPlainObject(currentPlain)) {
+            throw new DrawingGeometryIntegrityError(
+                currentEntry === undefined
+                    ? `Missing data for ${topoShape.k === 'P' ? 'path' : 'component'} ${topoShape.id}.`
+                    : `The data of shape ${topoShape.id} is not a map.`
+            );
+        }
+        const nextData: Record<string, unknown> = { ...currentPlain };
+        if (deleteDeepValue(nextData, rest.slice(2))) {
+            const normalized = normalizeValueForYDocWrite(nextData) as Record<
+                string,
+                unknown
+            >;
+            if (
+                topoShape.k === 'C' &&
+                typeof normalized.reference !== 'string'
+            ) {
+                throw new TypeError(
+                    'Shape must be a path with nodes or a component with reference.'
+                );
+            }
+            delete normalized.id;
+            if (isYMap(currentEntry)) {
+                replaceYMapContents(currentEntry, normalized);
+            } else {
+                shapeDataMap.set(topoShape.id, toYType(normalized));
+            }
+        }
+        return true;
+    }
+
     const shapes = readDrawingGeometry(drawingMap);
     if (!shapes) {
         return false;

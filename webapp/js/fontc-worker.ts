@@ -151,6 +151,7 @@ function resetWorkerClosureSentinels(
     cachedPreviewClosureGlyphCount = null;
     hasStagedPreviewDrawingOverlay = false;
     hasStagedPreviewKerningOverlay = false;
+    lastAppliedCompileFeatureOverlay = '';
     if (epochAction === 'bump') {
         fontCacheEpoch += 1;
     } else if (epochAction === 'zero') {
@@ -936,11 +937,6 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
         }
 
         if (data.type === 'compile') {
-            self.postMessage({
-                type: 'debug',
-                message: `[Worker] Entered type=compile handler, initialized=${initialized}`
-            });
-
             if (!requireInitialized(data.id)) {
                 return;
             }
@@ -967,12 +963,6 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 // Explicit export compilation for a Python-produced font. Editor
                 // commits compile from the worker's Yjs-backed cache instead.
 
-                // Send debug info to main thread
-                self.postMessage({
-                    type: 'debug',
-                    message: `Before compile: JSON ${cleanedJson.length} bytes, options: ${JSON.stringify(data.options)}`
-                });
-
                 const wasmCompileBridgeSpanId = timelineSpanStart(
                     'font.worker.compile.invokeWasm'
                 );
@@ -987,11 +977,6 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     timelineSpanEnd(wasmCompileBridgeSpanId);
                 }
                 const endTime = performance.now();
-
-                self.postMessage({
-                    type: 'debug',
-                    message: `After compile: ttfBytes type=${typeof ttfBytes}, length=${ttfBytes?.length || 0}, constructor=${ttfBytes?.constructor?.name || 'unknown'}`
-                });
 
                 console.log(
                     `[Fontc Worker] Compiled in ${(endTime - startTime).toFixed(0)}ms`

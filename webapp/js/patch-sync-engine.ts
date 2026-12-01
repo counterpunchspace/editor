@@ -1684,7 +1684,11 @@ export class PatchSyncEngine {
      * Undo replays stored values, so replaying an item over a later
      * collaborator edit of the same path would silently revert their work.
      */
-    private _collaboratorTouches: Array<{ seq: number; path: string }> = [];
+    private _collaboratorTouches: Array<{
+        seq: number;
+        path: string;
+        segments?: string[];
+    }> = [];
     /**
      * Glyphs in which a collaborator added, removed or replaced a drawing,
      * by change-log index. Undoing a structural edit of the glyph’s other
@@ -1702,7 +1706,7 @@ export class PatchSyncEngine {
      */
     private _droppedCollaboratorTouchMaxSeq: number | null = null;
     /** Room baselines of the undo or redo being replayed, so rooms it reaches through dependent composites are sent too. */
-    private _historyReplayBaselines: Map<string, Uint8Array> | null = null;
+    private _historyReplayBaselines: Set<string> | null = null;
     /** Dependent composite drawings the current replay recomposed outside the item's own entries. */
     private _historyReplayDependentTargets: WorkerReplayTarget[] = [];
     private _historyReplayDependentRollbacks: Array<{
@@ -7339,14 +7343,11 @@ export class PatchSyncEngine {
         return extra.length ? [...new Set([primary, ...extra])] : [primary];
     }
 
-    private _captureDocumentBaselines(
-        documentIds: string[]
-    ): Map<string, Uint8Array> {
-        const baselines = new Map<string, Uint8Array>();
+    private _captureDocumentBaselines(documentIds: string[]): Set<string> {
+        const baselines = new Set<string>();
         for (const documentId of documentIds) {
-            const doc = this._docForId(documentId);
-            if (doc) {
-                baselines.set(documentId, Y.encodeStateVector(doc));
+            if (this._docForId(documentId)) {
+                baselines.add(documentId);
             }
         }
         return baselines;
@@ -7357,9 +7358,7 @@ export class PatchSyncEngine {
      * first, then any other room it reached. A room that changed without an
      * entry of its own (a revision stamp) is described whole, never skipped.
      */
-    private _emitCanonicalLocalUpdatesSince(
-        baselines: Map<string, Uint8Array>
-    ): void {
+    private _emitCanonicalLocalUpdatesSince(baselines: Set<string>): void {
         const allEntries = getEffectiveEmissionEntries(
             this._getNewChangeLogEntriesForLocalUpdate()
         );
@@ -7370,7 +7369,7 @@ export class PatchSyncEngine {
         }> = [];
         const historyRenames = this._collectGlyphRenamesFromEntries(allEntries);
         const documentIds = [
-            ...new Set([...baselines.keys(), ...this._outbox.keys()])
+            ...new Set([...baselines, ...this._outbox.keys()])
         ];
         for (const documentId of documentIds) {
             const incrementalUpdate = this._takeOutbox(documentId);
@@ -11603,7 +11602,7 @@ export class PatchSyncEngine {
             this._onDirty?.();
             if (!this._isApplyingRemote) {
                 this._withGlyphRevisionCatchUp(
-                    this._glyphIdsFromDocumentIds(localUpdateBaselines.keys()),
+                    this._glyphIdsFromDocumentIds(localUpdateBaselines),
                     () =>
                         this._emitCanonicalLocalUpdatesSince(
                             localUpdateBaselines
@@ -14989,9 +14988,13 @@ export class PatchSyncEngine {
         let finalizedOperations = normalizedOperations;
         if (this._transactionFinalizer && !skipTransactionFinalizer) {
             const derivedOperations = this._transactionFinalizer(
-                normalizedOperations.map((operation) =>
-                    this._cloneBufferedOperation(operation)
-                ),
+                normalizedOperations.map((operation) => ({
+                    ...operation,
+                    path: [...operation.path],
+                    applyPath: operation.applyPath
+                        ? [...operation.applyPath]
+                        : undefined
+                })),
                 {
                     label,
                     transactionId,
@@ -16723,7 +16726,7 @@ export class PatchSyncEngine {
             nameMaps: GlyphNameMapsSnapshot;
             loggedEntry: ChangeLogEntry | undefined;
             loggedEntryIndex: number;
-            baselines: Map<string, Uint8Array>;
+            baselines: Set<string>;
             dependentTargets: WorkerReplayTarget[];
             dependentRollbacks: Array<{
                 documentId: string;
@@ -17336,11 +17339,10 @@ export class PatchSyncEngine {
         if (!baselines || baselines.has(documentId)) {
             return false;
         }
-        const doc = this._docForId(documentId);
-        if (!doc) {
+        if (!this._docForId(documentId)) {
             return false;
         }
-        baselines.set(documentId, Y.encodeStateVector(doc));
+        baselines.add(documentId);
         return true;
     }
 
@@ -17477,11 +17479,11 @@ export class PatchSyncEngine {
         const drawingSetGlyphs = new Set<string>();
         for (const path of new Set(paths)) {
             if (path) {
-                this._collaboratorTouches.push({ seq, path });
+                const segs = historyPathSegments(path);
+                this._collaboratorTouches.push({ seq, path, segments: segs });
                 if (!entries) {
                     const glyphName = drawingSetChangeGlyphName(path);
                     if (glyphName) {
-                        const segs = historyPathSegments(path);
                         if (!(
                             segs.length === 4 &&
                             segs[3] &&
@@ -17653,21 +17655,24 @@ export class PatchSyncEngine {
         const paths = item.entries.flatMap(conflictTouchPathsForEntry);
         const pathSet = new Set(paths);
         const pathSegmentsList = paths.map(historyPathSegments);
-        if (
-            this._collaboratorTouches.some((touch) => {
-                if (touch.seq <= item.transitionSeq) {
-                    return false;
-                }
-                if (pathSet.has(touch.path)) {
-                    return true;
-                }
-                const touchSegs = historyPathSegments(touch.path);
-                return pathSegmentsList.some((leftSegs) =>
+        for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
+            const touch = this._collaboratorTouches[i];
+            if (touch.seq <= item.transitionSeq) {
+                break;
+            }
+            if (pathSet.has(touch.path)) {
+                return true;
+            }
+            const touchSegs = (touch.segments ??= historyPathSegments(
+                touch.path
+            ));
+            if (
+                pathSegmentsList.some((leftSegs) =>
                     historyPathSegmentsOverlap(leftSegs, touchSegs)
-                );
-            })
-        ) {
-            return true;
+                )
+            ) {
+                return true;
+            }
         }
         // A drawing a collaborator added, removed or replaced later was made
         // to match this glyph’s drawings as they were then. Replaying a
@@ -17677,15 +17682,20 @@ export class PatchSyncEngine {
         // contour/shape sub-paths like `layers.<bgId>.shapes.0`) are excluded.
         const { structurallyChangedGlyphs, drawingSetChangedGlyphs } =
             this._interpolatingConflictGlyphSets(item);
-        if (
-            structurallyChangedGlyphs.size > 0 &&
-            this._collaboratorDrawingSetTouches.some(
-                (touch) =>
-                    touch.seq > item.transitionSeq &&
-                    structurallyChangedGlyphs.has(touch.glyphName)
-            )
-        ) {
-            return true;
+        if (structurallyChangedGlyphs.size > 0) {
+            for (
+                let i = this._collaboratorDrawingSetTouches.length - 1;
+                i >= 0;
+                i -= 1
+            ) {
+                const touch = this._collaboratorDrawingSetTouches[i];
+                if (touch.seq <= item.transitionSeq) {
+                    break;
+                }
+                if (structurallyChangedGlyphs.has(touch.glyphName)) {
+                    return true;
+                }
+            }
         }
         // Symmetric guard: if this item added or removed an interpolating
         // drawing of a glyph (e.g. a free or variation drawing) and a
@@ -17695,28 +17705,31 @@ export class PatchSyncEngine {
         // are excluded here (direct edits to the same background drawing or
         // `background_layer_id` are already guarded by `historyPathsOverlap`).
         if (drawingSetChangedGlyphs.size > 0) {
-            return this._collaboratorTouches.some((touch) => {
+            for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
+                const touch = this._collaboratorTouches[i];
                 if (touch.seq <= item.transitionSeq) {
-                    return false;
+                    break;
                 }
-                const segs = historyPathSegments(touch.path);
+                const segs = (touch.segments ??= historyPathSegments(
+                    touch.path
+                ));
                 if (
                     segs.length < 3 ||
                     segs[0] !== 'glyphs' ||
                     segs[2] !== 'layers' ||
                     !drawingSetChangedGlyphs.has(segs[1])
                 ) {
-                    return false;
+                    continue;
                 }
                 if (
                     segs.length >= 4 &&
                     segs[3] &&
                     this._isBackgroundDrawing(segs[1], segs[3])
                 ) {
-                    return false;
+                    continue;
                 }
                 return true;
-            });
+            }
         }
         return false;
     }
@@ -19234,11 +19247,19 @@ export class PatchSyncEngine {
         );
         this._historyGlyphNames = null;
         if (this._collaboratorTouches.length) {
-            const shifted: Array<{ seq: number; path: string }> = [];
+            const shifted: Array<{
+                seq: number;
+                path: string;
+                segments?: string[];
+            }> = [];
             for (const touch of this._collaboratorTouches) {
                 const nextSeq = touch.seq - cut;
                 if (nextSeq >= 0) {
-                    shifted.push({ seq: nextSeq, path: touch.path });
+                    shifted.push({
+                        seq: nextSeq,
+                        path: touch.path,
+                        segments: touch.segments
+                    });
                 }
             }
             this._collaboratorTouches = shifted;

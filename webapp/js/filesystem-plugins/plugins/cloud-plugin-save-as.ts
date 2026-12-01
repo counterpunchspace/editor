@@ -20,6 +20,9 @@ import {
     type CloudPreparedSeedShards,
     type CloudSaveSeedCapture
 } from './cloud-plugin-support';
+import { Logger } from '../../logger';
+
+const console = new Logger('CloudPlugin');
 
 interface CloudPluginSaveAsHost {
     _websiteBaseUrl: string;

@@ -29,6 +29,9 @@ import {
 } from '../../cloud-live-session';
 import { isCollabTraceOn, recordCollabTrace } from '../../collab-trace';
 import { isTerminalDocumentError } from '../../cloud-adapter-support';
+import { Logger } from '../../logger';
+
+const console = new Logger('CloudPlugin');
 
 function hasCoreGlyphTopologyEntry(entries: unknown): boolean {
     if (!Array.isArray(entries)) {
@@ -880,6 +883,7 @@ export const cloudPluginCatchUpMethods = {
         bridge: PatchSyncEngine,
         retryIds: string[]
     ): void {
+        const retrySet = new Set(retryIds);
         for (const documentId of [...this._glyphCatchUpAgain]) {
             if (this._glyphCatchUpInFlight.has(documentId)) {
                 continue;
@@ -887,7 +891,8 @@ export const cloudPluginCatchUpMethods = {
             this._glyphCatchUpAgain.delete(documentId);
             bridge.noteGlyphCatchUpPending?.(documentId, false);
             const glyphId = glyphIdFromDocumentId(documentId) ?? '';
-            if (glyphId && !retryIds.includes(glyphId)) {
+            if (glyphId && !retrySet.has(glyphId)) {
+                retrySet.add(glyphId);
                 retryIds.push(glyphId);
             }
         }

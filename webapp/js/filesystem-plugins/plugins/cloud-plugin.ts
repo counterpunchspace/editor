@@ -70,6 +70,7 @@ import {
     PatchSyncEngine,
     type CommittedChangeListener
 } from '../../patch-sync-engine';
+import { fromYType } from '../../change-bridge-ydoc';
 import { setCollabIntegritySnapshotProvider } from '../../cloud-collab-integrity-debug';
 import { Logger } from '../../logger';
 import { recordCollabTrace } from '../../collab-trace';
@@ -2368,6 +2369,9 @@ export class CloudPlugin extends FilesystemPlugin {
         const bridge = window.patchSyncEngine;
         if (bridge?.hasSparseWorkingSet?.()) {
             bridge.refreshOwnedCatalogFromYDoc?.();
+            if (typeof bridge.listLiveCatalogGlyphIds === 'function') {
+                return bridge.listLiveCatalogGlyphIds().length;
+            }
             const owned = catalogFromCoreJson(
                 this._currentFontJson() ||
                     getCloudFontJsonFromBridge(bridge) ||
@@ -2576,18 +2580,34 @@ export class CloudPlugin extends FilesystemPlugin {
 
     private _residentWorkingGlyphNames(bridge: PatchSyncEngine): string[] {
         bridge.refreshOwnedCatalogFromYDoc?.();
-        const fontJson = this._currentFontJson() || {};
-        const catalog = Object.values(
-            catalogFromCoreJson(fontJson)?.glyphCatalog || {}
-        );
-        const nameById = new Map(
-            catalog.map((entry) => [entry.glyphId, entry.name])
-        );
+        const workingIds = bridge.listSparseWorkingGlyphIds?.() ?? [];
         const names = new Set<string>();
-        for (const glyphId of bridge.listSparseWorkingGlyphIds?.() ?? []) {
-            const name = nameById.get(glyphId);
-            if (name) {
-                names.add(name);
+        const unresolvedIds: string[] = [];
+        if (typeof bridge.glyphNameForId === 'function') {
+            for (const glyphId of workingIds) {
+                const name = bridge.glyphNameForId(glyphId);
+                if (name) {
+                    names.add(name);
+                } else {
+                    unresolvedIds.push(glyphId);
+                }
+            }
+        } else {
+            unresolvedIds.push(...workingIds);
+        }
+        if (unresolvedIds.length) {
+            const fontJson = this._currentFontJson() || {};
+            const catalog = Object.values(
+                catalogFromCoreJson(fontJson)?.glyphCatalog || {}
+            );
+            const nameById = new Map(
+                catalog.map((entry) => [entry.glyphId, entry.name])
+            );
+            for (const glyphId of unresolvedIds) {
+                const name = nameById.get(glyphId);
+                if (name) {
+                    names.add(name);
+                }
             }
         }
         for (const name of activeEditorGlyphNames()) {
@@ -2863,10 +2883,25 @@ export class CloudPlugin extends FilesystemPlugin {
         try {
             const result = await hydrateSparseGlyphsToFixedPoint({
                 session: {
-                    assembleFontJson: () =>
-                        this._currentFontJson() ||
-                        getCloudFontJsonFromBridge(bridge) ||
-                        fontJson,
+                    assembleFontJson: () => fontJson,
+                    getGlyphRecord:
+                        typeof bridge.getDocumentInstance === 'function'
+                            ? (glyphId) => {
+                                  const glyphDoc = bridge.getDocumentInstance?.(
+                                      glyphDocumentId(glyphId)
+                                  );
+                                  if (!glyphDoc) {
+                                      return null;
+                                  }
+                                  const glyphJson = fromYType(
+                                      glyphDoc.getMap('glyph')
+                                  ) as Record<string, unknown>;
+                                  if (typeof glyphJson.id !== 'string') {
+                                      glyphJson.id = glyphId;
+                                  }
+                                  return glyphJson;
+                              }
+                            : undefined,
                     loadedGlyphIds: () =>
                         (bridge.listLiveGlyphDocumentIds?.() ?? []).map(
                             (documentId) => documentId.slice('glyph:'.length)

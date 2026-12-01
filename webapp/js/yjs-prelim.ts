@@ -36,6 +36,13 @@ export function yMapKeys(map: Y.Map<unknown>): string[] {
     return prelim ? Array.from(prelim.keys()) : [];
 }
 
+export function yMapSize(map: Y.Map<unknown>): number {
+    if (map.doc) {
+        return map.size;
+    }
+    return prelimMap(map)?.size ?? 0;
+}
+
 export function yMapForEach(
     map: Y.Map<unknown>,
     fn: (value: unknown, key: string, map: Y.Map<unknown>) => void

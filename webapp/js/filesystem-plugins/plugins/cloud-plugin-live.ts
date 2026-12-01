@@ -1,6 +1,9 @@
 /** CloudPlugin live connect / disconnect. */
 import type { CloudConnectionStatus } from '../../cloud-adapter-support';
 import type { PatchSyncEngine } from '../../patch-sync-engine';
+import { Logger } from '../../logger';
+
+const console = new Logger('CloudPlugin');
 
 interface CloudPluginLiveHost {
     _activeAssetId: string | null;

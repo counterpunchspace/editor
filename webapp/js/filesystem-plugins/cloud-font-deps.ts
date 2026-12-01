@@ -129,7 +129,11 @@ export type CatalogNameIndex = {
     namesByLength: string[];
 };
 
-let catalogNameIndexCacheKey = '';
+let catalogNameIndexCacheEntries: Array<{
+    glyphId: string;
+    name: string;
+    generation: number;
+}> | null = null;
 let catalogNameIndexCache: CatalogNameIndex | null = null;
 
 export function catalogNameIndexCacheKeyFromEntries(
@@ -145,24 +149,62 @@ export function catalogNameIndexCacheKeyFromEntries(
 }
 
 export function catalogNameIndexFromEntries(
-    catalog: Array<{ glyphId: string; name: string }>
+    catalog: Array<{ glyphId: string; name: string; generation?: number }>
 ): CatalogNameIndex {
-    const key = catalogNameIndexCacheKeyFromEntries(catalog);
-    if (catalogNameIndexCache && catalogNameIndexCacheKey === key) {
-        return catalogNameIndexCache;
+    if (
+        catalogNameIndexCache &&
+        catalogNameIndexCacheEntries &&
+        catalogNameIndexCacheEntries.length === catalog.length
+    ) {
+        let same = true;
+        for (let i = 0; i < catalog.length; i += 1) {
+            const entry = catalog[i];
+            const cached = catalogNameIndexCacheEntries[i];
+            if (
+                cached.glyphId !== entry.glyphId ||
+                cached.name !== entry.name ||
+                cached.generation !== Number(entry.generation || 0)
+            ) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return catalogNameIndexCache;
+        }
     }
     const idByName = new Map<string, string>();
-    for (const entry of catalog) {
+    const snapshot = new Array<{
+        glyphId: string;
+        name: string;
+        generation: number;
+    }>(catalog.length);
+    for (let i = 0; i < catalog.length; i += 1) {
+        const entry = catalog[i];
+        snapshot[i] = {
+            glyphId: entry.glyphId,
+            name: entry.name,
+            generation: Number(entry.generation || 0)
+        };
         if (entry.name && entry.glyphId) {
             idByName.set(entry.name, entry.glyphId);
         }
     }
-    const namesByLength = [...idByName.keys()].sort(
-        (left, right) => right.length - left.length
-    );
-    catalogNameIndexCacheKey = key;
-    catalogNameIndexCache = { idByName, namesByLength };
-    return catalogNameIndexCache;
+    let cachedNamesByLength: string[] | null = null;
+    const index: CatalogNameIndex = {
+        idByName,
+        get namesByLength(): string[] {
+            if (!cachedNamesByLength) {
+                cachedNamesByLength = [...idByName.keys()].sort(
+                    (left, right) => right.length - left.length
+                );
+            }
+            return cachedNamesByLength;
+        }
+    };
+    catalogNameIndexCacheEntries = snapshot;
+    catalogNameIndexCache = index;
+    return index;
 }
 
 export function buildFontDepsIndex(

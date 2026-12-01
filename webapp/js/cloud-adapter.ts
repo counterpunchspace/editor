@@ -1012,10 +1012,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._resetLiveAckTracking();
         this._clearTransientHold();
         this._transientRetries = 0;
-        if (this._partedOutbound?.retryTimer) {
-            clearTimeout(this._partedOutbound.retryTimer);
-        }
-        this._partedOutbound = null;
+        this._clearPartedOutbound();
         this._unsubscribeFontModelReady();
         this._unsubscribeBrowserNetworkEvents();
         this._localUpdateUnsubscribe?.();
@@ -1064,10 +1061,7 @@ export class CloudAdapter implements FileSystemAdapter {
     keepUnsentEditsWhileReadOnly(): number {
         this._unsentKeptWhileReadOnly = true;
         this._clearTransientHold();
-        if (this._partedOutbound?.retryTimer) {
-            clearTimeout(this._partedOutbound.retryTimer);
-        }
-        this._partedOutbound = null;
+        this._clearPartedOutbound();
         this._pendingOutboundPackets = [];
         this._inFlightPackets = [];
         this._outboundFlushScheduled = false;
@@ -1557,11 +1551,8 @@ export class CloudAdapter implements FileSystemAdapter {
      */
     private _requeueUnackedOutboxPackets(): void {
         this._resetLiveAckTracking();
-        if (this._partedOutbound?.retryTimer) {
-            clearTimeout(this._partedOutbound.retryTimer);
-        }
         // Its acknowledged parts are remembered; it resumes after them.
-        this._partedOutbound = null;
+        this._clearPartedOutbound();
         const ordered: CloudOutboundUpdatePacket[] = [];
         const queuedIds = new Set<string>();
         for (const packet of [
@@ -1745,10 +1736,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._clearInitialSyncTimeout();
         this._clearOutboundAckTimeout();
         this._clearTransientHold();
-        if (this._partedOutbound?.retryTimer) {
-            clearTimeout(this._partedOutbound.retryTimer);
-        }
-        this._partedOutbound = null;
+        this._clearPartedOutbound();
         this._inboundHaltedUntilReconnect = true;
         this._pendingInboundUpdates = [];
         this._terminalCloseDetail = error.message;
@@ -2466,6 +2454,14 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._localUpdateUnsubscribe = null;
                     this._terminalCloseDetail = null;
                     this._setStatus('error', terminalDetail);
+                    return;
+                }
+                if (
+                    this._reconnectForbidden ||
+                    this._accessRevoked ||
+                    this._signedOut
+                ) {
+                    this._ws = null;
                     return;
                 }
                 if (!this._destroyed) {
@@ -4021,6 +4017,13 @@ export class CloudAdapter implements FileSystemAdapter {
         this._onOutboundPartAcked(seq);
     }
 
+    private _clearPartedOutbound(): void {
+        if (this._partedOutbound?.retryTimer) {
+            clearTimeout(this._partedOutbound.retryTimer);
+        }
+        this._partedOutbound = null;
+    }
+
     /** The large edit in flight on the current socket, or null. */
     private _activePartedOutbound(): CloudAdapter['_partedOutbound'] {
         const state = this._partedOutbound;
@@ -4032,10 +4035,7 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         // Its socket is gone. The edit is still in the outbox and is sent
         // again after the reconnect, from the first unacknowledged part.
-        if (state.retryTimer) {
-            clearTimeout(state.retryTimer);
-        }
-        this._partedOutbound = null;
+        this._clearPartedOutbound();
         return null;
     }
 
@@ -4601,11 +4601,8 @@ export class CloudAdapter implements FileSystemAdapter {
             }
         }
         if (parted && requeued.includes(parted.packet)) {
-            if (parted.retryTimer) {
-                clearTimeout(parted.retryTimer);
-            }
             // Its acknowledged parts are remembered; it resumes after them.
-            this._partedOutbound = null;
+            this._clearPartedOutbound();
         }
         for (const trackedSeq of [...this._outboundAckSentAtBySeq.keys()]) {
             if (seq === null || trackedSeq >= seq) {
@@ -4837,6 +4834,7 @@ export class CloudAdapter implements FileSystemAdapter {
             this._destroyed ||
             this._reconnectForbidden ||
             this._accessRevoked ||
+            this._signedOut ||
             this._isBrowserOffline()
         ) {
             return;
@@ -4901,6 +4899,7 @@ export class CloudAdapter implements FileSystemAdapter {
             generation !== this._connectGeneration ||
             this._reconnectForbidden ||
             this._accessRevoked ||
+            this._signedOut ||
             this._isBrowserOffline()
         ) {
             return;
@@ -4931,7 +4930,8 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._destroyed ||
                 generation !== this._connectGeneration ||
                 this._reconnectForbidden ||
-                this._accessRevoked
+                this._accessRevoked ||
+                this._signedOut
             ) {
                 return;
             }
@@ -4956,7 +4956,8 @@ export class CloudAdapter implements FileSystemAdapter {
         if (
             this._destroyed ||
             this._reconnectForbidden ||
-            this._accessRevoked
+            this._accessRevoked ||
+            this._signedOut
         ) {
             return;
         }

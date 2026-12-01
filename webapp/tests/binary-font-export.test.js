@@ -532,4 +532,31 @@ describe('binary font export', () => {
             type: 'clearPreviewDrawingOverlay'
         });
     });
+
+    test('does not reuse a cached destination across unsaved fonts with null storageKey', async () => {
+        const { exportBinaryFont } = require('../js/binary-font-export.ts');
+        window.fontManager.currentFont = {
+            path: undefined,
+            changeVersion: 1,
+            sourcePlugin: undefined
+        };
+
+        const firstExport = exportBinaryFont();
+        await flushAsyncWork();
+        finishPicker();
+        await firstExport;
+
+        window.fontManager.currentFont = {
+            path: undefined,
+            changeVersion: 2,
+            sourcePlugin: undefined
+        };
+
+        const secondExport = exportBinaryFont();
+        await flushAsyncWork();
+        finishPicker();
+        await secondExport;
+
+        expect(showSaveFilePickerMock).toHaveBeenCalledTimes(2);
+    });
 });

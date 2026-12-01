@@ -242,6 +242,7 @@ export type CollectBinaryFactsOptions = {
         glyphNames: string[];
         fixedLocation: Record<string, number>;
         skipFixedOutlines?: boolean;
+        deferFixedOutlinesUntilClean?: boolean;
         onlyFixedOutlines?: boolean;
         mode?: 'digest' | 'state' | 'describe';
     };
@@ -414,6 +415,7 @@ export async function collectBinaryFacts(
                     glyphNames: names,
                     fixedLocation,
                     skipFixedOutlines,
+                    deferFixedOutlinesUntilClean,
                     onlyFixedOutlines,
                     mode = 'digest'
                 } = readTiles;
@@ -683,13 +685,17 @@ export async function collectBinaryFacts(
                     return !!cached && !cached.__compiledTileGlyph;
                 });
                 const needsLegacyTileOutlines =
-                    (sameLocation && !skipFixedOutlines) || hasLegacyTiles;
+                    (sameLocation &&
+                        !skipFixedOutlines &&
+                        !deferFixedOutlinesUntilClean) ||
+                    hasLegacyTiles;
                 const needsBinaryTileDigests = names.some(
                     (name) =>
                         !!tileByName.get(name)?.cachedData?.__compiledTileGlyph
                 );
                 const pipelineFixedOutlines =
                     !skipFixedOutlines &&
+                    !deferFixedOutlinesUntilClean &&
                     !(sameLocation && needsLegacyTileOutlines);
                 const [atTileRawOrNull, atTileBinaryDigests, atFixedRawOrNull] =
                     await Promise.all([
@@ -962,11 +968,15 @@ export async function collectBinaryFacts(
                 }
                 try {
                     if (skipFreshCompile && skipSeedHash) {
+                        const editingOutlines = shapeBytes(
+                            editingBytes,
+                            readOutlines
+                        );
                         const tiles = await tilesPromise;
                         return {
                             ...empty,
                             compiledOutlines: {
-                                editing: shapeBytes(editingBytes, readOutlines),
+                                editing: editingOutlines,
                                 fresh: null,
                                 freshHash: null,
                                 seedHash: null
@@ -979,11 +989,15 @@ export async function collectBinaryFacts(
                         w.fontManager.buildWorkerSeedDocumentSet();
                     const seedHash = await hashDocumentSet(documents);
                     if (skipFreshCompile) {
+                        const editingOutlines = shapeBytes(
+                            editingBytes,
+                            readOutlines
+                        );
                         const tiles = await tilesPromise;
                         return {
                             ...empty,
                             compiledOutlines: {
-                                editing: shapeBytes(editingBytes, readOutlines),
+                                editing: editingOutlines,
                                 fresh: null,
                                 freshHash: null,
                                 seedHash
@@ -1013,11 +1027,15 @@ export async function collectBinaryFacts(
                         ]),
                         freshOutlines
                     };
+                    const editingOutlines = shapeBytes(
+                        editingBytes,
+                        readOutlines
+                    );
                     const tiles = await tilesPromise;
                     return {
                         ...empty,
                         compiledOutlines: {
-                            editing: shapeBytes(editingBytes, readOutlines),
+                            editing: editingOutlines,
                             fresh: freshOutlines,
                             freshHash,
                             seedHash
