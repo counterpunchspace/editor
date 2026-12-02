@@ -2486,10 +2486,21 @@ fn get_or_rebuild_font_cache() -> Result<Arc<babelfont::Font>, JsValue> {
         return Err(JsValue::from_str("No font loaded. Open a font first."));
     };
 
+    let glyph_index: HashMap<String, usize> = font
+        .glyphs
+        .iter()
+        .enumerate()
+        .map(|(idx, g)| (g.name.to_string(), idx))
+        .collect();
     let font = Arc::new(font);
-    let mut cache = lock_unpoisoned(&FONT_CACHE);
-    *cache = Some(Arc::clone(&font));
-    FONT_CACHE_BUILT_AT_EPOCH.store(current_epoch, Ordering::Relaxed);
+    {
+        let mut cache = lock_unpoisoned(&FONT_CACHE);
+        *cache = Some(Arc::clone(&font));
+        FONT_CACHE_BUILT_AT_EPOCH.store(current_epoch, Ordering::Relaxed);
+    }
+    // CW-05: acquire CANONICAL_GLYPH_INDEX_CACHE sequentially after dropping
+    // FONT_CACHE so rebuilt glyphOrder indices stay in sync for O(1) shard patches.
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(glyph_index);
 
     Ok(font)
 }
@@ -7449,7 +7460,25 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                     && !components_changed
                     && !exported_changed
                     && subset_present_names.contains(name.as_str());
-                if let Some(&idx) = index_map.get(&name) {
+                let mut matched_idx = index_map.get(&name).copied().filter(|&idx| {
+                    font.glyphs
+                        .get_by_index(idx)
+                        .is_some_and(|slot| slot.name.as_str() == name.as_str())
+                });
+                if matched_idx.is_none()
+                    && (index_map.contains_key(&name) || index_map.len() != font.glyphs.len())
+                {
+                    // Defense in depth: rebuild stale index cache from `font.glyphs`
+                    // so we never overwrite an unrelated glyph or append a duplicate.
+                    *index_map = font
+                        .glyphs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| (g.name.to_string(), i))
+                        .collect();
+                    matched_idx = index_map.get(&name).copied();
+                }
+                if let Some(idx) = matched_idx {
                     if let Some(slot) = font.glyphs.get_by_index_mut(idx) {
                         if slot.exported != glyph.exported {
                             exported_changed = true;
@@ -8054,6 +8083,7 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
         .is_some();
     if !patched_font_cache && !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
         *lock_unpoisoned(&FONT_CACHE) = None;
+        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
     }
     invalidate_last_compiled_ttf();
 
@@ -8394,6 +8424,7 @@ fn refresh_top_level_caches_from_ydoc<T: ReadTxn>(txn: &T, keys: &[&str]) -> Res
 
     if !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
         *lock_unpoisoned(&FONT_CACHE) = None;
+        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
     }
     *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
     *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
@@ -8443,6 +8474,7 @@ fn refresh_feature_related_caches_from_ydoc<T: ReadTxn>(txn: &T) -> Result<(), J
             .is_some();
     if !patched_font_cache && !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed) {
         *lock_unpoisoned(&FONT_CACHE) = None;
+        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
     }
     // A subset holds feature source already pruned by RetainGlyphs. Replacing
     // its feature payload with the full source reintroduces references to
@@ -25418,6 +25450,210 @@ mod tests {
 
         // Idempotent second unload returns 0.
         assert_eq!(unload_ydoc_documents(r#"["glyph:id-ghost"]"#).unwrap(), 0);
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m35_axes_refresh_and_shard_patch_after_notdef_reload_preserves_neighbor_glyph() {
+        reset_ydoc_set();
+        let core_doc = yrs::Doc::new();
+        {
+            let font_map = core_doc.get_or_insert_map("font");
+            let mut txn = core_doc.transact_mut();
+            font_map.insert(&mut txn, "upm", 1000.0);
+            font_map.insert(&mut txn, "version", yrs::Any::from_json("[1, 0]").unwrap());
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00Z");
+            font_map.insert(
+                &mut txn,
+                "names",
+                yrs::Any::from_json(r#"{"family_name":{"dflt":"IndexSyncTest"}}"#).unwrap(),
+            );
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            font_map.insert(
+                &mut txn,
+                "features",
+                yrs::Any::from_json(r#"{"classes":{},"prefixes":{},"features":[]}"#).unwrap(),
+            );
+            font_map.insert(
+                &mut txn,
+                "glyphOrder",
+                yrs::ArrayPrelim::from(vec![
+                    yrs::Any::from(".notdef"),
+                    yrs::Any::from("o"),
+                    yrs::Any::from("p"),
+                ]),
+            );
+            font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+        }
+        let core_bytes = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let make_glyph_shard = |name: &str, exported: bool| -> Vec<u8> {
+            let doc = yrs::Doc::new();
+            {
+                let glyph_map = doc.get_or_insert_map("glyph");
+                let mut txn = doc.transact_mut();
+                glyph_map.insert(&mut txn, "name", name);
+                glyph_map.insert(&mut txn, "exported", exported);
+                glyph_map.insert(&mut txn, "category", "Base");
+            }
+            let bytes = doc
+                .transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default());
+            bytes
+        };
+
+        seed_ydoc_document("font-core", &core_bytes).unwrap();
+        seed_ydoc_document("glyph:id-notdef", &make_glyph_shard(".notdef", true)).unwrap();
+        seed_ydoc_document("glyph:id-o", &make_glyph_shard("o", true)).unwrap();
+        seed_ydoc_document("glyph:id-p", &make_glyph_shard("p", true)).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+
+        // Simulate sparse unload of `.notdef` followed by catch-up re-seed
+        // appending `.notdef` at the end: `["o", "p", ".notdef"]` (`p` at idx 1).
+        assert_eq!(unload_ydoc_documents(r#"["glyph:id-notdef"]"#).unwrap(), 1);
+        seed_ydoc_document("glyph:id-notdef", &make_glyph_shard(".notdef", true)).unwrap();
+        patch_seeded_glyph_shards_into_font_cache(r#"["id-notdef"]"#).unwrap();
+
+        // Simulate `axes reordered`: top-level `axes` refresh drops FONT_CACHE
+        // and must also clear CANONICAL_GLYPH_INDEX_CACHE.
+        {
+            let ydoc = lock_unpoisoned(&Y_DOC);
+            let txn = ydoc.as_ref().unwrap().transact();
+            refresh_top_level_caches_from_ydoc(&txn, &["axes"]).unwrap();
+        }
+        assert!(
+            lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).is_none(),
+            "refresh_top_level_caches_from_ydoc must clear CANONICAL_GLYPH_INDEX_CACHE"
+        );
+
+        // Next read rebuilds FONT_CACHE in `glyphOrder` (`[".notdef", "o", "p"]`),
+        // putting `"o"` at index 1 and `"p"` at index 2.
+        let rebuilt = get_or_rebuild_font_cache().unwrap();
+        assert_eq!(rebuilt.glyphs.len(), 3);
+        assert_eq!(
+            rebuilt.glyphs.get_by_index(0).unwrap().name.as_str(),
+            ".notdef"
+        );
+        assert_eq!(rebuilt.glyphs.get_by_index(1).unwrap().name.as_str(), "o");
+        assert_eq!(rebuilt.glyphs.get_by_index(2).unwrap().name.as_str(), "p");
+        assert_eq!(
+            lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE)
+                .as_ref()
+                .and_then(|idx| idx.get("p"))
+                .copied(),
+            Some(2),
+            "get_or_rebuild_font_cache must refresh CANONICAL_GLYPH_INDEX_CACHE"
+        );
+
+        // Catch-up shard replace for `"p"` must update `"p"` without overwriting `"o"`.
+        seed_ydoc_document("glyph:id-p", &make_glyph_shard("p", false)).unwrap();
+        patch_seeded_glyph_shards_into_font_cache(r#"["id-p"]"#).unwrap();
+
+        let after = get_or_rebuild_font_cache().unwrap();
+        assert_eq!(after.glyphs.len(), 3);
+        assert_eq!(
+            after.glyphs.get("o").expect("o must survive").exported,
+            true
+        );
+        assert_eq!(
+            after.glyphs.get("p").expect("p must be updated").exported,
+            false
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m35_patch_seeded_glyph_shards_recovers_from_stale_canonical_glyph_index() {
+        reset_ydoc_set();
+        let core_doc = yrs::Doc::new();
+        {
+            let font_map = core_doc.get_or_insert_map("font");
+            let mut txn = core_doc.transact_mut();
+            font_map.insert(&mut txn, "upm", 1000.0);
+            font_map.insert(&mut txn, "version", yrs::Any::from_json("[1, 0]").unwrap());
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00Z");
+            font_map.insert(
+                &mut txn,
+                "names",
+                yrs::Any::from_json(r#"{"family_name":{"dflt":"StaleIndexDefense"}}"#).unwrap(),
+            );
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            font_map.insert(
+                &mut txn,
+                "features",
+                yrs::Any::from_json(r#"{"classes":{},"prefixes":{},"features":[]}"#).unwrap(),
+            );
+            font_map.insert(
+                &mut txn,
+                "glyphOrder",
+                yrs::ArrayPrelim::from(vec![
+                    yrs::Any::from(".notdef"),
+                    yrs::Any::from("o"),
+                    yrs::Any::from("p"),
+                ]),
+            );
+            font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+        }
+        let core_bytes = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let make_glyph_shard = |name: &str, exported: bool| -> Vec<u8> {
+            let doc = yrs::Doc::new();
+            {
+                let glyph_map = doc.get_or_insert_map("glyph");
+                let mut txn = doc.transact_mut();
+                glyph_map.insert(&mut txn, "name", name);
+                glyph_map.insert(&mut txn, "exported", exported);
+                glyph_map.insert(&mut txn, "category", "Base");
+            }
+            let bytes = doc
+                .transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default());
+            bytes
+        };
+
+        seed_ydoc_document("font-core", &core_bytes).unwrap();
+        seed_ydoc_document("glyph:id-notdef", &make_glyph_shard(".notdef", true)).unwrap();
+        seed_ydoc_document("glyph:id-o", &make_glyph_shard("o", true)).unwrap();
+        seed_ydoc_document("glyph:id-p", &make_glyph_shard("p", true)).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+
+        // Deliberately point `"p"` at `"o"`'s index (1) in CANONICAL_GLYPH_INDEX_CACHE.
+        {
+            let mut idx_guard = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
+            let idx = idx_guard.as_mut().unwrap();
+            idx.insert("p".to_string(), 1);
+            idx.insert("o".to_string(), 2);
+        }
+
+        seed_ydoc_document("glyph:id-p", &make_glyph_shard("p", false)).unwrap();
+        patch_seeded_glyph_shards_into_font_cache(r#"["id-p"]"#).unwrap();
+
+        let after = get_or_rebuild_font_cache().unwrap();
+        assert_eq!(after.glyphs.len(), 3);
+        assert_eq!(
+            after
+                .glyphs
+                .get("o")
+                .expect("o must not be overwritten")
+                .exported,
+            true
+        );
+        assert_eq!(
+            after.glyphs.get("p").expect("p must be updated").exported,
+            false
+        );
+        assert_eq!(
+            lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE)
+                .as_ref()
+                .and_then(|idx| idx.get("p"))
+                .copied(),
+            Some(2),
+            "stale index cache must be repaired after mismatch"
+        );
         reset_ydoc_set();
     }
 }
