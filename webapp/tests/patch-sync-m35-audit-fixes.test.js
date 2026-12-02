@@ -6,9 +6,15 @@ const {
     readLiveIndexedPairIds,
     stabilizeIndexedMapPath
 } = require('../js/change-bridge-ydoc');
-const { recomposeStaleComposites } = require('../js/change-bridge-init');
+const {
+    recomposeStaleComposites,
+    refreshGlyphOverviewFromGlyphNames
+} = require('../js/change-bridge-init');
 const { remapFeatureVariationAxisRules } = require('../js/font-info');
-const { GlyphOverviewView } = require('../js/glyph-overview-view');
+const {
+    GlyphOverviewView,
+    clearSharedGlyphOutlines
+} = require('../js/glyph-overview-view');
 const { WindowSync } = require('../js/window-sync');
 
 function makeFontJson() {
@@ -570,5 +576,188 @@ describe('Mega-Round 35 sync/bridge audit fixes', () => {
         expect(fakeOverview.pendingGlyphIds.size).toBe(0);
         expect(fakeOverview.markViewportFullRepaint).toHaveBeenCalledTimes(1);
         expect(fakeOverview.outlineRenderGeneration).toBe(0);
+    });
+
+    test('GlyphOverviewView.renderGlyphOutlines with invalidateSharedOutlines clears sharedOutlines across identical sorted locationKey (axis reorder)', async () => {
+        clearSharedGlyphOutlines();
+        const staleOutline = { name: 'odieresis', width: 463, shapes: [] };
+        const freshOutline = {
+            name: 'odieresis',
+            width: 463,
+            shapes: [{ closed: true, nodes: [] }]
+        };
+        let workerResponse = [staleOutline];
+        const sendMessage = jest.fn(async () => ({
+            outlinesJson: JSON.stringify(workerResponse)
+        }));
+        const awaitWorkerCacheUpdate = jest.fn(async () => {});
+        const awaitWorkerDocumentReadyForCompile = jest.fn(async () => {});
+        const prevFontCompilation = window.fontCompilation;
+        const prevFontManager = window.fontManager;
+        window.fontCompilation = {
+            worker: null,
+            sendMessage,
+            awaitWorkerDocumentReadyForCompile
+        };
+        window.fontManager = {
+            currentFontId: 'font-1',
+            currentFont: {
+                path: 'cloud://asset',
+                sourcePlugin: { getId: () => 'cloud' }
+            },
+            awaitWorkerCacheUpdate
+        };
+
+        try {
+            const tile = {
+                glyphId: 'odieresis',
+                glyphName: 'odieresis',
+                cachedData: undefined
+            };
+            const fakeOverview = {
+                container: {},
+                outlinePaintAllowed: true,
+                outlineRenderGeneration: 1,
+                isBatchRendering: false,
+                lazyBatchSize: 20,
+                minLazyBatchSize: 10,
+                maxLazyBatchSize: 100,
+                tileBuildPromise: Promise.resolve(),
+                currentLocation: { wght: 100, wdth: 100 },
+                tiles: new Map([['odieresis', tile]]),
+                pendingGlyphIds: new Set(['odieresis']),
+                lazyLoadEnabled: false,
+                isGlyphHydrated: () => true,
+                markViewportFullRepaint: jest.fn(),
+                updateRenderMetrics: jest.fn(),
+                setupLazyLoading: jest.fn(),
+                enforceTileCacheBudget: jest.fn(),
+                paintViewportCanvas: jest.fn(),
+                scheduleBatchRender: jest.fn(),
+                queueVisibleUncachedTiles: jest.fn(() => {
+                    fakeOverview.pendingGlyphIds.add('odieresis');
+                    return 1;
+                }),
+                processBatchRender:
+                    GlyphOverviewView.prototype.processBatchRender,
+                overviewFontIdentityKey: () => 'font-1|cloud|cloud://asset',
+                getTileDimensions: () => ({ width: 80, height: 80 }),
+                renderTileCanvas: jest.fn((t, data) => {
+                    t.cachedData = data;
+                    return true;
+                })
+            };
+
+            // Seed sharedOutlines with the pre-reorder outline at { wght: 100, wdth: 100 }.
+            await GlyphOverviewView.prototype.processBatchRender.call(
+                fakeOverview,
+                1
+            );
+            expect(sendMessage).toHaveBeenCalledTimes(1);
+            expect(awaitWorkerCacheUpdate).toHaveBeenCalledTimes(1);
+            expect(awaitWorkerDocumentReadyForCompile).toHaveBeenCalledTimes(1);
+            expect(tile.cachedData).toEqual(staleOutline);
+
+            // Worker now holds the updated outline; reorder axes to { wdth: 100, wght: 100 }
+            // (identical sorted sharedOutlineLocationKey). renderGlyphOutlines must
+            // clear sharedOutlines and fetch the fresh outline from the worker.
+            workerResponse = [freshOutline];
+            await GlyphOverviewView.prototype.renderGlyphOutlines.call(
+                fakeOverview,
+                { wdth: 100, wght: 100 },
+                { invalidateSharedOutlines: true }
+            );
+            expect(sendMessage).toHaveBeenCalledTimes(2);
+            expect(tile.cachedData).toEqual(freshOutline);
+        } finally {
+            clearSharedGlyphOutlines();
+            window.fontCompilation = prevFontCompilation;
+            window.fontManager = prevFontManager;
+        }
+    });
+
+    test('GlyphOverviewView.processBatchRender awaits worker readiness before sendMessage and aborts if generation advances', async () => {
+        clearSharedGlyphOutlines();
+        let releaseWorkerCache;
+        const workerCacheBarrier = new Promise((resolve) => {
+            releaseWorkerCache = resolve;
+        });
+        const sendMessage = jest.fn(async () => ({ outlinesJson: '[]' }));
+        const prevFontCompilation = window.fontCompilation;
+        const prevFontManager = window.fontManager;
+        window.fontCompilation = {
+            worker: null,
+            sendMessage,
+            awaitWorkerDocumentReadyForCompile: jest.fn(async () => {})
+        };
+        window.fontManager = {
+            currentFontId: 'font-2',
+            awaitWorkerCacheUpdate: () => workerCacheBarrier
+        };
+
+        try {
+            const fakeOverview = {
+                outlineRenderGeneration: 1,
+                isBatchRendering: false,
+                lazyBatchSize: 20,
+                minLazyBatchSize: 10,
+                maxLazyBatchSize: 100,
+                currentLocation: { wght: 100 },
+                tiles: new Map([['a_o', { glyphId: 'a_o', glyphName: 'a_o' }]]),
+                pendingGlyphIds: new Set(['a_o']),
+                isGlyphHydrated: () => true,
+                overviewFontIdentityKey: () => 'font-2||',
+                getTileDimensions: () => ({ width: 80, height: 80 }),
+                renderTileCanvas: jest.fn(() => true),
+                enforceTileCacheBudget: jest.fn(),
+                paintViewportCanvas: jest.fn(),
+                scheduleBatchRender: jest.fn()
+            };
+
+            const batchPromise =
+                GlyphOverviewView.prototype.processBatchRender.call(
+                    fakeOverview,
+                    1
+                );
+            await Promise.resolve();
+            expect(sendMessage).not.toHaveBeenCalled();
+
+            // Superseded by a newer renderGlyphOutlines while awaiting worker readiness.
+            fakeOverview.outlineRenderGeneration = 2;
+            releaseWorkerCache();
+            await batchPromise;
+            expect(sendMessage).not.toHaveBeenCalled();
+        } finally {
+            clearSharedGlyphOutlines();
+            window.fontCompilation = prevFontCompilation;
+            window.fontManager = prevFontManager;
+        }
+    });
+
+    test('refreshGlyphOverviewFromGlyphNames with forceFullRender still runs renderGlyphOutlines with invalidateSharedOutlines when glyphs also changed', async () => {
+        const renderGlyphOutlines = jest.fn(async () => {});
+        const prevOverview = window.glyphOverviewInstance;
+        window.glyphOverviewInstance = {
+            currentLocation: { wdth: 100, wght: 100 },
+            renderGlyphOutlines
+        };
+        const glyphChangedEvents = [];
+        const onGlyphChanged = (event) => glyphChangedEvents.push(event.detail);
+        window.addEventListener('glyphChanged', onGlyphChanged);
+
+        try {
+            await refreshGlyphOverviewFromGlyphNames(['p'], {
+                forceFullRender: true
+            });
+            expect(glyphChangedEvents).toHaveLength(1);
+            expect(glyphChangedEvents[0].glyphNames).toContain('p');
+            expect(renderGlyphOutlines).toHaveBeenCalledWith(
+                { wdth: 100, wght: 100 },
+                { invalidateSharedOutlines: true }
+            );
+        } finally {
+            window.removeEventListener('glyphChanged', onGlyphChanged);
+            window.glyphOverviewInstance = prevOverview;
+        }
     });
 });

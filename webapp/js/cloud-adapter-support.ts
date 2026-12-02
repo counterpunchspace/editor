@@ -2013,7 +2013,11 @@ export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisible
     const glyphOverview = window.glyphOverviewInstance as
         | {
               renderGlyphOutlines?: (
-                  location?: Record<string, number>
+                  location?: Record<string, number>,
+                  options?: {
+                      force?: boolean;
+                      invalidateSharedOutlines?: boolean;
+                  }
               ) => Promise<void>;
               syncActiveGlyphFocus?: () => void;
               currentLocation?: Record<string, number>;
@@ -2022,7 +2026,8 @@ export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisible
         | undefined;
     if (typeof glyphOverview?.renderGlyphOutlines === 'function') {
         await glyphOverview.renderGlyphOutlines(
-            glyphOverview.currentLocation ?? {}
+            glyphOverview.currentLocation ?? {},
+            { invalidateSharedOutlines: true }
         );
         glyphOverview.syncActiveGlyphFocus?.();
         refreshed.overviewRefreshed = true;

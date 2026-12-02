@@ -225,7 +225,7 @@ async function renderOverviewAndEmit(
         // the gate for subsequent location-driven updates.
         await glyphOverviewInstance.renderGlyphOutlines(
             resolveCurrentOverviewLocation(),
-            { force: true }
+            { force: true, invalidateSharedOutlines: true }
         );
         success = true;
 

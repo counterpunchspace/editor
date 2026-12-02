@@ -298,7 +298,9 @@ class GlyphOverview extends GlyphOverviewView {
             }
             this.markViewportFullRepaint();
             this.scheduleViewportPaint();
-            void this.renderGlyphOutlines(this.currentLocation);
+            void this.renderGlyphOutlines(this.currentLocation, {
+                invalidateSharedOutlines: true
+            });
         });
         window.addEventListener(PATH_FILL_OPACITY_CHANGED_EVENT, () => {
             if (!this.outlinePaintAllowed) {
@@ -306,7 +308,9 @@ class GlyphOverview extends GlyphOverviewView {
             }
             this.markViewportFullRepaint();
             this.scheduleViewportPaint();
-            void this.renderGlyphOutlines(this.currentLocation);
+            void this.renderGlyphOutlines(this.currentLocation, {
+                invalidateSharedOutlines: true
+            });
         });
 
         // Listen for glyph stack changes to update highlight immediately
@@ -329,7 +333,9 @@ class GlyphOverview extends GlyphOverviewView {
             if (!this.outlinePaintAllowed) {
                 return;
             }
-            void this.renderGlyphOutlines(e.detail.location);
+            void this.renderGlyphOutlines(e.detail.location, {
+                invalidateSharedOutlines: true
+            });
         }) as EventListener);
     }
 

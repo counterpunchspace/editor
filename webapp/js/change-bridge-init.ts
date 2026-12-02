@@ -2869,6 +2869,7 @@ export async function refreshGlyphOverviewFromGlyphNames(
         layerId?: string | null;
         forceImmediateRefresh?: boolean;
         fallbackToFullRender?: boolean;
+        forceFullRender?: boolean;
     }
 ): Promise<void> {
     const changedGlyphNames = new Set<string>();
@@ -2907,16 +2908,20 @@ export async function refreshGlyphOverviewFromGlyphNames(
                 }
             })
         );
-        return;
+        if (!options?.forceFullRender) {
+            return;
+        }
     }
 
-    if (options?.fallbackToFullRender !== false) {
+    if (options?.forceFullRender || options?.fallbackToFullRender !== false) {
         // Fallback: full overview re-render when no specific glyphs
-        // can be identified from the change entries.
+        // can be identified from the change entries (or when a font-wide
+        // axis update accompanies glyph-specific changes).
         const glyphOverview = window.glyphOverviewInstance;
         if (typeof glyphOverview?.renderGlyphOutlines === 'function') {
             await glyphOverview.renderGlyphOutlines(
-                glyphOverview.currentLocation ?? {}
+                glyphOverview.currentLocation ?? {},
+                { invalidateSharedOutlines: true }
             );
         }
     }
@@ -3003,7 +3008,11 @@ async function refreshGlyphOverviewFromCommittedEntries(
 
     await refreshGlyphOverviewFromGlyphNames(changedGlyphNames, {
         // Kerning and kern groups change no glyph tile.
-        fallbackToFullRender: !entries.every(isKerningOnlyEntry)
+        fallbackToFullRender: !entries.every(isKerningOnlyEntry),
+        // Mixed axis + glyph commits (e.g. axis reorder with variation rule
+        // remaps) still require a full overview re-render with shared cache
+        // invalidation.
+        forceFullRender: committedEntriesTouchAxes(entries)
     });
 }
 

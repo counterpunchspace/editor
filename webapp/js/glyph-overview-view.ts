@@ -255,6 +255,11 @@ export function invalidateSharedGlyphOutlines(
     }
 }
 
+/** Drop every cached shared outline (e.g. after axis, station, or catch-up updates). */
+export function clearSharedGlyphOutlines(): void {
+    sharedOutlines.clear();
+}
+
 /** One glyph the host asks the view to show. */
 export interface OverviewGlyphRecord {
     id: string;
@@ -2870,11 +2875,15 @@ export class GlyphOverviewView {
      */
     public async renderGlyphOutlines(
         location: Record<string, number> = {},
-        options?: { force?: boolean }
+        options?: { force?: boolean; invalidateSharedOutlines?: boolean }
     ): Promise<void> {
         if (!this.container) {
             console.warn('[GlyphOverview]', 'No container, cannot render');
             return;
+        }
+
+        if (options?.invalidateSharedOutlines) {
+            clearSharedGlyphOutlines();
         }
 
         if (!this.outlinePaintAllowed && !options?.force) {
@@ -3512,6 +3521,14 @@ export class GlyphOverviewView {
             if (fetchNames.length > 0) {
                 if (!fontComp) {
                     throw new Error('fontCompilation not available on window');
+                }
+                // Wait for any queued worker cache / Y.Doc update before
+                // fetching so a location or full-overview render never reads
+                // pre-update outlines and writes them into `sharedOutlines`.
+                await window.fontManager?.awaitWorkerCacheUpdate?.();
+                await fontComp.awaitWorkerDocumentReadyForCompile?.();
+                if (renderGeneration !== this.outlineRenderGeneration) {
+                    return;
                 }
                 const fetchBatchSpanId = timelineSpanStart(
                     'overview.outlines.fetchBatch',
