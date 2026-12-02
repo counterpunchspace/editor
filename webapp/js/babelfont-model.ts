@@ -14606,6 +14606,9 @@ export class Font extends ModelBase {
 
         for (const glyph of this.glyphs) {
             for (const drawing of glyph.drawings || []) {
+                if (drawing.is_background) {
+                    continue;
+                }
                 for (const side of ['left', 'right'] as SidebearingSide[]) {
                     const key =
                         side === 'left'

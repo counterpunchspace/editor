@@ -4989,18 +4989,33 @@ test.describe('cloud collaboration fuzz', () => {
             {
                 const o2Cdp =
                     await ownerSecondContext.newCDPSession(ownerSecondPage);
+                let jitterActive = true;
+                const isBenignRouteError = (err: unknown) => {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        msg
+                    );
+                };
                 const jitterHandler = async (route: any) => {
-                    const url = route.request().url();
-                    if (
-                        url.includes('/room/') &&
-                        (url.includes('/live') || url.includes('/shards/'))
-                    ) {
-                        const jitterMs = 120 + Math.floor(random() * 260);
-                        await new Promise<void>((resolve) =>
-                            setTimeout(resolve, jitterMs)
-                        );
+                    try {
+                        const url = route.request().url();
+                        if (
+                            jitterActive &&
+                            url.includes('/room/') &&
+                            (url.includes('/live') || url.includes('/shards/'))
+                        ) {
+                            const jitterMs = 120 + Math.floor(random() * 260);
+                            await new Promise<void>((resolve) =>
+                                setTimeout(resolve, jitterMs)
+                            );
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
                     }
-                    await route.continue();
                 };
                 try {
                     await o2Cdp.send('Network.enable');
@@ -5033,6 +5048,7 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                     }
                 } finally {
+                    jitterActive = false;
                     await o2Cdp
                         .send('Network.emulateNetworkConditions', {
                             offline: false,
@@ -5481,38 +5497,60 @@ test.describe('cloud collaboration fuzz', () => {
                 const o2Page = windows[2].page;
                 let o2Post503Left = 2;
                 let iGet429Left = 2;
+                const isBenignRouteError = (err: unknown) => {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        msg
+                    );
+                };
                 const o2RouteHandler = async (route: any) => {
-                    if (
-                        route.request().method() === 'POST' &&
-                        o2Post503Left > 0
-                    ) {
-                        o2Post503Left -= 1;
-                        await route.fulfill({
-                            status: 503,
-                            contentType: 'application/json',
-                            body: JSON.stringify({
-                                code: 'tail_full',
-                                retryable: true
-                            })
-                        });
-                        return;
+                    try {
+                        if (
+                            route.request().method() === 'POST' &&
+                            o2Post503Left > 0
+                        ) {
+                            o2Post503Left -= 1;
+                            await route.fulfill({
+                                status: 503,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    code: 'tail_full',
+                                    retryable: true
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
                     }
-                    await route.continue();
                 };
                 const iRouteHandler = async (route: any) => {
-                    if (route.request().method() === 'GET' && iGet429Left > 0) {
-                        iGet429Left -= 1;
-                        await route.fulfill({
-                            status: 429,
-                            contentType: 'application/json',
-                            body: JSON.stringify({
-                                code: 'rate_limited',
-                                retryable: true
-                            })
-                        });
-                        return;
+                    try {
+                        if (
+                            route.request().method() === 'GET' &&
+                            iGet429Left > 0
+                        ) {
+                            iGet429Left -= 1;
+                            await route.fulfill({
+                                status: 429,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    code: 'rate_limited',
+                                    retryable: true
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
                     }
-                    await route.continue();
                 };
                 record('transient HTTP 503/429 burst');
                 try {

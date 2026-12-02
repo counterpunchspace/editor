@@ -17579,15 +17579,46 @@ export class PatchSyncEngine {
         });
 
         const originatingGlyphName = item.originatingGlyphName ?? null;
-        const derivedTargets = closure.recomposeTargets.filter((target) => {
+        const derivedTargets: WorkerReplayTarget[] = [];
+        const seenDerived = new Set<string>();
+        const pushDerivedTarget = (target: WorkerReplayTarget): void => {
+            const key = `${target.glyphName}\0${target.layerId}`;
+            if (seenDerived.has(key)) {
+                return;
+            }
+            seenDerived.add(key);
+            derivedTargets.push(target);
+        };
+        for (const target of closure.recomposeTargets) {
             if (
                 originatingGlyphName &&
                 target.glyphName === originatingGlyphName
             ) {
-                return false;
+                continue;
             }
-            return !!this._getFontJsonDrawing(target.glyphName, target.layerId);
-        });
+            const fgDrawing = this._getFontJsonDrawing(
+                target.glyphName,
+                target.layerId
+            );
+            if (!fgDrawing) {
+                continue;
+            }
+            pushDerivedTarget(target);
+            // Left-sidebearing metrics-key recomposition shifts a foreground
+            // drawing’s paired materialized background drawing in lockstep
+            // (`translateMaterializedBackgroundDrawingContentsX`), so persist
+            // the paired background drawing alongside it.
+            const bgId =
+                typeof fgDrawing.background_layer_id === 'string'
+                    ? fgDrawing.background_layer_id
+                    : null;
+            if (bgId && this._getFontJsonDrawing(target.glyphName, bgId)) {
+                pushDerivedTarget({
+                    glyphName: target.glyphName,
+                    layerId: bgId
+                });
+            }
+        }
         for (const target of derivedTargets) {
             const changed = this._applySettledDrawingFromFontJson(
                 target.glyphName,

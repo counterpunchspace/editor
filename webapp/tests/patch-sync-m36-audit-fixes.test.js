@@ -388,4 +388,92 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
             window.patchSyncEngine = prevEngine;
         }
     });
+
+    test('#1716 undo of a leftMetricsKey source edit resettles dependent drawing AND its paired materialized background drawing in Y.Doc, and _buildMetricsKeyDependencyEntries skips background drawings', () => {
+        const fontData = makeTwoStationFontJson();
+        const glyphB = fontData.glyphs.find((g) => g.name === 'b');
+        glyphB.layers[0].id = 'L1';
+        glyphB.layers[0].background_layer_id = 'BBG1';
+        glyphB.layers[0].shapes = [
+            {
+                closed: true,
+                nodes: [
+                    { x: 0, y: 0, nodetype: 'Line' },
+                    { x: 100, y: 0, nodetype: 'Line' },
+                    { x: 100, y: 100, nodetype: 'Line' }
+                ]
+            }
+        ];
+        glyphB.layers.push({
+            id: 'BBG1',
+            name: 'Regular.background',
+            width: 480,
+            is_background: true,
+            master: { type: 'AssociatedWithMaster', master: 'M1' },
+            shapes: [
+                {
+                    closed: true,
+                    nodes: [
+                        { x: 10, y: 0, nodetype: 'Line' },
+                        { x: 90, y: 0, nodetype: 'Line' },
+                        { x: 90, y: 80, nodetype: 'Line' }
+                    ]
+                }
+            ],
+            anchors: []
+        });
+        new Font(fontData).findGlyph('b').leftMetricsKey = '=a';
+
+        const engine = new PatchSyncEngine('win-bg-metrics');
+        engine.initFromJson(fontData);
+        const font = new Font(engine._fontJson);
+
+        // Background drawing must not appear in metrics-key dependency entries.
+        const depEntries = font.collectMetricsKeyDependencyEntries();
+        expect(depEntries.some((entry) => entry.drawingId === 'BBG1')).toBe(
+            false
+        );
+        expect(depEntries.some((entry) => entry.drawingId === 'L1')).toBe(true);
+
+        const prevEngine = window.patchSyncEngine;
+        const prevFontManager = window.fontManager;
+        window.patchSyncEngine = engine;
+        window.fontManager = { currentFont: { fontModel: font } };
+        try {
+            // Forward edit: shift glyph 'a' L1 right by +30 so its LSB changes 0 -> 30.
+            engine.beginTransaction('Shift a', null, TX_OPTS);
+            const aDrawing = font.findGlyph('a').findDrawingById('L1');
+            const oldAShapes = JSON.parse(
+                JSON.stringify(aDrawing.toJSON().shapes)
+            );
+            aDrawing.toJSON().shapes[0].nodes.forEach((n) => {
+                n.x += 30;
+            });
+            engine.recordChange(
+                ['glyphs', 'a', 'layers', 'L1'],
+                'shapes',
+                oldAShapes,
+                aDrawing.toJSON().shapes
+            );
+            font.recomputeMetricsKeys(new Set(['a']));
+            engine.endTransaction();
+
+            // Both b/L1 and its paired background b/BBG1 shifted by +30.
+            const bFgAfterEdit = engine._getFontJsonDrawing('b', 'L1');
+            const bBgAfterEdit = engine._getFontJsonDrawing('b', 'BBG1');
+            expect(bFgAfterEdit.shapes[0].nodes[0].x).toBe(30);
+            expect(bBgAfterEdit.shapes[0].nodes[0].x).toBe(40);
+
+            // Undo must resettle BOTH b/L1 and b/BBG1 back to their pre-edit X coordinates in Y.Doc.
+            const undone = engine.undo();
+            expect(undone).not.toBeNull();
+            const bFgAfterUndo = engine._getFontJsonDrawing('b', 'L1');
+            const bBgAfterUndo = engine._getFontJsonDrawing('b', 'BBG1');
+            expect(bFgAfterUndo.shapes[0].nodes[0].x).toBe(0);
+            expect(bBgAfterUndo.shapes[0].nodes[0].x).toBe(10);
+        } finally {
+            window.patchSyncEngine = prevEngine;
+            window.fontManager = prevFontManager;
+        }
+    });
 });
