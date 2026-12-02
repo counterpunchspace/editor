@@ -495,4 +495,161 @@ describe('M37 Sync / Overview / Undo / Model / FontInfo Hardening', () => {
             });
         });
     });
+
+    describe('PatchSyncEngine layerOrder vs background drawing undo (#1763)', () => {
+        test('collaborator free-drawing removal touching layerOrder does not block undo of disjoint background drawing contour, but still blocks interpolating structural undo', () => {
+            jest.resetModules();
+            const { PatchSyncEngine } = require('../js/patch-sync-engine');
+
+            const engine = new PatchSyncEngine('win-m');
+            engine.initFromJson({
+                upm: 1000,
+                axes: [
+                    {
+                        tag: 'wght',
+                        name: { dflt: 'Weight' },
+                        min: 400,
+                        default: 400,
+                        max: 700
+                    }
+                ],
+                masters: [
+                    {
+                        id: 'M1',
+                        name: { dflt: 'Regular' },
+                        location: { wght: 400 }
+                    },
+                    {
+                        id: 'M2',
+                        name: { dflt: 'Bold' },
+                        location: { wght: 700 }
+                    }
+                ],
+                glyphs: [
+                    {
+                        name: 'p',
+                        codepoints: [112],
+                        layers: [
+                            {
+                                id: 'M1',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'M1'
+                                },
+                                width: 500,
+                                shapes: []
+                            },
+                            {
+                                id: 'M2',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'M2'
+                                },
+                                width: 560,
+                                background_layer_id: 'bg-m2',
+                                shapes: []
+                            },
+                            {
+                                id: 'bg-m2',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'M2'
+                                },
+                                width: 560,
+                                is_background: true,
+                                background_layer_id: 'M2',
+                                shapes: []
+                            }
+                        ]
+                    }
+                ]
+            });
+
+            engine._changeLog.push({
+                id: 1,
+                timestamp: Date.now(),
+                windowId: 'win-m',
+                windowRoleLabel: 'Main',
+                historyItemId: 'history-item-162',
+                historyAction: 'change',
+                transactionLabel: 'Add background contour',
+                op: 'add',
+                path: 'glyphs.p:layers.bg-m2:shapes.0',
+                oldValue: undefined,
+                newValue: { id: 's0', closed: true, nodes: [] }
+            });
+
+            // Collaborator removes a free drawing on `p` (touches layers.<freeId> + layerOrder).
+            engine._noteCollaboratorTouches(
+                ['glyphs.p:layers.free-1:', 'glyphs.p:layerOrder'],
+                [
+                    {
+                        id: 2,
+                        timestamp: Date.now(),
+                        windowId: 'win-i',
+                        windowRoleLabel: 'Collab',
+                        historyItemId: 'collab-free',
+                        historyAction: 'change',
+                        transactionLabel: 'Remove free drawing',
+                        op: 'remove',
+                        path: 'glyphs.p:layers.free-1',
+                        oldValue: {
+                            id: 'free-1',
+                            master: { type: 'FreeFloating' },
+                            location: { wght: 500 },
+                            width: 520,
+                            shapes: []
+                        },
+                        newValue: undefined
+                    }
+                ]
+            );
+
+            const bgItem = {
+                id: 'history-item-162',
+                transitionSeq: 0,
+                createdSeq: 0,
+                isActive: true,
+                replayable: true,
+                originatingGlyphName: 'p',
+                originatingLayerId: 'bg-m2',
+                entries: [
+                    {
+                        op: 'add',
+                        path: 'glyphs.p:layers.bg-m2:shapes.0',
+                        oldValue: undefined,
+                        newValue: { id: 's0', closed: true, nodes: [] }
+                    }
+                ]
+            };
+            // Background drawing does not interpolate and is keyed by stable id → undo allowed!
+            expect(
+                engine._historyItemOverlapsLaterCollaboratorEdit(bgItem)
+            ).toBe(false);
+
+            const interpolatingItem = {
+                id: 'history-item-interp',
+                transitionSeq: 0,
+                createdSeq: 0,
+                isActive: true,
+                replayable: true,
+                originatingGlyphName: 'p',
+                originatingLayerId: 'M2',
+                entries: [
+                    {
+                        op: 'add',
+                        path: 'glyphs.p:layers.M2:shapes.0',
+                        oldValue: undefined,
+                        newValue: { id: 's1', closed: true, nodes: [] }
+                    }
+                ]
+            };
+            // Interpolating structural edit IS still blocked by _collaboratorDrawingSetTouches!
+            expect(
+                engine._historyItemOverlapsLaterCollaboratorEdit(
+                    interpolatingItem
+                )
+            ).toBe(true);
+        });
+    });
 });

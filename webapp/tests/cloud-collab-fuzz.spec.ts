@@ -5934,12 +5934,16 @@ test.describe('cloud collaboration fuzz', () => {
             // ── Phase 3f: real sparse eviction + remote cascade + re-hydration ─
             // Runs on O2 (no linked peer so unloadCleanGlyphDocuments actually
             // unloads): explicitly activates sparse residency keeping only
-            // l/n/m/.notdef, asserts p and a are evicted (non-resident), edits
-            // p and a (triggering composite/metrics-key cascade) on M, then
-            // re-hydrates O2 and verifies full 5-window convergence.
+            // l/n/m/.notdef, asserts p and dieresiscomb (neither has local
+            // undo history on O2 since Phase 3c reopen) are evicted
+            // (non-resident), edits p and dieresiscomb (cascading into
+            // adieresis/odieresis/idieresis) on M, then re-hydrates O2 and
+            // verifies full 5-window convergence.
             {
                 const o2Page = windows[2].page;
-                record('sparse eviction: O2 evicts p and a in sparse mode');
+                record(
+                    'sparse eviction: O2 evicts p and dieresiscomb in sparse mode'
+                );
                 try {
                     await openFuzzGlyph(o2Page, 'l', FUZZ_STATIONS[0].id);
                     const eviction = await o2Page.evaluate(() => {
@@ -5954,7 +5958,8 @@ test.describe('cloud collaboration fuzz', () => {
                             )
                             .filter(Boolean);
                         const pDocId = bridge?.glyphDocumentIdForName?.('p');
-                        const aDocId = bridge?.glyphDocumentIdForName?.('a');
+                        const markDocId =
+                            bridge?.glyphDocumentIdForName?.('dieresiscomb');
                         bridge?.beginSparseWorkingSet?.(keepIds);
                         const unloaded =
                             bridge?.unloadCleanGlyphDocuments?.(keepIds) ?? [];
@@ -5965,9 +5970,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 ? bridge?.hasResidentGlyphDocument?.(pDocId) ===
                                   true
                                 : null,
-                            aResident: aDocId
-                                ? bridge?.hasResidentGlyphDocument?.(aDocId) ===
-                                  true
+                            markResident: markDocId
+                                ? bridge?.hasResidentGlyphDocument?.(
+                                      markDocId
+                                  ) === true
                                 : null
                         };
                     });
@@ -5980,12 +5986,12 @@ test.describe('cloud collaboration fuzz', () => {
                         'sparse eviction: p is non-resident on O2'
                     ).toBe(false);
                     expect(
-                        eviction.aResident,
-                        'sparse eviction: a is non-resident on O2'
+                        eviction.markResident,
+                        'sparse eviction: dieresiscomb is non-resident on O2'
                     ).toBe(false);
                     const evictedEdits: FuzzEdit[] = [
                         outlineEdit(P),
-                        anchorEdit('a')
+                        anchorEdit('dieresiscomb')
                     ];
                     for (const edit of evictedEdits) {
                         record(`while O2 evicted: M ${describeFuzzEdit(edit)}`);

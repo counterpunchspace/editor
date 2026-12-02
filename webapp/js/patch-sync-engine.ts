@@ -893,6 +893,15 @@ function historyPathSegmentsOverlap(
         }
     }
 
+    // `layerOrder` overlaps another `layerOrder` edit, a whole-`layers` list
+    // write (length 3), or a numeric-indexed `layers.<digits>` path whose slot
+    // shifts on reorder. Keyed-by-ID `layers.<drawingId>.*` entries live in a
+    // Y.Map keyed by stable id, so `layerOrder` never shifts them; interpolating
+    // drawing-set vs structural conflicts are guarded separately (with
+    // background-drawing exclusion) by `_collaboratorDrawingSetTouches`.
+    const layersOverlapLayerOrder = (segments: string[]): boolean =>
+        segments[2] === 'layers' &&
+        (segments.length === 3 || /^\d+$/.test(segments[3]));
     if (
         leftSegments.length >= 3 &&
         rightSegments.length >= 3 &&
@@ -900,9 +909,10 @@ function historyPathSegmentsOverlap(
         rightSegments[0] === 'glyphs' &&
         leftSegments[1] === rightSegments[1] &&
         ((leftSegments[2] === 'layerOrder' &&
-            (rightSegments[2] === 'layers' ||
-                rightSegments[2] === 'layerOrder')) ||
-            (rightSegments[2] === 'layerOrder' && leftSegments[2] === 'layers'))
+            (rightSegments[2] === 'layerOrder' ||
+                layersOverlapLayerOrder(rightSegments))) ||
+            (rightSegments[2] === 'layerOrder' &&
+                layersOverlapLayerOrder(leftSegments)))
     ) {
         return true;
     }

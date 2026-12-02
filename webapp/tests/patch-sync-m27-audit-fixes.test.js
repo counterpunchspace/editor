@@ -111,7 +111,7 @@ describe('Mega-Round 27 sync / bridge / model audit fixes', () => {
         expect(anchorOrder).toEqual(['anc0', 'anc1', 'anc2']);
     });
 
-    test('#1338.2: collaborator layerOrder edit blocks undo of local drawing edit on the same glyph', () => {
+    test('#1338.2 / #1763: collaborator layerOrder edit blocks whole-layers, numeric-indexed, and layerOrder undo, but not keyed-by-ID drawing edits', () => {
         const engine = new PatchSyncEngine('win-a');
         engine.initFromJson(makeMinimalFontJson());
         engine._changeLog.push({
@@ -132,8 +132,8 @@ describe('Mega-Round 27 sync / bridge / model audit fixes', () => {
             path: 'glyphs.a:layerOrder'
         });
 
-        const item = {
-            id: 'local-1',
+        const makeItem = (path) => ({
+            id: `local-${path}`,
             transitionSeq: 0,
             createdSeq: 0,
             isActive: true,
@@ -143,16 +143,35 @@ describe('Mega-Round 27 sync / bridge / model audit fixes', () => {
             entries: [
                 {
                     op: 'replace',
-                    path: 'glyphs.a:layers.m1.width',
+                    path,
                     oldValue: 500,
                     newValue: 520
                 }
             ]
-        };
+        });
 
-        expect(engine._historyItemOverlapsLaterCollaboratorEdit(item)).toBe(
-            true
-        );
+        expect(
+            engine._historyItemOverlapsLaterCollaboratorEdit(
+                makeItem('glyphs.a:layerOrder')
+            )
+        ).toBe(true);
+        expect(
+            engine._historyItemOverlapsLaterCollaboratorEdit(
+                makeItem('glyphs.a:layers')
+            )
+        ).toBe(true);
+        expect(
+            engine._historyItemOverlapsLaterCollaboratorEdit(
+                makeItem('glyphs.a:layers.0.width')
+            )
+        ).toBe(true);
+        // Keyed-by-ID drawing paths live in a Y.Map keyed by stable drawingId
+        // and are not shifted by layerOrder changes.
+        expect(
+            engine._historyItemOverlapsLaterCollaboratorEdit(
+                makeItem('glyphs.a:layers.m1.width')
+            )
+        ).toBe(false);
     });
 
     test('#1338.2: single-entry glyph rename guards the new glyph name via entry.newValue', () => {
