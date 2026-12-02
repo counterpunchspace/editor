@@ -5934,15 +5934,15 @@ test.describe('cloud collaboration fuzz', () => {
             // ── Phase 3f: real sparse eviction + remote cascade + re-hydration ─
             // Runs on O2 (no linked peer so unloadCleanGlyphDocuments actually
             // unloads): explicitly activates sparse residency keeping only
-            // l/n/m/.notdef, asserts p and dieresiscomb (neither has local
-            // undo history on O2 since Phase 3c reopen) are evicted
-            // (non-resident), edits p and dieresiscomb (cascading into
-            // adieresis/odieresis/idieresis) on M, then re-hydrates O2 and
-            // verifies full 5-window convergence.
+            // l/n/m/.notdef, asserts idieresis and dieresiscomb (neither has
+            // local undo history or cascades from a/o on O2 since Phase 3c
+            // reopen) are evicted (non-resident), edits p and dieresiscomb
+            // (cascading into adieresis/odieresis/idieresis) on M, then
+            // re-hydrates O2 and verifies full 5-window convergence.
             {
                 const o2Page = windows[2].page;
                 record(
-                    'sparse eviction: O2 evicts p and dieresiscomb in sparse mode'
+                    'sparse eviction: O2 evicts idieresis and dieresiscomb in sparse mode'
                 );
                 try {
                     await openFuzzGlyph(o2Page, 'l', FUZZ_STATIONS[0].id);
@@ -5957,7 +5957,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     ?.replace(/^glyph:/, '')
                             )
                             .filter(Boolean);
-                        const pDocId = bridge?.glyphDocumentIdForName?.('p');
+                        const compDocId =
+                            bridge?.glyphDocumentIdForName?.('idieresis');
                         const markDocId =
                             bridge?.glyphDocumentIdForName?.('dieresiscomb');
                         bridge?.beginSparseWorkingSet?.(keepIds);
@@ -5966,9 +5967,10 @@ test.describe('cloud collaboration fuzz', () => {
                         return {
                             sparse: bridge?.hasSparseWorkingSet?.() === true,
                             unloadedCount: unloaded.length,
-                            pResident: pDocId
-                                ? bridge?.hasResidentGlyphDocument?.(pDocId) ===
-                                  true
+                            compResident: compDocId
+                                ? bridge?.hasResidentGlyphDocument?.(
+                                      compDocId
+                                  ) === true
                                 : null,
                             markResident: markDocId
                                 ? bridge?.hasResidentGlyphDocument?.(
@@ -5982,8 +5984,8 @@ test.describe('cloud collaboration fuzz', () => {
                         'sparse eviction: O2 entered sparse working set'
                     ).toBe(true);
                     expect(
-                        eviction.pResident,
-                        'sparse eviction: p is non-resident on O2'
+                        eviction.compResident,
+                        'sparse eviction: idieresis is non-resident on O2'
                     ).toBe(false);
                     expect(
                         eviction.markResident,
@@ -6275,18 +6277,20 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                     }
+                    // Clear any prior 1-axis Phase 1 variation on p first so
+                    // its wght range does not overlap the new 2-axis variation
+                    // (GSUB FeatureVariations orders more-specific rules first
+                    // while compareBinaryWithModel checks model order).
+                    for (const existing of [
+                        ...(pGlyph.featureVariations ?? [])
+                    ]) {
+                        pGlyph.removeFeatureVariation(existing);
+                    }
                     const rules = [
                         { min: 80, max: 140 },
                         { min: 650, max: 850 }
                     ];
-                    const alreadyHas = (pGlyph.featureVariations ?? []).some(
-                        (v: any) =>
-                            JSON.stringify(v.axisRules) ===
-                            JSON.stringify(rules)
-                    );
-                    if (!alreadyHas) {
-                        pGlyph.addFeatureVariation(rules);
-                    }
+                    pGlyph.addFeatureVariation(rules);
                 }
                 await w.patchSyncEngine.waitForPendingCloudCommits?.();
             });
