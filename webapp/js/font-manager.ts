@@ -23,6 +23,7 @@ import { designspaceToUserspace } from './locations';
 import type { DesignspaceLocation, UserspaceLocation } from './locations';
 import {
     Font,
+    cloneJsonValue,
     DecomposedAffineTransform,
     FIP001_BOOLEAN_KEY,
     FIP001_BOOLEAN_SUBTRACTION,
@@ -158,11 +159,6 @@ const console = new Logger('FontManager');
 
 /** A live stage older than this is not posted to linked windows. */
 const LINKED_PREVIEW_STAGE_MAX_AGE_MS = 1000;
-
-/** A plain copy of drawing data that any window message can carry. */
-function toPlainDrawingData<T>(drawingData: T): T {
-    return JSON.parse(JSON.stringify(drawingData)) as T;
-}
 
 let startupOpenSessionActive = false;
 let startupOpenSessionEditingCompileCount = 0;
@@ -8217,11 +8213,11 @@ class FontManager {
             overlay: staged.map((update) => ({
                 glyphName: update.glyphName,
                 layerId: update.layerId,
-                layerData: toPlainDrawingData(update.layerData)
+                layerData: cloneJsonValue(update.layerData)
             })),
             model: model.map((record) => ({
                 ...record,
-                layerData: toPlainDrawingData(record.layerData)
+                layerData: cloneJsonValue(record.layerData)
             })),
             compile
         });

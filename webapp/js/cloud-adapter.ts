@@ -294,7 +294,7 @@ function isRoomTokenExpired(token: string | null | undefined): boolean {
  * busy codes that close the socket (`validator_unavailable`,
  * `incomplete_limit`, `spool_busy`) resend through the reconnect instead.
  */
-export function isHeldTransientRefusal(
+function isHeldTransientRefusal(
     code: string | undefined,
     detail: string,
     retryable: unknown
@@ -1157,12 +1157,14 @@ export class CloudAdapter implements FileSystemAdapter {
         // Bridge was replaced by initializeBridge() — re-seed the new bridge's
         // Y.Doc with the accumulated CRDT state from the old bridge so future
         // incremental updates from remote peers can resolve correctly.
-        const oldState =
-            this._bridge?.encodeDocumentState?.(this._documentId) ??
-            this._bridge?.encodeBridgeState();
-        if (!skipMerge && oldState && oldState.length > 0) {
-            assertEncodableDocumentState(oldState, this._documentId);
-            newBridge.applyYDocUpdateSilent(oldState, this._documentId);
+        if (!skipMerge) {
+            const oldState =
+                this._bridge?.encodeDocumentState?.(this._documentId) ??
+                this._bridge?.encodeBridgeState();
+            if (oldState && oldState.length > 0) {
+                assertEncodableDocumentState(oldState, this._documentId);
+                newBridge.applyYDocUpdateSilent(oldState, this._documentId);
+            }
         }
 
         this._localUpdateUnsubscribe?.();
@@ -1708,6 +1710,17 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         this._partedHeldFromLogId = null;
         this._partedInbound.clear();
+        // A socket that had synced resumes from its cursor: the room replays
+        // every log entry after it, and answers rebaseline-required (a full
+        // bootstrap) once it compacted past it. Nothing moves the cursor while
+        // the socket is closed. Without a positive cursor (cleared on
+        // unloaded document, or stepped back to 0 for a held leading part) the
+        // checkpoint is downloaded. Evaluated here so both `ws.onclose` and
+        // `teardownSocketForReconnect` preserve the invariant.
+        this._canSkipBootstrapOnReconnect =
+            this._canSkipBootstrapOnReconnect &&
+            typeof this._appliedLogId === 'number' &&
+            this._appliedLogId > 0;
         // The reconnect resends every unacknowledged row in order.
         this._clearTransientHold();
         this._requeueUnackedOutboxPackets();
@@ -2536,17 +2549,6 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._clientId = null;
                 this._markVisibleRebaselineNeeded();
                 this._hasSynced = false;
-                // A socket that had synced resumes from its cursor: the room
-                // replays every log entry after it, and answers
-                // rebaseline-required (a full bootstrap) once it compacted
-                // past it. Nothing moves the cursor while the socket is
-                // closed. Without a cursor the checkpoint is downloaded.
-                // Every socket closes when its room token expires (15 min),
-                // so a forced bootstrap cost a checkpoint per room each time.
-                this._canSkipBootstrapOnReconnect =
-                    this._canSkipBootstrapOnReconnect &&
-                    typeof this._appliedLogId === 'number' &&
-                    this._appliedLogId > 0;
                 this._lastInboundMessageAt = 0;
                 this._initialServerStateApplied = false;
                 this._initialSyncDurable = false;

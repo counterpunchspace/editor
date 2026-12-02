@@ -83,6 +83,23 @@ pub fn get_glyph_order(font_bytes: &[u8]) -> Result<Vec<String>, JsValue> {
 ///
 /// # Returns
 /// * `String` - JSON object mapping feature tags to their UI names
+fn lookup_english_name(
+    name_table: &read_fonts::tables::name::Name<'_>,
+    name_id: read_fonts::types::NameId,
+) -> Option<String> {
+    name_table
+        .name_record()
+        .iter()
+        .find(|rec| {
+            rec.name_id() == name_id
+                && rec.platform_id() == 3 // Windows
+                && rec.encoding_id() == 1 // Unicode BMP
+                && rec.language_id() == 0x0409 // en-US
+        })
+        .and_then(|rec| rec.string(name_table.string_data()).ok())
+        .map(|s| s.to_string())
+}
+
 fn collect_stylistic_set_names_from_feature_list(
     font: &FontRef<'_>,
     feature_list: &read_fonts::tables::layout::FeatureList<'_>,
@@ -104,19 +121,8 @@ fn collect_stylistic_set_names_from_feature_list(
         else {
             continue;
         };
-        let name_id = ss_params.ui_name_id();
-        if let Some(name_str) = name_table
-            .name_record()
-            .iter()
-            .find(|rec| {
-                rec.name_id() == name_id
-                    && rec.platform_id() == 3 // Windows
-                    && rec.encoding_id() == 1 // Unicode BMP
-                    && rec.language_id() == 0x0409 // en-US
-            })
-            .and_then(|rec| rec.string(name_table.string_data()).ok())
-        {
-            feature_names.insert(tag_str, name_str.to_string());
+        if let Some(name_str) = lookup_english_name(&name_table, ss_params.ui_name_id()) {
+            feature_names.insert(tag_str, name_str);
         }
     }
 }
@@ -256,21 +262,10 @@ pub fn get_font_axes(font_bytes: &[u8]) -> Result<String, JsValue> {
 
     for axis_record in axes_array.iter() {
         // Get axis name from name table if available
-        let axis_name = if let Some(ref name) = name_table {
-            name.name_record()
-                .iter()
-                .find(|record| {
-                    record.name_id() == axis_record.axis_name_id()
-                        && record.platform_id() == 3
-                        && record.encoding_id() == 1
-                        && record.language_id() == 0x0409
-                })
-                .and_then(|record| record.string(name.string_data()).ok())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| axis_record.axis_tag().to_string())
-        } else {
-            axis_record.axis_tag().to_string()
-        };
+        let axis_name = name_table
+            .as_ref()
+            .and_then(|name| lookup_english_name(name, axis_record.axis_name_id()))
+            .unwrap_or_else(|| axis_record.axis_tag().to_string());
 
         let axis_obj = serde_json::json!({
             "tag": axis_record.axis_tag().to_string(),

@@ -2099,7 +2099,7 @@ export function importCollaborationMessageHistory(
  * of its document (its glyph lists are empty on purpose). Every copy of an
  * envelope's metadata carries it, or a receiver would read “no glyphs”.
  */
-export function allGlyphsChangedFlag(metadata: object): {
+function allGlyphsChangedFlag(metadata: object): {
     allGlyphsChanged?: true;
 } {
     return (metadata as { allGlyphsChanged?: unknown }).allGlyphsChanged ===

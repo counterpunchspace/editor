@@ -1125,6 +1125,44 @@ export async function collectBinaryFacts(
                 targetBlob.destroy();
                 return shaped;
             };
+            const shapeEditingBytesCached = (
+                editingBytes: Uint8Array,
+                targetOutlines: {
+                    text: string;
+                    location: Record<string, number>;
+                },
+                shapeFn?: () => Array<{ path: string; advance: number }>
+            ): Array<{ path: string; advance: number }> => {
+                const targetKey = JSON.stringify([
+                    targetOutlines.text,
+                    targetOutlines.location
+                ]);
+                const cached = w.__fuzzLastShapedEditing as
+                    | {
+                          bytesRef: Uint8Array;
+                          outlinesKey: string;
+                          outlines: Array<{ path: string; advance: number }>;
+                      }
+                    | undefined;
+                if (
+                    cached &&
+                    cached.bytesRef === editingBytes &&
+                    cached.outlinesKey === targetKey
+                ) {
+                    w.__fuzzLastShapedEditingFont = editingBytes;
+                    return cached.outlines;
+                }
+                const outlines = shapeFn
+                    ? shapeFn()
+                    : shapeBytes(editingBytes, targetOutlines);
+                w.__fuzzLastShapedEditing = {
+                    bytesRef: editingBytes,
+                    outlinesKey: targetKey,
+                    outlines
+                };
+                w.__fuzzLastShapedEditingFont = editingBytes;
+                return outlines;
+            };
             const empty = {
                 model: {
                     axes: [],
@@ -1301,11 +1339,10 @@ export async function collectBinaryFacts(
                 }
                 try {
                     if (skipFreshCompile && skipSeedHash) {
-                        const editingOutlines = shapeBytes(
+                        const editingOutlines = shapeEditingBytesCached(
                             editingBytes,
                             readOutlines
                         );
-                        w.__fuzzLastShapedEditingFont = editingBytes;
                         const tiles = await tilesPromise;
                         return {
                             ...empty,
@@ -1323,11 +1360,10 @@ export async function collectBinaryFacts(
                         w.fontManager.buildWorkerSeedDocumentSet();
                     const seedHash = await hashDocumentSet(documents);
                     if (skipFreshCompile) {
-                        const editingOutlines = shapeBytes(
+                        const editingOutlines = shapeEditingBytesCached(
                             editingBytes,
                             readOutlines
                         );
-                        w.__fuzzLastShapedEditingFont = editingBytes;
                         const tiles = await tilesPromise;
                         return {
                             ...empty,
@@ -1478,9 +1514,9 @@ export async function collectBinaryFacts(
             if (bytes && !binaryHash) {
                 binaryHash = await hashBytes(bytes);
             }
-            await compileReadyPromise;
-            const composites = checkCompositesNow();
             if (!hb || !bytes || !font) {
+                await compileReadyPromise;
+                const composites = checkCompositesNow();
                 const tiles = await tilesPromise;
                 return {
                     ...empty,
@@ -1764,12 +1800,15 @@ export async function collectBinaryFacts(
 
             // ── Binary ───────────────────────────────────────────────────
             if (reusedBinaryFromSeedCache) {
+                await compileReadyPromise;
+                const composites = checkCompositesNow();
                 let compiledOutlines: RawFacts['compiledOutlines'];
                 if (readOutlines) {
                     const editingBytes: Uint8Array | null =
                         w.fontManager?.editingFont ?? null;
                     if (!editingBytes) {
                         w.__fuzzLastShapedEditingFont = null;
+                        w.__fuzzLastShapedEditing = undefined;
                         compiledOutlines = {
                             editing: null,
                             fresh: null,
@@ -1778,11 +1817,10 @@ export async function collectBinaryFacts(
                             error: 'not compiled'
                         };
                     } else {
-                        const editingOutlines = shapeBytes(
+                        const editingOutlines = shapeEditingBytesCached(
                             editingBytes,
                             readOutlines
                         );
-                        w.__fuzzLastShapedEditingFont = editingBytes;
                         const freshOutlines =
                             reusedFreshOutlines ??
                             shapeBytes(bytes, readOutlines);
@@ -1898,7 +1936,7 @@ export async function collectBinaryFacts(
                 }
                 return hashBytes(sfntHashEncoder.encode(parts.join('\u0000')));
             };
-            const TABLE_CACHE_LRU_MAX = 4;
+            const TABLE_CACHE_LRU_MAX = 16;
             const tableCache: {
                 outlines: Map<
                     string,
@@ -2050,23 +2088,56 @@ export async function collectBinaryFacts(
                         }
                     }
                 }
+                const headSlice = sfntTableSlices?.get('head') ?? null;
+                let headOutlineFields: number[] | null = null;
+                if (headSlice && headSlice.byteLength >= 52) {
+                    const hv = new DataView(
+                        headSlice.buffer,
+                        headSlice.byteOffset,
+                        headSlice.byteLength
+                    );
+                    headOutlineFields = [
+                        hv.getUint16(16, false), // flags
+                        hv.getUint16(18, false), // unitsPerEm
+                        hv.getInt16(36, false), // xMin
+                        hv.getInt16(38, false), // yMin
+                        hv.getInt16(40, false), // xMax
+                        hv.getInt16(42, false), // yMax
+                        hv.getInt16(50, false) // indexToLocFormat
+                    ];
+                }
                 const outlinesCacheKey = await hashSfntInputs(
-                    [
-                        'glyf',
-                        'loca',
-                        'gvar',
-                        'CFF ',
-                        'CFF2',
-                        'hmtx',
-                        'HVAR',
-                        'fvar',
-                        'avar',
-                        'head',
-                        'maxp',
-                        'post'
-                    ],
+                    headOutlineFields
+                        ? [
+                              'glyf',
+                              'loca',
+                              'gvar',
+                              'CFF ',
+                              'CFF2',
+                              'hmtx',
+                              'HVAR',
+                              'fvar',
+                              'avar',
+                              'maxp',
+                              'post'
+                          ]
+                        : [
+                              'glyf',
+                              'loca',
+                              'gvar',
+                              'CFF ',
+                              'CFF2',
+                              'hmtx',
+                              'HVAR',
+                              'fvar',
+                              'avar',
+                              'head',
+                              'maxp',
+                              'post'
+                          ],
                     JSON.stringify({
                         numGlyphs,
+                        headOutlineFields,
                         stations: [...stationLocations.entries()],
                         free: [...freeOnlyLocations.entries()].map(
                             ([locKey, entry]) => [
@@ -2728,11 +2799,15 @@ export async function collectBinaryFacts(
                 ]) {
                     tables[tag] = table(tag);
                 }
+                await compileReadyPromise;
+                const composites = checkCompositesNow();
                 let compiledOutlines: RawFacts['compiledOutlines'];
                 if (readOutlines) {
                     const editingBytes: Uint8Array | null =
                         w.fontManager?.editingFont ?? null;
                     if (!editingBytes) {
+                        w.__fuzzLastShapedEditingFont = null;
+                        w.__fuzzLastShapedEditing = undefined;
                         compiledOutlines = {
                             editing: null,
                             fresh: null,
@@ -2760,25 +2835,30 @@ export async function collectBinaryFacts(
                             }
                             return shaped;
                         };
-                        const editingBlob = hb.createBlob(
-                            new Uint8Array(editingBytes)
+                        const editingOutlines = shapeEditingBytesCached(
+                            editingBytes,
+                            readOutlines,
+                            () => {
+                                const editingBlob = hb.createBlob(
+                                    new Uint8Array(editingBytes)
+                                );
+                                const editingFace = hb.createFace(
+                                    editingBlob,
+                                    0
+                                );
+                                const editingFont = hb.createFont(editingFace);
+                                try {
+                                    editingFont.setVariations?.(
+                                        readOutlines.location
+                                    );
+                                    return shapeOutlinesWithFont(editingFont);
+                                } finally {
+                                    editingFont.destroy();
+                                    editingFace.destroy();
+                                    editingBlob.destroy();
+                                }
+                            }
                         );
-                        const editingFace = hb.createFace(editingBlob, 0);
-                        const editingFont = hb.createFont(editingFace);
-                        let editingOutlines: Array<{
-                            path: string;
-                            advance: number;
-                        }>;
-                        try {
-                            editingFont.setVariations?.(readOutlines.location);
-                            editingOutlines =
-                                shapeOutlinesWithFont(editingFont);
-                            w.__fuzzLastShapedEditingFont = editingBytes;
-                        } finally {
-                            editingFont.destroy();
-                            editingFace.destroy();
-                            editingBlob.destroy();
-                        }
                         const freshOutlines = shapeOutlinesWithFont(
                             fontAt(full(readOutlines.location))
                         );
@@ -2824,6 +2904,8 @@ export async function collectBinaryFacts(
                     ...(tiles ? { tiles } : {})
                 };
             } catch (error) {
+                await compileReadyPromise.catch(() => {});
+                const composites = checkCompositesNow();
                 const tiles = await tilesPromise;
                 return {
                     ...empty,

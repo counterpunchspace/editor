@@ -57,6 +57,7 @@ import {
 import { fontCompilation, fullFontCompilation } from './font-compilation';
 import { timelineSpanEnd, timelineSpanStart } from './perf-timeline';
 import { Logger } from './logger';
+import { resetUndoRedoContextStickyState } from './undo-redo-context';
 import { featureGeneratorEngine } from './skills/feature-generator-engine';
 import { processCommittedEdit } from './compiled-edit-funnel';
 import {
@@ -3499,6 +3500,7 @@ let linkedPeerOpenDetail: {
  */
 function destroyExisting(): void {
     resetCommittedUiRefreshCoalescer();
+    resetUndoRedoContextStickyState();
     pendingCatchUpRefresh = null;
     pendingLocalUndoRedoContext = null;
     const activeCascadePreview = (

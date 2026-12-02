@@ -993,7 +993,12 @@ function cloneSegmentPoint(point: SegmentPoint): SegmentPoint {
 
 const CLONE_FALLBACK = Symbol('cloneFallback');
 
-function clonePlainJsonFast(value: unknown, active: Set<object>): unknown {
+function clonePlainJsonFast(
+    value: unknown,
+    active: Set<object>,
+    key = '',
+    allowToJson = true
+): unknown {
     if (
         value === null ||
         value === undefined ||
@@ -1015,12 +1020,33 @@ function clonePlainJsonFast(value: unknown, active: Set<object>): unknown {
     if (active.has(value)) {
         return CLONE_FALLBACK;
     }
+    if (
+        allowToJson &&
+        typeof (value as { toJSON?: unknown }).toJSON === 'function'
+    ) {
+        active.add(value);
+        let serialized: unknown;
+        try {
+            serialized = (value as { toJSON: (k: string) => unknown }).toJSON(
+                key
+            );
+        } catch {
+            active.delete(value);
+            return CLONE_FALLBACK;
+        }
+        const cloned =
+            serialized === value
+                ? CLONE_FALLBACK
+                : clonePlainJsonFast(serialized, active, key, false);
+        active.delete(value);
+        return cloned;
+    }
     if (Array.isArray(value)) {
         active.add(value);
         const len = value.length;
         const out = new Array<unknown>(len);
         for (let i = 0; i < len; i += 1) {
-            const item = clonePlainJsonFast(value[i], active);
+            const item = clonePlainJsonFast(value[i], active, String(i));
             if (item === CLONE_FALLBACK) {
                 active.delete(value);
                 return CLONE_FALLBACK;
@@ -1031,10 +1057,7 @@ function clonePlainJsonFast(value: unknown, active: Set<object>): unknown {
         return out;
     }
     const proto = Object.getPrototypeOf(value);
-    if (
-        (proto !== Object.prototype && proto !== null) ||
-        typeof (value as { toJSON?: unknown }).toJSON === 'function'
-    ) {
+    if (proto !== Object.prototype && proto !== null) {
         return CLONE_FALLBACK;
     }
     active.add(value);
@@ -1042,14 +1065,14 @@ function clonePlainJsonFast(value: unknown, active: Set<object>): unknown {
     const keys = Object.keys(record);
     const out: Record<string, unknown> = {};
     for (let i = 0; i < keys.length; i += 1) {
-        const key = keys[i];
-        const cloned = clonePlainJsonFast(record[key], active);
+        const propKey = keys[i];
+        const cloned = clonePlainJsonFast(record[propKey], active, propKey);
         if (cloned === CLONE_FALLBACK) {
             active.delete(value);
             return CLONE_FALLBACK;
         }
         if (cloned !== undefined) {
-            out[key] = cloned;
+            out[propKey] = cloned;
         }
     }
     active.delete(value);
@@ -1069,7 +1092,7 @@ export function cloneJsonValue<T>(value: T): T {
         return (Number.isFinite(value) ? value : null) as T;
     }
     const fast = clonePlainJsonFast(value, new Set<object>());
-    if (fast !== CLONE_FALLBACK) {
+    if (fast !== CLONE_FALLBACK && fast !== undefined) {
         return fast as T;
     }
     return JSON.parse(JSON.stringify(value)) as T;
@@ -4841,7 +4864,7 @@ function cloneForHistory<T>(value: T): T {
     }
 
     const fast = clonePlainJsonFast(value, new Set<object>());
-    if (fast !== CLONE_FALLBACK) {
+    if (fast !== CLONE_FALLBACK && fast !== undefined) {
         return fast as T;
     }
 

@@ -25,7 +25,8 @@ import { layoutDocumentKind } from '../cloud-room-layout';
 import {
     activeEditorGlyphNames,
     catchUpBatchOutcome,
-    liveGlyphDocumentIdsFromSubset
+    liveGlyphDocumentIdsFromSubset,
+    textRunBufferGlyphNames
 } from '../../cloud-live-session';
 import { isCollabTraceOn, recordCollabTrace } from '../../collab-trace';
 import {
@@ -324,12 +325,10 @@ export const cloudPluginCatchUpMethods = {
         bridge: PatchSyncEngine
     ): string[] {
         const fontManager = window.fontManager;
-        const textRunNames =
-            (
-                window.glyphCanvas?.textRunEditor as
-                    { glyphNameBuffer?: string[] } | undefined
-            )?.glyphNameBuffer ?? [];
-        const names = [...activeEditorGlyphNames(fontManager), ...textRunNames];
+        const names = [
+            ...activeEditorGlyphNames(fontManager),
+            ...textRunBufferGlyphNames()
+        ];
         return liveGlyphDocumentIdsFromSubset(bridge, names)
             .filter((documentId) => documentId.startsWith('glyph:'))
             .map((documentId) => documentId.slice('glyph:'.length));

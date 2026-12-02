@@ -198,6 +198,7 @@ class GlyphOverview extends GlyphOverviewView {
     private selectionBox: HTMLDivElement | null = null;
     private tileContextMenu: TippyInstance | null = null;
     private contextMenuRequest = 0;
+    private listenerAbortController = new AbortController();
     private fontModelSyncFrame: number | null = null;
     // A cloud commit fetches or publishes one glyph shard at a time, and
     // each one fires fontModelSync. Every refresh walks all tiles, so
@@ -277,180 +278,213 @@ class GlyphOverview extends GlyphOverviewView {
         if (!this.container) {
             return;
         }
+        const { signal } = this.listenerAbortController;
         // Set up mouse event listeners for drag selection
         this.container.addEventListener(
             'mousedown',
-            this.onMouseDown.bind(this)
+            this.onMouseDown.bind(this),
+            { signal }
         );
-        document.addEventListener('mousemove', this.onMouseMove.bind(this));
-        document.addEventListener('mouseup', this.onMouseUp.bind(this));
+        document.addEventListener('mousemove', this.onMouseMove.bind(this), {
+            signal
+        });
+        document.addEventListener('mouseup', this.onMouseUp.bind(this), {
+            signal
+        });
         this.initTileContextMenu();
 
         // Listen for glyph changes to update tiles
-        window.addEventListener('glyphChanged', this.onGlyphChanged.bind(this));
-        window.addEventListener('fontModelSync', this.onFontModelSyncBound);
-        window.addEventListener('generatedFeaturesChanged', () =>
-            this.refreshCcmpTiles()
+        window.addEventListener(
+            'glyphChanged',
+            this.onGlyphChanged.bind(this),
+            { signal }
         );
-        window.addEventListener('placeholderOutlinesReady', () => {
-            if (!this.outlinePaintAllowed) {
-                return;
-            }
-            this.markViewportFullRepaint();
-            this.scheduleViewportPaint();
-            void this.renderGlyphOutlines(this.currentLocation, {
-                invalidateSharedOutlines: true
-            });
+        window.addEventListener('fontModelSync', this.onFontModelSyncBound, {
+            signal
         });
-        window.addEventListener(PATH_FILL_OPACITY_CHANGED_EVENT, () => {
-            if (!this.outlinePaintAllowed) {
-                return;
-            }
-            this.markViewportFullRepaint();
-            this.scheduleViewportPaint();
-            void this.renderGlyphOutlines(this.currentLocation, {
-                invalidateSharedOutlines: true
-            });
-        });
+        window.addEventListener(
+            'generatedFeaturesChanged',
+            () => this.refreshCcmpTiles(),
+            { signal }
+        );
+        window.addEventListener(
+            'placeholderOutlinesReady',
+            () => {
+                if (!this.outlinePaintAllowed) {
+                    return;
+                }
+                this.markViewportFullRepaint();
+                this.scheduleViewportPaint();
+                void this.renderGlyphOutlines(this.currentLocation, {
+                    invalidateSharedOutlines: true
+                });
+            },
+            { signal }
+        );
+        window.addEventListener(
+            PATH_FILL_OPACITY_CHANGED_EVENT,
+            () => {
+                if (!this.outlinePaintAllowed) {
+                    return;
+                }
+                this.markViewportFullRepaint();
+                this.scheduleViewportPaint();
+                void this.renderGlyphOutlines(this.currentLocation, {
+                    invalidateSharedOutlines: true
+                });
+            },
+            { signal }
+        );
 
         // Listen for glyph stack changes to update highlight immediately
         window.addEventListener(
             'glyphStackChanged',
-            this.onGlyphStackChanged.bind(this)
+            this.onGlyphStackChanged.bind(this),
+            { signal }
         );
 
         // Listen for mode changes to clear border when switching to text mode
         window.addEventListener(
             'editorModeChanged',
-            this.onModeChanged.bind(this)
+            this.onModeChanged.bind(this),
+            { signal }
         );
 
         // Listen for variation location changes to re-render tiles.
         // Blocked until overview-view allows paints after the fontReady open render.
-        window.addEventListener('variationLocationChanged', ((
-            e: CustomEvent
-        ) => {
-            if (!this.outlinePaintAllowed) {
-                return;
-            }
-            void this.renderGlyphOutlines(e.detail.location, {
-                invalidateSharedOutlines: true
-            });
-        }) as EventListener);
+        window.addEventListener(
+            'variationLocationChanged',
+            ((e: CustomEvent) => {
+                if (!this.outlinePaintAllowed) {
+                    return;
+                }
+                void this.renderGlyphOutlines(e.detail.location, {
+                    invalidateSharedOutlines: true
+                });
+            }) as EventListener,
+            { signal }
+        );
     }
 
     private initKeyboardShortcuts(): void {
         // Listen for keyboard shortcut (Cmd+F; Cmd+Shift+F is Rename Glyphs)
-        document.addEventListener('keydown', (e) => {
-            if (
-                (e.metaKey || e.ctrlKey) &&
-                !e.shiftKey &&
-                e.key.toLowerCase() === 'f' &&
-                this.isViewActive()
-            ) {
-                e.preventDefault();
-                if (this.searchInput) {
-                    this.searchInput.focus();
-                    this.searchInput.select();
-                }
-            } else if (e.key === 'Escape' && this.isViewActive()) {
-                const target = e.target as HTMLElement | null;
+        document.addEventListener(
+            'keydown',
+            (e) => {
                 if (
-                    target &&
-                    (target.tagName === 'INPUT' ||
-                        target.tagName === 'TEXTAREA' ||
-                        target.isContentEditable)
+                    (e.metaKey || e.ctrlKey) &&
+                    !e.shiftKey &&
+                    e.key.toLowerCase() === 'f' &&
+                    this.isViewActive()
                 ) {
-                    return;
-                }
-                // Clear all glyph and group selections
-                e.preventDefault();
-                this.clearTypeaheadBuffer();
-                this.clearSelection();
-                // Also clear keyboard anchor
-                this.keyboardAnchorGlyphId = null;
-                if (window.glyphOverviewFilterManager) {
-                    window.glyphOverviewFilterManager.clearGroupSelection();
-                }
-            } else if (
-                (e.metaKey || e.ctrlKey) &&
-                e.key === 'Enter' &&
-                this.isViewActive()
-            ) {
-                e.preventDefault();
-                this.insertSelectedGlyphTokens();
-            } else if (
-                (e.key === 'Backspace' || e.key === 'Delete') &&
-                this.isViewActive()
-            ) {
-                const target = e.target as HTMLElement | null;
-                if (
-                    target &&
-                    (target.tagName === 'INPUT' ||
-                        target.tagName === 'TEXTAREA' ||
-                        target.isContentEditable)
-                ) {
-                    return;
-                }
-                if (this.typeaheadBuffer.length > 0) {
+                    e.preventDefault();
+                    if (this.searchInput) {
+                        this.searchInput.focus();
+                        this.searchInput.select();
+                    }
+                } else if (e.key === 'Escape' && this.isViewActive()) {
+                    const target = e.target as HTMLElement | null;
+                    if (
+                        target &&
+                        (target.tagName === 'INPUT' ||
+                            target.tagName === 'TEXTAREA' ||
+                            target.isContentEditable)
+                    ) {
+                        return;
+                    }
+                    // Clear all glyph and group selections
                     e.preventDefault();
                     this.clearTypeaheadBuffer();
-                    return;
-                }
-                if (
-                    this.getSelectedGlyphNames().length > 0 &&
-                    window.fontManager?.currentFont
+                    this.clearSelection();
+                    // Also clear keyboard anchor
+                    this.keyboardAnchorGlyphId = null;
+                    if (window.glyphOverviewFilterManager) {
+                        window.glyphOverviewFilterManager.clearGroupSelection();
+                    }
+                } else if (
+                    (e.metaKey || e.ctrlKey) &&
+                    e.key === 'Enter' &&
+                    this.isViewActive()
                 ) {
                     e.preventDefault();
-                    window.deleteGlyphsDialog?.open();
-                }
-            } else if (
-                (e.metaKey || e.ctrlKey) &&
-                !e.shiftKey &&
-                !e.altKey &&
-                e.key.toLowerCase() === 'd' &&
-                this.isViewActive()
-            ) {
-                const target = e.target as HTMLElement | null;
-                if (
-                    target &&
-                    (target.tagName === 'INPUT' ||
-                        target.tagName === 'TEXTAREA' ||
-                        target.isContentEditable)
+                    this.insertSelectedGlyphTokens();
+                } else if (
+                    (e.key === 'Backspace' || e.key === 'Delete') &&
+                    this.isViewActive()
                 ) {
-                    return;
-                }
-                if (
-                    this.getSelectedGlyphNames().length > 0 &&
-                    window.fontManager?.currentFont
+                    const target = e.target as HTMLElement | null;
+                    if (
+                        target &&
+                        (target.tagName === 'INPUT' ||
+                            target.tagName === 'TEXTAREA' ||
+                            target.isContentEditable)
+                    ) {
+                        return;
+                    }
+                    if (this.typeaheadBuffer.length > 0) {
+                        e.preventDefault();
+                        this.clearTypeaheadBuffer();
+                        return;
+                    }
+                    if (
+                        this.getSelectedGlyphNames().length > 0 &&
+                        window.fontManager?.currentFont
+                    ) {
+                        e.preventDefault();
+                        window.deleteGlyphsDialog?.open();
+                    }
+                } else if (
+                    (e.metaKey || e.ctrlKey) &&
+                    !e.shiftKey &&
+                    !e.altKey &&
+                    e.key.toLowerCase() === 'd' &&
+                    this.isViewActive()
                 ) {
-                    e.preventDefault();
-                    this.duplicateSelectedGlyphs();
-                }
-            } else if (
-                ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(
-                    e.key
-                )
-            ) {
-                const target = e.target as HTMLElement | null;
-                if (
-                    target &&
-                    (target.tagName === 'INPUT' ||
-                        target.tagName === 'TEXTAREA' ||
-                        target.isContentEditable)
+                    const target = e.target as HTMLElement | null;
+                    if (
+                        target &&
+                        (target.tagName === 'INPUT' ||
+                            target.tagName === 'TEXTAREA' ||
+                            target.isContentEditable)
+                    ) {
+                        return;
+                    }
+                    if (
+                        this.getSelectedGlyphNames().length > 0 &&
+                        window.fontManager?.currentFont
+                    ) {
+                        e.preventDefault();
+                        this.duplicateSelectedGlyphs();
+                    }
+                } else if (
+                    [
+                        'ArrowUp',
+                        'ArrowDown',
+                        'ArrowLeft',
+                        'ArrowRight'
+                    ].includes(e.key)
                 ) {
-                    return;
+                    const target = e.target as HTMLElement | null;
+                    if (
+                        target &&
+                        (target.tagName === 'INPUT' ||
+                            target.tagName === 'TEXTAREA' ||
+                            target.isContentEditable)
+                    ) {
+                        return;
+                    }
+                    // Handle arrow key navigation for glyph selection
+                    if (this.isViewActive()) {
+                        e.preventDefault();
+                        this.clearTypeaheadBuffer();
+                        this.handleArrowKeyNavigation(e.key, e.shiftKey);
+                    }
+                } else if (this.isViewActive()) {
+                    this.handleTypeaheadKeydown(e);
                 }
-                // Handle arrow key navigation for glyph selection
-                if (this.isViewActive()) {
-                    e.preventDefault();
-                    this.clearTypeaheadBuffer();
-                    this.handleArrowKeyNavigation(e.key, e.shiftKey);
-                }
-            } else if (this.isViewActive()) {
-                this.handleTypeaheadKeydown(e);
-            }
-        });
+            },
+            { signal: this.listenerAbortController.signal }
+        );
     }
 
     /**
@@ -3105,11 +3139,7 @@ class GlyphOverview extends GlyphOverviewView {
             clearTimeout(this.pendingChangedGlyphRefreshTimer);
             this.pendingChangedGlyphRefreshTimer = null;
         }
-        window.removeEventListener(
-            'glyphChanged',
-            this.onGlyphChanged.bind(this)
-        );
-        window.removeEventListener('fontModelSync', this.onFontModelSyncBound);
+        this.listenerAbortController.abort();
         super.destroy();
     }
 }

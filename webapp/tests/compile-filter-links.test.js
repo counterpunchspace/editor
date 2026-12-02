@@ -1,5 +1,6 @@
 const {
     activeCompileFilterIds,
+    commitTransientAnchor,
     discoverCompileFilters,
     invalidateCompileFilterCache,
     linkedCompileFilterIds,
@@ -272,6 +273,73 @@ describe('compile filter links', () => {
         } finally {
             invalidateCompileFilterCache();
             delete window.currentFontModel;
+            delete window.pyodide;
+        }
+    });
+
+    test('commitTransientAnchor clones and writes minimum_by_master through writePluginSettingValue under canonical id', async () => {
+        const legacyMap = { m0: 500 };
+        const runPythonAsync = jest
+            .fn()
+            .mockResolvedValue(JSON.stringify({ ok: true, y: 620 }));
+        const globals = new Map([
+            ['_cp_compile_filter_transient_anchor', () => '{}']
+        ]);
+        const recompileEditingFont = jest.fn().mockResolvedValue(undefined);
+        const requestRecompileWithoutDataChange = jest.fn();
+        window.pyodide = {
+            runPythonAsync,
+            globals: {
+                has: (name) => globals.has(name),
+                get: (name) => globals.get(name)
+            }
+        };
+        window.currentFontModel = {
+            format_specific: {
+                'com.counterpunch.plugin-settings': {
+                    harakat: { minimum_by_master: legacyMap }
+                }
+            },
+            getPluginSetting(pluginId, settingId) {
+                return this.format_specific['com.counterpunch.plugin-settings'][
+                    pluginId
+                ]?.[settingId];
+            },
+            glyphs: []
+        };
+        window.fontManager = {
+            currentFont: {
+                needsRecompile: true,
+                requestRecompileWithoutDataChange
+            },
+            recompileEditingFont
+        };
+        try {
+            const ok = await commitTransientAnchor({
+                pluginId: 'de.yanone.harakat',
+                name: 'min_top_harakat',
+                glyphName: 'beh-ar',
+                drawingId: 'm1',
+                stationId: 'm1',
+                x: 200,
+                y: 620,
+                defaultX: 200
+            });
+            expect(ok).toBe(true);
+            // Must not mutate the existing legacy object in place.
+            expect(legacyMap).toEqual({ m0: 500 });
+            const canonical =
+                window.currentFontModel.format_specific[
+                    'com.counterpunch.plugin-settings'
+                ]['de.yanone.harakat'].values.minimum_by_master;
+            expect(canonical).toEqual({ m0: 500, m1: 620 });
+            expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
+            expect(window.fontManager.currentFont.needsRecompile).toBe(false);
+            expect(recompileEditingFont).toHaveBeenCalledTimes(1);
+        } finally {
+            invalidateCompileFilterCache();
+            delete window.currentFontModel;
+            delete window.fontManager;
             delete window.pyodide;
         }
     });

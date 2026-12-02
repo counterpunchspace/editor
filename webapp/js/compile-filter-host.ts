@@ -389,6 +389,40 @@ export function invalidateCompileFilterCache(): void {
     cachedAnchorShifts = undefined;
 }
 
+async function recompileAfterCompileFilterChange(): Promise<void> {
+    invalidateCompileFilterCache();
+    const opened = (
+        window as unknown as {
+            fontManager?: {
+                currentFont?: {
+                    needsRecompile?: boolean;
+                    requestRecompileWithoutDataChange?: (options: {
+                        compileContext: {
+                            changeSource: string;
+                            editType: null;
+                            dataFreshnessMode: 'authoritative-worker-yjs';
+                        };
+                    }) => void;
+                };
+                recompileEditingFont?: () => Promise<unknown>;
+            };
+        }
+    ).fontManager;
+    const current = opened?.currentFont;
+    current?.requestRecompileWithoutDataChange?.({
+        compileContext: {
+            changeSource: 'compile-filter',
+            editType: null,
+            dataFreshnessMode: 'authoritative-worker-yjs'
+        }
+    });
+    // The flag would also wake the auto-compile loop.
+    if (current) {
+        current.needsRecompile = false;
+    }
+    await opened?.recompileEditingFont?.();
+}
+
 export async function onCompileFilterGuideChange(
     change: GuideChange
 ): Promise<boolean> {
@@ -447,37 +481,7 @@ export async function onCompileFilterGuideChange(
         bridge?.endTransaction();
     }
     if (wrote) {
-        invalidateCompileFilterCache();
-        const opened = (
-            window as unknown as {
-                fontManager?: {
-                    currentFont?: {
-                        needsRecompile?: boolean;
-                        requestRecompileWithoutDataChange?: (options: {
-                            compileContext: {
-                                changeSource: string;
-                                editType: null;
-                                dataFreshnessMode: 'authoritative-worker-yjs';
-                            };
-                        }) => void;
-                    };
-                    recompileEditingFont?: () => Promise<unknown>;
-                };
-            }
-        ).fontManager;
-        const font = opened?.currentFont;
-        font?.requestRecompileWithoutDataChange?.({
-            compileContext: {
-                changeSource: 'compile-filter',
-                editType: null,
-                dataFreshnessMode: 'authoritative-worker-yjs'
-            }
-        });
-        // The flag would also wake the auto-compile loop.
-        if (font) {
-            font.needsRecompile = false;
-        }
-        await opened?.recompileEditingFont?.();
+        await recompileAfterCompileFilterChange();
     }
     return wrote;
 }
@@ -854,18 +858,19 @@ function applyTransientAnchorDecision(
     if (typeof decision.y === 'number') {
         const stationId = decision.stationId || change.stationId;
         const stored = harakatSetting(font, 'minimum_by_master');
-        if (stored && typeof stored === 'object') {
-            (stored as Record<string, number>)[stationId] = decision.y;
-        } else {
-            writePluginSettingValue(
-                font,
-                HARAKAT_PLUGIN_ID,
-                'minimum_by_master',
-                {
-                    [stationId]: decision.y
-                }
-            );
-        }
+        const next =
+            stored && typeof stored === 'object'
+                ? {
+                      ...(stored as Record<string, number>),
+                      [stationId]: decision.y
+                  }
+                : { [stationId]: decision.y };
+        writePluginSettingValue(
+            font,
+            HARAKAT_PLUGIN_ID,
+            'minimum_by_master',
+            next
+        );
     }
     if (decision.clearX !== true && typeof decision.x !== 'number') {
         return;
@@ -934,36 +939,7 @@ export async function commitTransientAnchor(change: {
     } finally {
         bridge?.endTransaction();
     }
-    invalidateCompileFilterCache();
-    const opened = (
-        window as unknown as {
-            fontManager?: {
-                currentFont?: {
-                    needsRecompile?: boolean;
-                    requestRecompileWithoutDataChange?: (options: {
-                        compileContext: {
-                            changeSource: string;
-                            editType: null;
-                            dataFreshnessMode: 'authoritative-worker-yjs';
-                        };
-                    }) => void;
-                };
-                recompileEditingFont?: () => Promise<unknown>;
-            };
-        }
-    ).fontManager;
-    const current = opened?.currentFont;
-    current?.requestRecompileWithoutDataChange?.({
-        compileContext: {
-            changeSource: 'compile-filter',
-            editType: null,
-            dataFreshnessMode: 'authoritative-worker-yjs'
-        }
-    });
-    if (current) {
-        current.needsRecompile = false;
-    }
-    await opened?.recompileEditingFont?.();
+    await recompileAfterCompileFilterChange();
     return wroteResult;
 }
 

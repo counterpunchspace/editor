@@ -138,11 +138,6 @@ function setBreakableName(element: HTMLElement, name: string): void {
     });
 }
 
-/** Deep copy of plain JSON data; also unwraps live model proxies. */
-function clonePlainData<T>(value: T): T {
-    return JSON.parse(JSON.stringify(value)) as T;
-}
-
 function featureSourceHeaderText(
     stamp: { generator: string; capability: string },
     summary?: string
@@ -871,17 +866,48 @@ function asSummaryLines(summary: string | string[]): string[] {
     return Array.isArray(summary) ? summary : [summary];
 }
 
-/** Extract a plain-data deep clone from an array that may contain model-wrapper objects.
- * Calls toJSON() on each element (if available) via JSON.parse/stringify so that
- * cloneStationRecord / cloneInstanceRecord always receive plain Babelfont data objects.
- */
-function rawArray<T>(arr: T[] | undefined): T[] {
-    return JSON.parse(JSON.stringify(arr ?? []));
-}
-
 /** Plain JSON records from model wrappers (or plain data): axes, stations, instances. */
 function plainRecords<T>(items: readonly object[] | undefined): T[] {
-    return JSON.parse(JSON.stringify(items ?? []));
+    return items ? (cloneJsonValue(items) as unknown as T[]) : [];
+}
+
+function setOrClearLocation(
+    target: {
+        location?: Record<string, number>;
+        data?: { location?: Record<string, number> };
+    },
+    nextLocation: Record<string, number> | undefined
+): void {
+    if (nextLocation && Object.keys(nextLocation).length > 0) {
+        target.location = nextLocation;
+    } else if (target.data && typeof target.data === 'object') {
+        delete target.data.location;
+    } else {
+        delete target.location;
+    }
+}
+
+function isFreeFloatingLayerRecord(layer: Record<string, unknown>): boolean {
+    const master = layer.master;
+    return (
+        !!master &&
+        typeof master === 'object' &&
+        !Array.isArray(master) &&
+        (master as { type?: unknown }).type === 'FreeFloating'
+    );
+}
+
+function readRawGlyphLayers(glyph: unknown): Record<string, unknown>[] {
+    return glyph &&
+        typeof glyph === 'object' &&
+        'data' in glyph &&
+        Array.isArray((glyph as { data?: { layers?: unknown } }).data?.layers)
+        ? (
+              glyph as {
+                  data: { layers: Record<string, unknown>[] };
+              }
+          ).data.layers
+        : [];
 }
 
 function cloneKerningValue(value: unknown): unknown {
@@ -6977,9 +7003,8 @@ class FontInfoManager {
         const font =
             window.currentFontModel as unknown as BabelfontModelFont | null;
         const axisDefaults = this.getDefaultAxisLocation() ?? {};
-        const lastStation = rawArray(font?.stations)[
-            rawArray(font?.stations).length - 1
-        ];
+        const stations = font?.stations ?? [];
+        const lastStation = stations[stations.length - 1];
         const lastLocation = lastStation?.location;
         const normalizedLastLocation = lastLocation
             ? Object.fromEntries(
@@ -7010,7 +7035,7 @@ class FontInfoManager {
     > | null> {
         const font =
             window.currentFontModel as unknown as BabelfontModelFont | null;
-        const axes = rawArray(font?.axes).filter(
+        const axes = plainRecords<Babelfont.Axis>(font?.axes).filter(
             (axis) => typeof axis?.tag === 'string'
         );
         if (axes.length === 0) {
@@ -7190,7 +7215,9 @@ class FontInfoManager {
             font.stations
         ).map(cloneStationRecord);
         const clonedNextStations =
-            rawArray(nextStations).map(cloneStationRecord);
+            plainRecords<Babelfont.Master>(nextStations).map(
+                cloneStationRecord
+            );
 
         this.commitFontPathChange({
             label,
@@ -7303,9 +7330,8 @@ class FontInfoManager {
         }
 
         try {
-            const metricTemplateStationId = rawArray(font.stations)[
-                this.selectedStationIndex
-            ]?.id;
+            const metricTemplateStationId =
+                font.stations?.[this.selectedStationIndex]?.id;
             const createdStation = await font.addStation(undefined, {
                 location:
                     Object.keys(requestedLocation).length > 0
@@ -7313,11 +7339,12 @@ class FontInfoManager {
                         : undefined,
                 metricTemplateStationId
             });
+            const stationsAfter = font.stations ?? [];
             const selectedStationIndex = createdStation
-                ? rawArray(font.stations).findIndex(
+                ? stationsAfter.findIndex(
                       (station) => station.id === createdStation.id
                   )
-                : rawArray(font.stations).length - 1;
+                : stationsAfter.length - 1;
             this.selectedStationIndex = Math.max(0, selectedStationIndex);
             this.selectedStationIndices = new Set([this.selectedStationIndex]);
             this.forceRefreshVisibleStationsContent();
@@ -7582,11 +7609,13 @@ class FontInfoManager {
             return;
         }
 
-        const previousInstances = rawArray(font.instances).map(
-            cloneInstanceRecord
-        );
+        const previousInstances = plainRecords<Babelfont.Instance>(
+            font.instances
+        ).map(cloneInstanceRecord);
         const clonedNextInstances =
-            rawArray(nextInstances).map(cloneInstanceRecord);
+            plainRecords<Babelfont.Instance>(nextInstances).map(
+                cloneInstanceRecord
+            );
 
         this.commitFontPathChange({
             label,
@@ -7607,7 +7636,9 @@ class FontInfoManager {
         }
 
         const nextInstances = [
-            ...rawArray(font.instances).map(cloneInstanceRecord),
+            ...plainRecords<Babelfont.Instance>(font.instances).map(
+                cloneInstanceRecord
+            ),
             this.createDefaultInstanceRecord()
         ];
         this.selectedInstanceIndex = nextInstances.length - 1;
@@ -7653,7 +7684,7 @@ class FontInfoManager {
                 return;
             }
 
-            const nextInstances = rawArray(instances)
+            const nextInstances = plainRecords<Babelfont.Instance>(instances)
                 .map(cloneInstanceRecord)
                 .filter((_, i) => !indicesToRemove.has(i));
 
@@ -7675,7 +7706,9 @@ class FontInfoManager {
 
     private reorderInstancesList(fromIndex: number, insertionIndex: number) {
         const font = window.currentFontModel ?? undefined;
-        const instances = rawArray(font?.instances).map(cloneInstanceRecord);
+        const instances = plainRecords<Babelfont.Instance>(font?.instances).map(
+            cloneInstanceRecord
+        );
         if (
             fromIndex < 0 ||
             fromIndex >= instances.length ||
@@ -7849,8 +7882,11 @@ class FontInfoManager {
             return;
         }
 
-        const previousAxes = rawArray(font.axes).map(cloneAxisRecord);
-        const clonedNextAxes = rawArray(nextAxes).map(cloneAxisRecord);
+        const previousAxes = plainRecords<Babelfont.Axis>(font.axes).map(
+            cloneAxisRecord
+        );
+        const clonedNextAxes =
+            plainRecords<Babelfont.Axis>(nextAxes).map(cloneAxisRecord);
         const axisRuleRemap = collectAxisRulesRemapChanges(
             font,
             previousAxes,
@@ -7917,7 +7953,7 @@ class FontInfoManager {
             return;
         }
 
-        const axisCount = rawArray(font.axes).length;
+        const axisCount = (font.axes ?? []).length;
         if (result.kind === 'axis-only') {
             this.commitNewAxis(
                 result.model.axisRecord(false),
@@ -7996,7 +8032,7 @@ class FontInfoManager {
             glyphCount: glyphs.length,
             braceGlyphCount,
             freeDrawingCount,
-            instanceCount: rawArray(font.instances).length
+            instanceCount: (font.instances ?? []).length
         };
     }
 
@@ -8007,12 +8043,18 @@ class FontInfoManager {
             return;
         }
 
-        const nextAxes = [...rawArray(font.axes).map(cloneAxisRecord), newAxis];
+        const nextAxes = [
+            ...plainRecords<Babelfont.Axis>(font.axes).map(cloneAxisRecord),
+            newAxis
+        ];
         this.selectedAxisIndex = nextAxes.length - 1;
         this.selectedAxisIndices = new Set([this.selectedAxisIndex]);
 
-        const previousAxes = rawArray(font.axes).map(cloneAxisRecord);
-        const clonedNextAxes = rawArray(nextAxes).map(cloneAxisRecord);
+        const previousAxes = plainRecords<Babelfont.Axis>(font.axes).map(
+            cloneAxisRecord
+        );
+        const clonedNextAxes =
+            plainRecords<Babelfont.Axis>(nextAxes).map(cloneAxisRecord);
         const tag = newAxis.tag;
 
         const changes: Array<{
@@ -8122,7 +8164,7 @@ class FontInfoManager {
                 .map((i) => axes[i]?.tag)
                 .filter((t): t is string => typeof t === 'string');
 
-            const nextAxes = rawArray(axes)
+            const nextAxes = plainRecords<Babelfont.Axis>(axes)
                 .map(cloneAxisRecord)
                 .filter((_, i) => !indicesToRemove.has(i));
 
@@ -8138,10 +8180,14 @@ class FontInfoManager {
                     ? new Set([this.selectedAxisIndex])
                     : new Set();
 
-            const previousAxes = rawArray(axes).map(cloneAxisRecord);
-            const clonedNextAxes = rawArray(nextAxes).map(cloneAxisRecord);
+            const previousAxes =
+                plainRecords<Babelfont.Axis>(axes).map(cloneAxisRecord);
+            const clonedNextAxes =
+                plainRecords<Babelfont.Axis>(nextAxes).map(cloneAxisRecord);
 
+            const removedTagSet = new Set(removedTags);
             const changes: Array<{
+                op?: 'set' | 'remove';
                 path: (string | number)[];
                 oldValue: unknown;
                 newValue: unknown;
@@ -8153,41 +8199,154 @@ class FontInfoManager {
                     newValue: clonedNextAxes
                 }
             ];
+            const locationMutations: Array<() => void> = [];
 
-            for (const tag of removedTags) {
-                (font?.stations ?? []).forEach((station, index) => {
-                    const loc = station.location as
-                        Record<string, number> | undefined;
-                    if (loc && tag in loc) {
-                        const restLoc = { ...loc };
-                        delete (restLoc as Record<string, unknown>)[tag];
-                        changes.push({
-                            path: ['masters', index, 'location'],
-                            oldValue: loc,
-                            newValue:
-                                Object.keys(restLoc).length > 0
-                                    ? restLoc
-                                    : undefined
-                        });
+            (font?.stations ?? []).forEach((station, index) => {
+                const loc = station.location as
+                    Record<string, number> | undefined;
+                if (
+                    !loc ||
+                    typeof loc !== 'object' ||
+                    Array.isArray(loc) ||
+                    !removedTags.some((tag) => tag in loc)
+                ) {
+                    return;
+                }
+                const oldLoc = cloneJsonValue(loc);
+                const restLoc: Record<string, number> = {};
+                for (const [k, v] of Object.entries(oldLoc)) {
+                    if (!removedTagSet.has(k)) {
+                        restLoc[k] = v;
+                    }
+                }
+                const hasKeys = Object.keys(restLoc).length > 0;
+                changes.push({
+                    op: hasKeys ? 'set' : 'remove',
+                    path: ['masters', index, 'location'],
+                    oldValue: oldLoc,
+                    newValue: hasKeys ? restLoc : undefined
+                });
+                locationMutations.push(() => {
+                    const liveStation = (
+                        window.currentFontModel as
+                            | {
+                                  stations?: Array<{
+                                      location?: Record<string, number>;
+                                      data?: {
+                                          location?: Record<string, number>;
+                                      };
+                                  }>;
+                              }
+                            | undefined
+                    )?.stations?.[index];
+                    if (liveStation) {
+                        setOrClearLocation(
+                            liveStation,
+                            hasKeys ? cloneJsonValue(restLoc) : undefined
+                        );
                     }
                 });
+            });
 
-                (font?.instances ?? []).forEach((instance, index) => {
-                    const loc = instance.location as
-                        Record<string, number> | undefined;
-                    if (loc && tag in loc) {
-                        const restLoc = { ...loc };
-                        delete (restLoc as Record<string, unknown>)[tag];
-                        changes.push({
-                            path: ['instances', index, 'location'],
-                            oldValue: loc,
-                            newValue:
-                                Object.keys(restLoc).length > 0
-                                    ? restLoc
-                                    : undefined
-                        });
+            (font?.instances ?? []).forEach((instance, index) => {
+                const loc = instance.location as
+                    Record<string, number> | undefined;
+                if (
+                    !loc ||
+                    typeof loc !== 'object' ||
+                    Array.isArray(loc) ||
+                    !removedTags.some((tag) => tag in loc)
+                ) {
+                    return;
+                }
+                const oldLoc = cloneJsonValue(loc);
+                const restLoc: Record<string, number> = {};
+                for (const [k, v] of Object.entries(oldLoc)) {
+                    if (!removedTagSet.has(k)) {
+                        restLoc[k] = v;
+                    }
+                }
+                const hasKeys = Object.keys(restLoc).length > 0;
+                changes.push({
+                    op: hasKeys ? 'set' : 'remove',
+                    path: ['instances', index, 'location'],
+                    oldValue: oldLoc,
+                    newValue: hasKeys ? restLoc : undefined
+                });
+                locationMutations.push(() => {
+                    const liveInstance = (
+                        window.currentFontModel as
+                            | {
+                                  instances?: Array<{
+                                      location?: Record<string, number>;
+                                      data?: {
+                                          location?: Record<string, number>;
+                                      };
+                                  }>;
+                              }
+                            | undefined
+                    )?.instances?.[index];
+                    if (liveInstance) {
+                        setOrClearLocation(
+                            liveInstance,
+                            hasKeys ? cloneJsonValue(restLoc) : undefined
+                        );
                     }
                 });
+            });
+
+            for (const glyph of font?.glyphs ?? []) {
+                const glyphName = glyph?.name;
+                if (typeof glyphName !== 'string' || !glyphName) {
+                    continue;
+                }
+                for (const layer of readRawGlyphLayers(glyph)) {
+                    const layerId = layer?.id;
+                    if (
+                        typeof layerId !== 'string' ||
+                        !layerId ||
+                        !isFreeFloatingLayerRecord(layer)
+                    ) {
+                        continue;
+                    }
+                    const loc = layer.location as
+                        Record<string, number> | undefined;
+                    if (
+                        !loc ||
+                        typeof loc !== 'object' ||
+                        Array.isArray(loc) ||
+                        !removedTags.some((tag) => tag in loc)
+                    ) {
+                        continue;
+                    }
+                    const oldLoc = cloneJsonValue(loc);
+                    const restLoc: Record<string, number> = {};
+                    for (const [k, v] of Object.entries(oldLoc)) {
+                        if (!removedTagSet.has(k)) {
+                            restLoc[k] = v;
+                        }
+                    }
+                    const hasKeys = Object.keys(restLoc).length > 0;
+                    changes.push({
+                        op: hasKeys ? 'set' : 'remove',
+                        path: [
+                            'glyphs',
+                            glyphName,
+                            'layers',
+                            layerId,
+                            'location'
+                        ],
+                        oldValue: oldLoc,
+                        newValue: hasKeys ? restLoc : undefined
+                    });
+                    locationMutations.push(() => {
+                        if (hasKeys) {
+                            layer.location = cloneJsonValue(restLoc);
+                        } else {
+                            delete layer.location;
+                        }
+                    });
+                }
             }
 
             const axisRuleRemap = font
@@ -8205,21 +8364,8 @@ class FontInfoManager {
                 applyLocal: () => {
                     this.applyLocalAxesList(clonedNextAxes);
                     axisRuleRemap.applyLocal();
-                    for (const tag of removedTags) {
-                        (window.currentFontModel as any)?.stations?.forEach(
-                            (station: any) => {
-                                if (station.location) {
-                                    delete station.location[tag];
-                                }
-                            }
-                        );
-                        (window.currentFontModel as any)?.instances?.forEach(
-                            (instance: any) => {
-                                if (instance.location) {
-                                    delete instance.location[tag];
-                                }
-                            }
-                        );
+                    for (const mutate of locationMutations) {
+                        mutate();
                     }
                 },
                 markDirtyKey: 'font-info-axes-list',
@@ -8233,7 +8379,9 @@ class FontInfoManager {
 
     private reorderAxesList(fromIndex: number, insertionIndex: number) {
         const font = window.currentFontModel ?? undefined;
-        const axes = rawArray(font?.axes).map(cloneAxisRecord);
+        const axes = plainRecords<Babelfont.Axis>(font?.axes).map(
+            cloneAxisRecord
+        );
         if (
             fromIndex < 0 ||
             fromIndex >= axes.length ||
@@ -8440,11 +8588,138 @@ class FontInfoManager {
             return;
         }
 
-        this.commitFontPathChange({
+        const changes: Array<{
+            op?: 'set' | 'remove';
+            path: (string | number)[];
+            oldValue: unknown;
+            newValue: unknown;
+        }> = [
+            {
+                path: ['axes', axisIndex, 'tag'],
+                oldValue: previousValue,
+                newValue: nextValue
+            }
+        ];
+        const locationMutations: Array<() => void> = [];
+
+        const rekeyLocation = (
+            loc: Record<string, number>
+        ): Record<string, number> => {
+            const nextLoc: Record<string, number> = {};
+            for (const [k, v] of Object.entries(loc)) {
+                nextLoc[k === previousValue ? nextValue : k] = v;
+            }
+            return nextLoc;
+        };
+
+        (font?.stations ?? []).forEach((station, index) => {
+            const loc = station.location as Record<string, number> | undefined;
+            if (
+                !loc ||
+                typeof loc !== 'object' ||
+                Array.isArray(loc) ||
+                !(previousValue in loc)
+            ) {
+                return;
+            }
+            const oldLoc = cloneJsonValue(loc);
+            const nextLoc = rekeyLocation(oldLoc);
+            changes.push({
+                path: ['masters', index, 'location'],
+                oldValue: oldLoc,
+                newValue: nextLoc
+            });
+            locationMutations.push(() => {
+                const liveStation = (
+                    window.currentFontModel as
+                        | {
+                              stations?: Array<{
+                                  location?: Record<string, number>;
+                                  data?: { location?: Record<string, number> };
+                              }>;
+                          }
+                        | undefined
+                )?.stations?.[index];
+                if (liveStation) {
+                    setOrClearLocation(liveStation, cloneJsonValue(nextLoc));
+                }
+            });
+        });
+
+        (font?.instances ?? []).forEach((instance, index) => {
+            const loc = instance.location as Record<string, number> | undefined;
+            if (
+                !loc ||
+                typeof loc !== 'object' ||
+                Array.isArray(loc) ||
+                !(previousValue in loc)
+            ) {
+                return;
+            }
+            const oldLoc = cloneJsonValue(loc);
+            const nextLoc = rekeyLocation(oldLoc);
+            changes.push({
+                path: ['instances', index, 'location'],
+                oldValue: oldLoc,
+                newValue: nextLoc
+            });
+            locationMutations.push(() => {
+                const liveInstance = (
+                    window.currentFontModel as
+                        | {
+                              instances?: Array<{
+                                  location?: Record<string, number>;
+                                  data?: { location?: Record<string, number> };
+                              }>;
+                          }
+                        | undefined
+                )?.instances?.[index];
+                if (liveInstance) {
+                    setOrClearLocation(liveInstance, cloneJsonValue(nextLoc));
+                }
+            });
+        });
+
+        for (const glyph of font?.glyphs ?? []) {
+            const glyphName = glyph?.name;
+            if (typeof glyphName !== 'string' || !glyphName) {
+                continue;
+            }
+            for (const layer of readRawGlyphLayers(glyph)) {
+                const layerId = layer?.id;
+                if (
+                    typeof layerId !== 'string' ||
+                    !layerId ||
+                    !isFreeFloatingLayerRecord(layer)
+                ) {
+                    continue;
+                }
+                const loc = layer.location as
+                    Record<string, number> | undefined;
+                if (
+                    !loc ||
+                    typeof loc !== 'object' ||
+                    Array.isArray(loc) ||
+                    !(previousValue in loc)
+                ) {
+                    continue;
+                }
+                const oldLoc = cloneJsonValue(loc);
+                const nextLoc = rekeyLocation(oldLoc);
+                changes.push({
+                    path: ['glyphs', glyphName, 'layers', layerId, 'location'],
+                    oldValue: oldLoc,
+                    newValue: nextLoc
+                });
+                locationMutations.push(() => {
+                    layer.location = cloneJsonValue(nextLoc);
+                });
+            }
+        }
+
+        this.commitMultipleFontPathChanges({
             label: 'Edit axis tag',
-            path: ['axes', axisIndex, 'tag'],
-            oldValue: previousValue,
-            newValue: nextValue,
+            changes,
             applyLocal: () => {
                 const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
                     axisIndex
@@ -8452,9 +8727,16 @@ class FontInfoManager {
                 if (liveAxis) {
                     liveAxis.tag = nextValue;
                 }
+                for (const mutate of locationMutations) {
+                    mutate();
+                }
             },
             markDirtyKey: 'font-info-axis-tag',
-            refresh: () => this.refreshAxisSidebarItemSummary(axisIndex)
+            refresh: () => {
+                this.refreshAxisSidebarItemSummary(axisIndex);
+                this.forceRefreshVisibleStationsContent();
+                void window.glyphCanvas?.axesManager?.updateAxesUI?.();
+            }
         });
     }
 
@@ -11026,7 +11308,7 @@ class FontInfoManager {
     private duplicateFeatureItem(type: FeatureItemType, key: string | number) {
         const codeData = this.codeDataFor(type, key);
         if (!codeData) return;
-        const copy = clonePlainData(codeData);
+        const copy = cloneJsonValue(codeData);
         copy.automatic = false;
         // A generator owns only its own block, never a copy of it.
         if (copy.format_specific) {
@@ -11252,7 +11534,7 @@ class FontInfoManager {
         >['edits'] = [];
         if (type === 'class') {
             const plan = planClassReferenceRename(
-                clonePlainData(features),
+                cloneJsonValue(features),
                 oldName,
                 newName
             );
@@ -11279,7 +11561,7 @@ class FontInfoManager {
             }
         }
 
-        const entry = clonePlainData(codeData);
+        const entry = cloneJsonValue(codeData);
         if (this.isManagedGeneratedCode(codeData)) {
             entry.automatic = false;
         }
@@ -11322,7 +11604,7 @@ class FontInfoManager {
         ) {
             return;
         }
-        const nextCode = clonePlainData(codeData);
+        const nextCode = cloneJsonValue(codeData);
         if (this.isManagedGeneratedCode(codeData)) {
             nextCode.automatic = false;
         }

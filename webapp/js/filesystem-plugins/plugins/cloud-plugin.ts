@@ -65,7 +65,8 @@ import { isTransferCancelled } from '../cancellable-shard-transfer';
 import {
     CloudLiveSession,
     activeEditorGlyphNames,
-    liveGlyphDocumentIdsFromSubset
+    liveGlyphDocumentIdsFromSubset,
+    textRunBufferGlyphNames
 } from '../../cloud-live-session';
 import {
     PatchSyncEngine,
@@ -140,6 +141,8 @@ import {
     flushPendingCloudSaveMutations,
     waitForCloudSaveReady,
     type CloudPreparedSeedShards,
+    type CloudAssetSizeWarningState,
+    type CloudSaveSizeWarningState,
     type CloudAssetRole,
     type CloudLiveShardStats,
     type CloudAsset,
@@ -215,18 +218,6 @@ const CLOUD_PLUGIN_UI_ENABLED = true;
 const CLOUD_ASSET_DELETED_MESSAGE = 'Cloud asset was deleted';
 const CLOUD_ASSET_LOCALIZED_EVENT = 'cloudAssetLocalizedToMemory';
 export { CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT };
-
-type CloudAssetSizeWarningState = {
-    visible: boolean;
-    title: string;
-    label: string;
-    icon: string;
-    tone: 'warning' | 'error';
-};
-
-type CloudSaveSizeWarningState = CloudAssetSizeWarningState & {
-    canSave: boolean;
-};
 
 const GLYPH_ORPHAN_LIVE_LIST_LIMIT = 20000;
 /** Tries per glyph orphan post before waiting for the next catalog change. */
@@ -2804,29 +2795,36 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!seedIds.length) {
             return [];
         }
-        const catalog = Object.values(owned.glyphCatalog).filter(
-            (entry) =>
-                entry.glyphId &&
-                entry.deleted !== true &&
-                entry.name &&
-                !isDeletedOrEmptied(glyphDocumentId(entry.glyphId))
-        );
-        const catalogEntries = catalog.map((entry) => ({
-            glyphId: entry.glyphId,
-            name: entry.name,
-            ...(Array.isArray(entry.componentIds) && entry.componentIds.length
-                ? { componentIds: entry.componentIds }
-                : {})
-        }));
-        const catalogIds = liveCatalogGlyphIds(owned.glyphCatalog).filter(
-            (glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId))
-        );
-        const idToName = new Map(
-            catalog.map((entry) => [entry.glyphId, entry.name])
-        );
-        const nameToId = new Map(
-            catalog.map((entry) => [entry.name, entry.glyphId])
-        );
+        const catalogEntries: Array<{
+            glyphId: string;
+            name: string;
+            componentIds?: string[];
+        }> = [];
+        const catalogIds: string[] = [];
+        const idToName = new Map<string, string>();
+        const nameToId = new Map<string, string>();
+        for (const entry of Object.values(owned.glyphCatalog)) {
+            if (!entry.glyphId || entry.deleted === true) {
+                continue;
+            }
+            if (isDeletedOrEmptied(glyphDocumentId(entry.glyphId))) {
+                continue;
+            }
+            catalogIds.push(entry.glyphId);
+            if (!entry.name) {
+                continue;
+            }
+            catalogEntries.push({
+                glyphId: entry.glyphId,
+                name: entry.name,
+                ...(Array.isArray(entry.componentIds) &&
+                entry.componentIds.length
+                    ? { componentIds: entry.componentIds }
+                    : {})
+            });
+            idToName.set(entry.glyphId, entry.name);
+            nameToId.set(entry.name, entry.glyphId);
+        }
         const previousWorkingIds = (
             bridge.listSparseWorkingGlyphIds?.() ?? []
         ).filter((glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId)));
@@ -3089,35 +3087,56 @@ export class CloudPlugin extends FilesystemPlugin {
                 // started from. A glyph that arrived while it ran (a
                 // collaborator's new glyph, loaded by catch-up) was never
                 // planned, so it stays.
-                const arrivedIds = (bridge.listLiveGlyphDocumentIds?.() ?? [])
-                    .map((documentId) => documentId.slice('glyph:'.length))
-                    .filter((glyphId) => !plannedIds.has(glyphId));
-                // Also shield any glyph whose revision-feed stamp has arrived
-                // ahead of its body catch-up (e.g. a resurrection whose
-                // catalog:* patch has not landed yet).
-                const unfetchedRevisionIds = (
-                    bridge.listGlyphRevisionTokens?.() ?? []
-                )
-                    .filter(
-                        (token) =>
-                            Boolean(token.glyphId) &&
-                            typeof bridge.glyphHasCatchUpRevision ===
-                                'function' &&
+                const liveGlyphIds = new Set(
+                    (bridge.listLiveGlyphDocumentIds?.() ?? []).map(
+                        (documentId) => documentId.slice('glyph:'.length)
+                    )
+                );
+                const arrivedIds: string[] = [];
+                for (const glyphId of liveGlyphIds) {
+                    if (!plannedIds.has(glyphId)) {
+                        arrivedIds.push(glyphId);
+                    }
+                }
+                // A glyph with a catch-up in flight or queued for retry
+                // stays: its rows apply to the instance its cursor was
+                // read from.
+                const catchUpInFlightIds = this._glyphIdsWithCatchUpInFlight();
+                const alreadyKept = new Set<string>([
+                    ...result.workingIds,
+                    ...result.hiddenIds,
+                    ...arrivedIds,
+                    ...catchUpInFlightIds
+                ]);
+                // Also shield any resident glyph whose revision-feed stamp has
+                // arrived ahead of its body catch-up (e.g. a resurrection whose
+                // catalog:* patch has not landed yet). Only inspect resident
+                // glyphs not already kept so we never wake dormant Y.Docs or
+                // carry non-resident catalog tokens into `keepIds`.
+                const unfetchedRevisionIds: string[] = [];
+                if (typeof bridge.glyphHasCatchUpRevision === 'function') {
+                    for (const token of bridge.listGlyphRevisionTokens?.() ??
+                        []) {
+                        if (
+                            !token.glyphId ||
+                            !liveGlyphIds.has(token.glyphId) ||
+                            alreadyKept.has(token.glyphId)
+                        ) {
+                            continue;
+                        }
+                        if (
                             !bridge.glyphHasCatchUpRevision(
                                 `glyph:${token.glyphId}`,
                                 token.revision
                             )
-                    )
-                    .map((token) => token.glyphId);
+                        ) {
+                            unfetchedRevisionIds.push(token.glyphId);
+                        }
+                    }
+                }
                 bridge.unloadCleanGlyphDocuments([
-                    ...result.workingIds,
-                    ...result.hiddenIds,
-                    ...arrivedIds,
-                    ...unfetchedRevisionIds,
-                    // A glyph with a catch-up in flight or queued for retry
-                    // stays: its rows apply to the instance its cursor was
-                    // read from.
-                    ...this._glyphIdsWithCatchUpInFlight()
+                    ...alreadyKept,
+                    ...unfetchedRevisionIds
                 ]);
             }
             if (isCurrent()) {
@@ -3338,11 +3357,13 @@ export class CloudPlugin extends FilesystemPlugin {
             return;
         }
         let deletedGlyphIds: string[] = [];
+        let initialFontJson: Record<string, unknown> | undefined;
         if (hasGlyphRemove) {
             const fontJson = this._currentFontJson();
             if (!fontJson) {
                 return;
             }
+            initialFontJson = fontJson;
             deletedGlyphIds = deletedGlyphIdsFromCommittedEntries(
                 entries,
                 fontJson,
@@ -3365,7 +3386,10 @@ export class CloudPlugin extends FilesystemPlugin {
                 addedGlyphRecords,
                 depsGlyphs
             },
-            { holdForBatch: !!batch && batch.index < batch.count - 1 }
+            {
+                holdForBatch: !!batch && batch.index < batch.count - 1,
+                initialFontJson
+            }
         );
     };
 
@@ -3379,7 +3403,10 @@ export class CloudPlugin extends FilesystemPlugin {
             addedGlyphRecords: Record<string, Record<string, unknown>>;
             depsGlyphs: Set<string>;
         },
-        options?: { holdForBatch?: boolean }
+        options?: {
+            holdForBatch?: boolean;
+            initialFontJson?: Record<string, unknown>;
+        }
     ): void {
         if (this._pendingCatalogProjection) {
             const pending = this._pendingCatalogProjection;
@@ -3438,7 +3465,7 @@ export class CloudPlugin extends FilesystemPlugin {
         if (options?.holdForBatch) {
             return;
         }
-        this._flushCatalogProjection();
+        this._flushCatalogProjection(options?.initialFontJson);
     }
 
     /** Writes the catalog queued while a multi-glyph commit was emitting. */
@@ -3449,9 +3476,13 @@ export class CloudPlugin extends FilesystemPlugin {
         this._flushCatalogProjection();
     }
 
-    private _flushCatalogProjection(): void {
+    private _flushCatalogProjection(
+        initialFontJson?: Record<string, unknown>
+    ): void {
+        let cachedFontJson = initialFontJson;
         while (this._pendingCatalogProjection) {
-            const fontJson = this._currentFontJson();
+            const fontJson = cachedFontJson ?? this._currentFontJson();
+            cachedFontJson = undefined;
             if (!fontJson) {
                 this._pendingCatalogProjection = null;
                 break;
@@ -3859,7 +3890,10 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!userId) {
             throw new Error('Authentication required');
         }
-        if (this.getCurrentAssetIdForSharing() === assetId) {
+        if (
+            this.getCurrentAssetIdForSharing() === assetId ||
+            this._activeAssetId === assetId
+        ) {
             this.disconnectFromRoom();
         }
         await this.removeMember(userId, assetId);
@@ -3876,7 +3910,10 @@ export class CloudPlugin extends FilesystemPlugin {
         const resolvedAssetId = this._resolveShareAssetId(assetId);
         // A live session would keep reconnecting to rooms that are being
         // purged, and each reconnect can recreate an empty room.
-        if (this.getCurrentAssetIdForSharing() === resolvedAssetId) {
+        if (
+            this.getCurrentAssetIdForSharing() === resolvedAssetId ||
+            this._activeAssetId === resolvedAssetId
+        ) {
             this.disconnectFromRoom();
         }
         await deleteCloudAssetUntilComplete({
@@ -4740,12 +4777,10 @@ export class CloudPlugin extends FilesystemPlugin {
         // A session that holds one glyph socket keeps the last name, so the
         // glyph open in the editor goes last: collaborators’ edits to it then
         // arrive live instead of by catch-up.
-        const textRunNames =
-            (
-                window.glyphCanvas?.textRunEditor as
-                    { glyphNameBuffer?: string[] } | undefined
-            )?.glyphNameBuffer ?? [];
-        const names = [...textRunNames, ...activeEditorGlyphNames()].filter(
+        const names = [
+            ...textRunBufferGlyphNames(),
+            ...activeEditorGlyphNames()
+        ].filter(
             (name): name is string =>
                 typeof name === 'string' && !!name && name !== 'undefined'
         );

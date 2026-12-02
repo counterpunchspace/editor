@@ -190,6 +190,15 @@ export function getUndoRedoContext(): UndoRedoContext {
 
     // History and other auxiliary panels: keep last main editing surface.
     if (!mainViewFocused && lastMainUndoContext) {
+        if (lastMainUndoContext.surface === 'canvas' && rootGlyphName) {
+            return rememberMainUndoContext(
+                buildCanvasContext(
+                    rootGlyphName,
+                    fallbackUndoGlyphName,
+                    fallbackUndoDrawingId
+                )
+            );
+        }
         return lastMainUndoContext;
     }
 

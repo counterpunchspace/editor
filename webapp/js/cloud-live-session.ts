@@ -48,7 +48,8 @@ import {
 import {
     FONT_CORE_DOCUMENT_ID,
     FONT_DEPS_DOCUMENT_ID,
-    glyphDocumentId
+    glyphDocumentId,
+    glyphIdFromDocumentId
 } from './filesystem-plugins/cloud-document-set';
 import type { PatchSyncEngine } from './patch-sync-engine';
 import {
@@ -60,6 +61,7 @@ import { pushCollabIntegrityEvent } from './cloud-collab-integrity-debug';
 import { mapPool } from './filesystem-plugins/cloud-bounded-io';
 import {
     abortSignalWithTimeout,
+    buildGlyphRevisionTokenMap,
     CloudRefusalError,
     CloudRoomHttpError,
     createMicrotaskRevisionLookup,
@@ -218,11 +220,29 @@ export function liveGlyphDocumentIdsFromSubset(
     return [];
 }
 
+export function textRunBufferGlyphNames(): string[] {
+    if (typeof window === 'undefined') {
+        return [];
+    }
+    const buffer =
+        (
+            window as Window & {
+                glyphCanvas?: {
+                    textRunEditor?: { glyphNameBuffer?: string[] };
+                };
+            }
+        ).glyphCanvas?.textRunEditor?.glyphNameBuffer ?? [];
+    return buffer.filter(
+        (name): name is string =>
+            typeof name === 'string' && !!name && name !== 'undefined'
+    );
+}
+
 export function stickyLiveGlyphDocumentIds(documentIds: string[]): string[] {
     return requestedLiveGlyphDocumentIds(documentIds, false);
 }
 
-export function requestedLiveGlyphDocumentIds(
+function requestedLiveGlyphDocumentIds(
     documentIds: string[],
     keepAllRequested: boolean
 ): string[] {
@@ -3334,10 +3354,19 @@ export class CloudLiveSession {
         }
         if (!this._wal.isLoaded) {
             // Not open yet: the replay that follows the load queues them.
-            void this._replayPendingHttpWal({ documentIds });
+            void this._replayPendingHttpWal({ documentIds }).catch((error) => {
+                console.warn(
+                    'CloudLiveSession: deferred HTTP WAL handoff failed:',
+                    error
+                );
+            });
             return;
         }
-        for (const record of this._wal.replayableRecords()) {
+        const singleDocumentId =
+            documentIds.size === 1 ? [...documentIds][0] : undefined;
+        for (const record of this._wal.replayableRecords(
+            singleDocumentId ? { documentId: singleDocumentId } : undefined
+        )) {
             if (!documentIds.has(record.documentId)) {
                 continue;
             }
@@ -3829,16 +3858,7 @@ export class CloudLiveSession {
     }
 
     private async _catchUpLiveSubsetAndDeps(): Promise<void> {
-        const buffer =
-            typeof window !== 'undefined'
-                ? (
-                      window as Window & {
-                          glyphCanvas?: {
-                              textRunEditor?: { glyphNameBuffer?: string[] };
-                          };
-                      }
-                  ).glyphCanvas?.textRunEditor?.glyphNameBuffer || []
-                : [];
+        const buffer = textRunBufferGlyphNames();
         const fromNames = liveGlyphDocumentIdsFromSubset(this._options.bridge, [
             ...activeEditorGlyphNames(),
             ...buffer
@@ -3851,23 +3871,57 @@ export class CloudLiveSession {
                 documentId !== FONT_DEPS_DOCUMENT_ID &&
                 documentId.startsWith('glyph:')
         );
+        const liveGlyphSet = new Set(liveGlyphs);
         const bridge = this._options.bridge;
         const staleResident: string[] = [];
-        for (const token of bridge.listGlyphRevisionTokens?.() ?? []) {
-            if (!token?.glyphId || !token.revision) {
-                continue;
+        const tokens = bridge.listGlyphRevisionTokens?.() ?? [];
+        const liveDocIds =
+            typeof bridge.listLiveGlyphDocumentIds === 'function'
+                ? bridge.listLiveGlyphDocumentIds()
+                : null;
+        if (liveDocIds && liveDocIds.length < tokens.length) {
+            const revisionByGlyphId = buildGlyphRevisionTokenMap(
+                bridge,
+                tokens
+            );
+            for (const documentId of liveDocIds) {
+                if (liveGlyphSet.has(documentId)) {
+                    continue;
+                }
+                const glyphId = glyphIdFromDocumentId(documentId);
+                const revision = glyphId
+                    ? revisionByGlyphId.get(glyphId)
+                    : undefined;
+                if (
+                    revision &&
+                    bridge.glyphHasCatchUpRevision?.(documentId, revision) !==
+                        true
+                ) {
+                    staleResident.push(documentId);
+                }
             }
-            const documentId = glyphDocumentId(token.glyphId);
-            if (bridge.hasResidentGlyphDocument?.(documentId) !== true) {
-                continue;
+        } else {
+            for (const token of tokens) {
+                if (!token?.glyphId || !token.revision) {
+                    continue;
+                }
+                const documentId = glyphDocumentId(token.glyphId);
+                if (liveGlyphSet.has(documentId)) {
+                    continue;
+                }
+                if (bridge.hasResidentGlyphDocument?.(documentId) !== true) {
+                    continue;
+                }
+                if (
+                    bridge.glyphHasCatchUpRevision?.(
+                        documentId,
+                        token.revision
+                    ) === true
+                ) {
+                    continue;
+                }
+                staleResident.push(documentId);
             }
-            if (
-                bridge.glyphHasCatchUpRevision?.(documentId, token.revision) ===
-                true
-            ) {
-                continue;
-            }
-            staleResident.push(documentId);
         }
         const glyphTargets = [
             ...new Set([...liveGlyphs, ...staleResident])

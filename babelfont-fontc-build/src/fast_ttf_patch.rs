@@ -97,7 +97,6 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
     let base_font = FontRef::new(base_ttf).ok()?;
     let mini_font = FontRef::new(mini_ttf).ok()?;
 
-    let mini_glyph_order = extract_ttf_glyph_order(mini_ttf)?;
     let owned_base_name_to_gid: Option<HashMap<&str, u16>> = if cached_base_name_to_gid.is_some() {
         None
     } else {
@@ -118,16 +117,18 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
                 .and_then(|map| map.get(name).copied())
         }
     };
-    let mini_name_to_gid: HashMap<&str, u16> = mini_glyph_order
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| (name.as_str(), idx as u16))
-        .collect();
 
+    // Single-pass extraction from the already-parsed `mini_font` (no second
+    // `FontRef::new(mini_ttf)` parse and no intermediate `Vec<SmolStr>`).
+    let mini_num_glyphs = mini_font.maxp().ok()?.num_glyphs() as usize;
+    let mini_post = mini_font.post().ok()?;
+    let mut mini_name_to_gid: HashMap<&str, u16> = HashMap::with_capacity(mini_num_glyphs);
     // Map every mini GID -> base GID (needed for remapping composite component references).
-    let mut mini_to_base_gid: HashMap<u16, u16> = HashMap::with_capacity(mini_glyph_order.len());
-    for (mini_gid, name) in mini_glyph_order.iter().enumerate() {
-        if let Some(base_gid) = lookup_base_gid(name.as_str()) {
+    let mut mini_to_base_gid: HashMap<u16, u16> = HashMap::with_capacity(mini_num_glyphs);
+    for mini_gid in 0..mini_num_glyphs {
+        let name = mini_post.glyph_name(read_fonts::types::GlyphId16::new(mini_gid as u16))?;
+        mini_name_to_gid.insert(name, mini_gid as u16);
+        if let Some(base_gid) = lookup_base_gid(name) {
             mini_to_base_gid.insert(mini_gid as u16, base_gid);
         }
     }

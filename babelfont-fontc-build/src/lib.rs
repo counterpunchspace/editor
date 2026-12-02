@@ -6157,14 +6157,11 @@ fn ydoc_get_glyph_json_with_txn<T: ReadTxn>(
     ydoc_glyph_to_json(glyph_name, &glyph_map, txn).map(Some)
 }
 
-fn ydoc_get_layer_json_with_txn<T: ReadTxn>(
+fn ydoc_get_layer_json_from_core_txn<T: ReadTxn>(
     glyph_name: &str,
     layer_id: &str,
     txn: &T,
 ) -> Result<Option<serde_json::Value>, String> {
-    if let Some(json) = ydoc_layer_json_from_shards(glyph_name, layer_id)? {
-        return Ok(Some(json));
-    }
     let Some(font_map) = txn.get_map("font") else {
         return Ok(None);
     };
@@ -6183,6 +6180,17 @@ fn ydoc_get_layer_json_with_txn<T: ReadTxn>(
     ydoc_layer_to_json(layer_id, layer_val, txn)
         .map(Some)
         .map_err(|error| format!("glyph {glyph_name}: {error}"))
+}
+
+fn ydoc_get_layer_json_with_txn<T: ReadTxn>(
+    glyph_name: &str,
+    layer_id: &str,
+    txn: &T,
+) -> Result<Option<serde_json::Value>, String> {
+    if let Some(json) = ydoc_layer_json_from_shards(glyph_name, layer_id)? {
+        return Ok(Some(json));
+    }
+    ydoc_get_layer_json_from_core_txn(glyph_name, layer_id, txn)
 }
 
 fn cached_layer_json_from_font_json(
@@ -10101,10 +10109,6 @@ struct LayerDumpRequest {
 
 const MAX_LAYER_DUMP_TARGETS: usize = 256;
 
-fn dump_lock_error(cache_name: &str) -> JsValue {
-    JsValue::from_str(&format!("Layer dump lock poisoned: {}", cache_name))
-}
-
 /// Dump Rust-side layer state for one or more glyph/layer targets.
 ///
 /// This is a debug/introspection facility for comparing the Rust caches against
@@ -10143,23 +10147,36 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
     }
 
     // CW-05: acquire each global cache mutex sequentially in its own short
-    // block so no two cache locks are ever held simultaneously.
+    // block so no two cache locks are ever held simultaneously, and never hold
+    // a global mutex across fallible JSON serialization.
+    // Query glyph shards BEFORE acquiring `Y_DOC` so `GLYPH_ID_BY_NAME` /
+    // `GLYPH_DOCS` / `DORMANT_GLYPH_STATES` are never nested under `Y_DOC`.
+    let shard_results: Vec<Result<Option<serde_json::Value>, String>> = targets
+        .iter()
+        .map(|target| ydoc_layer_json_from_shards(&target.glyph_name, &target.layer_id))
+        .collect();
+
     let (has_ydoc, ydoc_layers): (bool, Vec<Option<serde_json::Value>>) = {
-        let ydoc_lock = Y_DOC.lock().map_err(|_| dump_lock_error("Y_DOC"))?;
+        let ydoc_lock = lock_unpoisoned(&Y_DOC);
         let has_ydoc = ydoc_lock.is_some();
         let layers = match ydoc_lock.as_ref() {
             Some(doc) => {
                 let txn = doc.transact();
                 targets
                     .iter()
-                    .map(|target| {
+                    .zip(shard_results.into_iter())
+                    .map(|(target, shard_result)| {
                         // A malformed drawing is reported in the dump, never filled in.
-                        match ydoc_get_layer_json_with_txn(
-                            &target.glyph_name,
-                            &target.layer_id,
-                            &txn,
-                        )
-                        .and_then(|incoming| {
+                        let resolved = match shard_result {
+                            Ok(Some(layer)) => Ok(Some(layer)),
+                            Ok(None) => ydoc_get_layer_json_from_core_txn(
+                                &target.glyph_name,
+                                &target.layer_id,
+                                &txn,
+                            ),
+                            Err(error) => Err(error),
+                        };
+                        match resolved.and_then(|incoming| {
                             incoming
                                 .map(|incoming| {
                                     materialize_ydoc_layer_json(&target.layer_id, incoming)
@@ -10181,9 +10198,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
         Vec<Option<usize>>,
         Option<HashMap<String, usize>>,
     ) = {
-        let canonical_index_lock = CANONICAL_GLYPH_INDEX_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("CANONICAL_GLYPH_INDEX_CACHE"))?;
+        let canonical_index_lock = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
         match canonical_index_lock.as_ref() {
             Some(index) => {
                 let mut subset_index = HashMap::with_capacity(targets.len());
@@ -10204,9 +10219,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
     };
 
     let (has_canonical_json, canonical_json_layers): (bool, Vec<Option<serde_json::Value>>) = {
-        let canonical_lock = CANONICAL_JSON_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("CANONICAL_JSON_CACHE"))?;
+        let canonical_lock = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         match canonical_lock.as_ref() {
             Some(json) => (
                 true,
@@ -10227,9 +10240,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
     };
 
     let font_cache_arc = {
-        let font_cache_lock = FONT_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("FONT_CACHE"))?;
+        let font_cache_lock = lock_unpoisoned(&FONT_CACHE);
         font_cache_lock.as_ref().map(Arc::clone)
     };
     let has_font_cache = font_cache_arc.is_some();
@@ -10254,14 +10265,14 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
         })
         .collect();
 
-    let (has_subset_cache, subset_metadata, subset_layers): (
+    // CW-05: snapshot only the matching subset layers under SUBSET_FONT_CACHE
+    // and drop the lock before running fallible `serde_json::to_value`.
+    let (has_subset_cache, subset_metadata, raw_subset_layers): (
         bool,
         Option<serde_json::Value>,
-        Vec<Option<serde_json::Value>>,
+        Vec<Option<babelfont::Layer>>,
     ) = {
-        let subset_font_cache_lock = SUBSET_FONT_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("SUBSET_FONT_CACHE"))?;
+        let subset_font_cache_lock = lock_unpoisoned(&SUBSET_FONT_CACHE);
         let has_subset_cache = subset_font_cache_lock.is_some();
         let subset_metadata =
             subset_font_cache_lock
@@ -10274,8 +10285,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
                 });
         let layers = targets
             .iter()
-            .enumerate()
-            .map(|(idx, target)| {
+            .map(|target| {
                 subset_font_cache_lock
                     .as_ref()
                     .map(|(_, _, font)| font)
@@ -10290,18 +10300,25 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
                             .iter()
                             .find(|layer| layer.id.as_deref() == Some(&target.layer_id))
                     })
-                    .and_then(|layer| {
-                        // Prefer the canonical Y.Doc layer JSON when this layer is
-                        // present in SUBSET_FONT_CACHE so explicit defaults
-                        // (guides, anchors, identity transform) match canonicalLayer.
-                        ydoc_layers[idx]
-                            .clone()
-                            .or_else(|| serde_json::to_value(layer).ok())
-                    })
+                    .cloned()
             })
             .collect();
         (has_subset_cache, subset_metadata, layers)
     };
+    let subset_layers: Vec<Option<serde_json::Value>> = raw_subset_layers
+        .into_iter()
+        .enumerate()
+        .map(|(idx, maybe_layer)| {
+            maybe_layer.and_then(|layer| {
+                // Prefer the canonical Y.Doc layer JSON when this layer is
+                // present in SUBSET_FONT_CACHE so explicit defaults
+                // (guides, anchors, identity transform) match canonicalLayer.
+                ydoc_layers[idx]
+                    .clone()
+                    .or_else(|| serde_json::to_value(&layer).ok())
+            })
+        })
+        .collect();
 
     let last_layout_closure_key = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).clone();
     let last_layout_closure_glyph_count = last_layout_closure_key.as_ref().and_then(|key| {
@@ -10387,16 +10404,38 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
 /// after an incremental update without mutating any cache state.
 #[wasm_bindgen]
 pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
-    // CW-05: acquire each cache mutex sequentially so no two locks overlap.
+    // CW-05: acquire each cache mutex sequentially so no two locks overlap and
+    // no global mutex is held across fallible JSON serialization.
+    // Read layout features shard BEFORE locking `Y_DOC` so `FEATURES_DOC` is
+    // never nested under `Y_DOC`.
+    let shard_features = layout_features_json().map_err(|error| JsValue::from_str(&error))?;
+
     let (ydoc_present, ydoc_glyph_names, ydoc_features) = {
-        let ydoc_lock = Y_DOC.lock().map_err(|_| dump_lock_error("Y_DOC"))?;
+        let ydoc_lock = lock_unpoisoned(&Y_DOC);
         let ydoc_txn = ydoc_lock.as_ref().map(|doc| doc.transact());
         let ydoc_glyphs = match ydoc_txn.as_ref() {
-            Some(txn) => top_level_json_or_js("glyphs", txn)?,
+            Some(txn) => txn
+                .get_map("font")
+                .and_then(|font_map| font_map.get(txn, "glyphs"))
+                .map(|value| {
+                    yrs_value_to_json(value, txn)
+                        .map_err(|error| JsValue::from_str(&format!("font glyphs: {error}")))
+                })
+                .transpose()?,
             None => None,
         };
         let ydoc_features = match ydoc_txn.as_ref() {
-            Some(txn) => top_level_json_or_js("features", txn)?,
+            Some(txn) => match shard_features {
+                Some(features) => Some(features),
+                None => txn
+                    .get_map("font")
+                    .and_then(|font_map| font_map.get(txn, "features"))
+                    .map(|value| {
+                        yrs_value_to_json(value, txn)
+                            .map_err(|error| JsValue::from_str(&format!("font features: {error}")))
+                    })
+                    .transpose()?,
+            },
             None => None,
         };
         (
@@ -10407,9 +10446,7 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
     };
 
     let (canonical_present, canonical_json_glyph_names, canonical_json_features) = {
-        let canonical_lock = CANONICAL_JSON_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("CANONICAL_JSON_CACHE"))?;
+        let canonical_lock = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         match canonical_lock.as_ref() {
             Some(json) => (
                 true,
@@ -10421,9 +10458,7 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
     };
 
     let font_cache_arc = {
-        let font_cache_lock = FONT_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("FONT_CACHE"))?;
+        let font_cache_lock = lock_unpoisoned(&FONT_CACHE);
         font_cache_lock.as_ref().map(Arc::clone)
     };
     let canonical_glyph_names: Vec<String> = match canonical_json_glyph_names {
@@ -10444,37 +10479,49 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
         })
     });
 
-    let (subset_summary, subset_font_cache_summary) = {
-        let subset_font_cache_lock = SUBSET_FONT_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("SUBSET_FONT_CACHE"))?;
-        let subset_summary = serde_json::json!({
-            "present": subset_font_cache_lock.is_some(),
-            "key": subset_font_cache_lock.as_ref().map(|(key, _, _)| key),
-            "epoch": subset_font_cache_lock.as_ref().map(|(_, epoch, _)| epoch),
-            "glyphNames": subset_font_cache_lock
-                .as_ref()
-                .map(|(_, _, font)| native_font_glyph_names(font))
-                .unwrap_or_default(),
-            "features": subset_font_cache_lock
-                .as_ref()
-                .and_then(|(_, _, font)| serde_json::to_value(&font.features).ok()),
-        });
-        let subset_font_cache_summary =
-            subset_font_cache_lock.as_ref().map(|(key, epoch, font)| {
-                serde_json::json!({
+    // CW-05: extract subset metadata and clone `font.features` under lock, then
+    // serialize `features` after dropping `SUBSET_FONT_CACHE`.
+    let (
+        subset_present,
+        subset_key,
+        subset_epoch,
+        subset_glyph_names,
+        subset_features_raw,
+        subset_font_cache_summary,
+    ) = {
+        let subset_font_cache_lock = lock_unpoisoned(&SUBSET_FONT_CACHE);
+        match subset_font_cache_lock.as_ref() {
+            Some((key, epoch, font)) => {
+                let names = native_font_glyph_names(font);
+                let summary = serde_json::json!({
                     "key": key,
                     "epoch": epoch,
-                    "glyphNames": native_font_glyph_names(font),
-                })
-            });
-        (subset_summary, subset_font_cache_summary)
+                    "glyphNames": names,
+                });
+                (
+                    true,
+                    Some(key.clone()),
+                    Some(*epoch),
+                    names,
+                    Some(font.features.clone()),
+                    Some(summary),
+                )
+            }
+            None => (false, None, None, Vec::new(), None, None),
+        }
     };
+    let subset_summary = serde_json::json!({
+        "present": subset_present,
+        "key": subset_key,
+        "epoch": subset_epoch,
+        "glyphNames": subset_glyph_names,
+        "features": subset_features_raw
+            .as_ref()
+            .and_then(|features| serde_json::to_value(features).ok()),
+    });
 
     let filtered_summary = {
-        let filtered_lock = FILTERED_FONT_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("FILTERED_FONT_CACHE"))?;
+        let filtered_lock = lock_unpoisoned(&FILTERED_FONT_CACHE);
         filtered_lock.as_ref().map(|entry| {
             serde_json::json!({
                 "subsetKey": entry.subset_key,
@@ -10490,9 +10537,7 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
     let last_debug_key = lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY).clone();
     let last_preview_key = lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY).clone();
     let (layout_closure_count, last_layout_closure_glyphs) = {
-        let layout_closures_lock = LAYOUT_CLOSURE_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("LAYOUT_CLOSURE_CACHE"))?;
+        let layout_closures_lock = lock_unpoisoned(&LAYOUT_CLOSURE_CACHE);
         let glyphs = last_layout_closure_key
             .as_ref()
             .and_then(|key| layout_closures_lock.get(key).cloned());
@@ -10573,31 +10618,23 @@ fn memory_stat_item(
 #[wasm_bindgen]
 pub fn get_cache_memory_stats() -> Result<String, JsValue> {
     let canonical_bytes = {
-        let cache = CANONICAL_JSON_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("CANONICAL_JSON_CACHE"))?;
+        let cache = lock_unpoisoned(&CANONICAL_JSON_CACHE);
         cache.as_ref().map(estimate_json_value_bytes).unwrap_or(0)
     };
     let subset_bytes = 0u64;
     let native_font_bytes = {
-        let cache = FONT_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("FONT_CACHE"))?;
+        let cache = lock_unpoisoned(&FONT_CACHE);
         cache.as_deref().map(cache_memory::font_bytes).unwrap_or(0)
     };
     let subset_native_bytes = {
-        let cache = SUBSET_FONT_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("SUBSET_FONT_CACHE"))?;
+        let cache = lock_unpoisoned(&SUBSET_FONT_CACHE);
         cache
             .as_ref()
             .map(|(key, _, font)| cache_memory::str_bytes(key) + cache_memory::font_bytes(font))
             .unwrap_or(0)
     };
     let filtered_native_bytes = {
-        let cache = FILTERED_FONT_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("FILTERED_FONT_CACHE"))?;
+        let cache = lock_unpoisoned(&FILTERED_FONT_CACHE);
         cache
             .as_ref()
             .map(|entry| {
@@ -10607,39 +10644,29 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
     };
     let ydoc_bytes = {
         let core_bytes = {
-            let ydoc = Y_DOC.lock().map_err(|_| dump_lock_error("Y_DOC"))?;
+            let ydoc = lock_unpoisoned(&Y_DOC);
             ydoc.as_ref().map(cache_memory::yrs_doc_bytes).unwrap_or(0)
         };
-        let live_glyph_bytes: u64 = GLYPH_DOCS
-            .lock()
-            .map_err(|_| dump_lock_error("GLYPH_DOCS"))?
+        let live_glyph_bytes: u64 = lock_unpoisoned(&GLYPH_DOCS)
             .values()
-            .map(cache_memory::yrs_doc_bytes)
+            .map(|doc| cache_memory::yrs_doc_map_bytes(doc, "glyph"))
             .sum();
-        let dormant_glyph_bytes: u64 = DORMANT_GLYPH_STATES
-            .lock()
-            .map_err(|_| dump_lock_error("DORMANT_GLYPH_STATES"))?
+        let dormant_glyph_bytes: u64 = lock_unpoisoned(&DORMANT_GLYPH_STATES)
             .values()
             .map(|bytes| 24 + bytes.len() as u64)
             .sum();
-        let features_bytes: u64 = FEATURES_DOC
-            .lock()
-            .map_err(|_| dump_lock_error("FEATURES_DOC"))?
+        let features_bytes: u64 = lock_unpoisoned(&FEATURES_DOC)
             .as_ref()
             .map(cache_memory::yrs_doc_bytes)
             .unwrap_or(0);
-        let kerning_bytes: u64 = KERNING_DOCS
-            .lock()
-            .map_err(|_| dump_lock_error("KERNING_DOCS"))?
+        let kerning_bytes: u64 = lock_unpoisoned(&KERNING_DOCS)
             .values()
             .map(|doc| cache_memory::yrs_doc_map_bytes(doc, "kerning"))
             .sum();
         core_bytes + live_glyph_bytes + dormant_glyph_bytes + features_bytes + kerning_bytes
     };
     let compiled_ttf_bytes: u64 = {
-        let cache = LAST_COMPILED_TTF_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("LAST_COMPILED_TTF_CACHE"))?;
+        let cache = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
         cache
             .as_ref()
             .map(|entry| {
@@ -10654,9 +10681,7 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
             .unwrap_or(0)
     };
     let layout_closure_bytes = {
-        let cache = LAYOUT_CLOSURE_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("LAYOUT_CLOSURE_CACHE"))?;
+        let cache = lock_unpoisoned(&LAYOUT_CLOSURE_CACHE);
         cache
             .iter()
             .map(|(key, names)| {
@@ -10664,14 +10689,9 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
             })
             .sum::<u64>()
     };
-    let debug_font_bytes = DEBUG_FONT_BYTES_CACHE
-        .lock()
-        .map_err(|_| dump_lock_error("DEBUG_FONT_BYTES_CACHE"))?
-        .total_bytes as u64;
+    let debug_font_bytes = lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).total_bytes as u64;
     let preview_bytes = {
-        let overlay = PREVIEW_OVERLAY
-            .lock()
-            .map_err(|_| dump_lock_error("PREVIEW_OVERLAY"))?;
+        let overlay = lock_unpoisoned(&PREVIEW_OVERLAY);
         match overlay.as_ref() {
             Some(overlay) => {
                 let override_bytes = overlay
@@ -10690,9 +10710,7 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
         }
     };
     let glyph_index_bytes = {
-        let canonical = CANONICAL_GLYPH_INDEX_CACHE
-            .lock()
-            .map_err(|_| dump_lock_error("CANONICAL_GLYPH_INDEX_CACHE"))?;
+        let canonical = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
         canonical
             .as_ref()
             .map(cache_memory::string_usize_map_bytes)
@@ -25666,6 +25684,121 @@ mod tests {
             .expect("reference compile");
 
         assert_eq!(fast_bytes, ref_bytes);
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m37_get_cache_memory_stats_measures_live_glyph_shards() {
+        reset_ydoc_set();
+        let doc = yrs::Doc::new();
+        {
+            let glyph_map = doc.get_or_insert_map("glyph");
+            let mut txn = doc.transact_mut();
+            glyph_map.insert(&mut txn, "name", "A");
+            glyph_map.insert(&mut txn, "exported", true);
+        }
+        let expected_glyph_bytes = cache_memory::yrs_doc_map_bytes(&doc, "glyph");
+        assert!(expected_glyph_bytes > 0);
+        lock_unpoisoned(&GLYPH_DOCS).insert("g-a".to_string(), doc);
+
+        let stats_json = get_cache_memory_stats().expect("get_cache_memory_stats");
+        let stats: serde_json::Value = serde_json::from_str(&stats_json).unwrap();
+        let ydoc_item = stats["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "yrsDoc")
+            .expect("yrsDoc memory item");
+        assert_eq!(
+            ydoc_item["bytes"].as_u64(),
+            Some(expected_glyph_bytes),
+            "live glyph shards under root map 'glyph' must be counted in ydoc memory stats"
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m37_dump_endpoints_read_shards_and_subset_cache_cleanly() {
+        reset_ydoc_set();
+        let core_doc = yrs::Doc::new();
+        {
+            let font_map = core_doc.get_or_insert_map("font");
+            let mut txn = core_doc.transact_mut();
+            font_map.insert(&mut txn, "upm", 1000i64);
+        }
+        let feat_doc = yrs::Doc::new();
+        {
+            let font_map = feat_doc.get_or_insert_map("font");
+            let mut txn = feat_doc.transact_mut();
+            let mut features_any = HashMap::new();
+            features_any.insert(
+                "features".to_string(),
+                yrs::Any::Array(Arc::from([yrs::Any::Array(Arc::from([
+                    yrs::Any::String(Arc::from("liga")),
+                    yrs::Any::Map(Arc::new(HashMap::from([(
+                        "code".to_string(),
+                        yrs::Any::String(Arc::from("sub a b by c;")),
+                    )]))),
+                ]))])),
+            );
+            font_map.insert(&mut txn, "features", yrs::Any::Map(Arc::new(features_any)));
+        }
+        let glyph_doc = yrs::Doc::new();
+        {
+            let glyph_map = glyph_doc.get_or_insert_map("glyph");
+            let mut txn = glyph_doc.transact_mut();
+            glyph_map.insert(&mut txn, "name", "A");
+            let layers = glyph_map.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let layer = layers.insert(&mut txn, "L1", yrs::MapPrelim::<yrs::Any>::new());
+            layer.insert(&mut txn, "id", "L1");
+            layer.insert(&mut txn, "width", 600i64);
+        }
+
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        let feat_state = feat_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        let glyph_state = glyph_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &core_state).unwrap();
+        seed_ydoc_document(FONT_FEATURES_DOCUMENT_ID, &feat_state).unwrap();
+        seed_ydoc_document("glyph:g1", &glyph_state).unwrap();
+
+        let mut subset_font = babelfont::Font::new();
+        subset_font.features =
+            babelfont::Features::from_fea("feature liga { sub a b by c; } liga;");
+        let mut g = babelfont::Glyph::new("A");
+        let mut l = babelfont::Layer::new(600.0);
+        l.id = Some("L1".to_string());
+        g.layers.push(l);
+        subset_font.glyphs.push(g);
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some(("A".to_string(), 1, subset_font));
+
+        let layer_dump_json =
+            dump_layer_state_json(r#"[{"glyphName":"A","layerId":"L1"}]"#).unwrap();
+        let layer_dump: serde_json::Value = serde_json::from_str(&layer_dump_json).unwrap();
+        assert_eq!(layer_dump["hasYDoc"], serde_json::json!(true));
+        assert_eq!(layer_dump["hasSubsetCache"], serde_json::json!(true));
+        assert_eq!(
+            layer_dump["targets"][0]["ydocPresent"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            layer_dump["targets"][0]["subsetPresent"],
+            serde_json::json!(true)
+        );
+
+        let cache_dump_json = dump_worker_cache_state_json().unwrap();
+        let cache_dump: serde_json::Value = serde_json::from_str(&cache_dump_json).unwrap();
+        assert_eq!(cache_dump["ydoc"]["present"], serde_json::json!(true));
+        assert!(!cache_dump["ydoc"]["features"].is_null());
+        assert_eq!(cache_dump["subset"]["present"], serde_json::json!(true));
+        assert!(!cache_dump["subset"]["features"].is_null());
+
         reset_ydoc_set();
     }
 }

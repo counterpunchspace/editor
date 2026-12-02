@@ -40,7 +40,7 @@ import {
 
 export { decodeBase64UrlJson, extractRoleFromRoomToken, type CloudAssetRole };
 
-type CloudAssetSizeWarningState = {
+export type CloudAssetSizeWarningState = {
     visible: boolean;
     title: string;
     label: string;
@@ -48,7 +48,7 @@ type CloudAssetSizeWarningState = {
     tone: 'warning' | 'error';
 };
 
-type CloudSaveSizeWarningState = CloudAssetSizeWarningState & {
+export type CloudSaveSizeWarningState = CloudAssetSizeWarningState & {
     canSave: boolean;
 };
 
@@ -499,24 +499,19 @@ function forEachCloudExportShape(
     }
 }
 
-function isCanonicalNumericPair(
-    actual: unknown,
-    expected: readonly number[]
-): boolean {
+function isCanonicalNumericPair(actual: unknown, forbidZero = false): boolean {
     return (
         Array.isArray(actual) &&
         actual.length === 2 &&
         typeof actual[0] === 'number' &&
         typeof actual[1] === 'number' &&
-        actual[0] === expected[0] &&
-        actual[1] === expected[1]
+        !Number.isNaN(actual[0]) &&
+        !Number.isNaN(actual[1]) &&
+        (!forbidZero || (actual[0] !== 0 && actual[1] !== 0))
     );
 }
 
-function isCanonicalComponentTransform(
-    transform: unknown,
-    normalizedTransform: Record<string, unknown>
-): boolean {
+function isCanonicalComponentTransform(transform: unknown): boolean {
     if (
         !transform ||
         typeof transform !== 'object' ||
@@ -529,21 +524,13 @@ function isCanonicalComponentTransform(
         return false;
     }
     return (
-        candidate.order === normalizedTransform.order &&
+        (candidate.order === 'Glyphs' ||
+            candidate.order === 'RestOfTheWorld') &&
         typeof candidate.rotation === 'number' &&
-        candidate.rotation === normalizedTransform.rotation &&
-        isCanonicalNumericPair(
-            candidate.translation,
-            normalizedTransform.translation as number[]
-        ) &&
-        isCanonicalNumericPair(
-            candidate.scale,
-            normalizedTransform.scale as number[]
-        ) &&
-        isCanonicalNumericPair(
-            candidate.skew,
-            normalizedTransform.skew as number[]
-        )
+        !Number.isNaN(candidate.rotation) &&
+        isCanonicalNumericPair(candidate.translation) &&
+        isCanonicalNumericPair(candidate.scale, true) &&
+        isCanonicalNumericPair(candidate.skew)
     );
 }
 
@@ -590,15 +577,7 @@ export function validateCloudExportForFontOpen(
             transform?: unknown;
         };
         if (typeof componentShape.reference === 'string') {
-            const normalizedTransform = normalizeCloudComponentTransform(
-                componentShape.transform
-            );
-            if (
-                !isCanonicalComponentTransform(
-                    componentShape.transform,
-                    normalizedTransform
-                )
-            ) {
+            if (!isCanonicalComponentTransform(componentShape.transform)) {
                 throw new TypeError(
                     'Cloud-exported component shapes must carry canonical transform objects.'
                 );

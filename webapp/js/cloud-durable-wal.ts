@@ -33,7 +33,7 @@ export type CloudWalRecord = {
     lastError?: string;
 };
 
-export function copyUpdateBytes(bytes: Uint8Array): Uint8Array {
+function copyUpdateBytes(bytes: Uint8Array): Uint8Array {
     return bytes.slice();
 }
 

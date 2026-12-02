@@ -26,7 +26,7 @@ export type CloudOutboundUpdatePacket = {
     envelopeFitted?: boolean;
 };
 
-export function getCloudClientTransactionId(
+function getCloudClientTransactionId(
     collaborationMessage?: CollaborationMessageEnvelope | null
 ): string {
     return (

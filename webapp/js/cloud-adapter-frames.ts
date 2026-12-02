@@ -76,7 +76,7 @@ function getTextEncoder(): TextEncoder {
     return cachedTextEncoder;
 }
 
-export function utf8Decode(bytes: Uint8Array): string {
+function utf8Decode(bytes: Uint8Array): string {
     const decoder = getTextDecoder();
     if (decoder) {
         try {

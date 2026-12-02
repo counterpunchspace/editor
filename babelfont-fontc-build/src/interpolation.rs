@@ -278,63 +278,63 @@ fn serialize_layer_recursive_cached(
                 // Check if this is a component (serde(untagged) so no wrapper)
                 // Components have "reference" field, paths have "nodes" field
                 if let Some(component) = shape_json.as_object_mut() {
-                    let reference_opt = component
-                        .get("reference")
-                        .and_then(|r| r.as_str())
-                        .map(|s| s.to_string());
-
-                    if let Some(reference) = reference_opt {
-                        // Prevent infinite recursion
-                        if visited.contains(&reference) {
-                            continue;
-                        }
-
-                        // Check JSON cache first for this component's layer data
-                        {
-                            let cache = json_cache.borrow();
-                            if let Some(cached_json) = cache.get(&reference) {
-                                component.insert("layerData".to_string(), cached_json.clone());
-                                continue;
+                    let cached_or_missing: Option<Result<JsonValue, String>> =
+                        match component.get("reference").and_then(|r| r.as_str()) {
+                            Some(reference) if visited.contains(reference) => None,
+                            Some(reference) => {
+                                let cache = json_cache.borrow();
+                                if let Some(cached_json) = cache.get(reference) {
+                                    Some(Ok(cached_json.clone()))
+                                } else {
+                                    Some(Err(reference.to_string()))
+                                }
                             }
-                        }
-
-                        visited.insert(reference.clone());
-
-                        // Get interpolated layer from cache or interpolate
-                        let component_layer = match get_or_interpolate_cached_layer(
-                            font,
-                            &reference,
-                            location,
-                            extrapolate,
-                            layer_cache,
-                        ) {
-                            Ok((layer, _)) => layer,
-                            Err(_) => {
-                                visited.remove(&reference);
-                                continue;
-                            }
+                            None => None,
                         };
 
-                        // Recursively serialize - returns full layer JSON
-                        match serialize_layer_recursive_cached(
-                            &component_layer,
-                            font,
-                            location,
-                            extrapolate,
-                            visited,
-                            layer_cache,
-                            json_cache,
-                        ) {
-                            Ok(component_layer_json) => {
-                                // Cache and insert the full layer JSON as layerData
-                                json_cache
-                                    .borrow_mut()
-                                    .insert(reference.clone(), component_layer_json.clone());
-                                component.insert("layerData".to_string(), component_layer_json);
-                            }
-                            Err(_) => {}
+                    let reference = match cached_or_missing {
+                        Some(Ok(cached_json)) => {
+                            component.insert("layerData".to_string(), cached_json);
+                            continue;
                         }
+                        Some(Err(reference)) => reference,
+                        None => continue,
+                    };
 
+                    visited.insert(reference.clone());
+
+                    // Get interpolated layer from cache or interpolate
+                    let component_layer = match get_or_interpolate_cached_layer(
+                        font,
+                        &reference,
+                        location,
+                        extrapolate,
+                        layer_cache,
+                    ) {
+                        Ok((layer, _)) => layer,
+                        Err(_) => {
+                            visited.remove(&reference);
+                            continue;
+                        }
+                    };
+
+                    // Recursively serialize - returns full layer JSON
+                    if let Ok(component_layer_json) = serialize_layer_recursive_cached(
+                        &component_layer,
+                        font,
+                        location,
+                        extrapolate,
+                        visited,
+                        layer_cache,
+                        json_cache,
+                    ) {
+                        // Cache and insert the full layer JSON as layerData
+                        visited.remove(&reference);
+                        json_cache
+                            .borrow_mut()
+                            .insert(reference, component_layer_json.clone());
+                        component.insert("layerData".to_string(), component_layer_json);
+                    } else {
                         visited.remove(&reference);
                     }
                 }

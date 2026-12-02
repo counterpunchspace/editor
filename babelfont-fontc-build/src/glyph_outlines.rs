@@ -43,8 +43,23 @@ const MAX_LAYER_CACHE_ENTRIES: usize = 300;
 struct OutlineCache {
     location_json: String,
     flatten_components: bool,
-    results: HashMap<String, JsonValue>,
+    results: HashMap<String, String>,
     order: VecDeque<String>,
+}
+
+fn join_json_objects(items: &[&str]) -> String {
+    let total_bytes: usize =
+        2 + items.iter().map(|s| s.len()).sum::<usize>() + items.len().saturating_sub(1);
+    let mut out = String::with_capacity(total_bytes);
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(item);
+    }
+    out.push(']');
+    out
 }
 
 struct OverviewBinaryCache {
@@ -264,7 +279,7 @@ pub fn outline_cache_memory_stats() -> (u64, usize, u64, usize) {
                         .iter()
                         .map(|(name, value)| {
                             crate::cache_memory::str_bytes(name)
-                                + crate::cache_memory::json_value_bytes(value)
+                                + crate::cache_memory::str_bytes(value)
                         })
                         .sum::<u64>();
                 total_entries += cache.results.len();
@@ -597,23 +612,22 @@ where
     let glyphs_to_process: Vec<String> = {
         let cache_guard = crate::lock_unpoisoned(&OUTLINE_CACHE);
         if let Some(ref cache) = *cache_guard {
-            // Fast path: full cache hit — borrow cached JsonValues directly and
-            // serialize with zero deep clones and zero font loading.
+            // Fast path: full cache hit — assemble pre-serialized JSON entries
+            // directly with zero clones, zero font loading, and zero fallible
+            // `serde_json::to_string` under lock (CW-05).
             if glyph_names
                 .iter()
                 .all(|glyph_name| cache.results.contains_key(glyph_name))
             {
-                let borrowed: Vec<&JsonValue> = glyph_names
+                let borrowed: Vec<&str> = glyph_names
                     .iter()
-                    .filter_map(|glyph_name| cache.results.get(glyph_name))
+                    .filter_map(|glyph_name| cache.results.get(glyph_name).map(String::as_str))
                     .collect();
-                return serde_json::to_string(&borrowed).map_err(|e| {
-                    JsValue::from_str(&format!("Failed to serialize results: {}", e))
-                });
+                return Ok(join_json_objects(&borrowed));
             }
             collect_missing_unique_glyphs(glyph_names, Some(&cache.results))
         } else {
-            collect_missing_unique_glyphs::<JsonValue>(glyph_names, None)
+            collect_missing_unique_glyphs::<String>(glyph_names, None)
         }
     };
 
@@ -633,7 +647,7 @@ where
     // Per-request JSON cache (not persisted, just for this batch)
     let json_cache: RefCell<HashMap<String, JsonValue>> = RefCell::new(HashMap::new());
 
-    let mut new_results: Vec<(String, JsonValue)> = Vec::with_capacity(glyphs_to_process.len());
+    let mut new_results: Vec<(String, String)> = Vec::with_capacity(glyphs_to_process.len());
     let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
     let mut visited: HashSet<SmolStr> = HashSet::new();
 
@@ -720,16 +734,18 @@ where
             (shapes_json, bounds_acc.to_json())
         };
 
-        // Build result object with the appropriate shapes JSON
+        // Build and serialize result object outside `OUTLINE_CACHE` lock (CW-05).
         let result = serde_json::json!({
             "name": glyph_name,
             "width": layer.width,
             "shapes": shapes_json,
             "bounds": bounds,
         });
+        let encoded_result = serde_json::to_string(&result)
+            .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)))?;
 
         // Store in new_results for adding to persistent cache
-        new_results.push((glyph_name.clone(), result));
+        new_results.push((glyph_name.clone(), encoded_result));
 
         if has_components {
             composite_dep_entries.push((glyph_name.as_str(), layer));
@@ -746,9 +762,10 @@ where
         record_component_dependencies_batch(font, &dep_refs);
     }
 
-    // Insert newly computed results, serialize directly from borrowed cache
-    // entries in original order (zero JsonValue clones), and evict LRU overflow
-    // afterward so a batch never drops its own results.
+    // Insert newly computed pre-serialized results, assemble the response JSON
+    // directly from borrowed `&str` slices (zero clones, zero fallible
+    // `serde_json::to_string` under lock), and evict LRU overflow afterward so
+    // a batch never drops its own results.
     let result_json = {
         let mut cache_guard = crate::lock_unpoisoned(&OUTLINE_CACHE);
         if cache_guard.is_none() {
@@ -766,14 +783,13 @@ where
                 }
                 cache.results.insert(name, result);
             }
-            let mut final_results: Vec<&JsonValue> = Vec::with_capacity(glyph_names.len());
+            let mut final_results: Vec<&str> = Vec::with_capacity(glyph_names.len());
             for glyph_name in glyph_names {
                 if let Some(result) = cache.results.get(glyph_name) {
-                    final_results.push(result);
+                    final_results.push(result.as_str());
                 }
             }
-            let encoded = serde_json::to_string(&final_results)
-                .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)));
+            let encoded = join_json_objects(&final_results);
             evict_lru_overflow(
                 &mut cache.results,
                 &mut cache.order,
@@ -781,9 +797,9 @@ where
             );
             encoded
         } else {
-            Ok("[]".to_string())
+            "[]".to_string()
         };
-        result_json?
+        result_json
     };
 
     Ok(result_json)
@@ -2013,7 +2029,10 @@ mod tests {
             let mut results = HashMap::new();
             let mut order = VecDeque::new();
             for name in ["A", "Aacute", "Aacute.ss01", "B", "Bhook", "C"] {
-                results.insert(name.to_string(), serde_json::json!({ "name": name }));
+                results.insert(
+                    name.to_string(),
+                    serde_json::json!({ "name": name }).to_string(),
+                );
                 order.push_back(name.to_string());
             }
             *cache = Some(OutlineCache {
@@ -2314,6 +2333,37 @@ mod tests {
                 assert!(dep_map[&format!("base_{i}")].contains("many"));
             }
         }
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn m37_outline_cache_hit_matches_miss_and_reports_memory_stats() {
+        clear_outline_cache();
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "M1", DesignLocation::new());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        font.masters.push(master);
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = Layer::new(600.0);
+        layer.id = Some("M1".to_string());
+        layer.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph);
+
+        let names = vec!["A".to_string()];
+        let miss_json = get_glyphs_outlines(&font, &names, "{}", true).unwrap();
+        let hit_json = get_glyphs_outlines_lazy(&names, "{}", true, |_| {
+            panic!("loader must not be invoked on 100% OUTLINE_CACHE hit");
+        })
+        .unwrap();
+        assert_eq!(miss_json, hit_json);
+        let parsed: Vec<JsonValue> = serde_json::from_str(&hit_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["name"], "A");
+
+        let (outline_bytes, outline_entries, _, _) = outline_cache_memory_stats();
+        assert_eq!(outline_entries, 1);
+        assert!(outline_bytes > 0);
         clear_outline_cache();
     }
 }
