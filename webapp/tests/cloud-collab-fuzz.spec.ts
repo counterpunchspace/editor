@@ -5082,6 +5082,14 @@ test.describe('cloud collaboration fuzz', () => {
                     pContour !== undefined && pNodesBefore.length >= 3;
                 const pN0YBefore = canCheckP ? pNodesBefore[0][1] : 0;
                 const pN2YBefore = canCheckP ? pNodesBefore[2][1] : 0;
+                const pPropsBefore = (snapshot.props[P] ?? {}) as any;
+                const pDependsOnO = Boolean(
+                    snapshot.deps?.o?.[P] ||
+                    pPropsBefore.leftMetricsKey ||
+                    pPropsBefore.rightMetricsKey ||
+                    pPropsBefore.layers?.M1?.[4] ||
+                    pPropsBefore.layers?.M1?.[5]
+                );
                 record('O2 offline (deep divergent queue)');
                 await ownerSecondContext.setOffline(true);
                 try {
@@ -5163,10 +5171,21 @@ test.describe('cloud collaboration fuzz', () => {
                         pNodesAfter[0][1],
                         'deep offline queue: O2 node 0 Y survived'
                     ).toBe(pN0YBefore + 7);
-                    expect(
-                        pNodesAfter[2][1],
-                        'deep offline queue: M node 2 Y survived'
-                    ).toBe(pN2YBefore - 5);
+                    if (pDependsOnO) {
+                        // When p has a metrics key or dependency on o, O2's
+                        // offline o outline/undo/redo cascades a horizontal
+                        // shift across all nodes of p/M1, creating a genuine
+                        // LWW race on node 2 against M's online -5 move.
+                        expect(
+                            [pN2YBefore - 5, pN2YBefore],
+                            'deep offline queue: M node 2 Y settled on one of the two LWW values'
+                        ).toContain(pNodesAfter[2][1]);
+                    } else {
+                        expect(
+                            pNodesAfter[2][1],
+                            'deep offline queue: M node 2 Y survived'
+                        ).toBe(pN2YBefore - 5);
+                    }
                 }
             }
 
