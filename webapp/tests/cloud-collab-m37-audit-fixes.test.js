@@ -414,4 +414,63 @@ describe('Mega-Round 37 collab audit fixes (#1709.1–.8)', () => {
             expect(textRunBufferGlyphNames()).toEqual(['A', 'B']);
         });
     });
+
+    describe('#1779: _hydrateOverviewGlyphs in full-residency mode does not re-enable sparse mode or unload resident glyphs (e.g. .notdef)', () => {
+        test('skips replaceSparseWorkingGlyphIds and unloadCleanGlyphDocuments when hasSparseWorkingSet() is false', async () => {
+            const plugin = new CloudPlugin();
+            plugin._activeAssetId = 'asset-full-residency';
+            const fontJson = {
+                format_specific: {
+                    'com.counterpunch.cloud': {
+                        glyphCatalog: {
+                            'id-notdef': {
+                                glyphId: 'id-notdef',
+                                name: '.notdef',
+                                codepoints: []
+                            },
+                            'id-a': {
+                                glyphId: 'id-a',
+                                name: 'a',
+                                codepoints: [97]
+                            }
+                        }
+                    }
+                },
+                glyphs: [
+                    { id: 'id-notdef', name: '.notdef', layers: [] },
+                    { id: 'id-a', name: 'a', layers: [] }
+                ]
+            };
+            const depsDoc = new Y.Doc();
+            const replaceSparseWorkingGlyphIds = jest.fn();
+            const unloadCleanGlyphDocuments = jest.fn();
+            const bridge = {
+                depsDoc,
+                hasSparseWorkingSet: () => false,
+                listSparseWorkingGlyphIds: () => [],
+                replaceSparseWorkingGlyphIds,
+                listLiveGlyphDocumentIds: () => [
+                    'glyph:id-notdef',
+                    'glyph:id-a'
+                ],
+                listGlyphRevisionTokens: () => [],
+                isDeletedGlyphDocument: () => false,
+                isEmptyGlyphDocument: () => false,
+                getFontJsonSnapshot: () => fontJson,
+                unloadCleanGlyphDocuments
+            };
+            window.patchSyncEngine = bridge;
+            plugin._currentFontJson = () => fontJson;
+            try {
+                await plugin._hydrateOverviewGlyphs({
+                    glyphNames: ['a'],
+                    purpose: 'ui'
+                });
+                expect(replaceSparseWorkingGlyphIds).not.toHaveBeenCalled();
+                expect(unloadCleanGlyphDocuments).not.toHaveBeenCalled();
+            } finally {
+                depsDoc.destroy();
+            }
+        });
+    });
 });

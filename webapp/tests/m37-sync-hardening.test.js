@@ -651,5 +651,93 @@ describe('M37 Sync / Overview / Undo / Model / FontInfo Hardening', () => {
                 )
             ).toBe(true);
         });
+
+        test('unloadCleanGlyphDocuments never evicts .notdef even when omitted from keepIds', () => {
+            jest.resetModules();
+            const { PatchSyncEngine } = require('../js/patch-sync-engine');
+
+            const engine = new PatchSyncEngine('win-o2');
+            engine.initFromJson({
+                upm: 1000,
+                axes: [
+                    {
+                        tag: 'wght',
+                        name: { dflt: 'Weight' },
+                        min: 400,
+                        default: 400,
+                        max: 700
+                    }
+                ],
+                masters: [
+                    {
+                        id: 'M1',
+                        name: { dflt: 'Regular' },
+                        location: { wght: 400 }
+                    }
+                ],
+                glyphs: [
+                    {
+                        name: '.notdef',
+                        layers: [
+                            {
+                                id: 'M1',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'M1'
+                                },
+                                width: 500,
+                                shapes: []
+                            }
+                        ]
+                    },
+                    {
+                        name: 'l',
+                        codepoints: [108],
+                        layers: [
+                            {
+                                id: 'M1',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'M1'
+                                },
+                                width: 300,
+                                shapes: []
+                            }
+                        ]
+                    },
+                    {
+                        name: 'p',
+                        codepoints: [112],
+                        layers: [
+                            {
+                                id: 'M1',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'M1'
+                                },
+                                width: 500,
+                                shapes: []
+                            }
+                        ]
+                    }
+                ]
+            });
+
+            const notdefDocId = engine.glyphDocumentIdForName('.notdef');
+            const lDocId = engine.glyphDocumentIdForName('l');
+            const pDocId = engine.glyphDocumentIdForName('p');
+            const notdefId = notdefDocId.replace(/^glyph:/, '');
+            const lId = lDocId.replace(/^glyph:/, '');
+            const pId = pDocId.replace(/^glyph:/, '');
+
+            engine.beginSparseWorkingSet([lId]);
+            const unloaded = engine.unloadCleanGlyphDocuments([lId]);
+
+            expect(unloaded).toContain(pId);
+            expect(unloaded).not.toContain(notdefId);
+            expect(engine.hasResidentGlyphDocument(notdefDocId)).toBe(true);
+            expect(engine.hasResidentGlyphDocument(lDocId)).toBe(true);
+            expect(engine.hasResidentGlyphDocument(pDocId)).toBe(false);
+        });
     });
 });

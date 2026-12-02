@@ -2825,12 +2825,13 @@ export class CloudPlugin extends FilesystemPlugin {
             idToName.set(entry.glyphId, entry.name);
             nameToId.set(entry.name, entry.glyphId);
         }
+        const isSparseSession = bridge.hasSparseWorkingSet?.() !== false;
         const previousWorkingIds = (
             bridge.listSparseWorkingGlyphIds?.() ?? []
         ).filter((glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId)));
         const plannedIds = new Set(catalogIds);
         const rememberWorkingIds = (workingIds: string[]): boolean => {
-            if (!isCurrent()) {
+            if (!isCurrent() || !isSparseSession) {
                 return false;
             }
             const previousList = bridge.listSparseWorkingGlyphIds?.() ?? [];
@@ -3081,6 +3082,7 @@ export class CloudPlugin extends FilesystemPlugin {
             });
             if (
                 isCurrent() &&
+                isSparseSession &&
                 typeof bridge.unloadCleanGlyphDocuments === 'function'
             ) {
                 // The plan decided only about the glyphs in the catalog it
@@ -3140,7 +3142,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 ]);
             }
             if (isCurrent()) {
-                this._sparsePreviewOnly = result.previewOnly === true;
+                this._sparsePreviewOnly =
+                    isSparseSession && result.previewOnly === true;
                 const liveIds = bridge.listLiveGlyphDocumentIds?.() ?? [];
                 window.windowSync?.broadcastSparseResidency?.({
                     sparse: bridge.hasSparseWorkingSet?.() === true,

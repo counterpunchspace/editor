@@ -6144,7 +6144,12 @@ export class PatchSyncEngine {
                 continue;
             }
             const name = this._glyphNameById.get(glyphId);
-            if (this._glyphHasRetainedLocalState(glyphId, name)) {
+            // `.notdef` has no Unicode codepoint so text-based hydration seeds
+            // omit it, yet every compiled font requires it for unmapped glyphs.
+            if (
+                name === '.notdef' ||
+                this._glyphHasRetainedLocalState(glyphId, name)
+            ) {
                 continue;
             }
             const documentId = glyphDocumentId(glyphId);
