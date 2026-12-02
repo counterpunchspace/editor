@@ -1213,6 +1213,7 @@ export async function prepareCompileFilters(
         drawing: DrawingJob['drawing'];
         inherited?: DrawingJob['inherited'];
     }> = [];
+    const serializedDrawingRecords = new Map<object, Record<string, unknown>>();
     if (needsDrawingData) {
         const depthByGlyph = new Map<string, number>();
         const seen = new Set<string>();
@@ -1227,10 +1228,12 @@ export async function prepareCompileFilters(
                 if (drawing.is_background) {
                     continue;
                 }
+                const record = drawingRecord(drawing);
+                serializedDrawingRecords.set(drawing, record);
                 jobs.push({
                     glyphName: glyph.name,
                     depth,
-                    drawing: drawingRecord(drawing),
+                    drawing: record,
                     inherited: wantsAnchors
                         ? drawing.computedAnchors?.() || {}
                         : undefined
@@ -1261,7 +1264,8 @@ export async function prepareCompileFilters(
             ...(boundsOnlyGlyph ? { boundsOnly: true } : {}),
             layers: (glyph.drawings || []).map((drawing) => {
                 const record = needsDrawingData
-                    ? drawingRecord(drawing)
+                    ? (serializedDrawingRecords.get(drawing) ??
+                      drawingRecord(drawing))
                     : anchorOnlyDrawingRecord(
                           drawing as {
                               id?: string;

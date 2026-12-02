@@ -246,10 +246,14 @@ export const cloudPluginCatchUpMethods = {
         this._seenGlyphRevisions = next;
         const subsetIds = this._editingSubsetGlyphIdsForCatchUp(bridge);
         const subsetIdSet = new Set(subsetIds);
-        const staleIds = this._staleGlyphIdsForCatchUp(bridge, tokens).filter(
-            (glyphId) =>
-                this._glyphIdEligibleForCatchUp(bridge, glyphId, subsetIdSet)
-        );
+        const staleIds =
+            cloudPluginCatchUpMethods._staleGlyphIdsForCatchUp.call(
+                this,
+                bridge,
+                tokens,
+                subsetIdSet,
+                next
+            );
         const missingCatalogIds =
             cloudPluginCatchUpMethods._missingCatalogGlyphIds.call(
                 this,
@@ -334,24 +338,65 @@ export const cloudPluginCatchUpMethods = {
     _staleGlyphIdsForCatchUp(
         this: CloudPluginCatchUpHost,
         bridge: PatchSyncEngine,
-        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
+        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>,
+        eligibleSubsetIds?: ReadonlySet<string>,
+        prefetchedTokenMap?: ReadonlyMap<string, string>
     ): string[] {
-        const tokens =
-            prefetchedTokens ?? bridge.listGlyphRevisionTokens?.() ?? [];
         if (typeof bridge.glyphHasCatchUpRevision !== 'function') {
             return [];
         }
-        return tokens
-            .filter(
-                (token): token is { glyphId: string; revision: string } =>
-                    !!token.glyphId &&
-                    !!token.revision &&
-                    !bridge.glyphHasCatchUpRevision(
-                        glyphDocumentId(token.glyphId),
-                        token.revision
-                    )
-            )
-            .map((token) => token.glyphId);
+        const tokens =
+            prefetchedTokens ?? bridge.listGlyphRevisionTokens?.() ?? [];
+        if (
+            eligibleSubsetIds &&
+            typeof bridge.listLiveGlyphDocumentIds === 'function'
+        ) {
+            const liveDocIds = bridge.listLiveGlyphDocumentIds();
+            if (liveDocIds.length + eligibleSubsetIds.size < tokens.length) {
+                const revisionByGlyphId =
+                    prefetchedTokenMap ??
+                    buildGlyphRevisionTokenMap(bridge, tokens);
+                const candidateIds = new Set<string>(eligibleSubsetIds);
+                for (const documentId of liveDocIds) {
+                    const glyphId = glyphIdFromDocumentId(documentId);
+                    if (glyphId) {
+                        candidateIds.add(glyphId);
+                    }
+                }
+                const stale: string[] = [];
+                for (const glyphId of candidateIds) {
+                    const revision = revisionByGlyphId.get(glyphId);
+                    if (
+                        revision &&
+                        !bridge.glyphHasCatchUpRevision(
+                            glyphDocumentId(glyphId),
+                            revision
+                        )
+                    ) {
+                        stale.push(glyphId);
+                    }
+                }
+                return stale;
+            }
+        }
+        const stale: string[] = [];
+        for (const token of tokens) {
+            if (!token.glyphId || !token.revision) {
+                continue;
+            }
+            const documentId = glyphDocumentId(token.glyphId);
+            if (
+                eligibleSubsetIds &&
+                !eligibleSubsetIds.has(token.glyphId) &&
+                bridge.hasResidentGlyphDocument?.(documentId) !== true
+            ) {
+                continue;
+            }
+            if (!bridge.glyphHasCatchUpRevision(documentId, token.revision)) {
+                stale.push(token.glyphId);
+            }
+        }
+        return stale;
     },
 
     /**
@@ -554,6 +599,18 @@ export const cloudPluginCatchUpMethods = {
                     this._activeAssetSizeBridge !== bridge ||
                     this._activeAssetId !== assetId
                 ) {
+                    const sameBridge = this._activeAssetSizeBridge === bridge;
+                    for (const target of targets) {
+                        bridge.noteGlyphCatchUpInFlight?.(
+                            target.documentId,
+                            false
+                        );
+                        if (sameBridge) {
+                            this._glyphCatchUpInFlight.delete(
+                                target.documentId
+                            );
+                        }
+                    }
                     return;
                 }
                 let settleTargets = targets;

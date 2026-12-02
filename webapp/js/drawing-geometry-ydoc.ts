@@ -838,32 +838,6 @@ export function getDrawingTopology(
     );
 }
 
-export function getShapeIdAt(
-    drawingMap: Y.Map<unknown>,
-    shapeIndex: number
-): string {
-    const shape = getDrawingTopology(drawingMap).shapes[shapeIndex];
-    if (!shape) {
-        throw new RangeError(`Shape index ${shapeIndex} is out of range.`);
-    }
-    return shape.id;
-}
-
-export function getNodeIdAt(
-    drawingMap: Y.Map<unknown>,
-    shapeIndex: number,
-    nodeIndex: number
-): string {
-    const shape = getDrawingTopology(drawingMap).shapes[shapeIndex];
-    const nodeId = shape?.k === PATH_KIND ? shape.n[nodeIndex] : undefined;
-    if (!nodeId) {
-        throw new RangeError(
-            `Node index ${nodeIndex} is out of range for shape ${shapeIndex}.`
-        );
-    }
-    return nodeId;
-}
-
 export function topologyEqualsForNodes(
     previousNodes: unknown[],
     nextNodes: unknown[]

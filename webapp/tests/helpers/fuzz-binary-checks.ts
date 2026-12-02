@@ -858,8 +858,10 @@ export async function collectBinaryFacts(
                             width?: unknown;
                         };
                     }>;
+                    const currentTileLocationKey =
+                        JSON.stringify(currentTileLocation);
                     const currentSameLocation =
-                        JSON.stringify(currentTileLocation) ===
+                        currentTileLocationKey ===
                         JSON.stringify(fixedLocation);
                     const currentTileByName = new Map(
                         currentTilesList.map((entry) => [
@@ -938,12 +940,15 @@ export async function collectBinaryFacts(
                     }
                     return {
                         sameLocation: currentSameLocation,
+                        tileLocationKey: currentTileLocationKey,
+                        atTileBinaryDigests,
                         atTileRawOrNull,
                         atFixedRawOrNull,
                         staleNames: stale
                     };
                 };
                 let tileSnap = await readTileSnapshot(true);
+                const initialTileSnap = tileSnap;
                 if (
                     mode === 'digest' &&
                     awaitCleanMs > 0 &&
@@ -1002,11 +1007,26 @@ export async function collectBinaryFacts(
                 if (staleNames.length > 0 || skipFixedOutlines) {
                     return { staleNames, outlinesHash: null };
                 }
+                const canReuseInitialFixed =
+                    atFixedRawOrNull === null &&
+                    initialTileSnap.atFixedRawOrNull !== null &&
+                    tileSnap.tileLocationKey ===
+                        initialTileSnap.tileLocationKey &&
+                    initialTileSnap.atTileBinaryDigests.size > 0 &&
+                    tileSnap.atTileBinaryDigests.size ===
+                        initialTileSnap.atTileBinaryDigests.size &&
+                    [...tileSnap.atTileBinaryDigests.entries()].every(
+                        ([name, digest]) =>
+                            initialTileSnap.atTileBinaryDigests.get(name) ===
+                            digest
+                    );
                 const rawFixed =
                     atFixedRawOrNull ??
-                    (sameLocation && atTileRawOrNull !== null
-                        ? atTileRawOrNull
-                        : await outlinesRawAt(fixedLocation));
+                    (canReuseInitialFixed
+                        ? initialTileSnap.atFixedRawOrNull!
+                        : sameLocation && atTileRawOrNull !== null
+                          ? atTileRawOrNull
+                          : await outlinesRawAt(fixedLocation));
                 const atFixed = JSON.parse(rawFixed) as Array<{
                     name: string;
                     shapes: unknown;
@@ -1869,10 +1889,12 @@ export async function collectBinaryFacts(
                 if (!sfntTableSlices) {
                     return null;
                 }
+                const digests = await Promise.all(
+                    tags.map((tag) => getTableSliceHash(tag))
+                );
                 const parts: string[] = [metaJson];
-                for (const tag of tags) {
-                    const digest = (await getTableSliceHash(tag)) ?? '';
-                    parts.push(`${tag}:${digest}`);
+                for (let i = 0; i < tags.length; i += 1) {
+                    parts.push(`${tags[i]}:${digests[i] ?? ''}`);
                 }
                 return hashBytes(sfntHashEncoder.encode(parts.join('\u0000')));
             };

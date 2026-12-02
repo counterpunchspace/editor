@@ -148,11 +148,27 @@ fn path_to_bez(path: &InPath) -> Result<BezPath, String> {
         }
     }
 
-    let rotate = path
-        .nodes
-        .iter()
-        .rposition(|node| !is_offcurve(node))
-        .unwrap_or(0);
+    let Some(rotate) = path.nodes.iter().rposition(|node| !is_offcurve(node)) else {
+        // Valid TrueType quadratic contour with only off-curve points: every
+        // on-curve point is implied at the midpoint between adjacent off-curves.
+        let offs: Vec<Point> = path.nodes.iter().map(point_of).collect();
+        if offs.len() < 2 {
+            return Err("All-offcurve closed path needs at least two off-curve nodes".to_string());
+        }
+        let first = offs[0];
+        let last = offs[offs.len() - 1];
+        let start = Point::new((last.x + first.x) / 2.0, (last.y + first.y) / 2.0);
+        let mut bez = BezPath::new();
+        bez.move_to(start);
+        emit_qcurve_from_offs(
+            &mut bez,
+            &offs,
+            start,
+            "All-offcurve closed path needs off-curve nodes",
+        )?;
+        bez.close_path();
+        return Ok(bez);
+    };
     let nodes: Vec<&InNode> = path
         .nodes
         .iter()
@@ -288,16 +304,12 @@ fn bez_to_path(path: BezPath) -> OutPath {
     if closed {
         if nodes.len() > 1 {
             if let Some(last) = nodes.last().cloned() {
-                let first = &mut nodes[0];
+                let first = &nodes[0];
                 if (first.x - last.x).abs() < 1e-6 && (first.y - last.y).abs() < 1e-6 {
                     nodes.remove(0);
-                } else if first.nodetype == "Move" {
-                    first.nodetype = "Line".to_string();
                 }
             }
         }
-    }
-    if closed {
         for node in &mut nodes {
             if node.nodetype == "Move" {
                 node.nodetype = "Line".to_string();
@@ -477,5 +489,26 @@ mod tests {
         assert_eq!(out.nodes[0].x, 10.0);
         assert_eq!(out.nodes[0].y, 20.0);
         assert_eq!(out.nodes[0].nodetype, "Line");
+    }
+
+    #[test]
+    fn m36_all_offcurve_quadratic_closed_contour_succeeds_in_boolean_ops() {
+        // Four off-curve nodes forming a rounded diamond/circle with implied midpoints
+        // at (50,0), (100,50), (50,100), (0,50).
+        let quad_circle = r#"[{"closed":true,"nodes":[{"x":0,"y":0,"nodetype":"OffCurve"},{"x":100,"y":0,"nodetype":"OffCurve"},{"x":100,"y":100,"nodetype":"OffCurve"},{"x":0,"y":100,"nodetype":"OffCurve"}]}]"#;
+        let json = two_rects(quad_circle, &rect(50.0, 0.0, 150.0, 100.0));
+        let result = apply_path_boolean("union", &json).unwrap();
+        assert_eq!(contour_count(&result), 1);
+        let area = total_area(&result);
+        // Right half of the quadratic contour overlaps the 100x100 rect, so union area > 10000.
+        assert!(area > 12000.0 && area < 15000.0, "area {area}");
+    }
+
+    #[test]
+    fn m36_single_offcurve_closed_contour_is_rejected() {
+        let single_off = r#"[{"closed":true,"nodes":[{"x":10,"y":20,"nodetype":"OffCurve"}]}]"#;
+        let json = two_rects(single_off, &rect(0.0, 0.0, 100.0, 100.0));
+        let err = apply_path_boolean("union", &json).unwrap_err();
+        assert!(err.contains("at least two"), "{err}");
     }
 }

@@ -1675,6 +1675,17 @@ export function recomposeCollaboratorCascade(
         ...(fontModel.collectMetricsKeyDependentGlyphs?.(sourceGlyphNames) ??
             [])
     ]);
+    const readDrawingStationId = (
+        drawing: { station?: string | { master?: string } } | null | undefined
+    ): string | null => {
+        const stationRef = drawing?.station;
+        if (typeof stationRef === 'string') {
+            return stationRef;
+        }
+        return typeof stationRef?.master === 'string'
+            ? stationRef.master
+            : null;
+    };
     const sourceLayerIds = new Set(sources.map((s) => s.layerId));
     const sourceStationIds = new Set<string>();
     let hasUnscopedSource = false;
@@ -1682,13 +1693,7 @@ export function recomposeCollaboratorCascade(
         const sourceDrawing = fontModel
             .findGlyph?.(source.glyphName)
             ?.findDrawingById?.(source.layerId);
-        const masterObj = sourceDrawing?.master ?? sourceDrawing?.station;
-        const stationId =
-            typeof masterObj === 'string'
-                ? masterObj
-                : typeof masterObj?.master === 'string'
-                  ? masterObj.master
-                  : null;
+        const stationId = readDrawingStationId(sourceDrawing);
         if (stationId) {
             sourceStationIds.add(stationId);
         } else {
@@ -1707,14 +1712,9 @@ export function recomposeCollaboratorCascade(
                 continue;
             }
             if (!hasUnscopedSource && !sourceLayerIds.has(drawingId)) {
-                const masterObj =
-                    (drawing as any).master ?? (drawing as any).station;
-                const stationId =
-                    typeof masterObj === 'string'
-                        ? masterObj
-                        : typeof masterObj?.master === 'string'
-                          ? masterObj.master
-                          : null;
+                const stationId = readDrawingStationId(
+                    drawing as { station?: string | { master?: string } }
+                );
                 if (stationId && !sourceStationIds.has(stationId)) {
                     continue;
                 }

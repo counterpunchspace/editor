@@ -13799,22 +13799,25 @@ export class Station extends ArrayElementBase {
                 | null
                 | undefined;
             if (host?.rebuildAutomaticCompositesForKerningPair) {
-                const pairKeys = new Set([
-                    ...Object.keys(oldFlat),
-                    ...Object.keys(nextFlat)
-                ]);
-                for (const key of pairKeys) {
-                    if (oldFlat[key] === nextFlat[key]) {
-                        continue;
-                    }
+                const notifyChangedPair = (key: string): void => {
                     const sep = key.indexOf(':');
                     if (sep <= 0 || sep >= key.length - 1) {
-                        continue;
+                        return;
                     }
-                    host.rebuildAutomaticCompositesForKerningPair(
+                    host.rebuildAutomaticCompositesForKerningPair?.(
                         key.slice(0, sep),
                         key.slice(sep + 1)
                     );
+                };
+                for (const key of Object.keys(nextFlat)) {
+                    if (oldFlat[key] !== nextFlat[key]) {
+                        notifyChangedPair(key);
+                    }
+                }
+                for (const key of Object.keys(oldFlat)) {
+                    if (!(key in nextFlat)) {
+                        notifyChangedPair(key);
+                    }
                 }
             }
         }
@@ -15912,85 +15915,14 @@ export class Font extends ModelBase {
                 this.second_kern_groups = nextSecondGroups;
             }
 
-            if (this._data.features) {
-                const rawFeatures = this._data.features;
-                let featuresChanged = false;
-                for (const classData of Object.values(
-                    rawFeatures.classes || {}
-                )) {
-                    const codeData = classData as { code?: string };
-                    if (
-                        codeData.code &&
-                        replaceFeatureCode(codeData.code) !== codeData.code
-                    ) {
-                        featuresChanged = true;
-                        break;
-                    }
-                }
-                if (!featuresChanged) {
-                    for (const [, featureData] of rawFeatures.features || []) {
-                        if (
-                            featureData?.code &&
-                            replaceFeatureCode(featureData.code) !==
-                                featureData.code
-                        ) {
-                            featuresChanged = true;
-                            break;
-                        }
-                    }
-                }
-                if (!featuresChanged) {
-                    for (const prefixData of Object.values(
-                        rawFeatures.prefixes || {}
-                    )) {
-                        const codeData = prefixData as { code?: string };
-                        if (
-                            codeData.code &&
-                            replaceFeatureCode(codeData.code) !== codeData.code
-                        ) {
-                            featuresChanged = true;
-                            break;
-                        }
-                    }
-                }
-                if (featuresChanged) {
-                    const oldFeatures = cloneForHistory(rawFeatures);
-                    const features = cloneForHistory(rawFeatures);
-                    for (const classData of Object.values(
-                        features.classes || {}
-                    )) {
-                        const codeData = classData as { code?: string };
-                        if (codeData.code) {
-                            codeData.code = replaceFeatureCode(codeData.code);
-                        }
-                    }
-                    for (const [, featureData] of features.features || []) {
-                        if (featureData?.code)
-                            featureData.code = replaceFeatureCode(
-                                featureData.code
-                            );
-                    }
-                    for (const prefixData of Object.values(
-                        features.prefixes || {}
-                    )) {
-                        const codeData = prefixData as { code?: string };
-                        if (codeData.code) {
-                            codeData.code = replaceFeatureCode(codeData.code);
-                        }
-                    }
-                    this._data.features = features;
-                    recordAndMarkDirty(this, 'features', oldFeatures, features);
-                }
-            }
+            this._rewriteFeaturesCode(replaceFeatureCode, replaceFeatureCode);
 
             const glyphRenames = this._data.glyphs.flatMap(
                 (glyphData: Unsafe) => {
                     const oldName = glyphData.name;
                     const newName = renames.get(oldName);
                     if (!newName) return [];
-                    const glyph = cloneForHistory(glyphData);
-                    glyph.name = newName;
-                    return [{ oldName, newName, glyph }];
+                    return [{ oldName, newName }];
                 }
             );
             if (bridge && typeof bridge.renameGlyphs === 'function') {
@@ -16016,6 +15948,76 @@ export class Font extends ModelBase {
         } else {
             applyUiContext();
         }
+    }
+
+    private _rewriteFeaturesCode(
+        rewriteClassCode: (code: string) => string,
+        rewriteFeatureCode: (code: string) => string
+    ): void {
+        const rawFeatures = this._data.features;
+        if (!rawFeatures) {
+            return;
+        }
+        let featuresChanged = false;
+        for (const classData of Object.values(rawFeatures.classes || {})) {
+            const codeData = classData as { code?: string };
+            if (
+                codeData.code &&
+                rewriteClassCode(codeData.code) !== codeData.code
+            ) {
+                featuresChanged = true;
+                break;
+            }
+        }
+        if (!featuresChanged) {
+            for (const [, featureData] of rawFeatures.features || []) {
+                if (
+                    featureData?.code &&
+                    rewriteFeatureCode(featureData.code) !== featureData.code
+                ) {
+                    featuresChanged = true;
+                    break;
+                }
+            }
+        }
+        if (!featuresChanged) {
+            for (const prefixData of Object.values(
+                rawFeatures.prefixes || {}
+            )) {
+                const codeData = prefixData as { code?: string };
+                if (
+                    codeData.code &&
+                    rewriteFeatureCode(codeData.code) !== codeData.code
+                ) {
+                    featuresChanged = true;
+                    break;
+                }
+            }
+        }
+        if (!featuresChanged) {
+            return;
+        }
+        const oldFeatures = cloneForHistory(rawFeatures);
+        const features = cloneForHistory(rawFeatures);
+        for (const classData of Object.values(features.classes || {})) {
+            const codeData = classData as { code?: string };
+            if (codeData.code) {
+                codeData.code = rewriteClassCode(codeData.code);
+            }
+        }
+        for (const [, featureData] of features.features || []) {
+            if (featureData?.code) {
+                featureData.code = rewriteFeatureCode(featureData.code);
+            }
+        }
+        for (const prefixData of Object.values(features.prefixes || {})) {
+            const codeData = prefixData as { code?: string };
+            if (codeData.code) {
+                codeData.code = rewriteFeatureCode(codeData.code);
+            }
+        }
+        this._data.features = features;
+        recordAndMarkDirty(this, 'features', oldFeatures, features);
     }
 
     /**
@@ -17941,103 +17943,19 @@ export class Font extends ModelBase {
                     this.second_kern_groups = nextSecondGroups;
                 }
 
-                if (this._data.features) {
-                    const rawFeatures = this._data.features;
-                    let featuresChanged = false;
-                    for (const classData of Object.values(
-                        rawFeatures.classes || {}
-                    )) {
-                        const codeData = classData as { code?: string };
-                        if (
-                            codeData.code &&
-                            stripDeletedGlyphTokensFromClassCode(
-                                codeData.code,
-                                deletedNames
-                            ) !== codeData.code
-                        ) {
-                            featuresChanged = true;
-                            break;
-                        }
-                    }
-                    if (!featuresChanged) {
-                        for (const [, featureData] of rawFeatures.features ||
-                            []) {
-                            if (
-                                featureData?.code &&
-                                commentOutFeatureLinesReferencingDeletedGlyphs(
-                                    featureData.code,
-                                    deletedNames
-                                ) !== featureData.code
-                            ) {
-                                featuresChanged = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!featuresChanged) {
-                        for (const prefixData of Object.values(
-                            rawFeatures.prefixes || {}
-                        )) {
-                            const codeData = prefixData as { code?: string };
-                            if (
-                                codeData.code &&
-                                commentOutFeatureLinesReferencingDeletedGlyphs(
-                                    codeData.code,
-                                    deletedNames
-                                ) !== codeData.code
-                            ) {
-                                featuresChanged = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (featuresChanged) {
-                        const oldFeatures = cloneForHistory(rawFeatures);
-                        const features = cloneForHistory(rawFeatures);
-                        for (const classData of Object.values(
-                            features.classes || {}
-                        )) {
-                            const codeData = classData as { code?: string };
-                            if (codeData.code) {
-                                codeData.code =
-                                    stripDeletedGlyphTokensFromClassCode(
-                                        codeData.code,
-                                        deletedNames
-                                    );
-                            }
-                        }
-                        for (const [, featureData] of features.features || []) {
-                            if (featureData?.code) {
-                                featureData.code =
-                                    commentOutFeatureLinesReferencingDeletedGlyphs(
-                                        featureData.code,
-                                        deletedNames
-                                    );
-                            }
-                        }
-                        for (const prefixData of Object.values(
-                            features.prefixes || {}
-                        )) {
-                            const codeData = prefixData as { code?: string };
-                            if (codeData.code) {
-                                codeData.code =
-                                    commentOutFeatureLinesReferencingDeletedGlyphs(
-                                        codeData.code,
-                                        deletedNames
-                                    );
-                            }
-                        }
-                        this._data.features = features;
-                        recordAndMarkDirty(
-                            this,
-                            'features',
-                            oldFeatures,
-                            features
-                        );
-                    }
-                }
+                this._rewriteFeaturesCode(
+                    (code) =>
+                        stripDeletedGlyphTokensFromClassCode(
+                            code,
+                            deletedNames
+                        ),
+                    (code) =>
+                        commentOutFeatureLinesReferencingDeletedGlyphs(
+                            code,
+                            deletedNames
+                        )
+                );
 
-                const deletedNameSet = new Set(deletedNames);
                 const removedByName = new Map<string, Unsafe>();
                 const survivingGlyphs: Unsafe[] = [];
                 for (let i = 0; i < this._data.glyphs.length; i += 1) {
@@ -18045,7 +17963,7 @@ export class Font extends ModelBase {
                     const name = glyph?.name;
                     if (
                         typeof name === 'string' &&
-                        deletedNameSet.has(name) &&
+                        deletedNames.has(name) &&
                         !removedByName.has(name)
                     ) {
                         removedByName.set(name, glyph);

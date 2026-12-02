@@ -559,4 +559,57 @@ describe('binary font export', () => {
 
         expect(showSaveFilePickerMock).toHaveBeenCalledTimes(2);
     });
+
+    test('stamps post-picker changeVersion and observes live currentFont in getFontRevisionKey', async () => {
+        const { exportBinaryFont } = require('../js/binary-font-export');
+        let observedBeforeSwitch = null;
+        let observedAfterSwitch = null;
+        awaitStableWorkerStateMock.mockImplementationOnce(async (deps) => {
+            observedBeforeSwitch = deps.getFontRevisionKey();
+            window.fontManager.currentFont = {
+                ...window.fontManager.currentFont,
+                changeVersion: 42
+            };
+            observedAfterSwitch = deps.getFontRevisionKey();
+        });
+
+        const exportPromise = exportBinaryFont();
+        await flushAsyncWork();
+        // Edit happens while the OS Save picker is open.
+        window.fontManager.currentFont.changeVersion = 19;
+        finishPicker();
+        await exportPromise;
+
+        expect(observedBeforeSwitch).toBe('/fonts/Example.babelfont\u000019');
+        expect(observedAfterSwitch).toBe('/fonts/Example.babelfont\u000042');
+        expect(deliverExportedFontMock).toHaveBeenCalledWith(
+            expect.any(Uint8Array),
+            expect.objectContaining({ changeVersion: 42 })
+        );
+    });
+
+    test('aborts export without writing if active font switches while Save picker is open', async () => {
+        const { exportBinaryFont } = require('../js/binary-font-export');
+
+        const exportPromise = exportBinaryFont();
+        await flushAsyncWork();
+        // Switch to a different font while the Save picker is open.
+        window.fontManager.currentFont = {
+            path: '/fonts/OtherFont.glyphs',
+            changeVersion: 1,
+            sourcePlugin: undefined
+        };
+        finishPicker();
+        await exportPromise;
+
+        expect(compileCachedMock).not.toHaveBeenCalled();
+        expect(createWritableMock).not.toHaveBeenCalled();
+        expect(setPersistedDestinationMock).not.toHaveBeenCalled();
+        expect(deliverExportedFontMock).not.toHaveBeenCalled();
+        expect(alertSpy).toHaveBeenCalledWith(
+            expect.stringContaining(
+                'The active font changed while choosing an export destination.'
+            )
+        );
+    });
 });

@@ -222,11 +222,12 @@ async function chooseDestination(
 
 async function compileFullFont(): Promise<{
     bytes: Uint8Array;
+    changeVersion: number;
     filename: string;
     timeTakenMs: number;
 }> {
     const fontManager = window.fontManager;
-    const currentFont = getCurrentFont();
+    getCurrentFont();
 
     await awaitStableWorkerState(
         {
@@ -239,8 +240,10 @@ async function compileFullFont(): Promise<{
                 fontCompilation.hasWorkerCacheDocument(),
             getWorkerCacheUpdatePromise: () =>
                 fontManager.workerCacheUpdatePromise,
-            getFontRevisionKey: () =>
-                `${currentFont.path ?? ''}\u0000${currentFont.changeVersion}`
+            getFontRevisionKey: () => {
+                const activeFont = fontManager.currentFont;
+                return `${activeFont?.path ?? ''}\u0000${activeFont?.changeVersion ?? ''}`;
+            }
         },
         {
             unavailable:
@@ -251,6 +254,9 @@ async function compileFullFont(): Promise<{
                 'Binary font export could not stabilize the current font revision. Retry after editing settles.'
         }
     );
+
+    const currentFont = getCurrentFont();
+    const changeVersion = currentFont.changeVersion;
 
     await seedCompilerFromCommittedFont(fontManager, fullFontCompilation, {
         unavailable:
@@ -286,6 +292,7 @@ async function compileFullFont(): Promise<{
             : await fullFontCompilation.compileCached('user', filename);
         return {
             bytes: compiled.result,
+            changeVersion,
             filename: compiled.filename || filename,
             timeTakenMs: compiled.time_taken
         };
@@ -367,6 +374,15 @@ async function runBinaryFontExport(
         if (!handle) {
             return;
         }
+        const activeFontAfterPicker = window.fontManager?.currentFont;
+        if (
+            !activeFontAfterPicker ||
+            getExportDestinationStorageKey(activeFontAfterPicker) !== storageKey
+        ) {
+            throw new Error(
+                'The active font changed while choosing an export destination.'
+            );
+        }
 
         const compiled = await compileFullFont();
         try {
@@ -390,7 +406,7 @@ async function runBinaryFontExport(
 
         const metadata: ExportedBinaryFontMetadata = {
             byteLength: compiled.bytes.byteLength,
-            changeVersion: currentFont.changeVersion,
+            changeVersion: compiled.changeVersion,
             filename: handle.name || compiled.filename,
             format: 'ttf',
             mimeType: 'font/ttf',

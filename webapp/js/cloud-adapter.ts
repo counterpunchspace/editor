@@ -129,6 +129,7 @@ import {
 } from './cloud-adapter-liveness';
 import {
     cloudAdapterTimeoutMethods,
+    reconnectAfterTimeout,
     teardownSocketForReconnect
 } from './cloud-adapter-timeouts';
 export type {
@@ -2415,6 +2416,11 @@ export class CloudAdapter implements FileSystemAdapter {
                         'auth'
                     )
                 ) {
+                    reconnectAfterTimeout(this._asLivenessHost(), {
+                        reason: 'auth-send-failed',
+                        detail: 'Cloud room authentication send failed',
+                        ws
+                    });
                     return;
                 }
                 this._armAuthenticationTimeout(ws);
@@ -4097,6 +4103,12 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._outboundBroadcastEntryCounts.delete(seq);
                 this._outboundAckSentAtBySeq.delete(seq);
                 restoreUnsent(packetIndex);
+                if (typeof this._ws?.close === 'function') {
+                    reconnectAfterTimeout(this._asLivenessHost(), {
+                        reason: 'send-failed',
+                        detail: 'Cloud update send failed'
+                    });
+                }
                 return;
             }
         }
@@ -4274,6 +4286,13 @@ export class CloudAdapter implements FileSystemAdapter {
                 (packet) => packet !== state.packet
             );
             this._pendingOutboundPackets.unshift(state.packet);
+            if (typeof state.ws?.close === 'function') {
+                reconnectAfterTimeout(this._asLivenessHost(), {
+                    reason: 'send-failed',
+                    detail: 'Cloud update send failed',
+                    ws: state.ws
+                });
+            }
             return;
         }
         this._armOutboundAckTimeout();

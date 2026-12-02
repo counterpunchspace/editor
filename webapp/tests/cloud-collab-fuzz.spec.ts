@@ -1359,13 +1359,21 @@ test.describe('cloud collaboration fuzz', () => {
                                     const refreshed = await withinTime(
                                         readCompiledOutlines(window.page, {
                                             skipFreshCompile: true,
-                                            checkComposites: true
+                                            checkComposites: true,
+                                            readTiles: {
+                                                glyphNames: FUZZ_GLYPHS,
+                                                fixedLocation:
+                                                    FUZZ_COMPARE_LOCATION,
+                                                deferFixedOutlinesUntilClean: false,
+                                                awaitCleanMs: 1200
+                                            }
                                         }),
                                         180000,
                                         `${window.name}: re-reading composites & editing font after compile`
                                     );
                                     compositeMismatches =
                                         refreshed.composites?.mismatches ?? [];
+                                    tileDigest = refreshed.tiles;
                                     if (
                                         !compiled.error &&
                                         compiled.fresh &&
@@ -1380,22 +1388,39 @@ test.describe('cloud collaboration fuzz', () => {
                                     } else {
                                         recompiledDuringPoll = true;
                                         compiled = await withinTime(
-                                            readCompiledOutlines(window.page),
+                                            readCompiledOutlines(window.page, {
+                                                readTiles: {
+                                                    glyphNames: FUZZ_GLYPHS,
+                                                    fixedLocation:
+                                                        FUZZ_COMPARE_LOCATION,
+                                                    deferFixedOutlinesUntilClean: false,
+                                                    awaitCleanMs: 1200
+                                                }
+                                            }),
                                             180000,
                                             `${window.name}: compiling its font fresh`
                                         );
+                                        tileDigest = compiled.tiles;
                                     }
                                 } else {
                                     compiled = await withinTime(
                                         readCompiledOutlines(window.page, {
                                             skipFreshCompile: true,
-                                            checkComposites: true
+                                            checkComposites: true,
+                                            readTiles: {
+                                                glyphNames: FUZZ_GLYPHS,
+                                                fixedLocation:
+                                                    FUZZ_COMPARE_LOCATION,
+                                                deferFixedOutlinesUntilClean: false,
+                                                awaitCleanMs: 1200
+                                            }
                                         }),
                                         180000,
                                         `${window.name}: re-reading composites & editing font after compile`
                                     );
                                     compositeMismatches =
                                         compiled.composites?.mismatches ?? [];
+                                    tileDigest = compiled.tiles;
                                 }
                             }
                             if (compositeMismatches.length) {
@@ -3467,18 +3492,34 @@ test.describe('cloud collaboration fuzz', () => {
                         measured.names.set(id, name);
                     }
                 }
+                // Wait for the sender's main window to finish draining any
+                // asynchronous follow-up WAL writes (such as font-deps patched
+                // by a CommittedChangeListener) before checking room counters.
+                const uploader = mainOf(sender);
+                const uploaderWindow = windows.find(
+                    (candidate) => candidate.name === uploader
+                );
+                if (uploaderWindow) {
+                    const senderPending = await uploaderWindow.page.evaluate(
+                        () => {
+                            const plugin = (window as any).cloudPlugin;
+                            const assetId = plugin?.activeAssetId;
+                            return assetId
+                                ? (plugin.getAssetPendingSyncCount?.(assetId) ??
+                                      0)
+                                : 0;
+                        }
+                    );
+                    if (senderPending > 0) {
+                        await waitForCloudLiveIdle(uploaderWindow.page);
+                    }
+                }
                 const roomDocsAfter = [
                     'font-core',
                     'font-deps',
                     ...layoutIdsAfter,
                     ...[...measured.names.keys()].map((id) => `glyph:${id}`)
                 ];
-                const traffic = summarizeRoomTraffic(
-                    roomTraffic,
-                    measured.mark,
-                    trafficLabels(),
-                    measured.names
-                );
                 const named = (id: string) =>
                     id.startsWith('glyph:')
                         ? `glyph/${measured.names.get(id.slice(6)) ?? id}`
@@ -3495,8 +3536,6 @@ test.describe('cloud collaboration fuzz', () => {
                         performance.now() - tFetch
                     );
                 }
-                const afterMark = markCloudRoomTraffic(...roomTraffic);
-                const afterReadSig = roomTrafficQuietSignature(roomTraffic);
                 const roomDelta = diffRoomCounters(measured.rooms, afterRooms);
                 const rooms = Object.fromEntries(
                     Object.entries(roomDelta).map(([id, delta]) => [
@@ -3504,7 +3543,60 @@ test.describe('cloud collaboration fuzz', () => {
                         delta
                     ])
                 );
-                const uploader = mainOf(sender);
+                const downloaders = ['M', 'O2', 'I']
+                    .filter((name) => name !== uploader)
+                    .map((name) => ({
+                        name,
+                        live: measured.live[name]
+                    }));
+                // Snapshot traffic AFTER readRoomCounters (avoiding inverted-
+                // order TOCTOU), and allow a brief bounded wait for in-flight
+                // socket fan-out frames (e.g. font-deps) that landed on the
+                // server just before readRoomCounters returned.
+                let traffic = summarizeRoomTraffic(
+                    roomTraffic,
+                    measured.mark,
+                    trafficLabels(),
+                    measured.names
+                );
+                const changedRoomNames = Object.entries(rooms)
+                    .filter(([, delta]) => delta > 0)
+                    .map(([room]) => room);
+                if (changedRoomNames.length) {
+                    const fanoutDeadline = Date.now() + 2000;
+                    while (Date.now() < fanoutDeadline) {
+                        const missingSocketFrame = downloaders.some(
+                            (downloader) =>
+                                changedRoomNames.some((room) => {
+                                    const isSocketRoom =
+                                        !room.startsWith('glyph/') ||
+                                        downloader.live.has(room);
+                                    if (!isSocketRoom) {
+                                        return false;
+                                    }
+                                    const got =
+                                        traffic.frames[downloader.name]?.[
+                                            `${room} received`
+                                        ] ?? 0;
+                                    return got < 1;
+                                })
+                        );
+                        if (!missingSocketFrame) {
+                            break;
+                        }
+                        await new Promise<void>((resolve) =>
+                            setTimeout(resolve, 50)
+                        );
+                        traffic = summarizeRoomTraffic(
+                            roomTraffic,
+                            measured.mark,
+                            trafficLabels(),
+                            measured.names
+                        );
+                    }
+                }
+                const afterMark = markCloudRoomTraffic(...roomTraffic);
+                const afterReadSig = roomTrafficQuietSignature(roomTraffic);
                 try {
                     expectMinimalRoomTraffic({
                         label,
@@ -3514,12 +3606,7 @@ test.describe('cloud collaboration fuzz', () => {
                             name: uploader,
                             live: measured.live[uploader]
                         },
-                        downloaders: ['M', 'O2', 'I']
-                            .filter((name) => name !== uploader)
-                            .map((name) => ({
-                                name,
-                                live: measured.live[name]
-                            })),
+                        downloaders,
                         quiet: ['L1', 'L2']
                     });
                 } catch (error) {
@@ -4833,35 +4920,239 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
+            // ── Phase 2e-undo: concurrent author-only undo vs remote edit ─
+            // M makes a vertical node move on p/M1 node 0, then undoes it
+            // concurrently with I moving p/M1 node 2 vertically. Author-only
+            // undo must revert M's node 0 while preserving I's node 2.
+            {
+                const pContour = contoursOf(P)[0];
+                const pNodesBefore =
+                    pContour !== undefined
+                        ? ((snapshot.glyphs[P] as any)?.M1?.shapes?.[pContour]
+                              ?.nodes ?? [])
+                        : [];
+                if (pContour !== undefined && pNodesBefore.length >= 3) {
+                    const n0YBefore = pNodesBefore[0][1];
+                    const n2YBefore = pNodesBefore[2][1];
+                    record(
+                        `concurrent undo setup: M moves ${P}/M1 node 0 by (0, 11)`
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'outline',
+                        glyph: P,
+                        master: 'M1',
+                        shape: pContour,
+                        node: 0,
+                        dx: 0,
+                        dy: 11
+                    });
+                    await converge('before concurrent undo', 90000);
+                    record(
+                        `concurrent undo: M undo ${P}/M1 while I moves ${P}/M1 node 2 by (0, -9)`
+                    );
+                    await paintTiles();
+                    await Promise.all([
+                        applyFuzzEdit(mainPage, {
+                            kind: 'undo',
+                            glyph: P,
+                            master: 'M1'
+                        }),
+                        applyFuzzEdit(inviteePage, {
+                            kind: 'outline',
+                            glyph: P,
+                            master: 'M1',
+                            shape: pContour,
+                            node: 2,
+                            dx: 0,
+                            dy: -9
+                        })
+                    ]);
+                    snapshot = await checkAll('concurrent author-only undo');
+                    const pNodesAfter = (snapshot.glyphs[P] as any).M1.shapes[
+                        pContour
+                    ].nodes;
+                    expect(
+                        pNodesAfter[0][1],
+                        'concurrent undo: M node 0 Y reverted'
+                    ).toBe(n0YBefore);
+                    expect(
+                        pNodesAfter[2][1],
+                        'concurrent undo: I node 2 Y preserved'
+                    ).toBe(n2YBefore - 9);
+                    step++;
+                }
+            }
+
+            // ── Phase 2f: asymmetric travel delays & jitter concurrent burst ─
+            // O2 runs behind 250 ms CDP RTT and I has 120–380 ms seeded HTTP
+            // jitter on /live and /shards/ while M and L1 stay at local RTT.
+            {
+                const o2Cdp =
+                    await ownerSecondContext.newCDPSession(ownerSecondPage);
+                const jitterHandler = async (route: any) => {
+                    const url = route.request().url();
+                    if (
+                        url.includes('/room/') &&
+                        (url.includes('/live') || url.includes('/shards/'))
+                    ) {
+                        const jitterMs = 120 + Math.floor(random() * 260);
+                        await new Promise<void>((resolve) =>
+                            setTimeout(resolve, jitterMs)
+                        );
+                    }
+                    await route.continue();
+                };
+                try {
+                    await o2Cdp.send('Network.enable');
+                    await o2Cdp.send('Network.emulateNetworkConditions', {
+                        offline: false,
+                        latency: 250,
+                        downloadThroughput: -1,
+                        uploadThroughput: -1
+                    });
+                    await inviteePage.route('**/room/**', jitterHandler);
+                    for (let round = 0; round < 2; round++) {
+                        const delayedPlan: Array<[FuzzWindow, FuzzEdit]> = [
+                            [windows[0], outlineEdit('a')],
+                            [windows[1], widthEdit('l')],
+                            [windows[2], outlineEdit(P)],
+                            [windows[3], anchorEdit('a')],
+                            [windows[4], kernEdit()]
+                        ];
+                        for (const [win, edit] of delayedPlan) {
+                            record(
+                                `asymmetric RTT round ${round}: ${win.name} ${describeFuzzEdit(edit)}`
+                            );
+                        }
+                        await Promise.all(
+                            delayedPlan.map(([win, edit]) =>
+                                applyFuzzEdit(win.page, edit, {
+                                    awaitCloud: false
+                                })
+                            )
+                        );
+                    }
+                } finally {
+                    await o2Cdp
+                        .send('Network.emulateNetworkConditions', {
+                            offline: false,
+                            latency: 0,
+                            downloadThroughput: -1,
+                            uploadThroughput: -1
+                        })
+                        .catch(() => {});
+                    await o2Cdp.detach().catch(() => {});
+                    await inviteePage
+                        .unroute('**/room/**', jitterHandler)
+                        .catch(() => {});
+                }
+                await converge('after asymmetric RTT burst', 180000);
+                snapshot = await checkAll('after asymmetric RTT burst');
+                step++;
+            }
+
             // ── Phase 3: the second browser goes offline and catches up ──
-            record('O2 offline');
-            await ownerSecondContext.setOffline(true);
-            const offlineEdits = [
-                pick([outlineEdit, widthEdit])('o'),
-                anchorEdit('o'),
-                featureEdit()
-            ];
-            for (const edit of offlineEdits) {
-                record(`offline: O2 ${describeFuzzEdit(edit)}`);
-                await applyFuzzEdit(ownerSecondPage, edit, {
-                    awaitCloud: false
-                });
-            }
-            const onlineEdits: Array<[Page, string, FuzzEdit]> = [
-                [mainPage, 'M', widthEdit('l')],
-                [inviteePage, 'I', kernEdit()],
-                [inviteeLinkedPage, 'L2', anchorEdit('a')]
-            ];
-            for (const [page, name, edit] of onlineEdits) {
-                record(
-                    `while O2 is offline: ${name} ${describeFuzzEdit(edit)}`
+            // Deep divergent queue: O2 queues overlapping & structural edits
+            // plus local undo/redo offline while M, I and L2 edit overlapping
+            // glyphs and composites online.
+            {
+                const pContour = contoursOf(P)[0];
+                const pNodesBefore =
+                    pContour !== undefined
+                        ? ((snapshot.glyphs[P] as any)?.M1?.shapes?.[pContour]
+                              ?.nodes ?? [])
+                        : [];
+                const canCheckP =
+                    pContour !== undefined && pNodesBefore.length >= 3;
+                const pN0YBefore = canCheckP ? pNodesBefore[0][1] : 0;
+                const pN2YBefore = canCheckP ? pNodesBefore[2][1] : 0;
+                record('O2 offline (deep divergent queue)');
+                await ownerSecondContext.setOffline(true);
+                try {
+                    const offlineEdits: FuzzEdit[] = [
+                        ...(canCheckP
+                            ? [
+                                  {
+                                      kind: 'outline' as const,
+                                      glyph: P,
+                                      master: 'M1' as const,
+                                      shape: pContour,
+                                      node: 0,
+                                      dx: 0,
+                                      dy: 7
+                                  }
+                              ]
+                            : []),
+                        outlineEdit('o'),
+                        { kind: 'undo', glyph: 'o', master: 'M1' },
+                        { kind: 'redo', glyph: 'o', master: 'M1' },
+                        anchorEdit('o'),
+                        anchorEdit('a'),
+                        featureEdit()
+                    ];
+                    for (const edit of offlineEdits) {
+                        record(`offline: O2 ${describeFuzzEdit(edit)}`);
+                        await applyFuzzEdit(ownerSecondPage, edit, {
+                            awaitCloud: false
+                        });
+                    }
+                    const onlineEdits: Array<[Page, string, FuzzEdit]> = [
+                        ...(canCheckP
+                            ? [
+                                  [
+                                      mainPage,
+                                      'M',
+                                      {
+                                          kind: 'outline' as const,
+                                          glyph: P,
+                                          master: 'M1' as const,
+                                          shape: pContour,
+                                          node: 2,
+                                          dx: 0,
+                                          dy: -5
+                                      }
+                                  ] as [Page, string, FuzzEdit]
+                              ]
+                            : []),
+                        [mainPage, 'M', widthEdit('l')],
+                        [inviteePage, 'I', kernEdit()],
+                        [inviteeLinkedPage, 'L2', anchorEdit('a')]
+                    ];
+                    for (const [page, name, edit] of onlineEdits) {
+                        record(
+                            `while O2 is offline: ${name} ${describeFuzzEdit(edit)}`
+                        );
+                        await applyFuzzEdit(page, edit);
+                    }
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                    record('O2 online');
+                }
+                await converge('after O2 reconnects', 180000);
+                snapshot = await checkAll('after O2 reconnects');
+                const o2PendingAfter = await ownerSecondPage.evaluate(
+                    () =>
+                        (window as any).cloudPlugin?._liveSession
+                            ?.pendingSyncCount ?? 0
                 );
-                await applyFuzzEdit(page, edit);
+                expect(
+                    o2PendingAfter,
+                    'deep offline queue: O2 WAL drained cleanly'
+                ).toBe(0);
+                if (canCheckP) {
+                    const pNodesAfter = (snapshot.glyphs[P] as any).M1.shapes[
+                        pContour
+                    ].nodes;
+                    expect(
+                        pNodesAfter[0][1],
+                        'deep offline queue: O2 node 0 Y survived'
+                    ).toBe(pN0YBefore + 7);
+                    expect(
+                        pNodesAfter[2][1],
+                        'deep offline queue: M node 2 Y survived'
+                    ).toBe(pN2YBefore - 5);
+                }
             }
-            await ownerSecondContext.setOffline(false);
-            record('O2 online');
-            await converge('after O2 reconnects', 180000);
-            snapshot = await checkAll('after O2 reconnects');
 
             // ── Phase 3b: the network drops while an edit is on its way ──
             {
@@ -4877,15 +5168,18 @@ test.describe('cloud collaboration fuzz', () => {
                     { awaitCloud: false }
                 );
                 await ownerSecondContext.setOffline(true);
-                const whileCut = [outlineEdit('l'), unicodeEdit()];
-                for (const edit of whileCut) {
-                    record(`network cut: O2 ${describeFuzzEdit(edit)}`);
-                    await applyFuzzEdit(ownerSecondPage, edit, {
-                        awaitCloud: false
-                    });
+                try {
+                    const whileCut = [outlineEdit('l'), unicodeEdit()];
+                    for (const edit of whileCut) {
+                        record(`network cut: O2 ${describeFuzzEdit(edit)}`);
+                        await applyFuzzEdit(ownerSecondPage, edit, {
+                            awaitCloud: false
+                        });
+                    }
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                    record('network cut: O2 online');
                 }
-                await ownerSecondContext.setOffline(false);
-                record('network cut: O2 online');
                 await converge('after the network came back', 180000);
                 snapshot = await checkAll('after a network cut mid-send');
                 expect(
@@ -4895,40 +5189,181 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3b-ws: mid-flight WebSocket drop while online ──────
+            // Closes O2's room sockets while navigator.onLine stays true,
+            // verifying reconnect, waitForGlyphAndDepsDurability and zero loss.
+            {
+                const station = pick(FUZZ_STATIONS).id;
+                const pair = pick(FUZZ_KERN_PAIRS);
+                const value = delta(8) * 10 + 5;
+                const pContour = contoursOf(P)[0];
+                const pNodesBefore =
+                    pContour !== undefined
+                        ? ((snapshot.glyphs[P] as any)?.M1?.shapes?.[pContour]
+                              ?.nodes ?? [])
+                        : [];
+                const canCheckP =
+                    pContour !== undefined && pNodesBefore.length >= 3;
+                const pN2YBefore = canCheckP ? pNodesBefore[2][1] : 0;
+                record(
+                    `mid-flight WS drop: O2 sets ${pair}/${station} ${value} and closes sockets while online`
+                );
+                await applyFuzzEdit(
+                    ownerSecondPage,
+                    { kind: 'kern', master: station, pair, value },
+                    { awaitCloud: false }
+                );
+                await applyFuzzEdit(ownerSecondPage, outlineEdit('l'), {
+                    awaitCloud: false
+                });
+                const closedSockets = await ownerSecondPage.evaluate(() => {
+                    const session = (window as any).cloudPlugin?._liveSession;
+                    const adapters: Map<string, any> | undefined =
+                        session?._adapters;
+                    let closed = 0;
+                    if (adapters) {
+                        for (const [docId, adapter] of adapters) {
+                            if (
+                                (docId === 'font-core' ||
+                                    docId.startsWith('glyph:')) &&
+                                adapter?._ws &&
+                                adapter._ws.readyState === WebSocket.OPEN
+                            ) {
+                                adapter._ws.close(4000, 'fuzz-drop');
+                                closed += 1;
+                            }
+                        }
+                    }
+                    return closed;
+                });
+                expect(
+                    closedSockets,
+                    'mid-flight WS drop: closed at least one open socket on O2'
+                ).toBeGreaterThan(0);
+                if (canCheckP) {
+                    record(
+                        `mid-flight WS drop: M moves ${P}/M1 node 2 by (0, 7)`
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'outline',
+                        glyph: P,
+                        master: 'M1',
+                        shape: pContour,
+                        node: 2,
+                        dx: 0,
+                        dy: 7
+                    });
+                }
+                await waitForCloudLiveIdle(ownerSecondPage, 120000);
+                const durability = await ownerSecondPage.evaluate(async () => {
+                    const session = (window as any).cloudPlugin?._liveSession;
+                    return (
+                        (await session?.waitForGlyphAndDepsDurability?.()) ?? {
+                            durable: true,
+                            pendingCount: 0
+                        }
+                    );
+                });
+                expect(
+                    durability.durable,
+                    'mid-flight WS drop: O2 durability settled after reconnect'
+                ).toBe(true);
+                await converge('after mid-flight WS drop', 180000);
+                snapshot = await checkAll('after mid-flight WS drop');
+                expect(
+                    snapshot.kerning[station]?.[pair],
+                    'mid-flight WS drop: O2 kerning edit survived'
+                ).toBe(value);
+                if (canCheckP) {
+                    expect(
+                        (snapshot.glyphs[P] as any).M1.shapes[pContour]
+                            .nodes[2][1],
+                        'mid-flight WS drop: M node 2 Y survived'
+                    ).toBe(pN2YBefore + 7);
+                }
+                step++;
+            }
+
             // ── Phase 3c: a window closes with unsent edits, then reopens ─
-            // Offline, so the edits are only in this browser's outbox on
-            // disk when the tab closes; the reopened tab must send them.
+            // Offline, so both a glyph-shard edit (p/M1 vertical move, FH-42)
+            // and a kerning edit sit only in IndexedDB WAL when the tab closes;
+            // M edits another node of p online while O2 is closed, and the
+            // reopened tab must replay both WAL shards cleanly.
             {
                 const station = pick(FUZZ_STATIONS).id;
                 const pair = pick(FUZZ_KERN_PAIRS);
                 const value = delta(8) * 10 + 7;
+                const pContour = contoursOf(P)[0];
+                const pNodesBefore =
+                    pContour !== undefined
+                        ? ((snapshot.glyphs[P] as any)?.M1?.shapes?.[pContour]
+                              ?.nodes ?? [])
+                        : [];
+                const canCheckP =
+                    pContour !== undefined && pNodesBefore.length >= 3;
+                const pN0YBefore = canCheckP ? pNodesBefore[0][1] : 0;
+                const pN2YBefore = canCheckP ? pNodesBefore[2][1] : 0;
                 record('tab close: O2 offline');
                 await ownerSecondContext.setOffline(true);
-                record(`tab close: O2 sets ${pair}/${station} ${value}`);
-                await applyFuzzEdit(
-                    windows[2].page,
-                    { kind: 'kern', master: station, pair, value },
-                    { awaitCloud: false }
-                );
-                await expect
-                    .poll(
-                        () =>
-                            windows[2].page.evaluate(
-                                () =>
-                                    (window as any).cloudPlugin?._liveSession
-                                        ?.pendingSyncCount ?? 0
-                            ),
-                        {
-                            timeout: 30000,
-                            message: 'tab close: the edit waits to be sent'
-                        }
-                    )
-                    .toBeGreaterThan(0);
-                // The outbox write to IndexedDB finishes on its own.
-                await windows[2].page.waitForTimeout(1500);
-                record('tab close: O2 closes');
-                await windows[2].page.close();
-                await ownerSecondContext.setOffline(false);
+                try {
+                    if (canCheckP) {
+                        record(`tab close: O2 moves ${P}/M1 node 0 by (0, 13)`);
+                        await applyFuzzEdit(
+                            windows[2].page,
+                            {
+                                kind: 'outline',
+                                glyph: P,
+                                master: 'M1',
+                                shape: pContour,
+                                node: 0,
+                                dx: 0,
+                                dy: 13
+                            },
+                            { awaitCloud: false }
+                        );
+                    }
+                    record(`tab close: O2 sets ${pair}/${station} ${value}`);
+                    await applyFuzzEdit(
+                        windows[2].page,
+                        { kind: 'kern', master: station, pair, value },
+                        { awaitCloud: false }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                windows[2].page.evaluate(
+                                    () =>
+                                        (window as any).cloudPlugin
+                                            ?._liveSession?.pendingSyncCount ??
+                                        0
+                                ),
+                            {
+                                timeout: 30000,
+                                message: 'tab close: the edits wait to be sent'
+                            }
+                        )
+                        .toBeGreaterThan(0);
+                    // The outbox write to IndexedDB finishes on its own.
+                    await windows[2].page.waitForTimeout(1500);
+                    record('tab close: O2 closes');
+                    await windows[2].page.close();
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                }
+                if (canCheckP) {
+                    record(
+                        `while O2 closed: M moves ${P}/M1 node 2 by (0, -11)`
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'outline',
+                        glyph: P,
+                        master: 'M1',
+                        shape: pContour,
+                        node: 2,
+                        dx: 0,
+                        dy: -11
+                    });
+                }
                 const reopened = await openCloudWindow(
                     ownerSecondContext,
                     editorHref
@@ -4950,6 +5385,19 @@ test.describe('cloud collaboration fuzz', () => {
                     snapshot.kerning[station]?.[pair],
                     'tab close: the unsent edit was sent by the reopened tab'
                 ).toBe(value);
+                if (canCheckP) {
+                    const pNodesAfter = (snapshot.glyphs[P] as any).M1.shapes[
+                        pContour
+                    ].nodes;
+                    expect(
+                        pNodesAfter[0][1],
+                        'tab close: O2 offline glyph WAL edit survived'
+                    ).toBe(pN0YBefore + 13);
+                    expect(
+                        pNodesAfter[2][1],
+                        'tab close: M online glyph edit survived'
+                    ).toBe(pN2YBefore - 11);
+                }
                 step++;
             }
 
@@ -5023,6 +5471,121 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toEqual([n2Before[0] + n2Dx, n2Before[1] + 5]);
                     step++;
                 }
+            }
+
+            // ── Phase 3e: transient HTTP 503 / 429 on /live publish & catch-up ─
+            // Injects 2 transient 503s on O2's POST /live and 2 transient 429s
+            // on I's GET /live during a 3-edit concurrent burst; retries must
+            // converge cleanly with zero WAL leftovers and zero broken docs.
+            {
+                const o2Page = windows[2].page;
+                let o2Post503Left = 2;
+                let iGet429Left = 2;
+                const o2RouteHandler = async (route: any) => {
+                    if (
+                        route.request().method() === 'POST' &&
+                        o2Post503Left > 0
+                    ) {
+                        o2Post503Left -= 1;
+                        await route.fulfill({
+                            status: 503,
+                            contentType: 'application/json',
+                            body: JSON.stringify({
+                                code: 'tail_full',
+                                retryable: true
+                            })
+                        });
+                        return;
+                    }
+                    await route.continue();
+                };
+                const iRouteHandler = async (route: any) => {
+                    if (route.request().method() === 'GET' && iGet429Left > 0) {
+                        iGet429Left -= 1;
+                        await route.fulfill({
+                            status: 429,
+                            contentType: 'application/json',
+                            body: JSON.stringify({
+                                code: 'rate_limited',
+                                retryable: true
+                            })
+                        });
+                        return;
+                    }
+                    await route.continue();
+                };
+                record('transient HTTP 503/429 burst');
+                try {
+                    await o2Page.route('**/live*', o2RouteHandler);
+                    await inviteePage.route('**/live*', iRouteHandler);
+                    const faultPlan: Array<[FuzzWindow, FuzzEdit]> = [
+                        [windows[2], outlineEdit('a')],
+                        [windows[0], outlineEdit(P)],
+                        [windows[3], kernEdit()]
+                    ];
+                    await Promise.all(
+                        faultPlan.map(([win, edit]) =>
+                            applyFuzzEdit(win.page, edit, {
+                                awaitCloud: false
+                            })
+                        )
+                    );
+                    await waitForCloudLiveIdle(o2Page, 120000);
+                    await converge('after transient HTTP 503/429', 180000);
+                } finally {
+                    await o2Page
+                        .unroute('**/live*', o2RouteHandler)
+                        .catch(() => {});
+                    await inviteePage
+                        .unroute('**/live*', iRouteHandler)
+                        .catch(() => {});
+                }
+                snapshot = await checkAll('after transient HTTP 503/429');
+                const o2Pending = await o2Page.evaluate(
+                    () =>
+                        (window as any).cloudPlugin?._liveSession
+                            ?.pendingSyncCount ?? 0
+                );
+                expect(
+                    o2Pending,
+                    'transient HTTP 503/429: O2 WAL drained cleanly'
+                ).toBe(0);
+                step++;
+            }
+
+            // ── Phase 3f: sparse working-set eviction + remote edits + re-hydration ─
+            // Shrinks I's text run to 'lnm' so p/o/a can leave I's working set,
+            // edits p and a on M, then restores FUZZ_TEXT on I and verifies full
+            // re-hydration and convergence.
+            {
+                record('sparse eviction: I shrinks text run to lnm');
+                try {
+                    await inviteePage.evaluate(() => {
+                        const canvas = (window as any).glyphCanvas;
+                        canvas?.textRunEditor?.setTextBuffer?.('lnm');
+                    });
+                    await inviteePage.waitForTimeout(400);
+                    const evictedEdits: FuzzEdit[] = [
+                        outlineEdit(P),
+                        anchorEdit('a')
+                    ];
+                    for (const edit of evictedEdits) {
+                        record(`while I evicted: M ${describeFuzzEdit(edit)}`);
+                        await applyFuzzEdit(mainPage, edit);
+                    }
+                } finally {
+                    record('sparse eviction: I restores FUZZ_TEXT');
+                    await inviteePage
+                        .evaluate((text) => {
+                            const canvas = (window as any).glyphCanvas;
+                            canvas?.textRunEditor?.setTextBuffer?.(text);
+                        }, FUZZ_TEXT)
+                        .catch(() => {});
+                }
+                await loadCatalogGlyphs(inviteePage);
+                await converge('after I sparse re-hydration', 180000);
+                snapshot = await checkAll('after I sparse re-hydration');
+                step++;
             }
 
             // ── Phase 4: the invitee’s linked window reloads ─────────────

@@ -343,7 +343,11 @@ export class CloudDurableWal {
 
     private _emitChange(): void {
         for (const listener of this._changeListeners) {
-            listener();
+            try {
+                listener();
+            } catch (error) {
+                console.warn('CloudDurableWal: change listener failed', error);
+            }
         }
     }
 

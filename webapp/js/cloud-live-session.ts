@@ -3654,6 +3654,7 @@ export class CloudLiveSession {
             roomsToWait,
             CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
             async (documentId) => {
+                let refreshedForAuth = false;
                 for (;;) {
                     if (this._disconnected) {
                         throw new Error('cloud session disconnected');
@@ -3676,20 +3677,26 @@ export class CloudLiveSession {
                         )
                     }).catch(() => null);
                     if (response?.status === 401 || response?.status === 403) {
-                        const refreshed = await this._refreshCredentialsOnce({
-                            force: true
-                        });
-                        if (this._disconnected) {
-                            throw new Error('cloud session disconnected');
-                        }
-                        if (refreshed) {
-                            continue;
+                        if (!refreshedForAuth) {
+                            refreshedForAuth = true;
+                            const refreshed =
+                                await this._refreshCredentialsOnce({
+                                    force: true
+                                });
+                            if (this._disconnected) {
+                                throw new Error('cloud session disconnected');
+                            }
+                            if (refreshed) {
+                                continue;
+                            }
                         }
                         if (this._signedOut || this._accessRevoked) {
                             throw new Error(
                                 `layout room ${documentId} authorization failed (${response.status})`
                             );
                         }
+                    } else if (response) {
+                        refreshedForAuth = false;
                     }
                     if (response?.ok) {
                         let bytes: Uint8Array | null = null;

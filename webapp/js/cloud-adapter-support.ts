@@ -746,17 +746,6 @@ export function isPackUnsupportedStatus(status: number): boolean {
     return status === 404 || status === 405;
 }
 
-export async function formatPackHttpError(
-    response: Response,
-    prefix = 'shard pack seed failed'
-): Promise<string> {
-    const detail = (await response.text().catch(() => '')).trim();
-    const clipped = detail.slice(0, 500);
-    return clipped
-        ? `${prefix}: ${response.status} ${clipped}`
-        : `${prefix}: ${response.status}`;
-}
-
 export function ackIsDurable(
     msg: Record<string, unknown>,
     pendingIds: string[],
@@ -1135,7 +1124,6 @@ export async function catchUpCloudDocument(options: {
         options.wait ??
         ((attempt: number) => defaultGlyphCatchUpWait(attempt, options.signal));
     let lastError: Error | null = null;
-    let fetchedCertifiedCheckpoint = false;
 
     const revisionSatisfied = (): boolean => {
         const expectedRevision = resolvedCatchUpRevision(options);
@@ -1291,22 +1279,12 @@ export async function catchUpCloudDocument(options: {
                     code?: string;
                     lastCheckpointLogId?: number;
                 } | null;
-                const nextCursor = Number(body?.lastCheckpointLogId);
-                if (
-                    body?.code === 'rebaseline_required' &&
-                    Number.isInteger(nextCursor) &&
-                    nextCursor > afterLogId
-                ) {
-                    setAfterLogId(nextCursor);
-                }
-                if (
-                    body?.code === 'rebaseline_required' &&
-                    !fetchedCertifiedCheckpoint
-                ) {
-                    // Log zero is behind the retained checkpoint. The shard
-                    // state response is the checkpoint folded with the live
-                    // tail, which is the outline the room will serve.
-                    fetchedCertifiedCheckpoint = true;
+                if (body?.code === 'rebaseline_required') {
+                    // The cursor is behind the retained checkpoint. Fetch the
+                    // shard's folded state; only advance `afterLogId` once
+                    // that state actually applies (inside
+                    // `applyCertifiedCheckpoint`). Advancing the cursor before
+                    // `/state` succeeds would skip missed rows on retry.
                     if (await applyCertifiedCheckpoint()) {
                         refreshEditorAfterGlyphDocumentCatchUp(
                             options.documentId
@@ -1342,7 +1320,6 @@ export async function catchUpCloudDocument(options: {
                 continue;
             }
             if (response.headers.get('X-Catch-Up') === 'state') {
-                fetchedCertifiedCheckpoint = true;
                 if (await applyCertifiedCheckpoint(response)) {
                     refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
                     return true;

@@ -3663,7 +3663,10 @@ describe('CloudAdapter durability failures', () => {
             expect(callOrder.slice(0, 2)).toEqual(['sync-cache', 'compile']);
             expect(
                 window.glyphOverviewInstance.renderGlyphOutlines
-            ).toHaveBeenCalledWith({ wght: 400 });
+            ).toHaveBeenCalledWith(
+                { wght: 400 },
+                { invalidateSharedOutlines: true }
+            );
             expect(
                 window.glyphOverviewInstance.syncActiveGlyphFocus
             ).toHaveBeenCalled();

@@ -2593,76 +2593,13 @@ fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsVa
         .map(|name| SmolStr::from(name.as_str()))
         .collect();
     retained.insert(SmolStr::from(".notdef"));
-    let first_kern_groups = cached
-        .first_kern_groups
-        .iter()
-        .filter_map(|(group, members)| {
-            let filtered: Vec<SmolStr> = members
-                .iter()
-                .filter(|g| retained.contains(*g))
-                .cloned()
-                .collect();
-            (!filtered.is_empty()).then(|| (group.clone(), filtered))
-        })
-        .collect::<BTreeMap<SmolStr, Vec<SmolStr>>>();
-    let second_kern_groups = cached
-        .second_kern_groups
-        .iter()
-        .filter_map(|(group, members)| {
-            let filtered: Vec<SmolStr> = members
-                .iter()
-                .filter(|g| retained.contains(*g))
-                .cloned()
-                .collect();
-            (!filtered.is_empty()).then(|| (group.clone(), filtered))
-        })
-        .collect::<BTreeMap<SmolStr, Vec<SmolStr>>>();
-    let masters: Vec<babelfont::Master> = cached
-        .masters
-        .iter()
-        .map(|master| {
-            let mut copy = clone_master_without_kerning(master);
-            copy.guides = master.guides.clone();
-            copy.kerning = master
-                .kerning
-                .iter()
-                .filter(|((left, right), _)| {
-                    kerning_pair_retained(
-                        false,
-                        left,
-                        right,
-                        &retained,
-                        |name| first_kern_groups.contains_key(name),
-                        |name| second_kern_groups.contains_key(name),
-                    )
-                })
-                .map(|(pair, &val)| (pair.clone(), val))
-                .collect();
-            copy.kerning_rtl = master
-                .kerning_rtl
-                .iter()
-                .filter(|((left, right), _)| {
-                    kerning_pair_retained(
-                        true,
-                        left,
-                        right,
-                        &retained,
-                        |name| first_kern_groups.contains_key(name),
-                        |name| second_kern_groups.contains_key(name),
-                    )
-                })
-                .map(|(pair, &val)| (pair.clone(), val))
-                .collect();
-            copy
-        })
-        .collect();
-    Ok(babelfont::Font {
+    let mut font = babelfont::Font {
         upm: cached.upm,
         version: cached.version,
         axes: cached.axes.clone(),
         cross_axis_mappings: cached.cross_axis_mappings.clone(),
         instances: cached.instances.clone(),
-        masters,
+        masters: Vec::with_capacity(cached.masters.len()),
         glyphs,
         note: cached.note.clone(),
         date: cached.date,
@@ -2670,11 +2607,28 @@ fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsVa
         custom_ot_values: cached.custom_ot_values.clone(),
         variation_sequences: cached.variation_sequences.clone(),
         features: cached.features.clone(),
-        first_kern_groups: first_kern_groups.into_iter().collect(),
-        second_kern_groups: second_kern_groups.into_iter().collect(),
+        first_kern_groups: prune_kern_groups(&cached.first_kern_groups, &retained),
+        second_kern_groups: prune_kern_groups(&cached.second_kern_groups, &retained),
         format_specific: cached.format_specific.clone(),
         source: cached.source.clone(),
-    })
+    };
+    font.masters = cached
+        .masters
+        .iter()
+        .map(|master| {
+            let mut copy = clone_master_without_kerning(master);
+            copy.guides = master.guides.clone();
+            prune_master_kerning_for_subset(
+                master,
+                &mut copy,
+                &retained,
+                |name| font.first_kern_groups.contains_key(name),
+                |name| font.second_kern_groups.contains_key(name),
+            );
+            copy
+        })
+        .collect();
+    Ok(font)
 }
 
 /// Compute a fingerprint for compilation options that affect filtering.
@@ -4179,6 +4133,7 @@ fn store_preview_compiled_ttf_if_needed(
     options: &CompilationOptions,
     ttf_bytes: &[u8],
     overlay_dirty_glyphs: Vec<SmolStr>,
+    has_kerning_overlay: bool,
 ) {
     let requested_fp = options_compile_fingerprint(options);
     let should_store = {
@@ -4198,36 +4153,7 @@ fn store_preview_compiled_ttf_if_needed(
             options,
             ttf_bytes,
             overlay_dirty_glyphs,
-            false,
-        );
-    }
-}
-
-fn store_kerning_preview_compiled_ttf_if_needed(
-    subset_key: &str,
-    base_font_cache_epoch: u64,
-    options: &CompilationOptions,
-    ttf_bytes: &[u8],
-) {
-    let requested_fp = options_compile_fingerprint(options);
-    let should_store = {
-        let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
-        !guard.as_ref().is_some_and(|e| {
-            e.subset_key == subset_key
-                && e.base_font_cache_epoch == base_font_cache_epoch
-                && e.overlay_dirty_glyphs.is_empty()
-                && !e.has_kerning_overlay
-                && compiled_ttf_options_compatible(e.options_compile_fp, requested_fp)
-        })
-    };
-    if should_store {
-        store_last_compiled_ttf_with_overlay(
-            subset_key,
-            base_font_cache_epoch,
-            options,
-            ttf_bytes,
-            Vec::new(),
-            true,
+            has_kerning_overlay,
         );
     }
 }
@@ -4695,22 +4621,29 @@ fn finalize_compile_result(
     }
 }
 
-fn cached_fea_text_for_error_context(options: &CompilationOptions) -> String {
+fn cached_fea_text_for_error_context(
+    options: &CompilationOptions,
+    prefer_filtered: bool,
+) -> String {
     if options.skip_features {
         return String::new();
     }
-    let mut features = {
-        FILTERED_FONT_CACHE
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|entry| entry.font.features.clone()))
+    // CW-05: acquire FILTERED_FONT_CACHE and FONT_CACHE strictly sequentially.
+    let read_filtered = || {
+        lock_unpoisoned(&FILTERED_FONT_CACHE)
+            .as_ref()
+            .map(|entry| entry.font.features.clone())
     };
-    if features.is_none() {
-        features = FONT_CACHE
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_deref().map(|font| font.features.clone()));
-    }
+    let read_full = || {
+        lock_unpoisoned(&FONT_CACHE)
+            .as_deref()
+            .map(|font| font.features.clone())
+    };
+    let features = if prefer_filtered {
+        read_filtered().or_else(read_full)
+    } else {
+        read_full().or_else(read_filtered)
+    };
     let Some(features) = features else {
         return String::new();
     };
@@ -4724,11 +4657,12 @@ fn finalize_cached_compile_result(
     result: Result<Vec<u8>, BabelfontError>,
     options: &CompilationOptions,
     context: &str,
+    prefer_filtered: bool,
 ) -> Result<Vec<u8>, JsValue> {
     match result {
         Ok(compiled) => Ok(zero_head_timestamps(compiled)),
         Err(err) => {
-            let fea_text = cached_fea_text_for_error_context(options);
+            let fea_text = cached_fea_text_for_error_context(options, prefer_filtered);
             Err(feature_debug_error_from_babelfont_error(
                 "Compilation failed",
                 &err,
@@ -4754,7 +4688,7 @@ fn compile_filtered_with_feature_debug_context(
         // delegate to BabelfontIrSource::compile.
         BabelfontIrSource::compile(font, options.clone())
     };
-    finalize_cached_compile_result(result, options, context)
+    finalize_cached_compile_result(result, options, context, true)
 }
 
 fn compile_with_feature_debug_context(
@@ -4783,7 +4717,7 @@ fn compile_cached_with_feature_debug_context(
 ) -> Result<Vec<u8>, JsValue> {
     prepare_features_for_compile(&mut font, options);
     let result = BabelfontIrSource::compile(font, options.clone());
-    finalize_cached_compile_result(result, options, context)
+    finalize_cached_compile_result(result, options, context, false)
 }
 
 /// OpenType checksum: the sum of big-endian u32 words, zero-padded.
@@ -7876,6 +7810,65 @@ fn parse_axes_json(
         })
 }
 
+fn prune_kern_groups<'a, C>(
+    groups: impl IntoIterator<Item = (&'a SmolStr, &'a Vec<SmolStr>)>,
+    retained: &HashSet<SmolStr>,
+) -> C
+where
+    C: FromIterator<(SmolStr, Vec<SmolStr>)>,
+{
+    groups
+        .into_iter()
+        .filter_map(|(group, members)| {
+            let filtered: Vec<SmolStr> = members
+                .iter()
+                .filter(|g| retained.contains(*g))
+                .cloned()
+                .collect();
+            (!filtered.is_empty()).then(|| (group.clone(), filtered))
+        })
+        .collect()
+}
+
+fn prune_master_kerning_for_subset(
+    src_master: &babelfont::Master,
+    target_master: &mut babelfont::Master,
+    retained: &HashSet<SmolStr>,
+    has_first_group: impl Fn(&str) -> bool,
+    has_second_group: impl Fn(&str) -> bool,
+) {
+    target_master.kerning = src_master
+        .kerning
+        .iter()
+        .filter(|((left, right), _)| {
+            kerning_pair_retained(
+                false,
+                left,
+                right,
+                retained,
+                &has_first_group,
+                &has_second_group,
+            )
+        })
+        .map(|(pair, &val)| (pair.clone(), val))
+        .collect();
+    target_master.kerning_rtl = src_master
+        .kerning_rtl
+        .iter()
+        .filter(|((left, right), _)| {
+            kerning_pair_retained(
+                true,
+                left,
+                right,
+                retained,
+                &has_first_group,
+                &has_second_group,
+            )
+        })
+        .map(|(pair, &val)| (pair.clone(), val))
+        .collect();
+}
+
 /// Clone `masters` for `subset_font`, pruning `kerning` and `kerning_rtl` to
 /// glyphs/groups retained in `subset_font` (matching `RetainGlyphs`).
 fn clone_pruned_masters_for_subset(
@@ -7888,36 +7881,13 @@ fn clone_pruned_masters_for_subset(
         .map(|master| {
             let mut copy = clone_master_without_kerning(master);
             copy.guides = master.guides.clone();
-            copy.kerning = master
-                .kerning
-                .iter()
-                .filter(|((left, right), _)| {
-                    kerning_pair_retained(
-                        false,
-                        left,
-                        right,
-                        &retained,
-                        |name| subset_font.first_kern_groups.contains_key(name),
-                        |name| subset_font.second_kern_groups.contains_key(name),
-                    )
-                })
-                .map(|(pair, &val)| (pair.clone(), val))
-                .collect();
-            copy.kerning_rtl = master
-                .kerning_rtl
-                .iter()
-                .filter(|((left, right), _)| {
-                    kerning_pair_retained(
-                        true,
-                        left,
-                        right,
-                        &retained,
-                        |name| subset_font.first_kern_groups.contains_key(name),
-                        |name| subset_font.second_kern_groups.contains_key(name),
-                    )
-                })
-                .map(|(pair, &val)| (pair.clone(), val))
-                .collect();
+            prune_master_kerning_for_subset(
+                master,
+                &mut copy,
+                &retained,
+                |name| subset_font.first_kern_groups.contains_key(name),
+                |name| subset_font.second_kern_groups.contains_key(name),
+            );
             copy
         })
         .collect()
@@ -8134,65 +8104,22 @@ fn refresh_kerning_related_caches_from_ydoc<T: ReadTxn>(
                 // into `target` so out-of-subset kern groups and kerning pairs
                 // are never cloned. Skip group re-pruning when `!refresh_kern_groups`.
                 if refresh_kern_groups {
-                    target.first_kern_groups = src_font
-                        .first_kern_groups
-                        .iter()
-                        .filter_map(|(group, members)| {
-                            let filtered: Vec<SmolStr> = members
-                                .iter()
-                                .filter(|g| retained.contains(*g))
-                                .cloned()
-                                .collect();
-                            (!filtered.is_empty()).then(|| (group.clone(), filtered))
-                        })
-                        .collect();
-                    target.second_kern_groups = src_font
-                        .second_kern_groups
-                        .iter()
-                        .filter_map(|(group, members)| {
-                            let filtered: Vec<SmolStr> = members
-                                .iter()
-                                .filter(|g| retained.contains(*g))
-                                .cloned()
-                                .collect();
-                            (!filtered.is_empty()).then(|| (group.clone(), filtered))
-                        })
-                        .collect();
+                    target.first_kern_groups =
+                        prune_kern_groups(&src_font.first_kern_groups, &retained);
+                    target.second_kern_groups =
+                        prune_kern_groups(&src_font.second_kern_groups, &retained);
                 }
                 if refresh_master_kerning || refresh_kern_groups {
                     for (master, src_master) in
                         target.masters.iter_mut().zip(src_font.masters.iter())
                     {
-                        master.kerning = src_master
-                            .kerning
-                            .iter()
-                            .filter(|((left, right), _)| {
-                                kerning_pair_retained(
-                                    false,
-                                    left,
-                                    right,
-                                    &retained,
-                                    |name| target.first_kern_groups.contains_key(name),
-                                    |name| target.second_kern_groups.contains_key(name),
-                                )
-                            })
-                            .map(|(k, &v)| (k.clone(), v))
-                            .collect();
-                        master.kerning_rtl = src_master
-                            .kerning_rtl
-                            .iter()
-                            .filter(|((left, right), _)| {
-                                kerning_pair_retained(
-                                    true,
-                                    left,
-                                    right,
-                                    &retained,
-                                    |name| target.first_kern_groups.contains_key(name),
-                                    |name| target.second_kern_groups.contains_key(name),
-                                )
-                            })
-                            .map(|(k, &v)| (k.clone(), v))
-                            .collect();
+                        prune_master_kerning_for_subset(
+                            src_master,
+                            master,
+                            &retained,
+                            |name| target.first_kern_groups.contains_key(name),
+                            |name| target.second_kern_groups.contains_key(name),
+                        );
                     }
                 }
                 true
@@ -8720,70 +8647,97 @@ fn apply_preview_layer_overlay_internal(
     }
 
     let current_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
-    let mut preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
-    let needs_reset = preview_lock.as_ref().map_or(true, |overlay| {
-        overlay.base_font_cache_epoch != current_epoch
-    });
-    if needs_reset {
-        *preview_lock = Some(PreviewOverlay {
-            base_font_cache_epoch: current_epoch,
-            generation: 0,
-            layer_overrides: HashMap::new(),
-            subset_font_cache: None,
+    let pending_patch = {
+        let mut preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
+        let needs_reset = preview_lock.as_ref().map_or(true, |overlay| {
+            overlay.base_font_cache_epoch != current_epoch
         });
-    }
-
-    let overlay = preview_lock
-        .as_mut()
-        .ok_or_else(|| "Preview overlay not initialized".to_string())?;
-    // A live stage is a complete physical view for its current visible
-    // closure. Do not retain layer JSON from a prior pointer generation:
-    // retaining an old automatic dependent makes Rust deliberately skip its
-    // logical bake and reproduces second-drag RSB drift.
-    let can_reuse_working_font = overlay
-        .subset_font_cache
-        .as_ref()
-        .is_some_and(|entry| entry.base_font_cache_epoch == current_epoch)
-        && !next_overrides.is_empty()
-        && overlay.layer_overrides.len() == next_overrides.len()
-        && next_overrides
-            .keys()
-            .all(|target| overlay.layer_overrides.contains_key(target));
-
-    let next_generation = overlay.generation.saturating_add(1);
-    if can_reuse_working_font {
-        let patch_result = if let Some(entry) = overlay.subset_font_cache.as_mut() {
-            let mut result = Ok(());
-            for (target, layer_json) in &next_overrides {
-                if let Err(err) = replace_layer_in_font_cache_str(
-                    &mut entry.font,
-                    &target.glyph_name,
-                    &target.layer_id,
-                    Some(layer_json),
-                ) {
-                    result = Err(err);
-                    break;
-                }
-            }
-            if result.is_ok() {
-                entry.overlay_generation = next_generation;
-            }
-            result
-        } else {
-            Ok(())
-        };
-        if let Err(err) = patch_result {
-            // CW-40 atomicity: drop the partially patched working font and
-            // leave prior `overlay.layer_overrides` and `overlay.generation`
-            // untouched when an incoming overlay layer fails to parse/patch.
-            overlay.subset_font_cache = None;
-            return Err(err);
+        if needs_reset {
+            *preview_lock = Some(PreviewOverlay {
+                base_font_cache_epoch: current_epoch,
+                generation: 0,
+                layer_overrides: HashMap::new(),
+                subset_font_cache: None,
+            });
         }
-    } else {
-        overlay.subset_font_cache = None;
+
+        let overlay = preview_lock
+            .as_mut()
+            .ok_or_else(|| "Preview overlay not initialized".to_string())?;
+        // A live stage is a complete physical view for its current visible
+        // closure. Do not retain layer JSON from a prior pointer generation:
+        // retaining an old automatic dependent makes Rust deliberately skip its
+        // logical bake and reproduces second-drag RSB drift.
+        let can_reuse_working_font = overlay
+            .subset_font_cache
+            .as_ref()
+            .is_some_and(|entry| entry.base_font_cache_epoch == current_epoch)
+            && !next_overrides.is_empty()
+            && overlay.layer_overrides.len() == next_overrides.len()
+            && next_overrides
+                .keys()
+                .all(|target| overlay.layer_overrides.contains_key(target));
+
+        let expected_generation = overlay.generation;
+        let next_generation = expected_generation.saturating_add(1);
+        if can_reuse_working_font {
+            // CW-05: take the working font out of PREVIEW_OVERLAY before
+            // running fallible JSON deserialization/patching outside the lock.
+            overlay
+                .subset_font_cache
+                .take()
+                .map(|entry| (expected_generation, next_generation, entry, next_overrides))
+        } else {
+            overlay.subset_font_cache = None;
+            overlay.layer_overrides = next_overrides;
+            overlay.generation = next_generation;
+            None
+        }
+    };
+
+    if let Some((expected_generation, next_generation, mut entry, next_overrides)) = pending_patch {
+        for (target, layer_json) in &next_overrides {
+            if let Err(err) = replace_layer_in_font_cache_str(
+                &mut entry.font,
+                &target.glyph_name,
+                &target.layer_id,
+                Some(layer_json),
+            ) {
+                // CW-40 atomicity: working font was already taken (leaving
+                // `overlay.subset_font_cache = None`), and prior
+                // `overlay.layer_overrides` / `overlay.generation` remain untouched.
+                return Err(err);
+            }
+        }
+        entry.overlay_generation = next_generation;
+        // CW-49 / CW-106: re-lock PREVIEW_OVERLAY and verify epoch + generation
+        // did not advance while unlocked before committing the patched entry.
+        let mut preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
+        let latest_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let still_matching = latest_epoch == current_epoch
+            && preview_lock.as_ref().is_some_and(|overlay| {
+                overlay.base_font_cache_epoch == current_epoch
+                    && overlay.generation == expected_generation
+            });
+        if still_matching {
+            if let Some(overlay) = preview_lock.as_mut() {
+                overlay.subset_font_cache = Some(entry);
+                overlay.layer_overrides = next_overrides;
+                overlay.generation = next_generation;
+            }
+        } else {
+            let next_gen = preview_lock
+                .as_ref()
+                .filter(|overlay| overlay.base_font_cache_epoch == latest_epoch)
+                .map_or(1, |overlay| overlay.generation.saturating_add(1));
+            *preview_lock = Some(PreviewOverlay {
+                base_font_cache_epoch: latest_epoch,
+                generation: next_gen,
+                layer_overrides: next_overrides,
+                subset_font_cache: None,
+            });
+        }
     }
-    overlay.layer_overrides = next_overrides;
-    overlay.generation = next_generation;
 
     changed_layer_ids.sort();
     changed_layer_ids.dedup();
@@ -8922,12 +8876,17 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         // is the truth: treat both names as changed glyphs, and the missing
         // snapshots then remove them from the native caches.
         let mut rename_target_error: Option<String> = None;
+        let mut renamed_glyph_snapshots: HashMap<String, serde_json::Value> =
+            HashMap::with_capacity(glyph_renames.len());
         glyph_renames.retain(|rename| {
             if rename_target_error.is_some() {
                 return true;
             }
             match ydoc_get_glyph_json_with_txn(&rename.new_name, &txn) {
-                Ok(Some(_)) => return true,
+                Ok(Some(glyph_json)) => {
+                    renamed_glyph_snapshots.insert(rename.new_name.clone(), glyph_json);
+                    return true;
+                }
                 Ok(None) => {}
                 Err(error) => {
                     rename_target_error = Some(error);
@@ -8996,24 +8955,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 None => None,
             };
             changed_layer_snapshots.push((target.clone(), layer_json));
-        }
-        let renamed_glyph_snapshots: HashMap<String, serde_json::Value> = glyph_renames
-            .iter()
-            .map(|rename| {
-                ydoc_get_glyph_json_with_txn(&rename.new_name, &txn).map(|glyph_json| {
-                    glyph_json.map(|glyph_json| (rename.new_name.clone(), glyph_json))
-                })
-            })
-            .filter_map(Result::transpose)
-            .collect::<Result<_, String>>()
-            .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
-        if glyph_renames
-            .iter()
-            .any(|rename| !renamed_glyph_snapshots.contains_key(&rename.new_name))
-        {
-            return Err(JsValue::from_str(
-                "apply_yjs_update: glyph rename metadata did not resolve to Y.Doc snapshots",
-            ));
         }
         let layer_target_glyphs: HashSet<String> = changed_layer_snapshots
             .iter()
@@ -11468,14 +11409,17 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                 &compilation_options,
                 &compiled,
                 dirty_glyphs,
+                false,
             );
         }
     } else if preview_dirty_glyphs_for_cache.is_none() && !kerning_overlay_entries.is_empty() {
-        store_kerning_preview_compiled_ttf_if_needed(
+        store_preview_compiled_ttf_if_needed(
             &prepared_subset_key,
             current_base_epoch,
             &compilation_options,
             &compiled,
+            Vec::new(),
+            true,
         );
     }
     Ok(compiled)
@@ -11824,6 +11768,7 @@ fn compile_cached_font_from_last_layout_closure_with_options(
                 &compilation_options,
                 &compiled_font,
                 dirty_glyphs,
+                false,
             );
         }
     }
@@ -12058,7 +12003,6 @@ fn compile_cached_font_inner(
     let _compile_span = PerfSpan::start("compile_cached_font.total");
 
     let _cache_read_span = PerfSpan::start("compile_cached_font.cache_read");
-    let mut font_clone = get_or_rebuild_font_cache_owned()?;
     let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     let (overlay_layers, kerning_overlay_entries) = if apply_preview {
         (
@@ -12068,6 +12012,12 @@ fn compile_cached_font_inner(
     } else {
         (Vec::new(), Vec::new())
     };
+    let mut font_clone = match subset_glyphs.as_deref() {
+        Some(subset) if !subset.is_empty() && overlay_layers.is_empty() => {
+            subset_source_font(subset)?
+        }
+        _ => get_or_rebuild_font_cache_owned()?,
+    };
     // Always bake logical automatic `=+/-=` sidebearing offsets into the
     // compile-facing clone (even when no preview overlay is applied) so
     // exported TTFs and assistant analysis match the editing canvas.
@@ -12075,7 +12025,7 @@ fn compile_cached_font_inner(
     if !kerning_overlay_entries.is_empty() {
         apply_kerning_overlay_entries_to_font(&mut font_clone, &kerning_overlay_entries);
     }
-    // Required: `compile_cached_with_feature_debug_context` invokes
+    // Required (CW-120): `compile_cached_with_feature_debug_context` invokes
     // `BabelfontIrSource::compile` directly (bypassing `apply_filter_pipeline_inner`),
     // so background layers at a station location would otherwise fail fontir with
     // `BadGlyph(DuplicateLocation)`.
@@ -21954,6 +21904,7 @@ mod tests {
             &full_opts,
             &ttf,
             vec![SmolStr::from("A")],
+            false,
         );
         {
             let guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
@@ -21974,6 +21925,7 @@ mod tests {
             &skip_feat_opts,
             &ttf,
             vec![SmolStr::from("A")],
+            false,
         );
         {
             let guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
@@ -25654,6 +25606,66 @@ mod tests {
             Some(2),
             "stale index cache must be repaired after mismatch"
         );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m36_cached_fea_text_for_error_context_respects_prefer_filtered() {
+        reset_ydoc_set();
+        let mut full_font = babelfont::Font::new();
+        full_font.features = babelfont::Features::from_fea("feature ss01 { sub a by b; } ss01;");
+        let mut filtered_font = babelfont::Font::new();
+        filtered_font.features =
+            babelfont::Features::from_fea("feature ss02 { sub c by d; } ss02;");
+
+        *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(full_font));
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
+            subset_key: "m36-test".to_string(),
+            cache_epoch: 1,
+            filter_epoch: 1,
+            options_fingerprint: 0,
+            skip_features: false,
+            produce_varc_table: false,
+            font: Arc::new(filtered_font),
+        });
+
+        let opts = CompilationOptions::default();
+        let filtered_fea = cached_fea_text_for_error_context(&opts, true);
+        let full_fea = cached_fea_text_for_error_context(&opts, false);
+        assert!(
+            filtered_fea.contains("ss02") && !filtered_fea.contains("ss01"),
+            "prefer_filtered=true must use FILTERED_FONT_CACHE: {filtered_fea}"
+        );
+        assert!(
+            full_fea.contains("ss01") && !full_fea.contains("ss02"),
+            "prefer_filtered=false must use FONT_CACHE: {full_fea}"
+        );
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m36_compile_cached_font_subset_matches_full_clone_byte_for_byte() {
+        reset_ydoc_set();
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        store_font_from_value(font_json).expect("store_font_from_value");
+
+        let opts = CompilationOptions::default();
+        let subset = vec!["A".to_string()];
+
+        // Fast path via `subset_source_font` inside `compile_cached_font_inner`.
+        let fast_bytes = compile_cached_font_inner(opts.clone(), false, Some(subset.clone()))
+            .expect("subset compile_cached_font_inner");
+
+        // Reference path: full clone -> bake -> strip backgrounds -> subset -> compile.
+        let mut reference_font = get_or_rebuild_font_cache_owned().unwrap();
+        reference_font = prepare_compile_facing_font(reference_font, &[]).unwrap();
+        remove_background_layers_for_generation(&mut reference_font);
+        subset_font_using_cached_fea(&mut reference_font, &subset).unwrap();
+        let ref_bytes = compile_cached_with_feature_debug_context(reference_font, &opts, "m36_ref")
+            .expect("reference compile");
+
+        assert_eq!(fast_bytes, ref_bytes);
         reset_ydoc_set();
     }
 }

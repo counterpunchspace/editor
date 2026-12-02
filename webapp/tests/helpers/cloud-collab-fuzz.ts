@@ -775,8 +775,12 @@ export type FuzzConvergeState = {
     roomMeta: FuzzConvergeRoomMeta | null;
 };
 
-export type FuzzConvergeDigestState = Omit<FuzzConvergeState, 'snapshot'> & {
+export type FuzzConvergeDigestState = Omit<
+    FuzzConvergeState,
+    'snapshot' | 'snapshotHash'
+> & {
     snapshot: FuzzSnapshot | null;
+    snapshotHash: string | null;
 };
 
 /**
@@ -819,6 +823,48 @@ export async function readFuzzConvergeState(
             skipSnapshotIfHash
         }) => {
             const w = window as any;
+            const bridge = w.patchSyncEngine;
+            const broken: string[] = (w.__collabBrokenDocuments?.() ?? []).map(
+                (entry: { documentId: string; error: string }) =>
+                    `${entry.documentId}: ${entry.error}`
+            );
+            const pendingTargets: string[] = (
+                w.remoteCascadePreview?.pendingTargets ?? []
+            ).map(
+                (target: { glyphName: string; layerId: string }) =>
+                    `${target.glyphName}/${target.layerId}`
+            );
+            const pendingChecks: string[] = [
+                ...(w.remoteCascadePreview?.pendingChecks ?? [])
+            ];
+            const plugin = w.cloudPlugin;
+            const hasCatchUpInFlight =
+                (plugin?._glyphCatchUpInFlight?.size ?? 0) > 0 ||
+                (plugin?._glyphCatchUpAgain?.size ?? 0) > 0 ||
+                (plugin?._glyphCatchUpRetryIds?.size ?? 0) > 0;
+            const session = plugin?._liveSession;
+            const roomMeta = includeRoomMeta
+                ? {
+                      glyphNameEntries: [
+                          ...(w.changeBridge?._glyphNameById ?? new Map())
+                      ] as Array<[string, string]>,
+                      layoutIds: (bridge?.layoutDocumentIds?.() ??
+                          []) as string[],
+                      roomUrl: (session?._roomUrl as string) || '',
+                      assetId: (session?._options?.assetId as string) || ''
+                  }
+                : null;
+            if (digestOnly && pendingTargets.length > 0) {
+                return {
+                    snapshot: null,
+                    snapshotHash: null,
+                    broken,
+                    pendingTargets,
+                    pendingChecks,
+                    hasCatchUpInFlight,
+                    roomMeta
+                };
+            }
             const round = (value: unknown) =>
                 typeof value === 'number'
                     ? Math.round(value * 1000) / 1000
@@ -951,7 +997,6 @@ export async function readFuzzConvergeState(
                 first: sortedGroups(font?.first_kern_groups),
                 second: sortedGroups(font?.second_kern_groups)
             };
-            const bridge = w.patchSyncEngine;
             for (const name of allNames) {
                 const glyph = font?.findGlyph?.(name);
                 catalog[name] = [...(glyph?.codepoints ?? [])].sort(
@@ -1117,36 +1162,6 @@ export async function readFuzzConvergeState(
                     vendor: fontRaw?.custom_ot_values?.os2_vendor_id ?? null
                 }
             };
-            const broken: string[] = (w.__collabBrokenDocuments?.() ?? []).map(
-                (entry: { documentId: string; error: string }) =>
-                    `${entry.documentId}: ${entry.error}`
-            );
-            const pendingTargets: string[] = (
-                w.remoteCascadePreview?.pendingTargets ?? []
-            ).map(
-                (target: { glyphName: string; layerId: string }) =>
-                    `${target.glyphName}/${target.layerId}`
-            );
-            const pendingChecks: string[] = [
-                ...(w.remoteCascadePreview?.pendingChecks ?? [])
-            ];
-            const plugin = w.cloudPlugin;
-            const hasCatchUpInFlight =
-                (plugin?._glyphCatchUpInFlight?.size ?? 0) > 0 ||
-                (plugin?._glyphCatchUpAgain?.size ?? 0) > 0 ||
-                (plugin?._glyphCatchUpRetryIds?.size ?? 0) > 0;
-            const session = plugin?._liveSession;
-            const roomMeta = includeRoomMeta
-                ? {
-                      glyphNameEntries: [
-                          ...(w.changeBridge?._glyphNameById ?? new Map())
-                      ] as Array<[string, string]>,
-                      layoutIds: (bridge?.layoutDocumentIds?.() ??
-                          []) as string[],
-                      roomUrl: (session?._roomUrl as string) || '',
-                      assetId: (session?._options?.assetId as string) || ''
-                  }
-                : null;
             const depsEdges: Record<string, Record<string, string>> = {};
             const depsMap = bridge?.depsDoc?.getMap?.('deps');
             const rawEdgesMap = depsMap?.get?.('edges');

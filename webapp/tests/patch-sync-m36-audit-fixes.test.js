@@ -1,0 +1,391 @@
+const Y = require('yjs');
+const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const { Font } = require('../js/babelfont-model');
+
+function makeTwoStationFontJson() {
+    return {
+        upm: 1000,
+        axes: [
+            {
+                name: { dflt: 'Weight' },
+                tag: 'wght',
+                min: 100,
+                default: 100,
+                max: 900
+            }
+        ],
+        masters: [
+            {
+                id: 'M1',
+                name: { dflt: 'Regular' },
+                location: { wght: 100 },
+                kerning: {}
+            },
+            {
+                id: 'M2',
+                name: { dflt: 'Bold' },
+                location: { wght: 900 },
+                kerning: {}
+            }
+        ],
+        glyphs: [
+            {
+                name: 'a',
+                production_name: null,
+                category: 'Base',
+                codepoints: [97],
+                exported: true,
+                layers: [
+                    {
+                        id: 'L1',
+                        name: 'Regular',
+                        width: 500,
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        shapes: [
+                            {
+                                closed: true,
+                                nodes: [
+                                    { x: 0, y: 0, nodetype: 'Line' },
+                                    { x: 100, y: 0, nodetype: 'Line' },
+                                    { x: 100, y: 100, nodetype: 'Line' }
+                                ]
+                            }
+                        ],
+                        anchors: []
+                    },
+                    {
+                        id: 'BG1',
+                        name: 'Regular.background',
+                        width: 500,
+                        is_background: true,
+                        master: { type: 'FreeFloating' },
+                        shapes: [],
+                        anchors: []
+                    },
+                    {
+                        id: 'L2',
+                        name: 'Bold',
+                        width: 600,
+                        master: { type: 'DefaultForMaster', master: 'M2' },
+                        shapes: [
+                            {
+                                closed: true,
+                                nodes: [
+                                    { x: 0, y: 0, nodetype: 'Line' },
+                                    { x: 120, y: 0, nodetype: 'Line' },
+                                    { x: 120, y: 100, nodetype: 'Line' }
+                                ]
+                            }
+                        ],
+                        anchors: []
+                    }
+                ]
+            },
+            {
+                name: 'b',
+                production_name: null,
+                category: 'Base',
+                codepoints: [98],
+                exported: true,
+                layers: [
+                    {
+                        id: 'BL1',
+                        name: 'Regular',
+                        width: 480,
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        shapes: [],
+                        anchors: []
+                    }
+                ]
+            }
+        ],
+        features: {
+            classes: {
+                '@letters': { code: 'a b' }
+            },
+            features: [['liga', { code: 'sub a b by a;' }]],
+            prefixes: {
+                pref: { code: 'lookup test { sub a by b; } test;' }
+            }
+        }
+    };
+}
+
+const TX_OPTS = { compileChangeSource: 'test', compileEditType: 'outline' };
+
+describe('Mega-Round 36 sync/model audit fixes', () => {
+    test('#1616.1a collaborator deleting a background drawing does not falsely block local undo of a structural edit', () => {
+        const local = new PatchSyncEngine('local-win');
+        const fontJson = makeTwoStationFontJson();
+        local.initFromJson(JSON.parse(JSON.stringify(fontJson)));
+
+        // Local user makes a structural edit on glyph 'a' (adding a shape to L1).
+        const beforeShapes = [
+            {
+                closed: true,
+                nodes: [
+                    { x: 0, y: 0, nodetype: 'Line' },
+                    { x: 100, y: 0, nodetype: 'Line' },
+                    { x: 100, y: 100, nodetype: 'Line' }
+                ]
+            }
+        ];
+        const afterShapes = [
+            ...beforeShapes,
+            {
+                closed: true,
+                nodes: [
+                    { x: 10, y: 10, nodetype: 'Line' },
+                    { x: 20, y: 10, nodetype: 'Line' },
+                    { x: 20, y: 20, nodetype: 'Line' }
+                ]
+            }
+        ];
+        local.beginTransaction('Add contour', null, TX_OPTS);
+        local.recordChange(
+            ['glyphs', 'a', 'layers', 'L1'],
+            'shapes',
+            beforeShapes,
+            afterShapes
+        );
+        local.endTransaction();
+
+        // Collaborator deletes the background drawing BG1 on glyph 'a's shard;
+        // the network envelope omits oldValue/newValue.
+        const aDocId = local.glyphDocumentIdForName('a');
+        const collabDoc = new Y.Doc();
+        Y.applyUpdate(collabDoc, local.encodeDocumentState(aDocId));
+        const beforeCollabSv = Y.encodeStateVector(collabDoc);
+        collabDoc.transact(() => {
+            collabDoc.getMap('glyph').get('layers').delete('BG1');
+        });
+        const remoteUpdate = Y.encodeStateAsUpdate(collabDoc, beforeCollabSv);
+
+        local.applyRemoteUpdate(
+            remoteUpdate,
+            [
+                {
+                    id: 'remote-bg-del',
+                    timestamp: Date.now(),
+                    windowId: 'collab-win',
+                    windowRoleLabel: 'Collaborator',
+                    historyItemId: 'remote-h1',
+                    historyAction: 'change',
+                    transactionLabel: 'Delete background',
+                    transactionId: 'remote-tx1',
+                    transactionDurationMs: 0,
+                    op: 'remove',
+                    undoScope: {
+                        kind: 'drawing',
+                        glyphName: 'a',
+                        drawingId: 'BG1'
+                    },
+                    path: 'glyphs.a:layers.BG1'
+                }
+            ],
+            undefined,
+            aDocId,
+            { fromCollaborator: true, captureInUndo: false }
+        );
+
+        expect(local._collaboratorDrawingSetTouches).toEqual([]);
+        const undone = local.undo();
+        expect(undone).not.toBeNull();
+    });
+
+    test('#1616.1b collaborator background edit stays marked isBackground after deletion and log trim', () => {
+        const local = new PatchSyncEngine('local-win');
+        local.initFromJson(makeTwoStationFontJson());
+
+        // Local user adds a free interpolating drawing to glyph 'a'.
+        local.beginTransaction('Add free drawing', null, TX_OPTS);
+        local.recordAdd(['glyphs', 'a', 'layers', 'FREE1'], {
+            id: 'FREE1',
+            name: 'Mid',
+            width: 550,
+            master: { type: 'FreeFloating' },
+            location: { wght: 500 },
+            shapes: [],
+            anchors: []
+        });
+        local.endTransaction();
+
+        // Collaborator edits BG1 (still in Y.Doc at touch time), then BG1 is deleted from Y.Doc.
+        local._noteCollaboratorTouches(['glyphs.a:layers.BG1.width']);
+        expect(local._collaboratorTouches[0].isBackground).toBe(true);
+
+        // Remove BG1 from both Y.Doc and _fontJson so live lookup returns false.
+        const glyphMap = local._glyphMapForName('a');
+        glyphMap.get('layers').delete('BG1');
+        const glyphJson = local._fontJson.glyphs.find((g) => g.name === 'a');
+        glyphJson.layers = glyphJson.layers.filter((l) => l.id !== 'BG1');
+
+        // Verify undo of the free-drawing add is NOT falsely blocked by the
+        // collaborator's edit to the now-deleted background drawing.
+        expect(local.undo()).not.toBeNull();
+    });
+
+    test('#1616.1c _historyItemOverlapsLaterCollaboratorEdit checks _collaboratorDrawingSetTouches even when _collaboratorTouches is empty', () => {
+        const local = new PatchSyncEngine('local-win');
+        local.initFromJson(makeTwoStationFontJson());
+
+        local.beginTransaction('Add contour', null, TX_OPTS);
+        local.recordChange(
+            ['glyphs', 'a', 'layers', 'L1'],
+            'shapes',
+            [],
+            [{ closed: true, nodes: [] }]
+        );
+        local.endTransaction();
+
+        const item = {
+            transitionSeq: 0,
+            entries: [local._changeLog[local._changeLog.length - 1]]
+        };
+        local._collaboratorTouches = [];
+        local._collaboratorDrawingSetTouches = [
+            { seq: local._changeLog.length, glyphName: 'a' }
+        ];
+        expect(local._historyItemOverlapsLaterCollaboratorEdit(item)).toBe(
+            true
+        );
+
+        // Fail closed when drawing-set touch seq exceeds changeLog.length.
+        local._collaboratorDrawingSetTouches = [
+            { seq: local._changeLog.length + 5, glyphName: 'b' }
+        ];
+        const warnSpy = jest
+            .spyOn(console, 'warn')
+            .mockImplementation(() => {});
+        try {
+            expect(local._historyItemOverlapsLaterCollaboratorEdit(item)).toBe(
+                true
+            );
+            expect(warnSpy).toHaveBeenCalled();
+        } finally {
+            warnSpy.mockRestore();
+        }
+    });
+
+    test('#1616.2 _commitOperationsInner reuses oldValue/newValue for replay values when apply overrides are absent', () => {
+        const engine = new PatchSyncEngine('win-1');
+        engine.initFromJson(makeTwoStationFontJson());
+
+        const nextShapes = [
+            { closed: true, nodes: [{ x: 1, y: 2, nodetype: 'Line' }] }
+        ];
+        engine.beginTransaction('Edit shapes', null, TX_OPTS);
+        engine.recordChange(
+            ['glyphs', 'a', 'layers', 'L1'],
+            'shapes',
+            [],
+            nextShapes
+        );
+        engine.endTransaction();
+
+        const entry = engine._changeLog[engine._changeLog.length - 1];
+        expect(entry.replayOldValue).toBe(entry.oldValue);
+        expect(entry.replayNewValue).toBe(entry.newValue);
+        // Caller mutation must still not affect the stored snapshot.
+        nextShapes[0].nodes[0].x = 999;
+        expect(entry.replayNewValue[0].nodes[0].x).toBe(1);
+    });
+
+    test('#1616.3 encodeDocumentState, getFullState, and encodeStateDiff reuse _encodedDocCache with isolated copies', () => {
+        const engine = new PatchSyncEngine('win-cache');
+        engine.initFromJson(makeTwoStationFontJson());
+
+        const cacheSpy = jest.spyOn(engine, '_encodeDocCached');
+        try {
+            const s1 = engine.getFullState();
+            const cached1 = engine._encodedDocCache.get(engine.yDoc);
+            expect(cached1).toBeInstanceOf(Uint8Array);
+            expect(s1).not.toBe(cached1);
+
+            const s2 = engine.encodeDocumentState();
+            const s3 = engine.encodeStateDiff(new Uint8Array());
+            expect(cacheSpy).toHaveBeenCalledTimes(3);
+            expect(engine._encodedDocCache.get(engine.yDoc)).toBe(cached1);
+            expect(Array.from(s2)).toEqual(Array.from(s1));
+            expect(Array.from(s3)).toEqual(Array.from(s1));
+
+            // Mutating a returned copy must not corrupt the cached bytes.
+            const originalFirstByte = s1[0];
+            s1[0] = (s1[0] + 1) & 0xff;
+            expect(engine.getFullState()[0]).toBe(originalFirstByte);
+            expect(engine._encodedDocCache.get(engine.yDoc)).toBe(cached1);
+
+            // Any Y.Doc update invalidates the cache.
+            engine.beginTransaction('Width edit', null, TX_OPTS);
+            engine.recordChange([], 'upm', 1000, 1024);
+            engine.endTransaction();
+            expect(engine._encodedDocCache.get(engine.yDoc)).toBeUndefined();
+
+            const s4 = engine.getFullState();
+            const cached2 = engine._encodedDocCache.get(engine.yDoc);
+            expect(cached2).toBeInstanceOf(Uint8Array);
+            expect(cached2).not.toBe(cached1);
+            expect(Array.from(s4)).not.toEqual(Array.from(s2));
+        } finally {
+            cacheSpy.mockRestore();
+        }
+    });
+
+    test('#1616.4 & #1616.8d Font.renameGlyphs omits glyph clone, rewrites features, and Station.kerning notifies only changed pairs', () => {
+        const fontData = makeTwoStationFontJson();
+        fontData.masters[0].kerning = {
+            'a:b': -20,
+            'b:a': 10
+        };
+        const font = new Font(fontData);
+
+        // Station.kerning setter notifies added, changed, and removed pairs only.
+        const notified = [];
+        const spy = jest
+            .spyOn(font, 'rebuildAutomaticCompositesForKerningPair')
+            .mockImplementation((first, second) => {
+                notified.push(`${first}:${second}`);
+                return new Set();
+            });
+        try {
+            font.stations[0].kerning = {
+                'a:b': -20, // unchanged
+                'a:a': -15 // added; 'b:a' removed
+            };
+            expect(notified.sort()).toEqual(['a:a', 'b:a']);
+        } finally {
+            spy.mockRestore();
+        }
+
+        // Font.renameGlyphs passes { oldName, newName } (no glyph clone) and rewrites features.
+        const renameGlyphs = jest.fn();
+        const prevEngine = window.patchSyncEngine;
+        window.patchSyncEngine = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn(),
+            withTransaction: (_label, fn) => fn(),
+            renameGlyphs,
+            recordChange: jest.fn(),
+            runAfterOutermostCommit: (fn) => fn()
+        };
+        try {
+            font.renameGlyphs(new Map([['a', 'a.alt']]));
+            expect(renameGlyphs).toHaveBeenCalledTimes(1);
+            expect(renameGlyphs.mock.calls[0][0]).toEqual([
+                { oldName: 'a', newName: 'a.alt' }
+            ]);
+            expect(font._data.features.classes['@letters'].code).toBe(
+                'a.alt b'
+            );
+            expect(font._data.features.features[0][1].code).toBe(
+                'sub a.alt b by a.alt;'
+            );
+            expect(font._data.features.prefixes.pref.code).toBe(
+                'lookup test { sub a.alt by b; } test;'
+            );
+        } finally {
+            window.patchSyncEngine = prevEngine;
+        }
+    });
+});

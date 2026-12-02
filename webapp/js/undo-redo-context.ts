@@ -167,26 +167,11 @@ export function getUndoRedoContext(): UndoRedoContext {
         return rememberMainUndoContext(buildOverviewContext(rootGlyphName));
     }
 
-    if (
-        editorFocused &&
-        oe?.active &&
-        fallbackUndoGlyphName &&
-        fallbackUndoDrawingId
-    ) {
-        return rememberMainUndoContext(
-            buildCanvasContext(
-                rootGlyphName,
-                fallbackUndoGlyphName,
-                fallbackUndoDrawingId
-            )
-        );
-    }
-
     if (editorFocused) {
-        // Text mode (or editor without a selected drawing): Editing View /
-        // canvas surface. Kerning and other editor-owned font edits join
-        // via undoSurfaceAffinity; drawing-origin edits for the caret glyph
-        // remain reachable without inventing a fake drawing id.
+        // Editing View / canvas surface (outline mode or text mode): kerning
+        // and other editor-owned font edits join via undoSurfaceAffinity;
+        // drawing-origin edits for the active or caret glyph remain reachable
+        // without inventing a fake drawing id.
         return rememberMainUndoContext(
             buildCanvasContext(
                 rootGlyphName,

@@ -1691,6 +1691,7 @@ export class PatchSyncEngine {
         seq: number;
         path: string;
         segments?: string[];
+        isBackground?: boolean;
     }> = [];
     /**
      * Glyphs in which a collaborator added, removed or replaced a drawing,
@@ -3700,7 +3701,7 @@ export class PatchSyncEngine {
         if (!queued.length) {
             return false;
         }
-        const update = Y.mergeUpdates(queued);
+        const update = queued.length === 1 ? queued[0] : Y.mergeUpdates(queued);
         const historyItemId = this._createHistoryItemId();
         const entries = [
             LAYOUT_MAP_KEY,
@@ -4005,7 +4006,7 @@ export class PatchSyncEngine {
         ) {
             return false;
         }
-        const bytes = Y.encodeStateAsUpdate(doc);
+        const bytes = this._encodeDocCached(doc);
         const checkpoint = this._documentCheckpoints.get(doc);
         if (checkpoint) {
             this._dormantDocumentCheckpoints.set(documentId, checkpoint);
@@ -4014,6 +4015,7 @@ export class PatchSyncEngine {
         this._lastEncodedShardBytes.set(documentId, bytes.byteLength);
         this._docUpdateUnsubById.get(documentId)?.();
         this._docUpdateUnsubById.delete(documentId);
+        this._encodedDocCache.delete(doc);
         this._glyphDocs.delete(glyphId);
         doc.destroy();
         return true;
@@ -4456,7 +4458,7 @@ export class PatchSyncEngine {
             }
         }
         const doc = this._docForId(documentId);
-        return doc ? Y.encodeStateAsUpdate(doc) : new Uint8Array();
+        return doc ? this._encodeDocCached(doc).slice() : new Uint8Array();
     }
 
     encodeDocumentStateVector(
@@ -9200,7 +9202,7 @@ export class PatchSyncEngine {
         renames: Array<{
             oldName: string;
             newName: string;
-            glyph: Record<string, unknown>;
+            glyph?: Record<string, unknown>;
         }>,
         label: string
     ): void {
@@ -9208,13 +9210,13 @@ export class PatchSyncEngine {
             return;
         }
 
-        const prepared = renames.map(({ oldName, newName, glyph }) => {
+        const prepared = renames.map(({ oldName, newName }) => {
             if (!this.hasGlyphInYDoc(oldName)) {
                 throw new Error(
                     `Cannot rename glyph "${oldName}": absent from Y.Doc`
                 );
             }
-            return { oldName, newName, glyph };
+            return { oldName, newName };
         });
 
         const fontJson = this._fontJson as {
@@ -13712,7 +13714,7 @@ export class PatchSyncEngine {
      * Export the full Y.Doc state for bootstrapping a new window.
      */
     getFullState(): YjsUpdate {
-        return Y.encodeStateAsUpdate(this.yDoc);
+        return this._encodeDocCached(this.yDoc).slice();
     }
 
     /**
@@ -13779,7 +13781,7 @@ export class PatchSyncEngine {
     ): YjsUpdate {
         const doc = this._requireDocForId(documentId);
         if (!peerStateVector?.byteLength) {
-            return Y.encodeStateAsUpdate(doc);
+            return this._encodeDocCached(doc).slice();
         }
         return Y.encodeStateAsUpdate(doc, peerStateVector);
     }
@@ -15448,16 +15450,14 @@ export class PatchSyncEngine {
                     operation.compileEditType !== undefined
                         ? operation.compileEditType
                         : this._txCompileEditType,
-                replayOldValue: cloneHistoryValue(
+                replayOldValue:
                     operation.applyOldValue === undefined
                         ? operation.oldValue
-                        : operation.applyOldValue
-                ),
-                replayNewValue: cloneHistoryValue(
+                        : cloneHistoryValue(operation.applyOldValue),
+                replayNewValue:
                     operation.applyNewValue === undefined
                         ? operation.newValue
-                        : operation.applyNewValue
-                ),
+                        : cloneHistoryValue(operation.applyNewValue),
                 visualAnchorSide: operation.visualAnchorSide ?? null,
                 workerReplayTargets,
                 glyphRenames: operation.glyphRenames,
@@ -17832,20 +17832,43 @@ export class PatchSyncEngine {
     ): void {
         const seq = this._changeLog.length;
         const drawingSetGlyphs = new Set<string>();
+        const backgroundDrawingKeys = new Set<string>();
+        if (entries) {
+            for (const entry of entries) {
+                if (!isBackgroundDrawingEntry(entry)) {
+                    continue;
+                }
+                const segs = historyPathSegments(String(entry.path || ''));
+                if (
+                    segs.length >= 4 &&
+                    segs[0] === 'glyphs' &&
+                    segs[2] === 'layers' &&
+                    segs[3]
+                ) {
+                    backgroundDrawingKeys.add(`${segs[1]}\0${segs[3]}`);
+                }
+            }
+        }
         for (const path of new Set(paths)) {
             if (path) {
                 const segs = historyPathSegments(path);
-                this._collaboratorTouches.push({ seq, path, segments: segs });
+                const isBackground =
+                    segs.length >= 4 &&
+                    segs[0] === 'glyphs' &&
+                    segs[2] === 'layers' &&
+                    Boolean(segs[3]) &&
+                    (backgroundDrawingKeys.has(`${segs[1]}\0${segs[3]}`) ||
+                        this._isBackgroundDrawing(segs[1], segs[3]));
+                this._collaboratorTouches.push({
+                    seq,
+                    path,
+                    segments: segs,
+                    ...(isBackground ? { isBackground: true } : undefined)
+                });
                 if (!entries) {
                     const glyphName = drawingSetChangeGlyphName(path);
-                    if (glyphName) {
-                        if (!(
-                            segs.length === 4 &&
-                            segs[3] &&
-                            this._isBackgroundDrawing(segs[1], segs[3])
-                        )) {
-                            drawingSetGlyphs.add(glyphName);
-                        }
+                    if (glyphName && !(segs.length === 4 && isBackground)) {
+                        drawingSetGlyphs.add(glyphName);
                     }
                 }
             }
@@ -17863,7 +17886,8 @@ export class PatchSyncEngine {
                 if (
                     segs.length === 4 &&
                     segs[3] &&
-                    this._isBackgroundDrawing(segs[1], segs[3])
+                    (backgroundDrawingKeys.has(`${segs[1]}\0${segs[3]}`) ||
+                        this._isBackgroundDrawing(segs[1], segs[3]))
                 ) {
                     continue;
                 }
@@ -17937,10 +17961,14 @@ export class PatchSyncEngine {
             glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
         const drawingMap =
             drawingsMap instanceof Y.Map ? drawingsMap.get(drawingId) : null;
-        return (
-            drawingMap instanceof Y.Map &&
-            drawingMap.get('is_background') === true
-        );
+        if (drawingMap instanceof Y.Map) {
+            return drawingMap.get('is_background') === true;
+        }
+        // When a collaborator deleted a background drawing, the Y.Doc entry
+        // is already removed before `_noteCollaboratorTouches` runs, while
+        // `_fontJson` still holds the pre-sync drawing snapshot.
+        const preSyncDrawing = this._getFontJsonDrawing(glyphName, drawingId);
+        return preSyncDrawing?.is_background === true;
     }
 
     private _isEntryOnBackgroundDrawing(
@@ -17995,13 +18023,25 @@ export class PatchSyncEngine {
         ) {
             return true;
         }
-        if (!this._collaboratorTouches.length) {
+        if (
+            !this._collaboratorTouches.length &&
+            !this._collaboratorDrawingSetTouches.length
+        ) {
             return false;
         }
-        if (
-            this._collaboratorTouches[this._collaboratorTouches.length - 1]
-                .seq > this._changeLog.length
-        ) {
+        const maxTouchSeq = Math.max(
+            this._collaboratorTouches.length
+                ? this._collaboratorTouches[
+                      this._collaboratorTouches.length - 1
+                  ].seq
+                : -1,
+            this._collaboratorDrawingSetTouches.length
+                ? this._collaboratorDrawingSetTouches[
+                      this._collaboratorDrawingSetTouches.length - 1
+                  ].seq
+                : -1
+        );
+        if (maxTouchSeq > this._changeLog.length) {
             console.warn(
                 'Collaborator touch sequence exceeded change-log length; refusing undo/redo overlap check fail-closed'
             );
@@ -18077,9 +18117,10 @@ export class PatchSyncEngine {
                     continue;
                 }
                 if (
-                    segs.length >= 4 &&
-                    segs[3] &&
-                    this._isBackgroundDrawing(segs[1], segs[3])
+                    touch.isBackground ||
+                    (segs.length >= 4 &&
+                        segs[3] &&
+                        this._isBackgroundDrawing(segs[1], segs[3]))
                 ) {
                     continue;
                 }
@@ -19645,6 +19686,7 @@ export class PatchSyncEngine {
                 seq: number;
                 path: string;
                 segments?: string[];
+                isBackground?: boolean;
             }> = [];
             for (const touch of this._collaboratorTouches) {
                 const nextSeq = touch.seq - cut;
@@ -19652,7 +19694,10 @@ export class PatchSyncEngine {
                     shifted.push({
                         seq: nextSeq,
                         path: touch.path,
-                        segments: touch.segments
+                        segments: touch.segments,
+                        ...(touch.isBackground
+                            ? { isBackground: true }
+                            : undefined)
                     });
                 }
             }

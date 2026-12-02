@@ -185,4 +185,94 @@ describe('compile filter links', () => {
             delete window.pyodide;
         }
     });
+
+    test('prepareCompileFilters serializes each non-background drawing via toJSON once when needsDrawingData is true', async () => {
+        invalidateCompileFilterCache();
+        const runPythonAsync = jest.fn(async (code) => {
+            if (code.startsWith('_cp_compile_filters_discover')) {
+                return JSON.stringify([
+                    {
+                        id: 'de.yanone.drawingfilter',
+                        name: 'Drawing Filter',
+                        description: 'Transforms drawings',
+                        hasDrawing: true,
+                        hasPropagated: false,
+                        hasFont: false,
+                        hasSetup: false,
+                        hasTakedown: false,
+                        hasGuide: false
+                    }
+                ]);
+            }
+            return JSON.stringify({
+                drawings: {},
+                features: ''
+            });
+        });
+        const globals = new Map([
+            ['_cp_compile_filters_discover', () => '[]'],
+            ['_cp_compile_filters_run', () => '{}']
+        ]);
+        window.pyodide = {
+            runPythonAsync,
+            globals: {
+                has: (name) => globals.has(name),
+                get: (name) => globals.get(name)
+            }
+        };
+        const toJsonA = jest.fn(() => ({
+            id: 'm1',
+            width: 500,
+            shapes: [],
+            anchors: []
+        }));
+        const toJsonBg = jest.fn(() => ({
+            id: 'bg1',
+            width: 500,
+            is_background: true,
+            shapes: [],
+            anchors: []
+        }));
+        window.currentFontModel = {
+            upm: 1000,
+            format_specific: {
+                [KEY]: [{ id: 'de.yanone.drawingfilter', active: true }]
+            },
+            axes: [],
+            features: {},
+            stations: [
+                {
+                    id: 'm1',
+                    name: { dflt: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'a',
+                    exported: true,
+                    category: 'Base',
+                    codepoints: [97],
+                    drawings: [
+                        { id: 'm1', is_background: false, toJSON: toJsonA },
+                        { id: 'bg1', is_background: true, toJSON: toJsonBg }
+                    ]
+                }
+            ]
+        };
+        try {
+            await discoverCompileFilters();
+            runPythonAsync.mockClear();
+
+            await prepareCompileFilters(null);
+            expect(runPythonAsync).toHaveBeenCalledTimes(1);
+            expect(toJsonA).toHaveBeenCalledTimes(1);
+            expect(toJsonBg).toHaveBeenCalledTimes(1);
+        } finally {
+            invalidateCompileFilterCache();
+            delete window.currentFontModel;
+            delete window.pyodide;
+        }
+    });
 });
