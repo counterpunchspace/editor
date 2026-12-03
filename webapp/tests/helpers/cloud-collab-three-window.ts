@@ -1020,16 +1020,48 @@ async function readRoomStatuses(
                 // The debug route names the room raw: `<asset>:<shard>`, colons included.
                 url.pathname = `/room/${session.assetId}:${documentId}/status`;
                 url.search = '';
-                const response = await fetch(url, {
-                    headers: { Authorization: `Bearer ${ROOM_STATUS_TOKEN}` }
-                });
-                const body: any = await response.json().catch(() => ({}));
-                if (!response.ok) {
-                    throw new Error(
-                        `room status ${documentId}: ${response.status} ${JSON.stringify(body).slice(0, 200)}`
-                    );
+                const retryDelaysMs = [100, 250];
+                let lastError: unknown = null;
+                for (
+                    let attempt = 0;
+                    attempt <= retryDelaysMs.length;
+                    attempt++
+                ) {
+                    try {
+                        const response = await fetch(url, {
+                            headers: {
+                                Authorization: `Bearer ${ROOM_STATUS_TOKEN}`
+                            }
+                        });
+                        const body: any = await response
+                            .json()
+                            .catch(() => ({}));
+                        if (response.ok) {
+                            return [documentId, body] as const;
+                        }
+                        const error = new Error(
+                            `room status ${documentId}: ${response.status} ${JSON.stringify(body).slice(0, 200)}`
+                        );
+                        if (response.status < 500) {
+                            throw error;
+                        }
+                        lastError = error;
+                    } catch (err) {
+                        if (
+                            err instanceof Error &&
+                            /^room status .*: 4\d\d\b/.test(err.message)
+                        ) {
+                            throw err;
+                        }
+                        lastError = err;
+                    }
+                    if (attempt < retryDelaysMs.length) {
+                        await new Promise((resolve) =>
+                            setTimeout(resolve, retryDelaysMs[attempt])
+                        );
+                    }
                 }
-                return [documentId, body] as const;
+                throw lastError;
             })
         );
         for (const [documentId, body] of entries) {
