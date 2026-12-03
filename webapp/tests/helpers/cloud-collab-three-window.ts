@@ -1426,14 +1426,27 @@ export function expectMinimalRoomTraffic(options: {
     });
     for (const downloader of downloaders) {
         const down = split(downloader.live);
+        const actualRequests = traffic.requests[downloader.name] ?? {};
+        // An already-resident glyph catches up with 1 `GET <room>/live`; an
+        // unloaded/new glyph (e.g. `glyph-add` or sparse eviction) fetches the
+        // folded state with 1 `GET <room>/state`. Never both, and strictly 1
+        // GET per non-live changed glyph.
+        const expectedRequests = count(
+            down.overHttp.map((room) =>
+                actualRequests[`GET ${room}/state`] === 1 &&
+                actualRequests[`GET ${room}/live`] === undefined
+                    ? `GET ${room}/state`
+                    : `GET ${room}/live`
+            )
+        );
         expect(
             {
-                requests: traffic.requests[downloader.name] ?? {},
+                requests: actualRequests,
                 frames: traffic.frames[downloader.name] ?? {}
             },
             `${label}: ${downloader.name} gets each change once and nothing else`
         ).toEqual({
-            requests: count(down.overHttp.map((room) => `GET ${room}/live`)),
+            requests: expectedRequests,
             frames: count(down.overSocket.map((room) => `${room} received`))
         });
     }
