@@ -7046,9 +7046,29 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         // Trigger an overlapping HTTP GET /live catch-up on I
                         // while part 1/N is durable in the room and part 2/N is
-                        // still held.
+                        // still held. Pass `matchCoreRevision: false` on this
+                        // one catch-up call so `catchUpCloudGlyphDocument` does
+                        // not short-circuit on O2's pre-edit core revision
+                        // (part 2/N has not published the new revision yet) and
+                        // genuinely exercises `GET /live` + `_settleOneGlyphCatchUp`.
                         await inviteePage.evaluate((glyphId) => {
-                            const plugin = (window as any).cloudPlugin;
+                            const w = window as any;
+                            const plugin = w.cloudPlugin;
+                            const session = plugin?._liveSession;
+                            if (session?.catchUpDocuments) {
+                                const origCatchUp =
+                                    session.catchUpDocuments.bind(session);
+                                session.catchUpDocuments = (
+                                    targets: unknown,
+                                    opts: Record<string, unknown>
+                                ) => {
+                                    session.catchUpDocuments = origCatchUp;
+                                    return origCatchUp(targets, {
+                                        ...opts,
+                                        matchCoreRevision: false
+                                    });
+                                };
+                            }
                             plugin?._glyphCatchUpForceBody?.add?.(glyphId);
                             plugin?._enqueueGlyphCatchUp?.([glyphId], {
                                 includeUnloaded: true
