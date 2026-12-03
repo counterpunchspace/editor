@@ -4136,6 +4136,7 @@ export class PatchSyncEngine {
         this._glyphIdByName.set(glyphName, glyphId);
         this._glyphNameById.set(glyphId, glyphName);
         this._retiredGlyphIdByName.delete(glyphName);
+        this._pendingDestroyedGlyphIds.delete(glyphId);
     }
 
     private _ensureGlyphDoc(
@@ -4157,6 +4158,7 @@ export class PatchSyncEngine {
         this._glyphIdByName.set(glyphName, glyphId);
         this._glyphNameById.set(glyphId, glyphName);
         this._retiredGlyphIdByName.delete(glyphName);
+        this._pendingDestroyedGlyphIds.delete(glyphId);
         if (glyphJson) {
             doc.transact(() => {
                 const glyphMap = doc.getMap('glyph');
@@ -11880,6 +11882,7 @@ export class PatchSyncEngine {
                         )
                 );
             }
+            this._flushDestroyedGlyphDocs();
             return {
                 scope,
                 glyphName: target.glyphName,
@@ -16317,6 +16320,10 @@ export class PatchSyncEngine {
                         `[PatchSyncEngine] Refusing to write ${applyPath.join('.')}: glyph ${glyphName} has no document`
                     );
                 }
+                continue;
+            }
+            if (operation.op === 'remove') {
+                // Never invent a fresh glyph document for a remove operation.
                 continue;
             }
             const addedId =

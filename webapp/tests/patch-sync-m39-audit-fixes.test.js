@@ -454,4 +454,71 @@ describe('Mega-Round 39 audit fixes', () => {
         expect(syncedNames).not.toContain('deletedGlyph');
         engine.destroy();
     });
+
+    test('#1900: undo/redo of glyph delete flushes _pendingDestroyedGlyphIds so subsequent delete targets the real glyphId', () => {
+        const engine = new PatchSyncEngine('w-m39-destroy-flush');
+        const fontJson = makeTwoGlyphFontJson();
+        engine.initFromJson(fontJson);
+
+        const originalDocId = engine.glyphDocumentIdForName('aacute');
+        expect(originalDocId).toBe('glyph:gid-aacute');
+
+        // Delete `aacute`, undo, redo, undo (exact step 55 -> 89 -> 90 -> 91 sequence).
+        const snapshotAacute = JSON.parse(
+            JSON.stringify(
+                engine
+                    .getFontJsonSnapshot()
+                    .glyphs.find((g) => g.name === 'aacute')
+            )
+        );
+        engine.beginTransaction('Delete glyph aacute', null, {
+            compileChangeSource: 'model-edit',
+            compileEditType: null
+        });
+        engine.recordRemove(['glyphs', 'aacute'], snapshotAacute);
+        engine.endTransaction();
+        expect(engine.glyphDocumentIdForName('aacute')).toBeNull();
+
+        // Undo delete -> restores gid-aacute
+        expect(engine.undo('aacute')).toBeTruthy();
+        expect(engine.glyphDocumentIdForName('aacute')).toBe(originalDocId);
+
+        // Redo delete -> removes gid-aacute AND flushes _pendingDestroyedGlyphIds
+        expect(engine.redo('aacute')).toBeTruthy();
+        expect(engine.glyphDocumentIdForName('aacute')).toBeNull();
+
+        // Undo delete again -> restores gid-aacute cleanly without armed pending destroy
+        expect(engine.undo('aacute')).toBeTruthy();
+        expect(engine.glyphDocumentIdForName('aacute')).toBe(originalDocId);
+
+        // Unrelated local commit must NOT evict `aacute` from `_glyphIdByName`
+        engine.recordChange(['glyphs', 'a', 'layers', 'm1'], 'width', 500, 520);
+        expect(engine.glyphDocumentIdForName('aacute')).toBe(originalDocId);
+
+        // Subsequent delete of `aacute` must remove the original `gid-aacute`, never inventing a random UUID
+        const emittedDocIds = [];
+        const listener = (_update, _origin, _meta, docId) => {
+            if (typeof docId === 'string') {
+                emittedDocIds.push(docId);
+            }
+        };
+        engine.onLocalUpdate(listener);
+        engine.beginTransaction('Delete glyph aacute again', null, {
+            compileChangeSource: 'model-edit',
+            compileEditType: null
+        });
+        engine.recordRemove(['glyphs', 'aacute'], snapshotAacute);
+        engine.endTransaction();
+        engine.offLocalUpdate(listener);
+
+        expect(emittedDocIds).toContain('glyph:gid-aacute');
+        expect(
+            emittedDocIds.filter(
+                (id) => id.startsWith('glyph:') && id !== 'glyph:gid-aacute'
+            )
+        ).toEqual([]);
+        expect(engine.glyphDocumentIdForName('aacute')).toBeNull();
+        expect(engine.hasGlyphInYDoc('aacute')).toBe(false);
+        engine.destroy();
+    });
 });
