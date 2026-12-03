@@ -7489,8 +7489,8 @@ test.describe('cloud collaboration fuzz', () => {
                             'Fuzz HTTP outbox width edit',
                             null,
                             {
-                                compileChangeSource: 'metrics-edit',
-                                compileEditType: 'metrics'
+                                compileChangeSource: 'keyboard-sidebearing',
+                                compileEditType: null
                             }
                         );
                         try {
