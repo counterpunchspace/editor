@@ -179,46 +179,65 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
     });
 
     test('Item 4: CloudLiveSession propagates access revocation, sign-out, read-only, and resume to _connectingAdapters', async () => {
-        const session = new CloudLiveSession({
+        const makeConnecting = () => ({
+            markAccessRevoked: jest.fn(),
+            markSignedOut: jest.fn(),
+            resumeAfterSignIn: jest.fn(),
+            keepUnsentEditsWhileReadOnly: jest.fn(),
+            disconnect: jest.fn()
+        });
+        const session1 = new CloudLiveSession({
             assetId: 'asset-1',
             websiteBaseUrl: 'https://example.test',
             token: makeEditorToken(),
             roomUrl: 'wss://rooms.example.test/room/asset-1',
             bridge: {}
         });
-        const connecting = {
-            markAccessRevoked: jest.fn(),
-            markSignedOut: jest.fn(),
-            resumeAfterSignIn: jest.fn(),
-            keepUnsentEditsWhileReadOnly: jest.fn(),
-            disconnect: jest.fn()
-        };
-        session._connectingAdapters.set('glyph:g1', connecting);
-
-        session.markAccessRevoked('Access revoked');
-        expect(connecting.markAccessRevoked).toHaveBeenCalledWith(
+        const connecting1 = makeConnecting();
+        session1._connectingAdapters.set('glyph:g1', connecting1);
+        session1.markAccessRevoked('Access revoked');
+        expect(connecting1.markAccessRevoked).toHaveBeenCalledWith(
             'Access revoked'
         );
+        // Under explicit SessionLifecycleState, access-revoked cannot resume.
+        session1.resumeAfterSignIn();
+        expect(connecting1.resumeAfterSignIn).not.toHaveBeenCalled();
+        session1.disconnect();
 
-        session.resumeAfterSignIn();
-        expect(connecting.resumeAfterSignIn).toHaveBeenCalledTimes(1);
+        const session2 = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://example.test',
+            token: makeEditorToken(),
+            roomUrl: 'wss://rooms.example.test/room/asset-1',
+            bridge: {}
+        });
+        const connecting2 = makeConnecting();
+        session2._connectingAdapters.set('glyph:g1', connecting2);
+        session2._signedOut = true;
+        session2.resumeAfterSignIn();
+        expect(connecting2.resumeAfterSignIn).toHaveBeenCalledTimes(1);
 
-        await session.keepUnsentEditsAfterWriteAccessLost();
-        expect(connecting.keepUnsentEditsWhileReadOnly).toHaveBeenCalledTimes(
+        await session2.keepUnsentEditsAfterWriteAccessLost();
+        expect(connecting2.keepUnsentEditsWhileReadOnly).toHaveBeenCalledTimes(
             1
         );
 
-        session.disconnect();
+        session2.disconnect();
     });
 
     test('Item 5: openAsset cancels retry for a different asset even while retry is in flight, and onFontModelReady guards stale assetId', async () => {
         jest.useFakeTimers();
         const cancelSpy = jest.fn();
         const host = {
-            _pendingOpenAsset: null,
-            _openRetryInFlight: true,
-            _openRetryAssetId: 'asset-A',
-            _openRetryCancel: cancelSpy,
+            _openGeneration: 0,
+            _openAssetState: {
+                kind: 'retrying',
+                assetId: 'asset-A',
+                generation: 0,
+                sparseHydration: false,
+                promise: null,
+                cancel: cancelSpy
+            },
             _pendingSparseHydration: false,
             _cancelOpenRetry: cloudPluginOpenMethods._cancelOpenRetry,
             _openAssetInternal: jest.fn().mockResolvedValue(undefined)
@@ -226,7 +245,7 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
 
         await cloudPluginOpenMethods.openAsset.call(host, 'asset-B');
         expect(cancelSpy).toHaveBeenCalledTimes(1);
-        expect(host._openRetryAssetId).toBeNull();
+        expect(host._openAssetState.kind).toBe('idle');
     });
 
     test('Item 6: reconnectAfterTimeout stops liveness intervals before nulling _ws', () => {

@@ -54,12 +54,7 @@ import {
     type FolderSourceFormat
 } from './folder-source';
 import { compilationPlan, type CompileEditStamp } from './edit-intent';
-import {
-    jsonToYDoc,
-    fromYDrawing,
-    fromYType,
-    getYPath
-} from './change-bridge-ydoc';
+import { jsonToYDoc, fromYDrawing, getYPath } from './change-bridge-ydoc';
 import {
     describeDrawingStationViolation,
     describeRestingDrawingViolation,
@@ -4678,9 +4673,11 @@ class FontManager {
                 return false;
             }
 
-            const dirtyGlyph = this.currentFont.fontModel?.glyphs?.find(
-                (glyph: any) => glyph?.name === activeDirtyGlyphName
-            );
+            const dirtyGlyph =
+                this.currentFont.fontModel?.findGlyph?.(activeDirtyGlyphName) ??
+                this.currentFont.fontModel?.glyphs?.find(
+                    (glyph: any) => glyph?.name === activeDirtyGlyphName
+                );
             if (!dirtyGlyph) {
                 return false;
             }
@@ -6470,14 +6467,50 @@ class FontManager {
         fontCompilation?.setWorkerCacheDocumentReady(false);
     }
 
+    private readBridgeDrawingYValue(
+        glyphName: string,
+        drawingId: string
+    ): unknown {
+        const bridge = window.patchSyncEngine as
+            | (typeof window.patchSyncEngine & {
+                  getAwakeDrawingYValue?: (
+                      glyphName: string,
+                      drawingId: string
+                  ) => unknown;
+                  getYValue?: (path: Array<string | number>) => unknown;
+                  isGlyphDocAwake?: (glyphName: string) => boolean;
+              })
+            | undefined;
+        if (!bridge?.fontMap) {
+            return undefined;
+        }
+        if (typeof bridge.getAwakeDrawingYValue === 'function') {
+            return bridge.getAwakeDrawingYValue(glyphName, drawingId);
+        }
+        if (typeof bridge.getYValue === 'function') {
+            if (
+                typeof bridge.isGlyphDocAwake === 'function' &&
+                !bridge.isGlyphDocAwake(glyphName)
+            ) {
+                return undefined;
+            }
+            return bridge.getYValue(['glyphs', glyphName, 'layers', drawingId]);
+        }
+        return getYPath(bridge.fontMap, [
+            'glyphs',
+            glyphName,
+            'layers',
+            drawingId
+        ]);
+    }
+
     private workerDrawingTargetsAreResting(
         drawingTargets: WorkerReplayTarget[]
     ): boolean {
         if (!drawingTargets.length) {
             return true;
         }
-        const fontMap = window.patchSyncEngine?.fontMap;
-        if (!fontMap) {
+        if (!window.patchSyncEngine?.fontMap) {
             return true;
         }
 
@@ -6485,12 +6518,10 @@ class FontManager {
             if (!target?.glyphName || !target?.layerId) {
                 continue;
             }
-            const drawingValue = getYPath(fontMap, [
-                'glyphs',
+            const drawingValue = this.readBridgeDrawingYValue(
                 target.glyphName,
-                'layers',
                 target.layerId
-            ]);
+            );
             if (drawingValue === undefined || drawingValue === null) {
                 continue;
             }
@@ -6951,9 +6982,11 @@ class FontManager {
             }
             seenTargets.add(fingerprintKey);
 
-            const modelGlyph = currentFont.fontModel?.glyphs?.find(
-                (entry: any) => entry?.name === glyphName
-            );
+            const modelGlyph =
+                currentFont.fontModel?.findGlyph?.(glyphName) ??
+                currentFont.fontModel?.glyphs?.find(
+                    (entry: any) => entry?.name === glyphName
+                );
             const rawModelGlyph = modelGlyph as any;
             const modelDrawing =
                 rawModelGlyph?.data?.layers?.find(
@@ -7001,8 +7034,7 @@ class FontManager {
         removedFingerprintKeys: string[];
     } | null {
         const currentFont = this.currentFont;
-        const fontMap = window.patchSyncEngine?.fontMap;
-        if (!currentFont || !fontMap) {
+        if (!currentFont || !window.patchSyncEngine?.fontMap) {
             return null;
         }
 
@@ -7026,50 +7058,23 @@ class FontManager {
             }
             seenTargets.add(fingerprintKey);
 
-            const bridgeDrawing = getYPath(fontMap, [
-                'glyphs',
+            const bridgeDrawing = this.readBridgeDrawingYValue(
                 glyphName,
-                'layers',
                 drawingId
-            ]);
-            if (!bridgeDrawing) {
+            );
+            if (bridgeDrawing === undefined || bridgeDrawing === null) {
                 removedFingerprintKeys.push(fingerprintKey);
                 continue;
             }
 
-            const rawDrawingData = fromYType(bridgeDrawing) as Babelfont.Layer;
-            let serializedDrawing = this.serializeDrawingForStorage(
+            const rawDrawingData = fromYDrawing(
+                bridgeDrawing
+            ) as Babelfont.Layer;
+            const serializedDrawing = this.serializeDrawingForStorage(
                 glyphName,
                 drawingId,
                 rawDrawingData
             );
-            const modelGlyph = currentFont.fontModel?.glyphs?.find(
-                (entry: any) => entry?.name === glyphName
-            );
-            const modelDrawing = modelGlyph?.drawings?.find(
-                (entry: any) => entry?.id === drawingId
-            );
-            const rawModelDrawingData =
-                typeof modelDrawing?.toJSON === 'function'
-                    ? modelDrawing.toJSON()
-                    : modelDrawing;
-            const modelSerializedDrawing = rawModelDrawingData
-                ? this.serializeDrawingForStorage(
-                      glyphName,
-                      drawingId,
-                      rawModelDrawingData
-                  )
-                : null;
-            if (
-                serializedDrawing &&
-                modelSerializedDrawing &&
-                Array.isArray(modelSerializedDrawing.shapes) &&
-                modelSerializedDrawing.shapes.length > 0 &&
-                (!Array.isArray(serializedDrawing.shapes) ||
-                    serializedDrawing.shapes.length === 0)
-            ) {
-                serializedDrawing = modelSerializedDrawing;
-            }
             if (!serializedDrawing) {
                 return null;
             }
@@ -8293,7 +8298,8 @@ class FontManager {
      * one drops the overlay.
      */
     async stageRemoteCascadePreview(
-        targets: WorkerReplayTarget[]
+        targets: WorkerReplayTarget[],
+        options?: { shouldCommit?: () => boolean }
     ): Promise<boolean> {
         if (!this.currentFont || !fontCompilation?.isInitialized) {
             return false;
@@ -8308,12 +8314,21 @@ class FontManager {
                 break;
             }
             await pending.catch(() => undefined);
+            if (options?.shouldCommit && !options.shouldCommit()) {
+                return false;
+            }
+        }
+        if (options?.shouldCommit && !options.shouldCommit()) {
+            return false;
         }
         const updates = this.collectChangedDrawingUpdatesFromTargets(targets, {
             skipFingerprintBaseline: true,
             compileFacing: true
         });
         if (!updates?.length) {
+            return false;
+        }
+        if (options?.shouldCommit && !options.shouldCommit()) {
             return false;
         }
         return this.submitDrawingUpdatesToWorkerPreview(updates);
@@ -8453,9 +8468,11 @@ class FontManager {
             return false;
         }
 
-        const glyph = this.currentFont.fontModel?.glyphs?.find(
-            (entry: any) => entry?.name === glyphName
-        );
+        const glyph =
+            this.currentFont.fontModel?.findGlyph?.(glyphName) ??
+            this.currentFont.fontModel?.glyphs?.find(
+                (entry: any) => entry?.name === glyphName
+            );
         const drawing = glyph?.drawings?.find(
             (entry: any) => entry?.id === drawingId
         );

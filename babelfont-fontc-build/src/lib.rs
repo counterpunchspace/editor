@@ -8449,6 +8449,32 @@ fn refresh_top_level_caches_from_ydoc<T: ReadTxn>(txn: &T, keys: &[&str]) -> Res
     refresh_top_level_caches_from_values(&values)
 }
 
+/// Exclude top-level keys already handled by a dedicated in-place cache
+/// refresher in this `apply_yjs_update` transaction so
+/// `refresh_top_level_caches_from_values` does not redundantly wipe
+/// `FONT_CACHE`, `SUBSET_FONT_CACHE`, `FILTERED_FONT_CACHE`, and layout-closure
+/// caches.
+fn filter_unhandled_top_level_values<'a>(
+    top_level_values: Vec<(&'a str, Option<serde_json::Value>)>,
+    refresh_masters: bool,
+    refresh_feature_caches: bool,
+    refresh_master_kerning: bool,
+    refresh_kern_groups: bool,
+    exclude_axes: bool,
+) -> Vec<(&'a str, Option<serde_json::Value>)> {
+    top_level_values
+        .into_iter()
+        .filter(|(key, _)| {
+            !(exclude_axes && *key == "axes")
+                && !(*key == "masters" && refresh_masters)
+                && !(*key == "features" && refresh_feature_caches)
+                && !(*key == "format_specific" && refresh_master_kerning)
+                && !((*key == "first_kern_groups" || *key == "second_kern_groups")
+                    && refresh_kern_groups)
+        })
+        .collect()
+}
+
 fn refresh_top_level_caches_from_values(
     values: &[(&str, Option<serde_json::Value>)],
 ) -> Result<(), JsValue> {
@@ -9393,9 +9419,17 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     )?;
                 }
             }
-            if !top_level_values.is_empty() {
+            let extra_top_level_values = filter_unhandled_top_level_values(
+                top_level_values,
+                refresh_masters,
+                refresh_feature_caches,
+                refresh_master_kerning,
+                refresh_kern_groups,
+                false,
+            );
+            if !extra_top_level_values.is_empty() {
                 let _patch_span = PerfSpan::start("apply_yjs_update.top_level_refresh");
-                refresh_top_level_caches_from_values(&top_level_values)?;
+                refresh_top_level_caches_from_values(&extra_top_level_values)?;
             }
             // A packet of keys no compile cache reads (revision stamps,
             // font dependencies) says so explicitly; it is applied above so
@@ -9420,18 +9454,14 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             // layerTargets; fall back to whole-glyph snapshots only for changed
             // glyphs that are not represented by a layer target.
             if !glyph_renames.is_empty() {
-                let extra_top_level_values: Vec<(&str, Option<serde_json::Value>)> =
-                    top_level_values
-                        .into_iter()
-                        .filter(|(key, _)| {
-                            *key != "axes"
-                                && !(*key == "masters" && refresh_masters)
-                                && !(*key == "features" && refresh_feature_caches)
-                                && !(*key == "format_specific" && refresh_master_kerning)
-                                && !((*key == "first_kern_groups" || *key == "second_kern_groups")
-                                    && refresh_kern_groups)
-                        })
-                        .collect();
+                let extra_top_level_values = filter_unhandled_top_level_values(
+                    top_level_values,
+                    refresh_masters,
+                    refresh_feature_caches,
+                    refresh_master_kerning,
+                    refresh_kern_groups,
+                    true,
+                );
                 let kern_masters_json = if refresh_master_kerning && !refresh_masters {
                     masters_json.clone()
                 } else {
@@ -9906,11 +9936,14 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 // Refresh any other top-level font fields (upm, names, instances,
                 // format_specific, glyphOrder, etc.) that traveled in the same
                 // transaction as glyph/layer edits.
-                let extra_top_level_values: Vec<(&str, Option<serde_json::Value>)> =
-                    top_level_values
-                        .into_iter()
-                        .filter(|(key, _)| *key != "axes")
-                        .collect();
+                let extra_top_level_values = filter_unhandled_top_level_values(
+                    top_level_values,
+                    refresh_masters,
+                    refresh_feature_caches,
+                    refresh_master_kerning,
+                    refresh_kern_groups,
+                    true,
+                );
                 if !extra_top_level_values.is_empty() {
                     let _patch_span = PerfSpan::start("apply_yjs_update.partial_top_level_refresh");
                     refresh_top_level_caches_from_values(&extra_top_level_values)?;
@@ -16052,6 +16085,157 @@ mod tests {
             assert_eq!(group, &vec![SmolStr::from("A")]);
             assert_eq!(test_cached_layer_width(subset_font, "A"), 610.0);
         }
+
+        clear_font_cache();
+    }
+
+    #[test]
+    fn apply_yjs_update_handled_top_level_hints_preserve_font_cache_and_closure() {
+        clear_font_cache();
+
+        let mut font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        font_json["second_kern_groups"] = json!({ "A": ["A"] });
+        store_font_from_value(font_json.clone()).unwrap();
+
+        let subset_font: babelfont::Font = serde_json::from_value(font_json.clone()).unwrap();
+        store_subset_font_cache("A", &subset_font).unwrap();
+        *LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap() = Some("test-closure-key".to_string());
+
+        let author_doc = Doc::new();
+        let font_map = author_doc.get_or_insert_map("font");
+        let layer_map: yrs::MapRef;
+        let group_members: yrs::ArrayRef;
+        let format_specific_map: yrs::MapRef;
+        {
+            let mut txn = author_doc.transact_mut();
+            let glyphs_map: yrs::MapRef =
+                font_map.insert(&mut txn, "glyphs", MapPrelim::<Any>::new());
+            let glyph_map: yrs::MapRef = glyphs_map.insert(&mut txn, "A", MapPrelim::<Any>::new());
+            let layers_map: yrs::MapRef =
+                glyph_map.insert(&mut txn, "layers", MapPrelim::<Any>::new());
+            layer_map = layers_map.insert(&mut txn, "layer-1", MapPrelim::<Any>::new());
+            layer_map.insert(&mut txn, "id", "layer-1");
+            insert_test_station_link(&mut txn, &layer_map);
+            layer_map.insert(&mut txn, "width", Any::Number(600.0));
+            layer_map.insert(&mut txn, "shapes", ArrayPrelim::from(Vec::<Any>::new()));
+            layer_map.insert(&mut txn, "anchors", ArrayPrelim::from(Vec::<Any>::new()));
+
+            let groups: yrs::MapRef =
+                font_map.insert(&mut txn, "second_kern_groups", MapPrelim::<Any>::new());
+            group_members = groups.insert(&mut txn, "A", ArrayPrelim::from(vec![Any::from("A")]));
+            format_specific_map =
+                font_map.insert(&mut txn, "format_specific", MapPrelim::<Any>::new());
+        }
+
+        let initial_update = author_doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let worker_doc = Doc::new();
+        {
+            let update = yrs::Update::decode_v1(initial_update.as_slice()).unwrap();
+            let mut txn = worker_doc.transact_mut();
+            txn.apply_update(update);
+        }
+        link_test_drawings_to_station(&worker_doc);
+        *Y_DOC.lock().unwrap() = Some(worker_doc);
+
+        // 1. Pure non-glyph update with kerning-value + top-level:format_specific
+        //    must NOT run refresh_top_level_caches_from_values and wipe FONT_CACHE or closure.
+        let sv1 = author_doc.transact().state_vector();
+        {
+            let mut txn = author_doc.transact_mut();
+            let rtl_map: yrs::MapRef = format_specific_map.insert(
+                &mut txn,
+                "com.schriftgestalt.Glyphs.kerningRTL",
+                MapPrelim::<Any>::new(),
+            );
+            rtl_map.insert(&mut txn, "m01", Any::String("{}".into()));
+        }
+        let update1 = author_doc.transact().encode_diff_v1(&sv1);
+        let result1_json = apply_yjs_update(
+            update1.as_slice(),
+            r#"{
+                "changedGlyphs": [],
+                "layerTargets": [],
+                "nonGlyphChangeHints": ["kerning-value", "top-level:format_specific"],
+                "invalidateLayoutClosure": false
+            }"#,
+        )
+        .unwrap();
+        let result1: serde_json::Value = serde_json::from_str(&result1_json).unwrap();
+        assert_eq!(
+            result1["workerCacheStatus"]["layoutClosureCleared"],
+            json!(false)
+        );
+        assert!(
+            FONT_CACHE.lock().unwrap().is_some(),
+            "FONT_CACHE must remain warm after kerning-value + top-level:format_specific"
+        );
+        assert_eq!(
+            LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().as_deref(),
+            Some("test-closure-key")
+        );
+
+        // 2. Partial layer + kerning-groups + top-level:second_kern_groups
+        //    must keep FONT_CACHE, SUBSET_FONT_CACHE, and layout closure warm.
+        let sv2 = author_doc.transact().state_vector();
+        {
+            let mut txn = author_doc.transact_mut();
+            layer_map.insert(&mut txn, "width", Any::Number(615.0));
+            group_members.push_back(&mut txn, Any::from("Adieresis"));
+        }
+        let update2 = author_doc.transact().encode_diff_v1(&sv2);
+        let result2_json = apply_yjs_update(
+            update2.as_slice(),
+            r#"{
+                "changedGlyphs": ["A"],
+                "layerTargets": [{ "glyphName": "A", "layerId": "layer-1" }],
+                "nonGlyphChangeHints": ["kerning-groups", "top-level:second_kern_groups"],
+                "invalidateLayoutClosure": false
+            }"#,
+        )
+        .unwrap();
+        let result2: serde_json::Value = serde_json::from_str(&result2_json).unwrap();
+        assert_eq!(
+            result2["workerCacheStatus"]["layoutClosureCleared"],
+            json!(false)
+        );
+        assert!(
+            FONT_CACHE.lock().unwrap().is_some(),
+            "FONT_CACHE must remain warm after partial layer + kerning-groups + top-level:second_kern_groups"
+        );
+        assert!(
+            SUBSET_FONT_CACHE.lock().unwrap().is_some(),
+            "SUBSET_FONT_CACHE must remain warm"
+        );
+        assert_eq!(
+            LAST_LAYOUT_CLOSURE_CACHE_KEY.lock().unwrap().as_deref(),
+            Some("test-closure-key")
+        );
+
+        // 3. Pure non-glyph update with top-level:axes must still clear caches
+        //    (axes is NOT excluded in the pure non-glyph branch).
+        let sv3 = author_doc.transact().state_vector();
+        {
+            let mut txn = author_doc.transact_mut();
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+        }
+        let update3 = author_doc.transact().encode_diff_v1(&sv3);
+        let result3_json = apply_yjs_update(
+            update3.as_slice(),
+            r#"{
+                "changedGlyphs": [],
+                "layerTargets": [],
+                "nonGlyphChangeHints": ["top-level:axes"]
+            }"#,
+        )
+        .unwrap();
+        let result3: serde_json::Value = serde_json::from_str(&result3_json).unwrap();
+        assert_eq!(
+            result3["workerCacheStatus"]["layoutClosureCleared"],
+            json!(true)
+        );
+        assert!(FONT_CACHE.lock().unwrap().is_none());
 
         clear_font_cache();
     }

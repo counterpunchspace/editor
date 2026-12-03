@@ -219,8 +219,7 @@ describe('Mega-Round 6 cloud collab audit fixes', () => {
         await expect(trackedPromise).rejects.toThrow(
             'ClockGapError: missing update'
         );
-        expect(sync._awaitingFullState).toBe(false);
-        expect(sync._inboundTransferId).toBeNull();
+        expect(sync.fullStateBootstrapState.kind).toBe('failed');
         sync.destroy();
     });
 

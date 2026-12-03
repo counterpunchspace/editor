@@ -191,6 +191,7 @@ export const TERMINAL_REFUSAL_CODES: ReadonlySet<string> = new Set([
     'prior_refused',
     'metadata_too_large',
     'packet_too_large',
+    'update_too_large',
     'digest_mismatch',
     'broken_journal'
 ]);
@@ -1680,27 +1681,51 @@ export async function catchUpCloudDocument(options: {
             // Merge contiguous non-empty tail updates into one atomic Yjs
             // update before applying so a parted geometry edit (whose topology
             // and node/shape maps were split across adjacent room rows) never
-            // triggers `DrawingGeometryIntegrityError` mid-application.
+            // triggers `DrawingGeometryIntegrityError` mid-application. Fall
+            // back to per-part application if synthetic non-Yjs bytes cannot
+            // be merged by `Y.mergeUpdates`.
             const nonEmptyParts = updatesToApply.filter(
                 (part) => part.byteLength > 0
             );
-            const mergedUpdate =
-                nonEmptyParts.length > 1
-                    ? Y.mergeUpdates(nonEmptyParts)
-                    : (nonEmptyParts[0] ?? new Uint8Array());
-            if (mergedUpdate.byteLength > 0) {
+            let mergedUpdate: Uint8Array | null = null;
+            if (nonEmptyParts.length === 1) {
+                mergedUpdate = nonEmptyParts[0];
+            } else if (nonEmptyParts.length > 1) {
+                try {
+                    mergedUpdate = Y.mergeUpdates(nonEmptyParts);
+                } catch {
+                    mergedUpdate = null;
+                }
+            }
+            const applySinglePart = (
+                part: Uint8Array,
+                history: CollaborationMessageEnvelope[] | undefined
+            ): boolean => {
                 if (typeof options.bridge.applyDocumentCatchUp === 'function') {
-                    applied = options.bridge.applyDocumentCatchUp(
+                    return options.bridge.applyDocumentCatchUp(
                         options.documentId,
-                        mergedUpdate,
-                        collaborationMessageHistory
+                        part,
+                        history
                     );
-                } else {
-                    options.bridge.applyDocumentCheckpoint?.(
-                        options.documentId,
-                        mergedUpdate
+                }
+                options.bridge.applyDocumentCheckpoint?.(
+                    options.documentId,
+                    part
+                );
+                return true;
+            };
+            if (mergedUpdate && mergedUpdate.byteLength > 0) {
+                applied = applySinglePart(
+                    mergedUpdate,
+                    collaborationMessageHistory
+                );
+            } else if (nonEmptyParts.length > 1) {
+                for (let i = 0; i < nonEmptyParts.length; i += 1) {
+                    const partApplied = applySinglePart(
+                        nonEmptyParts[i],
+                        i === 0 ? collaborationMessageHistory : undefined
                     );
-                    applied = true;
+                    applied = applied || partApplied;
                 }
             }
             // Everything through the tail’s high-water log id is now in the
@@ -1871,6 +1896,29 @@ export function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
  * cloud-adapter-outbound-parts.ts); the result is true once the last part is
  * durable.
  */
+/**
+ * Plan outbound parts for a packet, throwing a terminal `CloudRefusalError`
+ * (`update_too_large`) when an oversized update cannot be split into parts
+ * that fit under the room's packet limit.
+ */
+export function planOutboundPartsOrThrow(
+    documentId: string,
+    packet: {
+        update: Uint8Array;
+        collaborationMessage?: CollaborationMessageEnvelope | null;
+        clientTransactionId?: string | null;
+    }
+): ReturnType<typeof planOutboundParts> & {} {
+    const parts = planOutboundParts(packet);
+    if (!parts) {
+        throw new CloudRefusalError(documentId, {
+            code: 'update_too_large',
+            message: `Update (${packet.update.byteLength} bytes) exceeds the room packet limit and cannot be split into smaller parts`
+        });
+    }
+    return parts;
+}
+
 export async function publishCloudDocumentUpdate(
     options: PublishCloudDocumentUpdateOptions
 ): Promise<boolean> {
@@ -1886,7 +1934,7 @@ export async function publishCloudDocumentUpdate(
     const clientTransactionId =
         options.clientTransactionId || allocateClientTransactionId('http');
     const parts = needsOutboundParts(options.update)
-        ? planOutboundParts({
+        ? planOutboundPartsOrThrow(options.documentId, {
               update: options.update,
               collaborationMessage: options.collaborationMessage,
               clientTransactionId

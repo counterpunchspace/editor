@@ -881,6 +881,129 @@ export async function readFuzzConvergeState(
                     roomMeta
                 };
             }
+            const currentFont = w.currentFontModel;
+            // Cache `(revisionStamp, snapshotHash)` per window for digest-only
+            // / unchanged-hash converge polls so already-converged windows skip
+            // walking and re-hashing the full model while still reporting live
+            // `broken`, `pendingTargets`, `pendingChecks`, and
+            // `hasCatchUpInFlight` on every poll.
+            type ConvergeDigestCache = {
+                bridge: unknown;
+                font: unknown;
+                mut: number;
+                revisionStamp: string | null;
+                snapshotHash: string | null;
+            };
+            let digestCache = w.__fuzzConvergeDigestCache as
+                ConvergeDigestCache | undefined;
+            if (!digestCache || digestCache.bridge !== bridge) {
+                digestCache = {
+                    bridge,
+                    font: currentFont,
+                    mut: 0,
+                    revisionStamp: null,
+                    snapshotHash: null
+                };
+                w.__fuzzConvergeDigestCache = digestCache;
+                const bump = () => {
+                    if (w.__fuzzConvergeDigestCache === digestCache) {
+                        digestCache!.mut += 1;
+                    }
+                };
+                if (typeof bridge?.onCommittedChange === 'function') {
+                    bridge.onCommittedChange(bump);
+                }
+                if (typeof bridge?.onLocalUpdate === 'function') {
+                    bridge.onLocalUpdate(bump);
+                }
+                if (typeof bridge?.onDocumentLoaded === 'function') {
+                    bridge.onDocumentLoaded(bump);
+                }
+                if (!w.__fuzzConvergeEventsBound) {
+                    w.__fuzzConvergeEventsBound = true;
+                    const bumpCurrent = () => {
+                        const cur = w.__fuzzConvergeDigestCache as
+                            ConvergeDigestCache | undefined;
+                        if (cur) {
+                            cur.mut += 1;
+                        }
+                    };
+                    for (const ev of [
+                        'glyphModified',
+                        'fontModelUpdated',
+                        'fontInfoUpdated',
+                        'kerningUpdated',
+                        'fontModelReady'
+                    ]) {
+                        window.addEventListener(ev, bumpCurrent);
+                    }
+                }
+            } else if (digestCache.font !== currentFont) {
+                digestCache.font = currentFont;
+                digestCache.mut += 1;
+                digestCache.revisionStamp = null;
+                digestCache.snapshotHash = null;
+            }
+            const changeLogArr =
+                typeof bridge?.getChangeLog === 'function'
+                    ? (bridge.getChangeLog() as Array<{
+                          seq?: number;
+                          id?: string;
+                      }>)
+                    : [];
+            const lastChange = changeLogArr.length
+                ? changeLogArr[changeLogArr.length - 1]
+                : null;
+            const collabLogArr =
+                typeof bridge?.getCollaborationLog === 'function'
+                    ? (bridge.getCollaborationLog() as Array<{ id?: string }>)
+                    : [];
+            const lastCollab = collabLogArr.length
+                ? collabLogArr[collabLogArr.length - 1]
+                : null;
+            const adapterLogIds = session?._adapters
+                ? [...session._adapters.entries()]
+                      .map(
+                          ([docId, adapter]: [string, any]) =>
+                              `${docId}:${adapter?._appliedLogId ?? -1}`
+                      )
+                      .sort()
+                      .join(',')
+                : '';
+            const revisionStamp = [
+                digestCache.mut,
+                changeLogArr.length,
+                lastChange?.seq ?? lastChange?.id ?? '',
+                collabLogArr.length,
+                lastCollab?.id ?? '',
+                bridge?.listLiveGlyphDocumentIds?.()?.length ?? -1,
+                bridge?._depsVersion ?? 0,
+                bridge?._glyphRevisionArrivals ?? 0,
+                bridge?._glyphRevisionClock ?? 0,
+                currentFont?.glyphs?.length ?? 0,
+                currentFont?.stations?.length ?? 0,
+                w.fontManager?.currentFont?.compileRequestVersion ?? 0,
+                pendingTargets.length,
+                pendingChecks.length,
+                hasCatchUpInFlight ? 1 : 0,
+                adapterLogIds
+            ].join('|');
+            if (
+                (digestOnly || skipSnapshotIfHash !== null) &&
+                digestCache.revisionStamp === revisionStamp &&
+                digestCache.snapshotHash !== null &&
+                (digestOnly || digestCache.snapshotHash === skipSnapshotIfHash)
+            ) {
+                return {
+                    snapshot: null,
+                    snapshotHash: digestCache.snapshotHash,
+                    broken,
+                    pendingTargets,
+                    pendingChecks,
+                    hasCatchUpInFlight,
+                    roomMeta
+                };
+            }
             const round = (value: unknown) =>
                 typeof value === 'number'
                     ? Math.round(value * 1000) / 1000
@@ -1302,6 +1425,7 @@ export async function readFuzzConvergeState(
                 .join('\u0001');
             const encoded = new TextEncoder().encode(canonical);
             let snapshotHash: string;
+            const mutBeforeHash = digestCache.mut;
             if (crypto?.subtle?.digest) {
                 const digest = await crypto.subtle.digest('SHA-256', encoded);
                 snapshotHash = Array.from(new Uint8Array(digest))
@@ -1314,6 +1438,10 @@ export async function readFuzzConvergeState(
                     hash = Math.imul(hash, 16777619);
                 }
                 snapshotHash = `fnv32:${encoded.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+            }
+            if (digestCache.mut === mutBeforeHash) {
+                digestCache.revisionStamp = revisionStamp;
+                digestCache.snapshotHash = snapshotHash;
             }
             return {
                 snapshot:

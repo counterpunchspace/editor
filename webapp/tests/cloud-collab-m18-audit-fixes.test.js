@@ -384,10 +384,15 @@ describe('Mega-Round 18 cloud-collab audit fixes', () => {
         const sync = new WindowSync(bridge, 'test-m18-ws');
         try {
             const payload = new Uint8Array([9, 8, 7]);
+            sync.requestFullState();
+            sync._acceptInboundTransfer('transfer-m18');
             sync._rememberSnapshotDocuments([
                 { documentId: 'glyph:g1', state: payload }
             ]);
-            expect(sync._inboundSeedDocuments[0].bytes).toBe(payload);
+            expect(sync.fullStateBootstrapState.kind).toBe('receiving');
+            expect(sync.fullStateBootstrapState.seedDocuments[0].bytes).toBe(
+                payload
+            );
 
             // #1113.9: timing disabled skips _logTiming stats computation.
             const logTimingSpy = jest.spyOn(sync, '_logTiming');

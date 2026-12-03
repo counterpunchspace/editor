@@ -68,7 +68,6 @@ import {
 import {
     CloudPartedInboundBuffer,
     needsOutboundParts,
-    planOutboundParts,
     type CloudOutboundWirePart
 } from './cloud-adapter-outbound-parts';
 import {
@@ -182,6 +181,7 @@ import {
     isTerminalDocumentError,
     isTransientRoomHttpAnswer,
     parseRequiredJsonResponse,
+    planOutboundPartsOrThrow,
     refreshEditorAfterGlyphDocumentCatchUp,
     relayGlyphStateToLinkedWindows,
     rememberLoadedDocumentLogCursor,
@@ -487,7 +487,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _unsentRowsAwaitingRoomState: CloudOutboundUpdatePacket[] = [];
     private _durableWaiters: Array<() => void> = [];
     private _walUnsubscribe: (() => void) | null = null;
-    private _wal: CloudDurableWal;
+    private _walInstance: CloudDurableWal | null = null;
     private readonly _ownsWal: boolean;
     private _pendingInboundUpdates: CloudLiveUpdateMessage[] = [];
     private _inboundFlushScheduled = false;
@@ -566,7 +566,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._onTransferActivityChange =
             options.onTransferActivityChange ?? null;
         this._ownsWal = !options.wal;
-        this._wal = options.wal ?? new CloudDurableWal();
+        this._walInstance = options.wal ?? null;
         this._refreshCredentials = options.refreshCredentials ?? null;
         this._onWriteAccessLost = options.onWriteAccessLost ?? null;
         this._isReadOnlyOption = options.isReadOnly ?? null;
@@ -600,6 +600,17 @@ export class CloudAdapter implements FileSystemAdapter {
         this._outboundQueueState = next;
     }
 
+    private get _wal(): CloudDurableWal {
+        if (!this._walInstance) {
+            this._walInstance = new CloudDurableWal();
+        }
+        return this._walInstance;
+    }
+
+    private set _wal(wal: CloudDurableWal) {
+        this._walInstance = wal;
+    }
+
     private _transitionLifecycle(next: ConnectionLifecycleState): void {
         const prev = this._lifecycleState;
         if (prev === next) {
@@ -610,6 +621,14 @@ export class CloudAdapter implements FileSystemAdapter {
             prev.timer = null;
         }
         this._lifecycleState = next;
+        if (
+            this._lastEmittedStatus === 'error' &&
+            next.kind !== 'stopped' &&
+            next.kind !== 'reconnecting'
+        ) {
+            this._lastEmittedStatus =
+                next.kind === 'live' ? 'connected' : next.kind;
+        }
     }
 
     private _isStopped(): boolean {
@@ -1557,8 +1576,8 @@ export class CloudAdapter implements FileSystemAdapter {
         this._setStatus('disconnected');
         this._walUnsubscribe?.();
         this._walUnsubscribe = null;
-        if (this._ownsWal) {
-            this._wal.close?.();
+        if (this._ownsWal && this._walInstance) {
+            this._walInstance.close?.();
         }
         this._flushDurableWaiters();
     }
@@ -4346,14 +4365,31 @@ export class CloudAdapter implements FileSystemAdapter {
     ): boolean {
         if (!this._bridge) return false;
         if (update.length === 0) return true;
-        try {
-            this._bridge.applyRemoteUpdate(
+        const runApply = (): void => {
+            this._bridge!.applyRemoteUpdate(
                 update,
                 undefined,
                 remoteCollaborationMessages,
                 this._documentId,
                 { captureInUndo: false, fromCollaborator: true }
             );
+        };
+        try {
+            try {
+                runApply();
+            } catch (err) {
+                if (
+                    err instanceof ClockGapError &&
+                    this._partedInbound.size > 0
+                ) {
+                    if (!this._flushHeldParts()) {
+                        return false;
+                    }
+                    runApply();
+                } else {
+                    throw err;
+                }
+            }
             // The integrity gate threw had anything stayed pending, so these
             // are applied bytes. Relay them even when this document did not
             // change: a linked window may not have them yet.
@@ -4554,8 +4590,18 @@ export class CloudAdapter implements FileSystemAdapter {
         for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
             const packet = packets[packetIndex];
             if (needsOutboundParts(packet.update)) {
-                const parts = planOutboundParts(packet);
-                if (parts && parts.length > 1) {
+                let parts: CloudOutboundWirePart[];
+                try {
+                    parts = planOutboundPartsOrThrow(this._documentId, packet);
+                } catch (error) {
+                    if (!(error instanceof CloudRefusalError)) {
+                        throw error;
+                    }
+                    restoreUnsent(packetIndex);
+                    this._haltOutbound(error);
+                    return;
+                }
+                if (parts.length > 1) {
                     // Send it alone, part by part; what follows waits.
                     restoreUnsent(packetIndex + 1);
                     this._startPartedOutbound(packet, parts);
@@ -5070,9 +5116,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 return;
             }
         }
-        if (!this._partedInbound.size) {
-            this._partedHeldFromLogId = null;
-        }
+        this._partedHeldFromLogId = this._partedInbound.earliestHeldLogId();
 
         for (let index = 0; index < messages.length; index += 1) {
             const message = messages[index];
@@ -5106,36 +5150,21 @@ export class CloudAdapter implements FileSystemAdapter {
                 );
                 return;
             }
-            const envelopes = message.collaborationMessages?.length
-                ? message.collaborationMessages
-                : undefined;
-            // Held parts are only ever the newest consumed rows: any row that
-            // does not continue that edit (a peer row that may build on it,
-            // our own row, another edit) first applies them, in log order.
-            if (
-                message.ownRow ||
-                !this._partedInbound.continuesHeld(envelopes)
-            ) {
-                if (!this._flushHeldParts()) {
-                    return;
-                }
-            }
             if (message.ownRow) {
                 this._appliedLogId = logId;
                 continue;
             }
+            const envelopes = message.collaborationMessages?.length
+                ? message.collaborationMessages
+                : undefined;
             const accepted = this._partedInbound.accept(
                 message.update,
-                envelopes
+                envelopes,
+                undefined,
+                logId
             );
-            if (accepted.kind === 'hold') {
-                // Consumed but not in the document: `_abandonSocketState`
-                // steps the cursor back to the row before the first held part.
-                if (this._partedHeldFromLogId === null) {
-                    this._partedHeldFromLogId = logId;
-                }
-            } else {
-                this._partedHeldFromLogId = null;
+            this._partedHeldFromLogId = this._partedInbound.earliestHeldLogId();
+            if (accepted.kind === 'apply') {
                 const integrated = this._applyRemoteUpdate(
                     accepted.update,
                     accepted.envelopes,
@@ -5184,11 +5213,6 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         const applied = this._appliedLogId ?? 0;
         if (lastLogId <= applied) {
-            return;
-        }
-        // Our rows come after every held part: those go into the document
-        // before the cursor steps over our rows.
-        if (!this._flushHeldParts()) {
             return;
         }
         // When the ack names where our rows start, a peer row between the

@@ -134,6 +134,9 @@ export type SparseResidencyRelay = {
     previewOnly: boolean;
 };
 
+export type CloudBootstrapGateState =
+    { kind: 'ready' } | { kind: 'holding'; pendingRequests: number };
+
 export type FullStateBootstrapState =
     | { kind: 'idle' }
     | {
@@ -573,8 +576,7 @@ export class WindowSync {
     private _inboundFlushScheduled = false;
     private _sessionId: string;
     private _channelName: string;
-    private _cloudBootstrapReady = true;
-    private _pendingFullStateRequests = 0;
+    private _cloudBootstrapGate: CloudBootstrapGateState = { kind: 'ready' };
     private _residentSnapshotConsumer:
         ((fontData: Record<string, unknown>) => void) | null = null;
     private _pendingResidency: SparseResidencyRelay | null = null;
@@ -808,6 +810,11 @@ export class WindowSync {
         );
     };
 
+    /** Current main-window cloud bootstrap gate state. */
+    get cloudBootstrapGateState(): CloudBootstrapGateState {
+        return this._cloudBootstrapGate;
+    }
+
     /** Current full-state bootstrap lifecycle state. */
     get fullStateBootstrapState(): FullStateBootstrapState {
         return this._fullStateBootstrap;
@@ -851,191 +858,6 @@ export class WindowSync {
             this._fullStateBootstrap.kind === 'seeding' ||
             this._fullStateBootstrap.kind === 'applied'
         );
-    }
-
-    private _ensureReceivingForCompat(): Extract<
-        FullStateBootstrapState,
-        { kind: 'receiving' }
-    > {
-        const state = this._fullStateBootstrap;
-        if (state.kind === 'receiving') {
-            return state;
-        }
-        const receiving: Extract<
-            FullStateBootstrapState,
-            { kind: 'receiving' }
-        > = {
-            kind: 'receiving',
-            transferId: '',
-            residency: null,
-            seedDocuments: state.kind === 'seeding' ? state.seedDocuments : [],
-            glyphCount: 0,
-            resolve:
-                state.kind === 'requested' || state.kind === 'seeding'
-                    ? state.resolve
-                    : null,
-            reject:
-                state.kind === 'requested' || state.kind === 'seeding'
-                    ? state.reject
-                    : null,
-            timer: state.kind === 'requested' ? state.timer : null
-        };
-        this._fullStateBootstrap = receiving;
-        return receiving;
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _awaitingFullState(): boolean {
-        return this._isAwaitingFullState();
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _hasAppliedFullState(): boolean {
-        return this._hasAppliedFullStateSnapshot();
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _inboundTransferId(): string | null {
-        return this._fullStateBootstrap.kind === 'receiving'
-            ? this._fullStateBootstrap.transferId
-            : null;
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _inboundResidency(): SparseResidencyRelay | null {
-        return this._fullStateBootstrap.kind === 'receiving'
-            ? this._fullStateBootstrap.residency
-            : null;
-    }
-
-    private set _inboundResidency(value: SparseResidencyRelay | null) {
-        if (value === null) {
-            if (this._fullStateBootstrap.kind === 'receiving') {
-                this._fullStateBootstrap.residency = null;
-            }
-            return;
-        }
-        this._ensureReceivingForCompat().residency = value;
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _inboundGlyphCount(): number {
-        return this._fullStateBootstrap.kind === 'receiving'
-            ? this._fullStateBootstrap.glyphCount
-            : 0;
-    }
-
-    private set _inboundGlyphCount(value: number) {
-        if (value === 0 && this._fullStateBootstrap.kind !== 'receiving') {
-            return;
-        }
-        this._ensureReceivingForCompat().glyphCount = value;
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _inboundSeedDocuments(): Array<{
-        documentId: string;
-        bytes: Uint8Array;
-    }> {
-        if (
-            this._fullStateBootstrap.kind === 'receiving' ||
-            this._fullStateBootstrap.kind === 'seeding'
-        ) {
-            return this._fullStateBootstrap.seedDocuments;
-        }
-        return [];
-    }
-
-    private set _inboundSeedDocuments(
-        value: Array<{ documentId: string; bytes: Uint8Array }>
-    ) {
-        if (
-            value.length === 0 &&
-            this._fullStateBootstrap.kind !== 'receiving' &&
-            this._fullStateBootstrap.kind !== 'seeding'
-        ) {
-            return;
-        }
-        this._ensureReceivingForCompat().seedDocuments = value;
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _fullStateBootstrapResolve(): (() => void) | null {
-        const state = this._fullStateBootstrap;
-        if (
-            state.kind === 'requested' ||
-            state.kind === 'receiving' ||
-            state.kind === 'seeding'
-        ) {
-            return state.resolve;
-        }
-        return null;
-    }
-
-    private set _fullStateBootstrapResolve(value: (() => void) | null) {
-        const state = this._fullStateBootstrap;
-        if (
-            state.kind === 'requested' ||
-            state.kind === 'receiving' ||
-            state.kind === 'seeding'
-        ) {
-            state.resolve = value;
-        } else if (value) {
-            this._fullStateBootstrap = {
-                kind: 'requested',
-                resolve: value,
-                reject: null,
-                timer: null
-            };
-        }
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _fullStateBootstrapReject(): ((error: unknown) => void) | null {
-        const state = this._fullStateBootstrap;
-        if (
-            state.kind === 'requested' ||
-            state.kind === 'receiving' ||
-            state.kind === 'seeding'
-        ) {
-            return state.reject;
-        }
-        return null;
-    }
-
-    private set _fullStateBootstrapReject(
-        value: ((error: unknown) => void) | null
-    ) {
-        const state = this._fullStateBootstrap;
-        if (
-            state.kind === 'requested' ||
-            state.kind === 'receiving' ||
-            state.kind === 'seeding'
-        ) {
-            state.reject = value;
-        } else if (value) {
-            this._fullStateBootstrap = {
-                kind: 'requested',
-                resolve: null,
-                reject: value,
-                timer: null
-            };
-        }
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _mainPingTimer(): ReturnType<typeof setInterval> | null {
-        return this._mainLiveness.kind === 'linked-alive' ||
-            this._mainLiveness.kind === 'linked-missing'
-            ? this._mainLiveness.pingTimer
-            : null;
-    }
-
-    /** @internal Compatibility projection for legacy tests. */
-    private get _mainLockRelease(): (() => void) | null {
-        return this._mainLiveness.kind === 'main'
-            ? this._mainLiveness.lockRelease
-            : null;
     }
 
     /**
@@ -1642,7 +1464,10 @@ export class WindowSync {
     }
 
     private _rememberSnapshotDocuments(documents: SnapshotDocument[]): void {
-        const receiving = this._ensureReceivingForCompat();
+        if (this._fullStateBootstrap.kind !== 'receiving') {
+            return;
+        }
+        const receiving = this._fullStateBootstrap;
         for (const document of documents) {
             const bytes = toUint8Array(document.state);
             receiving.seedDocuments.push({
@@ -2217,18 +2042,21 @@ export class WindowSync {
      * Later peer updates stay document-scoped.
      */
     notifyCloudBootstrapReady(): void {
-        this._cloudBootstrapReady = true;
-        if (!this._pendingFullStateRequests) {
+        const prev = this._cloudBootstrapGate;
+        this._cloudBootstrapGate = { kind: 'ready' };
+        if (prev.kind !== 'holding' || prev.pendingRequests <= 0) {
             return;
         }
-        this._pendingFullStateRequests = 0;
         void this.sendFullStateSnapshot().catch((error) => {
             console.warn('WindowSync: full-state snapshot failed', error);
         });
     }
 
     notifyCloudBootstrapPending(): void {
-        this._cloudBootstrapReady = false;
+        if (this._cloudBootstrapGate.kind === 'holding') {
+            return;
+        }
+        this._cloudBootstrapGate = { kind: 'holding', pendingRequests: 0 };
     }
 
     /**
@@ -2965,8 +2793,8 @@ export class WindowSync {
                 if (window.windowRole?.isMainWindow?.() !== true) {
                     break;
                 }
-                if (!this._cloudBootstrapReady) {
-                    this._pendingFullStateRequests += 1;
+                if (this._cloudBootstrapGate.kind === 'holding') {
+                    this._cloudBootstrapGate.pendingRequests += 1;
                     break;
                 }
                 void this.sendFullStateSnapshot().catch((error) => {

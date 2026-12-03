@@ -179,11 +179,12 @@ describe('linked window lifecycle', () => {
         );
         expect(linked.mainMissingLatched).toBe(false);
         // No liveness timers that a hidden main tab could miss.
-        expect(main._mainPingTimer).toBeNull();
-        expect(linked._mainPingTimer).toBeNull();
+        expect(main.mainLivenessState.kind).toBe('main');
+        expect(linked.mainLivenessState.kind).toBe('linked-alive');
+        expect(linked.mainLivenessState.pingTimer).toBeNull();
 
         // Main crashes: no closing message, only the lock goes.
-        main._mainLockRelease();
+        main.mainLivenessState.lockRelease();
         await settle();
 
         expect(linked.mainMissingLatched).toBe(true);
@@ -204,7 +205,7 @@ describe('linked window lifecycle', () => {
         await settle();
         expect(becomeMain).not.toHaveBeenCalled();
 
-        main._mainLockRelease();
+        main.mainLivenessState.lockRelease();
         await settle();
         linked.claimMainWindow();
         await settle();

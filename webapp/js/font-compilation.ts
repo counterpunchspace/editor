@@ -664,6 +664,25 @@ export type WorkerDocCacheState =
           reason?: unknown;
       };
 
+export type WorkerRuntimeState =
+    | { kind: 'uninitialized'; worker?: Worker }
+    | {
+          kind: 'initializing';
+          worker: Worker | null;
+          promise: Promise<boolean>;
+      }
+    | { kind: 'ready'; worker: Worker | null }
+    | { kind: 'failed'; reason?: unknown };
+
+export type ReplaceFlushState =
+    | { kind: 'idle' }
+    | {
+          kind: 'flushing';
+          epoch: number;
+          replaceEpoch: number;
+          promise: Promise<unknown>;
+      };
+
 type WorkerDocumentMutationType =
     | 'storeFontJson'
     | 'seedYdoc'
@@ -672,9 +691,7 @@ type WorkerDocumentMutationType =
     | 'applyYjsUpdate';
 
 export class FontCompilation {
-    worker: Worker | null;
-    isInitialized: boolean;
-    initializationPromise: Promise<boolean> | null;
+    private _workerRuntimeState: WorkerRuntimeState;
     connectInterpolation: boolean;
     pendingCompilations: Map<
         number,
@@ -700,13 +717,11 @@ export class FontCompilation {
         string,
         () => Uint8Array | null | undefined
     >;
-    workerDocumentReplaceFlush: Promise<unknown> | null;
+    private _replaceFlushState: ReplaceFlushState;
     compileFeatureOverlay: string;
 
     constructor(options?: { connectInterpolation?: boolean }) {
-        this.worker = null;
-        this.isInitialized = false;
-        this.initializationPromise = null;
+        this._workerRuntimeState = { kind: 'uninitialized' };
         this.connectInterpolation = options?.connectInterpolation ?? true;
         this.pendingCompilations = new Map();
         this.compilationId = 0;
@@ -723,8 +738,84 @@ export class FontCompilation {
         this.pendingWorkerDocumentSyncCount = 0;
         this.pendingWorkerDocumentReplaces = new Map();
         this.pendingWorkerDocumentReaders = new Map();
-        this.workerDocumentReplaceFlush = null;
+        this._replaceFlushState = { kind: 'idle' };
         this.compileFeatureOverlay = '';
+    }
+
+    /** Current explicit state of the worker runtime lifecycle. */
+    get workerRuntimeState(): WorkerRuntimeState {
+        return this._workerRuntimeState;
+    }
+
+    /** Current explicit state of the queued shard-replace flush loop. */
+    get replaceFlushState(): ReplaceFlushState {
+        return this._replaceFlushState;
+    }
+
+    /** Thin projection of the active Web Worker instance. */
+    get worker(): Worker | null {
+        const state = this._workerRuntimeState;
+        if (state.kind === 'ready' || state.kind === 'initializing') {
+            return state.worker;
+        }
+        if (state.kind === 'uninitialized') {
+            return state.worker ?? null;
+        }
+        return null;
+    }
+
+    set worker(nextWorker: Worker | null) {
+        const state = this._workerRuntimeState;
+        if (nextWorker === null) {
+            if (state.kind === 'initializing') {
+                this._workerRuntimeState = { ...state, worker: null };
+            } else {
+                this._workerRuntimeState = { kind: 'uninitialized' };
+            }
+            return;
+        }
+        if (state.kind === 'ready') {
+            this._workerRuntimeState = { kind: 'ready', worker: nextWorker };
+        } else if (state.kind === 'initializing') {
+            this._workerRuntimeState = { ...state, worker: nextWorker };
+        } else {
+            this._workerRuntimeState = {
+                kind: 'uninitialized',
+                worker: nextWorker
+            };
+        }
+    }
+
+    /** Thin projection for whether the worker is initialized and ready. */
+    get isInitialized(): boolean {
+        return this._workerRuntimeState.kind === 'ready';
+    }
+
+    set isInitialized(ready: boolean) {
+        if (ready) {
+            this._workerRuntimeState = { kind: 'ready', worker: this.worker };
+        } else if (this._workerRuntimeState.kind === 'ready') {
+            this._workerRuntimeState = this._workerRuntimeState.worker
+                ? {
+                      kind: 'uninitialized',
+                      worker: this._workerRuntimeState.worker
+                  }
+                : { kind: 'uninitialized' };
+        }
+    }
+
+    /** Thin projection of any in-flight initialization promise. */
+    get initializationPromise(): Promise<boolean> | null {
+        return this._workerRuntimeState.kind === 'initializing'
+            ? this._workerRuntimeState.promise
+            : null;
+    }
+
+    /** Thin projection of any active replace-flush promise. */
+    get workerDocumentReplaceFlush(): Promise<unknown> | null {
+        return this._replaceFlushState.kind === 'flushing'
+            ? this._replaceFlushState.promise
+            : null;
     }
 
     /** Current explicit state of the worker document cache and sync gate. */
@@ -917,6 +1008,7 @@ export class FontCompilation {
             // stale shard ids after this seed.
             this.pendingWorkerDocumentReplaces.clear();
             this.pendingWorkerDocumentReaders.clear();
+            this._replaceFlushState = { kind: 'idle' };
             this._workerDocCacheState = {
                 kind: 'seeding',
                 epoch: state.epoch,
@@ -1382,13 +1474,27 @@ export class FontCompilation {
      * Do not call this from the replace flush itself — it awaits the
      * in-flight seed/apply sync, not this loop.
      */
+    private getCurrentEpochReplaceFlush(): Promise<unknown> | null {
+        if (this._replaceFlushState.kind !== 'flushing') {
+            return null;
+        }
+        if (
+            this._replaceFlushState.epoch !== this._workerDocCacheState.epoch ||
+            this._replaceFlushState.replaceEpoch !==
+                this._workerDocCacheState.replaceEpoch
+        ) {
+            return null;
+        }
+        return this._replaceFlushState.promise;
+    }
+
     async awaitWorkerDocumentReadyForCompile(): Promise<void> {
         await this.awaitWorkerDocumentSync();
         while (
             this.pendingWorkerDocumentReplaces.size > 0 ||
-            this.workerDocumentReplaceFlush
+            this.getCurrentEpochReplaceFlush() !== null
         ) {
-            const flush = this.workerDocumentReplaceFlush;
+            const flush = this.getCurrentEpochReplaceFlush();
             if (flush) {
                 // A replace that failed left the worker without that
                 // document's current state; the compile must not run on it.
@@ -1700,15 +1806,20 @@ export class FontCompilation {
     }
 
     private _ensureWorkerDocumentReplaceFlush(): void {
-        if (this.workerDocumentReplaceFlush) {
-            return;
-        }
         const flushEpoch = this._workerDocCacheState.epoch;
         const flushReplaceEpoch = this._workerDocCacheState.replaceEpoch;
+        if (
+            this._replaceFlushState.kind === 'flushing' &&
+            this._replaceFlushState.epoch === flushEpoch &&
+            this._replaceFlushState.replaceEpoch === flushReplaceEpoch
+        ) {
+            return;
+        }
         const isCurrentFlush = () =>
             this._workerDocCacheState.epoch === flushEpoch &&
             this._workerDocCacheState.replaceEpoch === flushReplaceEpoch;
-        const flush = (async () => {
+        let flush!: Promise<unknown>;
+        flush = (async () => {
             await Promise.resolve();
             try {
                 // Earlier syncs go first; their failure is reported where
@@ -1782,13 +1893,26 @@ export class FontCompilation {
                     }
                 }
             } finally {
-                this.workerDocumentReplaceFlush = null;
-                if (this.pendingWorkerDocumentReplaces.size > 0) {
+                if (
+                    this._replaceFlushState.kind === 'flushing' &&
+                    this._replaceFlushState.promise === flush
+                ) {
+                    this._replaceFlushState = { kind: 'idle' };
+                }
+                if (
+                    isCurrentFlush() &&
+                    this.pendingWorkerDocumentReplaces.size > 0
+                ) {
                     this._ensureWorkerDocumentReplaceFlush();
                 }
             }
         })();
-        this.workerDocumentReplaceFlush = flush;
+        this._replaceFlushState = {
+            kind: 'flushing',
+            epoch: flushEpoch,
+            replaceEpoch: flushReplaceEpoch,
+            promise: flush
+        };
         void flush.catch((error) => {
             if (isCurrentFlush()) {
                 // The worker kept its old documents: compiles stop on them
@@ -1813,23 +1937,29 @@ export class FontCompilation {
     }
 
     async initialize() {
-        if (this.isInitialized) {
+        if (this._workerRuntimeState.kind === 'ready') {
             timelineMark('fontCompilation.initialize.alreadyInitialized');
             return true;
         }
 
-        if (this.initializationPromise) {
+        if (this._workerRuntimeState.kind === 'initializing') {
             timelineMark('fontCompilation.initialize.joinInFlight');
-            return await this.initializationPromise;
+            return await this._workerRuntimeState.promise;
         }
 
-        this.initializationPromise = this.performInitialize();
+        let resolveInit!: (value: boolean) => void;
+        const initPromise = new Promise<boolean>((resolve) => {
+            resolveInit = resolve;
+        });
+        this._workerRuntimeState = {
+            kind: 'initializing',
+            worker: null,
+            promise: initPromise
+        };
 
-        try {
-            return await this.initializationPromise;
-        } finally {
-            this.initializationPromise = null;
-        }
+        const result = await this.performInitialize();
+        resolveInit(result);
+        return result;
     }
 
     private async performInitialize(): Promise<boolean> {
@@ -1890,7 +2020,10 @@ export class FontCompilation {
                 );
                 window.term.echo('');
             }
-            this.isInitialized = false;
+            this._workerRuntimeState = {
+                kind: 'failed',
+                reason: new Error('SharedArrayBuffer not available')
+            };
             return false;
         }
 
@@ -1908,22 +2041,26 @@ export class FontCompilation {
 
             if (prestartedWorker) {
                 activeWorkerRef = prestartedWorker;
-                this.worker = prestartedWorker;
                 window.__fontcWorker = undefined;
                 timelineMark(
                     'fontCompilation.initialize.adoptedPrestartedWorker'
                 );
             } else {
                 activeWorkerRef = new Worker('js/fontc-worker.js');
-                this.worker = activeWorkerRef;
+            }
+            if (this._workerRuntimeState.kind === 'initializing') {
+                this._workerRuntimeState = {
+                    ...this._workerRuntimeState,
+                    worker: activeWorkerRef
+                };
             }
             this.lastEditingSubsetKey = null;
 
-            this.worker.onmessage = (e) => this.handleWorkerMessage(e);
-            this.worker.onerror = (e) => this.handleWorkerError(e);
+            activeWorkerRef.onmessage = (e) => this.handleWorkerMessage(e);
+            activeWorkerRef.onerror = (e) => this.handleWorkerError(e);
 
             timelineMark('fontCompilation.initialize.waitWorkerReady');
-            const activeWorker = this.worker;
+            const activeWorker = activeWorkerRef;
             const ready = await new Promise<boolean>((resolve, reject) => {
                 let checkReady: ((e: MessageEvent) => void) | null = null;
                 let checkError: ((e: ErrorEvent) => void) | null = null;
@@ -1991,7 +2128,17 @@ export class FontCompilation {
                 activeWorker.postMessage({});
             });
 
-            this.isInitialized = ready;
+            if (ready) {
+                this._workerRuntimeState = {
+                    kind: 'ready',
+                    worker: activeWorkerRef
+                };
+            } else {
+                this._workerRuntimeState = {
+                    kind: 'failed',
+                    reason: new Error('Worker did not report ready')
+                };
+            }
             timelineMark('fontCompilation.initialize.ready');
             console.log(
                 '[FontCompilation]',
@@ -2004,14 +2151,14 @@ export class FontCompilation {
 
             // Connect interpolation manager to this worker (main pipeline only)
             if (this.connectInterpolation && fontInterpolation) {
-                fontInterpolation.setWorker(this.worker);
+                fontInterpolation.setWorker(activeWorkerRef);
                 console.log(
                     '[FontCompilation]',
                     '✅ Interpolation manager connected to worker'
                 );
             }
 
-            return true;
+            return ready;
         } catch (error: any) {
             if (activeWorkerRef) {
                 try {
@@ -2022,8 +2169,7 @@ export class FontCompilation {
                     // Best-effort worker cleanup
                 }
             }
-            this.worker = null;
-            this.isInitialized = false;
+            this._workerRuntimeState = { kind: 'failed', reason: error };
             timelineMark('fontCompilation.initialize.failed');
             console.error(
                 '[FontCompilation]',
@@ -2227,6 +2373,7 @@ export class FontCompilation {
         this.pendingStoreFontJsonPayload = null;
         this.pendingWorkerDocumentReplaces.clear();
         this.pendingWorkerDocumentReaders.clear();
+        this._replaceFlushState = { kind: 'idle' };
     }
 
     handleWorkerError(e: ErrorEvent) {
@@ -2237,6 +2384,19 @@ export class FontCompilation {
         const workerError = new Error(
             `Font compilation worker error: ${e.message || 'unknown error'}`
         );
+        const failedWorker = this.worker;
+        if (failedWorker) {
+            try {
+                failedWorker.onmessage = null;
+                failedWorker.onerror = null;
+                if (typeof failedWorker.terminate === 'function') {
+                    failedWorker.terminate();
+                }
+            } catch {
+                // Best-effort cleanup of crashed worker
+            }
+        }
+        this._workerRuntimeState = { kind: 'failed', reason: workerError };
         this.resetWorkerDocumentTracking();
         this.poisonWorkerDocCache(workerError);
         const pending = Array.from(this.pendingCompilations.values());

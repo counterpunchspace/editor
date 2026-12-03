@@ -259,34 +259,44 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
                 offLocalUpdate: jest.fn()
             };
 
-            // 1. Timeout clears _inboundSeedDocuments, _inboundGlyphCount, _inboundResidency.
+            // 1. Timeout clears receiving seedDocuments, glyphCount, residency by transitioning to failed.
             const ws1 = new WindowSync(bridge, 'test-m12-timeout');
             ws1.requestFullState();
-            ws1._inboundSeedDocuments = [
-                { documentId: 'glyph:a', bytes: new Uint8Array([1, 2, 3]) }
-            ];
-            ws1._inboundGlyphCount = 1;
-            ws1._inboundResidency = {
+            ws1._acceptInboundTransfer('transfer-m12-1');
+            ws1._rememberSnapshotDocuments([
+                { documentId: 'glyph:a', state: new Uint8Array([1, 2, 3]) }
+            ]);
+            ws1._fullStateBootstrap.residency = {
                 sparse: true,
                 workingGlyphIds: ['a'],
                 residentGlyphIds: ['a'],
                 previewOnly: false
             };
+            expect(ws1.fullStateBootstrapState.kind).toBe('receiving');
+            expect(ws1.fullStateBootstrapState.seedDocuments).toHaveLength(1);
+            expect(ws1.fullStateBootstrapState.glyphCount).toBe(1);
             jest.advanceTimersByTime(60_000);
-            expect(ws1._inboundSeedDocuments).toEqual([]);
-            expect(ws1._inboundGlyphCount).toBe(0);
-            expect(ws1._inboundResidency).toBeNull();
+            expect(ws1.fullStateBootstrapState.kind).toBe('failed');
             ws1.destroy();
 
             // 2. destroy() mid-_seedLinkedWorker prevents stale seed or setWorkerCacheDocumentReady(false).
             setReadySpy.mockClear();
             const ws2 = new WindowSync(bridge, 'test-m12-seed-destroy');
-            ws2._inboundSeedDocuments = [
-                { documentId: 'font-core', bytes: new Uint8Array([4, 5]) }
-            ];
+            ws2._fullStateBootstrap = {
+                kind: 'receiving',
+                transferId: 'transfer-m12-2',
+                residency: null,
+                seedDocuments: [
+                    { documentId: 'font-core', bytes: new Uint8Array([4, 5]) }
+                ],
+                glyphCount: 0,
+                resolve: null,
+                reject: null,
+                timer: null
+            };
             ws2._seedLinkedWorker();
             ws2.destroy();
-            expect(ws2._inboundSeedDocuments).toEqual([]);
+            expect(ws2.fullStateBootstrapState.kind).toBe('failed');
             resolveInit(false); // would have thrown and called setWorkerCacheDocumentReady(false)
             await flushMicrotasks(10);
             expect(seedSpy).not.toHaveBeenCalled();

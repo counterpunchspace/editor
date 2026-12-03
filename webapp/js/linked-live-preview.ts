@@ -139,53 +139,125 @@ export type LinkedPreviewHost = {
  */
 export const LINKED_PREVIEW_STALE_MS = 30000;
 
+type PreviewTarget = { glyphName: string; layerId: string };
+type QueuedPreview = { previewId: string; payload: LivePreviewPayload };
+
+export type LinkedLivePreviewState =
+    | { kind: 'idle' }
+    | {
+          kind: 'active';
+          applied: { previewId: string; targets: PreviewTarget[] } | null;
+          staleTimer: TimerHandle | null;
+          draining: boolean;
+          queued: QueuedPreview | null;
+      }
+    | { kind: 'destroyed' };
+
 export class LinkedLivePreviewReceiver {
-    private active: {
-        previewId: string;
-        targets: Array<{ glyphName: string; layerId: string }>;
-    } | null = null;
-    private staleTimer: TimerHandle | null = null;
-    private running = false;
-    private queued: { previewId: string; payload: LivePreviewPayload } | null =
-        null;
+    private state: LinkedLivePreviewState = { kind: 'idle' };
 
     constructor(
         private readonly host: LinkedPreviewHost,
         private readonly clock: LivePreviewClock = realClock
     ) {}
 
+    /** Current preview receiver lifecycle state. */
+    get lifecycleState(): LinkedLivePreviewState {
+        return this.state;
+    }
+
+    /** @internal Compatibility projection for tests inspecting or staging a queued frame. */
+    private get queued(): QueuedPreview | null {
+        return this.state.kind === 'active' ? this.state.queued : null;
+    }
+
+    private set queued(value: QueuedPreview | null) {
+        if (this.state.kind === 'destroyed') {
+            return;
+        }
+        if (value === null) {
+            if (this.state.kind === 'active') {
+                this.state.queued = null;
+                if (!this.state.applied && !this.state.draining) {
+                    this.clearStaleTimer();
+                    this.state = { kind: 'idle' };
+                }
+            }
+            return;
+        }
+        if (this.state.kind === 'idle') {
+            this.state = {
+                kind: 'active',
+                applied: null,
+                staleTimer: null,
+                draining: false,
+                queued: value
+            };
+        } else {
+            this.state.queued = value;
+        }
+    }
+
     get isPreviewing(): boolean {
-        return this.active !== null;
+        return this.state.kind === 'active' && this.state.applied !== null;
     }
 
     /** Latest wins: a payload that arrives while one is staging replaces the queued one. */
     receive(previewId: string, payload: LivePreviewPayload): void {
-        this.queued = { previewId, payload };
+        if (this.state.kind === 'destroyed') {
+            return;
+        }
+        if (this.state.kind === 'idle') {
+            this.state = {
+                kind: 'active',
+                applied: null,
+                staleTimer: null,
+                draining: false,
+                queued: { previewId, payload }
+            };
+        } else {
+            this.state.queued = { previewId, payload };
+        }
         this.armStaleTimer();
-        if (!this.running) {
+        if (!this.state.draining) {
             void this.drain();
         }
     }
 
     /** The sender is done. Revert unless its commit has already landed. */
     end(previewId: string): void {
-        if (this.queued && this.queued.previewId === previewId) {
-            this.queued = null;
-        }
-        if (!this.active || this.active.previewId !== previewId) {
+        if (this.state.kind !== 'active') {
             return;
         }
-        this.revert();
+        if (this.state.queued && this.state.queued.previewId === previewId) {
+            this.state.queued = null;
+        }
+        if (this.state.applied && this.state.applied.previewId === previewId) {
+            this.revert();
+            return;
+        }
+        if (!this.state.applied && !this.state.queued && !this.state.draining) {
+            this.clearStaleTimer();
+            this.state = { kind: 'idle' };
+        }
     }
 
     /** The sending window closed: what it previewed goes back. */
     endFromWindow(windowId: string): void {
-        const prefix = `${windowId}:`;
-        if (this.queued?.previewId.startsWith(prefix)) {
-            this.queued = null;
+        if (this.state.kind !== 'active') {
+            return;
         }
-        if (this.active?.previewId.startsWith(prefix)) {
+        const prefix = `${windowId}:`;
+        if (this.state.queued?.previewId.startsWith(prefix)) {
+            this.state.queued = null;
+        }
+        if (this.state.applied?.previewId.startsWith(prefix)) {
             this.revert();
+            return;
+        }
+        if (!this.state.applied && !this.state.queued && !this.state.draining) {
+            this.clearStaleTimer();
+            this.state = { kind: 'idle' };
         }
     }
 
@@ -200,34 +272,32 @@ export class LinkedLivePreviewReceiver {
      * matched for backward compatibility with unit tests.
      */
     settle(touchedTargets: Set<string>): void {
-        if (touchedTargets.size === 0) {
+        if (this.state.kind !== 'active' || touchedTargets.size === 0) {
             return;
         }
-        const matchesTouched = (target: {
-            glyphName: string;
-            layerId: string;
-        }): boolean =>
+        const matchesTouched = (target: PreviewTarget): boolean =>
             touchedTargets.has(`${target.glyphName}\u0000${target.layerId}`) ||
             touchedTargets.has(target.layerId);
 
-        if (this.queued) {
-            const queuedModel = this.queued.payload.model.filter(
+        if (this.state.queued) {
+            const queuedModel = this.state.queued.payload.model.filter(
                 (record) => !matchesTouched(record)
             );
-            const queuedOverlay = this.queued.payload.overlay.filter(
+            const queuedOverlay = this.state.queued.payload.overlay.filter(
                 (record) => !matchesTouched(record)
             );
             if (
-                queuedModel.length !== this.queued.payload.model.length ||
-                queuedOverlay.length !== this.queued.payload.overlay.length
+                queuedModel.length !== this.state.queued.payload.model.length ||
+                queuedOverlay.length !==
+                    this.state.queued.payload.overlay.length
             ) {
                 if (queuedModel.length === 0 && queuedOverlay.length === 0) {
-                    this.queued = null;
+                    this.state.queued = null;
                 } else {
-                    this.queued = {
-                        previewId: this.queued.previewId,
+                    this.state.queued = {
+                        previewId: this.state.queued.previewId,
                         payload: {
-                            ...this.queued.payload,
+                            ...this.state.queued.payload,
                             model: queuedModel,
                             overlay: queuedOverlay
                         }
@@ -236,48 +306,65 @@ export class LinkedLivePreviewReceiver {
             }
         }
 
-        if (!this.active) {
+        if (!this.state.applied) {
+            if (!this.state.queued) {
+                this.clearStaleTimer();
+                if (!this.state.draining) {
+                    this.state = { kind: 'idle' };
+                }
+            }
             return;
         }
-        const remaining = this.active.targets.filter(
+        const remaining = this.state.applied.targets.filter(
             (target) => !matchesTouched(target)
         );
-        if (remaining.length === this.active.targets.length) {
+        if (remaining.length === this.state.applied.targets.length) {
             return;
         }
         if (remaining.length > 0) {
-            this.active = {
-                previewId: this.active.previewId,
+            this.state.applied = {
+                previewId: this.state.applied.previewId,
                 targets: remaining
             };
             return;
         }
-        const settledPreviewId = this.active.previewId;
-        this.active = null;
-        if (this.queued?.previewId === settledPreviewId) {
-            this.queued = null;
+        const settledPreviewId = this.state.applied.previewId;
+        this.state.applied = null;
+        if (this.state.queued?.previewId === settledPreviewId) {
+            this.state.queued = null;
         }
-        if (!this.queued) {
+        if (!this.state.queued) {
             this.clearStaleTimer();
+            if (!this.state.draining) {
+                this.state = { kind: 'idle' };
+            }
         }
     }
 
     destroy(): void {
-        this.active = null;
-        this.queued = null;
         this.clearStaleTimer();
+        this.state = { kind: 'destroyed' };
     }
 
     private async drain(): Promise<void> {
-        this.running = true;
+        if (this.state.kind !== 'active') {
+            return;
+        }
+        this.state.draining = true;
         try {
-            while (this.queued) {
-                const { previewId, payload } = this.queued;
-                this.queued = null;
+            while (this.state.kind === 'active' && this.state.queued) {
+                const { previewId, payload } = this.state.queued;
+                this.state.queued = null;
                 await this.apply(previewId, payload);
             }
         } finally {
-            this.running = false;
+            if (this.state.kind === 'active') {
+                this.state.draining = false;
+                if (!this.state.applied && !this.state.queued) {
+                    this.clearStaleTimer();
+                    this.state = { kind: 'idle' };
+                }
+            }
         }
     }
 
@@ -285,12 +372,12 @@ export class LinkedLivePreviewReceiver {
         previewId: string,
         payload: LivePreviewPayload
     ): Promise<void> {
-        if (this.host.isBusyLocally()) {
+        if (this.state.kind !== 'active' || this.host.isBusyLocally()) {
             return;
         }
-        if (this.active && this.active.previewId !== previewId) {
-            const previous = this.active;
-            this.active = null;
+        if (this.state.applied && this.state.applied.previewId !== previewId) {
+            const previous = this.state.applied;
+            this.state.applied = null;
             try {
                 this.host.revertModelDrawings(previous.targets);
                 this.host.clearOverlay();
@@ -309,13 +396,10 @@ export class LinkedLivePreviewReceiver {
                 );
             }
         }
-        const targets = new Map<
-            string,
-            { glyphName: string; layerId: string }
-        >();
+        const targets = new Map<string, PreviewTarget>();
         // Drawings an earlier tick previewed stay to be reverted, even when
         // this tick no longer covers them.
-        for (const target of this.active?.targets ?? []) {
+        for (const target of this.state.applied?.targets ?? []) {
             targets.set(`${target.glyphName}\u0000${target.layerId}`, target);
         }
         for (const record of [...payload.model, ...payload.overlay]) {
@@ -324,7 +408,7 @@ export class LinkedLivePreviewReceiver {
                 layerId: record.layerId
             });
         }
-        this.active = {
+        this.state.applied = {
             previewId,
             targets: [...targets.values()]
         };
@@ -338,15 +422,31 @@ export class LinkedLivePreviewReceiver {
                         [...targets.values()].map((target) => target.glyphName)
                     )
                 ]);
-                if (!this.active || this.active.previewId !== previewId) {
+                if (
+                    this.state.kind !== 'active' ||
+                    this.state.applied?.previewId !== previewId
+                ) {
                     return;
                 }
             }
             const staged = payload.overlay.length
                 ? await this.host.stageOverlay(payload.overlay)
                 : true;
-            if (!this.active || this.active.previewId !== previewId) {
-                // A commit settled the preview while it staged.
+            if (
+                this.state.kind !== 'active' ||
+                this.state.applied?.previewId !== previewId
+            ) {
+                // A commit settled, ended, or destroyed the preview while it
+                // staged: clear the worker overlay if no newer preview or local
+                // edit owns it.
+                if (
+                    staged &&
+                    payload.overlay.length > 0 &&
+                    !this.host.isBusyLocally() &&
+                    (this.state.kind !== 'active' || !this.state.applied)
+                ) {
+                    this.host.clearOverlay();
+                }
                 return;
             }
             // The compile that follows repaints the text.
@@ -365,10 +465,12 @@ export class LinkedLivePreviewReceiver {
     }
 
     private revert(): void {
-        const active = this.active;
-        this.active = null;
-        this.queued = null;
+        if (this.state.kind !== 'active') {
+            return;
+        }
+        const active = this.state.applied;
         this.clearStaleTimer();
+        this.state = { kind: 'idle' };
         if (!active) {
             return;
         }
@@ -385,17 +487,22 @@ export class LinkedLivePreviewReceiver {
     }
 
     private armStaleTimer(): void {
+        if (this.state.kind !== 'active') {
+            return;
+        }
         this.clearStaleTimer();
-        this.staleTimer = this.clock.setTimer(() => {
-            this.staleTimer = null;
+        this.state.staleTimer = this.clock.setTimer(() => {
+            if (this.state.kind === 'active') {
+                this.state.staleTimer = null;
+            }
             this.revert();
         }, LINKED_PREVIEW_STALE_MS);
     }
 
     private clearStaleTimer(): void {
-        if (this.staleTimer !== null) {
-            this.clock.clearTimer(this.staleTimer);
-            this.staleTimer = null;
+        if (this.state.kind === 'active' && this.state.staleTimer !== null) {
+            this.clock.clearTimer(this.state.staleTimer);
+            this.state.staleTimer = null;
         }
     }
 }

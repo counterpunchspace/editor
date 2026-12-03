@@ -2202,9 +2202,12 @@ export function createRemoteCascadePreviewHost(
     return {
         isBusyLocally: () => isBusyWithOwnEdit() || isLinkedPreviewActive(),
         recompose: (sources) => recomposeCollaboratorCascade(bridge, sources),
-        stageOverlay: (targets) =>
-            window.fontManager?.stageRemoteCascadePreview(targets) ??
-            Promise.resolve(false),
+        stageOverlay: (targets, shouldCommit) =>
+            window.fontManager?.stageRemoteCascadePreview(targets, {
+                shouldCommit
+            }) ?? Promise.resolve(false),
+        clearOverlay: () =>
+            window.fontManager?.clearRemoteCascadePreviewOverlay?.(),
         requestCompile: () =>
             requestPreviewOverlayCompile({
                 changeSource: 'remote-cascade-preview',

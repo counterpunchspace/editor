@@ -3618,17 +3618,49 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     return;
                 }
+                const uploader = mainOf(sender);
+                const uploaderWindow = windows.find(
+                    (candidate) => candidate.name === uploader
+                );
+                const readSenderPending = async (): Promise<number> => {
+                    if (!uploaderWindow) {
+                        return 0;
+                    }
+                    return uploaderWindow.page.evaluate(() => {
+                        const plugin = (window as any).cloudPlugin;
+                        const assetId = plugin?.activeAssetId;
+                        return assetId
+                            ? (plugin.getAssetPendingSyncCount?.(assetId) ?? 0)
+                            : 0;
+                    });
+                };
                 // Late catch-ups or retries would land in this 1000ms post-
                 // convergence window; checkAll already elapsed part of it.
+                // Overlap `readSenderPending()` with `remainingWaitMs` so the
+                // sender pending-sync CDP round-trip does not add serially
+                // after the sleep; if any traffic lands during the sleep, we
+                // re-read after the sleep.
                 const tSleep = performance.now();
+                const preSleepTrafficSig =
+                    roomTrafficQuietSignature(roomTraffic);
                 const remainingWaitMs = Math.max(
                     0,
                     1000 - (Date.now() - lastConvergedAt)
                 );
+                let overlappedPending: number | null = null;
                 if (remainingWaitMs > 0) {
-                    await new Promise<void>((resolve) =>
-                        setTimeout(resolve, remainingWaitMs)
-                    );
+                    const [pendingResult] = await Promise.all([
+                        readSenderPending(),
+                        new Promise<void>((resolve) =>
+                            setTimeout(resolve, remainingWaitMs)
+                        )
+                    ]);
+                    if (
+                        roomTrafficQuietSignature(roomTraffic) ===
+                        preSleepTrafficSig
+                    ) {
+                        overlappedPending = pendingResult;
+                    }
                 }
                 if (activeProfile) {
                     activeProfile.expectTrafficSleepMs = Math.round(
@@ -3648,26 +3680,10 @@ test.describe('cloud collaboration fuzz', () => {
                 // room traffic arrived after convergence. Run any needed
                 // `readMainRoomMeta()` in parallel with the sender pending-sync
                 // check to avoid serial CDP round-trips.
-                const uploader = mainOf(sender);
-                const uploaderWindow = windows.find(
-                    (candidate) => candidate.name === uploader
-                );
                 const reuseConvergedMeta =
                     !!lastConvergedMainRoomMeta &&
                     roomTrafficQuietSignature(roomTraffic) ===
                         lastConvergedTrafficSig;
-                const readSenderPending = async (): Promise<number> => {
-                    if (!uploaderWindow) {
-                        return 0;
-                    }
-                    return uploaderWindow.page.evaluate(() => {
-                        const plugin = (window as any).cloudPlugin;
-                        const assetId = plugin?.activeAssetId;
-                        return assetId
-                            ? (plugin.getAssetPendingSyncCount?.(assetId) ?? 0)
-                            : 0;
-                    });
-                };
                 let namesAfter: Map<string, string>;
                 let layoutIdsAfter: string[];
                 let senderPending = 0;
@@ -3689,11 +3705,16 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     namesAfter = new Map(knownGlyphNamesById);
                     layoutIdsAfter = lastConvergedMainRoomMeta.layoutIds;
-                    senderPending = await readSenderPending();
+                    senderPending =
+                        overlappedPending !== null
+                            ? overlappedPending
+                            : await readSenderPending();
                 } else {
                     const [metaAfter, pendingCount] = await Promise.all([
                         readMainRoomMeta(),
-                        readSenderPending()
+                        overlappedPending !== null
+                            ? Promise.resolve(overlappedPending)
+                            : readSenderPending()
                     ]);
                     namesAfter = metaAfter.names;
                     layoutIdsAfter = metaAfter.layoutIds;
@@ -6471,37 +6492,53 @@ test.describe('cloud collaboration fuzz', () => {
                     name: partedGlyph
                 });
                 await converge('after adding fuzz.parted', 90000);
-                // Activate fuzz.parted (unencoded, not in FUZZ_TEXT) as O2's
-                // active editor glyph so cloudPlugin opens its live glyph
-                // WebSocket and genuinely enters `sending-parted` (with
-                // mid-part `tail_full` retry + mid-part WS drop & resume).
-                await windows[2].page.evaluate((name) => {
-                    const w = window as any;
-                    const editor = w.glyphCanvas?.outlineEditor;
-                    if (editor) {
-                        editor.active = true;
-                        editor.currentGlyphName = name;
-                    }
-                    w.fontManager?.notifyActiveEditorGlyphRoom?.();
-                }, partedGlyph);
-                await windows[2].page.waitForFunction(
-                    (name) => {
+                // Activate fuzz.parted (unencoded, not in FUZZ_TEXT) as both O2's
+                // and M's active editor glyph so both open live glyph WebSockets:
+                // O2 enters `sending-parted` (with mid-part `tail_full` retry +
+                // mid-part WS drop & resume), while M holds O2's leading part in
+                // `_partedInbound` and commits a concurrent edit (FG-1).
+                const activateLiveParted = async (page: Page) => {
+                    await page.evaluate((name) => {
                         const w = window as any;
-                        const docId =
-                            w.patchSyncEngine?.glyphDocumentIdForName?.(name);
-                        const adapter = docId
-                            ? w.cloudPlugin?._liveSession?._adapters?.get?.(
-                                  docId
-                              )
-                            : null;
-                        return (
-                            adapter?.connectionLifecycleState?.kind ===
-                                'live' &&
-                            adapter?._ws?.readyState === WebSocket.OPEN
-                        );
-                    },
-                    partedGlyph,
-                    { timeout: 30000 }
+                        const editor = w.glyphCanvas?.outlineEditor;
+                        if (editor) {
+                            editor.active = true;
+                            editor.currentGlyphName = name;
+                        }
+                        w.fontManager?.notifyActiveEditorGlyphRoom?.();
+                    }, partedGlyph);
+                    await page.waitForFunction(
+                        (name) => {
+                            const w = window as any;
+                            const docId =
+                                w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                    name
+                                );
+                            const adapter = docId
+                                ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                      docId
+                                  )
+                                : null;
+                            return (
+                                adapter?.connectionLifecycleState?.kind ===
+                                    'live' &&
+                                adapter?._ws?.readyState === WebSocket.OPEN
+                            );
+                        },
+                        partedGlyph,
+                        { timeout: 30000 }
+                    );
+                };
+                await Promise.all([
+                    activateLiveParted(windows[2].page),
+                    activateLiveParted(mainPage)
+                ]);
+                const initialMainPartedWidth = await mainPage.evaluate(
+                    (name) =>
+                        (window as any).currentFontModel
+                            ?.findGlyph?.(name)
+                            ?.findDrawingById?.('M1')?.width ?? 0,
+                    partedGlyph
                 );
                 let tailFullInjected = false;
                 try {
@@ -6564,8 +6601,38 @@ test.describe('cloud collaboration fuzz', () => {
                             const hooksDone = new Promise<void>((resolve) => {
                                 resolveHooksDone = resolve;
                             });
+                            w.__fuzzHoldPart2 = true;
+                            w.__fuzzReleasePart2 = () => {
+                                w.__fuzzHoldPart2 = false;
+                                if (adapter && origSendNext) {
+                                    adapter._sendNextOutboundPart =
+                                        origSendNext;
+                                }
+                                if (adapter && origOnAck) {
+                                    adapter._onOutboundPartAcked = origOnAck;
+                                }
+                                if (
+                                    adapter?.outboundQueueState?.kind ===
+                                    'sending-parted'
+                                ) {
+                                    adapter._sendNextOutboundPart?.();
+                                } else {
+                                    adapter?._flushOutboundQueue?.();
+                                }
+                            };
                             if (adapter && origSendNext && origOnAck) {
                                 adapter._sendNextOutboundPart = function () {
+                                    const oqBefore = adapter.outboundQueueState;
+                                    if (
+                                        w.__fuzzHoldPart2 &&
+                                        oqBefore?.kind === 'sending-parted' &&
+                                        oqBefore.parted.next >= 1
+                                    ) {
+                                        // Hold part 2/N while M commits a
+                                        // concurrent edit with part 1/N held in
+                                        // M's `_partedInbound` (FG-1).
+                                        return;
+                                    }
                                     origSendNext();
                                     const oq = adapter.outboundQueueState;
                                     if (oq?.kind === 'sending-parted') {
@@ -6616,50 +6683,35 @@ test.describe('cloud collaboration fuzz', () => {
                             } else {
                                 resolveHooksDone?.();
                             }
+                            bridge.beginTransaction(
+                                'Large parted geometry + format_specific update',
+                                null,
+                                {
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: 'outline'
+                                }
+                            );
                             try {
-                                bridge.beginTransaction(
-                                    'Large parted geometry + format_specific update',
-                                    null,
-                                    {
-                                        compileChangeSource: 'outline-edit',
-                                        compileEditType: 'outline'
-                                    }
-                                );
-                                try {
-                                    for (const drawing of drawings) {
-                                        appendPartedRects(
-                                            drawing,
-                                            contourCount,
-                                            0
-                                        );
-                                    }
-                                    const nextFs: Record<string, string> = {
-                                        ...(m1Drawing.format_specific ?? {})
-                                    };
-                                    for (let i = 0; i < keyCount; i += 1) {
-                                        nextFs[
-                                            `com.counterpunch.fuzzParted.${i}`
-                                        ] = `${i}:${payloadChunk}`;
-                                    }
-                                    m1Drawing.format_specific = nextFs;
-                                } finally {
-                                    bridge.endTransaction();
+                                for (const drawing of drawings) {
+                                    appendPartedRects(drawing, contourCount, 0);
                                 }
-                                await Promise.race([
-                                    hooksDone,
-                                    new Promise<void>((resolve) =>
-                                        setTimeout(resolve, 15000)
-                                    )
-                                ]);
+                                const nextFs: Record<string, string> = {
+                                    ...(m1Drawing.format_specific ?? {})
+                                };
+                                for (let i = 0; i < keyCount; i += 1) {
+                                    nextFs[`com.counterpunch.fuzzParted.${i}`] =
+                                        `${i}:${payloadChunk}`;
+                                }
+                                m1Drawing.format_specific = nextFs;
                             } finally {
-                                if (adapter && origSendNext) {
-                                    adapter._sendNextOutboundPart =
-                                        origSendNext;
-                                }
-                                if (adapter && origOnAck) {
-                                    adapter._onOutboundPartAcked = origOnAck;
-                                }
+                                bridge.endTransaction();
                             }
+                            await Promise.race([
+                                hooksDone,
+                                new Promise<void>((resolve) =>
+                                    setTimeout(resolve, 15000)
+                                )
+                            ]);
                             return {
                                 sent: true,
                                 keys: keyCount,
@@ -6688,6 +6740,102 @@ test.describe('cloud collaboration fuzz', () => {
                         partedResult.sent,
                         'multipart split: large geometry update committed on O2'
                     ).toBe(true);
+                    // FG-1: while O2's part 2/N is held, wait for M to hold
+                    // part 1/N in `_partedInbound`, then commit a concurrent
+                    // small edit on M and verify M does not poison the document.
+                    const concurrentMainDelta = 17;
+                    try {
+                        await mainPage.waitForFunction(
+                            (name) => {
+                                const w = window as any;
+                                const docId =
+                                    w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                        name
+                                    );
+                                const adapter = docId
+                                    ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                          docId
+                                      )
+                                    : null;
+                                return (adapter?._partedInbound?.size ?? 0) > 0;
+                            },
+                            partedGlyph,
+                            { timeout: 30000 }
+                        );
+                        record(
+                            `multipart split (FG-1): M holds O2 part 1/N in _partedInbound; committing concurrent edit on M`
+                        );
+                        const mainConcurrentCommitted = await mainPage.evaluate(
+                            ({ name, dw }) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const drawing = w.currentFontModel
+                                    ?.findGlyph?.(name)
+                                    ?.findDrawingById?.('M1');
+                                if (!bridge || !drawing) {
+                                    return false;
+                                }
+                                bridge.beginTransaction(
+                                    'Concurrent width edit during peer multipart',
+                                    null,
+                                    {
+                                        compileChangeSource:
+                                            'keyboard-sidebearing',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    drawing.width = (drawing.width ?? 0) + dw;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                return true;
+                            },
+                            { name: partedGlyph, dw: concurrentMainDelta }
+                        );
+                        expect(
+                            mainConcurrentCommitted,
+                            'multipart split (FG-1): M committed concurrent edit while holding peer part 1/N'
+                        ).toBe(true);
+                        await waitForCloudLiveIdle(mainPage, 30000);
+                        const mainMidPartHealth = await mainPage.evaluate(
+                            (name) => {
+                                const w = window as any;
+                                const docId =
+                                    w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                        name
+                                    );
+                                const adapter = docId
+                                    ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                          docId
+                                      )
+                                    : null;
+                                return {
+                                    broken: (
+                                        w.__collabBrokenDocuments?.() ?? []
+                                    ).length,
+                                    lifecycleKind:
+                                        adapter?.connectionLifecycleState
+                                            ?.kind ?? null
+                                };
+                            },
+                            partedGlyph
+                        );
+                        expect(
+                            mainMidPartHealth.broken,
+                            'multipart split (FG-1): M has zero broken documents after interleaved ownRow while holding part 1/N'
+                        ).toBe(0);
+                        expect(
+                            mainMidPartHealth.lifecycleKind,
+                            'multipart split (FG-1): M live socket stayed healthy across interleaved ownRow'
+                        ).toBe('live');
+                    } finally {
+                        await windows[2].page
+                            .evaluate(() => {
+                                (window as any).__fuzzReleasePart2?.();
+                            })
+                            .catch(() => {});
+                    }
                     await waitForCloudLiveIdle(windows[2].page, 120000);
                     await converge(
                         'after multipart split geometry update',
@@ -6705,7 +6853,8 @@ test.describe('cloud collaboration fuzz', () => {
                             hasLast:
                                 typeof fs['com.counterpunch.fuzzParted.599'] ===
                                 'string',
-                            shapes: drawing?.shapes?.length ?? 0
+                            shapes: drawing?.shapes?.length ?? 0,
+                            width: drawing?.width ?? 0
                         };
                     }, partedGlyph);
                     expect(
@@ -6714,87 +6863,265 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBe(true);
                     expect(
                         mainPartedState.shapes,
-                        'multipart split: M received all parted contours via HTTP catch-up'
+                        'multipart split: M received all parted contours cleanly'
                     ).toBe(partedResult.contours);
+                    expect(
+                        mainPartedState.width,
+                        'multipart split (FG-1): M concurrent width edit survived peer multipart merge'
+                    ).toBe(initialMainPartedWidth + concurrentMainDelta);
 
-                    // Second >1 MiB multipart update on fuzz.parted: deletes 20
-                    // contours + 300 keys while adding 10 contours + 600 keys
-                    // so the DeleteSet travels in the final part.
-                    record(
-                        `multipart split: O2 commits >1 MiB geometry + key deletion update on ${partedGlyph}`
-                    );
-                    const partedDeleteResult = await windows[2].page.evaluate(
-                        async (name) => {
-                            const w = window as any;
-                            const font = w.currentFontModel;
-                            const bridge = w.patchSyncEngine;
-                            const glyph = font?.findGlyph?.(name);
-                            const drawings = glyph?.drawings ?? [];
-                            const m1Drawing = glyph?.findDrawingById?.('M1');
-                            if (!m1Drawing || !drawings.length) {
-                                return { sent: false, contours: 0 };
-                            }
-                            const payloadChunk = 'y'.repeat(2048);
-                            bridge.beginTransaction(
-                                'Large parted geometry + key deletion update',
-                                null,
-                                {
-                                    compileChangeSource: 'outline-edit',
-                                    compileEditType: 'outline'
-                                }
-                            );
-                            try {
-                                for (const drawing of drawings) {
-                                    for (let i = 0; i < 20; i += 1) {
-                                        drawing.removeShape(0);
-                                    }
-                                    for (let i = 0; i < 10; i += 1) {
-                                        const x0 = 500 + i * 35;
-                                        const path = drawing.addPath(true);
-                                        path.appendNode(x0, 0, 'Line', false);
-                                        path.appendNode(
-                                            x0 + 20,
-                                            0,
-                                            'Line',
-                                            false
-                                        );
-                                        path.appendNode(
-                                            x0 + 20,
-                                            20,
-                                            'Line',
-                                            false
-                                        );
-                                        path.appendNode(x0, 20, 'Line', false);
-                                    }
-                                }
-                                const nextFs: Record<string, string> = {
-                                    ...(m1Drawing.format_specific ?? {})
-                                };
-                                for (let i = 0; i < 300; i += 1) {
-                                    delete nextFs[
-                                        `com.counterpunch.fuzzParted.${i}`
-                                    ];
-                                }
-                                for (let i = 0; i < 600; i += 1) {
-                                    nextFs[
-                                        `com.counterpunch.fuzzPartedNext.${i}`
-                                    ] = `${i}:${payloadChunk}`;
-                                }
-                                m1Drawing.format_specific = nextFs;
-                            } finally {
-                                bridge.endTransaction();
-                            }
-                            return {
-                                sent: true,
-                                contours: m1Drawing.shapes?.length ?? 0
-                            };
-                        },
+                    // Second >1 MiB multipart update on fuzz.parted (FG-2):
+                    // switch O2 and M off fuzz.parted so O2 publishes via HTTP
+                    // `/live` (`publishCloudDocumentUpdate`), hold O2's part
+                    // 2/N mid-flight, and trigger an overlapping peer `GET /live`
+                    // catch-up on I so I reads the room tail ending after part
+                    // 1/N before part 2/N lands. Deletes 20 contours + 300 keys
+                    // while adding 10 contours + 600 keys (DeleteSet in final part).
+                    await Promise.all([
+                        openFuzzGlyph(
+                            windows[2].page,
+                            'a',
+                            FUZZ_STATIONS[0].id
+                        ),
+                        openFuzzGlyph(mainPage, 'a', FUZZ_STATIONS[0].id)
+                    ]);
+                    const partedDocId = await windows[2].page.evaluate(
+                        (name) =>
+                            (
+                                window as any
+                            ).patchSyncEngine?.glyphDocumentIdForName?.(name) ??
+                            null,
                         partedGlyph
                     );
                     expect(
-                        partedDeleteResult.sent,
-                        'multipart split: large deletion update committed on O2'
+                        partedDocId,
+                        'multipart HTTP (FG-2): resolved fuzz.parted documentId'
+                    ).toBeTruthy();
+                    const partedGlyphId = String(partedDocId).slice(
+                        'glyph:'.length
+                    );
+                    await windows[2].page.waitForFunction(
+                        (docId) => {
+                            const session = (window as any).cloudPlugin
+                                ?._liveSession;
+                            return !session?._adapters?.has?.(docId);
+                        },
+                        partedDocId,
+                        { timeout: 30000 }
+                    );
+                    record(
+                        `multipart split (FG-2): O2 commits >1 MiB HTTP /live geometry + key deletion update on ${partedGlyph} with overlapping I GET /live`
+                    );
+                    const isBenignPartedRouteError = (err: unknown) => {
+                        const msg =
+                            err instanceof Error ? err.message : String(err);
+                        return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                            msg
+                        );
+                    };
+                    let o2HttpPartCount = 0;
+                    let o2HttpPart2Held = false;
+                    let httpPart2Released = false;
+                    let iMidPartGetCount = 0;
+                    let resolvePart2Held: (() => void) | null = null;
+                    const part2HeldPromise = new Promise<void>((resolve) => {
+                        resolvePart2Held = resolve;
+                    });
+                    let releasePart2: (() => void) | null = null;
+                    const releasePart2Promise = new Promise<void>((resolve) => {
+                        releasePart2 = () => {
+                            httpPart2Released = true;
+                            resolve();
+                        };
+                    });
+                    const matchesPartedUrl = (url: string) =>
+                        url.includes(partedGlyphId) ||
+                        url.includes(encodeURIComponent(String(partedDocId)));
+                    const o2HttpPartHandler = async (route: any) => {
+                        try {
+                            if (
+                                route.request().method() === 'POST' &&
+                                matchesPartedUrl(route.request().url())
+                            ) {
+                                o2HttpPartCount += 1;
+                                if (o2HttpPartCount === 2) {
+                                    o2HttpPart2Held = true;
+                                    resolvePart2Held?.();
+                                    await releasePart2Promise;
+                                }
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignPartedRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    const iMidPartGetHandler = async (route: any) => {
+                        try {
+                            if (
+                                route.request().method() === 'GET' &&
+                                matchesPartedUrl(route.request().url()) &&
+                                o2HttpPart2Held &&
+                                !httpPart2Released
+                            ) {
+                                iMidPartGetCount += 1;
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignPartedRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    let partedDeleteResult: {
+                        sent: boolean;
+                        contours: number;
+                    } = { sent: false, contours: 0 };
+                    try {
+                        await windows[2].page.route(
+                            '**/live*',
+                            o2HttpPartHandler
+                        );
+                        await inviteePage.route('**/live*', iMidPartGetHandler);
+                        partedDeleteResult = await windows[2].page.evaluate(
+                            async (name) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                const glyph = font?.findGlyph?.(name);
+                                const drawings = glyph?.drawings ?? [];
+                                const m1Drawing =
+                                    glyph?.findDrawingById?.('M1');
+                                if (!m1Drawing || !drawings.length) {
+                                    return { sent: false, contours: 0 };
+                                }
+                                const payloadChunk = 'y'.repeat(2048);
+                                bridge.beginTransaction(
+                                    'Large parted geometry + key deletion update',
+                                    null,
+                                    {
+                                        compileChangeSource: 'outline-edit',
+                                        compileEditType: 'outline'
+                                    }
+                                );
+                                try {
+                                    for (const drawing of drawings) {
+                                        for (let i = 0; i < 20; i += 1) {
+                                            drawing.removeShape(0);
+                                        }
+                                        for (let i = 0; i < 10; i += 1) {
+                                            const x0 = 500 + i * 35;
+                                            const path = drawing.addPath(true);
+                                            path.appendNode(
+                                                x0,
+                                                0,
+                                                'Line',
+                                                false
+                                            );
+                                            path.appendNode(
+                                                x0 + 20,
+                                                0,
+                                                'Line',
+                                                false
+                                            );
+                                            path.appendNode(
+                                                x0 + 20,
+                                                20,
+                                                'Line',
+                                                false
+                                            );
+                                            path.appendNode(
+                                                x0,
+                                                20,
+                                                'Line',
+                                                false
+                                            );
+                                        }
+                                    }
+                                    const nextFs: Record<string, string> = {
+                                        ...(m1Drawing.format_specific ?? {})
+                                    };
+                                    for (let i = 0; i < 300; i += 1) {
+                                        delete nextFs[
+                                            `com.counterpunch.fuzzParted.${i}`
+                                        ];
+                                    }
+                                    for (let i = 0; i < 600; i += 1) {
+                                        nextFs[
+                                            `com.counterpunch.fuzzPartedNext.${i}`
+                                        ] = `${i}:${payloadChunk}`;
+                                    }
+                                    m1Drawing.format_specific = nextFs;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                return {
+                                    sent: true,
+                                    contours: m1Drawing.shapes?.length ?? 0
+                                };
+                            },
+                            partedGlyph
+                        );
+                        expect(
+                            partedDeleteResult.sent,
+                            'multipart split (FG-2): large HTTP deletion update committed on O2'
+                        ).toBe(true);
+                        await withinTime(
+                            part2HeldPromise,
+                            30000,
+                            'multipart split (FG-2): waiting for O2 HTTP POST /live part 2/N'
+                        );
+                        // Trigger an overlapping HTTP GET /live catch-up on I
+                        // while part 1/N is durable in the room and part 2/N is
+                        // still held.
+                        await inviteePage.evaluate((glyphId) => {
+                            const plugin = (window as any).cloudPlugin;
+                            plugin?._glyphCatchUpForceBody?.add?.(glyphId);
+                            plugin?._enqueueGlyphCatchUp?.([glyphId], {
+                                includeUnloaded: true
+                            });
+                        }, partedGlyphId);
+                        await expect
+                            .poll(() => iMidPartGetCount, {
+                                timeout: 15000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'multipart split (FG-2): I issued overlapping GET /live while part 2/N was held'
+                            })
+                            .toBeGreaterThanOrEqual(1);
+                        // Let I's mid-part catch-up attempt finish processing
+                        // before releasing part 2/N so `_settleOneGlyphCatchUp`
+                        // genuinely observes the mid-multipart tail.
+                        await inviteePage
+                            .waitForFunction(
+                                (docId) => {
+                                    const plugin = (window as any).cloudPlugin;
+                                    return !plugin?._glyphCatchUpInFlight?.has?.(
+                                        docId
+                                    );
+                                },
+                                partedDocId,
+                                { timeout: 10000 }
+                            )
+                            .catch(() => {});
+                    } finally {
+                        releasePart2?.();
+                        await windows[2].page
+                            .unroute('**/live*', o2HttpPartHandler)
+                            .catch(() => {});
+                        await inviteePage
+                            .unroute('**/live*', iMidPartGetHandler)
+                            .catch(() => {});
+                    }
+                    expect(
+                        o2HttpPart2Held,
+                        'multipart split (FG-2): O2 published multipart update over HTTP /live'
                     ).toBe(true);
+                    expect(
+                        iMidPartGetCount,
+                        'multipart split (FG-2): I ran overlapping GET /live mid-multipart'
+                    ).toBeGreaterThanOrEqual(1);
                     await waitForCloudLiveIdle(windows[2].page, 120000);
                     await converge(
                         'after multipart split deletion update',
@@ -6834,11 +7161,21 @@ test.describe('cloud collaboration fuzz', () => {
                         'multipart split: M contour count matches after multipart delete+add'
                     ).toBe(partedDeleteResult.contours);
                 } finally {
-                    await openFuzzGlyph(
-                        windows[2].page,
-                        'a',
-                        FUZZ_STATIONS[0].id
-                    ).catch(() => {});
+                    await windows[2].page
+                        .evaluate(() => {
+                            (window as any).__fuzzReleasePart2?.();
+                        })
+                        .catch(() => {});
+                    await Promise.all([
+                        openFuzzGlyph(
+                            windows[2].page,
+                            'a',
+                            FUZZ_STATIONS[0].id
+                        ).catch(() => {}),
+                        openFuzzGlyph(mainPage, 'a', FUZZ_STATIONS[0].id).catch(
+                            () => {}
+                        )
+                    ]);
                     record(`multipart split: O2 deletes ${partedGlyph}`);
                     await applyFuzzEdit(windows[2].page, {
                         kind: 'glyph-delete',
@@ -7370,19 +7707,23 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 3e-rebaseline: HTTP 409 rebaseline_required + /state 503 + 401 + abort ─
-            // Injects 1 transient 409 { code: 'rebaseline_required' } on I's
-            // GET /live followed by 1 transient 503 on I's GET /state
-            // (exercising applyCertifiedCheckpoint retry without advancing
-            // afterLogId), plus 1 transient 401 and 1 transport-level abort on
-            // O2's POST /live (exercising _refreshCredentialsOnce + network
-            // retry).
+            // ── Phase 3e-rebaseline: HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort ─
+            // Injects 1 transient 401 + 2 transient 409 { code: 'rebaseline_required' }
+            // on I's GET /live paired with 1 transient 503 + 1 transient 401 on
+            // I's GET /state (exercising applyCertifiedCheckpoint retry without
+            // advancing afterLogId + _withAuthRetry on both GET /live and GET
+            // /state), plus 1 transient 401, 1 transport-level abort, and 1
+            // transient 403 on O2's POST /live (exercising _refreshCredentialsOnce
+            // on 401 & 403 + network retry).
             {
                 const o2Page = windows[2].page;
                 let o2Post401Left = 1;
                 let o2PostAbortLeft = 1;
-                let iGet409Left = 1;
+                let o2Post403Left = 1;
+                let iGet401Left = 1;
+                let iGet409Left = 2;
                 let iState503Left = 1;
+                let iState401Left = 1;
                 const isBenignRouteError = (err: unknown) => {
                     const msg =
                         err instanceof Error ? err.message : String(err);
@@ -7409,6 +7750,17 @@ test.describe('cloud collaboration fuzz', () => {
                                 await route.abort('failed');
                                 return;
                             }
+                            if (o2Post403Left > 0) {
+                                o2Post403Left -= 1;
+                                await route.fulfill({
+                                    status: 403,
+                                    contentType: 'application/json',
+                                    body: JSON.stringify({
+                                        error: 'Stale room access epoch'
+                                    })
+                                });
+                                return;
+                            }
                         }
                         await route.fallback();
                     } catch (err) {
@@ -7419,20 +7771,30 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 const iRebaselineHandler = async (route: any) => {
                     try {
-                        if (
-                            route.request().method() === 'GET' &&
-                            iGet409Left > 0
-                        ) {
-                            iGet409Left -= 1;
-                            await route.fulfill({
-                                status: 409,
-                                contentType: 'application/json',
-                                body: JSON.stringify({
-                                    code: 'rebaseline_required',
-                                    error: 'rebaseline required'
-                                })
-                            });
-                            return;
+                        if (route.request().method() === 'GET') {
+                            if (iGet401Left > 0) {
+                                iGet401Left -= 1;
+                                await route.fulfill({
+                                    status: 401,
+                                    contentType: 'application/json',
+                                    body: JSON.stringify({
+                                        error: 'Room token expired'
+                                    })
+                                });
+                                return;
+                            }
+                            if (iGet409Left > 0) {
+                                iGet409Left -= 1;
+                                await route.fulfill({
+                                    status: 409,
+                                    contentType: 'application/json',
+                                    body: JSON.stringify({
+                                        code: 'rebaseline_required',
+                                        error: 'rebaseline required'
+                                    })
+                                });
+                                return;
+                            }
                         }
                         await route.fallback();
                     } catch (err) {
@@ -7443,20 +7805,30 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 const iState503Handler = async (route: any) => {
                     try {
-                        if (
-                            route.request().method() === 'GET' &&
-                            iState503Left > 0
-                        ) {
-                            iState503Left -= 1;
-                            await route.fulfill({
-                                status: 503,
-                                contentType: 'application/json',
-                                body: JSON.stringify({
-                                    code: 'tail_full',
-                                    retryable: true
-                                })
-                            });
-                            return;
+                        if (route.request().method() === 'GET') {
+                            if (iState503Left > 0) {
+                                iState503Left -= 1;
+                                await route.fulfill({
+                                    status: 503,
+                                    contentType: 'application/json',
+                                    body: JSON.stringify({
+                                        code: 'tail_full',
+                                        retryable: true
+                                    })
+                                });
+                                return;
+                            }
+                            if (iState401Left > 0) {
+                                iState401Left -= 1;
+                                await route.fulfill({
+                                    status: 401,
+                                    contentType: 'application/json',
+                                    body: JSON.stringify({
+                                        error: 'Room token expired'
+                                    })
+                                });
+                                return;
+                            }
                         }
                         await route.fallback();
                     } catch (err) {
@@ -7466,7 +7838,7 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 };
                 record(
-                    'transient HTTP 409 rebaseline_required + /state 503 + 401 + abort'
+                    'transient HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort'
                 );
                 // Keep O2's active WS on 'a' so direct edits to non-active
                 // 'beh-ar' ALWAYS route through CloudLiveSession's HTTP outbox
@@ -7502,7 +7874,7 @@ test.describe('cloud collaboration fuzz', () => {
                     }, dw);
                     expect(
                         committed,
-                        'HTTP 409/401: committed non-active beh-ar edit for HTTP POST /live'
+                        'HTTP 409/401/403: committed non-active beh-ar edit for HTTP POST /live'
                     ).toBe(true);
                 };
                 try {
@@ -7523,7 +7895,7 @@ test.describe('cloud collaboration fuzz', () => {
                     ]);
                     await waitForCloudLiveIdle(o2Page, 120000);
                     await converge(
-                        'after HTTP 409 rebaseline_required + /state 503 + 401 + abort',
+                        'after HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort',
                         180000
                     );
                 } finally {
@@ -7538,7 +7910,7 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                 }
                 snapshot = await checkAll(
-                    'after HTTP 409 rebaseline_required + /state 503 + 401 + abort'
+                    'after HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort'
                 );
                 const o2PendingRebase = await o2Page.evaluate(() => {
                     const session = (window as any).cloudPlugin?._liveSession;
@@ -7549,27 +7921,39 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 expect(
                     o2Post401Left,
-                    'HTTP 409/401: O2 POST /live 401 fault actually fired'
+                    'HTTP 409/401/403: O2 POST /live 401 fault actually fired'
                 ).toBe(0);
                 expect(
                     o2PostAbortLeft,
-                    'HTTP 409/401: O2 POST /live abort fault actually fired'
+                    'HTTP 409/401/403: O2 POST /live abort fault actually fired'
+                ).toBe(0);
+                expect(
+                    o2Post403Left,
+                    'HTTP 409/401/403: O2 POST /live 403 fault actually fired'
+                ).toBe(0);
+                expect(
+                    iGet401Left,
+                    'HTTP 409/401/403: I GET /live 401 fault actually fired'
                 ).toBe(0);
                 expect(
                     iGet409Left,
-                    'HTTP 409/401: I GET /live 409 rebaseline_required fault actually fired'
+                    'HTTP 409/401/403: I GET /live 409 rebaseline_required faults actually fired'
                 ).toBe(0);
                 expect(
                     iState503Left,
-                    'HTTP 409/401: I GET /state 503 fault actually fired'
+                    'HTTP 409/401/403: I GET /state 503 fault actually fired'
+                ).toBe(0);
+                expect(
+                    iState401Left,
+                    'HTTP 409/401/403: I GET /state 401 fault actually fired'
                 ).toBe(0);
                 expect(
                     o2PendingRebase.pendingSyncCount,
-                    'HTTP 409/401: O2 WAL drained cleanly'
+                    'HTTP 409/401/403: O2 WAL drained cleanly'
                 ).toBe(0);
                 expect(
                     o2PendingRebase.httpOutboxCount,
-                    'HTTP 409/401: O2 HTTP outboxes drained cleanly without stalling'
+                    'HTTP 409/401/403: O2 HTTP outboxes drained cleanly without stalling'
                 ).toBe(0);
                 // Verify offline-backed-off HTTP outbox wakes immediately on
                 // reconnect/online instead of stalling the ready barrier.

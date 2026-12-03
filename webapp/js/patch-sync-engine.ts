@@ -1605,6 +1605,9 @@ function areCloudOwnedValuesEqual(left: unknown, right: unknown): boolean {
  * count against the room limit until the window reloads.
  */
 function collectedEncodedByteLength(doc: Y.Doc): number {
+    if (doc.gc) {
+        return Y.encodeStateAsUpdate(doc).byteLength;
+    }
     const collected = new Y.Doc({ gc: true });
     try {
         Y.applyUpdate(collected, Y.encodeStateAsUpdate(doc));
@@ -1613,6 +1616,28 @@ function collectedEncodedByteLength(doc: Y.Doc): number {
         collected.destroy();
     }
 }
+
+type PatchSyncTransactionPayload = {
+    aborted: boolean;
+    label: string;
+    compileChangeSource: string | null;
+    compileEditType: string | null;
+    id: number;
+    startTimeMs: number;
+    burst: EditBurst | null;
+    historyItemId: string;
+    promptGroupId: string | null;
+    historySummary: string | null;
+    historyTarget: TransactionHistoryTarget | null;
+    intents: Record<string, unknown>;
+    bufferedOperations: TransactionBufferedOperation[];
+    afterOutermostCommit: Array<() => void>;
+};
+
+export type PatchSyncTransactionState =
+    | { kind: 'idle' }
+    | ({ kind: 'open'; depth: number } & PatchSyncTransactionPayload)
+    | ({ kind: 'committing' } & PatchSyncTransactionPayload);
 
 const utf8Encoder = new TextEncoder();
 
@@ -1740,18 +1765,8 @@ export class PatchSyncEngine {
     readonly windowId: string;
     /** Reference to the raw babelfont JSON (the one babelfont-model.ts wraps) */
     private _fontJson: Record<string, Unsafe> | null = null;
-    /** Transaction nesting depth */
-    private _txDepth = 0;
-    /** Set when an inner or outermost transaction aborts; prevents committing partial ops. */
-    private _txAborted = false;
-    /** Current transaction label (outermost) */
-    private _txLabel: string | null = null;
-    private _txCompileChangeSource: string | null = null;
-    private _txCompileEditType: string | null = null;
-    /** Current transaction ID */
-    private _txId: number | null = null;
-    /** Wall-clock start time for the outermost transaction. */
-    private _txStartTimeMs: number | null = null;
+    /** Explicit transaction lifecycle state (replaces loose `_tx*` fields). */
+    private _tx: PatchSyncTransactionState = { kind: 'idle' };
     /** Next transaction ID counter */
     private _nextTxId = 1;
     /** Identifies multi-document emits that belong to one UI refresh. */
@@ -1808,8 +1823,6 @@ export class PatchSyncEngine {
     private _ambientBursts: EditBurst[] = [];
     /** Drawings each live-preview burst stages; its commit closes it. */
     private _liveBurstDrawings = new Map<string, Set<string>>();
-    /** The burst the open outermost transaction began in. */
-    private _txBurst: EditBurst | null = null;
     /** Listeners that send to the room (see `LocalUpdateListenerOptions`). */
     private _cloudLocalListeners = new Set<LocalUpdateListener>();
     /** Packets emitted in one synchronous task are one commit for the rate limit. */
@@ -1833,18 +1846,6 @@ export class PatchSyncEngine {
     private _pendingGlyphRevisions: Map<string, string> | null = null;
     /** Next logical history item counter */
     private _nextHistoryItemId = 1;
-    /** Current transaction-level history item ID */
-    private _txHistoryItemId: string | null = null;
-    /** Optional summary for an assistant-grouped history item. */
-    private _txHistorySummary: string | null = null;
-    /** Presentation-only group ID for an assistant prompt. */
-    private _txPromptGroupId: string | null = null;
-    /** Optional explicit history target for the current transaction */
-    private _txHistoryTarget: TransactionHistoryTarget | null = null;
-    private _txIntents: Record<string, unknown> = {};
-    private _afterOutermostCommit: Array<() => void> = [];
-    /** Buffered operations for the current outermost transaction */
-    private _txBufferedOperations: TransactionBufferedOperation[] = [];
     /** Apply-path classification (replaces suppress-flag cluster). */
     private _applyKind: ApplyKind = ApplyKind.Local;
     private _applyKindStack: ApplyKind[] = [];
@@ -1970,9 +1971,24 @@ export class PatchSyncEngine {
         return `history-item-${this._nextHistoryItemId++}`;
     }
 
+    /** Current transaction lifecycle state. */
+    get transactionState(): PatchSyncTransactionState {
+        return this._tx;
+    }
+
+    /** Current nesting depth of open transactions (`0` when idle or committing). */
+    get txDepth(): number {
+        return this._tx.kind === 'open' ? this._tx.depth : 0;
+    }
+
+    /** @internal Buffered operations of the active transaction (empty when idle). */
+    private get _txBufferedOperations(): TransactionBufferedOperation[] {
+        return this._tx.kind !== 'idle' ? this._tx.bufferedOperations : [];
+    }
+
     private _getCurrentHistoryItemId(): string {
         return (
-            this._txHistoryItemId ??
+            (this._tx.kind !== 'idle' ? this._tx.historyItemId : null) ??
             this._currentBurst()?.historyItemId ??
             this._createHistoryItemId()
         );
@@ -2267,7 +2283,7 @@ export class PatchSyncEngine {
      */
     private _flushStrandedOutboxes(): void {
         if (
-            this._txDepth > 0 ||
+            this._tx.kind === 'open' ||
             this._isApplyingRemote ||
             this._suppressAutomaticLocalUpdateEmission ||
             !this._outbox.size
@@ -6177,7 +6193,33 @@ export class PatchSyncEngine {
      * edits) is not uploaded. State vectors stay the same.
      */
     encodeDocumentSetForSeed(): EncodedShard[] {
-        return this.encodeDocumentSet().map((shard) => {
+        return this.encodeDocumentSet({ copyBytes: false }).map((shard) => {
+            const layoutDoc = isLayoutDocumentId(shard.documentId)
+                ? (this._layoutDocs.get(shard.documentId) ??
+                  this._retiredLayoutDocs.get(shard.documentId) ??
+                  null)
+                : null;
+            const liveDoc =
+                layoutDoc ??
+                (shard.documentId === FONT_CORE_DOCUMENT_ID
+                    ? this.yDoc
+                    : shard.documentId === FONT_DEPS_DOCUMENT_ID
+                      ? this.depsDoc
+                      : shard.documentId.startsWith('glyph:')
+                        ? (this._glyphDocs.get(
+                              shard.documentId.slice('glyph:'.length)
+                          ) ?? null)
+                        : null);
+            // `yDoc`, `depsDoc`, and all live/dormant glyph shards already run
+            // with `gc: true`; only `gc: false` shards (e.g. layout docs) need
+            // a temporary GC roundtrip. Always return a fresh buffer copy so
+            // callers never alias `_encodedDocCache` or `_dormantGlyphStates`.
+            if (!liveDoc || liveDoc.gc) {
+                return {
+                    documentId: shard.documentId,
+                    bytes: shard.bytes.slice()
+                };
+            }
             const doc = new Y.Doc({ gc: true });
             try {
                 Y.applyUpdate(doc, shard.bytes);
@@ -6205,7 +6247,7 @@ export class PatchSyncEngine {
         glyphId: string,
         glyphName: string | undefined
     ): boolean {
-        if (this._txDepth > 0) {
+        if (this._tx.kind === 'open') {
             return true;
         }
         if (this.hasUnsentLocalUpdates(glyphDocumentId(glyphId))) {
@@ -7018,6 +7060,22 @@ export class PatchSyncEngine {
 
     getYValue(path: Array<string | number>): unknown {
         return this._getRoutedYPath(path);
+    }
+
+    /**
+     * Read a drawing Y.Map only when its glyph shard is already awake in
+     * `_glyphDocs`, so preflight checks never wake dormant glyph shards.
+     */
+    getAwakeDrawingYValue(glyphName: string, drawingId: string): unknown {
+        const glyphId = this._glyphIdByName.get(glyphName);
+        if (!glyphId) {
+            return undefined;
+        }
+        const doc = this._glyphDocs.get(glyphId);
+        if (!doc) {
+            return undefined;
+        }
+        return getYPath(doc.getMap('glyph'), ['layers', drawingId]);
     }
 
     private _pendingDestroyedGlyphIds = new Set<string>();
@@ -8177,7 +8235,7 @@ export class PatchSyncEngine {
     /** The burst a commit made now belongs to, if any. */
     private _currentBurst(): EditBurst | null {
         return (
-            this._txBurst ??
+            (this._tx.kind !== 'idle' ? this._tx.burst : null) ??
             this._ambientBursts[this._ambientBursts.length - 1] ??
             null
         );
@@ -8842,7 +8900,7 @@ export class PatchSyncEngine {
             !this._beforeGlyphModelRebuildListeners.size ||
             this._runningBeforeGlyphModelRebuild ||
             this._isApplyingRemote ||
-            this._txDepth > 0 ||
+            this._tx.kind === 'open' ||
             this._commitDepth > 0 ||
             this._suppressRecording ||
             this._isSyncing
@@ -9202,8 +9260,8 @@ export class PatchSyncEngine {
 
     /** Attach a value the feature-generator finalizer can read for this transaction. */
     setTransactionIntent(key: string, value: unknown): void {
-        if (this._txDepth > 0) {
-            this._txIntents[key] = value;
+        if (this._tx.kind === 'open') {
+            this._tx.intents[key] = value;
         }
     }
 
@@ -9272,7 +9330,7 @@ export class PatchSyncEngine {
         this._changeLogListeners.clear();
         this._collaborationLogListeners.clear();
         this._transactionFinalizer = null;
-        this._txStartTimeMs = null;
+        this._tx = { kind: 'idle' };
         this._outbox.clear();
         this._layoutCoreOutbox = null;
     }
@@ -9647,7 +9705,7 @@ export class PatchSyncEngine {
             !this._suppressRecording &&
             !this._isSyncing &&
             !this._isApplyingRemote &&
-            this._txDepth === 0
+            this._tx.kind !== 'open'
         );
     }
 
@@ -9824,30 +9882,37 @@ export class PatchSyncEngine {
             compileEditType?: string | null;
         }
     ): void {
-        if (this._txDepth === 0) {
-            const stamp = assertCompileStamp(
-                historyMetadata?.compileChangeSource,
-                historyMetadata?.compileEditType
-            );
-            this._txDepth++;
-            this._txAborted = false;
-            this._txLabel = label;
-            this._txCompileChangeSource = stamp.compileChangeSource;
-            this._txCompileEditType = stamp.compileEditType;
-            this._txId = this._nextTxId++;
-            this._txStartTimeMs = performance.now();
-            this._txBurst =
-                this._ambientBursts[this._ambientBursts.length - 1] ?? null;
-            this._txHistoryItemId =
-                historyMetadata?.historyItemId ??
-                this._txBurst?.historyItemId ??
-                this._createHistoryItemId();
-            this._txPromptGroupId = historyMetadata?.promptGroupId ?? null;
-            this._txHistorySummary = historyMetadata?.historySummary ?? null;
-            this._txHistoryTarget = historyTarget ?? null;
+        if (this._tx.kind === 'open') {
+            this._tx.depth += 1;
             return;
         }
-        this._txDepth++;
+        const stamp = assertCompileStamp(
+            historyMetadata?.compileChangeSource,
+            historyMetadata?.compileEditType
+        );
+        const burst =
+            this._ambientBursts[this._ambientBursts.length - 1] ?? null;
+        this._tx = {
+            kind: 'open',
+            depth: 1,
+            aborted: false,
+            label,
+            compileChangeSource: stamp.compileChangeSource,
+            compileEditType: stamp.compileEditType,
+            id: this._nextTxId++,
+            startTimeMs: performance.now(),
+            burst,
+            historyItemId:
+                historyMetadata?.historyItemId ??
+                burst?.historyItemId ??
+                this._createHistoryItemId(),
+            promptGroupId: historyMetadata?.promptGroupId ?? null,
+            historySummary: historyMetadata?.historySummary ?? null,
+            historyTarget: historyTarget ?? null,
+            intents: {},
+            bufferedOperations: [],
+            afterOutermostCommit: []
+        };
     }
 
     /** Update presentation metadata for the current outermost transaction. */
@@ -9856,12 +9921,15 @@ export class PatchSyncEngine {
         label: string,
         historySummary: string
     ): boolean {
-        if (this._txDepth <= 0 || this._txPromptGroupId !== promptGroupId) {
+        if (
+            this._tx.kind !== 'open' ||
+            this._tx.promptGroupId !== promptGroupId
+        ) {
             return false;
         }
 
-        this._txLabel = label;
-        this._txHistorySummary = historySummary;
+        this._tx.label = label;
+        this._tx.historySummary = historySummary;
         return true;
     }
 
@@ -9869,51 +9937,53 @@ export class PatchSyncEngine {
      * End the current batch transaction.
      */
     endTransaction(): TransactionCommitResult | null {
-        if (this._txDepth <= 0) return null;
-        this._txDepth--;
-        let commitResult: TransactionCommitResult | null = null;
-        if (this._txDepth === 0) {
-            // An inner or outermost transaction aborted: discard buffered ops
-            // and after-commit callbacks so partial mutations never commit.
-            if (this._txAborted) {
-                this._resetOutermostTransactionState();
-                this._afterOutermostCommit = [];
-                return null;
-            }
-            // A composition rebuild can carry a ccmp intent and no model
-            // edits, when the shells are already empty. That intent still
-            // has to reach the feature-generator finalizer.
-            // A refused commit (a read-only font, a broken document) still
-            // ends the transaction: its operations must not ride along with
-            // the next one.
-            try {
-                if (
-                    this._txBufferedOperations.length ||
-                    Object.keys(this._txIntents).length
-                ) {
-                    commitResult = this._commitOperations(
-                        this._txBufferedOperations,
-                        this._txLabel,
-                        this._txId,
-                        this._txHistoryItemId,
-                        this._txHistoryTarget,
-                        this._txPromptGroupId,
-                        this._txHistorySummary
-                    );
-                }
-            } catch (error) {
-                this._resetOutermostTransactionState();
-                // Nothing committed, so nothing runs "after the commit": a
-                // callback kept here would run after the next, unrelated one.
-                this._afterOutermostCommit = [];
-                throw error;
-            }
+        if (this._tx.kind !== 'open') return null;
+        if (this._tx.depth > 1) {
+            this._tx.depth -= 1;
+            return null;
+        }
+        const closing = this._tx;
+        // An inner or outermost transaction aborted: discard buffered ops
+        // and after-commit callbacks so partial mutations never commit.
+        if (closing.aborted) {
             this._resetOutermostTransactionState();
-            const afterCommit = this._afterOutermostCommit;
-            this._afterOutermostCommit = [];
-            for (const callback of afterCommit) {
-                callback();
+            return null;
+        }
+        // Transition to 'committing' so `inTransaction` / `txDepth` report 0
+        // during commit while `_commitOperationsInner` still reads this
+        // transaction's metadata and intents.
+        this._tx = { ...closing, kind: 'committing' };
+        let commitResult: TransactionCommitResult | null = null;
+        // A composition rebuild can carry a ccmp intent and no model
+        // edits, when the shells are already empty. That intent still
+        // has to reach the feature-generator finalizer.
+        // A refused commit (a read-only font, a broken document) still
+        // ends the transaction: its operations must not ride along with
+        // the next one.
+        try {
+            if (
+                closing.bufferedOperations.length ||
+                Object.keys(closing.intents).length
+            ) {
+                commitResult = this._commitOperations(
+                    closing.bufferedOperations,
+                    closing.label,
+                    closing.id,
+                    closing.historyItemId,
+                    closing.historyTarget,
+                    closing.promptGroupId,
+                    closing.historySummary
+                );
             }
+        } catch (error) {
+            this._resetOutermostTransactionState();
+            // Nothing committed, so nothing runs "after the commit": a
+            // callback kept here would run after the next, unrelated one.
+            throw error;
+        }
+        this._resetOutermostTransactionState();
+        for (const callback of closing.afterOutermostCommit) {
+            callback();
         }
         return commitResult;
     }
@@ -9924,29 +9994,17 @@ export class PatchSyncEngine {
      * outer `endTransaction()` cannot commit partial inner operations.
      */
     abortTransaction(): void {
-        if (this._txDepth <= 0) return;
-        this._txAborted = true;
-        this._txDepth--;
-        if (this._txDepth === 0) {
-            this._resetOutermostTransactionState();
-            this._afterOutermostCommit = [];
+        if (this._tx.kind !== 'open') return;
+        this._tx.aborted = true;
+        if (this._tx.depth > 1) {
+            this._tx.depth -= 1;
+            return;
         }
+        this._resetOutermostTransactionState();
     }
 
     private _resetOutermostTransactionState(): void {
-        this._txAborted = false;
-        this._txBufferedOperations = [];
-        this._txLabel = null;
-        this._txCompileChangeSource = null;
-        this._txCompileEditType = null;
-        this._txId = null;
-        this._txStartTimeMs = null;
-        this._txHistoryItemId = null;
-        this._txBurst = null;
-        this._txPromptGroupId = null;
-        this._txHistorySummary = null;
-        this._txHistoryTarget = null;
-        this._txIntents = {};
+        this._tx = { kind: 'idle' };
     }
 
     /**
@@ -9954,8 +10012,8 @@ export class PatchSyncEngine {
      * when no transaction is open.
      */
     runAfterOutermostCommit(callback: () => void): void {
-        if (this._txDepth > 0) {
-            this._afterOutermostCommit.push(callback);
+        if (this._tx.kind === 'open') {
+            this._tx.afterOutermostCommit.push(callback);
             return;
         }
         callback();
@@ -9963,7 +10021,7 @@ export class PatchSyncEngine {
 
     /** Whether a transaction is currently open. */
     get inTransaction(): boolean {
-        return this._txDepth > 0;
+        return this._tx.kind === 'open';
     }
 
     /** Catalog projection should queue until the current commit finishes emitting. */
@@ -10385,7 +10443,7 @@ export class PatchSyncEngine {
             return;
         }
 
-        const wasInTransaction = this._txDepth > 0;
+        const wasInTransaction = this._tx.kind === 'open';
         const commitResult = this._queueOrCommitOperations(operations, label);
         // When the commit was reduced away or refused, read the written
         // drawings back from Yjs so the model matches the documents. Successful
@@ -14174,7 +14232,7 @@ export class PatchSyncEngine {
         ) {
             return null;
         }
-        if (this._txDepth > 0) {
+        if (this._tx.kind === 'open') {
             throw new Error(
                 'applyLocalGeneratedYjsUpdate does not support open transactions'
             );
@@ -14502,15 +14560,7 @@ export class PatchSyncEngine {
         this._lastBroadcastLogIndex = 0;
         this._lastLocalUpdateLogIndex = 0;
         this._glyphRevisionClock = 0;
-        this._txDepth = 0;
-        this._txLabel = null;
-        this._txCompileChangeSource = null;
-        this._txCompileEditType = null;
-        this._txId = null;
-        this._txStartTimeMs = null;
-        this._txHistoryItemId = null;
-        this._txHistoryTarget = null;
-        this._txBufferedOperations = [];
+        this._tx = { kind: 'idle' };
         this._nextTxId = 1;
         this._nextHistoryItemId = 1;
         this._nextCollaborationMessageSequence = 1;
@@ -15439,11 +15489,11 @@ export class PatchSyncEngine {
             return null;
         }
 
-        if (this._txDepth > 0 && !commitImmediately) {
+        if (this._tx.kind === 'open' && !commitImmediately) {
             // Clone values before buffering — the model may mutate while the
             // transaction is still open. Callers that already deep-cloned
             // oldValue/newValue skip the redundant second clone.
-            this._txBufferedOperations.push(
+            this._tx.bufferedOperations.push(
                 ...(alreadyCloned
                     ? normalizedOperations.map((op) =>
                           op.applyOldValue === undefined &&
@@ -15472,15 +15522,15 @@ export class PatchSyncEngine {
             return null;
         }
 
-        const inOpenTransaction = this._txDepth > 0;
+        const openTx = this._tx.kind === 'open' ? this._tx : null;
         return this._commitOperations(
             normalizedOperations,
-            label ?? this._txLabel ?? null,
-            inOpenTransaction ? this._txId : null,
-            inOpenTransaction ? this._txHistoryItemId : null,
-            inOpenTransaction ? this._txHistoryTarget : undefined,
-            inOpenTransaction ? this._txPromptGroupId : undefined,
-            inOpenTransaction ? this._txHistorySummary : undefined,
+            label ?? openTx?.label ?? null,
+            openTx ? openTx.id : null,
+            openTx ? openTx.historyItemId : null,
+            openTx ? openTx.historyTarget : undefined,
+            openTx ? openTx.promptGroupId : undefined,
+            openTx ? openTx.historySummary : undefined,
             skipTransactionFinalizer
         );
     }
@@ -15620,7 +15670,9 @@ export class PatchSyncEngine {
         const normalizedOperations = operations.filter(
             (operation) => operation.path.length > 0
         );
-        const hasIntents = Object.keys(this._txIntents).length > 0;
+        const activeTx = this._tx.kind !== 'idle' ? this._tx : null;
+        const txIntents = activeTx ? activeTx.intents : {};
+        const hasIntents = Object.keys(txIntents).length > 0;
         if (!normalizedOperations.length && !hasIntents) {
             return null;
         }
@@ -15648,9 +15700,11 @@ export class PatchSyncEngine {
                 {
                     label,
                     transactionId,
-                    historyItemId: historyItemId ?? this._txHistoryItemId,
-                    historyTarget: historyTarget ?? this._txHistoryTarget,
-                    intents: this._txIntents
+                    historyItemId:
+                        historyItemId ?? activeTx?.historyItemId ?? null,
+                    historyTarget:
+                        historyTarget ?? activeTx?.historyTarget ?? null,
+                    intents: txIntents
                 }
             );
             if (derivedOperations?.length) {
@@ -15719,8 +15773,8 @@ export class PatchSyncEngine {
             historyItemId ?? this._getCurrentHistoryItemId();
         const timestamp = Date.now();
         const transactionDurationMs =
-            transactionId !== null && this._txStartTimeMs !== null
-                ? Math.max(0, performance.now() - this._txStartTimeMs)
+            transactionId !== null && activeTx !== null
+                ? Math.max(0, performance.now() - activeTx.startTimeMs)
                 : null;
         const primaryHistoryTarget =
             historyTarget ??
@@ -15762,11 +15816,12 @@ export class PatchSyncEngine {
                 editSource: operation.editSource ?? null,
                 compileChangeSource:
                     operation.compileChangeSource ??
-                    this._txCompileChangeSource,
+                    activeTx?.compileChangeSource ??
+                    null,
                 compileEditType:
                     operation.compileEditType !== undefined
                         ? operation.compileEditType
-                        : this._txCompileEditType,
+                        : (activeTx?.compileEditType ?? null),
                 replayOldValue:
                     operation.applyOldValue === undefined
                         ? operation.oldValue

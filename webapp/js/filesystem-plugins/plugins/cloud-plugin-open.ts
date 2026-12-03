@@ -75,7 +75,7 @@ export type OpenAssetState =
           assetId: string;
           generation: number;
           sparseHydration: boolean;
-          promise: Promise<void>;
+          promise: Promise<void> | null;
           cancel: () => void;
       };
 
@@ -83,14 +83,9 @@ export interface CloudPluginOpenHost {
     _websiteBaseUrl: string;
     _activeAssetId: string | null;
     _openGeneration: number;
-    _openAssetState?: OpenAssetState;
+    _openAssetState: OpenAssetState;
     _cancelPendingBootstrap?: (() => void) | null;
     _pendingSparseHydration: boolean;
-    _pendingOpenAsset: { assetId: string; promise: Promise<void> } | null;
-    _openRetryCancel: (() => void) | null;
-    _openRetryAssetId: string | null;
-    _openRetryInFlight: boolean;
-    _openRetryInFlightAssetIds?: Set<string>;
     _sparsePreviewOnly: boolean;
     _readOnlyEngine: PatchSyncEngine | null;
     _scheduleOpenRetry(
@@ -169,12 +164,9 @@ export const cloudPluginOpenMethods = {
                 timer = null;
             }
             window.removeEventListener('online', onOnline);
-            if (this._openRetryCancel === cleanup) {
-                this._openRetryCancel = null;
-                this._openRetryAssetId = null;
-            }
             if (
-                this._openAssetState?.kind === 'retry-scheduled' &&
+                (this._openAssetState?.kind === 'retry-scheduled' ||
+                    this._openAssetState?.kind === 'retrying') &&
                 this._openAssetState.cancel === cleanup
             ) {
                 this._openAssetState = {
@@ -215,11 +207,14 @@ export const cloudPluginOpenMethods = {
                 timer = null;
             }
             inFlight = true;
-            if (!this._openRetryInFlightAssetIds) {
-                this._openRetryInFlightAssetIds = new Set();
-            }
-            this._openRetryInFlightAssetIds.add(assetId);
-            this._openRetryInFlight = true;
+            this._openAssetState = {
+                kind: 'retrying',
+                assetId,
+                generation: this._openGeneration ?? 0,
+                sparseHydration,
+                promise: null,
+                cancel: cleanup
+            };
             if (sparseHydration) {
                 this._pendingSparseHydration = true;
             }
@@ -228,8 +223,9 @@ export const cloudPluginOpenMethods = {
                 cleanup();
             } catch (error) {
                 if (
-                    isCloudNetworkFailure(error) ||
-                    (await this._authFailureIsUnreachableBackend(error))
+                    !cancelled &&
+                    (isCloudNetworkFailure(error) ||
+                        (await this._authFailureIsUnreachableBackend(error)))
                 ) {
                     schedule();
                 } else {
@@ -237,13 +233,8 @@ export const cloudPluginOpenMethods = {
                 }
             } finally {
                 inFlight = false;
-                this._openRetryInFlightAssetIds?.delete(assetId);
-                this._openRetryInFlight =
-                    (this._openRetryInFlightAssetIds?.size ?? 0) > 0;
             }
         };
-        this._openRetryCancel = cleanup;
-        this._openRetryAssetId = assetId;
         window.addEventListener('online', onOnline);
         schedule();
     },
@@ -272,22 +263,37 @@ export const cloudPluginOpenMethods = {
         }
     },
     _cancelOpenRetry(this: CloudPluginOpenHost): void {
-        this._openRetryCancel?.();
-        this._openRetryCancel = null;
-        this._openRetryAssetId = null;
+        const state = this._openAssetState;
+        if (
+            state &&
+            (state.kind === 'retry-scheduled' || state.kind === 'retrying')
+        ) {
+            state.cancel();
+            if (this._openAssetState === state) {
+                this._openAssetState = {
+                    kind: 'idle',
+                    generation: this._openGeneration ?? 0
+                };
+            }
+        }
     },
     async openAsset(this: CloudPluginOpenHost, assetId: string): Promise<void> {
-        if (this._pendingOpenAsset?.assetId === assetId) {
-            return this._pendingOpenAsset.promise;
+        const existingState = this._openAssetState;
+        if (
+            existingState &&
+            (existingState.kind === 'opening' ||
+                existingState.kind === 'retrying') &&
+            existingState.assetId === assetId &&
+            existingState.promise
+        ) {
+            return existingState.promise;
         }
-        const isRetryInFlightForAsset = (): boolean =>
-            this._openRetryInFlightAssetIds
-                ? this._openRetryInFlightAssetIds.has(assetId)
-                : Boolean(
-                      this._openRetryInFlight &&
-                      this._openRetryAssetId === assetId
-                  );
-        if (!isRetryInFlightForAsset() || this._openRetryAssetId !== assetId) {
+        const retryCancel =
+            existingState?.kind === 'retrying' &&
+            existingState.assetId === assetId
+                ? existingState.cancel
+                : null;
+        if (!retryCancel) {
             this._cancelOpenRetry();
         }
 
@@ -309,14 +315,6 @@ export const cloudPluginOpenMethods = {
             openGenerationRef
         });
         this._pendingSparseHydration = false;
-        this._pendingOpenAsset = {
-            assetId,
-            promise: openPromise
-        };
-        const retryCancel =
-            isRetryInFlightForAsset() && this._openRetryCancel
-                ? this._openRetryCancel
-                : null;
         this._openAssetState = retryCancel
             ? {
                   kind: 'retrying',
@@ -343,7 +341,7 @@ export const cloudPluginOpenMethods = {
                 error instanceof Error ? error.message : String(error);
             if (
                 this._openGeneration === openGenerationRef.current &&
-                !isRetryInFlightForAsset() &&
+                !retryCancel &&
                 (isCloudNetworkFailure(error) ||
                     (await this._authFailureIsUnreachableBackend(error))) &&
                 this._openGeneration === openGenerationRef.current
@@ -358,18 +356,19 @@ export const cloudPluginOpenMethods = {
             }
             throw error;
         } finally {
-            if (this._pendingOpenAsset?.promise === openPromise) {
-                this._pendingOpenAsset = null;
-            }
             if (
-                (this._openAssetState?.kind === 'opening' ||
-                    this._openAssetState?.kind === 'retrying') &&
+                this._openAssetState?.kind === 'opening' &&
                 this._openAssetState.promise === openPromise
             ) {
                 this._openAssetState = {
                     kind: 'idle',
                     generation: this._openGeneration ?? 0
                 };
+            } else if (
+                this._openAssetState?.kind === 'retrying' &&
+                this._openAssetState.promise === openPromise
+            ) {
+                this._openAssetState.promise = null;
             }
             endLoadingCursor();
         }

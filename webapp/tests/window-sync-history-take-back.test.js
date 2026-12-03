@@ -161,8 +161,12 @@ describe('history entries taken back across windows', () => {
     test('a take-back that arrived during a bootstrap runs once it ends, with no packets left', async () => {
         const takeBackHistoryEntry = jest.fn(() => true);
         const sync = makeSync(makeBridge('linked', { takeBackHistoryEntry }));
-        sync._fullStateBootstrapResolve = () => {};
-        sync._fullStateBootstrapReject = () => {};
+        sync._fullStateBootstrap = {
+            kind: 'requested',
+            resolve: () => {},
+            reject: () => {},
+            timer: null
+        };
         sync._handleMessage(takeBackMessage(TAKE_BACK));
         expect(takeBackHistoryEntry).not.toHaveBeenCalled();
         sync._resolveFullStateBootstrap(null);

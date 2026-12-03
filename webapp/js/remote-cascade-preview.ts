@@ -59,7 +59,12 @@ export type RemoteCascadePreviewHost = {
      */
     recompose(sources: CascadeSource[]): CascadeDrawingTarget[];
     /** Stage these drawings in the worker overlay; true when staged. */
-    stageOverlay(targets: CascadeDrawingTarget[]): Promise<boolean>;
+    stageOverlay(
+        targets: CascadeDrawingTarget[],
+        shouldCommit?: () => boolean
+    ): Promise<boolean>;
+    /** Clear the worker preview overlay when a staged preview is invalidated mid-flight. */
+    clearOverlay?(): void | Promise<void>;
     /** Compile with the overlay; the text repaints when it lands. */
     requestCompile(): void;
     /** Redraw what shows these glyphs from the model. */
@@ -159,45 +164,69 @@ function isGlyphRootPath(path: string): boolean {
     return segments[0] === 'glyphs' && segments.length <= 2;
 }
 
+type RemoteCascadeTimerState =
+    | { kind: 'idle' }
+    | {
+          kind: 'armed';
+          handle: ReturnType<typeof setTimeout>;
+          dueAt: number;
+      };
+
+type PendingCascadeEntry = {
+    target: CascadeDrawingTarget;
+    expiresAt: number;
+    maxExpiresAt: number;
+    /** The edits whose cascade last recomposed it. */
+    sources: CascadeSource[];
+};
+
+export type RemoteCascadePreviewState =
+    | {
+          kind: 'active';
+          sources: Map<string, { source: CascadeSource; expiresAt: number }>;
+          pending: Map<string, PendingCascadeEntry>;
+          /**
+           * Glyphs whose stored drawings changed from outside lately. Once they
+           * are quiet, the automatic composites among them and built on them are
+           * checked against their components: two collaborators can store a
+           * composite at once, each from a view missing the other's component
+           * edit, and the stale write can win.
+           */
+          toCheck: Set<string>;
+          checkDueAt: number;
+          firstUncheckedAt: number;
+          refreshQueued: boolean;
+          stageGeneration: number;
+          timer: RemoteCascadeTimerState;
+      }
+    | { kind: 'destroyed' };
+
 export class RemoteCascadePreview {
-    private sources = new Map<
-        string,
-        { source: CascadeSource; expiresAt: number }
-    >();
-    private pending = new Map<
-        string,
-        {
-            target: CascadeDrawingTarget;
-            expiresAt: number;
-            maxExpiresAt: number;
-            /** The edits whose cascade last recomposed it. */
-            sources: CascadeSource[];
-        }
-    >();
-    /**
-     * Glyphs whose stored drawings changed from outside lately. Once they
-     * are quiet, the automatic composites among them and built on them are
-     * checked against their components: two collaborators can store a
-     * composite at once, each from a view missing the other's component
-     * edit, and the stale write can win.
-     */
-    private toCheck = new Set<string>();
-    private checkDueAt = Number.POSITIVE_INFINITY;
-    private firstUncheckedAt = Number.POSITIVE_INFINITY;
-    private refreshQueued = false;
-    private stageGeneration = 0;
-    private timer: ReturnType<typeof setTimeout> | null = null;
-    private timerDueAt = Number.POSITIVE_INFINITY;
-    private destroyed = false;
+    private state: RemoteCascadePreviewState = {
+        kind: 'active',
+        sources: new Map(),
+        pending: new Map(),
+        toCheck: new Set(),
+        checkDueAt: Number.POSITIVE_INFINITY,
+        firstUncheckedAt: Number.POSITIVE_INFINITY,
+        refreshQueued: false,
+        stageGeneration: 0,
+        timer: { kind: 'idle' }
+    };
 
     constructor(
         private readonly host: RemoteCascadePreviewHost,
         private readonly clock: RemoteCascadeClock = realClock
     ) {}
 
+    /** Current cascade preview lifecycle state. */
+    get lifecycleState(): RemoteCascadePreviewState {
+        return this.state;
+    }
+
     /** Glyphs whose composites this window still has to check. */
     get pendingChecks(): string[] {
-        return [...this.toCheck];
+        return this.state.kind === 'active' ? [...this.state.toCheck] : [];
     }
 
     /**
@@ -207,10 +236,10 @@ export class RemoteCascadePreview {
      * skipped because destroyed or locally busy.
      */
     flushPendingChecks(): number {
-        if (this.destroyed || this.host.isBusyLocally()) {
+        if (this.state.kind !== 'active' || this.host.isBusyLocally()) {
             return -1;
         }
-        if (!this.toCheck.size) {
+        if (!this.state.toCheck.size) {
             return 0;
         }
         const repairedCount = this.runPendingChecks();
@@ -220,7 +249,9 @@ export class RemoteCascadePreview {
 
     /** Drawings this window shows ahead of its documents. */
     get pendingTargets(): CascadeDrawingTarget[] {
-        return [...this.pending.values()].map((entry) => entry.target);
+        return this.state.kind === 'active'
+            ? [...this.state.pending.values()].map((entry) => entry.target)
+            : [];
     }
 
     /**
@@ -228,10 +259,13 @@ export class RemoteCascadePreview {
      * relayed from the main window). Its drawings become cascade sources.
      */
     noteCollaboratorEdit(entries: CascadeEntry[]): void {
-        if (this.destroyed || !entries.length) {
+        if (this.state.kind !== 'active' || !entries.length) {
             return;
         }
         this.noteStoredChange(entries);
+        if (this.state.kind !== 'active') {
+            return;
+        }
         const editKinds = deriveEditKindsFromChangeLogEntries(entries);
         if (!editKinds.size) {
             return;
@@ -249,26 +283,26 @@ export class RemoteCascadePreview {
                 editKinds: new Set(editKinds)
             };
             const key = targetKey(source);
-            const existing = this.sources.get(key);
+            const existing = this.state.sources.get(key);
             if (existing) {
                 for (const kind of editKinds) {
                     existing.source.editKinds.add(kind);
                 }
                 existing.expiresAt = expiresAt;
             } else {
-                this.sources.set(key, { source, expiresAt });
+                this.state.sources.set(key, { source, expiresAt });
             }
             added = true;
         }
         if (added) {
             recordCollabTrace(
                 'cascade-source',
-                [...this.sources.values()].map(
+                [...this.state.sources.values()].map(
                     (entry) => entry.source.glyphName
                 ),
                 {
                     kinds: [...editKinds],
-                    sources: [...this.sources.keys()].map(readableKey)
+                    sources: [...this.state.sources.keys()].map(readableKey)
                 }
             );
             this.queueRefresh();
@@ -280,11 +314,11 @@ export class RemoteCascadePreview {
      * packet). Previewed drawings they now hold are theirs again.
      */
     noteStoredChange(entries: CascadeEntry[]): void {
-        if (this.destroyed) {
+        if (this.state.kind !== 'active') {
             return;
         }
         this.noteToCheck(entries);
-        if (!this.pending.size) {
+        if (this.state.kind !== 'active' || !this.state.pending.size) {
             return;
         }
         const replaced: string[] = [];
@@ -299,18 +333,18 @@ export class RemoteCascadePreview {
                     glyphName: target.glyphName,
                     layerId: target.layerId
                 });
-                if (this.pending.delete(key)) {
+                if (this.state.pending.delete(key)) {
                     replaced.push(readableKey(key));
                 }
                 continue;
             }
-            for (const [key, pendingEntry] of this.pending) {
+            for (const [key, pendingEntry] of this.state.pending) {
                 if (
                     pendingEntry.target.glyphName === target.glyphName &&
                     (target.layerId === pendingEntry.target.layerId ||
                         isGlyphRootPath(path))
                 ) {
-                    this.pending.delete(key);
+                    this.state.pending.delete(key);
                     replaced.push(readableKey(key));
                 }
             }
@@ -329,24 +363,26 @@ export class RemoteCascadePreview {
     }
 
     destroy(): void {
-        this.destroyed = true;
-        this.stageGeneration += 1;
-        this.sources.clear();
-        this.pending.clear();
-        this.toCheck.clear();
-        this.checkDueAt = Number.POSITIVE_INFINITY;
-        this.firstUncheckedAt = Number.POSITIVE_INFINITY;
-        this.clearTimer();
+        if (this.state.kind === 'active') {
+            this.clearTimer();
+            this.state.sources.clear();
+            this.state.pending.clear();
+            this.state.toCheck.clear();
+        }
+        this.state = { kind: 'destroyed' };
     }
 
     private noteToCheck(entries: CascadeEntry[]): void {
+        if (this.state.kind !== 'active') {
+            return;
+        }
         let added = false;
         let touchesKerningOrGroups = false;
         for (const entry of entries) {
             const path = String(entry.path || '');
             const target = entryTarget(path);
             if (target) {
-                this.toCheck.add(target.glyphName);
+                this.state.toCheck.add(target.glyphName);
                 added = true;
                 continue;
             }
@@ -364,46 +400,53 @@ export class RemoteCascadePreview {
             for (const glyphName of this.host.listAutomaticLigatureGlyphNames?.() ??
                 []) {
                 if (glyphName) {
-                    this.toCheck.add(glyphName);
+                    this.state.toCheck.add(glyphName);
                     added = true;
                 }
             }
         }
         if (added) {
             const now = this.clock.now();
-            this.firstUncheckedAt = Math.min(this.firstUncheckedAt, now);
-            this.checkDueAt = Math.min(
+            this.state.firstUncheckedAt = Math.min(
+                this.state.firstUncheckedAt,
+                now
+            );
+            this.state.checkDueAt = Math.min(
                 now + REMOTE_CASCADE_PREVIEW_MAX_MS,
-                this.firstUncheckedAt + REMOTE_CASCADE_CHECK_MAX_WAIT_MS
+                this.state.firstUncheckedAt + REMOTE_CASCADE_CHECK_MAX_WAIT_MS
             );
             this.armTimer();
         }
     }
 
     private queueRefresh(): void {
-        if (this.refreshQueued || this.destroyed) {
+        if (this.state.kind !== 'active' || this.state.refreshQueued) {
             return;
         }
-        this.refreshQueued = true;
+        this.state.refreshQueued = true;
         this.clock.queue(() => {
-            this.refreshQueued = false;
+            if (this.state.kind !== 'active') {
+                return;
+            }
+            this.state.refreshQueued = false;
             this.refresh();
         });
     }
 
     private refresh(): void {
-        if (this.destroyed) {
+        if (this.state.kind !== 'active') {
             return;
         }
+        const state = this.state;
         const now = this.clock.now();
-        for (const [key, entry] of this.sources) {
+        for (const [key, entry] of state.sources) {
             if (entry.expiresAt <= now) {
-                this.sources.delete(key);
+                state.sources.delete(key);
             }
         }
         if (this.host.isBusyLocally()) {
             recordCollabTrace('cascade-busy', [], {
-                sources: [...this.sources.keys()].map(readableKey)
+                sources: [...state.sources.keys()].map(readableKey)
             });
             // The window’s own drag owns the model and the overlay; its
             // commit, and the catch-ups, bring the stored drawings.
@@ -411,7 +454,7 @@ export class RemoteCascadePreview {
             return;
         }
         let changed: CascadeDrawingTarget[] = [];
-        const sources = [...this.sources.values()].map((entry) => ({
+        const sources = [...state.sources.values()].map((entry) => ({
             ...entry.source,
             editKinds: new Set(entry.source.editKinds)
         }));
@@ -423,8 +466,8 @@ export class RemoteCascadePreview {
         const expiresAt = now + REMOTE_CASCADE_PREVIEW_MAX_MS;
         for (const target of changed) {
             const key = targetKey(target);
-            const prev = this.pending.get(key);
-            this.pending.set(key, {
+            const prev = state.pending.get(key);
+            state.pending.set(key, {
                 target,
                 expiresAt,
                 maxExpiresAt: prev
@@ -434,31 +477,41 @@ export class RemoteCascadePreview {
             });
         }
         this.armTimer();
-        if (!this.pending.size) {
+        if (!state.pending.size) {
             return;
         }
         const targets = this.pendingTargets;
         const glyphNames = [...new Set(targets.map((t) => t.glyphName))];
         this.host.repaint(glyphNames);
-        const gen = ++this.stageGeneration;
+        const gen = ++state.stageGeneration;
+        const isStillCurrent = (): boolean =>
+            this.state.kind === 'active' &&
+            gen === this.state.stageGeneration &&
+            !this.host.isBusyLocally() &&
+            this.state.pending.size > 0;
         void this.host
-            .stageOverlay(targets)
+            .stageOverlay(targets, isStillCurrent)
             .then((staged) => {
                 recordCollabTrace('cascade-staged', glyphNames, {
                     staged,
                     targets: targets.map((t) => `${t.glyphName}/${t.layerId}`)
                 });
-                if (
-                    staged &&
-                    gen === this.stageGeneration &&
-                    !this.destroyed &&
-                    !this.host.isBusyLocally() &&
-                    this.pending.size
-                ) {
+                if (staged && isStillCurrent()) {
                     // Views that read the worker (overview tiles) may have
                     // fetched while the overlay waited for worker updates.
                     this.host.repaint(glyphNames);
                     this.host.requestCompile();
+                } else if (
+                    staged &&
+                    !this.host.isBusyLocally() &&
+                    (this.state.kind === 'destroyed' ||
+                        (this.state.pending.size === 0 &&
+                            gen === this.state.stageGeneration))
+                ) {
+                    // A settle, stored-change, or destroy invalidated this
+                    // preview while staging was in flight and no newer preview
+                    // superseded it: clear the stranded worker overlay.
+                    void this.host.clearOverlay?.();
                 }
             })
             .catch((error) => {
@@ -470,49 +523,56 @@ export class RemoteCascadePreview {
     }
 
     private armTimer(): void {
-        let dueAt = this.toCheck.size
-            ? this.checkDueAt
+        if (this.state.kind !== 'active') {
+            return;
+        }
+        let dueAt = this.state.toCheck.size
+            ? this.state.checkDueAt
             : Number.POSITIVE_INFINITY;
-        for (const entry of this.pending.values()) {
+        for (const entry of this.state.pending.values()) {
             dueAt = Math.min(dueAt, entry.expiresAt);
         }
-        if (dueAt === this.timerDueAt && this.timer !== null) {
+        if (
+            this.state.timer.kind === 'armed' &&
+            dueAt === this.state.timer.dueAt
+        ) {
             return;
         }
         this.clearTimer();
         if (!Number.isFinite(dueAt)) {
             return;
         }
-        this.timerDueAt = dueAt;
-        this.timer = this.clock.setTimer(
+        const handle = this.clock.setTimer(
             () => {
-                this.timer = null;
-                this.timerDueAt = Number.POSITIVE_INFINITY;
+                if (this.state.kind === 'active') {
+                    this.state.timer = { kind: 'idle' };
+                }
                 this.expire();
             },
             Math.max(0, dueAt - this.clock.now())
         );
+        this.state.timer = { kind: 'armed', handle, dueAt };
     }
 
     private clearTimer(): void {
-        if (this.timer !== null) {
-            this.clock.clearTimer(this.timer);
-            this.timer = null;
+        if (this.state.kind === 'active' && this.state.timer.kind === 'armed') {
+            this.clock.clearTimer(this.state.timer.handle);
+            this.state.timer = { kind: 'idle' };
         }
-        this.timerDueAt = Number.POSITIVE_INFINITY;
     }
 
     private expire(): void {
-        if (this.destroyed) {
+        if (this.state.kind !== 'active') {
             return;
         }
+        const state = this.state;
         const now = this.clock.now();
         const expired: CascadeDrawingTarget[] = [];
         // Entries one refresh recomposed share their sources; each group is
         // settled with its own, since a glyph one cascade recomposes may be
         // a source of another.
         const groups = new Map<CascadeSource[], CascadeDrawingTarget[]>();
-        for (const entry of this.pending.values()) {
+        for (const entry of state.pending.values()) {
             if (entry.expiresAt > now) {
                 continue;
             }
@@ -534,23 +594,25 @@ export class RemoteCascadePreview {
                 groups.set(entry.sources, [entry.target]);
             }
         }
-        const checkDue = this.toCheck.size > 0 && this.checkDueAt <= now;
+        const checkDue = state.toCheck.size > 0 && state.checkDueAt <= now;
         if (!expired.length && !checkDue) {
             this.armTimer();
             return;
         }
         if (this.host.isBusyLocally()) {
             this.clearTimer();
-            this.timerDueAt = now + REMOTE_CASCADE_BUSY_RETRY_MS;
-            this.timer = this.clock.setTimer(() => {
-                this.timer = null;
-                this.timerDueAt = Number.POSITIVE_INFINITY;
+            const dueAt = now + REMOTE_CASCADE_BUSY_RETRY_MS;
+            const handle = this.clock.setTimer(() => {
+                if (this.state.kind === 'active') {
+                    this.state.timer = { kind: 'idle' };
+                }
                 this.expire();
             }, REMOTE_CASCADE_BUSY_RETRY_MS);
+            state.timer = { kind: 'armed', handle, dueAt };
             return;
         }
         for (const target of expired) {
-            this.pending.delete(targetKey(target));
+            state.pending.delete(targetKey(target));
         }
         try {
             const written: CascadeDrawingTarget[] = [];
@@ -585,21 +647,24 @@ export class RemoteCascadePreview {
             }
             // Settling drops the worker's whole overlay (a write by updating
             // the worker, a revert by clearing it); stage what is still pending.
-            if (this.pending.size) {
+            if (this.state.kind === 'active' && this.state.pending.size) {
                 this.queueRefresh();
             }
         } finally {
-            if (!this.destroyed) {
+            if (this.state.kind === 'active') {
                 this.armTimer();
             }
         }
     }
 
     private runPendingChecks(): number {
-        const glyphNames = [...this.toCheck];
-        this.toCheck.clear();
-        this.checkDueAt = Number.POSITIVE_INFINITY;
-        this.firstUncheckedAt = Number.POSITIVE_INFINITY;
+        if (this.state.kind !== 'active') {
+            return 0;
+        }
+        const glyphNames = [...this.state.toCheck];
+        this.state.toCheck.clear();
+        this.state.checkDueAt = Number.POSITIVE_INFINITY;
+        this.state.firstUncheckedAt = Number.POSITIVE_INFINITY;
         const repaired = this.host.repairComposites(
             glyphNames,
             this.pendingTargets

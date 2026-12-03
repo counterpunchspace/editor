@@ -47,10 +47,25 @@ type CachedAnchorShift = {
     dx: number;
 };
 
+export type CompileFilterCacheState =
+    | { kind: 'empty'; epoch: number }
+    | {
+          kind: 'warm';
+          epoch: number;
+          featureKeyHash: string;
+          features: string;
+          anchorShifts?: CachedAnchorShift[];
+      };
+
 const discovered: CompileFilterInfo[] = [];
-let cachedFeatureKeyHash = '';
-let cachedFeatures = '';
-let cachedAnchorShifts: CachedAnchorShift[] | undefined = undefined;
+let compileFilterCacheState: CompileFilterCacheState = {
+    kind: 'empty',
+    epoch: 0
+};
+
+export function getCompileFilterCacheState(): Readonly<CompileFilterCacheState> {
+    return Object.freeze({ ...compileFilterCacheState });
+}
 
 type CompileFilterPyodide = {
     runPythonAsync(code: string): Promise<unknown>;
@@ -367,9 +382,10 @@ export async function takedownCompileFilter(pluginId: string): Promise<void> {
 }
 
 export function invalidateCompileFilterCache(): void {
-    cachedFeatureKeyHash = '';
-    cachedFeatures = '';
-    cachedAnchorShifts = undefined;
+    compileFilterCacheState = {
+        kind: 'empty',
+        epoch: compileFilterCacheState.epoch + 1
+    };
 }
 
 async function recompileAfterCompileFilterChange(): Promise<void> {
@@ -1288,16 +1304,20 @@ export async function prepareCompileFilters(
         const featureKeyHash = fingerprintFontJson(
             `${activeIds.join(',')}\u001f${fontJsonStr}`
         );
-        if (featureKeyHash === cachedFeatureKeyHash) {
+        if (
+            compileFilterCacheState.kind === 'warm' &&
+            compileFilterCacheState.featureKeyHash === featureKeyHash
+        ) {
             return {
                 drawingUpdates: anchorShiftDrawingUpdates(
                     font,
-                    cachedAnchorShifts,
+                    compileFilterCacheState.anchorShifts,
                     shiftGlyphMap
                 ),
-                features: cachedFeatures
+                features: compileFilterCacheState.features
             };
         }
+        const startEpoch = compileFilterCacheState.epoch;
         const payloadJson = `{"ids":${JSON.stringify(activeIds)},"font":${fontJsonStr},"drawings":[]}`;
         const raw = await runHostPythonAsync(
             `_cp_compile_filters_run(${pythonString(payloadJson)})`
@@ -1307,16 +1327,23 @@ export async function prepareCompileFilters(
             features: string;
             anchorShifts?: CachedAnchorShift[];
         };
-        cachedFeatureKeyHash = featureKeyHash;
-        cachedFeatures = parsed.features || '';
-        cachedAnchorShifts = parsed.anchorShifts;
+        const features = parsed.features || '';
+        if (compileFilterCacheState.epoch === startEpoch) {
+            compileFilterCacheState = {
+                kind: 'warm',
+                epoch: startEpoch,
+                featureKeyHash,
+                features,
+                anchorShifts: parsed.anchorShifts
+            };
+        }
         return {
             drawingUpdates: anchorShiftDrawingUpdates(
                 font,
-                cachedAnchorShifts,
+                parsed.anchorShifts,
                 shiftGlyphMap
             ),
-            features: cachedFeatures
+            features
         };
     }
     const payload = {

@@ -274,14 +274,43 @@ export class CloudPlugin extends FilesystemPlugin {
     private _openGeneration = 0;
     private _openAssetState: OpenAssetState = { kind: 'idle', generation: 0 };
     private _cancelPendingBootstrap: (() => void) | null = null;
-    private _openRetryCancel: (() => void) | null = null;
-    private _openRetryAssetId: string | null = null;
-    private _openRetryInFlight = false;
-    private _openRetryInFlightAssetIds = new Set<string>();
 
     /** Read-only view of the cloud asset open / offline-retry lifecycle. */
     get openAssetState(): OpenAssetState {
         return this._openAssetState;
+    }
+
+    /** Thin read-only projections over `_openAssetState` for tests and diagnostics. */
+    private get _pendingOpenAsset(): {
+        assetId: string;
+        promise: Promise<void>;
+    } | null {
+        const state = this._openAssetState;
+        if (
+            (state.kind === 'opening' || state.kind === 'retrying') &&
+            state.promise
+        ) {
+            return { assetId: state.assetId, promise: state.promise };
+        }
+        return null;
+    }
+
+    private get _openRetryCancel(): (() => void) | null {
+        const state = this._openAssetState;
+        return state.kind === 'retry-scheduled' || state.kind === 'retrying'
+            ? state.cancel
+            : null;
+    }
+
+    private get _openRetryAssetId(): string | null {
+        const state = this._openAssetState;
+        return state.kind === 'retry-scheduled' || state.kind === 'retrying'
+            ? state.assetId
+            : null;
+    }
+
+    private get _openRetryInFlight(): boolean {
+        return this._openAssetState.kind === 'retrying';
     }
     private _relayedAssetId: string | null = null;
     private _relayedConnectionStatus: CloudConnectionStatus = 'disconnected';
@@ -354,10 +383,9 @@ export class CloudPlugin extends FilesystemPlugin {
         const ids: string[] = [];
         for (const [documentId, state] of this._glyphCatchUpStates) {
             if (
-                state.kind !== 'terminal' &&
                 (state.kind === 'in-flight' ||
-                    state.rerunAfter ||
-                    state.queuedForRetry) &&
+                    state.kind === 'rerun-queued' ||
+                    (state.kind === 'pending-retry' && state.queuedForRetry)) &&
                 documentId.startsWith('glyph:')
             ) {
                 ids.push(documentId.slice('glyph:'.length));
@@ -390,16 +418,11 @@ export class CloudPlugin extends FilesystemPlugin {
         const state = this._glyphCatchUpStates.get(documentId);
         return (
             !!state &&
-            state.kind !== 'terminal' &&
             (state.kind === 'in-flight' ||
-                state.rerunAfter ||
-                state.queuedForRetry)
+                state.kind === 'rerun-queued' ||
+                (state.kind === 'pending-retry' && state.queuedForRetry))
         );
     }
-    private _pendingOpenAsset: {
-        assetId: string;
-        promise: Promise<void>;
-    } | null = null;
     private _pendingSparseHydration = false;
     private _cloudIoInFlight: Promise<unknown> | null = null;
     private _hydrationGeneration = 0;
@@ -4407,10 +4430,10 @@ export class CloudPlugin extends FilesystemPlugin {
     private _disconnectCurrent(): void {
         this._cancelPendingBootstrap?.();
         this._cancelPendingBootstrap = null;
-        if (!this._openRetryInFlight) {
-            this._openRetryCancel?.();
-            this._openRetryCancel = null;
-            this._openRetryAssetId = null;
+        if (this._openAssetState.kind === 'retry-scheduled') {
+            cloudPluginOpenMethods._cancelOpenRetry.call(
+                this as unknown as CloudPluginOpenHost
+            );
         }
         this._lastPreparedSeed = null;
         this._assetLimitsEpoch += 1;
@@ -4455,6 +4478,12 @@ export class CloudPlugin extends FilesystemPlugin {
         this._readOnlyEngine = null;
         this._offlineEditLimit.reset();
         this._openGeneration += 1;
+        if (this._openAssetState.kind === 'opening') {
+            this._openAssetState = {
+                kind: 'idle',
+                generation: this._openGeneration
+            };
+        }
         this._hydrationGeneration += 1;
         this._hydrationAbortController?.abort('disconnect');
         this._hydrationAbortController = null;

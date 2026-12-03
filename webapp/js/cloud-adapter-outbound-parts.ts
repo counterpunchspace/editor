@@ -125,7 +125,11 @@ export function planOutboundParts(packet: {
 /** How long a receiver holds parts whose last part has not arrived. */
 const PARTED_INBOUND_HOLD_MS = 10 * 60_000;
 
-type HeldEdit = { updates: Uint8Array[]; firstAt: number };
+type HeldEdit = {
+    updates: Uint8Array[];
+    firstAt: number;
+    firstLogId: number | null;
+};
 
 /**
  * Receiver side: holds the leading parts of a large edit and releases them
@@ -140,10 +144,25 @@ export class CloudPartedInboundBuffer {
         return this._held.size;
     }
 
+    /** Earliest log id among currently held leading parts, or null when empty. */
+    earliestHeldLogId(): number | null {
+        let earliest: number | null = null;
+        for (const held of this._held.values()) {
+            if (
+                held.firstLogId !== null &&
+                (earliest === null || held.firstLogId < earliest)
+            ) {
+                earliest = held.firstLogId;
+            }
+        }
+        return earliest;
+    }
+
     accept(
         update: Uint8Array,
         envelopes: CollaborationMessageEnvelope[] | undefined,
-        now = Date.now()
+        now = Date.now(),
+        logId?: number
     ):
         | { kind: 'hold' }
         | {
@@ -155,8 +174,12 @@ export class CloudPartedInboundBuffer {
         if (leadingKey !== null) {
             const held = this._held.get(leadingKey) || {
                 updates: [],
-                firstAt: now
+                firstAt: now,
+                firstLogId: typeof logId === 'number' ? logId : null
             };
+            if (held.firstLogId === null && typeof logId === 'number') {
+                held.firstLogId = logId;
+            }
             held.updates.push(update);
             this._held.set(leadingKey, held);
             return { kind: 'hold' };

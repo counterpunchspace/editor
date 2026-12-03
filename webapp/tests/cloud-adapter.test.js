@@ -6046,21 +6046,18 @@ describe('large updates sent as several room transactions', () => {
         });
         adapter._flushPendingInboundUpdates();
 
-        expect(order.map((entry) => entry.kind)).toEqual(['held', 'row']);
-        expect(Array.from(order[0].bytes)).toEqual(
-            Array.from(Y.mergeUpdates([parts[0].update]))
-        );
-        expect(Array.from(order[1].bytes)).toEqual(Array.from(peerRow));
-        expect(adapter._partedInbound.size).toBe(0);
-        expect(adapter._partedHeldFromLogId).toBeNull();
+        expect(order.map((entry) => entry.kind)).toEqual(['row']);
+        expect(Array.from(order[0].bytes)).toEqual(Array.from(peerRow));
+        expect(adapter._partedInbound.size).toBe(1);
+        expect(adapter._partedHeldFromLogId).toBe(10);
         expect(adapter._appliedLogId).toBe(11);
-        // The cursor now names only rows in the document.
+        // Socket drop rewinds before the earliest held leading part.
         adapter._abandonSocketState();
-        expect(adapter._appliedLogId).toBe(11);
+        expect(adapter._appliedLogId).toBe(9);
         adapter.disconnect();
     });
 
-    it('our own acked rows after held parts apply those parts before the cursor steps over', () => {
+    it('our own acked rows after held parts keep those parts held and rewind on drop', () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         const { parts } = partedPeerEdit(64);
         adapter._applyServerStateToBridge = jest.fn();
@@ -6069,9 +6066,12 @@ describe('large updates sent as several room transactions', () => {
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
         adapter._noteOwnRowsAcked({ lastLogId: 12, firstLogId: 11 });
-        expect(adapter._applyServerStateToBridge).toHaveBeenCalledTimes(1);
-        expect(adapter._partedInbound.size).toBe(0);
+        expect(adapter._applyServerStateToBridge).not.toHaveBeenCalled();
+        expect(adapter._partedInbound.size).toBe(1);
+        expect(adapter._partedHeldFromLogId).toBe(10);
         expect(adapter._appliedLogId).toBe(12);
+        adapter._abandonSocketState();
+        expect(adapter._appliedLogId).toBe(9);
         adapter.disconnect();
     });
 
@@ -6088,12 +6088,7 @@ describe('large updates sent as several room transactions', () => {
         adapter._hasSynced = true;
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
-        adapter._queueInboundUpdate({
-            update: new Uint8Array([1]),
-            logId: 11,
-            clientId: 'other-peer'
-        });
-        adapter._flushPendingInboundUpdates();
+        expect(adapter._flushHeldParts()).toBe(false);
         expect(markDocumentBroken).toHaveBeenCalled();
         expect(adapter._applyRemoteUpdate).not.toHaveBeenCalled();
         expect(adapter._appliedLogId).toBe(10);
