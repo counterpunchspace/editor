@@ -7821,7 +7821,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             ).currentFontModel
                                                 ?.findGlyph?.('p')
                                                 ?.findDrawingById?.('M1')
-                                                ?.shapes?.[shape]?.nodes?.[2];
+                                                ?.shapes?.[shape]?.asPath?.()
+                                                ?.nodes?.[2];
                                             return node?.y === expectedY;
                                         },
                                         {
@@ -7851,7 +7852,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         (window as any).currentFontModel
                                             ?.findGlyph?.('a')
                                             ?.findDrawingById?.('M1')
-                                            ?.shapes?.[0]?.nodes?.[0]?.y
+                                            ?.paths?.[0]?.nodes?.[0]?.y
                                 ),
                             {
                                 timeout: 15000,
