@@ -85,7 +85,7 @@ const console = new Logger('CloudLiveSession');
 const WRITE_ACCESS_ERROR_KEY = 'write-access';
 
 /** One edit in a glyph's HTTP outbox. */
-type HttpOutboxPacket = {
+export type HttpOutboxPacket = {
     clientTransactionId: string;
     update: Uint8Array;
     collaborationMessage: CollaborationMessageEnvelope;
@@ -105,7 +105,7 @@ type HttpOutboxPacket = {
 };
 
 /** The ordered HTTP outbox of one glyph without a socket. */
-type HttpDocumentOutbox = {
+export type HttpDocumentOutbox = {
     packets: HttpOutboxPacket[];
     sending: boolean;
     /** The room refused the head: nothing more is sent for this glyph. */
@@ -114,6 +114,120 @@ type HttpDocumentOutbox = {
     refreshed: boolean;
     retryTimer: ReturnType<typeof setTimeout> | null;
 };
+
+/**
+ * Exclusive per-document transport ownership state in `CloudLiveSession`.
+ *
+ * A document is in at most one transport mode at a time. A glyph that still
+ * has queued WAL-backed HTTP outbox rows while a socket connects, promotes,
+ * drains, or errors carries them explicitly in `pendingOutbox` so edits are
+ * never dropped or double-sent.
+ */
+export type GlyphTransportState =
+    | { kind: 'http'; outbox: HttpDocumentOutbox }
+    | {
+          kind: 'connecting';
+          adapter: CloudAdapter | null;
+          connectPromise: Promise<void> | null;
+          attempt: number;
+          retryTimer: ReturnType<typeof setTimeout> | null;
+          pendingOutbox?: HttpDocumentOutbox;
+          errorDetail?: string;
+      }
+    | {
+          kind: 'socket';
+          adapter: CloudAdapter;
+          pendingOutbox?: HttpDocumentOutbox;
+          errorDetail?: string;
+      }
+    | {
+          kind: 'draining';
+          adapter: CloudAdapter;
+          unsubscribe: () => void;
+          timer: ReturnType<typeof setTimeout> | null;
+          pendingCheckTimer: ReturnType<typeof setTimeout> | null;
+          pendingOutbox?: HttpDocumentOutbox;
+      }
+    | {
+          kind: 'errored';
+          detail: string;
+          errorKey?: string;
+          pendingOutbox?: HttpDocumentOutbox;
+      };
+
+type ProjectedMapHooks<V> = {
+    get: (key: string) => V | undefined;
+    entries: () => Array<[string, V]>;
+    set?: (key: string, value: V) => void;
+    delete?: (key: string) => boolean;
+    clear?: () => void;
+};
+
+/**
+ * Thin `Map`-compatible projection over `CloudLiveSession._transportStates`
+ * so existing unit tests and fuzz probes inspecting `_adapters`,
+ * `_httpOutboxes`, etc. stay accurate without a second source of truth.
+ */
+class ProjectedMap<V> {
+    private readonly _hooks: ProjectedMapHooks<V>;
+
+    constructor(hooks: ProjectedMapHooks<V>) {
+        this._hooks = hooks;
+    }
+
+    get size(): number {
+        return this._hooks.entries().length;
+    }
+
+    get(key: string): V | undefined {
+        return this._hooks.get(key);
+    }
+
+    has(key: string): boolean {
+        return this._hooks.get(key) !== undefined;
+    }
+
+    set(key: string, value: V): this {
+        this._hooks.set?.(key, value);
+        return this;
+    }
+
+    delete(key: string): boolean {
+        return this._hooks.delete?.(key) ?? false;
+    }
+
+    clear(): void {
+        this._hooks.clear?.();
+    }
+
+    entries(): IterableIterator<[string, V]> {
+        return this._hooks.entries()[Symbol.iterator]();
+    }
+
+    keys(): IterableIterator<string> {
+        return this._hooks
+            .entries()
+            .map(([key]) => key)
+            [Symbol.iterator]();
+    }
+
+    values(): IterableIterator<V> {
+        return this._hooks
+            .entries()
+            .map(([, value]) => value)
+            [Symbol.iterator]();
+    }
+
+    forEach(callback: (value: V, key: string, map: this) => void): void {
+        for (const [key, value] of this._hooks.entries()) {
+            callback(value, key, this);
+        }
+    }
+
+    [Symbol.iterator](): IterableIterator<[string, V]> {
+        return this.entries();
+    }
+}
 
 export type CloudLiveSessionOptions = {
     assetId: string;
@@ -334,14 +448,34 @@ export function catchUpBatchOutcome(
 }
 
 export class CloudLiveSession {
-    private readonly _adapters = new Map<string, CloudAdapter>();
     /**
-     * Adapters currently inside `connectWithCredentials(...)` before being
-     * promoted to `_adapters`. Tracked so `_bindDependentPublishHook` and
-     * `_sendForwarded` never double-send a local edit over HTTP while the
-     * adapter's own `onLocalUpdate` listener is already registered.
+     * Single source of truth for per-document transport ownership. Each
+     * document is in at most one mode (`http`, `connecting`, `socket`,
+     * `draining`, or `errored`) at a time.
      */
-    private readonly _connectingAdapters = new Map<string, CloudAdapter>();
+    private readonly _transportStates = new Map<string, GlyphTransportState>();
+    /**
+     * Session-level errors not owned by a document transport state
+     * (`READY_BARRIER_ERROR_KEY`, `WRITE_ACCESS_ERROR_KEY`, or `http:<docId>`
+     * when a live socket still owns the document).
+     */
+    private readonly _sessionErrors = new Map<string, string>();
+    /** Compatibility projection over `_transportStates` (`socket` / `draining`). */
+    private readonly _adapters: ProjectedMap<CloudAdapter>;
+    /** Compatibility projection over `_transportStates` (`connecting` with adapter). */
+    private readonly _connectingAdapters: ProjectedMap<CloudAdapter>;
+    /** Compatibility projection over `_transportStates` (`http` / `pendingOutbox`). */
+    private readonly _httpOutboxes: ProjectedMap<HttpDocumentOutbox>;
+    /** Compatibility projection over `_transportStates` (`draining`). */
+    private readonly _glyphSocketDrains: ProjectedMap<
+        Extract<GlyphTransportState, { kind: 'draining' }>
+    >;
+    /** Compatibility projection over `_transportStates` (`connecting` retry timers). */
+    private readonly _connectRetryTimers: ProjectedMap<
+        ReturnType<typeof setTimeout>
+    >;
+    /** Compatibility projection over `_sessionErrors` and `_transportStates`. */
+    private readonly _erroredDocuments: ProjectedMap<string>;
     private readonly _options: CloudLiveSessionOptions;
     private _desiredDocumentIds = new Set<string>([FONT_CORE_DOCUMENT_ID]);
     private _reportedConnected = false;
@@ -368,8 +502,6 @@ export class CloudLiveSession {
      * `_enqueueDependentPublish` has already published and acked it.
      */
     private readonly _ackedClientTxKeys = new Set<string>();
-    /** Documents (or the reconnect barrier) currently failed, with detail. */
-    private _erroredDocuments = new Map<string, string>();
     private _signedOut = false;
     private _accessRevoked = false;
     private _httpPublishSeq = 0;
@@ -388,8 +520,6 @@ export class CloudLiveSession {
      * that glyph broken too. Glyphs' HTTP rows never depend on each other.
      */
     private readonly _httpWriterIds = new Map<string, string>();
-    /** Per glyph without a socket: its edits, in the order they were made. */
-    private readonly _httpOutboxes = new Map<string, HttpDocumentOutbox>();
     private _writeAccessLostHandling: Promise<void> | null = null;
     /** Write access was removed: nothing is sent, unsent rows are kept. */
     private _writeAccessLost = false;
@@ -405,21 +535,6 @@ export class CloudLiveSession {
     private _lastEmittedTransferActivity: CloudTransferActivity = 'idle';
     private _syncLiveChain: Promise<void> = Promise.resolve();
     private readonly _wal = new CloudDurableWal();
-    /**
-     * Glyph sockets this window no longer wants that still wait for the
-     * room to acknowledge edits they sent. They stay open (and keep taking
-     * the glyph's edits) until acknowledged, at most this long; only then
-     * are rows still unacknowledged handed to HTTP.
-     */
-    private readonly _glyphSocketDrains = new Map<
-        string,
-        {
-            adapter: CloudAdapter;
-            unsubscribe: () => void;
-            timer: ReturnType<typeof setTimeout> | null;
-            pendingCheckTimer: ReturnType<typeof setTimeout> | null;
-        }
-    >();
     _glyphSocketDrainMs = OUTBOUND_ACK_TIMEOUT_MS;
     private _walLoad: Promise<void> | null = null;
     private _walLoadAttempts = 0;
@@ -449,12 +564,6 @@ export class CloudLiveSession {
     private _lifetimeAbort = new AbortController();
     private readonly _timers = new Set<ReturnType<typeof setTimeout>>();
     private _disconnected = false;
-    private readonly _connectAttempts = new Map<string, number>();
-    private readonly _connectInFlight = new Set<string>();
-    private readonly _connectRetryTimers = new Map<
-        string,
-        ReturnType<typeof setTimeout>
-    >();
     /** HTTP catch-up fallback for joined layout rooms whose adapter did not bootstrap `/state`. */
     private _layoutJoinCatchUp: Promise<void> = Promise.resolve();
 
@@ -465,9 +574,477 @@ export class CloudLiveSession {
         this._roomUrl = options.roomUrl;
         this._keepRequestedGlyphSockets =
             options.keepRequestedGlyphSockets === true;
+        this._adapters = new ProjectedMap<CloudAdapter>({
+            get: (documentId) =>
+                this._liveAdapterOfState(this._transportStates.get(documentId)),
+            entries: () => {
+                const result: Array<[string, CloudAdapter]> = [];
+                for (const [documentId, state] of this._transportStates) {
+                    const adapter = this._liveAdapterOfState(state);
+                    if (adapter) {
+                        result.push([documentId, adapter]);
+                    }
+                }
+                return result;
+            },
+            set: (documentId, adapter) => {
+                const prev = this._transportStates.get(documentId);
+                if (prev?.kind === 'draining') {
+                    this._releaseDrainingResources(prev);
+                } else if (prev?.kind === 'connecting') {
+                    this._releaseConnectingRetryTimer(prev);
+                }
+                const pendingOutbox = this._outboxOfState(prev);
+                const errorDetail =
+                    prev?.kind === 'socket' || prev?.kind === 'connecting'
+                        ? prev.errorDetail
+                        : prev?.kind === 'errored' && !prev.errorKey
+                          ? prev.detail
+                          : undefined;
+                this._transportStates.set(documentId, {
+                    kind: 'socket',
+                    adapter,
+                    ...(pendingOutbox ? { pendingOutbox } : {}),
+                    ...(errorDetail !== undefined ? { errorDetail } : {})
+                });
+            },
+            delete: (documentId) => {
+                const prev = this._transportStates.get(documentId);
+                if (prev?.kind !== 'socket' && prev?.kind !== 'draining') {
+                    return false;
+                }
+                if (prev.kind === 'draining') {
+                    this._releaseDrainingResources(prev);
+                }
+                this._dropSocketToHttpOrIdle(documentId, prev.pendingOutbox);
+                return true;
+            },
+            clear: () => {
+                for (const [documentId, state] of [...this._transportStates]) {
+                    if (state.kind === 'socket' || state.kind === 'draining') {
+                        if (state.kind === 'draining') {
+                            this._releaseDrainingResources(state);
+                        }
+                        this._dropSocketToHttpOrIdle(
+                            documentId,
+                            state.pendingOutbox
+                        );
+                    }
+                }
+            }
+        });
+        this._connectingAdapters = new ProjectedMap<CloudAdapter>({
+            get: (documentId) => {
+                const state = this._transportStates.get(documentId);
+                return state?.kind === 'connecting' && state.adapter !== null
+                    ? state.adapter
+                    : undefined;
+            },
+            entries: () => {
+                const result: Array<[string, CloudAdapter]> = [];
+                for (const [documentId, state] of this._transportStates) {
+                    if (state.kind === 'connecting' && state.adapter !== null) {
+                        result.push([documentId, state.adapter]);
+                    }
+                }
+                return result;
+            },
+            set: (documentId, adapter) => {
+                const prev = this._transportStates.get(documentId);
+                if (prev?.kind === 'draining') {
+                    this._releaseDrainingResources(prev);
+                }
+                const pendingOutbox = this._outboxOfState(prev);
+                const attempt = prev?.kind === 'connecting' ? prev.attempt : 0;
+                const retryTimer =
+                    prev?.kind === 'connecting' ? prev.retryTimer : null;
+                const errorDetail =
+                    prev?.kind === 'socket' || prev?.kind === 'connecting'
+                        ? prev.errorDetail
+                        : undefined;
+                this._transportStates.set(documentId, {
+                    kind: 'connecting',
+                    adapter,
+                    connectPromise: null,
+                    attempt,
+                    retryTimer,
+                    ...(pendingOutbox ? { pendingOutbox } : {}),
+                    ...(errorDetail !== undefined ? { errorDetail } : {})
+                });
+            },
+            delete: (documentId) => {
+                const prev = this._transportStates.get(documentId);
+                if (prev?.kind !== 'connecting' || prev.adapter === null) {
+                    return false;
+                }
+                if (prev.retryTimer !== null) {
+                    prev.adapter = null;
+                    prev.connectPromise = null;
+                } else {
+                    this._dropSocketToHttpOrIdle(
+                        documentId,
+                        prev.pendingOutbox
+                    );
+                }
+                return true;
+            },
+            clear: () => {
+                for (const [documentId, state] of [...this._transportStates]) {
+                    if (state.kind === 'connecting' && state.adapter !== null) {
+                        if (state.retryTimer !== null) {
+                            state.adapter = null;
+                            state.connectPromise = null;
+                        } else {
+                            this._dropSocketToHttpOrIdle(
+                                documentId,
+                                state.pendingOutbox
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        this._httpOutboxes = new ProjectedMap<HttpDocumentOutbox>({
+            get: (documentId) =>
+                this._outboxOfState(this._transportStates.get(documentId)),
+            entries: () => {
+                const result: Array<[string, HttpDocumentOutbox]> = [];
+                for (const [documentId, state] of this._transportStates) {
+                    const outbox = this._outboxOfState(state);
+                    if (outbox) {
+                        result.push([documentId, outbox]);
+                    }
+                }
+                return result;
+            },
+            set: (documentId, outbox) => {
+                const prev = this._transportStates.get(documentId);
+                if (prev && prev.kind !== 'http') {
+                    prev.pendingOutbox = outbox;
+                } else {
+                    this._transportStates.set(documentId, {
+                        kind: 'http',
+                        outbox
+                    });
+                }
+            },
+            delete: (documentId) => {
+                const prev = this._transportStates.get(documentId);
+                if (!prev) {
+                    return false;
+                }
+                if (prev.kind === 'http') {
+                    this._transportStates.delete(documentId);
+                    return true;
+                }
+                if (prev.pendingOutbox !== undefined) {
+                    delete prev.pendingOutbox;
+                    return true;
+                }
+                return false;
+            },
+            clear: () => {
+                this._clearAllHttpOutboxes();
+            }
+        });
+        this._glyphSocketDrains = new ProjectedMap<
+            Extract<GlyphTransportState, { kind: 'draining' }>
+        >({
+            get: (documentId) => {
+                const state = this._transportStates.get(documentId);
+                return state?.kind === 'draining' ? state : undefined;
+            },
+            entries: () => {
+                const result: Array<
+                    [string, Extract<GlyphTransportState, { kind: 'draining' }>]
+                > = [];
+                for (const [documentId, state] of this._transportStates) {
+                    if (state.kind === 'draining') {
+                        result.push([documentId, state]);
+                    }
+                }
+                return result;
+            }
+        });
+        this._connectRetryTimers = new ProjectedMap<
+            ReturnType<typeof setTimeout>
+        >({
+            get: (documentId) => {
+                const state = this._transportStates.get(documentId);
+                return state?.kind === 'connecting' && state.retryTimer !== null
+                    ? state.retryTimer
+                    : undefined;
+            },
+            entries: () => {
+                const result: Array<[string, ReturnType<typeof setTimeout>]> =
+                    [];
+                for (const [documentId, state] of this._transportStates) {
+                    if (
+                        state.kind === 'connecting' &&
+                        state.retryTimer !== null
+                    ) {
+                        result.push([documentId, state.retryTimer]);
+                    }
+                }
+                return result;
+            }
+        });
+        this._erroredDocuments = new ProjectedMap<string>({
+            get: (key) => this._getErrorEntry(key),
+            entries: () => this._allErrorEntries(),
+            set: (key, detail) => {
+                this._setErrorEntry(key, detail);
+            },
+            delete: (key) => this._deleteErrorEntry(key),
+            clear: () => {
+                this._sessionErrors.clear();
+                for (const [documentId, state] of [...this._transportStates]) {
+                    if (state.kind === 'errored') {
+                        this._dropSocketToHttpOrIdle(
+                            documentId,
+                            state.pendingOutbox
+                        );
+                    } else if (
+                        state.kind === 'socket' ||
+                        state.kind === 'connecting'
+                    ) {
+                        delete state.errorDetail;
+                    }
+                }
+            }
+        });
         this._bindDependentPublishHook();
         this._bindDocumentLoadedHook();
         void this._ensureWalLoaded();
+    }
+
+    /** Read-only view of a document's current transport ownership state. */
+    getGlyphTransportState(
+        documentId: string
+    ): GlyphTransportState | undefined {
+        return this._transportStates.get(documentId);
+    }
+
+    private _outboxOfState(
+        state: GlyphTransportState | undefined
+    ): HttpDocumentOutbox | undefined {
+        if (!state) {
+            return undefined;
+        }
+        return state.kind === 'http' ? state.outbox : state.pendingOutbox;
+    }
+
+    private _hasActiveOutbox(
+        outbox: HttpDocumentOutbox | undefined
+    ): outbox is HttpDocumentOutbox {
+        return (
+            !!outbox &&
+            (outbox.packets.length > 0 || !!outbox.halted || outbox.sending)
+        );
+    }
+
+    private _liveAdapterOfState(
+        state: GlyphTransportState | undefined
+    ): CloudAdapter | undefined {
+        if (!state) {
+            return undefined;
+        }
+        return state.kind === 'socket' || state.kind === 'draining'
+            ? state.adapter
+            : undefined;
+    }
+
+    private _liveOrConnectingAdapter(
+        documentId: string
+    ): CloudAdapter | undefined {
+        const state = this._transportStates.get(documentId);
+        if (!state) {
+            return undefined;
+        }
+        if (state.kind === 'socket' || state.kind === 'draining') {
+            return state.adapter;
+        }
+        if (state.kind === 'connecting') {
+            return state.adapter ?? undefined;
+        }
+        return undefined;
+    }
+
+    private _releaseDrainingResources(
+        state: Extract<GlyphTransportState, { kind: 'draining' }>
+    ): void {
+        state.unsubscribe();
+        state.unsubscribe = () => {};
+        if (state.timer !== null) {
+            clearTimeout(state.timer);
+            this._timers.delete(state.timer);
+            state.timer = null;
+        }
+        if (state.pendingCheckTimer !== null) {
+            clearTimeout(state.pendingCheckTimer);
+            this._timers.delete(state.pendingCheckTimer);
+            state.pendingCheckTimer = null;
+        }
+    }
+
+    private _releaseConnectingRetryTimer(
+        state: Extract<GlyphTransportState, { kind: 'connecting' }>
+    ): void {
+        if (state.retryTimer !== null) {
+            clearTimeout(state.retryTimer);
+            this._timers.delete(state.retryTimer);
+            state.retryTimer = null;
+        }
+    }
+
+    private _retireEmptyOutbox(
+        documentId: string,
+        outbox: HttpDocumentOutbox
+    ): void {
+        if (outbox.packets.length > 0 || outbox.halted) {
+            return;
+        }
+        const state = this._transportStates.get(documentId);
+        if (state?.kind === 'http' && state.outbox === outbox) {
+            this._transportStates.delete(documentId);
+        } else if (
+            state &&
+            state.kind !== 'http' &&
+            state.pendingOutbox === outbox
+        ) {
+            delete state.pendingOutbox;
+        }
+    }
+
+    private _dropSocketToHttpOrIdle(
+        documentId: string,
+        pendingOutbox?: HttpDocumentOutbox
+    ): void {
+        if (this._hasActiveOutbox(pendingOutbox)) {
+            this._transportStates.set(documentId, {
+                kind: 'http',
+                outbox: pendingOutbox
+            });
+        } else {
+            this._transportStates.delete(documentId);
+        }
+    }
+
+    private _clearAllHttpOutboxes(): void {
+        for (const [documentId, state] of [...this._transportStates]) {
+            if (state.kind === 'http') {
+                this._transportStates.delete(documentId);
+            } else if (state.pendingOutbox !== undefined) {
+                delete state.pendingOutbox;
+            }
+        }
+    }
+
+    private _getErrorEntry(key: string): string | undefined {
+        const sessionError = this._sessionErrors.get(key);
+        if (sessionError !== undefined) {
+            return sessionError;
+        }
+        if (key.startsWith('http:')) {
+            const state = this._transportStates.get(key.slice(5));
+            if (state?.kind === 'errored' && state.errorKey === key) {
+                return state.detail;
+            }
+            return undefined;
+        }
+        const state = this._transportStates.get(key);
+        if (!state) {
+            return undefined;
+        }
+        if (state.kind === 'errored' && (state.errorKey ?? key) === key) {
+            return state.detail;
+        }
+        if (
+            (state.kind === 'socket' || state.kind === 'connecting') &&
+            state.errorDetail !== undefined
+        ) {
+            return state.errorDetail;
+        }
+        return undefined;
+    }
+
+    private _allErrorEntries(): Array<[string, string]> {
+        const entries: Array<[string, string]> = [...this._sessionErrors];
+        for (const [documentId, state] of this._transportStates) {
+            if (state.kind === 'errored') {
+                entries.push([state.errorKey ?? documentId, state.detail]);
+            } else if (
+                (state.kind === 'socket' || state.kind === 'connecting') &&
+                state.errorDetail !== undefined
+            ) {
+                entries.push([documentId, state.errorDetail]);
+            }
+        }
+        return entries;
+    }
+
+    private _setErrorEntry(key: string, detail: string): void {
+        if (key === READY_BARRIER_ERROR_KEY || key === WRITE_ACCESS_ERROR_KEY) {
+            this._sessionErrors.set(key, detail);
+            return;
+        }
+        if (key.startsWith('http:')) {
+            const documentId = key.slice(5);
+            const state = this._transportStates.get(documentId);
+            if (!state || state.kind === 'http' || state.kind === 'errored') {
+                const pendingOutbox = this._outboxOfState(state);
+                this._transportStates.set(documentId, {
+                    kind: 'errored',
+                    detail,
+                    errorKey: key,
+                    ...(pendingOutbox ? { pendingOutbox } : {})
+                });
+                this._sessionErrors.delete(key);
+            } else {
+                this._sessionErrors.set(key, detail);
+            }
+            return;
+        }
+        const state = this._transportStates.get(key);
+        if (state?.kind === 'socket' || state?.kind === 'connecting') {
+            state.errorDetail = detail;
+            return;
+        }
+        if (state?.kind === 'draining') {
+            this._sessionErrors.set(key, detail);
+            return;
+        }
+        const pendingOutbox = this._outboxOfState(state);
+        this._transportStates.set(key, {
+            kind: 'errored',
+            detail,
+            ...(pendingOutbox ? { pendingOutbox } : {})
+        });
+    }
+
+    private _deleteErrorEntry(key: string): boolean {
+        let deleted = this._sessionErrors.delete(key);
+        if (key.startsWith('http:')) {
+            const documentId = key.slice(5);
+            const state = this._transportStates.get(documentId);
+            if (state?.kind === 'errored' && state.errorKey === key) {
+                this._dropSocketToHttpOrIdle(documentId, state.pendingOutbox);
+                deleted = true;
+            }
+            return deleted;
+        }
+        const state = this._transportStates.get(key);
+        if (state?.kind === 'errored' && (state.errorKey ?? key) === key) {
+            this._dropSocketToHttpOrIdle(key, state.pendingOutbox);
+            deleted = true;
+        } else if (
+            (state?.kind === 'socket' || state?.kind === 'connecting') &&
+            state.errorDetail !== undefined
+        ) {
+            delete state.errorDetail;
+            deleted = true;
+        }
+        return deleted;
     }
 
     private _scheduleTimer(
@@ -790,17 +1367,21 @@ export class CloudLiveSession {
     }
 
     private _allAdapters(): CloudAdapter[] {
-        return [
-            ...new Set([
-                ...this._adapters.values(),
-                ...this._connectingAdapters.values()
-            ])
-        ];
+        const adapters: CloudAdapter[] = [];
+        for (const state of this._transportStates.values()) {
+            if (state.kind === 'socket' || state.kind === 'draining') {
+                adapters.push(state.adapter);
+            } else if (state.kind === 'connecting' && state.adapter !== null) {
+                adapters.push(state.adapter);
+            }
+        }
+        return [...new Set(adapters)];
     }
 
     private _clearHttpOutboxRetryTimers(): void {
-        for (const outbox of this._httpOutboxes.values()) {
-            if (outbox.retryTimer) {
+        for (const state of this._transportStates.values()) {
+            const outbox = this._outboxOfState(state);
+            if (outbox?.retryTimer) {
                 clearTimeout(outbox.retryTimer);
                 this._timers.delete(outbox.retryTimer);
                 outbox.retryTimer = null;
@@ -811,8 +1392,10 @@ export class CloudLiveSession {
     private _haltSessionOnAuthStop(): void {
         this._clearHttpOutboxRetryTimers();
         this._clearDegradedBarrierTimer();
-        for (const documentId of [...this._connectRetryTimers.keys()]) {
-            this._cancelConnectRetryTimer(documentId);
+        for (const [documentId, state] of [...this._transportStates]) {
+            if (state.kind === 'connecting' && state.retryTimer !== null) {
+                this._cancelConnectRetryTimer(documentId);
+            }
         }
         this._notifyHttpFlushWaiters();
         this._notifyTransportSyncWaiters();
@@ -842,8 +1425,7 @@ export class CloudLiveSession {
         for (const documentId of this._desiredDocumentIds) {
             if (
                 documentId !== FONT_CORE_DOCUMENT_ID &&
-                !this._adapters.has(documentId) &&
-                !this._connectingAdapters.has(documentId)
+                !this._liveOrConnectingAdapter(documentId)
             ) {
                 void this._connectDocument(documentId, {
                     loadRoomState: isLayoutDocumentId(documentId)
@@ -1078,9 +1660,7 @@ export class CloudLiveSession {
         documentId?: string
     ): Promise<boolean> | null {
         const resolvedId = documentId || FONT_CORE_DOCUMENT_ID;
-        const adapter =
-            this._adapters.get(resolvedId) ??
-            this._connectingAdapters.get(resolvedId);
+        const adapter = this._liveOrConnectingAdapter(resolvedId);
         // A glyph that still has HTTP rows keeps sending over HTTP until
         // they are out, so no edit overtakes an earlier one.
         if (adapter && !this._hasHttpBacklog(resolvedId)) {
@@ -1252,20 +1832,24 @@ export class CloudLiveSession {
         this._localUpdateUnsubscribe = null;
         this._documentLoadedUnsubscribe?.();
         this._documentLoadedUnsubscribe = null;
-        for (const documentId of [...this._glyphSocketDrains.keys()]) {
-            this._cancelGlyphSocketDrain(documentId);
+        for (const state of [...this._transportStates.values()]) {
+            if (state.kind === 'draining') {
+                this._releaseDrainingResources(state);
+                state.adapter.disconnect();
+            } else if (state.kind === 'socket') {
+                state.adapter.disconnect();
+            } else if (state.kind === 'connecting') {
+                this._releaseConnectingRetryTimer(state);
+                state.adapter?.disconnect?.();
+            }
+            const outbox = this._outboxOfState(state);
+            if (outbox?.retryTimer) {
+                clearTimeout(outbox.retryTimer);
+                outbox.retryTimer = null;
+            }
         }
-        for (const adapter of this._adapters.values()) {
-            adapter.disconnect();
-        }
-        this._adapters.clear();
-        for (const adapter of this._connectingAdapters.values()) {
-            adapter.disconnect?.();
-        }
-        this._connectingAdapters.clear();
-        this._connectAttempts.clear();
-        this._connectInFlight.clear();
-        this._connectRetryTimers.clear();
+        // Unsent HTTP rows stay in the WAL and go out with the next session.
+        this._transportStates.clear();
         this._layoutJoinCatchUp = Promise.resolve();
         // They stay in the WAL; the next session replays them.
         this._walRowsAwaitingState.clear();
@@ -1277,8 +1861,6 @@ export class CloudLiveSession {
         this._walLoadRetryTimer = null;
         this._barrierPromise = null;
         this._httpReceivingCount = 0;
-        // Their rows stay in the WAL and go out with the next session.
-        this._httpOutboxes.clear();
         this._httpPublishActive = 0;
         this._httpPublishInFlight.clear();
         this._httpEnqueueInFlight.clear();
@@ -1441,8 +2023,7 @@ export class CloudLiveSession {
     ): Promise<boolean> {
         const resolvedId = documentId || FONT_CORE_DOCUMENT_ID;
         const hadSocket =
-            this._adapters.has(resolvedId) ||
-            this._connectingAdapters.has(resolvedId);
+            this._liveOrConnectingAdapter(resolvedId) !== undefined;
         return this._inWalOrder(resolvedId, dependsOn, () =>
             this._writeOutgoingRow(
                 update,
@@ -1618,14 +2199,15 @@ export class CloudLiveSession {
             // A staged row waits for its burst; nothing is sent yet.
             return;
         }
-        const adapter = this._adapters.get(resolvedDocumentId);
+        const state = this._transportStates.get(resolvedDocumentId);
+        const adapter = this._liveAdapterOfState(state);
         if (adapter) {
             adapter.noteOutboundWalReady?.();
         } else if (
             options.handToHttpIfSocketClosed &&
             !this._disconnected &&
             resolvedDocumentId.startsWith('glyph:') &&
-            !this._connectingAdapters.has(resolvedDocumentId)
+            !(state?.kind === 'connecting' && state.adapter !== null)
         ) {
             // The glyph's socket closed while this WAL write was in flight:
             // hand its unsent rows to HTTP so none strand.
@@ -1733,33 +2315,51 @@ export class CloudLiveSession {
             this._cancelGlyphSocketDrain(documentId);
         }
         const droppedGlyphIds = new Set<string>();
-        for (const [documentId, adapter] of [...this._adapters]) {
-            if (!desired.has(documentId)) {
-                if (this._drainGlyphSocketBeforeClose(documentId, adapter)) {
+        for (const [documentId, state] of [...this._transportStates]) {
+            if (desired.has(documentId)) {
+                continue;
+            }
+            if (state.kind === 'socket') {
+                if (
+                    this._drainGlyphSocketBeforeClose(documentId, state.adapter)
+                ) {
                     continue;
                 }
-                adapter.disconnect();
-                this._adapters.delete(documentId);
-                this._clearConnectRetry(documentId);
-                this._clearDocumentError(documentId);
+                state.adapter.disconnect();
+                const hadError = state.errorDetail !== undefined;
+                this._dropSocketToHttpOrIdle(documentId, state.pendingOutbox);
+                if (hadError || this._sessionErrors.has(documentId)) {
+                    this._sessionErrors.delete(documentId);
+                    this._notifyAfterErrorCleared();
+                }
                 if (documentId.startsWith('glyph:')) {
                     droppedGlyphIds.add(documentId);
                 }
-            }
-        }
-        for (const documentId of [...this._connectRetryTimers.keys()]) {
-            if (!desired.has(documentId)) {
-                this._clearConnectRetry(documentId);
-            }
-        }
-        for (const documentId of [...this._erroredDocuments.keys()]) {
-            if (
-                documentId !== READY_BARRIER_ERROR_KEY &&
-                documentId !== WRITE_ACCESS_ERROR_KEY &&
-                !documentId.startsWith('http:') &&
-                !desired.has(documentId)
-            ) {
+            } else if (state.kind === 'connecting') {
+                this._releaseConnectingRetryTimer(state);
+                if (state.adapter === null) {
+                    const hadError = state.errorDetail !== undefined;
+                    this._dropSocketToHttpOrIdle(
+                        documentId,
+                        state.pendingOutbox
+                    );
+                    if (hadError || this._sessionErrors.has(documentId)) {
+                        this._sessionErrors.delete(documentId);
+                        this._notifyAfterErrorCleared();
+                    }
+                }
+            } else if (state.kind === 'errored' && !state.errorKey) {
                 this._clearDocumentError(documentId);
+            }
+        }
+        for (const key of [...this._sessionErrors.keys()]) {
+            if (
+                key !== READY_BARRIER_ERROR_KEY &&
+                key !== WRITE_ACCESS_ERROR_KEY &&
+                !key.startsWith('http:') &&
+                !desired.has(key)
+            ) {
+                this._clearDocumentError(key);
             }
         }
         if (droppedGlyphIds.size) {
@@ -1847,15 +2447,13 @@ export class CloudLiveSession {
             // rows: then this edit queues behind them, so the room gets the
             // glyph's edits over one channel, in order (the socket leaves
             // it to this outbox, see `routesOutboundOverHttp`).
-            if (
-                this._adapters.has(documentId) ||
-                this._connectingAdapters.has(documentId)
-            ) {
+            if (this._liveOrConnectingAdapter(documentId)) {
                 if (!this._hasHttpBacklog(documentId)) {
                     return;
                 }
                 const backlog =
-                    this._httpOutboxes.get(documentId)?.packets.length ?? 0;
+                    this._outboxOfState(this._transportStates.get(documentId))
+                        ?.packets.length ?? 0;
                 const handedOver = this._handSocketEditsToHttp(documentId);
                 recordCollabTrace('http-backlog-routes-local-edit', [], {
                     document: documentId,
@@ -1924,10 +2522,9 @@ export class CloudLiveSession {
      * its copies; the room takes the second one as a duplicate.
      */
     private _handSocketEditsToHttp(documentId: string): number {
-        const adapter =
-            this._adapters.get(documentId) ??
-            this._connectingAdapters.get(documentId);
-        const outbox = this._httpOutboxes.get(documentId);
+        const state = this._transportStates.get(documentId);
+        const adapter = this._liveOrConnectingAdapter(documentId);
+        const outbox = this._outboxOfState(state);
         if (!adapter || !outbox) {
             return 0;
         }
@@ -2100,24 +2697,33 @@ export class CloudLiveSession {
 
     /** This document's HTTP outbox, created on first use. */
     private _httpOutbox(documentId: string): HttpDocumentOutbox {
-        let outbox = this._httpOutboxes.get(documentId);
-        if (!outbox) {
-            outbox = {
-                packets: [],
-                sending: false,
-                halted: null,
-                attempts: 0,
-                refreshed: false,
-                retryTimer: null
-            };
-            this._httpOutboxes.set(documentId, outbox);
+        const state = this._transportStates.get(documentId);
+        const existing = this._outboxOfState(state);
+        if (existing) {
+            return existing;
+        }
+        const outbox: HttpDocumentOutbox = {
+            packets: [],
+            sending: false,
+            halted: null,
+            attempts: 0,
+            refreshed: false,
+            retryTimer: null
+        };
+        if (state && state.kind !== 'http') {
+            state.pendingOutbox = outbox;
+        } else {
+            this._transportStates.set(documentId, { kind: 'http', outbox });
         }
         return outbox;
     }
 
     /** True while this glyph still has HTTP rows to send; new ones queue behind. */
     private _hasHttpBacklog(documentId: string): boolean {
-        return (this._httpOutboxes.get(documentId)?.packets.length ?? 0) > 0;
+        return (
+            (this._outboxOfState(this._transportStates.get(documentId))?.packets
+                .length ?? 0) > 0
+        );
     }
 
     /**
@@ -2238,14 +2844,14 @@ export class CloudLiveSession {
                     clientTransactionId: packet.clientTransactionId
                 })
             ) {
-                const outbox = this._httpOutboxes.get(documentId);
+                const outbox = this._outboxOfState(
+                    this._transportStates.get(documentId)
+                );
                 if (outbox) {
                     const index = outbox.packets.indexOf(packet);
                     if (index >= 0) {
                         outbox.packets.splice(index, 1);
-                        if (!outbox.packets.length && !outbox.halted) {
-                            this._httpOutboxes.delete(documentId);
-                        }
+                        this._retireEmptyOutbox(documentId, outbox);
                         this._notifyHttpFlushWaiters();
                         this._emitTransferActivity();
                     }
@@ -2324,11 +2930,13 @@ export class CloudLiveSession {
         ) {
             return;
         }
-        for (const [documentId, outbox] of this._httpOutboxes) {
+        for (const [documentId, state] of this._transportStates) {
             if (this._httpPublishActive >= CLOUD_GLYPH_PUBLISH_CONCURRENCY) {
                 break;
             }
+            const outbox = this._outboxOfState(state);
             if (
+                !outbox ||
                 outbox.sending ||
                 outbox.halted ||
                 outbox.retryTimer ||
@@ -2360,9 +2968,7 @@ export class CloudLiveSession {
                         0,
                         this._httpPublishActive - 1
                     );
-                    if (!outbox.packets.length && !outbox.halted) {
-                        this._httpOutboxes.delete(documentId);
-                    }
+                    this._retireEmptyOutbox(documentId, outbox);
                     this._notifyHttpFlushWaiters();
                     this._emitTransferActivity();
                     this._pumpHttpPublishQueue();
@@ -2627,47 +3233,80 @@ export class CloudLiveSession {
     }
 
     private _cancelConnectRetryTimer(documentId: string): void {
-        const timer = this._connectRetryTimers.get(documentId);
-        if (!timer) {
+        const state = this._transportStates.get(documentId);
+        if (state?.kind !== 'connecting' || state.retryTimer === null) {
             return;
         }
-        clearTimeout(timer);
-        this._timers.delete(timer);
-        this._connectRetryTimers.delete(documentId);
+        this._releaseConnectingRetryTimer(state);
     }
 
     private _clearConnectRetry(documentId: string): void {
-        this._cancelConnectRetryTimer(documentId);
-        this._connectAttempts.delete(documentId);
+        const state = this._transportStates.get(documentId);
+        if (state?.kind !== 'connecting') {
+            return;
+        }
+        this._releaseConnectingRetryTimer(state);
+        state.attempt = 0;
+        if (
+            state.adapter === null &&
+            state.connectPromise === null &&
+            state.errorDetail === undefined
+        ) {
+            this._dropSocketToHttpOrIdle(documentId, state.pendingOutbox);
+        }
     }
 
     private _scheduleConnectRetry(documentId: string): void {
+        const current = this._transportStates.get(documentId);
         if (
             this._disconnected ||
             this._signedOut ||
             this._accessRevoked ||
             !retriesConnect(documentId) ||
             !this._desiredDocumentIds.has(documentId) ||
-            this._adapters.has(documentId) ||
-            this._connectRetryTimers.has(documentId)
+            current?.kind === 'socket' ||
+            current?.kind === 'draining' ||
+            (current?.kind === 'connecting' && current.retryTimer !== null)
         ) {
             return;
         }
-        const attempt = this._connectAttempts.get(documentId) ?? 0;
-        this._connectAttempts.set(documentId, attempt + 1);
+        const attempt = current?.kind === 'connecting' ? current.attempt : 0;
+        const pendingOutbox = this._outboxOfState(current);
+        const errorDetail =
+            current?.kind === 'connecting'
+                ? current.errorDetail
+                : current?.kind === 'errored' && !current.errorKey
+                  ? current.detail
+                  : undefined;
+        const retryState: Extract<GlyphTransportState, { kind: 'connecting' }> =
+            {
+                kind: 'connecting',
+                adapter: null,
+                connectPromise: null,
+                attempt: attempt + 1,
+                retryTimer: null,
+                ...(pendingOutbox ? { pendingOutbox } : {}),
+                ...(errorDetail !== undefined ? { errorDetail } : {})
+            };
         const timer = this._scheduleTimer(() => {
-            this._connectRetryTimers.delete(documentId);
+            if (this._transportStates.get(documentId) === retryState) {
+                retryState.retryTimer = null;
+            }
+            const latest = this._transportStates.get(documentId);
             if (
                 this._disconnected ||
                 !this._desiredDocumentIds.has(documentId) ||
-                this._adapters.has(documentId)
+                latest?.kind === 'socket' ||
+                latest?.kind === 'draining'
             ) {
                 return;
             }
             void this._connectDocument(documentId, {
                 loadRoomState: isLayoutDocumentId(documentId)
             }).then(() => {
-                const adapter = this._adapters.get(documentId);
+                const adapter = this._liveAdapterOfState(
+                    this._transportStates.get(documentId)
+                );
                 if (
                     isLayoutDocumentId(documentId) &&
                     adapter &&
@@ -2678,7 +3317,8 @@ export class CloudLiveSession {
             });
         }, cloudReconnectDelayMs(attempt));
         if (timer) {
-            this._connectRetryTimers.set(documentId, timer);
+            retryState.retryTimer = timer;
+            this._transportStates.set(documentId, retryState);
         }
     }
 
@@ -2688,16 +3328,20 @@ export class CloudLiveSession {
      * has nothing of it yet, and its socket replays only the rows after the
      * room's checkpoint. A room without a checkpoint replays every row.
      */
-    private async _connectDocument(
+    private _connectDocument(
         documentId: string,
         { loadRoomState = false }: { loadRoomState?: boolean } = {}
     ): Promise<void> {
         const retries = retriesConnect(documentId);
-        if (retries && this._connectInFlight.has(documentId)) {
-            return;
+        const existingState = this._transportStates.get(documentId);
+        if (
+            retries &&
+            existingState?.kind === 'connecting' &&
+            existingState.connectPromise !== null
+        ) {
+            return Promise.resolve();
         }
         if (retries) {
-            this._connectInFlight.add(documentId);
             this._cancelConnectRetryTimer(documentId);
         }
         const {
@@ -2796,123 +3440,221 @@ export class CloudLiveSession {
         if (isCore && checkpointLogId !== undefined) {
             connectOptions.checkpointLogId = checkpointLogId;
         }
-        const previousConnecting = this._connectingAdapters.get(documentId);
-        if (previousConnecting && previousConnecting !== adapter) {
-            previousConnecting.disconnect?.();
-        }
-        this._connectingAdapters.set(documentId, adapter);
-        let connectTimer: ReturnType<typeof setTimeout> | null = null;
-        let handOffToHttp = false;
-        try {
-            await adapter.connectWithCredentials(
-                bridge,
-                this._token,
-                wsUrl,
-                connectOptions
-            );
-            if (connectedPromise) {
-                const signal = this._lifetimeAbort.signal;
-                let onAbort: (() => void) | null = null;
-                const timeout = new Promise<never>((_, rej) => {
-                    if (this._disconnected || signal.aborted) {
-                        rej(new Error('cloud session disconnected'));
-                        return;
-                    }
-                    onAbort = () =>
-                        rej(new Error('cloud session disconnected'));
-                    signal.addEventListener('abort', onAbort, { once: true });
-                    connectTimer = this._scheduleTimer(
-                        () => rej(new Error('cloud sync timed out')),
-                        connectedTimeoutMs ?? 30_000
-                    );
-                });
-                try {
-                    await Promise.race([connectedPromise, timeout]);
-                } finally {
-                    if (onAbort) {
-                        signal.removeEventListener('abort', onAbort);
-                    }
-                }
+        const prevState = this._transportStates.get(documentId);
+        if (prevState?.kind === 'draining') {
+            this._releaseDrainingResources(prevState);
+            if (prevState.adapter !== adapter) {
+                prevState.adapter.disconnect();
             }
-            const isCurrentAttempt =
-                this._connectingAdapters.get(documentId) === adapter;
-            if (
-                !this._disconnected &&
-                !this._accessRevoked &&
-                isCurrentAttempt &&
-                this._desiredDocumentIds.has(documentId)
-            ) {
-                if (this._signedOut) {
-                    adapter.markSignedOut?.();
+        } else if (prevState?.kind === 'socket') {
+            if (prevState.adapter !== adapter) {
+                prevState.adapter.disconnect();
+            }
+        } else if (prevState?.kind === 'connecting') {
+            this._releaseConnectingRetryTimer(prevState);
+            if (prevState.adapter && prevState.adapter !== adapter) {
+                prevState.adapter.disconnect?.();
+            }
+        }
+        const pendingOutbox = this._outboxOfState(prevState);
+        const prevAttempt =
+            prevState?.kind === 'connecting' ? prevState.attempt : 0;
+        const prevErrorDetail =
+            prevState?.kind === 'connecting' || prevState?.kind === 'socket'
+                ? prevState.errorDetail
+                : undefined;
+        const connectingState: Extract<
+            GlyphTransportState,
+            { kind: 'connecting' }
+        > = {
+            kind: 'connecting',
+            adapter,
+            connectPromise: null,
+            attempt: prevAttempt,
+            retryTimer: null,
+            ...(pendingOutbox ? { pendingOutbox } : {}),
+            ...(prevErrorDetail !== undefined
+                ? { errorDetail: prevErrorDetail }
+                : {})
+        };
+        this._transportStates.set(documentId, connectingState);
+        const connectPromise = (async () => {
+            let connectTimer: ReturnType<typeof setTimeout> | null = null;
+            let handOffToHttp = false;
+            try {
+                await adapter.connectWithCredentials(
+                    bridge,
+                    this._token,
+                    wsUrl,
+                    connectOptions
+                );
+                if (connectedPromise) {
+                    const signal = this._lifetimeAbort.signal;
+                    let onAbort: (() => void) | null = null;
+                    const timeout = new Promise<never>((_, rej) => {
+                        if (this._disconnected || signal.aborted) {
+                            rej(new Error('cloud session disconnected'));
+                            return;
+                        }
+                        onAbort = () =>
+                            rej(new Error('cloud session disconnected'));
+                        signal.addEventListener('abort', onAbort, {
+                            once: true
+                        });
+                        connectTimer = this._scheduleTimer(
+                            () => rej(new Error('cloud sync timed out')),
+                            connectedTimeoutMs ?? 30_000
+                        );
+                    });
+                    try {
+                        await Promise.race([connectedPromise, timeout]);
+                    } finally {
+                        if (onAbort) {
+                            signal.removeEventListener('abort', onAbort);
+                        }
+                    }
                 }
-                if (this._writeAccessLost) {
-                    adapter.keepUnsentEditsWhileReadOnly?.();
-                }
-                const existingAdapter = this._adapters.get(documentId);
-                if (existingAdapter && existingAdapter !== adapter) {
-                    existingAdapter.disconnect();
-                }
-                this._adapters.set(documentId, adapter);
-                this._connectAttempts.delete(documentId);
-                this._notifyTransportSyncWaiters();
-                this._emitPendingSyncCount();
-                this._emitTransferActivity();
-            } else {
-                adapter.disconnect();
+                const current = this._transportStates.get(documentId);
+                const isCurrentAttempt = current === connectingState;
                 if (
                     !this._disconnected &&
                     !this._accessRevoked &&
                     isCurrentAttempt &&
-                    documentId.startsWith('glyph:')
+                    this._desiredDocumentIds.has(documentId)
                 ) {
-                    handOffToHttp = true;
+                    if (this._signedOut) {
+                        adapter.markSignedOut?.();
+                    }
+                    if (this._writeAccessLost) {
+                        adapter.keepUnsentEditsWhileReadOnly?.();
+                    }
+                    const retainedOutbox = this._hasActiveOutbox(
+                        connectingState.pendingOutbox
+                    )
+                        ? connectingState.pendingOutbox
+                        : undefined;
+                    this._transportStates.set(documentId, {
+                        kind: 'socket',
+                        adapter,
+                        ...(retainedOutbox
+                            ? { pendingOutbox: retainedOutbox }
+                            : {}),
+                        ...(connectingState.errorDetail !== undefined
+                            ? { errorDetail: connectingState.errorDetail }
+                            : {})
+                    });
+                    this._notifyTransportSyncWaiters();
+                    this._emitPendingSyncCount();
+                    this._emitTransferActivity();
+                } else {
+                    adapter.disconnect();
+                    if (isCurrentAttempt) {
+                        this._dropSocketToHttpOrIdle(
+                            documentId,
+                            connectingState.pendingOutbox
+                        );
+                    }
+                    if (
+                        !this._disconnected &&
+                        !this._accessRevoked &&
+                        isCurrentAttempt &&
+                        documentId.startsWith('glyph:')
+                    ) {
+                        handOffToHttp = true;
+                    }
+                }
+            } catch (error) {
+                adapter.disconnect();
+                if (this._transportStates.get(documentId) === connectingState) {
+                    connectingState.adapter = null;
+                    connectingState.connectPromise = null;
+                }
+                if (isCore) {
+                    if (
+                        this._transportStates.get(documentId) ===
+                        connectingState
+                    ) {
+                        this._dropSocketToHttpOrIdle(
+                            documentId,
+                            connectingState.pendingOutbox
+                        );
+                    }
+                    throw error;
+                }
+                console.warn(
+                    `CloudLiveSession: failed to connect room ${documentId}:`,
+                    error
+                );
+                if (isTerminalDocumentError(error)) {
+                    if (!this._disconnected) {
+                        const detail =
+                            error instanceof Error
+                                ? error.message
+                                : String(error);
+                        this._transportStates.set(documentId, {
+                            kind: 'errored',
+                            detail,
+                            ...(this._hasActiveOutbox(
+                                connectingState.pendingOutbox
+                            )
+                                ? {
+                                      pendingOutbox:
+                                          connectingState.pendingOutbox
+                                  }
+                                : {})
+                        });
+                        this._options.onConnectionStatus?.('error', detail);
+                    }
+                } else if (
+                    retries &&
+                    !isForbiddenCloudCredentialError(error) &&
+                    this._desiredDocumentIds.has(documentId)
+                ) {
+                    this._scheduleConnectRetry(documentId);
+                } else {
+                    if (
+                        this._transportStates.get(documentId) ===
+                        connectingState
+                    ) {
+                        this._dropSocketToHttpOrIdle(
+                            documentId,
+                            connectingState.pendingOutbox
+                        );
+                    }
+                    if (
+                        !this._disconnected &&
+                        documentId.startsWith('glyph:')
+                    ) {
+                        handOffToHttp = true;
+                    }
+                }
+            } finally {
+                if (connectTimer !== null) {
+                    clearTimeout(connectTimer);
+                    this._timers.delete(connectTimer);
+                }
+                if (this._transportStates.get(documentId) === connectingState) {
+                    if (connectingState.retryTimer === null) {
+                        this._dropSocketToHttpOrIdle(
+                            documentId,
+                            connectingState.pendingOutbox
+                        );
+                    } else {
+                        connectingState.adapter = null;
+                        connectingState.connectPromise = null;
+                    }
+                }
+                if (
+                    handOffToHttp &&
+                    !this._disconnected &&
+                    !this._liveOrConnectingAdapter(documentId)
+                ) {
+                    this._queueWalRowsForHttp(new Set([documentId]));
                 }
             }
-        } catch (error) {
-            adapter.disconnect();
-            if (isCore) {
-                throw error;
-            }
-            console.warn(
-                `CloudLiveSession: failed to connect room ${documentId}:`,
-                error
-            );
-            if (isTerminalDocumentError(error)) {
-                if (!this._disconnected) {
-                    const detail =
-                        error instanceof Error ? error.message : String(error);
-                    this._erroredDocuments.set(documentId, detail);
-                    this._options.onConnectionStatus?.('error', detail);
-                }
-            } else if (
-                retries &&
-                !isForbiddenCloudCredentialError(error) &&
-                this._desiredDocumentIds.has(documentId)
-            ) {
-                this._scheduleConnectRetry(documentId);
-            } else if (!this._disconnected && documentId.startsWith('glyph:')) {
-                handOffToHttp = true;
-            }
-        } finally {
-            if (connectTimer !== null) {
-                clearTimeout(connectTimer);
-                this._timers.delete(connectTimer);
-            }
-            if (this._connectingAdapters.get(documentId) === adapter) {
-                this._connectingAdapters.delete(documentId);
-            }
-            if (retries) {
-                this._connectInFlight.delete(documentId);
-            }
-            if (
-                handOffToHttp &&
-                !this._disconnected &&
-                !this._adapters.has(documentId) &&
-                !this._connectingAdapters.has(documentId)
-            ) {
-                this._queueWalRowsForHttp(new Set([documentId]));
-            }
-        }
+        })();
+        connectingState.connectPromise = connectPromise;
+        return connectPromise;
     }
 
     private _onCoreAdapterStatus(
@@ -2994,18 +3736,22 @@ export class CloudLiveSession {
         }
     }
 
-    private _clearDocumentError(documentId: string): void {
-        if (!this._erroredDocuments.delete(documentId)) {
-            return;
-        }
-        if (this._erroredDocuments.size) {
-            const [remaining] = this._erroredDocuments.values();
-            this._options.onConnectionStatus?.('error', remaining);
+    private _notifyAfterErrorCleared(): void {
+        const remaining = this._allErrorEntries();
+        if (remaining.length) {
+            this._options.onConnectionStatus?.('error', remaining[0][1]);
             return;
         }
         if (this._readyOnce && this._reportedConnected) {
             this._options.onConnectionStatus?.('connected');
         }
+    }
+
+    private _clearDocumentError(documentId: string): void {
+        if (!this._deleteErrorEntry(documentId)) {
+            return;
+        }
+        this._notifyAfterErrorCleared();
     }
 
     private async _runSessionReadyBarrier(): Promise<void> {
@@ -3231,7 +3977,8 @@ export class CloudLiveSession {
         if (!documentId.startsWith('glyph:')) {
             return false;
         }
-        if (this._glyphSocketDrains.has(documentId)) {
+        const current = this._transportStates.get(documentId);
+        if (current?.kind === 'draining') {
             return true;
         }
         const hasUnackedSocketEdits =
@@ -3248,29 +3995,27 @@ export class CloudLiveSession {
         ) {
             return false;
         }
-        const drain: {
-            adapter: CloudAdapter;
-            unsubscribe: () => void;
-            timer: ReturnType<typeof setTimeout> | null;
-            pendingCheckTimer: ReturnType<typeof setTimeout> | null;
-        } = {
+        const pendingOutbox = this._outboxOfState(current);
+        const drain: Extract<GlyphTransportState, { kind: 'draining' }> = {
+            kind: 'draining',
             adapter,
             unsubscribe: () => {},
             timer: null,
-            pendingCheckTimer: null
+            pendingCheckTimer: null,
+            ...(pendingOutbox ? { pendingOutbox } : {})
         };
         let settled = false;
         const settle = (outcome: 'acknowledged' | 'timeout'): void => {
-            if (settled || this._glyphSocketDrains.get(documentId) !== drain) {
+            if (settled || this._transportStates.get(documentId) !== drain) {
                 return;
             }
             settled = true;
-            this._cancelGlyphSocketDrain(documentId);
-            this._closeDrainedGlyphSocket(documentId, adapter, outcome);
+            this._releaseDrainingResources(drain);
+            this._closeDrainedGlyphSocket(documentId, drain, outcome);
         };
         const checkSettled = (): void => {
             drain.pendingCheckTimer = null;
-            if (settled || this._glyphSocketDrains.get(documentId) !== drain) {
+            if (settled || this._transportStates.get(documentId) !== drain) {
                 return;
             }
             if (adapter.isTransportSynced?.() !== true) {
@@ -3303,7 +4048,7 @@ export class CloudLiveSession {
             () => settle('timeout'),
             this._glyphSocketDrainMs
         );
-        this._glyphSocketDrains.set(documentId, drain);
+        this._transportStates.set(documentId, drain);
         if (
             this._walWriteChains.has(documentId) ||
             this._wal.pendingCountFor(documentId) === 0
@@ -3318,32 +4063,29 @@ export class CloudLiveSession {
     }
 
     private _cancelGlyphSocketDrain(documentId: string): void {
-        const drain = this._glyphSocketDrains.get(documentId);
-        if (!drain) {
+        const state = this._transportStates.get(documentId);
+        if (state?.kind !== 'draining') {
             return;
         }
-        this._glyphSocketDrains.delete(documentId);
-        drain.unsubscribe();
-        if (drain.timer) {
-            clearTimeout(drain.timer);
-            this._timers.delete(drain.timer);
-        }
-        if (drain.pendingCheckTimer) {
-            clearTimeout(drain.pendingCheckTimer);
-            this._timers.delete(drain.pendingCheckTimer);
-            drain.pendingCheckTimer = null;
-        }
+        this._releaseDrainingResources(state);
+        this._transportStates.set(documentId, {
+            kind: 'socket',
+            adapter: state.adapter,
+            ...(state.pendingOutbox
+                ? { pendingOutbox: state.pendingOutbox }
+                : {})
+        });
     }
 
     private _closeDrainedGlyphSocket(
         documentId: string,
-        adapter: CloudAdapter,
+        drain: Extract<GlyphTransportState, { kind: 'draining' }>,
         outcome: 'acknowledged' | 'timeout'
     ): void {
         if (
             this._disconnected ||
             this._desiredDocumentIds.has(documentId) ||
-            this._adapters.get(documentId) !== adapter
+            this._transportStates.get(documentId) !== drain
         ) {
             return;
         }
@@ -3353,9 +4095,8 @@ export class CloudLiveSession {
             outcome,
             pending
         });
-        adapter.disconnect();
-        this._adapters.delete(documentId);
-        this._clearConnectRetry(documentId);
+        drain.adapter.disconnect();
+        this._dropSocketToHttpOrIdle(documentId, drain.pendingOutbox);
         this._clearDocumentError(documentId);
         if (pending > 0) {
             // Not acknowledged in time: the rows go out over HTTP, never
