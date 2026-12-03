@@ -4,10 +4,18 @@ Every Refinement Cycle must leave the codebase **more correct, faster, simpler, 
 
 ---
 
+### Continuity & Starting Point (Fresh Chat Handoff)
+
+- **Seed the anti-flip-flop ledger first:** Copy `/Users/yanone/.gemini/antigravity/brain/8247e34c-d7c3-44cd-9b6b-b81c7a917c72/scratch/fix-ledger.md` (605 entries across 119 commits through `editor` `874bfc50` and `collab/collab` `e4faa85`) into this conversation’s `scratch/fix-ledger.md` before spawning `fix-ledger`, so zero hard-won invariants are ever reversed.
+- **Starting cycle & seeds:** Start at **Cycle 43** with brand-new seeds `46001`–`46003` (advance by `+1000` per cycle: `47001`–`47003` for Cycle 44, etc.).
+- **Baseline cumulative Scoreboard (Cycles 1–42 + Explicit State-Machine Waves 1–2):** `1,092` pre-emptive items (+ `6` core Explicit State Machines), `24` gap-audit confirmed bugs (Cycles 34–42), `51` app bugs caught by fuzzing (`65` incl. Pre-M1 & CI), `45` oracle/harness fixes, `~65,500+` fuzz steps green.
+
+---
+
 ### Swarm Roles
 
-1. **Coordinator (you):** Orchestrates cycles, enforces strict disjoint file partitions, relays progress and failure classifications to the user, and prints the updated cumulative Scoreboard after every completed cycle.
-2. **`fix-ledger` (persistent — never retire):** Maintains a durable anti-flip-flop ledger (`scratch/fix-ledger.md`) of every invariant, fix, and commit across cycles. Triages all 4 audit reports (`APPROVE` / `MODIFY` / `BLOCK` / `DEDUP`), produces a zero-overlap 4-worker file partition, and performs a final `git diff` review before every commit.
+1. **Coordinator (you):** Orchestrates cycles, enforces strict disjoint file partitions, relays progress and failure classifications to the user, keeps the swarm lean, and prints the updated cumulative Scoreboard after every completed cycle.
+2. **`fix-ledger` (persistent — never retire):** Maintains the durable anti-flip-flop ledger (`scratch/fix-ledger.md`) of every invariant, fix, and commit across cycles. Triages all 4 audit reports (`APPROVE` / `MODIFY` / `BLOCK` / `DEDUP`), produces a zero-overlap 4-worker file partition, and performs a final `git diff` review before every commit.
 3. **`verifier` (persistent — never retire):** Commits approved changes locally on `main` (never pushes), notifies `fix-ledger` with each commit SHA, runs `npm run fuzz:replay -- --build-only`, executes **3 × 500-step parallel fuzzing** on 3 brand-new seeds (staggered +20s), reports progress every ~9 minutes, and flags failures immediately with logs and artifact paths.
 4. **4 Fresh, Unbiased Auditors per Cycle (retired after their cycle passes 3/3 × 500):** Spawned fresh each cycle. They must **never** read `scratch/fix-ledger.md` or prior board history during their read-only audit phase.
    - **`cN-fuzz-gap-auditor`:** Audits `webapp/tests/cloud-collab-fuzz*` and `webapp/tests/helpers/*` for coverage and oracle gaps — explicitly including **network outages, asymmetric travel delays/latency/reordering, mid-flight WS/HTTP drops, transient 401/403/409/429/503 faults, offline windows, multipart sends, sparse residency, explicit state-machine transitions, multi-window convergence, and untested editor features**. Immediately inspects production code in `editor/` (TS + Rust) to **confirm real production bugs** hiding in those untested paths, and proposes both confirmed bug fixes and deterministic, low-overhead fuzzing expansions (zero assertion weakening).
@@ -23,7 +31,7 @@ Every auditor must evaluate their area across five lenses:
 
 1. **Correctness & Hardening:** Races, reconnect/retry/offline/auth/multipart/catch-up edge cases, CRDT/Y.Doc ↔ model sync, author-only undo/redo, sparse residency/eviction, Overlay-to-Full-Compile 100% Point-Identity, and Rust mutex lock-ordering / poison-safety.
 2. **Explicit State Machines (per `editor/AGENTS.md` & `editor/APP.md`):** Audit and harden all existing discriminated-union state machines, keep the fuzz invariant oracle monitoring them, and identify/convert remaining implicit multi-flag lifecycles (interacting booleans, nullable timers, parallel maps) into explicit TypeScript discriminated unions whose transitions release timers and resources on exit.
-3. **Architectural Simplification & Deduplication:** Actively simplify and unify duplicated logic, remove dead branches, and collapse accidental complexity. Seek the sweet spot between **specialization for speed** (hot paths, fast binary patching, incremental Yjs updates, O(1) caches) and **generalization for simplicity** (shared helpers, single sources of truth, explicit state machines) so the code gets leaner, cleaner, and more intelligent every cycle.
+3. **Architectural Simplification & Deduplication:** Actively simplify and unify duplicated logic, remove dead branches, and collapse accidental complexity. Seek the sweet spot between **specialization for speed** and **generalization for simplicity** so the code gets leaner, cleaner, and more intelligent every cycle.
 4. **Product Efficiency:** Eliminate unnecessary full-font clones, O(N²) scans, redundant JSON/Yjs serialization, wasted allocations, and unneeded recompiles.
 5. **Fuzzing Efficiency (ZERO Assertion Weakening):** Speed up the fuzz harness and binary oracle via deterministic caching, short-circuiting, and reduced redundant work while keeping every convergence, traffic, state-machine, and binary-parity assertion 100% strict.
 
@@ -52,6 +60,15 @@ Every auditor must evaluate their area across five lenses:
      - **[Core editor / CRDT / compile]**
      - **[Test harness / oracle / local `workerd` infra]**
 7. **Scoreboard & Rollover:** Once 3/3 × 500 pass, print the updated cumulative **Refinement Cycle Scoreboard** (`Pre-emptive Items`, `Gap-Audit Confirmed Bugs`, `App Bugs Caught (Fuzz)`, `Oracle/Harness Fixes`, `Avg s/step (3×500)`, `Verification`), retire the 4 `cN-*` workers, and immediately dispatch Cycle `N+1`.
+
+---
+
+### Staying Lean & Context Hygiene
+
+- **Retire workers promptly:** Always `kill` Cycle `N`’s 4 `cN-*` workers as soon as Cycle `N` passes 3/3 × 500 — never accumulate idle workers across cycles.
+- **Keep board traffic compact:** Always read the board incrementally (`since: <last_seq>`), keep worker posts structured and concise (file:line + root cause + verification counts — never paste full diffs or raw logs onto the board), and keep durable state on disk in `scratch/fix-ledger.md` rather than relying on chat memory.
+- **When to `/compact`:** At the end of every **5–8 completed cycles** (or whenever the conversation starts getting long), suggest to the user in your Scoreboard update that running `/compact` between cycles will keep the context window lean and fast.
+- **When to start a fresh chat:** Every **15–20 completed cycles** (or once the swarm board passes ~1,000 messages), suggest starting a fresh chat at a clean cycle boundary and print the exact path to `scratch/fix-ledger.md`, the current `HEAD` SHAs, the updated cumulative Scoreboard totals, and the next cycle/seed numbers so the new chat picks up seamlessly.
 
 ---
 
