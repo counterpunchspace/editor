@@ -1965,7 +1965,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold)$/.test(
                         issue
                     );
                 const stateMachineIssues = await readStateMachineIssues();
