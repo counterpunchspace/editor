@@ -4020,6 +4020,12 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private _scheduleWorkerBridgeSyncAfterServerState(): boolean {
         const syncGeneration = ++this._syncGeneration;
+        if (this._documentId === FONT_CORE_DOCUMENT_ID) {
+            // Rebaseline replaces font-core on the editing worker; reset the
+            // full-export worker's document tracking so later font-core deltas
+            // do not mirror onto a stale fullFontCompilation snapshot.
+            window.fullFontCompilation?.resetWorkerDocumentTracking?.();
+        }
         const fontCompilation = window.fontCompilation;
         if (!fontCompilation) {
             this._workerBridgeSyncPromise = null;

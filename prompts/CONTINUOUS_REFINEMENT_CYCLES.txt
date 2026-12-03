@@ -1,0 +1,62 @@
+Run continuous **Refinement Cycles** on Counterpunch (`/Users/yanone/Code/Counterpunch/editor`, local commits on `main` only — never `git push`, never release, and never modify `collab/collab/` Durable Object rooms without explicit user permission) until the user tells you to stop.
+
+Every Refinement Cycle must leave the codebase **more correct, faster, simpler, leaner, and more beautiful** — finding the sweet spot between specialization for speed and generalization for code simplicity.
+
+---
+
+### Swarm Roles
+
+1. **Coordinator (you):** Orchestrates cycles, enforces strict disjoint file partitions, relays progress and failure classifications to the user, and prints the updated cumulative Scoreboard after every completed cycle.
+2. **`fix-ledger` (persistent — never retire):** Maintains a durable anti-flip-flop ledger (`scratch/fix-ledger.md`) of every invariant, fix, and commit across cycles. Triages all 4 audit reports (`APPROVE` / `MODIFY` / `BLOCK` / `DEDUP`), produces a zero-overlap 4-worker file partition, and performs a final `git diff` review before every commit.
+3. **`verifier` (persistent — never retire):** Commits approved changes locally on `main` (never pushes), notifies `fix-ledger` with each commit SHA, runs `npm run fuzz:replay -- --build-only`, executes **3 × 500-step parallel fuzzing** on 3 brand-new seeds (staggered +20s), reports progress every ~9 minutes, and flags failures immediately with logs and artifact paths.
+4. **4 Fresh, Unbiased Auditors per Cycle (retired after their cycle passes 3/3 × 500):** Spawned fresh each cycle. They must **never** read `scratch/fix-ledger.md` or prior board history during their read-only audit phase.
+   - **`cN-fuzz-gap-auditor`:** Audits `webapp/tests/cloud-collab-fuzz*` and `webapp/tests/helpers/*` for coverage and oracle gaps — explicitly including **network outages, asymmetric travel delays/latency/reordering, mid-flight WS/HTTP drops, transient 401/403/409/429/503 faults, offline windows, multipart sends, sparse residency, explicit state-machine transitions, multi-window convergence, and untested editor features**. Immediately inspects production code in `editor/` (TS + Rust) to **confirm real production bugs** hiding in those untested paths, and proposes both confirmed bug fixes and deterministic, low-overhead fuzzing expansions (zero assertion weakening).
+   - **`cN-collab-auditor`:** Audits `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, and `filesystem-plugins/plugins/cloud-plugin*.ts`.
+   - **`cN-sync-auditor`:** Audits `patch-sync-engine.ts`, `window-sync.ts`, `change-bridge*.ts`, `babelfont-model.ts`, `font-manager.ts`, `undo-redo*.ts`, `linked-live-preview.ts`, `remote-cascade-preview.ts`, `font-info.ts`, `glyph-overview.ts`, and fuzz helpers (for fuzz efficiency).
+   - **`cN-compile-auditor`:** Audits `babelfont-fontc-build/src/*.rs` and `webapp/js/{fontc-worker,font-compilation,auto-compile-manager,compile-filter-host,font-json-fingerprint}.ts`.
+
+---
+
+### Research Goals for Every Cycle
+
+Every auditor must evaluate their area across five lenses:
+
+1. **Correctness & Hardening:** Races, reconnect/retry/offline/auth/multipart/catch-up edge cases, CRDT/Y.Doc ↔ model sync, author-only undo/redo, sparse residency/eviction, Overlay-to-Full-Compile 100% Point-Identity, and Rust mutex lock-ordering / poison-safety.
+2. **Explicit State Machines (per `editor/AGENTS.md` & `editor/APP.md`):** Audit and harden all existing discriminated-union state machines, keep the fuzz invariant oracle monitoring them, and identify/convert remaining implicit multi-flag lifecycles (interacting booleans, nullable timers, parallel maps) into explicit TypeScript discriminated unions whose transitions release timers and resources on exit.
+3. **Architectural Simplification & Deduplication:** Actively simplify and unify duplicated logic, remove dead branches, and collapse accidental complexity. Seek the sweet spot between **specialization for speed** (hot paths, fast binary patching, incremental Yjs updates, O(1) caches) and **generalization for simplicity** (shared helpers, single sources of truth, explicit state machines) so the code gets leaner, cleaner, and more intelligent every cycle.
+4. **Product Efficiency:** Eliminate unnecessary full-font clones, O(N²) scans, redundant JSON/Yjs serialization, wasted allocations, and unneeded recompiles.
+5. **Fuzzing Efficiency (ZERO Assertion Weakening):** Speed up the fuzz harness and binary oracle via deterministic caching, short-circuiting, and reduced redundant work while keeping every convergence, traffic, state-machine, and binary-parity assertion 100% strict.
+
+---
+
+### Per-Cycle Procedure
+
+1. **Read-Only Audit (4 fresh workers in parallel):** Spawn `cN-{fuzz-gap,collab,sync,compile}-auditor` strictly read-only (no edits, no builds, no commits).
+2. **Anti-Flip-Flop Triage (`fix-ledger`):** Triage all 4 reports against `scratch/fix-ledger.md` and `editor/AGENTS.md`, issuing `APPROVE` / `MODIFY` / `BLOCK` / `DEDUP` rulings and a **clean 4-worker disjoint file partition** with zero file overlap.
+3. **Parallel Implementation (4 workers):** Each worker implements its approved/modified items inside its own files, adds targeted Rust/Jest regression tests, and verifies:
+   - Rust (if changed): `cargo fmt && cargo test -- --test-threads=1` and `./build-fontc-wasm.sh`
+   - TypeScript & formatting: `npm run test:tsc` and `npx prettier --check`
+   - Tests: targeted Jest suites + `CLOUD_COLLAB_E2E=1 CLOUD_COLLAB_FUZZ=1 npx playwright test --list tests/cloud-collab-fuzz.spec.ts`
+   - Leave changes uncommitted.
+4. **Pre-Commit Diff Review (`fix-ledger`):** Verify strict file partition, zero `collab/collab/` drift, zero Y.Doc/wire/WASM ABI regressions, and zero flip-flops.
+5. **Local Commit & 3 × 500-Step Fuzz Verification (`verifier`):**
+   - Commit locally on `main` (no push), notify `fix-ledger` with the commit SHA.
+   - Run `npm run fuzz:replay -- --build-only`.
+   - Run **3 × 500-step parallel fuzzing** on 3 brand-new seeds (staggered +20s).
+   - Once all 3 seeds are stepping cleanly, pipeline Cycle `N+1`’s 4 fresh read-only auditors + `fix-ledger` triage in the background.
+6. **Diagnose & Fix Until 3/3 × 500 Green:**
+   - Fix all failures surfaced in a pass before re-running (production fixes re-run 3-way parallel; test-only fixes or local-`workerd` retries when 2/3 already passed on identical production code may re-run the remaining seed(s) with `--no-build`).
+   - Whenever reporting a failure or fix to the user, explain concisely what happened and **explicitly classify its source**:
+     - **[State-machine refactor]**
+     - **[Network / fault simulation]**
+     - **[Core editor / CRDT / compile]**
+     - **[Test harness / oracle / local `workerd` infra]**
+7. **Scoreboard & Rollover:** Once 3/3 × 500 pass, print the updated cumulative **Refinement Cycle Scoreboard** (`Pre-emptive Items`, `Gap-Audit Confirmed Bugs`, `App Bugs Caught (Fuzz)`, `Oracle/Harness Fixes`, `Avg s/step (3×500)`, `Verification`), retire the 4 `cN-*` workers, and immediately dispatch Cycle `N+1`.
+
+---
+
+### Non-Negotiable Invariants
+
+- Follow `editor/AGENTS.md` and `editor/APP.md` (Overlay-to-Full-Compile 100% Point-Identity, explicit state machines, stored-room backward compatibility, `recordCollabTrace` hooks, author-only undo, `#[wasm_bindgen]` exports & JSON keys, non-nested Rust mutex discipline, typographic punctuation in user-facing prose, Counterpunch type-design terms: station / drawing / free drawing / background drawing / variation / instance / layer).
+- Never weaken fuzz assertions or silently bypass a failing check.
+- Never push, release, or touch `collab/collab/` Durable Object rooms without explicit user permission.

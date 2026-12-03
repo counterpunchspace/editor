@@ -584,4 +584,72 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
             session.disconnect();
         });
     });
+
+    describe('#2199: font-core server-state rebaseline resets fullFontCompilation worker document tracking', () => {
+        test('resets fullFontCompilation tracking synchronously so subsequent font-core updates do not mirror to stale worker', async () => {
+            const { FontCompilation } = require('../js/font-compilation');
+            const fullComp = new FontCompilation();
+            const postMessageSpy = jest.fn((msg) => {
+                queueMicrotask(() => {
+                    fullComp.handleWorkerMessage({
+                        data: {
+                            id: msg.id,
+                            type: `${msg.type}Result`,
+                            loadedDocumentIds: [FONT_CORE_DOCUMENT_ID]
+                        }
+                    });
+                });
+            });
+            fullComp.isInitialized = true;
+            fullComp.worker = { postMessage: postMessageSpy };
+            await fullComp.seedWorkerDocumentSet([
+                {
+                    documentId: FONT_CORE_DOCUMENT_ID,
+                    bytes: new Uint8Array([1, 2, 3])
+                }
+            ]);
+            expect(fullComp.hasSeededWorkerDocuments()).toBe(true);
+            postMessageSpy.mockClear();
+
+            const origFull = window.fullFontCompilation;
+            const origEdit = window.fontCompilation;
+            window.fullFontCompilation = fullComp;
+            window.fontCompilation = undefined;
+
+            try {
+                const markBroken = jest.fn();
+                const adapter = new CloudAdapter({
+                    assetId: 'asset-rebaseline',
+                    documentId: FONT_CORE_DOCUMENT_ID
+                });
+                adapter._bridge = {
+                    applyYDocUpdateSilent: jest.fn(),
+                    encodeDocumentState: jest.fn(() => new Uint8Array([1])),
+                    markDocumentBroken: markBroken
+                };
+                adapter._applyServerStateToBridge = jest.fn();
+
+                // Applying font-core server state synchronously resets
+                // fullFontCompilation tracking even when fontCompilation is absent.
+                const ok = adapter._scheduleWorkerBridgeSyncAfterServerState();
+                expect(ok).toBe(true);
+                expect(fullComp.hasSeededWorkerDocuments()).toBe(false);
+
+                // Subsequent font-core mirror check skips fullFontCompilation
+                // and never marks font-core broken.
+                if (fullComp.hasSeededWorkerDocuments()) {
+                    await fullComp.applyWorkerDocumentUpdate(
+                        FONT_CORE_DOCUMENT_ID,
+                        new Uint8Array([4, 5])
+                    );
+                }
+                expect(postMessageSpy).not.toHaveBeenCalled();
+                expect(markBroken).not.toHaveBeenCalled();
+                adapter.disconnect();
+            } finally {
+                window.fullFontCompilation = origFull;
+                window.fontCompilation = origEdit;
+            }
+        });
+    });
 });

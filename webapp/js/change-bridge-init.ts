@@ -3920,7 +3920,14 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     reseeded,
                     'Failed to reseed the compile worker after a multi-document glyph rename'
                 );
-                fullFontCompilation.setWorkerCacheDocumentReady(false);
+                if (
+                    typeof fullFontCompilation.resetWorkerDocumentTracking ===
+                    'function'
+                ) {
+                    fullFontCompilation.resetWorkerDocumentTracking();
+                } else {
+                    fullFontCompilation.setWorkerCacheDocumentReady?.(false);
+                }
                 return;
             }
             // Extract affected glyph names from the change-log entries so Rust can

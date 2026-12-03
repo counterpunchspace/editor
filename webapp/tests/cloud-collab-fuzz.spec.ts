@@ -7468,22 +7468,59 @@ test.describe('cloud collaboration fuzz', () => {
                 record(
                     'transient HTTP 409 rebaseline_required + /state 503 + 401 + abort'
                 );
+                // Keep O2's active WS on 'a' so direct edits to non-active
+                // 'beh-ar' ALWAYS route through CloudLiveSession's HTTP outbox
+                // (POST /live), independent of Phase 1 random edits/alignment.
+                await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                const commitNonActiveHttpEdit = async (
+                    page: Page,
+                    dw: number
+                ) => {
+                    const committed = await page.evaluate((deltaWidth) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.('beh-ar')
+                            ?.findDrawingById?.('M1');
+                        if (!bridge || !drawing) {
+                            return false;
+                        }
+                        bridge.beginTransaction(
+                            'Fuzz HTTP outbox width edit',
+                            null,
+                            {
+                                compileChangeSource: 'metrics-edit',
+                                compileEditType: 'metrics'
+                            }
+                        );
+                        try {
+                            drawing.width = (drawing.width ?? 0) + deltaWidth;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        return true;
+                    }, dw);
+                    expect(
+                        committed,
+                        'HTTP 409/401: committed non-active beh-ar edit for HTTP POST /live'
+                    ).toBe(true);
+                };
                 try {
                     await o2Page.route('**/live*', o2AuthHandler);
                     await inviteePage.route('**/live*', iRebaselineHandler);
                     await inviteePage.route('**/state*', iState503Handler);
                     const rebaselinePlan: Array<[FuzzWindow, FuzzEdit]> = [
-                        [windows[2], outlineEdit('o')],
                         [windows[0], outlineEdit(P)],
                         [windows[3], outlineEdit('l')]
                     ];
-                    await Promise.all(
-                        rebaselinePlan.map(([win, edit]) =>
+                    await Promise.all([
+                        commitNonActiveHttpEdit(o2Page, 5),
+                        ...rebaselinePlan.map(([win, edit]) =>
                             applyFuzzEdit(win.page, edit, {
                                 awaitCloud: false
                             })
                         )
-                    );
+                    ]);
                     await waitForCloudLiveIdle(o2Page, 120000);
                     await converge(
                         'after HTTP 409 rebaseline_required + /state 503 + 401 + abort',
@@ -7537,13 +7574,11 @@ test.describe('cloud collaboration fuzz', () => {
                 // Verify offline-backed-off HTTP outbox wakes immediately on
                 // reconnect/online instead of stalling the ready barrier.
                 record(
-                    'offline HTTP-outbox wake: O2 edits offline until outbox retryTimer arms, then reconnects'
+                    'offline HTTP-outbox wake: O2 edits non-active beh-ar offline until outbox retryTimer arms, then reconnects'
                 );
                 await ownerSecondContext.setOffline(true);
                 try {
-                    await applyFuzzEdit(o2Page, outlineEdit('o'), {
-                        awaitCloud: false
-                    });
+                    await commitNonActiveHttpEdit(o2Page, -5);
                     await o2Page
                         .waitForFunction(
                             () => {

@@ -6739,6 +6739,7 @@ class FontManager {
      */
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
         this.pendingFusedPreviewOverlay = null;
+        window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const queuedReseed = this.workerYjsSendQueue
             .catch(() => undefined)
             .then(async () => {
