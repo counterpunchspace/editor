@@ -60,6 +60,7 @@ import { pushCollabIntegrityEvent } from './cloud-collab-integrity-debug';
 import { mapPool } from './filesystem-plugins/cloud-bounded-io';
 import {
     abortSignalWithTimeout,
+    canReuseRoomToken,
     CloudRefusalError,
     CloudRoomHttpError,
     collectStaleResidentGlyphIds,
@@ -692,7 +693,7 @@ export class CloudLiveSession {
         ) {
             return null;
         }
-        if (roomTokenExpiresAt(this._token) <= Date.now() + minTtlMs) {
+        if (!canReuseRoomToken(this._token, minTtlMs)) {
             return null;
         }
         return { token: this._token, roomUrl: this._roomUrl };
@@ -2069,8 +2070,7 @@ export class CloudLiveSession {
             if (
                 previousRole !== 'viewer' &&
                 this._currentTokenRole() === 'viewer' &&
-                !this._writeAccessLost &&
-                (this._httpOutboxes.size > 0 || this._wal.pendingCount > 0)
+                !this._writeAccessLost
             ) {
                 void this.keepUnsentEditsAfterWriteAccessLost();
             }
@@ -2524,9 +2524,11 @@ export class CloudLiveSession {
                     (error as Error)?.message || error
                 );
             }
-            const delay = Math.min(
-                60_000,
-                250 * 2 ** Math.min(outbox.attempts, 8)
+            const delay = Math.max(
+                Math.min(60_000, 250 * 2 ** Math.min(outbox.attempts, 8)),
+                error instanceof CloudRoomHttpError
+                    ? (error.retryAfterMs ?? 0)
+                    : 0
             );
             recordCollabTrace('http-publish-retry', [], {
                 document: documentId,

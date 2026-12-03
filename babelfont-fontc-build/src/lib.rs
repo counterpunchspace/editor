@@ -3101,6 +3101,35 @@ fn apply_filter_pipeline_owned(
     apply_filter_pipeline_inner(filtered, options, retain_exported_glyphs, false)
 }
 
+/// Drop incompatible paths and strip any resulting pure-component glyphs whose
+/// interpolating masters disagree on component sets (`fontir` panics otherwise).
+/// Shared across `apply_filter_pipeline_inner`, `compile_cached_font_inner`, and
+/// `compile_babelfont` so full/debug compiles match editing-canvas parity.
+fn drop_incompatible_paths_and_components(
+    font: &mut babelfont::Font,
+    options: &CompilationOptions,
+) -> Result<(), JsValue> {
+    if !options.drop_incompatible_paths {
+        return Ok(());
+    }
+    DropIncompatiblePaths::new(vec![])
+        .apply(font)
+        .map_err(|e| JsValue::from_str(&format!("DropIncompatiblePaths failed: {:?}", e)))?;
+    // `DropIncompatiblePaths` can strip all paths from a mixed glyph, leaving
+    // a pure-component glyph whose masters have incompatible component sets;
+    // `fontir` panics with `has N unique sets of components; must have exactly 1`.
+    for glyph in font.glyphs.iter_mut() {
+        if glyph_has_incompatible_components(glyph) && glyph_has_no_interpolating_paths(glyph) {
+            for layer in glyph.layers.iter_mut() {
+                if layer_should_interpolate(layer) {
+                    layer.shapes.clear();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `names_and_features_only` drops every shape once smart components have
 /// decided which glyphs stay. The later filters choose glyph names and
 /// feature code without looking at shapes, so the result has the same names
@@ -3120,23 +3149,7 @@ fn apply_filter_pipeline_inner(
         .apply(&mut filtered)
         .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
 
-    if options.drop_incompatible_paths {
-        DropIncompatiblePaths::new(vec![])
-            .apply(&mut filtered)
-            .map_err(|e| JsValue::from_str(&format!("DropIncompatiblePaths failed: {:?}", e)))?;
-        // `DropIncompatiblePaths` can strip all paths from a mixed glyph, leaving
-        // a pure-component glyph whose masters have incompatible component sets;
-        // `fontir` panics with `has N unique sets of components; must have exactly 1`.
-        for glyph in filtered.glyphs.iter_mut() {
-            if glyph_has_incompatible_components(glyph) && glyph_has_no_interpolating_paths(glyph) {
-                for layer in glyph.layers.iter_mut() {
-                    if layer_should_interpolate(layer) {
-                        layer.shapes.clear();
-                    }
-                }
-            }
-        }
-    }
+    drop_incompatible_paths_and_components(&mut filtered, options)?;
 
     if options.produce_varc_table {
         RewriteSmartAxes
@@ -5308,6 +5321,16 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
     };
 
     let options = parse_compilation_options(options);
+    let mut font = font;
+    bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
+    if options.drop_incompatible_paths {
+        if font_has_fip001_boolean(&font) {
+            Fip001Boolean
+                .apply(&mut font)
+                .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
+        }
+        drop_incompatible_paths_and_components(&mut font, &options)?;
+    }
 
     let _ir_compile_span = PerfSpan::start("compile_babelfont.ir_compile");
     let compiled_font = compile_with_feature_debug_context(font, &options, "compile_babelfont")?;
@@ -6058,9 +6081,19 @@ fn ydoc_glyph_to_json<T: ReadTxn>(
 /// - `glyphs` Y.Map<glyph_name, Y.Map> → JSON array of glyph objects
 /// - Each glyph's `layers` Y.Map<layer_id, Y.Map> → JSON array of layer objects
 /// - Everything else follows the standard Y.type → JSON mapping
-fn ydoc_to_babelfont_json_with_txn<T: ReadTxn>(txn: &T) -> Result<serde_json::Value, String> {
+/// Extract the core `font` map JSON and `layout` kerning range from `txn`
+/// WITHOUT locking `FEATURES_DOC` or `KERNING_DOCS`. Callers holding `Y_DOC`
+/// must call this, drop `Y_DOC`, and then run
+/// `merge_layout_documents_into_font_json` sequentially (CW-05).
+fn ydoc_to_babelfont_json_core_with_txn<T: ReadTxn>(
+    txn: &T,
+) -> Result<(serde_json::Value, Option<std::ops::Range<u32>>), String> {
+    let kerning_range = layout_kerning_range(txn);
     let Some(font_map) = txn.get_map("font") else {
-        return Ok(serde_json::Value::Object(serde_json::Map::new()));
+        return Ok((
+            serde_json::Value::Object(serde_json::Map::new()),
+            kerning_range,
+        ));
     };
     let mut result = serde_json::Map::new();
 
@@ -6083,21 +6116,21 @@ fn ydoc_to_babelfont_json_with_txn<T: ReadTxn>(txn: &T) -> Result<serde_json::Va
     }
 
     reconstruct_kern_group_dicts(&mut result);
-    let mut json = serde_json::Value::Object(result);
-    merge_layout_documents_into_font_json(&mut json, layout_kerning_range(txn))?;
+    Ok((serde_json::Value::Object(result), kerning_range))
+}
+
+fn ydoc_to_babelfont_json_with_txn<T: ReadTxn>(txn: &T) -> Result<serde_json::Value, String> {
+    let (mut json, kerning_range) = ydoc_to_babelfont_json_core_with_txn(txn)?;
+    merge_layout_documents_into_font_json(&mut json, kerning_range)?;
     Ok(json)
 }
 
-/// Extract and return the JSON for a single named glyph from the Rust Y.Doc.
-/// Returns Ok(None) if the glyph is not found, Err if one of its drawings is
-/// malformed.
-fn ydoc_get_glyph_json_with_txn<T: ReadTxn>(
+/// Core-only glyph extraction (never locks `GLYPH_ID_BY_NAME` / `GLYPH_DOCS` /
+/// `DORMANT_GLYPH_STATES` / `BROKEN_DOCUMENTS`).
+fn ydoc_get_glyph_json_from_core_txn<T: ReadTxn>(
     glyph_name: &str,
     txn: &T,
 ) -> Result<Option<serde_json::Value>, String> {
-    if let Some(json) = ydoc_glyph_json_from_shards(glyph_name)? {
-        return Ok(Some(json));
-    }
     let Some(font_map) = txn.get_map("font") else {
         return Ok(None);
     };
@@ -6176,6 +6209,33 @@ fn cached_layer_json_from_font_json(
         .cloned()
 }
 
+/// Core-only top-level key read (never locks `FEATURES_DOC` or `KERNING_DOCS`).
+fn ydoc_get_top_level_json_from_core_txn<T: ReadTxn>(
+    key: &str,
+    txn: &T,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(font_map) = txn.get_map("font") else {
+        return Ok(None);
+    };
+    let Some(value) = font_map.get(txn, key) else {
+        return Ok(None);
+    };
+    let json = yrs_value_to_json(value, txn).map_err(|error| format!("font {key}: {error}"))?;
+    // Incremental kern-group refreshes read this helper directly. Membership is
+    // stored as `{ glyph: true }` maps; babelfont deserializes `Vec<SmolStr>`.
+    if key == "first_kern_groups" || key == "second_kern_groups" {
+        return Ok(Some(reconstruct_kern_group_value(json)));
+    }
+    Ok(Some(json))
+}
+
+fn top_level_core_json_or_js<T: ReadTxn>(
+    key: &str,
+    txn: &T,
+) -> Result<Option<serde_json::Value>, JsValue> {
+    ydoc_get_top_level_json_from_core_txn(key, txn).map_err(|error| JsValue::from_str(&error))
+}
+
 /// `Ok(None)` when the font has no `key`; an error when it is stored damaged.
 fn ydoc_get_top_level_json_with_txn<T: ReadTxn>(
     key: &str,
@@ -6186,22 +6246,13 @@ fn ydoc_get_top_level_json_with_txn<T: ReadTxn>(
             return Ok(Some(features));
         }
     }
-    let Some(font_map) = txn.get_map("font") else {
+    let Some(mut json) = ydoc_get_top_level_json_from_core_txn(key, txn)? else {
         return Ok(None);
     };
-    let Some(value) = font_map.get(txn, key) else {
-        return Ok(None);
-    };
-    let mut json = yrs_value_to_json(value, txn).map_err(|error| format!("font {key}: {error}"))?;
     if key == "masters" {
         if let Some(kerning) = layout_kerning_by_master(layout_kerning_range(txn))? {
             merge_layout_kerning_into_masters(&mut json, &kerning);
         }
-    }
-    // Incremental kern-group refreshes read this helper directly. Membership is
-    // stored as `{ glyph: true }` maps; babelfont deserializes `Vec<SmolStr>`.
-    if key == "first_kern_groups" || key == "second_kern_groups" {
-        return Ok(Some(reconstruct_kern_group_value(json)));
     }
     Ok(Some(json))
 }
@@ -6653,10 +6704,6 @@ fn wake_glyph_doc_into_live_str(glyph_id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn wake_glyph_doc_into_live(glyph_id: &str) -> Result<bool, JsValue> {
-    wake_glyph_doc_into_live_str(glyph_id).map_err(|error| JsValue::from_str(&error))
-}
-
 fn with_glyph_doc_readonly<F, R>(glyph_id: &str, f: F) -> Result<Option<R>, String>
 where
     F: FnOnce(&yrs::Doc) -> Result<R, String>,
@@ -6723,14 +6770,19 @@ fn layout_kerning_range<T: ReadTxn>(txn: &T) -> Option<std::ops::Range<u32>> {
     let layout = txn.get_map("layout")?;
     let number = |key: &str| -> Option<u32> {
         match layout.get(txn, key)? {
-            yrs::types::Value::Any(yrs::Any::Number(n)) => Some(n as u32),
-            yrs::types::Value::Any(yrs::Any::BigInt(n)) => Some(n as u32),
+            yrs::types::Value::Any(yrs::Any::Number(n))
+                if n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0 =>
+            {
+                Some(n as u32)
+            }
+            yrs::types::Value::Any(yrs::Any::BigInt(n)) => u32::try_from(n).ok(),
             _ => None,
         }
     };
     let count = number("kerningBuckets")?;
     let base = number("kerningBase").unwrap_or(0);
-    Some(base..base + count)
+    let end = base.checked_add(count)?;
+    Some(base..end)
 }
 
 /// Kerning per master id from the kerning documents, `(ltr, rtl)` flat pair
@@ -6940,14 +6992,16 @@ fn invalidate_feature_and_closure_caches() {
 /// locks (`GLYPH_DOCS`, `DORMANT_GLYPH_STATES`, `GLYPH_ID_BY_NAME`) are never
 /// nested under `Y_DOC`.
 fn stream_native_font_from_ydoc_set() -> Result<babelfont::Font, JsValue> {
-    let core_json = {
+    let (mut core_json, kerning_range) = {
         let core_guard = lock_unpoisoned(&Y_DOC);
         let Some(core) = core_guard.as_ref() else {
             return Err(JsValue::from_str("No font loaded. Open a font first."));
         };
         let txn = core.transact();
-        ydoc_to_babelfont_json_with_txn(&txn).map_err(|error| JsValue::from_str(&error))?
+        ydoc_to_babelfont_json_core_with_txn(&txn).map_err(|error| JsValue::from_str(&error))?
     };
+    merge_layout_documents_into_font_json(&mut core_json, kerning_range)
+        .map_err(|error| JsValue::from_str(&error))?;
     stream_native_font_from_core_json(core_json)
 }
 
@@ -7061,14 +7115,15 @@ fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
             .map_err(|err| err.as_string().unwrap_or_else(|| format!("{:?}", err)));
     }
 
-    let mut core_json = {
+    let (mut core_json, kerning_range) = {
         let core_guard = lock_unpoisoned(&Y_DOC);
         let Some(core) = core_guard.as_ref() else {
             return Err("No font loaded. Open a font first.".to_string());
         };
         let txn = core.transact();
-        ydoc_to_babelfont_json_with_txn(&txn)?
+        ydoc_to_babelfont_json_core_with_txn(&txn)?
     };
+    merge_layout_documents_into_font_json(&mut core_json, kerning_range)?;
 
     let deleted_names: HashSet<String> = core_json
         .get("glyphCatalog")
@@ -7552,7 +7607,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
 /// created from its whole state by `seed_ydoc_document`, never from a delta.
 fn apply_update_to_glyph_doc(glyph_id: &str, update: &[u8]) -> Result<(), String> {
     let document_id = format!("glyph:{}", glyph_id);
-    if !wake_glyph_doc_into_live(glyph_id).map_err(|e| format!("{e:?}"))? {
+    if !wake_glyph_doc_into_live_str(glyph_id)? {
         return Err(format!(
             "apply_yjs_update: {}: document {} is not loaded; seed it with its whole state first",
             update_integrity::CLOCK_GAP_ERROR,
@@ -8968,16 +9023,50 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         // CW-05: hold Y_DOC strictly for applying the update and snapshotting
         // raw Y.Doc JSON values; drop txn + ydoc_lock BEFORE fallible native
         // JSON validation or acquiring any derived cache mutexes.
+        // CW-05: query glyph shards BEFORE locking Y_DOC so GLYPH_ID_BY_NAME /
+        // GLYPH_DOCS / DORMANT_GLYPH_STATES / BROKEN_DOCUMENTS are never nested
+        // under Y_DOC (`apply_yjs_update_shard` already updated shards above).
+        let shard_rename_snapshots: Vec<Result<Option<serde_json::Value>, String>> = glyph_renames
+            .iter()
+            .map(|rename| ydoc_glyph_json_from_shards(&rename.new_name))
+            .collect();
+        let renamed_glyph_names_pre: HashSet<String> = glyph_renames
+            .iter()
+            .flat_map(|rename| [rename.old_name.clone(), rename.new_name.clone()])
+            .collect();
+        let shard_layer_snapshots: Vec<(LayerTarget, Result<Option<serde_json::Value>, String>)> =
+            layer_targets
+                .iter()
+                .filter(|target| !renamed_glyph_names_pre.contains(&target.glyph_name))
+                .map(|target| {
+                    (
+                        target.clone(),
+                        ydoc_layer_json_from_shards(&target.glyph_name, &target.layer_id),
+                    )
+                })
+                .collect();
+        let shard_glyph_snapshots: HashMap<String, Result<Option<serde_json::Value>, String>> =
+            changed_glyphs
+                .iter()
+                .chain(
+                    glyph_renames
+                        .iter()
+                        .flat_map(|r| [&r.old_name, &r.new_name]),
+                )
+                .map(|name| (name.clone(), ydoc_glyph_json_from_shards(name)))
+                .collect();
+
         let (
             document_epoch,
+            kerning_range,
             renamed_glyph_snapshots,
-            masters_json,
+            mut masters_json,
             format_specific_json,
             first_kern_groups_json,
             second_kern_groups_json,
-            features_json,
+            mut features_json,
             axes_json,
-            top_level_values,
+            mut top_level_values,
             changed_layer_snapshots,
             layer_target_glyphs,
             changed_glyph_snapshots,
@@ -9023,6 +9112,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 }
             }
             let document_epoch = Y_DOC_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+            let kerning_range = layout_kerning_range(&txn);
 
             // A rename can reach the worker after the glyph was deleted (a
             // catch-up snapshot or a later delta already removed it). The Y.Doc
@@ -9031,11 +9121,18 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             let mut rename_target_error: Option<String> = None;
             let mut renamed_glyph_snapshots: HashMap<String, serde_json::Value> =
                 HashMap::with_capacity(glyph_renames.len());
+            let mut rename_shard_iter = shard_rename_snapshots.into_iter();
             glyph_renames.retain(|rename| {
+                let shard_result = rename_shard_iter.next().unwrap_or(Ok(None));
                 if rename_target_error.is_some() {
                     return true;
                 }
-                match ydoc_get_glyph_json_with_txn(&rename.new_name, &txn) {
+                let resolved = match shard_result {
+                    Ok(Some(glyph_json)) => Ok(Some(glyph_json)),
+                    Ok(None) => ydoc_get_glyph_json_from_core_txn(&rename.new_name, &txn),
+                    Err(error) => Err(error),
+                };
+                match resolved {
                     Ok(Some(glyph_json)) => {
                         renamed_glyph_snapshots.insert(rename.new_name.clone(), glyph_json);
                         return true;
@@ -9058,39 +9155,39 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             }
 
             let masters_json = if refresh_masters || refresh_master_kerning {
-                top_level_json_or_js("masters", &txn)?
+                top_level_core_json_or_js("masters", &txn)?
             } else {
                 None
             };
             let format_specific_json = if refresh_master_kerning {
-                top_level_json_or_js("format_specific", &txn)?
+                top_level_core_json_or_js("format_specific", &txn)?
             } else {
                 None
             };
             let first_kern_groups_json = if refresh_kern_groups {
-                top_level_json_or_js("first_kern_groups", &txn)?
+                top_level_core_json_or_js("first_kern_groups", &txn)?
             } else {
                 None
             };
             let second_kern_groups_json = if refresh_kern_groups {
-                top_level_json_or_js("second_kern_groups", &txn)?
+                top_level_core_json_or_js("second_kern_groups", &txn)?
             } else {
                 None
             };
             let features_json = if refresh_feature_caches {
-                top_level_json_or_js("features", &txn)?
+                top_level_core_json_or_js("features", &txn)?
             } else {
                 None
             };
             let axes_json = if refresh_axes {
-                top_level_json_or_js("axes", &txn)?
+                top_level_core_json_or_js("axes", &txn)?
             } else {
                 None
             };
             let top_level_values: Vec<(&str, Option<serde_json::Value>)> = top_level_keys
                 .iter()
                 .copied()
-                .map(|key| top_level_json_or_js(key, &txn).map(|value| (key, value)))
+                .map(|key| top_level_core_json_or_js(key, &txn).map(|value| (key, value)))
                 .collect::<Result<_, _>>()?;
 
             let renamed_glyph_names: HashSet<String> = glyph_renames
@@ -9099,15 +9196,19 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 .collect();
             let mut changed_layer_snapshots: Vec<(LayerTarget, Option<serde_json::Value>)> =
                 Vec::new();
-            for target in layer_targets
-                .iter()
-                // Component/metrics edits are recorded under the pre-rename glyph
-                // name before identity remove/add. Those stale targets are covered
-                // by the renamed glyph snapshot and must not hard-fail the rename.
-                .filter(|target| !renamed_glyph_names.contains(&target.glyph_name))
-            {
-                let raw = ydoc_get_layer_json_with_txn(&target.glyph_name, &target.layer_id, &txn)
-                    .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
+            for (target, shard_result) in shard_layer_snapshots {
+                let raw = match shard_result {
+                    Ok(Some(json)) => Some(json),
+                    Ok(None) => ydoc_get_layer_json_from_core_txn(
+                        &target.glyph_name,
+                        &target.layer_id,
+                        &txn,
+                    )
+                    .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?,
+                    Err(error) => {
+                        return Err(JsValue::from_str(&format!("apply_yjs_update: {}", error)));
+                    }
+                };
                 let layer_json = match raw {
                     Some(json) => Some(
                         materialize_ydoc_layer_json_for_native_cache(
@@ -9119,12 +9220,13 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     ),
                     None => None,
                 };
-                changed_layer_snapshots.push((target.clone(), layer_json));
+                changed_layer_snapshots.push((target, layer_json));
             }
             let layer_target_glyphs: HashSet<String> = changed_layer_snapshots
                 .iter()
                 .map(|(target, _)| target.glyph_name.clone())
                 .collect();
+            let mut shard_glyph_snapshots = shard_glyph_snapshots;
             let changed_glyph_snapshots: Vec<(String, Option<serde_json::Value>)> = changed_glyphs
                 .iter()
                 .filter(|glyph_name| {
@@ -9133,14 +9235,20 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             || !known_glyph_names.contains(*glyph_name))
                 })
                 .map(|glyph_name| {
-                    ydoc_get_glyph_json_with_txn(glyph_name, &txn)
-                        .map(|glyph_json| (glyph_name.clone(), glyph_json))
+                    let shard_result = shard_glyph_snapshots.remove(glyph_name).unwrap_or(Ok(None));
+                    let resolved = match shard_result {
+                        Ok(Some(json)) => Ok(Some(json)),
+                        Ok(None) => ydoc_get_glyph_json_from_core_txn(glyph_name, &txn),
+                        Err(error) => Err(error),
+                    };
+                    resolved.map(|glyph_json| (glyph_name.clone(), glyph_json))
                 })
                 .collect::<Result<_, String>>()
                 .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
 
             (
                 document_epoch,
+                kerning_range,
                 renamed_glyph_snapshots,
                 masters_json,
                 format_specific_json,
@@ -9154,6 +9262,46 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 changed_glyph_snapshots,
             )
         };
+
+        // CW-05: merge layout 2 features / kerning documents strictly AFTER
+        // dropping `Y_DOC` so `FEATURES_DOC` and `KERNING_DOCS` are never nested
+        // under `Y_DOC`.
+        let needs_layout_features =
+            refresh_feature_caches || top_level_values.iter().any(|(key, _)| *key == "features");
+        if needs_layout_features {
+            if let Some(layout_features) =
+                layout_features_json().map_err(|error| JsValue::from_str(&error))?
+            {
+                if refresh_feature_caches {
+                    features_json = Some(layout_features.clone());
+                }
+                for (key, value) in &mut top_level_values {
+                    if *key == "features" {
+                        *value = Some(layout_features.clone());
+                    }
+                }
+            }
+        }
+        let needs_layout_kerning = masters_json.is_some()
+            || top_level_values
+                .iter()
+                .any(|(key, value)| *key == "masters" && value.is_some());
+        if needs_layout_kerning {
+            if let Some(kerning) = layout_kerning_by_master(kerning_range)
+                .map_err(|error| JsValue::from_str(&error))?
+            {
+                if let Some(ref mut masters) = masters_json {
+                    merge_layout_kerning_into_masters(masters, &kerning);
+                }
+                for (key, value) in &mut top_level_values {
+                    if *key == "masters" {
+                        if let Some(ref mut masters) = value {
+                            merge_layout_kerning_into_masters(masters, &kerning);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut validated_layer_snapshots: Vec<(LayerTarget, Option<babelfont::Layer>)> =
             Vec::with_capacity(changed_layer_snapshots.len());
@@ -9685,17 +9833,20 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                     } else {
                         // No canonical cache yet — fall back to full rebuild.
-                        // CW-05: acquire Y_DOC strictly to read full JSON and drop
-                        // it before acquiring CANONICAL_JSON_CACHE / FONT_CACHE.
-                        let json_value = {
+                        // CW-05: acquire Y_DOC strictly to read core JSON and drop
+                        // it before acquiring FEATURES_DOC / KERNING_DOCS /
+                        // CANONICAL_JSON_CACHE / FONT_CACHE.
+                        let (mut json_value, kerning_range) = {
                             let ydoc_guard = lock_unpoisoned(&Y_DOC);
                             let doc = ydoc_guard.as_ref().ok_or_else(|| {
                                 JsValue::from_str("No font loaded. Open a font first.")
                             })?;
                             let txn = doc.transact();
-                            ydoc_to_babelfont_json_with_txn(&txn)
+                            ydoc_to_babelfont_json_core_with_txn(&txn)
                                 .map_err(|error| JsValue::from_str(&error))?
                         };
+                        merge_layout_documents_into_font_json(&mut json_value, kerning_range)
+                            .map_err(|error| JsValue::from_str(&error))?;
                         let glyph_index = build_glyph_index(&json_value);
                         *lock_unpoisoned(&CANONICAL_JSON_CACHE) = Some(json_value);
                         *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(glyph_index);
@@ -12267,6 +12418,15 @@ fn compile_cached_font_inner(
         prepare_font_for_layout_subset_from_caches(&mut font_clone);
     }
     drop(_subset_span);
+
+    if compilation_options.drop_incompatible_paths {
+        if font_has_fip001_boolean(&font_clone) {
+            Fip001Boolean
+                .apply(&mut font_clone)
+                .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
+        }
+        drop_incompatible_paths_and_components(&mut font_clone, &compilation_options)?;
+    }
 
     let _ir_compile_span = PerfSpan::start("compile_cached_font.ir_compile");
     let compiled_font = compile_cached_with_feature_debug_context(
@@ -26379,5 +26539,91 @@ mod tests {
         );
         FONT_CACHE.clear_poison();
         clear_font_cache();
+    }
+
+    #[test]
+    fn m41_layout_kerning_range_rejects_overflow_and_negative_values() {
+        use yrs::{Map, Transact};
+
+        let make_doc = |base: yrs::Any, count: yrs::Any| -> yrs::Doc {
+            let doc = yrs::Doc::new();
+            let layout = doc.get_or_insert_map("layout");
+            let mut txn = doc.transact_mut();
+            layout.insert(&mut txn, "kerningBase", base);
+            layout.insert(&mut txn, "kerningBuckets", count);
+            drop(txn);
+            doc
+        };
+
+        let valid = make_doc(yrs::Any::Number(4.0), yrs::Any::Number(8.0));
+        assert_eq!(layout_kerning_range(&valid.transact()), Some(4..12));
+
+        let overflow = make_doc(yrs::Any::BigInt(u32::MAX as i64), yrs::Any::BigInt(2));
+        assert_eq!(layout_kerning_range(&overflow.transact()), None);
+
+        let negative = make_doc(yrs::Any::Number(0.0), yrs::Any::Number(-1.0));
+        assert_eq!(layout_kerning_range(&negative.transact()), None);
+
+        let fractional = make_doc(yrs::Any::Number(0.0), yrs::Any::Number(1.5));
+        assert_eq!(layout_kerning_range(&fractional.transact()), None);
+    }
+
+    #[test]
+    fn m41_apply_update_to_glyph_doc_returns_string_error_on_corrupt_dormant_shard() {
+        reset_ydoc_set();
+        lock_unpoisoned(&DORMANT_GLYPH_STATES)
+            .insert("g-corrupt".to_string(), vec![0xFF, 0xFF, 0xFF]);
+        let err = apply_update_to_glyph_doc("g-corrupt", &[0, 0])
+            .expect_err("corrupt dormant shard must return Err(String) without JsValue panic");
+        assert!(err.contains("decode_glyph_doc"), "unexpected error: {err}");
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m41_drop_incompatible_paths_and_components_clears_incompatible_pure_components() {
+        let mut font = babelfont::Font::new();
+        let mut m1 = babelfont::Master::new("Light", "m1", babelfont::DesignLocation::new());
+        m1.location.insert(
+            babelfont::Tag::new(b"wght"),
+            fontdrasil::coords::DesignCoord::new(100.0),
+        );
+        let mut m2 = babelfont::Master::new("Bold", "m2", babelfont::DesignLocation::new());
+        m2.location.insert(
+            babelfont::Tag::new(b"wght"),
+            fontdrasil::coords::DesignCoord::new(900.0),
+        );
+        font.masters.push(m1);
+        font.masters.push(m2);
+
+        let mut glyph = babelfont::Glyph::new("mixed");
+        let mut l1 = babelfont::Layer::new(500.0);
+        l1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        l1.shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("A"),
+                ..Default::default()
+            }));
+        let mut l2 = babelfont::Layer::new(500.0);
+        l2.master = babelfont::LayerType::DefaultForMaster("m2".to_string());
+        l2.shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("B"),
+                ..Default::default()
+            }));
+        glyph.layers.push(l1);
+        glyph.layers.push(l2);
+        font.glyphs.push(glyph);
+
+        let opts = CompilationOptions {
+            drop_incompatible_paths: true,
+            ..Default::default()
+        };
+        drop_incompatible_paths_and_components(&mut font, &opts)
+            .expect("drop_incompatible_paths_and_components should succeed");
+        let cleaned = font.glyphs.get("mixed").expect("glyph present");
+        assert!(
+            cleaned.layers.iter().all(|l| l.shapes.is_empty()),
+            "incompatible pure-component layers must be cleared to prevent fontir panic"
+        );
     }
 }

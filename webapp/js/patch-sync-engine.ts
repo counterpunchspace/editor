@@ -7777,7 +7777,7 @@ export class PatchSyncEngine {
     private _captureDocumentBaselines(documentIds: string[]): Set<string> {
         const baselines = new Set<string>();
         for (const documentId of documentIds) {
-            if (this._docForId(documentId)) {
+            if (this._hasDocForId(documentId)) {
                 baselines.add(documentId);
             }
         }
@@ -15555,6 +15555,7 @@ export class PatchSyncEngine {
         skipTransactionFinalizer = false
     ): TransactionCommitResult | null {
         this._commitDepth += 1;
+        this._glyphEvictionSuspendDepth += 1;
         try {
             return this._commitOperationsInner(
                 operations,
@@ -15567,6 +15568,12 @@ export class PatchSyncEngine {
                 skipTransactionFinalizer
             );
         } finally {
+            this._glyphEvictionSuspendDepth -= 1;
+            if (this._glyphEvictionSuspendDepth === 0) {
+                this._evictIdleLiveGlyphDocs(
+                    PatchSyncEngine.MAX_LIVE_GLYPH_DOCS
+                );
+            }
             this._commitDepth -= 1;
         }
     }

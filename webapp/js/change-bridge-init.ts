@@ -69,6 +69,7 @@ import {
     deriveEditKindsFromOperations
 } from './recomposition-closure';
 import { sidebarErrorDisplay } from './sidebar-error-display';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { markQaGlyphsChanged } from './auto-qa/auto-qa-matcher';
 import {
     drawingFingerprint,
@@ -2182,6 +2183,22 @@ export function createRemoteCascadePreviewHost(
             recompile();
         }
     };
+    let cachedLigatureFontModel: unknown = null;
+    let cachedLigatureGlyphCount = -1;
+    let cachedLigatureNames: string[] | null = null;
+    const invalidateLigatureCache = () => {
+        cachedLigatureNames = null;
+    };
+    bridge.onGlyphModelRebuilt?.((event) => {
+        if (event.glyphs === null || event.glyphs.length > 0) {
+            invalidateLigatureCache();
+        }
+    });
+    bridge.onCommittedChange?.((entries) => {
+        if (entries.some((entry) => !isKerningOnlyEntry(entry))) {
+            invalidateLigatureCache();
+        }
+    });
     return {
         isBusyLocally: () => isBusyWithOwnEdit() || isLinkedPreviewActive(),
         recompose: (sources) => recomposeCollaboratorCascade(bridge, sources),
@@ -2239,7 +2256,17 @@ export function createRemoteCascadePreviewHost(
         listAutomaticLigatureGlyphNames: () => {
             const fontModel = window.currentFontModel;
             if (!fontModel?.glyphs?.length) {
+                cachedLigatureFontModel = fontModel ?? null;
+                cachedLigatureGlyphCount = 0;
+                cachedLigatureNames = [];
                 return [];
+            }
+            if (
+                cachedLigatureNames !== null &&
+                cachedLigatureFontModel === fontModel &&
+                cachedLigatureGlyphCount === fontModel.glyphs.length
+            ) {
+                return cachedLigatureNames;
             }
             const names: string[] = [];
             for (const glyph of fontModel.glyphs) {
@@ -2260,6 +2287,9 @@ export function createRemoteCascadePreviewHost(
                     names.push(glyphName);
                 }
             }
+            cachedLigatureFontModel = fontModel;
+            cachedLigatureGlyphCount = fontModel.glyphs.length;
+            cachedLigatureNames = names;
             return names;
         },
         isCatchUpInFlight: (glyphName) =>
@@ -3381,6 +3411,10 @@ export function runBridgeUndoRedo(
                     window.fontManager
                 )
             );
+            if (window.patchSyncEngine !== bridge) {
+                restoreFontInfoScroll();
+                return;
+            }
             // Always undo/redo the glyph currently being edited.
             // This is the last glyph in glyph stack, passed as glyphName.
             const targetGlyph = glyphName;
@@ -3400,20 +3434,30 @@ export function runBridgeUndoRedo(
             activeUndoRedoContext = localUndoRedoContext;
             pendingLocalUndoRedoContext = localUndoRedoContext;
 
-            const appliedChange =
-                action === 'redo'
-                    ? bridge.redo(
-                          targetGlyph,
-                          drawingId,
-                          historyTargetKey,
-                          surface
-                      )
-                    : bridge.undo(
-                          targetGlyph,
-                          drawingId,
-                          historyTargetKey,
-                          surface
-                      );
+            let appliedChange: ReturnType<PatchSyncEngine['undo']>;
+            try {
+                appliedChange =
+                    action === 'redo'
+                        ? bridge.redo(
+                              targetGlyph,
+                              drawingId,
+                              historyTargetKey,
+                              surface
+                          )
+                        : bridge.undo(
+                              targetGlyph,
+                              drawingId,
+                              historyTargetKey,
+                              surface
+                          );
+            } catch (error) {
+                if (pendingLocalUndoRedoContext === localUndoRedoContext) {
+                    pendingLocalUndoRedoContext = null;
+                }
+                restoreFontInfoScroll();
+                reportRefusedEdit(error);
+                return;
+            }
 
             if (!appliedChange) {
                 if (pendingLocalUndoRedoContext === localUndoRedoContext) {

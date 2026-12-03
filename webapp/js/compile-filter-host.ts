@@ -7,6 +7,7 @@ import {
     DecomposedAffineTransform,
     writePluginSettingValue
 } from './babelfont-model';
+import { fingerprintFontJson } from './font-json-fingerprint';
 import { runHostPythonAsync } from './skills/host-python';
 
 const { waitForFontEditorReady } = require('./editor-startup-ready.js');
@@ -50,20 +51,6 @@ const discovered: CompileFilterInfo[] = [];
 let cachedFeatureKeyHash = '';
 let cachedFeatures = '';
 let cachedAnchorShifts: CachedAnchorShift[] | undefined = undefined;
-
-function hashString(input: string): string {
-    // Dual 32-bit FNV-1a hash + length so we never retain a multi-MB font JSON string as a cache key.
-    let h1 = 0x811c9dc5;
-    let h2 = 0x811c9dc5;
-    for (let i = 0; i < input.length; i += 1) {
-        const code = input.charCodeAt(i);
-        h1 ^= code;
-        h1 = Math.imul(h1, 0x01000193);
-        h2 ^= code + ((i & 0xff) << 1);
-        h2 = Math.imul(h2, 0x01000193);
-    }
-    return `${input.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
-}
 
 type CompileFilterPyodide = {
     runPythonAsync(code: string): Promise<unknown>;
@@ -985,17 +972,20 @@ function shiftCompileLayerX(
     }
 }
 
+type AnchorShiftDrawingData = {
+    anchors?: Array<{ name?: string; x?: number }>;
+    shapes?: Array<{
+        reference?: string;
+        transform?: number[] | { translation?: number[] };
+    }>;
+};
+
 type AnchorShiftGlyph = {
     name: string;
     drawings?: Array<{
         id?: string;
-        toJSON?: () => {
-            anchors?: Array<{ name?: string; x?: number }>;
-            shapes?: Array<{
-                reference?: string;
-                transform?: number[] | { translation?: number[] };
-            }>;
-        };
+        toCompileJSON?: () => AnchorShiftDrawingData;
+        toJSON?: () => AnchorShiftDrawingData;
     }>;
 };
 
@@ -1017,17 +1007,18 @@ function anchorShiftDrawingUpdates(
         const drawing = glyph?.drawings?.find(
             (item) => item.id === shift.drawingId
         );
-        if (!drawing || typeof drawing.toJSON !== 'function') {
+        const serialize =
+            typeof drawing?.toCompileJSON === 'function'
+                ? () => drawing.toCompileJSON!()
+                : typeof drawing?.toJSON === 'function'
+                  ? () => drawing.toJSON!()
+                  : null;
+        if (!serialize) {
             continue;
         }
-        // drawing.toJSON() already allocates a fresh plain JSON object.
-        const data = drawing.toJSON() as {
-            anchors?: Array<{ name?: string; x?: number }>;
-            shapes?: Array<{
-                reference?: string;
-                transform?: number[] | { translation?: number[] };
-            }>;
-        };
+        // Physical compile JSON (`toCompileJSON`) preserves automatic `=+/-=`
+        // sidebearing offsets when sent through Rust's preview overlay lane.
+        const data = serialize();
         shiftCompileLayerX(data, shift.dx);
         updates.push({
             glyphName: shift.glyph,
@@ -1091,10 +1082,14 @@ function compileFilterStationRecord(station: unknown): Record<string, unknown> {
 }
 
 function drawingRecord(drawing: {
+    toCompileJSON?: () => Record<string, unknown>;
     toJSON?: () => Record<string, unknown>;
     id?: string;
     computedAnchors?: () => Record<string, { x: number; y: number }>;
 }): Record<string, unknown> {
+    if (typeof drawing.toCompileJSON === 'function') {
+        return drawing.toCompileJSON();
+    }
     if (typeof drawing.toJSON === 'function') {
         return drawing.toJSON();
     }
@@ -1294,7 +1289,7 @@ export async function prepareCompileFilters(
     const shiftGlyphMap = glyphs as unknown as Map<string, AnchorShiftGlyph>;
     if (!needsDrawingData) {
         const fontJsonStr = JSON.stringify(fontJson);
-        const featureKeyHash = hashString(
+        const featureKeyHash = fingerprintFontJson(
             `${activeIds.join(',')}\u001f${fontJsonStr}`
         );
         if (featureKeyHash === cachedFeatureKeyHash) {

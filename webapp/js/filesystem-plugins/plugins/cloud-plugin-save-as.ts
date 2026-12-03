@@ -4,9 +4,9 @@ import {
     type CloudSeededShardAttestation
 } from '../../cloud-adapter';
 import {
+    canReuseRoomToken,
     rememberLoadedDocumentLogCursors,
     ROOM_TOKEN_REUSE_MIN_TTL_MS,
-    roomTokenExpiresAt,
     type CloudAssetRole
 } from '../../cloud-adapter-support';
 import type { PatchSyncEngine } from '../../patch-sync-engine';
@@ -151,12 +151,13 @@ export const cloudPluginSaveAsMethods = {
                     'save-as-seed'
                 );
             }
-            const tokenExp = roomTokenExpiresAt(token);
-            const attachCredentials =
-                tokenExp > 0 &&
-                tokenExp <= Date.now() + ROOM_TOKEN_REUSE_MIN_TTL_MS
-                    ? await host._fetchRoomToken(assetId)
-                    : { token, roomUrl };
+            const attachCredentials = canReuseRoomToken(
+                token,
+                ROOM_TOKEN_REUSE_MIN_TTL_MS,
+                { reuseNonJwt: true }
+            )
+                ? { token, roomUrl }
+                : await host._fetchRoomToken(assetId);
             const attachStartedAt = performance.now();
             await host._attachLiveSession({
                 assetId,

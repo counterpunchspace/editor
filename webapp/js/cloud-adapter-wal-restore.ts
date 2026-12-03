@@ -43,10 +43,49 @@ export function documentInstanceOf(
     return doc instanceof Y.Doc ? doc : null;
 }
 
+function isRangeDeletedInStore(
+    doc: Y.Doc,
+    client: number,
+    clock: number,
+    len: number
+): boolean {
+    if (len <= 0) {
+        return true;
+    }
+    const structs = doc.store.clients.get(client);
+    if (!structs?.length) {
+        return false;
+    }
+    const targetEnd = clock + len;
+    let lo = 0;
+    let hi = structs.length - 1;
+    let idx = structs.length;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const struct = structs[mid];
+        if (struct.id.clock + struct.length <= clock) {
+            lo = mid + 1;
+        } else {
+            idx = mid;
+            hi = mid - 1;
+        }
+    }
+    let pos = clock;
+    while (pos < targetEnd && idx < structs.length) {
+        const struct = structs[idx];
+        if (struct.id.clock > pos || !struct.deleted) {
+            return false;
+        }
+        pos = Math.min(targetEnd, struct.id.clock + struct.length);
+        idx += 1;
+    }
+    return pos >= targetEnd;
+}
+
 /**
  * True when the row carries at least one change and the document holds all
- * of them. A row of deletions alone is never counted as held: deleting
- * twice is harmless, so it simply applies again.
+ * of them (both inserted structs and deletions). A row of deletions alone is
+ * never counted as held: deleting twice is harmless, so it simply applies again.
  */
 export function unsentRowIsIntegrated(
     doc: Y.Doc,
@@ -81,6 +120,26 @@ export function unsentRowIsIntegrated(
             : Y.getState(doc.store, client);
         if (have < clock) {
             return false;
+        }
+    }
+    // A parted edit sends structs in leading parts and its DeleteSet in the
+    // final part. If a crash/reload happened after leading parts were ACKed
+    // but before the final part, `doc` holds every struct but not the
+    // deletions; verify every deleted range is already deleted in `doc.store`.
+    const ds = (
+        decoded as {
+            ds?: {
+                clients?: Map<number, Array<{ clock: number; len: number }>>;
+            };
+        }
+    ).ds;
+    if (ds?.clients?.size) {
+        for (const [client, deleteItems] of ds.clients) {
+            for (const item of deleteItems) {
+                if (!isRangeDeletedInStore(doc, client, item.clock, item.len)) {
+                    return false;
+                }
+            }
         }
     }
     return true;

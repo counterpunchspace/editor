@@ -1097,18 +1097,43 @@ export class FontCompilation {
         if (!ids.length) {
             return;
         }
-        for (const id of ids) {
-            this.workerLoadedDocumentIds.delete(id);
-            this.pendingWorkerDocumentReplaces.delete(id);
-            this.pendingWorkerDocumentReaders.delete(id);
-        }
         if (!this.worker || !this.hasSeededWorkerDocuments()) {
+            for (const id of ids) {
+                this.workerLoadedDocumentIds.delete(id);
+                this.pendingWorkerDocumentReplaces.delete(id);
+                this.pendingWorkerDocumentReaders.delete(id);
+            }
             return;
         }
-        await this.sendMessage({
-            type: 'unloadYdocDocuments',
-            documentIds: ids
-        });
+        const startEpoch = this.documentTrackingEpoch;
+        const startReplaceEpoch = this.replaceFlushEpoch;
+        const previous = this.pendingWorkerDocumentSync;
+        const work = (async () => {
+            await previous.catch(() => undefined);
+            if (
+                this.documentTrackingEpoch !== startEpoch ||
+                this.replaceFlushEpoch !== startReplaceEpoch ||
+                !this.worker ||
+                !this.hasSeededWorkerDocuments()
+            ) {
+                return;
+            }
+            for (const id of ids) {
+                this.workerLoadedDocumentIds.delete(id);
+                this.pendingWorkerDocumentReplaces.delete(id);
+                this.pendingWorkerDocumentReaders.delete(id);
+            }
+            await this.sendMessage(
+                {
+                    type: 'unloadYdocDocuments',
+                    documentIds: ids
+                },
+                undefined,
+                { skipSyncTracking: true }
+            );
+        })();
+        this.trackWorkerDocumentSync(work);
+        await work;
     }
 
     /**
@@ -1946,6 +1971,9 @@ export class FontCompilation {
                         this.noteWorkerDocumentsLoaded(messageType, data);
                         this.lastStoredFontJson = null;
                     }
+                    if (messageType === 'seedYdoc') {
+                        this.workerDocumentsSeeded = true;
+                    }
                     if (
                         messageType === 'seedYdoc' ||
                         messageType === 'storeFontJson'
@@ -1984,15 +2012,16 @@ export class FontCompilation {
             const wrappedReject = (reason?: any) => {
                 const isCurrentEpoch =
                     mutationEpoch === this.documentTrackingEpoch;
-                const isSupersededReplace =
-                    messageType === 'replaceYdocDocuments' &&
+                const isSupersededBySeed =
+                    (messageType === 'replaceYdocDocuments' ||
+                        messageType === 'applyYjsUpdate') &&
                     mutationReplaceEpoch !== this.replaceFlushEpoch;
                 if (isDocumentMutation && isCurrentEpoch) {
                     this.inFlightDocumentMutationCount = Math.max(
                         0,
                         this.inFlightDocumentMutationCount - 1
                     );
-                    if (!isSupersededReplace) {
+                    if (!isSupersededBySeed) {
                         this.documentMutationPoisoned = true;
                         this.workerCacheDocumentReady = false;
                     } else if (
@@ -2008,7 +2037,7 @@ export class FontCompilation {
                 }
                 if (
                     isCurrentEpoch &&
-                    !isSupersededReplace &&
+                    !isSupersededBySeed &&
                     (messageType === 'seedYdoc' ||
                         messageType === 'replaceYdocDocuments' ||
                         messageType === 'applyYjsUpdate')

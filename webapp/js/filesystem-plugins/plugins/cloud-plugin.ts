@@ -301,6 +301,7 @@ export class CloudPlugin extends FilesystemPlugin {
     private _assetLimitsRefreshTimer: number | null = null;
     private _catalogSyncEpoch = 0;
     private _catalogSyncAbortController: AbortController | null = null;
+    private _hydrationAbortController: AbortController | null = null;
     private _catalogGlyphCountTarget: { assetId: string } | null = null;
     private _catalogGlyphCountDrain: Promise<void> | null = null;
     private _glyphOrphanState: {
@@ -2934,6 +2935,7 @@ export class CloudPlugin extends FilesystemPlugin {
             window.dispatchEvent(new CustomEvent('fontModelSync'));
             return true;
         };
+        const hydrationSignal = this._getHydrationAbortSignal();
         const hydrator = new CloudAdapter({
             assetId,
             websiteBaseUrl: this._websiteBaseUrl
@@ -3125,9 +3127,13 @@ export class CloudPlugin extends FilesystemPlugin {
                         return await hydrator.hydrateDocumentSet(
                             token,
                             roomUrl,
-                            documentIds
+                            documentIds,
+                            { signal: hydrationSignal }
                         );
                     } catch (error) {
+                        if (hydrationSignal.aborted) {
+                            throw error;
+                        }
                         const status = (error as { status?: number } | null)
                             ?.status;
                         const message =
@@ -3150,7 +3156,8 @@ export class CloudPlugin extends FilesystemPlugin {
                         return hydrator.hydrateDocumentSet(
                             fresh.token,
                             fresh.roomUrl,
-                            documentIds
+                            documentIds,
+                            { signal: hydrationSignal }
                         );
                     }
                 }
@@ -4194,6 +4201,16 @@ export class CloudPlugin extends FilesystemPlugin {
         return this._catalogSyncAbortController.signal;
     }
 
+    private _getHydrationAbortSignal(): AbortSignal {
+        if (
+            !this._hydrationAbortController ||
+            this._hydrationAbortController.signal.aborted
+        ) {
+            this._hydrationAbortController = new AbortController();
+        }
+        return this._hydrationAbortController.signal;
+    }
+
     private async _drainCatalogGlyphCount(): Promise<void> {
         while (this._catalogGlyphCountTarget) {
             const { assetId } = this._catalogGlyphCountTarget;
@@ -4433,6 +4450,8 @@ export class CloudPlugin extends FilesystemPlugin {
         this._offlineEditLimit.reset();
         this._openGeneration += 1;
         this._hydrationGeneration += 1;
+        this._hydrationAbortController?.abort('disconnect');
+        this._hydrationAbortController = null;
         this._overviewHydrateQueued = [];
         window.windowSync?.notifyCloudBootstrapPending?.();
         // A linked window keeps the state main relayed: main owns the cloud
@@ -4833,7 +4852,7 @@ export class CloudPlugin extends FilesystemPlugin {
                             'Content-Type': 'application/json'
                         }),
                         body: JSON.stringify(body),
-                        signal: abortSignalWithTimeout(undefined, 15_000)
+                        signal: abortSignalWithTimeout(syncSignal, 15_000)
                     }
                 );
                 if (options.onResponse) {

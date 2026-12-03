@@ -6079,15 +6079,20 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 3b-parted: multipart large-update split + mid-part tail_full ─
-            // Commits a >1 MiB Yjs update on a scratch glyph (`fuzz.parted`) on
-            // O2 so `planOutboundParts` splits it across 2+ room transactions,
-            // injects a transient `tail_full` during parted send (`try/finally`),
-            // verifies 5-window convergence, then deletes `fuzz.parted` cleanly.
+            // ── Phase 3b-parted: multipart large-update split + geometry + deletions + mid-part tail_full ─
+            // Commits two >1 MiB Yjs updates on a scratch glyph (`fuzz.parted`)
+            // on O2 so `planOutboundParts` splits each across 2+ room
+            // transactions: (1) adding 40 closed contours + 600 format_specific
+            // keys (splitting geometryTopology/nodePositionsById/shapeDataById
+            // across parts so HTTP `/live` catch-up on peers must merge tail
+            // rows atomically), injecting a transient `tail_full` during send,
+            // and (2) deleting 20 contours + 300 format_specific keys while
+            // adding 10 contours + 600 new keys (exercising DeleteSet in the
+            // final part). Verifies 5-window convergence, then deletes cleanly.
             {
                 const partedGlyph = `${FUZZ_NEW_GLYPH_PREFIX}parted`;
                 record(
-                    `multipart split: O2 adds ${partedGlyph} and commits >1 MiB format_specific payload`
+                    `multipart split: O2 adds ${partedGlyph} and commits >1 MiB geometry + format_specific payload`
                 );
                 await applyFuzzEdit(windows[2].page, {
                     kind: 'glyph-add',
@@ -6103,9 +6108,10 @@ test.describe('cloud collaboration fuzz', () => {
                             const font = w.currentFontModel;
                             const bridge = w.patchSyncEngine;
                             const glyph = font?.findGlyph?.(name);
-                            const drawing = glyph?.findDrawingById?.('M1');
-                            if (!drawing) {
-                                return { sent: false, keys: 0 };
+                            const drawings = glyph?.drawings ?? [];
+                            const m1Drawing = glyph?.findDrawingById?.('M1');
+                            if (!m1Drawing || !drawings.length) {
+                                return { sent: false, keys: 0, contours: 0 };
                             }
                             const docId =
                                 bridge?.glyphDocumentIdForName?.(name);
@@ -6116,23 +6122,47 @@ test.describe('cloud collaboration fuzz', () => {
                                 : null;
                             const payloadChunk = 'x'.repeat(2048);
                             const keyCount = 600;
+                            const contourCount = 40;
+                            const appendPartedRects = (
+                                drawing: any,
+                                count: number,
+                                xOffset: number
+                            ) => {
+                                for (let i = 0; i < count; i += 1) {
+                                    const x0 = xOffset + (i % 10) * 40;
+                                    const y0 = Math.floor(i / 10) * 40;
+                                    const path = drawing.addPath(true);
+                                    path.appendNode(x0, y0, 'Line', false);
+                                    path.appendNode(x0 + 25, y0, 'Line', false);
+                                    path.appendNode(
+                                        x0 + 25,
+                                        y0 + 25,
+                                        'Line',
+                                        false
+                                    );
+                                    path.appendNode(x0, y0 + 25, 'Line', false);
+                                }
+                            };
                             bridge.beginTransaction(
-                                'Large parted format_specific update',
+                                'Large parted geometry + format_specific update',
                                 null,
                                 {
-                                    compileChangeSource: 'font-info',
-                                    compileEditType: null
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: 'outline'
                                 }
                             );
                             try {
+                                for (const drawing of drawings) {
+                                    appendPartedRects(drawing, contourCount, 0);
+                                }
                                 const nextFs: Record<string, string> = {
-                                    ...(drawing.format_specific ?? {})
+                                    ...(m1Drawing.format_specific ?? {})
                                 };
                                 for (let i = 0; i < keyCount; i += 1) {
                                     nextFs[`com.counterpunch.fuzzParted.${i}`] =
                                         `${i}:${payloadChunk}`;
                                 }
-                                drawing.format_specific = nextFs;
+                                m1Drawing.format_specific = nextFs;
                             } finally {
                                 bridge.endTransaction();
                             }
@@ -6152,36 +6182,165 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                                 injected = true;
                             }
-                            return { sent: true, keys: keyCount, injected };
+                            return {
+                                sent: true,
+                                keys: keyCount,
+                                contours: m1Drawing.shapes?.length ?? 0,
+                                injected
+                            };
                         },
                         partedGlyph
                     );
                     tailFullInjected = partedResult.injected === true;
                     expect(
                         partedResult.sent,
-                        'multipart split: large update committed on O2'
+                        'multipart split: large geometry update committed on O2'
                     ).toBe(true);
                     await waitForCloudLiveIdle(windows[2].page, 120000);
-                    await converge('after multipart split update', 180000);
-                    const mainHasPartedKeys = await mainPage.evaluate(
+                    await converge(
+                        'after multipart split geometry update',
+                        180000
+                    );
+                    const mainPartedState = await mainPage.evaluate((name) => {
+                        const drawing = (window as any).currentFontModel
+                            ?.findGlyph?.(name)
+                            ?.findDrawingById?.('M1');
+                        const fs = drawing?.format_specific ?? {};
+                        return {
+                            hasFirst:
+                                typeof fs['com.counterpunch.fuzzParted.0'] ===
+                                'string',
+                            hasLast:
+                                typeof fs['com.counterpunch.fuzzParted.599'] ===
+                                'string',
+                            shapes: drawing?.shapes?.length ?? 0
+                        };
+                    }, partedGlyph);
+                    expect(
+                        mainPartedState.hasFirst && mainPartedState.hasLast,
+                        `multipart split: M received all parted keys (tail_full injected=${tailFullInjected})`
+                    ).toBe(true);
+                    expect(
+                        mainPartedState.shapes,
+                        'multipart split: M received all parted contours via HTTP catch-up'
+                    ).toBe(partedResult.contours);
+
+                    // Second >1 MiB multipart update on fuzz.parted: deletes 20
+                    // contours + 300 keys while adding 10 contours + 600 keys
+                    // so the DeleteSet travels in the final part.
+                    record(
+                        `multipart split: O2 commits >1 MiB geometry + key deletion update on ${partedGlyph}`
+                    );
+                    const partedDeleteResult = await windows[2].page.evaluate(
+                        async (name) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const glyph = font?.findGlyph?.(name);
+                            const drawings = glyph?.drawings ?? [];
+                            const m1Drawing = glyph?.findDrawingById?.('M1');
+                            if (!m1Drawing || !drawings.length) {
+                                return { sent: false, contours: 0 };
+                            }
+                            const payloadChunk = 'y'.repeat(2048);
+                            bridge.beginTransaction(
+                                'Large parted geometry + key deletion update',
+                                null,
+                                {
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                for (const drawing of drawings) {
+                                    for (let i = 0; i < 20; i += 1) {
+                                        drawing.removeShape(0);
+                                    }
+                                    for (let i = 0; i < 10; i += 1) {
+                                        const x0 = 500 + i * 35;
+                                        const path = drawing.addPath(true);
+                                        path.appendNode(x0, 0, 'Line', false);
+                                        path.appendNode(
+                                            x0 + 20,
+                                            0,
+                                            'Line',
+                                            false
+                                        );
+                                        path.appendNode(
+                                            x0 + 20,
+                                            20,
+                                            'Line',
+                                            false
+                                        );
+                                        path.appendNode(x0, 20, 'Line', false);
+                                    }
+                                }
+                                const nextFs: Record<string, string> = {
+                                    ...(m1Drawing.format_specific ?? {})
+                                };
+                                for (let i = 0; i < 300; i += 1) {
+                                    delete nextFs[
+                                        `com.counterpunch.fuzzParted.${i}`
+                                    ];
+                                }
+                                for (let i = 0; i < 600; i += 1) {
+                                    nextFs[
+                                        `com.counterpunch.fuzzPartedNext.${i}`
+                                    ] = `${i}:${payloadChunk}`;
+                                }
+                                m1Drawing.format_specific = nextFs;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            return {
+                                sent: true,
+                                contours: m1Drawing.shapes?.length ?? 0
+                            };
+                        },
+                        partedGlyph
+                    );
+                    expect(
+                        partedDeleteResult.sent,
+                        'multipart split: large deletion update committed on O2'
+                    ).toBe(true);
+                    await waitForCloudLiveIdle(windows[2].page, 120000);
+                    await converge(
+                        'after multipart split deletion update',
+                        180000
+                    );
+                    const mainPartedAfterDelete = await mainPage.evaluate(
                         (name) => {
                             const drawing = (window as any).currentFontModel
                                 ?.findGlyph?.(name)
                                 ?.findDrawingById?.('M1');
                             const fs = drawing?.format_specific ?? {};
-                            return (
-                                typeof fs['com.counterpunch.fuzzParted.0'] ===
-                                    'string' &&
-                                typeof fs['com.counterpunch.fuzzParted.599'] ===
-                                    'string'
-                            );
+                            return {
+                                deletedKeyGone:
+                                    fs['com.counterpunch.fuzzParted.0'] ===
+                                    undefined,
+                                survivingKeyPresent:
+                                    typeof fs[
+                                        'com.counterpunch.fuzzParted.599'
+                                    ] === 'string',
+                                nextKeyPresent:
+                                    typeof fs[
+                                        'com.counterpunch.fuzzPartedNext.599'
+                                    ] === 'string',
+                                shapes: drawing?.shapes?.length ?? 0
+                            };
                         },
                         partedGlyph
                     );
                     expect(
-                        mainHasPartedKeys,
-                        `multipart split: M received all parted keys (tail_full injected=${tailFullInjected})`
+                        mainPartedAfterDelete.deletedKeyGone &&
+                            mainPartedAfterDelete.survivingKeyPresent &&
+                            mainPartedAfterDelete.nextKeyPresent,
+                        'multipart split: M applied multipart DeleteSet + replacement keys cleanly'
                     ).toBe(true);
+                    expect(
+                        mainPartedAfterDelete.shapes,
+                        'multipart split: M contour count matches after multipart delete+add'
+                    ).toBe(partedDeleteResult.contours);
                 } finally {
                     record(`multipart split: O2 deletes ${partedGlyph}`);
                     await applyFuzzEdit(windows[2].page, {
@@ -6515,6 +6674,99 @@ test.describe('cloud collaboration fuzz', () => {
                         pNodesAfter[2][1],
                         'I+L2 offline relay: M node 2 edit survived'
                     ).toBe(n2YBefore + 5);
+
+                    // Linked-window read-only refusal + replay (`_refusedWhileReadOnly`
+                    // in window-sync.ts): temporarily mark main window I read-only
+                    // while L2 edits p/M1 node 1, verify I queues the refused linked
+                    // packet rather than breaking the doc, then restore I writable
+                    // and assert clean replay + 5-window convergence.
+                    record(
+                        `read-only linked relay: L2 moves ${P}/M1 node 1 by (0, 3) while I is read-only`
+                    );
+                    const pDocIdOnI = await inviteePage.evaluate(
+                        (name) =>
+                            (
+                                window as any
+                            ).patchSyncEngine?.glyphDocumentIdForName?.(name),
+                        P
+                    );
+                    let refusedQueuedCount = 0;
+                    try {
+                        await inviteePage.evaluate(() => {
+                            (window as any).patchSyncEngine?.setReadOnly?.(
+                                'fuzz-read-only-window'
+                            );
+                        });
+                        await applyFuzzEdit(
+                            inviteeLinkedPage,
+                            {
+                                kind: 'outline',
+                                glyph: P,
+                                master: 'M1',
+                                shape: pContour,
+                                node: 1,
+                                dx: 0,
+                                dy: 3
+                            },
+                            { awaitCloud: false }
+                        );
+                        await inviteePage.waitForFunction(
+                            (docId) =>
+                                ((
+                                    window as any
+                                ).windowSync?.refusedWhileReadOnlyCount?.(
+                                    docId
+                                ) ?? 0) > 0,
+                            pDocIdOnI,
+                            { timeout: 15000 }
+                        );
+                        refusedQueuedCount = await inviteePage.evaluate(
+                            (docId) =>
+                                (
+                                    window as any
+                                ).windowSync?.refusedWhileReadOnlyCount?.(
+                                    docId
+                                ) ?? 0,
+                            pDocIdOnI
+                        );
+                    } finally {
+                        await inviteePage
+                            .evaluate(() => {
+                                (window as any).patchSyncEngine?.setReadOnly?.(
+                                    null
+                                );
+                            })
+                            .catch(() => {});
+                    }
+                    expect(
+                        refusedQueuedCount,
+                        'read-only linked relay: I queued L2 packet in _refusedWhileReadOnly'
+                    ).toBeGreaterThan(0);
+                    await waitForCloudLiveIdle(inviteePage, 120000);
+                    await converge(
+                        'after I read-only linked packet replay',
+                        180000
+                    );
+                    snapshot = await checkAll(
+                        'after I read-only linked packet replay'
+                    );
+                    const refusedRemainingOnI = await inviteePage.evaluate(
+                        (docId) =>
+                            (
+                                window as any
+                            ).windowSync?.refusedWhileReadOnlyCount?.(docId) ??
+                            0,
+                        pDocIdOnI
+                    );
+                    expect(
+                        refusedRemainingOnI,
+                        'read-only linked relay: I drained _refusedWhileReadOnly cleanly'
+                    ).toBe(0);
+                    expect(
+                        (snapshot.glyphs[P] as any).M1.shapes[pContour]
+                            .nodes[1][1],
+                        'read-only linked relay: L2 edit replayed into I and converged'
+                    ).toBe(n1YBefore - 4);
                     step++;
                 }
             }
@@ -6782,6 +7034,18 @@ test.describe('cloud collaboration fuzz', () => {
             // re-hydrates O2 and verifies full 5-window convergence.
             {
                 const o2Page = windows[2].page;
+                const qWidthBeforeSparse = (snapshot.glyphs['q'] as any)?.M1
+                    ?.width as number | undefined;
+                record(
+                    'sparse eviction: O2 commits q/M1 width edit before entering sparse mode (history retention + sparse undo)'
+                );
+                await applyFuzzEdit(o2Page, {
+                    kind: 'width',
+                    glyph: 'q',
+                    master: 'M1',
+                    dw: 9
+                });
+                await converge('before O2 sparse eviction', 90000);
                 record(
                     'sparse eviction: O2 evicts idieresis and dieresiscomb in sparse mode'
                 );
@@ -6813,6 +7077,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge?.glyphDocumentIdForName?.('idieresis');
                         const markDocId =
                             bridge?.glyphDocumentIdForName?.('dieresiscomb');
+                        const qDocId = bridge?.glyphDocumentIdForName?.('q');
                         bridge?.beginSparseWorkingSet?.(keepIds);
                         const unloaded =
                             bridge?.unloadCleanGlyphDocuments?.(keepIds) ?? [];
@@ -6831,6 +7096,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 ? bridge?.hasResidentGlyphDocument?.(
                                       markDocId
                                   ) === true
+                                : null,
+                            qResident: qDocId
+                                ? bridge?.hasResidentGlyphDocument?.(qDocId) ===
+                                  true
                                 : null
                         };
                     });
@@ -6853,6 +7122,10 @@ test.describe('cloud collaboration fuzz', () => {
                         eviction.markResident,
                         'sparse eviction: dieresiscomb is non-resident on O2'
                     ).toBe(false);
+                    expect(
+                        eviction.qResident,
+                        'sparse eviction: q with local undo history is retained by _glyphHasRetainedLocalState'
+                    ).toBe(true);
                     // Sparse kerning guard (#1877.2): while automatic ligature
                     // `a_o` is evicted on O2, writing `a:o` kerning must refuse
                     // until `a_o` is hydrated (hydration runs after `onDemand`
@@ -6997,6 +7270,45 @@ test.describe('cloud collaboration fuzz', () => {
                         sparseKernHydrated,
                         'sparse kerning: a_o hydrated on demand before kerning edit'
                     ).toBe(true);
+                    // Undo O2's pre-eviction q/M1 width edit while O2 is STILL
+                    // in sparse mode (without hydrating FUZZ_TEXT), proving
+                    // history-retained glyphs undo cleanly in sparse sessions.
+                    record(
+                        'sparse eviction: O2 undoes pre-eviction q/M1 width edit while still sparse'
+                    );
+                    const sparseUndoState = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const undone = bridge?.undo?.(
+                            'q',
+                            'M1',
+                            null,
+                            'canvas'
+                        );
+                        await bridge?.waitForPendingCloudCommits?.();
+                        return {
+                            undone: !!undone,
+                            stillSparse:
+                                bridge?.hasSparseWorkingSet?.() === true,
+                            qWidth: w.currentFontModel
+                                ?.findGlyph?.('q')
+                                ?.findDrawingById?.('M1')?.width
+                        };
+                    });
+                    expect(
+                        sparseUndoState.undone,
+                        'sparse eviction: O2 undo of q/M1 succeeded while sparse'
+                    ).toBe(true);
+                    expect(
+                        sparseUndoState.stillSparse,
+                        'sparse eviction: O2 remained in sparse mode during undo'
+                    ).toBe(true);
+                    if (typeof qWidthBeforeSparse === 'number') {
+                        expect(
+                            sparseUndoState.qWidth,
+                            'sparse eviction: O2 undo restored q/M1 width while sparse'
+                        ).toBe(qWidthBeforeSparse);
+                    }
                 } finally {
                     record('sparse eviction: O2 restores full residency');
                     await o2Page
@@ -7011,6 +7323,12 @@ test.describe('cloud collaboration fuzz', () => {
                 }
                 await converge('after O2 sparse re-hydration', 180000);
                 snapshot = await checkAll('after O2 sparse re-hydration');
+                if (typeof qWidthBeforeSparse === 'number') {
+                    expect(
+                        (snapshot.glyphs['q'] as any)?.M1?.width,
+                        'sparse eviction: q/M1 restored width converged across all 5 windows'
+                    ).toBe(qWidthBeforeSparse);
+                }
                 step++;
             }
 

@@ -1452,30 +1452,73 @@ export async function collectBinaryFacts(
                             ...(tiles ? { tiles } : {})
                         };
                     }
-                    const documents =
-                        w.fontManager.buildWorkerSeedDocumentSet();
-                    const seedHash = await hashDocumentSet(documents);
-                    await w.fullFontCompilation.seedWorkerDocumentSet(
-                        documents
-                    );
-                    w.fullFontCompilation.setCompileFeatureOverlay('');
-                    const compiled = await w.fullFontCompilation.compileCached(
-                        'user',
-                        'fuzz-fresh.ttf'
-                    );
-                    const freshBytes = new Uint8Array(compiled.result);
-                    const freshHash = await hashBytes(freshBytes);
-                    const freshOutlines = shapeBytes(freshBytes, readOutlines);
-                    storeFreshEntry({
-                        seedHash,
-                        bytes: freshBytes,
-                        hash: freshHash,
-                        freshOutlinesKey: JSON.stringify([
-                            readOutlines.text,
-                            readOutlines.location
-                        ]),
-                        freshOutlines
+                    const documents = w.fontManager.buildWorkerSeedDocumentSet({
+                        copyBytes: false
                     });
+                    const seedHash = await hashDocumentSet(documents);
+                    const freshOutlinesKey = JSON.stringify([
+                        readOutlines.text,
+                        readOutlines.location
+                    ]);
+                    const seedHit = lookupFreshBySeedHash(seedHash);
+                    let freshBytes: Uint8Array;
+                    let freshHash: string;
+                    let freshOutlines: Array<{ path: string; advance: number }>;
+                    if (seedHit?.bytes instanceof Uint8Array) {
+                        freshBytes = seedHit.bytes;
+                        freshHash =
+                            typeof seedHit.hash === 'string'
+                                ? seedHit.hash
+                                : await hashBytes(freshBytes);
+                        freshOutlines =
+                            seedHit.freshOutlinesKey === freshOutlinesKey &&
+                            Array.isArray(seedHit.freshOutlines)
+                                ? seedHit.freshOutlines
+                                : shapeBytes(freshBytes, readOutlines);
+                        storeFreshEntry({
+                            ...seedHit,
+                            seedHash,
+                            bytes: freshBytes,
+                            hash: freshHash,
+                            freshOutlinesKey,
+                            freshOutlines
+                        });
+                    } else {
+                        // `seedWorkerDocumentSet` transfers and detaches
+                        // `bytes.buffer` via postMessage transferList; slice
+                        // on LRU miss so `_encodedDocCache` is never detached
+                        // (FH-60).
+                        const seedDocs = Array.isArray(documents)
+                            ? documents.map(
+                                  (doc: {
+                                      documentId: string;
+                                      bytes: Uint8Array;
+                                  }) => ({
+                                      documentId: doc.documentId,
+                                      bytes: doc.bytes.slice()
+                                  })
+                              )
+                            : documents;
+                        await w.fullFontCompilation.seedWorkerDocumentSet(
+                            seedDocs
+                        );
+                        w.fullFontCompilation.setCompileFeatureOverlay('');
+                        const compiled =
+                            await w.fullFontCompilation.compileCached(
+                                'user',
+                                'fuzz-fresh.ttf'
+                            );
+                        freshBytes = new Uint8Array(compiled.result);
+                        freshHash = await hashBytes(freshBytes);
+                        freshOutlines = shapeBytes(freshBytes, readOutlines);
+                        storeFreshEntry({
+                            seedHash,
+                            bytes: freshBytes,
+                            hash: freshHash,
+                            freshOutlinesKey,
+                            freshOutlines
+                        });
+                    }
                     const editingOutlines = shapeEditingBytesCached(
                         editingBytes,
                         readOutlines
@@ -1549,16 +1592,9 @@ export async function collectBinaryFacts(
                             w.fontManager.buildWorkerSeedDocumentSet({
                                 copyBytes: false
                             });
-                        if (readOutlines) {
-                            seedHash = await hashDocumentSet(documents);
-                        }
-                        const seedHit = readOutlines
-                            ? lookupFreshBySeedHash(seedHash)
-                            : null;
-                        if (
-                            readOutlines &&
-                            seedHit?.bytes instanceof Uint8Array
-                        ) {
+                        seedHash = await hashDocumentSet(documents);
+                        const seedHit = lookupFreshBySeedHash(seedHash);
+                        if (seedHit?.bytes instanceof Uint8Array) {
                             bytes = seedHit.bytes;
                             if (typeof seedHit.hash === 'string') {
                                 binaryHash = seedHit.hash;
@@ -1567,6 +1603,7 @@ export async function collectBinaryFacts(
                                 reusedBinaryFromSeedCache = seedHit.binary;
                             }
                             if (
+                                outlinesKey &&
                                 seedHit.freshOutlinesKey === outlinesKey &&
                                 Array.isArray(seedHit.freshOutlines)
                             ) {
@@ -3011,14 +3048,19 @@ export async function collectBinaryFacts(
                     names,
                     tables
                 };
-                if (readOutlines && bytes && binaryHash) {
+                if (bytes && binaryHash) {
                     storeFreshEntry({
+                        ...(matchedSeedCacheEntry ?? {}),
                         seedHash,
                         bytes,
                         hash: binaryHash,
                         binary: extractedBinary,
-                        freshOutlinesKey: outlinesKey,
-                        freshOutlines: compiledOutlines?.fresh ?? null
+                        ...(readOutlines
+                            ? {
+                                  freshOutlinesKey: outlinesKey,
+                                  freshOutlines: compiledOutlines?.fresh ?? null
+                              }
+                            : {})
                     });
                 }
                 const tiles = await tilesPromise;

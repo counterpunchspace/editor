@@ -200,14 +200,47 @@ export class LinkedLivePreviewReceiver {
      * matched for backward compatibility with unit tests.
      */
     settle(touchedTargets: Set<string>): void {
-        if (!this.active || touchedTargets.size === 0) {
+        if (touchedTargets.size === 0) {
+            return;
+        }
+        const matchesTouched = (target: {
+            glyphName: string;
+            layerId: string;
+        }): boolean =>
+            touchedTargets.has(`${target.glyphName}\u0000${target.layerId}`) ||
+            touchedTargets.has(target.layerId);
+
+        if (this.queued) {
+            const queuedModel = this.queued.payload.model.filter(
+                (record) => !matchesTouched(record)
+            );
+            const queuedOverlay = this.queued.payload.overlay.filter(
+                (record) => !matchesTouched(record)
+            );
+            if (
+                queuedModel.length !== this.queued.payload.model.length ||
+                queuedOverlay.length !== this.queued.payload.overlay.length
+            ) {
+                if (queuedModel.length === 0 && queuedOverlay.length === 0) {
+                    this.queued = null;
+                } else {
+                    this.queued = {
+                        previewId: this.queued.previewId,
+                        payload: {
+                            ...this.queued.payload,
+                            model: queuedModel,
+                            overlay: queuedOverlay
+                        }
+                    };
+                }
+            }
+        }
+
+        if (!this.active) {
             return;
         }
         const remaining = this.active.targets.filter(
-            (target) =>
-                !touchedTargets.has(
-                    `${target.glyphName}\u0000${target.layerId}`
-                ) && !touchedTargets.has(target.layerId)
+            (target) => !matchesTouched(target)
         );
         if (remaining.length === this.active.targets.length) {
             return;
@@ -219,9 +252,14 @@ export class LinkedLivePreviewReceiver {
             };
             return;
         }
+        const settledPreviewId = this.active.previewId;
         this.active = null;
-        this.queued = null;
-        this.clearStaleTimer();
+        if (this.queued?.previewId === settledPreviewId) {
+            this.queued = null;
+        }
+        if (!this.queued) {
+            this.clearStaleTimer();
+        }
     }
 
     destroy(): void {
@@ -249,6 +287,27 @@ export class LinkedLivePreviewReceiver {
     ): Promise<void> {
         if (this.host.isBusyLocally()) {
             return;
+        }
+        if (this.active && this.active.previewId !== previewId) {
+            const previous = this.active;
+            this.active = null;
+            try {
+                this.host.revertModelDrawings(previous.targets);
+                this.host.clearOverlay();
+                if (!payload.compile) {
+                    this.host.recompile();
+                }
+                void this.host.repaint([
+                    ...new Set(
+                        previous.targets.map((target) => target.glyphName)
+                    )
+                ]);
+            } catch (error) {
+                console.warn(
+                    'Could not undo the previous live preview:',
+                    error
+                );
+            }
         }
         const targets = new Map<
             string,

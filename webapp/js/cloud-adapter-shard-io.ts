@@ -38,7 +38,9 @@ import {
     CloudRoomHttpError,
     emitShardIoProgress,
     getCloudRequestHeaders,
+    isRetryablePackTransportError,
     isTransientRoomHttpAnswer,
+    parseRetryAfterMs,
     readRoomErrorBody,
     readRoomErrorBodyWithRaw,
     TRANSIENT_ROOM_HTTP_CODES,
@@ -91,7 +93,8 @@ async function throwPackHttpError(
     throw new CloudRoomHttpError(message, {
         status: response.status,
         code: body?.code,
-        retryable: body?.retryable
+        retryable: body?.retryable,
+        retryAfterMs: parseRetryAfterMs(response.headers)
     });
 }
 
@@ -483,13 +486,13 @@ export const cloudAdapterShardIoMethods = {
                                 error instanceof Error
                                     ? error.message
                                     : String(error);
-                            const retryable =
-                                !(error instanceof CloudRefusalError) &&
-                                ((error instanceof CloudRoomHttpError &&
-                                    isTransientRoomHttpAnswer(error)) ||
-                                    /503|1102|10001|exceededMemory|internal error/i.test(
-                                        message
-                                    ));
+                            const retryable = isRetryablePackTransportError(
+                                error,
+                                {
+                                    callerAborted: signal?.aborted === true,
+                                    slotReductionOnly: true
+                                }
+                            );
                             if (
                                 retryable &&
                                 !retried.has(batch) &&
@@ -889,24 +892,28 @@ export const cloudAdapterShardIoMethods = {
                 lastError = error;
                 const message =
                     error instanceof Error ? error.message : String(error);
-                const retryable =
-                    !options?.signal?.aborted &&
-                    !(error instanceof CloudRefusalError) &&
-                    (error instanceof CloudRoomHttpError
-                        ? isTransientRoomHttpAnswer(error)
-                        : /503|10001|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|timed out|timeout|incomplete|internal error|network error/i.test(
-                              message
-                          ));
+                const retryable = isRetryablePackTransportError(error, {
+                    callerAborted: options?.signal?.aborted === true,
+                    attempt,
+                    maxAttempts: attempts - 1,
+                    maxTimeoutAttempts: attempts - 1
+                });
                 logCloudPackFailure('pack seed failed', {
                     phase: 'transport',
                     attempt,
                     retryable,
                     message
                 });
-                if (!retryable || attempt >= attempts - 1) {
+                if (!retryable) {
                     throw error;
                 }
-                await waitForRetry(800 * 2 ** attempt, options?.signal);
+                const delayMs = Math.max(
+                    800 * 2 ** attempt,
+                    error instanceof CloudRoomHttpError
+                        ? (error.retryAfterMs ?? 0)
+                        : 0
+                );
+                await waitForRetry(delayMs, options?.signal);
             }
         }
         throw lastError instanceof Error
@@ -1001,13 +1008,17 @@ export const cloudAdapterShardIoMethods = {
                         {
                             status: candidate.status,
                             code: errorBody?.code,
-                            retryable: errorBody?.retryable
+                            retryable: errorBody?.retryable,
+                            retryAfterMs: parseRetryAfterMs(candidate.headers)
                         }
                     );
                     if (isTransientRoomHttpAnswer(answer) && attempt < 2) {
                         lastError = answer;
                         await waitForRetry(
-                            100 * (attempt + 1),
+                            Math.max(
+                                100 * (attempt + 1),
+                                answer.retryAfterMs ?? 0
+                            ),
                             options?.signal
                         );
                         continue;
@@ -1248,7 +1259,13 @@ export const cloudAdapterShardIoMethods = {
                 if (!retryable) {
                     throw error;
                 }
-                await waitForRetry(100 * 2 ** attempt, options?.signal);
+                const delayMs = Math.max(
+                    100 * 2 ** attempt,
+                    error instanceof CloudRoomHttpError
+                        ? (error.retryAfterMs ?? 0)
+                        : 0
+                );
+                await waitForRetry(delayMs, options?.signal);
             }
         }
         throw lastError instanceof Error
@@ -1366,6 +1383,8 @@ export const cloudAdapterShardIoMethods = {
                     ) {
                         if (frame.payload.byteLength) {
                             result.set(frame.shardId, frame.payload.slice());
+                        } else {
+                            missingShards?.add(frame.shardId);
                         }
                         await recordPackShardProgress(
                             frame.shardId,

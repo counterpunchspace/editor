@@ -1988,10 +1988,9 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
         if (data.type === 'clearPreviewDrawingOverlay') {
             const { id } = data;
             try {
-                if (!initialized) {
-                    await initializeWasm();
+                if (initialized) {
+                    clear_preview_layer_overlay();
                 }
-                clear_preview_layer_overlay();
                 cachedPreviewBaseSubsetKey = null;
                 cachedPreviewClosureGlyphCount = null;
                 hasStagedPreviewDrawingOverlay = false;

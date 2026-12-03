@@ -167,6 +167,140 @@ type CustomOTFieldKey = keyof Babelfont.CustomOTValues;
 type InstanceFieldKey = 'id' | 'variable' | 'linked_style';
 type RecordDropPlacement = 'before' | 'after';
 
+export class RecordListDragController {
+    private draggedIndex: number | null = null;
+    private dragCommitted = false;
+    private dropTargetIndex: number | null = null;
+    private dropTargetPlacement: RecordDropPlacement | null = null;
+
+    constructor(
+        private readonly options: {
+            getItems: () => HTMLElement[];
+            getContainer: () => HTMLElement | null;
+            onReorder: (fromIndex: number, insertionIndex: number) => void;
+            onRefresh: () => void;
+        }
+    ) {}
+
+    onDragStart(event: DragEvent, index: number): void {
+        this.draggedIndex = index;
+        this.dragCommitted = false;
+        this.clearDropIndicator();
+        (event.currentTarget as HTMLElement | null)?.classList.add('dragging');
+        if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = 'move';
+            try {
+                event.dataTransfer.setData('text/plain', String(index));
+            } catch {
+                // Some test environments expose partial dataTransfer shims.
+            }
+        }
+    }
+
+    onDragOver(event: DragEvent, targetIndex: number): void {
+        event.preventDefault();
+        if (event.dataTransfer) {
+            event.dataTransfer.dropEffect = 'move';
+        }
+        if (this.draggedIndex === null) {
+            return;
+        }
+        const target = event.currentTarget as HTMLElement | null;
+        if (!target) {
+            return;
+        }
+        const rect = target.getBoundingClientRect();
+        const placement: RecordDropPlacement =
+            event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+        this.setDropIndicator(targetIndex, placement);
+    }
+
+    onDrop(event: DragEvent, targetIndex: number): void {
+        event.preventDefault();
+        const insertionIndex = this.getDropInsertionIndex(targetIndex);
+        this.clearDropIndicator();
+        if (this.draggedIndex === null || insertionIndex === null) {
+            return;
+        }
+        const originalIndex = this.draggedIndex;
+        this.dragCommitted = true;
+        this.draggedIndex = null;
+        this.options.onReorder(originalIndex, insertionIndex);
+    }
+
+    onDragEnd(): void {
+        const originalIndex = this.draggedIndex;
+        const insertionIndex =
+            originalIndex !== null && this.dropTargetIndex !== null
+                ? this.getDropInsertionIndex(this.dropTargetIndex)
+                : null;
+        const shouldCommitFallback =
+            !this.dragCommitted &&
+            originalIndex !== null &&
+            insertionIndex !== null;
+
+        this.clearDropIndicator();
+        this.draggedIndex = null;
+        this.dragCommitted = false;
+        this.options
+            .getContainer()
+            ?.querySelectorAll('.fontinfo-record-item')
+            .forEach((item) => item.classList.remove('dragging'));
+
+        if (shouldCommitFallback) {
+            this.options.onReorder(originalIndex, insertionIndex);
+        } else {
+            requestAnimationFrame(() => this.options.onRefresh());
+        }
+    }
+
+    private setDropIndicator(
+        targetIndex: number,
+        placement: RecordDropPlacement
+    ): void {
+        if (
+            this.dropTargetIndex === targetIndex &&
+            this.dropTargetPlacement === placement
+        ) {
+            return;
+        }
+        this.clearDropIndicator();
+        const target = this.options.getItems()[targetIndex];
+        if (!target) {
+            return;
+        }
+        target.classList.add(
+            placement === 'before'
+                ? 'feature-drop-target-before'
+                : 'feature-drop-target-after'
+        );
+        this.dropTargetIndex = targetIndex;
+        this.dropTargetPlacement = placement;
+    }
+
+    private clearDropIndicator(): void {
+        if (this.dropTargetIndex !== null) {
+            const previousTarget =
+                this.options.getItems()[this.dropTargetIndex];
+            previousTarget?.classList.remove(
+                'feature-drop-target-before',
+                'feature-drop-target-after'
+            );
+        }
+        this.dropTargetIndex = null;
+        this.dropTargetPlacement = null;
+    }
+
+    private getDropInsertionIndex(fallbackTargetIndex: number): number | null {
+        if (this.draggedIndex === null) {
+            return null;
+        }
+        const targetIndex = this.dropTargetIndex ?? fallbackTargetIndex;
+        const placement = this.dropTargetPlacement ?? 'before';
+        return placement === 'after' ? targetIndex + 1 : targetIndex;
+    }
+}
+
 interface FontInfoSectionConfig {
     id: FontInfoTab;
     label: string;
@@ -1243,18 +1377,27 @@ class FontInfoManager {
     private renderedStationTopologyGateSignature = '';
     private renderedInstanceListSignature = '';
     private renderedAxisListSignature = '';
-    private draggedStationIndex: number | null = null;
-    private stationDragCommitted = false;
-    private stationDropTargetIndex: number | null = null;
-    private stationDropTargetPlacement: RecordDropPlacement | null = null;
-    private draggedInstanceIndex: number | null = null;
-    private instanceDragCommitted = false;
-    private instanceDropTargetIndex: number | null = null;
-    private instanceDropTargetPlacement: RecordDropPlacement | null = null;
-    private draggedAxisIndex: number | null = null;
-    private axisDragCommitted = false;
-    private axisDropTargetIndex: number | null = null;
-    private axisDropTargetPlacement: RecordDropPlacement | null = null;
+    private readonly stationDragController = new RecordListDragController({
+        getItems: () => this.getStationListItems(),
+        getContainer: () => this.stationsFieldsContainer,
+        onReorder: (from, to) => this.reorderStationsList(from, to),
+        onRefresh: () => this.forceRefreshVisibleStationsContent()
+    });
+    private readonly instanceDragController = new RecordListDragController({
+        getItems: () => this.getInstanceListItems(),
+        getContainer: () => this.instancesFieldsContainer,
+        onReorder: (from, to) => this.reorderInstancesList(from, to),
+        onRefresh: () => this.forceRefreshVisibleInstancesContent()
+    });
+    private readonly axisDragController = new RecordListDragController({
+        getItems: () => this.getAxisListItems(),
+        getContainer: () => this.axesFieldsContainer,
+        onReorder: (from, to) => this.reorderAxesList(from, to),
+        onRefresh: () => this.forceRefreshVisibleAxesContent()
+    });
+    private addStationModalOpen = false;
+    private addAxisModalOpen = false;
+    private manageFeaturesModalOpen = false;
     private featuresEditor: any = null;
     private featuresEditorInitialized = false;
     private suppressFeatureEditorChange = false;
@@ -1740,10 +1883,16 @@ class FontInfoManager {
         // The id list is its own commit. Defaults and leftover guides
         // commit separately so this item stays the compile-filters key.
         await retireLegacyCompileFilterGuides();
+        if (window.currentFontModel !== font) {
+            return;
+        }
         if (pluginId === 'de.yanone.harakat' || pluginId === 'harakat') {
             ensureHarakatMinimums(font);
         } else {
             await setupCompileFilter(pluginId);
+            if (window.currentFontModel !== font) {
+                return;
+            }
         }
         const bridge = window.patchSyncEngine;
         bridge?.beginTransaction('Add compile filter', null, {
@@ -1759,10 +1908,12 @@ class FontInfoManager {
                 ]);
             }
             invalidateCompileFilterCache();
-            await this.renderCompileFiltersContent();
-            this.refreshActiveCanvasTransientAnchors();
         } finally {
             bridge?.endTransaction();
+        }
+        await this.renderCompileFiltersContent();
+        if (window.currentFontModel === font) {
+            this.refreshActiveCanvasTransientAnchors();
         }
     }
 
@@ -1795,10 +1946,12 @@ class FontInfoManager {
                 )
             );
             invalidateCompileFilterCache();
-            await this.renderCompileFiltersContent();
-            this.refreshActiveCanvasTransientAnchors();
         } finally {
             bridge?.endTransaction();
+        }
+        await this.renderCompileFiltersContent();
+        if (window.currentFontModel === font) {
+            this.refreshActiveCanvasTransientAnchors();
         }
     }
 
@@ -1807,13 +1960,16 @@ class FontInfoManager {
         if (!font) {
             return;
         }
+        await takedownCompileFilter(pluginId);
+        if (window.currentFontModel !== font) {
+            return;
+        }
         const bridge = window.patchSyncEngine;
         bridge?.beginTransaction('Remove compile filter', null, {
             compileChangeSource: 'compile-filter',
             compileEditType: null
         });
         try {
-            await takedownCompileFilter(pluginId);
             setLinkedCompileFilters(
                 font,
                 linkedCompileFilters(font).filter(
@@ -1821,10 +1977,12 @@ class FontInfoManager {
                 )
             );
             invalidateCompileFilterCache();
-            await this.renderCompileFiltersContent();
-            this.refreshActiveCanvasTransientAnchors();
         } finally {
             bridge?.endTransaction();
+        }
+        await this.renderCompileFiltersContent();
+        if (window.currentFontModel === font) {
+            this.refreshActiveCanvasTransientAnchors();
         }
     }
 
@@ -5773,10 +5931,13 @@ class FontInfoManager {
                     }
                     this.renderStationsContent();
                 },
-                onDragStart: (event) => this.onStationDragStart(event, index),
-                onDragOver: (event) => this.onStationDragOver(event, index),
-                onDrop: (event) => this.onStationDrop(event, index),
-                onDragEnd: () => this.onStationDragEnd()
+                onDragStart: (event) =>
+                    this.stationDragController.onDragStart(event, index),
+                onDragOver: (event) =>
+                    this.stationDragController.onDragOver(event, index),
+                onDrop: (event) =>
+                    this.stationDragController.onDrop(event, index),
+                onDragEnd: () => this.stationDragController.onDragEnd()
             });
 
             // Context menu — appears on right-click.
@@ -6048,11 +6209,12 @@ class FontInfoManager {
                         this.renderInstancesContent();
                     },
                     onDragStart: (event) =>
-                        this.onInstanceDragStart(event, index),
+                        this.instanceDragController.onDragStart(event, index),
                     onDragOver: (event) =>
-                        this.onInstanceDragOver(event, index),
-                    onDrop: (event) => this.onInstanceDrop(event, index),
-                    onDragEnd: () => this.onInstanceDragEnd()
+                        this.instanceDragController.onDragOver(event, index),
+                    onDrop: (event) =>
+                        this.instanceDragController.onDrop(event, index),
+                    onDragEnd: () => this.instanceDragController.onDragEnd()
                 })
             );
         });
@@ -6242,10 +6404,13 @@ class FontInfoManager {
                         }
                         this.renderAxesContent();
                     },
-                    onDragStart: (event) => this.onAxisDragStart(event, index),
-                    onDragOver: (event) => this.onAxisDragOver(event, index),
-                    onDrop: (event) => this.onAxisDrop(event, index),
-                    onDragEnd: () => this.onAxisDragEnd()
+                    onDragStart: (event) =>
+                        this.axisDragController.onDragStart(event, index),
+                    onDragOver: (event) =>
+                        this.axisDragController.onDragOver(event, index),
+                    onDrop: (event) =>
+                        this.axisDragController.onDrop(event, index),
+                    onDragEnd: () => this.axisDragController.onDragEnd()
                 })
             );
         });
@@ -7410,39 +7575,71 @@ class FontInfoManager {
     }
 
     private async addStationRecord() {
+        if (this.addStationModalOpen) {
+            return;
+        }
         const font =
             window.currentFontModel as unknown as BabelfontModelFont | null;
         if (!font || typeof font.addStation !== 'function') {
             return;
         }
 
-        const requestedLocation = await this.promptForNewStationLocation();
-        if (requestedLocation === null) {
-            return;
-        }
-
+        this.addStationModalOpen = true;
         try {
-            const metricTemplateStationId =
-                font.stations?.[this.selectedStationIndex]?.id;
-            const createdStation = await font.addStation(undefined, {
-                location:
-                    Object.keys(requestedLocation).length > 0
-                        ? requestedLocation
-                        : undefined,
-                metricTemplateStationId
-            });
-            const stationsAfter = font.stations ?? [];
-            const selectedStationIndex = createdStation
-                ? stationsAfter.findIndex(
-                      (station) => station.id === createdStation.id
-                  )
-                : stationsAfter.length - 1;
-            this.selectedStationIndex = Math.max(0, selectedStationIndex);
-            this.selectedStationIndices = new Set([this.selectedStationIndex]);
-            this.forceRefreshVisibleStationsContent();
-        } catch (err) {
-            // A refused station edit changed nothing; show why.
-            reportRefusedEdit(err);
+            const requestedLocation = await this.promptForNewStationLocation();
+            if (requestedLocation === null) {
+                return;
+            }
+            if (
+                (window.currentFontModel as unknown as BabelfontModelFont | null) !==
+                font
+            ) {
+                return;
+            }
+            const gate = this.getStationTopologyGate();
+            if (!gate.allowed) {
+                reportRefusedEdit(
+                    new Error(
+                        gate.reason ||
+                            'Stations cannot be added to this font right now.'
+                    )
+                );
+                return;
+            }
+
+            try {
+                const metricTemplateStationId =
+                    font.stations?.[this.selectedStationIndex]?.id;
+                const createdStation = await font.addStation(undefined, {
+                    location:
+                        Object.keys(requestedLocation).length > 0
+                            ? requestedLocation
+                            : undefined,
+                    metricTemplateStationId
+                });
+                if (
+                    (window.currentFontModel as unknown as BabelfontModelFont | null) !==
+                    font
+                ) {
+                    return;
+                }
+                const stationsAfter = font.stations ?? [];
+                const selectedStationIndex = createdStation
+                    ? stationsAfter.findIndex(
+                          (station) => station.id === createdStation.id
+                      )
+                    : stationsAfter.length - 1;
+                this.selectedStationIndex = Math.max(0, selectedStationIndex);
+                this.selectedStationIndices = new Set([
+                    this.selectedStationIndex
+                ]);
+                this.forceRefreshVisibleStationsContent();
+            } catch (err) {
+                // A refused station edit changed nothing; show why.
+                reportRefusedEdit(err);
+            }
+        } finally {
+            this.addStationModalOpen = false;
         }
     }
 
@@ -7555,132 +7752,19 @@ class FontInfoManager {
     }
 
     private onStationDragStart(event: DragEvent, index: number) {
-        this.draggedStationIndex = index;
-        this.stationDragCommitted = false;
-        this.clearStationDropIndicator();
-        (event.currentTarget as HTMLElement | null)?.classList.add('dragging');
-        if (event.dataTransfer) {
-            event.dataTransfer.effectAllowed = 'move';
-            try {
-                event.dataTransfer.setData('text/plain', String(index));
-            } catch {
-                // Some test environments expose partial dataTransfer shims.
-            }
-        }
+        this.stationDragController.onDragStart(event, index);
     }
 
     private onStationDragOver(event: DragEvent, targetIndex: number) {
-        event.preventDefault();
-        if (event.dataTransfer) {
-            event.dataTransfer.dropEffect = 'move';
-        }
-        if (this.draggedStationIndex === null) {
-            return;
-        }
-
-        const target = event.currentTarget as HTMLElement | null;
-        if (!target) {
-            return;
-        }
-
-        const rect = target.getBoundingClientRect();
-        const placement: RecordDropPlacement =
-            event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-        this.setStationDropIndicator(targetIndex, placement);
+        this.stationDragController.onDragOver(event, targetIndex);
     }
 
     private onStationDrop(event: DragEvent, targetIndex: number) {
-        event.preventDefault();
-        const insertionIndex = this.getStationDropInsertionIndex(targetIndex);
-        this.clearStationDropIndicator();
-
-        if (this.draggedStationIndex === null || insertionIndex === null) {
-            return;
-        }
-
-        const originalIndex = this.draggedStationIndex;
-        this.stationDragCommitted = true;
-        this.draggedStationIndex = null;
-        this.reorderStationsList(originalIndex, insertionIndex);
+        this.stationDragController.onDrop(event, targetIndex);
     }
 
     private onStationDragEnd() {
-        const originalIndex = this.draggedStationIndex;
-        const insertionIndex =
-            originalIndex !== null && this.stationDropTargetIndex !== null
-                ? this.getStationDropInsertionIndex(this.stationDropTargetIndex)
-                : null;
-        const shouldCommitFallback =
-            !this.stationDragCommitted &&
-            originalIndex !== null &&
-            insertionIndex !== null;
-
-        this.clearStationDropIndicator();
-        this.draggedStationIndex = null;
-        this.stationDragCommitted = false;
-        this.stationsFieldsContainer
-            ?.querySelectorAll('.fontinfo-record-item')
-            .forEach((item) => item.classList.remove('dragging'));
-
-        if (shouldCommitFallback) {
-            this.reorderStationsList(originalIndex, insertionIndex);
-        } else {
-            requestAnimationFrame(() =>
-                this.forceRefreshVisibleStationsContent()
-            );
-        }
-    }
-
-    private setStationDropIndicator(
-        targetIndex: number,
-        placement: RecordDropPlacement
-    ) {
-        if (
-            this.stationDropTargetIndex === targetIndex &&
-            this.stationDropTargetPlacement === placement
-        ) {
-            return;
-        }
-
-        this.clearStationDropIndicator();
-        const target = this.getStationListItems()[targetIndex];
-        if (!target) {
-            return;
-        }
-
-        target.classList.add(
-            placement === 'before'
-                ? 'feature-drop-target-before'
-                : 'feature-drop-target-after'
-        );
-        this.stationDropTargetIndex = targetIndex;
-        this.stationDropTargetPlacement = placement;
-    }
-
-    private clearStationDropIndicator() {
-        if (this.stationDropTargetIndex !== null) {
-            const previousTarget =
-                this.getStationListItems()[this.stationDropTargetIndex];
-            previousTarget?.classList.remove(
-                'feature-drop-target-before',
-                'feature-drop-target-after'
-            );
-        }
-
-        this.stationDropTargetIndex = null;
-        this.stationDropTargetPlacement = null;
-    }
-
-    private getStationDropInsertionIndex(
-        fallbackTargetIndex: number
-    ): number | null {
-        if (this.draggedStationIndex === null) {
-            return null;
-        }
-
-        const targetIndex = this.stationDropTargetIndex ?? fallbackTargetIndex;
-        const placement = this.stationDropTargetPlacement ?? 'before';
-        return placement === 'after' ? targetIndex + 1 : targetIndex;
+        this.stationDragController.onDragEnd();
     }
 
     private applyLocalInstancesList(nextInstances: Babelfont.Instance[]) {
@@ -7827,134 +7911,19 @@ class FontInfoManager {
     }
 
     private onInstanceDragStart(event: DragEvent, index: number) {
-        this.draggedInstanceIndex = index;
-        this.instanceDragCommitted = false;
-        this.clearInstanceDropIndicator();
-        (event.currentTarget as HTMLElement | null)?.classList.add('dragging');
-        if (event.dataTransfer) {
-            event.dataTransfer.effectAllowed = 'move';
-            try {
-                event.dataTransfer.setData('text/plain', String(index));
-            } catch {
-                // Some test environments expose partial dataTransfer shims.
-            }
-        }
+        this.instanceDragController.onDragStart(event, index);
     }
 
     private onInstanceDragOver(event: DragEvent, targetIndex: number) {
-        event.preventDefault();
-        if (event.dataTransfer) {
-            event.dataTransfer.dropEffect = 'move';
-        }
-        if (this.draggedInstanceIndex === null) {
-            return;
-        }
-
-        const target = event.currentTarget as HTMLElement | null;
-        if (!target) {
-            return;
-        }
-
-        const rect = target.getBoundingClientRect();
-        const placement: RecordDropPlacement =
-            event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-        this.setInstanceDropIndicator(targetIndex, placement);
+        this.instanceDragController.onDragOver(event, targetIndex);
     }
 
     private onInstanceDrop(event: DragEvent, targetIndex: number) {
-        event.preventDefault();
-        const insertionIndex = this.getInstanceDropInsertionIndex(targetIndex);
-        this.clearInstanceDropIndicator();
-
-        if (this.draggedInstanceIndex === null || insertionIndex === null) {
-            return;
-        }
-
-        const originalIndex = this.draggedInstanceIndex;
-        this.instanceDragCommitted = true;
-        this.draggedInstanceIndex = null;
-        this.reorderInstancesList(originalIndex, insertionIndex);
+        this.instanceDragController.onDrop(event, targetIndex);
     }
 
     private onInstanceDragEnd() {
-        const originalIndex = this.draggedInstanceIndex;
-        const insertionIndex =
-            originalIndex !== null && this.instanceDropTargetIndex !== null
-                ? this.getInstanceDropInsertionIndex(
-                      this.instanceDropTargetIndex
-                  )
-                : null;
-        const shouldCommitFallback =
-            !this.instanceDragCommitted &&
-            originalIndex !== null &&
-            insertionIndex !== null;
-
-        this.clearInstanceDropIndicator();
-        this.draggedInstanceIndex = null;
-        this.instanceDragCommitted = false;
-        this.instancesFieldsContainer
-            ?.querySelectorAll('.fontinfo-record-item')
-            .forEach((item) => item.classList.remove('dragging'));
-
-        if (shouldCommitFallback) {
-            this.reorderInstancesList(originalIndex, insertionIndex);
-        } else {
-            requestAnimationFrame(() =>
-                this.forceRefreshVisibleInstancesContent()
-            );
-        }
-    }
-
-    private setInstanceDropIndicator(
-        targetIndex: number,
-        placement: RecordDropPlacement
-    ) {
-        if (
-            this.instanceDropTargetIndex === targetIndex &&
-            this.instanceDropTargetPlacement === placement
-        ) {
-            return;
-        }
-
-        this.clearInstanceDropIndicator();
-        const target = this.getInstanceListItems()[targetIndex];
-        if (!target) {
-            return;
-        }
-
-        target.classList.add(
-            placement === 'before'
-                ? 'feature-drop-target-before'
-                : 'feature-drop-target-after'
-        );
-        this.instanceDropTargetIndex = targetIndex;
-        this.instanceDropTargetPlacement = placement;
-    }
-
-    private clearInstanceDropIndicator() {
-        if (this.instanceDropTargetIndex !== null) {
-            const previousTarget =
-                this.getInstanceListItems()[this.instanceDropTargetIndex];
-            previousTarget?.classList.remove(
-                'feature-drop-target-before',
-                'feature-drop-target-after'
-            );
-        }
-
-        this.instanceDropTargetIndex = null;
-        this.instanceDropTargetPlacement = null;
-    }
-
-    private getInstanceDropInsertionIndex(
-        fallbackTargetIndex: number
-    ): number | null {
-        if (this.draggedInstanceIndex === null) {
-            return null;
-        }
-
-        const targetIndex = this.instanceDropTargetIndex ?? fallbackTargetIndex;
-        const placement = this.instanceDropTargetPlacement ?? 'before';
-        return placement === 'after' ? targetIndex + 1 : targetIndex;
+        this.instanceDragController.onDragEnd();
     }
 
     // ── Axes list operations ──────────────────────────────────────────────────
@@ -8029,56 +7998,78 @@ class FontInfoManager {
     }
 
     private async addAxisRecord() {
+        if (this.addAxisModalOpen) {
+            return;
+        }
         const font = window.currentFontModel;
         if (!font) {
             return;
         }
 
-        const gate = this.getStationTopologyGate();
-        const result = await openAddAxisDialog({
-            font: this.buildAxisDialogFont(font),
-            blockedNotice: gate.allowed
-                ? null
-                : this.createStationTopologyBlockedNotice(
-                      gate.reason ||
-                          'Stations cannot be added to this font right now.',
-                      gate.canReopenWithAllGlyphs === true
-                  )
-        });
-        if (result.kind === 'cancel') {
-            return;
-        }
-
-        const axisCount = (font.axes ?? []).length;
-        if (result.kind === 'axis-only') {
-            this.commitNewAxis(
-                result.model.axisRecord(false),
-                result.model.existingAt
-            );
-            return;
-        }
-
-        const { plan, stationCount } = result.model.buildPlan(
-            plainRecords<Babelfont.Axis>(font.axes),
-            plainRecords<Babelfont.Master>(font.stations),
-            plainRecords<Babelfont.Instance>(font.instances),
-            () => this.createFontInfoRecordId('master')
-        );
+        this.addAxisModalOpen = true;
         try {
-            await font.addAxisWithStationCopies(
-                plan,
-                `Add ${result.model.name.trim()} axis with ${stationCount} station${stationCount === 1 ? '' : 's'}`
+            const gate = this.getStationTopologyGate();
+            const result = await openAddAxisDialog({
+                font: this.buildAxisDialogFont(font),
+                blockedNotice: gate.allowed
+                    ? null
+                    : this.createStationTopologyBlockedNotice(
+                          gate.reason ||
+                              'Stations cannot be added to this font right now.',
+                          gate.canReopenWithAllGlyphs === true
+                      )
+            });
+            if (result.kind === 'cancel' || window.currentFontModel !== font) {
+                return;
+            }
+
+            const axisCount = (font.axes ?? []).length;
+            if (result.kind === 'axis-only') {
+                this.commitNewAxis(
+                    result.model.axisRecord(false),
+                    result.model.existingAt
+                );
+                return;
+            }
+
+            const postGate = this.getStationTopologyGate();
+            if (!postGate.allowed) {
+                reportRefusedEdit(
+                    new Error(
+                        postGate.reason ||
+                            'Stations cannot be added to this font right now.'
+                    )
+                );
+                return;
+            }
+
+            const { plan, stationCount } = result.model.buildPlan(
+                plainRecords<Babelfont.Axis>(font.axes),
+                plainRecords<Babelfont.Master>(font.stations),
+                plainRecords<Babelfont.Instance>(font.instances),
+                () => this.createFontInfoRecordId('master')
             );
-        } catch (error) {
-            // A refused edit added neither the axis nor the stations.
-            reportRefusedEdit(error);
-            return;
+            try {
+                await font.addAxisWithStationCopies(
+                    plan,
+                    `Add ${result.model.name.trim()} axis with ${stationCount} station${stationCount === 1 ? '' : 's'}`
+                );
+            } catch (error) {
+                // A refused edit added neither the axis nor the stations.
+                reportRefusedEdit(error);
+                return;
+            }
+            if (window.currentFontModel !== font) {
+                return;
+            }
+            this.selectedAxisIndex = axisCount;
+            this.selectedAxisIndices = new Set([axisCount]);
+            this.forceRefreshVisibleAxesContent();
+            this.forceRefreshVisibleStationsContent();
+            void window.glyphCanvas?.axesManager?.updateAxesUI?.();
+        } finally {
+            this.addAxisModalOpen = false;
         }
-        this.selectedAxisIndex = axisCount;
-        this.selectedAxisIndices = new Set([axisCount]);
-        this.forceRefreshVisibleAxesContent();
-        this.forceRefreshVisibleStationsContent();
-        void window.glyphCanvas?.axesManager?.updateAxesUI?.();
     }
 
     /** What the Add axis dialog needs to know about the open font. */
@@ -8513,130 +8504,19 @@ class FontInfoManager {
     }
 
     private onAxisDragStart(event: DragEvent, index: number) {
-        this.draggedAxisIndex = index;
-        this.axisDragCommitted = false;
-        this.clearAxisDropIndicator();
-        (event.currentTarget as HTMLElement | null)?.classList.add('dragging');
-        if (event.dataTransfer) {
-            event.dataTransfer.effectAllowed = 'move';
-            try {
-                event.dataTransfer.setData('text/plain', String(index));
-            } catch {
-                // Some test environments expose partial dataTransfer shims.
-            }
-        }
+        this.axisDragController.onDragStart(event, index);
     }
 
     private onAxisDragOver(event: DragEvent, targetIndex: number) {
-        event.preventDefault();
-        if (event.dataTransfer) {
-            event.dataTransfer.dropEffect = 'move';
-        }
-        if (this.draggedAxisIndex === null) {
-            return;
-        }
-
-        const target = event.currentTarget as HTMLElement | null;
-        if (!target) {
-            return;
-        }
-
-        const rect = target.getBoundingClientRect();
-        const placement: RecordDropPlacement =
-            event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-        this.setAxisDropIndicator(targetIndex, placement);
+        this.axisDragController.onDragOver(event, targetIndex);
     }
 
     private onAxisDrop(event: DragEvent, targetIndex: number) {
-        event.preventDefault();
-        const insertionIndex = this.getAxisDropInsertionIndex(targetIndex);
-        this.clearAxisDropIndicator();
-
-        if (this.draggedAxisIndex === null || insertionIndex === null) {
-            return;
-        }
-
-        const originalIndex = this.draggedAxisIndex;
-        this.axisDragCommitted = true;
-        this.draggedAxisIndex = null;
-        this.reorderAxesList(originalIndex, insertionIndex);
+        this.axisDragController.onDrop(event, targetIndex);
     }
 
     private onAxisDragEnd() {
-        const originalIndex = this.draggedAxisIndex;
-        const insertionIndex =
-            originalIndex !== null && this.axisDropTargetIndex !== null
-                ? this.getAxisDropInsertionIndex(this.axisDropTargetIndex)
-                : null;
-        const shouldCommitFallback =
-            !this.axisDragCommitted &&
-            originalIndex !== null &&
-            insertionIndex !== null;
-
-        this.clearAxisDropIndicator();
-        this.draggedAxisIndex = null;
-        this.axisDragCommitted = false;
-        this.axesFieldsContainer
-            ?.querySelectorAll('.fontinfo-record-item')
-            .forEach((item) => item.classList.remove('dragging'));
-
-        if (shouldCommitFallback) {
-            this.reorderAxesList(originalIndex, insertionIndex);
-        } else {
-            requestAnimationFrame(() => this.forceRefreshVisibleAxesContent());
-        }
-    }
-
-    private setAxisDropIndicator(
-        targetIndex: number,
-        placement: RecordDropPlacement
-    ) {
-        if (
-            this.axisDropTargetIndex === targetIndex &&
-            this.axisDropTargetPlacement === placement
-        ) {
-            return;
-        }
-
-        this.clearAxisDropIndicator();
-        const target = this.getAxisListItems()[targetIndex];
-        if (!target) {
-            return;
-        }
-
-        target.classList.add(
-            placement === 'before'
-                ? 'feature-drop-target-before'
-                : 'feature-drop-target-after'
-        );
-        this.axisDropTargetIndex = targetIndex;
-        this.axisDropTargetPlacement = placement;
-    }
-
-    private clearAxisDropIndicator() {
-        if (this.axisDropTargetIndex !== null) {
-            const previousTarget =
-                this.getAxisListItems()[this.axisDropTargetIndex];
-            previousTarget?.classList.remove(
-                'feature-drop-target-before',
-                'feature-drop-target-after'
-            );
-        }
-
-        this.axisDropTargetIndex = null;
-        this.axisDropTargetPlacement = null;
-    }
-
-    private getAxisDropInsertionIndex(
-        fallbackTargetIndex: number
-    ): number | null {
-        if (this.draggedAxisIndex === null) {
-            return null;
-        }
-
-        const targetIndex = this.axisDropTargetIndex ?? fallbackTargetIndex;
-        const placement = this.axisDropTargetPlacement ?? 'before';
-        return placement === 'after' ? targetIndex + 1 : targetIndex;
+        this.axisDragController.onDragEnd();
     }
 
     // ── Axes individual field commits ────────────────────────────────────────
@@ -9485,11 +9365,31 @@ class FontInfoManager {
             } finally {
                 window.patchSyncEngine?.endTransaction();
             }
-        } else if (
-            (await confirmAutomaticFeaturesTakeover()) &&
-            enableAutomaticFeatures('Manage automatic features')
-        ) {
-            window.dispatchEvent(new CustomEvent('generatedFeaturesChanged'));
+        } else {
+            if (this.manageFeaturesModalOpen) {
+                this.syncManageFeaturesCheckbox();
+                return;
+            }
+            this.manageFeaturesModalOpen = true;
+            try {
+                const confirmed = await confirmAutomaticFeaturesTakeover();
+                if (window.currentFontModel !== font) {
+                    return;
+                }
+                if (
+                    confirmed &&
+                    enableAutomaticFeatures('Manage automatic features')
+                ) {
+                    window.dispatchEvent(
+                        new CustomEvent('generatedFeaturesChanged')
+                    );
+                }
+            } finally {
+                this.manageFeaturesModalOpen = false;
+            }
+        }
+        if (window.currentFontModel !== font) {
+            return;
         }
         this.syncManageFeaturesCheckbox();
         this.loadAllLists();

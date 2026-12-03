@@ -3,6 +3,7 @@
  * The WebSocket transport + outbox class lives in cloud-adapter.ts.
  */
 
+import * as Y from 'yjs';
 import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
@@ -213,6 +214,33 @@ export const TRANSIENT_ROOM_HTTP_CODES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Parse an HTTP `Retry-After` header (delta-seconds or HTTP-date) into a
+ * bounded delay in milliseconds, or null when absent or unreadable.
+ */
+export function parseRetryAfterMs(
+    headers: Pick<Headers, 'get'> | null | undefined,
+    maxMs = 15_000,
+    now = Date.now()
+): number | null {
+    const raw = headers?.get?.('Retry-After')?.trim();
+    if (!raw) {
+        return null;
+    }
+    if (/^\d+(?:\.\d+)?$/.test(raw)) {
+        const seconds = Number(raw);
+        if (!Number.isFinite(seconds) || seconds < 0) {
+            return null;
+        }
+        return Math.min(maxMs, Math.round(seconds * 1_000));
+    }
+    const parsedDate = Date.parse(raw);
+    if (!Number.isFinite(parsedDate)) {
+        return null;
+    }
+    return Math.min(maxMs, Math.max(0, parsedDate - now));
+}
+
+/**
  * A room HTTP answer that is not a terminal refusal, with what its JSON
  * body says: `code`, `retryable` and the `seq` it is about.
  */
@@ -226,6 +254,8 @@ export class CloudRoomHttpError extends Error {
      * writer sends again from that row, with the same seqs.
      */
     readonly refusedSeq: number | null;
+    /** Parsed `Retry-After` delay from the response, when present. */
+    readonly retryAfterMs: number | null;
 
     constructor(
         message: string,
@@ -235,6 +265,7 @@ export class CloudRoomHttpError extends Error {
             retryable?: unknown;
             seq?: unknown;
             refusedSeq?: unknown;
+            retryAfterMs?: number | null;
         }
     ) {
         super(message);
@@ -251,6 +282,12 @@ export class CloudRoomHttpError extends Error {
             typeof details.refusedSeq === 'number' &&
             Number.isFinite(details.refusedSeq)
                 ? details.refusedSeq
+                : null;
+        this.retryAfterMs =
+            typeof details.retryAfterMs === 'number' &&
+            Number.isFinite(details.retryAfterMs) &&
+            details.retryAfterMs >= 0
+                ? details.retryAfterMs
                 : null;
     }
 }
@@ -576,6 +613,24 @@ export function roomTokenExpiresAt(token: string | null | undefined): number {
     return Number.isFinite(exp) ? (exp < 1e12 ? exp * 1000 : exp) : 0;
 }
 
+/**
+ * True when `token` still has at least `minTtlMs` before expiry.
+ * When `token` has no readable expiry (`exp === 0`), returns
+ * `options?.reuseNonJwt === true` (save-as reuses non-JWT/opaque tokens;
+ * open and live-session reuse require a readable future expiry).
+ */
+export function canReuseRoomToken(
+    token: string | null | undefined,
+    minTtlMs = ROOM_TOKEN_REUSE_MIN_TTL_MS,
+    options?: { reuseNonJwt?: boolean }
+): boolean {
+    const exp = roomTokenExpiresAt(token);
+    if (exp <= 0) {
+        return options?.reuseNonJwt === true;
+    }
+    return exp > Date.now() + minTtlMs;
+}
+
 export type CloudSeededShardAttestation = {
     shardId: string;
     checkpointObjectKey: string;
@@ -655,16 +710,35 @@ export { getCloudRequestHeaders } from './cloud-website-api';
 export const HYDRATE_PACK_FETCH_TIMEOUT_MS = 90_000;
 
 /**
+ * Unified transient-error classifier for pack/shard HTTP transport retries
+ * (`fetchCloudShardStateWithRetry`, `_hydratePack`, `_seedPack`, `_runPackSlots`).
  * AbortSignal.timeout() rejects as TimeoutError ("signal timed out").
- * Older browsers used AbortError for the same timer. A caller-cancelled
- * signal is a different abort and must not be retried.
+ * A caller-cancelled signal or a terminal room refusal is never retried.
  */
-export function shouldRetryHydrateTransport(
+export function isRetryablePackTransportError(
     error: unknown,
-    callerAborted: boolean,
-    attempt: number
+    options: {
+        callerAborted: boolean;
+        attempt?: number;
+        maxAttempts?: number;
+        maxTimeoutAttempts?: number;
+        /**
+         * True in `_runPackSlots`, where retrying halves concurrency to relieve
+         * server/DO overload (5xx, 1102, exceededMemory, timeouts) without
+         * adding an extra retry for pure client-side `Failed to fetch` that
+         * the inner pack loop already retried.
+         */
+        slotReductionOnly?: boolean;
+    }
 ): boolean {
-    if (callerAborted || attempt >= 3) {
+    if (options.callerAborted) {
+        return false;
+    }
+    if (
+        options.attempt !== undefined &&
+        options.maxAttempts !== undefined &&
+        options.attempt >= options.maxAttempts
+    ) {
         return false;
     }
     const name = error instanceof Error ? error.name : '';
@@ -672,7 +746,10 @@ export function shouldRetryHydrateTransport(
     const ownTimeout =
         name === 'TimeoutError' || /signal timed out/i.test(message);
     if (ownTimeout) {
-        return attempt < 1;
+        return (
+            options.attempt === undefined ||
+            options.attempt < (options.maxTimeoutAttempts ?? 1)
+        );
     }
     if (name === 'AbortError') {
         return false;
@@ -685,12 +762,35 @@ export function shouldRetryHydrateTransport(
     if (error instanceof CloudRoomHttpError) {
         return isTransientRoomHttpAnswer(error);
     }
+    if (options.slotReductionOnly) {
+        return /503|1102|10001|exceededMemory|internal error|do_timeout/i.test(
+            message
+        );
+    }
     if (/state_superseded|state_unavailable/.test(message)) {
         return true;
     }
-    return /503|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|incomplete|aborted|shard pack hydrate failed: 5\d\d/i.test(
+    return /503|1102|10001|exceededMemory|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|timed out|timeout|incomplete|internal error|network error|aborted|shard pack hydrate failed: 5\d\d/i.test(
         message
     );
+}
+
+/**
+ * AbortSignal.timeout() rejects as TimeoutError ("signal timed out").
+ * Older browsers used AbortError for the same timer. A caller-cancelled
+ * signal is a different abort and must not be retried.
+ */
+export function shouldRetryHydrateTransport(
+    error: unknown,
+    callerAborted: boolean,
+    attempt: number
+): boolean {
+    return isRetryablePackTransportError(error, {
+        callerAborted,
+        attempt,
+        maxAttempts: 3,
+        maxTimeoutAttempts: 1
+    });
 }
 
 export function abortSignalWithTimeout(
@@ -1403,10 +1503,7 @@ export async function catchUpCloudDocument(options: {
                 continue;
             }
             if (response.status === 409) {
-                const body = (await response.json().catch(() => null)) as {
-                    code?: string;
-                    lastCheckpointLogId?: number;
-                } | null;
+                const body = await readRoomErrorBody(response);
                 if (body?.code === 'rebaseline_required') {
                     // The cursor is behind the retained checkpoint. Fetch the
                     // shard's folded state; only advance `afterLogId` once
@@ -1420,9 +1517,27 @@ export async function catchUpCloudDocument(options: {
                         return true;
                     }
                 }
-                lastError = new Error(
-                    `Live glyph catch-up failed (409) for ${options.documentId}`
+                const refusal = cloudRefusalFromBody(
+                    options.documentId,
+                    body,
+                    undefined
                 );
+                if (refusal) {
+                    throw refusal;
+                }
+                const answer = new CloudRoomHttpError(
+                    `Live glyph catch-up failed (409${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`,
+                    {
+                        status: 409,
+                        code: body?.code,
+                        retryable: body?.retryable,
+                        retryAfterMs: parseRetryAfterMs(response.headers)
+                    }
+                );
+                if (!isTransientRoomHttpAnswer(answer)) {
+                    throw answer;
+                }
+                lastError = answer;
                 continue;
             }
             if (!response.ok) {
@@ -1437,14 +1552,19 @@ export async function catchUpCloudDocument(options: {
                     // journal; asking again gets the same answer.
                     throw refusal;
                 }
-                lastError = new CloudRoomHttpError(
+                const answer = new CloudRoomHttpError(
                     `Live glyph catch-up failed (${response.status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`,
                     {
                         status: response.status,
                         code: body?.code,
-                        retryable: body?.retryable
+                        retryable: body?.retryable,
+                        retryAfterMs: parseRetryAfterMs(response.headers)
                     }
                 );
+                if (!isTransientRoomHttpAnswer(answer)) {
+                    throw answer;
+                }
+                lastError = answer;
                 continue;
             }
             if (response.headers.get('X-Catch-Up') === 'state') {
@@ -1557,26 +1677,28 @@ export async function catchUpCloudDocument(options: {
             const updatesToApply = payloadsToApply.length
                 ? payloadsToApply
                 : [update];
-            // Parts apply strictly in log order; a part that does not
-            // integrate throws (the integrity gate), so the cursor below only
-            // moves once every part is in the document.
-            let historyPassed = false;
-            for (const part of updatesToApply) {
-                if (!part.byteLength) {
-                    continue;
-                }
+            // Merge contiguous non-empty tail updates into one atomic Yjs
+            // update before applying so a parted geometry edit (whose topology
+            // and node/shape maps were split across adjacent room rows) never
+            // triggers `DrawingGeometryIntegrityError` mid-application.
+            const nonEmptyParts = updatesToApply.filter(
+                (part) => part.byteLength > 0
+            );
+            const mergedUpdate =
+                nonEmptyParts.length > 1
+                    ? Y.mergeUpdates(nonEmptyParts)
+                    : (nonEmptyParts[0] ?? new Uint8Array());
+            if (mergedUpdate.byteLength > 0) {
                 if (typeof options.bridge.applyDocumentCatchUp === 'function') {
-                    const partApplied = options.bridge.applyDocumentCatchUp(
+                    applied = options.bridge.applyDocumentCatchUp(
                         options.documentId,
-                        part,
-                        historyPassed ? undefined : collaborationMessageHistory
+                        mergedUpdate,
+                        collaborationMessageHistory
                     );
-                    historyPassed = true;
-                    applied = partApplied || applied;
                 } else {
                     options.bridge.applyDocumentCheckpoint?.(
                         options.documentId,
-                        part
+                        mergedUpdate
                     );
                     applied = true;
                 }
@@ -1630,6 +1752,8 @@ export async function catchUpCloudDocument(options: {
             // invariants comes back the same on every attempt.
             if (
                 isTerminalDocumentError(error) ||
+                (error instanceof CloudRoomHttpError &&
+                    !isTransientRoomHttpAnswer(error)) ||
                 (error instanceof Error &&
                     /Live glyph catch-up failed \(40[13]\)/.test(error.message))
             ) {
@@ -1830,10 +1954,13 @@ export async function publishCloudDocumentUpdate(
             if (attempt >= HTTP_PART_RETRY_DELAYS_MS.length) {
                 throw error;
             }
-            await waitForRetry(
+            const retryDelayMs = Math.max(
                 HTTP_PART_RETRY_DELAYS_MS[attempt],
-                options.signal
+                error instanceof CloudRoomHttpError
+                    ? (error.retryAfterMs ?? 0)
+                    : 0
             );
+            await waitForRetry(retryDelayMs, options.signal);
             attempt += 1;
             continue;
         }
@@ -1908,7 +2035,8 @@ async function publishCloudDocumentPart(
                 code: refusal?.code,
                 retryable: refusal?.retryable,
                 seq: refusal?.seq ?? options.seq,
-                refusedSeq: refusal?.refusedSeq
+                refusedSeq: refusal?.refusedSeq,
+                retryAfterMs: parseRetryAfterMs(response.headers)
             }
         );
         if (

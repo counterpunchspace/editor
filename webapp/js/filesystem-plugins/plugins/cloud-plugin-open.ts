@@ -1,10 +1,9 @@
 /** CloudPlugin openAsset / hydrate pipeline. */
 import {
     abortSignalWithTimeout,
+    canReuseRoomToken,
     CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
     rememberLoadedDocumentLogCursors,
-    ROOM_TOKEN_REUSE_MIN_TTL_MS,
-    roomTokenExpiresAt,
     sha256Hex,
     type CloudShardIoOptions
 } from '../../cloud-adapter-support';
@@ -731,11 +730,9 @@ export const cloudPluginOpenMethods = {
                             ),
                             'open-hydrate'
                         );
-                        const liveTokenResponse =
-                            roomTokenExpiresAt(token) >
-                            Date.now() + ROOM_TOKEN_REUSE_MIN_TTL_MS
-                                ? { token, roomUrl }
-                                : await this._fetchRoomToken(assetId);
+                        const liveTokenResponse = canReuseRoomToken(token)
+                            ? { token, roomUrl }
+                            : await this._fetchRoomToken(assetId);
                         if (this._activeAssetId !== assetId || isSuperseded()) {
                             clearPendingBootstrapGlobals();
                             resolve();

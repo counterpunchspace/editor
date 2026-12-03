@@ -2979,21 +2979,31 @@ export class CloudAdapter implements FileSystemAdapter {
                             const httpStatus = httpStatusMatch
                                 ? Number(httpStatusMatch[1])
                                 : null;
-                            const terminalSeedFailure =
-                                isTerminalDocumentError(err) ||
+                            const isSeedAuthExpired =
+                                httpStatus === 401 ||
                                 (err instanceof CloudRoomHttpError &&
-                                    !isTransientRoomHttpAnswer(err)) ||
-                                seedErr === 'no bridge state to seed' ||
-                                seedErr === 'seed size mismatch' ||
-                                seedErr === 'seed digest mismatch' ||
-                                seedErr === 'checkpoint size mismatch' ||
-                                seedErr === 'checkpoint digest mismatch' ||
-                                (httpStatus !== null &&
-                                    httpStatus >= 400 &&
-                                    httpStatus < 500 &&
-                                    httpStatus !== 408 &&
-                                    httpStatus !== 409 &&
-                                    httpStatus !== 429);
+                                    err.status === 401);
+                            const terminalSeedFailure =
+                                !isSeedAuthExpired &&
+                                (isTerminalDocumentError(err) ||
+                                    (err instanceof CloudRoomHttpError &&
+                                        !isTransientRoomHttpAnswer(err)) ||
+                                    seedErr === 'no bridge state to seed' ||
+                                    seedErr === 'seed size mismatch' ||
+                                    seedErr === 'seed digest mismatch' ||
+                                    seedErr === 'checkpoint size mismatch' ||
+                                    seedErr === 'checkpoint digest mismatch' ||
+                                    (httpStatus !== null &&
+                                        httpStatus >= 400 &&
+                                        httpStatus < 500 &&
+                                        httpStatus !== 408 &&
+                                        httpStatus !== 409 &&
+                                        httpStatus !== 429));
+                            if (isSeedAuthExpired) {
+                                // Expired cached token: force a fresh token on
+                                // reconnect instead of failing closed.
+                                this._staleAccessPending = true;
+                            }
                             if (terminalSeedFailure) {
                                 console.error(
                                     `CloudAdapter: HTTP seed failed (${seedErr})`
@@ -3045,6 +3055,9 @@ export class CloudAdapter implements FileSystemAdapter {
                             'server-upgrade-required'
                         );
                     } else {
+                        // Force a fresh room token on reconnect instead of
+                        // reusing the rejected cached token for CREDENTIAL_REUSE_MS.
+                        this._staleAccessPending = true;
                         this._setStatus('error', detail);
                         this._requestSocketClose(
                             this._ws,
@@ -5152,6 +5165,14 @@ export class CloudAdapter implements FileSystemAdapter {
                     'reconnect-bootstrap-failed'
                 );
                 return;
+            }
+            if (
+                error instanceof CloudRoomHttpError &&
+                (error.status === 401 || error.status === 403)
+            ) {
+                // Force a fresh room token on the next attempt instead of
+                // reusing the rejected cached token for CREDENTIAL_REUSE_MS.
+                this._staleAccessPending = true;
             }
             const msg = error instanceof Error ? error.message : String(error);
             console.warn(

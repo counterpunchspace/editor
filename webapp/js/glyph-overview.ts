@@ -965,13 +965,45 @@ class GlyphOverview extends GlyphOverviewView {
      * The cascade would skip the missing dependents and leave them stale.
      */
     private canEditSparseGlyphs(glyphNames: string[]): boolean {
-        return !glyphNames.some((name) => this.needsSparseDownload(name));
+        if (!glyphNames.length) {
+            return true;
+        }
+        for (const name of glyphNames) {
+            if (
+                !this.isGlyphHydrated(name) ||
+                this.isSparseHiddenSupportGlyph(name)
+            ) {
+                return false;
+            }
+        }
+        return (
+            (window.patchSyncEngine?.listSparseWriteBlockers?.(glyphNames)
+                ?.length ?? 0) === 0
+        );
     }
 
     private async hydrateSelectedUnhydratedGlyphs(): Promise<void> {
-        const seedNames = this.getSelectedGlyphNames().filter((name) =>
-            this.needsSparseDownload(name)
-        );
+        const selectedNames = this.getSelectedGlyphNames();
+        if (!selectedNames.length) {
+            return;
+        }
+        const unhydratedOrHidden: string[] = [];
+        const hydrated: string[] = [];
+        for (const name of selectedNames) {
+            if (
+                !this.isGlyphHydrated(name) ||
+                this.isSparseHiddenSupportGlyph(name)
+            ) {
+                unhydratedOrHidden.push(name);
+            } else {
+                hydrated.push(name);
+            }
+        }
+        const blockers = hydrated.length
+            ? (window.patchSyncEngine?.listSparseWriteBlockers?.(hydrated) ??
+              [])
+            : [];
+        const seedNames = [...new Set([...unhydratedOrHidden, ...blockers])];
         if (!seedNames.length) {
             return;
         }

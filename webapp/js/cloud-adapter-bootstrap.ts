@@ -3,6 +3,7 @@ import {
     CloudRoomHttpError,
     cloudRefusalFromBody,
     HYDRATE_PACK_FETCH_TIMEOUT_MS,
+    parseRetryAfterMs,
     readRoomErrorBody,
     shouldRetryHydrateTransport,
     waitForRetry
@@ -231,7 +232,8 @@ async function fetchCloudShardStateWithRetry<T>(
                 {
                     status: response.status,
                     code: body?.code,
-                    retryable: body?.retryable
+                    retryable: body?.retryable,
+                    retryAfterMs: parseRetryAfterMs(response.headers)
                 }
             );
         } catch (error) {
@@ -244,7 +246,13 @@ async function fetchCloudShardStateWithRetry<T>(
             ) {
                 throw error;
             }
-            await waitForRetry(100 * 2 ** attempt, options.signal);
+            const delayMs = Math.max(
+                100 * 2 ** attempt,
+                error instanceof CloudRoomHttpError
+                    ? (error.retryAfterMs ?? 0)
+                    : 0
+            );
+            await waitForRetry(delayMs, options.signal);
         }
     }
 }
