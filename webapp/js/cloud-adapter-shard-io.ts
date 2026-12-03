@@ -119,6 +119,26 @@ type PackStreamError = {
     shardId: string;
 };
 
+function parsePackErrorFrame(
+    frame: PackFrame,
+    channel: 'pack seed failed' | 'pack hydrate failed',
+    defaultMessage: string
+): PackStreamError {
+    const receipt = frame.receipt || {};
+    const message =
+        typeof receipt.error === 'string' ? receipt.error : defaultMessage;
+    const shardId = String(receipt.shardId || frame.shardId || '');
+    logCloudPackFailure(channel, {
+        phase: typeof receipt.phase === 'string' ? receipt.phase : 'pack',
+        status: receipt.status,
+        code: receipt.code,
+        shardId,
+        message,
+        debug: receipt.debug
+    });
+    return { message, receipt, shardId };
+}
+
 function errorFromPackErrorFrame(
     packError: PackStreamError,
     options?: { fallbackStatus?: number; requireTransientCode?: boolean }
@@ -909,22 +929,13 @@ export const cloudAdapterShardIoMethods = {
         onError: (error: PackStreamError) => void
     ): void {
         if (frame.type === PACK_FRAME_TYPE.ERROR) {
-            const receipt = frame.receipt || {};
-            const message =
-                typeof receipt.error === 'string'
-                    ? receipt.error
-                    : 'shard pack seed failed';
-            const errorShardId = String(receipt.shardId || frame.shardId || '');
-            logCloudPackFailure('pack seed failed', {
-                phase:
-                    typeof receipt.phase === 'string' ? receipt.phase : 'pack',
-                status: receipt.status,
-                code: receipt.code,
-                shardId: errorShardId,
-                message,
-                debug: receipt.debug
-            });
-            onError({ message, receipt, shardId: errorShardId });
+            onError(
+                parsePackErrorFrame(
+                    frame,
+                    'pack seed failed',
+                    'shard pack seed failed'
+                )
+            );
             return;
         }
         if (frame.type !== PACK_FRAME_TYPE.RECEIPT || !frame.receipt) {
@@ -1021,10 +1032,7 @@ export const cloudAdapterShardIoMethods = {
                 ) {
                     throw error;
                 }
-                if (
-                    error instanceof Error &&
-                    error.name === 'CloudRefusalError'
-                ) {
+                if (error instanceof CloudRefusalError) {
                     throw error;
                 }
                 if (attempt < 2) {
@@ -1319,30 +1327,11 @@ export const cloudAdapterShardIoMethods = {
                 if (value) {
                     for (const frame of parser.push(value)) {
                         if (frame.type === PACK_FRAME_TYPE.ERROR) {
-                            const receipt = frame.receipt || {};
-                            const message =
-                                typeof receipt.error === 'string'
-                                    ? receipt.error
-                                    : 'shard pack hydrate failed';
-                            const errorShardId = String(
-                                receipt.shardId || frame.shardId || ''
+                            packError = parsePackErrorFrame(
+                                frame,
+                                'pack hydrate failed',
+                                'shard pack hydrate failed'
                             );
-                            packError = {
-                                message,
-                                receipt,
-                                shardId: errorShardId
-                            };
-                            logCloudPackFailure('pack hydrate failed', {
-                                phase:
-                                    typeof receipt.phase === 'string'
-                                        ? receipt.phase
-                                        : 'pack',
-                                status: receipt.status,
-                                code: receipt.code,
-                                shardId: errorShardId,
-                                message,
-                                debug: receipt.debug
-                            });
                         } else if (frame.type === PACK_FRAME_TYPE.DEFERRED) {
                             const ids = frame.receipt?.shardIds;
                             if (Array.isArray(ids)) {

@@ -487,6 +487,7 @@ export class CloudPlugin extends FilesystemPlugin {
         // Signing in from anywhere replaces the signed-out cloud panel
         // with the font list, without a page reload.
         window.addEventListener('authStateChanged', (event) => {
+            this._eligibility = null;
             const detail = (event as CustomEvent<{ isAuthenticated: boolean }>)
                 .detail;
             if (detail?.isAuthenticated) {
@@ -1756,15 +1757,16 @@ export class CloudPlugin extends FilesystemPlugin {
         this._glyphRevisionFeedUnsubscribe =
             bridge.onGlyphRevisionFeed?.((glyphIds, { initial }) => {
                 if (initial) {
-                    this._seenGlyphRevisions = new Map(
-                        (bridge.listGlyphRevisionTokens?.() ?? []).map(
-                            (token) => [token.glyphId, token.revision]
-                        )
-                    );
-                    this._glyphRevisionSnapshotReady = true;
                     if (bridge.hasSparseWorkingSet?.()) {
+                        this._seenGlyphRevisions =
+                            buildGlyphRevisionTokenMap(bridge);
+                        this._glyphRevisionSnapshotReady = true;
                         return;
                     }
+                    // `_catchUpFromCoreRevisionMap` builds `_seenGlyphRevisions`
+                    // once and sets `_glyphRevisionSnapshotReady = true`
+                    // without treating the initial snapshot as `changed`.
+                    this._glyphRevisionSnapshotReady = false;
                     this._catchUpFromCoreRevisionMap();
                     return;
                 }

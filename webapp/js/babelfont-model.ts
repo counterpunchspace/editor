@@ -12424,6 +12424,10 @@ export class Glyph extends ArrayElementBase {
         assertModelMutationAllowed();
         const old = this.data.codepoints;
         this.data.codepoints = value;
+        const font = this.parent() as Font | null;
+        if (font) {
+            glyphCodepointIndexCache.delete(font);
+        }
         recordAndMarkDirty(this, 'codepoints', old, value);
     }
 
@@ -14237,6 +14241,19 @@ export function writePluginSettingValue(
     values[settingId] = value;
 }
 
+type GlyphCodepointIndexEntry = {
+    source: Unsafe[];
+    index: Map<number, number>;
+    duplicates: Set<number> | null;
+};
+
+/**
+ * Self-verifying lazy codepoint → first glyph index cache per `Font`.
+ * Kept module-private so `Glyph.codepoints` can invalidate it without
+ * exposing new methods on `Font`.
+ */
+const glyphCodepointIndexCache = new WeakMap<Font, GlyphCodepointIndexEntry>();
+
 export class Font extends ModelBase {
     private _glyphWrappers: Glyph[] | null = null;
     /** The `_data.glyphs` array `_glyphWrappers` index into. Glyph
@@ -15755,6 +15772,7 @@ export class Font extends ModelBase {
         this._glyphNameIndex = null;
         this._glyphNameIndexSource = null;
         this._glyphNameIndexDuplicates = null;
+        glyphCodepointIndexCache.delete(this);
     }
 
     /** Names that occurred more than once at the last rebuild. They always
@@ -16071,9 +16089,53 @@ export class Font extends ModelBase {
      * glyph = font.findGlyphByCodepoint(0x0041)  # Find 'A'
      */
     findGlyphByCodepoint(codepoint: number): Glyph | undefined {
-        const index = this._data.glyphs.findIndex(
+        const glyphsData: Unsafe[] = this._data.glyphs;
+        const entry = glyphCodepointIndexCache.get(this);
+        const indexIsCurrent = !!entry && entry.source === glyphsData;
+        const cached = indexIsCurrent ? entry.index.get(codepoint) : undefined;
+        if (
+            cached !== undefined &&
+            Array.isArray(glyphsData[cached]?.codepoints) &&
+            glyphsData[cached].codepoints.includes(codepoint) &&
+            !entry!.duplicates?.has(codepoint)
+        ) {
+            return this.glyphs[cached];
+        }
+        // Codepoints can be mutated in place on raw data without touching the
+        // index, so a miss or duplicate is confirmed against the live array
+        // and the index is rebuilt only when stale.
+        const index = glyphsData.findIndex(
             (g: Unsafe) => g.codepoints && g.codepoints.includes(codepoint)
         );
+        const isKnownDuplicate =
+            indexIsCurrent && !!entry!.duplicates?.has(codepoint);
+        const indexIsStale =
+            !indexIsCurrent ||
+            (!isKnownDuplicate && (cached !== undefined || index >= 0));
+        if (indexIsStale) {
+            const nextIndex = new Map<number, number>();
+            let duplicates: Set<number> | null = null;
+            for (let i = 0; i < glyphsData.length; i++) {
+                const cps = glyphsData[i]?.codepoints;
+                if (!Array.isArray(cps)) continue;
+                for (let j = 0; j < cps.length; j++) {
+                    const cp = cps[j];
+                    if (typeof cp !== 'number') continue;
+                    if (nextIndex.has(cp)) {
+                        if (nextIndex.get(cp) !== i) {
+                            (duplicates ??= new Set()).add(cp);
+                        }
+                        continue;
+                    }
+                    nextIndex.set(cp, i);
+                }
+            }
+            glyphCodepointIndexCache.set(this, {
+                source: glyphsData,
+                index: nextIndex,
+                duplicates
+            });
+        }
         return index >= 0 ? this.glyphs[index] : undefined;
     }
 

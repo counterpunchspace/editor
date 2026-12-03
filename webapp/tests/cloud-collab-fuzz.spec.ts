@@ -3570,7 +3570,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 changedRoomNames.some((room) => {
                                     const isSocketRoom =
                                         !room.startsWith('glyph/') ||
-                                        downloader.live.has(room);
+                                        downloader.live.includes(
+                                            room.slice('glyph/'.length)
+                                        );
                                     if (!isSocketRoom) {
                                         return false;
                                     }
@@ -4453,6 +4455,10 @@ test.describe('cloud collaboration fuzz', () => {
                                     skew: [0, 0]
                                 });
                             }
+                            const compM1 = compGlyph.findDrawingById?.('M1');
+                            if (compM1) {
+                                compM1.leftMetricsKey = `=${target}`;
+                            }
                             compGlyph.rightMetricsKey = `=${target}`;
                             const station = font.stations.find(
                                 (s: any) => s.id === 'M1'
@@ -4461,6 +4467,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 station.kerning = {
                                     ...station.kerning,
                                     [`${target}:o`]: -25
+                                };
+                                station.kerning_rtl = {
+                                    ...station.kerning_rtl,
+                                    [`${target}:alef-ar`]: -35
                                 };
                             }
                             const firstGroups = JSON.parse(
@@ -4473,6 +4483,16 @@ test.describe('cloud collaboration fuzz', () => {
                                 target
                             ];
                             font.first_kern_groups = firstGroups;
+                            const secondGroups = JSON.parse(
+                                JSON.stringify(font.second_kern_groups ?? {})
+                            );
+                            secondGroups.BEH = [
+                                ...(secondGroups.BEH ?? []).filter(
+                                    (m: string) => m !== target
+                                ),
+                                target
+                            ];
+                            font.second_kern_groups = secondGroups;
                         } finally {
                             bridge.endTransaction();
                         }
@@ -4509,12 +4529,24 @@ test.describe('cloud collaboration fuzz', () => {
                     'metrics key followed glyph rename'
                 ).toBe(`=${renamed}`);
                 expect(
+                    (snapshot.props[referencing] as any)?.layers?.M1?.[4],
+                    'drawing-level leftMetricsKey followed glyph rename'
+                ).toBe(`=${renamed}`);
+                expect(
                     snapshot.kerning.M1?.[`${renamed}:o`],
                     'kerning pair followed glyph rename'
                 ).toBe(-25);
                 expect(
+                    snapshot.kerningRtl.M1?.[`${renamed}:alef-ar`],
+                    'RTL kerning pair followed glyph rename'
+                ).toBe(-35);
+                expect(
                     snapshot.groups.first?.L ?? [],
                     'kerning group followed glyph rename'
+                ).toContain(renamed);
+                expect(
+                    snapshot.groups.second?.BEH ?? [],
+                    'second kerning group followed glyph rename'
                 ).toContain(renamed);
                 expect(snapshot.deps[referencing]?.[renamed]).toBe('both');
                 const width = 400 + delta(50);
@@ -4590,6 +4622,12 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('glyph lifecycle');
                 expect(snapshot.deps[referencing]).toBeUndefined();
                 expect(snapshot.kerning.M1?.[`${renamed}:o`]).toBeUndefined();
+                expect(
+                    snapshot.kerningRtl.M1?.[`${renamed}:alef-ar`]
+                ).toBeUndefined();
+                expect(snapshot.groups.second?.BEH ?? []).not.toContain(
+                    renamed
+                );
                 step++;
             }
 
@@ -4675,33 +4713,64 @@ test.describe('cloud collaboration fuzz', () => {
                     withoutDrawing,
                     'every glyph has a drawing at the new station'
                 ).toEqual([]);
-                record('station lifecycle: I edits its x-height');
+                record(
+                    'station lifecycle: I edits x-height, zones, and script metrics'
+                );
                 await inviteePage.evaluate(async (id) => {
                     const w = window as any;
-                    const station = w.currentFontModel.stations.find(
+                    const idx = (w.currentFontModel.stations ?? []).findIndex(
                         (item: any) => item.id === id
                     );
-                    w.patchSyncEngine.beginTransaction(
-                        'Edit station metrics',
-                        null,
-                        {
-                            compileChangeSource: 'font-info',
-                            compileEditType: null
-                        }
-                    );
-                    try {
-                        station.metrics = {
-                            ...JSON.parse(
-                                JSON.stringify(station.metrics ?? {})
-                            ),
-                            XHeight: 520
-                        };
-                    } finally {
-                        w.patchSyncEngine.endTransaction();
+                    if (idx < 0) {
+                        throw new Error(`Station ${id} not found`);
                     }
+                    w.fontInfoManager.commitStationMetricChanges(
+                        idx,
+                        'Edit station metrics and zones',
+                        [
+                            { key: 'XHeight', value: 520 },
+                            { key: 'XHeight overshoot', value: 16 },
+                            { key: 'CapHeight overshoot', value: 18 },
+                            { key: 'arabic xHeight', value: 460 }
+                        ]
+                    );
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                 }, stationId);
                 snapshot = await checkAll('station lifecycle: edited');
+                {
+                    const editedMetrics = (
+                        ((snapshot.font as any).stations ?? []).find(
+                            (s: any) => s.id === stationId
+                        ) ?? {}
+                    ).metrics;
+                    expect(editedMetrics?.['XHeight overshoot']).toBe(16);
+                    expect(editedMetrics?.['CapHeight overshoot']).toBe(18);
+                    expect(editedMetrics?.['arabic xHeight']).toBe(460);
+                }
+                record('station lifecycle: I removes CapHeight overshoot zone');
+                await inviteePage.evaluate(async (id) => {
+                    const w = window as any;
+                    const idx = (w.currentFontModel.stations ?? []).findIndex(
+                        (item: any) => item.id === id
+                    );
+                    if (idx < 0) {
+                        throw new Error(`Station ${id} not found`);
+                    }
+                    w.fontInfoManager.commitStationMetricChanges(
+                        idx,
+                        'Remove station overshoot zone',
+                        [{ key: 'CapHeight overshoot', value: undefined }]
+                    );
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                }, stationId);
+                snapshot = await checkAll('station lifecycle: zone removed');
+                expect(
+                    (
+                        ((snapshot.font as any).stations ?? []).find(
+                            (s: any) => s.id === stationId
+                        ) ?? {}
+                    ).metrics?.['CapHeight overshoot']
+                ).toBeUndefined();
                 record('station lifecycle: O2 moves new station to wght 550');
                 await ownerSecondPage.evaluate(async (id) => {
                     const w = window as any;
@@ -4730,6 +4799,20 @@ test.describe('cloud collaboration fuzz', () => {
                     M1: snapshot.kerning.M1,
                     M2: snapshot.kerning.M2
                 });
+                const kerningRtlBeforeReorder = JSON.stringify({
+                    M1: snapshot.kerningRtl.M1,
+                    M2: snapshot.kerningRtl.M2
+                });
+                const guidesBeforeReorder = JSON.stringify(
+                    Object.fromEntries(
+                        ((snapshot.font as any).stations ?? [])
+                            .filter((s: any) => s.id === 'M1' || s.id === 'M2')
+                            .sort((a: any, b: any) =>
+                                String(a.id).localeCompare(String(b.id))
+                            )
+                            .map((s: any) => [s.id, s.guides ?? []])
+                    )
+                );
                 await mainPage.evaluate(async (id) => {
                     const w = window as any;
                     const idx = (w.currentFontModel.stations ?? []).findIndex(
@@ -4752,6 +4835,28 @@ test.describe('cloud collaboration fuzz', () => {
                     }),
                     'kerning stayed attached to station IDs across reorder'
                 ).toBe(kerningBeforeReorder);
+                expect(
+                    JSON.stringify({
+                        M1: snapshot.kerningRtl.M1,
+                        M2: snapshot.kerningRtl.M2
+                    }),
+                    'RTL kerning stayed attached to station IDs across reorder'
+                ).toBe(kerningRtlBeforeReorder);
+                expect(
+                    JSON.stringify(
+                        Object.fromEntries(
+                            ((snapshot.font as any).stations ?? [])
+                                .filter(
+                                    (s: any) => s.id === 'M1' || s.id === 'M2'
+                                )
+                                .sort((a: any, b: any) =>
+                                    String(a.id).localeCompare(String(b.id))
+                                )
+                                .map((s: any) => [s.id, s.guides ?? []])
+                        )
+                    ),
+                    'station guides stayed attached to station IDs across reorder'
+                ).toBe(guidesBeforeReorder);
                 record('station lifecycle: O2 removes it');
                 await ownerSecondPage.evaluate(async (id) => {
                     const w = window as any;
@@ -5494,6 +5599,121 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3b-ws-transient: WS tail_full + validator_unavailable ─
+            // Exercises CloudAdapter._holdOutboundTransient (tail_full hold &
+            // in-place resend) and server-busy (validator_unavailable reconnect
+            // & ordered resend) while edits are in-flight.
+            {
+                const station = pick(FUZZ_STATIONS).id;
+                const pair = pick(FUZZ_KERN_PAIRS);
+                const value = delta(8) * 10 + 11;
+                const pContour = contoursOf(P)[0];
+                const pNodesBefore =
+                    pContour !== undefined
+                        ? ((snapshot.glyphs[P] as any)?.M1?.shapes?.[pContour]
+                              ?.nodes ?? [])
+                        : [];
+                const canCheckP =
+                    pContour !== undefined && pNodesBefore.length >= 3;
+                const pN2YBefore = canCheckP ? pNodesBefore[2][1] : 0;
+                record(
+                    `WS transient: O2 sets ${pair}/${station} ${value}, triggers tail_full + validator_unavailable`
+                );
+                await applyFuzzEdit(
+                    ownerSecondPage,
+                    { kind: 'kern', master: station, pair, value },
+                    { awaitCloud: false }
+                );
+                await applyFuzzEdit(ownerSecondPage, outlineEdit('l'), {
+                    awaitCloud: false
+                });
+                const injected = await ownerSecondPage.evaluate(() => {
+                    const session = (window as any).cloudPlugin?._liveSession;
+                    const adapters: Map<string, any> | undefined =
+                        session?._adapters;
+                    let tailFull = 0;
+                    let serverBusy = 0;
+                    if (adapters) {
+                        const core = adapters.get('font-core');
+                        if (core?._handleMessage) {
+                            core._handleMessage(
+                                JSON.stringify({
+                                    type: 'error',
+                                    code: 'tail_full',
+                                    retryable: true,
+                                    seq: core._seq ?? null,
+                                    message: 'tail_full'
+                                })
+                            );
+                            tailFull += 1;
+                        }
+                        for (const [docId, adapter] of adapters) {
+                            if (
+                                docId.startsWith('glyph:') &&
+                                adapter?._handleMessage &&
+                                adapter?._ws?.readyState === WebSocket.OPEN
+                            ) {
+                                adapter._handleMessage(
+                                    JSON.stringify({
+                                        type: 'error',
+                                        code: 'validator_unavailable',
+                                        message: 'validator_unavailable'
+                                    })
+                                );
+                                serverBusy += 1;
+                                break;
+                            }
+                        }
+                    }
+                    return { tailFull, serverBusy };
+                });
+                expect(
+                    injected.tailFull,
+                    'WS transient: triggered tail_full hold on font-core'
+                ).toBeGreaterThan(0);
+                if (canCheckP) {
+                    record(`WS transient: M moves ${P}/M1 node 2 by (0, -5)`);
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'outline',
+                        glyph: P,
+                        master: 'M1',
+                        shape: pContour,
+                        node: 2,
+                        dx: 0,
+                        dy: -5
+                    });
+                }
+                await waitForCloudLiveIdle(ownerSecondPage, 120000);
+                await converge(
+                    'after WS tail_full & validator_unavailable',
+                    180000
+                );
+                snapshot = await checkAll(
+                    'after WS tail_full & validator_unavailable'
+                );
+                const o2PendingTransient = await ownerSecondPage.evaluate(
+                    () =>
+                        (window as any).cloudPlugin?._liveSession
+                            ?.pendingSyncCount ?? 0
+                );
+                expect(
+                    o2PendingTransient,
+                    'WS transient: O2 WAL drained cleanly'
+                ).toBe(0);
+                expect(
+                    snapshot.kerning[station]?.[pair],
+                    'WS transient: O2 kerning edit survived'
+                ).toBe(value);
+                if (canCheckP) {
+                    expect(
+                        (snapshot.glyphs[P] as any).M1.shapes[pContour]
+                            .nodes[2][1],
+                        'WS transient: M node 2 Y survived'
+                    ).toBe(pN2YBefore - 5);
+                }
+                step++;
+            }
+
             // ── Phase 3c: a window closes with unsent edits, then reopens ─
             // Offline, so a glyph-shard edit (p/M1 vertical move, FH-42), a
             // kerning edit, and a cross-shard dependsOn glyph-add + component
@@ -5650,10 +5870,11 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 3d: linked window edits while its main is offline ──
-            // I+L2 share inviteeContext: taking it offline tests L2's WAL
-            // relay through I while M concurrently edits another node of the
-            // same glyph online; both edits must merge on reconnect.
+            // ── Phase 3d: linked window edits + shared-history undo while main is offline ─
+            // I moves p/M1 node 0 vertically online, converges, then I+L2 go
+            // offline: L2 undoes I's edit (shared history across main+linked)
+            // and moves p/M1 node 1 vertically while M concurrently moves p/M1
+            // node 2 vertically online; on reconnect all 5 windows must merge.
             {
                 const pContour = contoursOf(P)[0];
                 const pNodesBefore =
@@ -5662,19 +5883,32 @@ test.describe('cloud collaboration fuzz', () => {
                               ?.nodes ?? [])
                         : [];
                 if (pContour !== undefined && pNodesBefore.length >= 3) {
-                    const n0Before = [...pNodesBefore[0]];
-                    const n2Before = [...pNodesBefore[2]];
-                    const pProps = (snapshot.props[P] ?? {}) as any;
-                    const pHasM1LeftKey = Boolean(
-                        pProps.leftMetricsKey || pProps.layers?.M1?.[4]
+                    const n0YBefore = pNodesBefore[0][1];
+                    const n1YBefore = pNodesBefore[1][1];
+                    const n2YBefore = pNodesBefore[2][1];
+                    record(
+                        `offline linked relay setup: I moves ${P}/M1 node 0 by (0, 11) online`
                     );
-                    const n0Dx = pHasM1LeftKey ? 0 : 11;
-                    const n2Dx = pHasM1LeftKey ? 0 : -9;
+                    await applyFuzzEdit(inviteePage, {
+                        kind: 'outline',
+                        glyph: P,
+                        master: 'M1',
+                        shape: pContour,
+                        node: 0,
+                        dx: 0,
+                        dy: 11
+                    });
+                    await converge('before I+L2 offline shared undo', 90000);
                     record('I+L2 offline');
                     await inviteeContext.setOffline(true);
                     try {
                         record(
-                            `offline linked relay: L2 moves ${P}/M1 node 0 by (${n0Dx}, -7)`
+                            `offline linked relay: L2 undoes I's ${P}/M1 edit and moves node 1 by (0, -7)`
+                        );
+                        await applyFuzzEdit(
+                            inviteeLinkedPage,
+                            { kind: 'undo', glyph: P, master: 'M1' },
+                            { awaitCloud: false }
                         );
                         await applyFuzzEdit(
                             inviteeLinkedPage,
@@ -5683,14 +5917,14 @@ test.describe('cloud collaboration fuzz', () => {
                                 glyph: P,
                                 master: 'M1',
                                 shape: pContour,
-                                node: 0,
-                                dx: n0Dx,
+                                node: 1,
+                                dx: 0,
                                 dy: -7
                             },
                             { awaitCloud: false }
                         );
                         record(
-                            `while I+L2 offline: M moves ${P}/M1 node 2 by (${n2Dx}, 5)`
+                            `while I+L2 offline: M moves ${P}/M1 node 2 by (0, 5)`
                         );
                         await applyFuzzEdit(mainPage, {
                             kind: 'outline',
@@ -5698,7 +5932,7 @@ test.describe('cloud collaboration fuzz', () => {
                             master: 'M1',
                             shape: pContour,
                             node: 2,
-                            dx: n2Dx,
+                            dx: 0,
                             dy: 5
                         });
                     } finally {
@@ -5707,17 +5941,30 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     await converge('after I+L2 reconnect', 180000);
                     snapshot = await checkAll('after I+L2 offline relay');
+                    const iPendingAfter = await inviteePage.evaluate(
+                        () =>
+                            (window as any).cloudPlugin?._liveSession
+                                ?.pendingSyncCount ?? 0
+                    );
+                    expect(
+                        iPendingAfter,
+                        'I+L2 offline relay: I WAL drained cleanly'
+                    ).toBe(0);
                     const pNodesAfter = (snapshot.glyphs[P] as any).M1.shapes[
                         pContour
                     ].nodes;
                     expect(
-                        pNodesAfter[0].slice(0, 2),
-                        'I+L2 offline relay: L2 node 0 edit survived'
-                    ).toEqual([n0Before[0] + n0Dx, n0Before[1] - 7]);
+                        pNodesAfter[0][1],
+                        'I+L2 offline relay: L2 offline undo of I node 0 survived'
+                    ).toBe(n0YBefore);
                     expect(
-                        pNodesAfter[2].slice(0, 2),
+                        pNodesAfter[1][1],
+                        'I+L2 offline relay: L2 node 1 edit survived'
+                    ).toBe(n1YBefore - 7);
+                    expect(
+                        pNodesAfter[2][1],
                         'I+L2 offline relay: M node 2 edit survived'
-                    ).toEqual([n2Before[0] + n2Dx, n2Before[1] + 5]);
+                    ).toBe(n2YBefore + 5);
                     step++;
                 }
             }
@@ -5824,15 +6071,19 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 3e-rebaseline: HTTP 409 rebaseline_required + 401 token refresh ─
+            // ── Phase 3e-rebaseline: HTTP 409 rebaseline_required + /state 503 + 401 + abort ─
             // Injects 1 transient 409 { code: 'rebaseline_required' } on I's
-            // GET /live (exercising applyCertifiedCheckpoint /state fallback)
-            // and 1 transient 401 on O2's POST /live (exercising
-            // _refreshCredentialsOnce + immediate pump retry).
+            // GET /live followed by 1 transient 503 on I's GET /state
+            // (exercising applyCertifiedCheckpoint retry without advancing
+            // afterLogId), plus 1 transient 401 and 1 transport-level abort on
+            // O2's POST /live (exercising _refreshCredentialsOnce + network
+            // retry).
             {
                 const o2Page = windows[2].page;
                 let o2Post401Left = 1;
+                let o2PostAbortLeft = 1;
                 let iGet409Left = 1;
+                let iState503Left = 1;
                 const isBenignRouteError = (err: unknown) => {
                     const msg =
                         err instanceof Error ? err.message : String(err);
@@ -5842,19 +6093,23 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 const o2AuthHandler = async (route: any) => {
                     try {
-                        if (
-                            route.request().method() === 'POST' &&
-                            o2Post401Left > 0
-                        ) {
-                            o2Post401Left -= 1;
-                            await route.fulfill({
-                                status: 401,
-                                contentType: 'application/json',
-                                body: JSON.stringify({
-                                    error: 'Room token expired'
-                                })
-                            });
-                            return;
+                        if (route.request().method() === 'POST') {
+                            if (o2Post401Left > 0) {
+                                o2Post401Left -= 1;
+                                await route.fulfill({
+                                    status: 401,
+                                    contentType: 'application/json',
+                                    body: JSON.stringify({
+                                        error: 'Room token expired'
+                                    })
+                                });
+                                return;
+                            }
+                            if (o2PostAbortLeft > 0) {
+                                o2PostAbortLeft -= 1;
+                                await route.abort('failed');
+                                return;
+                            }
                         }
                         await route.fallback();
                     } catch (err) {
@@ -5887,10 +6142,37 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                 };
-                record('transient HTTP 409 rebaseline_required + 401 refresh');
+                const iState503Handler = async (route: any) => {
+                    try {
+                        if (
+                            route.request().method() === 'GET' &&
+                            iState503Left > 0
+                        ) {
+                            iState503Left -= 1;
+                            await route.fulfill({
+                                status: 503,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    code: 'tail_full',
+                                    retryable: true
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                record(
+                    'transient HTTP 409 rebaseline_required + /state 503 + 401 + abort'
+                );
                 try {
                     await o2Page.route('**/live*', o2AuthHandler);
                     await inviteePage.route('**/live*', iRebaselineHandler);
+                    await inviteePage.route('**/state*', iState503Handler);
                     const rebaselinePlan: Array<[FuzzWindow, FuzzEdit]> = [
                         [windows[2], outlineEdit('o')],
                         [windows[0], outlineEdit(P)],
@@ -5905,7 +6187,7 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     await waitForCloudLiveIdle(o2Page, 120000);
                     await converge(
-                        'after HTTP 409 rebaseline_required + 401 refresh',
+                        'after HTTP 409 rebaseline_required + /state 503 + 401 + abort',
                         180000
                     );
                 } finally {
@@ -5915,9 +6197,12 @@ test.describe('cloud collaboration fuzz', () => {
                     await inviteePage
                         .unroute('**/live*', iRebaselineHandler)
                         .catch(() => {});
+                    await inviteePage
+                        .unroute('**/state*', iState503Handler)
+                        .catch(() => {});
                 }
                 snapshot = await checkAll(
-                    'after HTTP 409 rebaseline_required + 401 refresh'
+                    'after HTTP 409 rebaseline_required + /state 503 + 401 + abort'
                 );
                 const o2PendingRebase = await o2Page.evaluate(
                     () =>
@@ -5999,6 +6284,63 @@ test.describe('cloud collaboration fuzz', () => {
                         record(`while O2 evicted: M ${describeFuzzEdit(edit)}`);
                         await applyFuzzEdit(mainPage, edit);
                     }
+                    // Exercise on-demand sparse hydration & sparse-rename
+                    // dependent hydration while O2 stays in sparse mode:
+                    // `idieresis` depends on `dieresiscomb` and is evicted, so
+                    // `listSparseWriteBlockers(['dieresiscomb'])` reports it
+                    // before `ensureSparseHydration` hydrates both on demand.
+                    const onDemand = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const blockersBefore: string[] =
+                            bridge?.listSparseWriteBlockers?.([
+                                'dieresiscomb'
+                            ]) ?? [];
+                        await w.cloudPlugin?.ensureSparseHydration?.({
+                            glyphNames: ['dieresiscomb'],
+                            purpose: 'ui'
+                        });
+                        const blockersAfter: string[] =
+                            bridge?.listSparseWriteBlockers?.([
+                                'dieresiscomb'
+                            ]) ?? [];
+                        const compDocId =
+                            bridge?.glyphDocumentIdForName?.('idieresis');
+                        const markDocId =
+                            bridge?.glyphDocumentIdForName?.('dieresiscomb');
+                        return {
+                            stillSparse:
+                                bridge?.hasSparseWorkingSet?.() === true,
+                            blockersBefore,
+                            blockersAfter,
+                            compResident: compDocId
+                                ? bridge?.hasResidentGlyphDocument?.(
+                                      compDocId
+                                  ) === true
+                                : false,
+                            markResident: markDocId
+                                ? bridge?.hasResidentGlyphDocument?.(
+                                      markDocId
+                                  ) === true
+                                : false
+                        };
+                    });
+                    expect(
+                        onDemand.stillSparse,
+                        'sparse eviction: O2 stayed sparse during on-demand hydration'
+                    ).toBe(true);
+                    expect(
+                        onDemand.blockersBefore,
+                        'sparse rename blocker detected evicted dependent idieresis'
+                    ).toContain('idieresis');
+                    expect(
+                        onDemand.blockersAfter,
+                        'sparse rename blockers cleared after on-demand hydration'
+                    ).toEqual([]);
+                    expect(
+                        onDemand.markResident && onDemand.compResident,
+                        'sparse eviction: dieresiscomb and idieresis hydrated on demand'
+                    ).toBe(true);
                 } finally {
                     record('sparse eviction: O2 restores full residency');
                     await o2Page
@@ -6409,6 +6751,49 @@ test.describe('cloud collaboration fuzz', () => {
                 await w.patchSyncEngine.waitForPendingCloudCommits?.();
             });
             snapshot = await checkAll('instances reordered and renamed');
+
+            // Verify Font Info set + clear of prototype-getter optional fields
+            // (`font.note`, `instance.linked_style`, `font.custom_ot_values`)
+            // converges cleanly across all 5 windows with zero local divergence.
+            record(
+                'font-info: M sets and clears note, linked_style, and custom_ot_values'
+            );
+            await mainPage.evaluate(async () => {
+                const w = window as any;
+                const mgr = w.fontInfoManager;
+                mgr.commitRootFontFieldValue('note', 'fuzz-temp-note');
+                mgr.commitInstanceFieldValue(0, 'linked_style', 'Regular');
+                mgr.commitCustomOTValue('os2_us_weight_class', 500);
+                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+            });
+            snapshot = await checkAll('font-info optional fields set');
+            expect((snapshot.font as any).info?.note).toBe('fuzz-temp-note');
+            expect(
+                ((snapshot.font as any).instances ?? [])[0]?.linked_style
+            ).toBe('Regular');
+            expect(
+                (snapshot.font as any).info?.custom_ot_values
+                    ?.os2_us_weight_class
+            ).toBe(500);
+            await mainPage.evaluate(async () => {
+                const w = window as any;
+                const mgr = w.fontInfoManager;
+                mgr.commitRootFontFieldValue('note', undefined);
+                mgr.commitInstanceFieldValue(0, 'linked_style', undefined);
+                const otKeys = Object.keys(
+                    w.currentFontModel?.custom_ot_values ?? {}
+                );
+                for (const key of otKeys) {
+                    mgr.commitCustomOTValue(key, undefined);
+                }
+                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+            });
+            snapshot = await checkAll('font-info optional fields cleared');
+            expect((snapshot.font as any).info?.note).toBeNull();
+            expect(
+                ((snapshot.font as any).instances ?? [])[0]?.linked_style
+            ).toBeNull();
+            expect((snapshot.font as any).info?.custom_ot_values).toBeNull();
 
             // ── Phase 5: the cloud kept it all ───────────────────────────
             const freshContext = await newContext(ownerSession);

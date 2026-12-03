@@ -599,6 +599,7 @@ export const cloudPluginCatchUpMethods = {
                     this._activeAssetId !== assetId
                 ) {
                     const sameBridge = this._activeAssetSizeBridge === bridge;
+                    const reenqueueIds: string[] = [];
                     for (const target of targets) {
                         bridge.noteGlyphCatchUpInFlight?.(
                             target.documentId,
@@ -608,7 +609,33 @@ export const cloudPluginCatchUpMethods = {
                             this._glyphCatchUpInFlight.delete(
                                 target.documentId
                             );
+                            if (
+                                this._glyphCatchUpAgain.delete(
+                                    target.documentId
+                                )
+                            ) {
+                                bridge.noteGlyphCatchUpPending?.(
+                                    target.documentId,
+                                    false
+                                );
+                                const glyphId = glyphIdFromDocumentId(
+                                    target.documentId
+                                );
+                                if (glyphId) {
+                                    reenqueueIds.push(glyphId);
+                                }
+                            }
                         }
+                    }
+                    if (
+                        sameBridge &&
+                        reenqueueIds.length &&
+                        this._liveSession &&
+                        this._activeAssetId === assetId
+                    ) {
+                        this._enqueueGlyphCatchUp(reenqueueIds, {
+                            includeUnloaded: true
+                        });
                     }
                     return;
                 }

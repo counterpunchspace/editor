@@ -1153,13 +1153,31 @@ export async function readFuzzConvergeState(
                     return {
                         id: raw.id ?? null,
                         name: plainDefined(raw.name),
-                        location: plainDefined(raw.location)
+                        location: plainDefined(raw.location),
+                        linked_style: raw.linked_style ?? null,
+                        variable: Boolean(raw.variable)
                     };
                 }),
                 info: {
                     version: plainDefined(fontRaw?.version),
                     designer: plainDefined(fontRaw?.names?.designer),
-                    vendor: fontRaw?.custom_ot_values?.os2_vendor_id ?? null
+                    vendor: fontRaw?.custom_ot_values?.os2_vendor_id ?? null,
+                    note: fontRaw?.note ?? null,
+                    custom_ot_values: (() => {
+                        const rawOt = plainDefined(
+                            fontRaw?.custom_ot_values
+                        ) as Record<string, unknown> | null;
+                        if (!rawOt || typeof rawOt !== 'object') {
+                            return null;
+                        }
+                        const keys = Object.keys(rawOt).sort();
+                        if (!keys.length) {
+                            return null;
+                        }
+                        return Object.fromEntries(
+                            keys.map((k) => [k, rawOt[k]])
+                        );
+                    })()
                 }
             };
             const depsEdges: Record<string, Record<string, string>> = {};

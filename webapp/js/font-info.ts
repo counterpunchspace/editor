@@ -931,10 +931,17 @@ function cloneStationRecord(station: Babelfont.Master): Babelfont.Master {
         ),
         metrics: cloneNumericRecord(station.metrics) ?? {},
         kerning: cloneKerningValue(station.kerning) as any,
+        kerning_rtl: cloneKerningValue(station.kerning_rtl) as any,
+        guides: Array.isArray(station.guides)
+            ? cloneJsonValue(station.guides)
+            : undefined,
         custom_ot_values: station.custom_ot_values
             ? ({
                   ...station.custom_ot_values
               } as Babelfont.CustomOTValues)
+            : undefined,
+        format_specific: station.format_specific
+            ? cloneJsonValue(station.format_specific)
             : undefined
     };
 }
@@ -1619,8 +1626,11 @@ class FontInfoManager {
     }
 
     private compileFilterPicker: HTMLElement | null = null;
+    private compileFilterPickerEscape: ModalEscapeBinding | null = null;
 
     private closeCompileFilterPicker(): void {
+        this.compileFilterPickerEscape?.release();
+        this.compileFilterPickerEscape = null;
         this.compileFilterPicker?.remove();
         this.compileFilterPicker = null;
     }
@@ -1641,12 +1651,6 @@ class FontInfoManager {
         overlay.tabIndex = -1;
         overlay.addEventListener('click', (event) => {
             if (event.target === overlay) {
-                this.closeCompileFilterPicker();
-            }
-        });
-        overlay.addEventListener('keydown', (event) => {
-            if (event.key === 'Escape') {
-                event.preventDefault();
                 this.closeCompileFilterPicker();
             }
         });
@@ -1722,6 +1726,9 @@ class FontInfoManager {
         overlay.appendChild(popup);
         document.body.appendChild(overlay);
         this.compileFilterPicker = overlay;
+        this.compileFilterPickerEscape = bindModalEscape(() =>
+            this.closeCompileFilterPicker()
+        );
         close.focus();
     }
 
@@ -2012,6 +2019,7 @@ class FontInfoManager {
 
                 // Escape key clears selection and filters
                 if (
+                    !e.defaultPrevented &&
                     e.key === 'Escape' &&
                     this.isViewActive() &&
                     this.currentTab === 'features'
@@ -6930,7 +6938,7 @@ class FontInfoManager {
         }
 
         if (nextValue === undefined && key === 'linked_style') {
-            delete instance.linked_style;
+            instance.linked_style = undefined;
             return;
         }
 
@@ -7225,7 +7233,10 @@ class FontInfoManager {
             oldValue:
                 previousStations.length > 0 ? previousStations : undefined,
             newValue: clonedNextStations,
-            applyLocal: () => this.applyLocalStationsList(clonedNextStations),
+            applyLocal: () =>
+                this.applyLocalStationsList(
+                    clonedNextStations.map(cloneStationRecord)
+                ),
             markDirtyKey: 'font-info-stations-list',
             refresh: () => {
                 this.forceRefreshVisibleStationsContent();
@@ -9009,7 +9020,7 @@ class FontInfoManager {
         }
 
         if (nextValue === undefined && key === 'note') {
-            delete font.note;
+            font.note = undefined;
             return;
         }
 
@@ -9162,7 +9173,7 @@ class FontInfoManager {
             if (customOTValues) {
                 delete customOTValues[key];
                 if (Object.keys(customOTValues).length === 0) {
-                    delete font.custom_ot_values;
+                    font.custom_ot_values = undefined;
                 }
             }
             return;

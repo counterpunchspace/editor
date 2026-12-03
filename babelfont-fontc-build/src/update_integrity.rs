@@ -27,9 +27,7 @@ pub(crate) const BROKEN_DOCUMENT_ERROR: &str = "BrokenDocumentError";
 static BROKEN_DOCUMENTS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 fn lock_broken_documents() -> std::sync::MutexGuard<'static, Option<HashMap<String, String>>> {
-    BROKEN_DOCUMENTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::lock_unpoisoned(&BROKEN_DOCUMENTS)
 }
 
 fn clock_gap(document_id: &str, detail: String) -> String {

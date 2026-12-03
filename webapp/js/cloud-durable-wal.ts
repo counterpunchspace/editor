@@ -198,6 +198,11 @@ export class CloudDurableWal {
     private _records = new Map<string, CloudWalRecord>();
     /** Lazily built set of pending clientTransactionIds; nulled on any `_records` mutation. */
     private _pendingTxIds: Set<string> | null = null;
+    /** Lazily built pending counts (total + per documentId); nulled alongside `_pendingTxIds`. */
+    private _pendingSummary: {
+        total: number;
+        byDoc: Map<string, number>;
+    } | null = null;
     private _db: IDBDatabase | null = null;
     private _openPromise: Promise<IDBDatabase> | null = null;
     private _changeListeners = new Set<() => void>();
@@ -265,7 +270,7 @@ export class CloudDurableWal {
                     }
                 }
                 if (changed) {
-                    this._pendingTxIds = null;
+                    this._invalidatePendingCaches();
                     if (
                         this._unpersisted.size === 0 &&
                         this._pendingDeletes.size === 0 &&
@@ -302,25 +307,39 @@ export class CloudDurableWal {
         return this._loaded;
     }
 
-    get pendingCount(): number {
-        let count = 0;
-        for (const record of this._records.values()) {
-            if (this._isPending(record)) {
-                count += 1;
+    private _invalidatePendingCaches(): void {
+        this._pendingTxIds = null;
+        this._pendingSummary = null;
+    }
+
+    private _getPendingSummary(): {
+        total: number;
+        byDoc: Map<string, number>;
+    } {
+        if (!this._pendingSummary) {
+            let total = 0;
+            const byDoc = new Map<string, number>();
+            for (const record of this._records.values()) {
+                if (this._isPending(record)) {
+                    total += 1;
+                    byDoc.set(
+                        record.documentId,
+                        (byDoc.get(record.documentId) ?? 0) + 1
+                    );
+                }
             }
+            this._pendingSummary = { total, byDoc };
         }
-        return count;
+        return this._pendingSummary;
+    }
+
+    get pendingCount(): number {
+        return this._getPendingSummary().total;
     }
 
     /** Unacked rows for one room. Adapters share this log, so a glyph row must not count as font-deps work. */
     pendingCountFor(documentId: string): number {
-        let count = 0;
-        for (const record of this._records.values()) {
-            if (record.documentId === documentId && this._isPending(record)) {
-                count += 1;
-            }
-        }
-        return count;
+        return this._getPendingSummary().byDoc.get(documentId) ?? 0;
     }
 
     /**
@@ -677,7 +696,7 @@ export class CloudDurableWal {
                         : []
             );
             this._records.clear();
-            this._pendingTxIds = null;
+            this._invalidatePendingCaches();
             for (const record of records) {
                 const key = recordKey(record);
                 if (!this._ackedKeys.has(key)) {
@@ -931,7 +950,7 @@ export class CloudDurableWal {
                 return;
             }
             this._records.set(stored.key, stored);
-            this._pendingTxIds = null;
+            this._invalidatePendingCaches();
             this._unpersisted.add(stored.key);
             this._health = 'unavailable';
             this._scheduleRecovery();
@@ -956,7 +975,7 @@ export class CloudDurableWal {
             return;
         }
         this._records.set(stored.key, stored);
-        this._pendingTxIds = null;
+        this._invalidatePendingCaches();
         this._markPersisted(writtenKeys);
         if (!this._closed) {
             this._emitChange();
@@ -1060,7 +1079,7 @@ export class CloudDurableWal {
             }
         }
         if (hadLocal) {
-            this._pendingTxIds = null;
+            this._invalidatePendingCaches();
         }
         let deleteError: unknown = null;
         if (persistedKeys.length) {

@@ -1239,22 +1239,23 @@ export async function prepareCompileFilters(
             codepoints: glyph.codepoints,
             ...(boundsOnlyGlyph ? { boundsOnly: true } : {}),
             layers: (glyph.drawings || []).map((drawing) => {
-                const record = needsDrawingData
-                    ? (serializedDrawingRecords.get(drawing) ??
-                      drawingRecord(drawing))
-                    : anchorOnlyDrawingRecord(
-                          drawing as {
-                              id?: string;
-                              is_background?: boolean;
-                              master?: { type?: string; master?: string };
-                              location?: Record<string, number>;
-                              anchors?: Array<{
-                                  name?: string;
-                                  x?: number;
-                                  y?: number;
-                              }>;
-                          }
-                      );
+                const record =
+                    needsDrawingData && !boundsOnlyGlyph
+                        ? (serializedDrawingRecords.get(drawing) ??
+                          drawingRecord(drawing))
+                        : anchorOnlyDrawingRecord(
+                              drawing as {
+                                  id?: string;
+                                  is_background?: boolean;
+                                  master?: { type?: string; master?: string };
+                                  location?: Record<string, number>;
+                                  anchors?: Array<{
+                                      name?: string;
+                                      x?: number;
+                                      y?: number;
+                                  }>;
+                              }
+                          );
                 if (!aboveVowel) {
                     return record;
                 }
@@ -1346,14 +1347,21 @@ export async function prepareCompileFilters(
     };
 
     const drawingUpdates = [
-        ...Object.entries(parsed.drawings || {}).map(([key, drawingData]) => {
-            const separator = key.indexOf('\u001f');
-            return {
-                glyphName: key.slice(0, separator),
-                layerId: key.slice(separator + 1),
-                layerData: drawingData
-            };
-        }),
+        ...Object.entries(parsed.drawings || {}).flatMap(
+            ([key, drawingData]) => {
+                const separator = key.indexOf('\u001f');
+                if (separator <= 0 || separator >= key.length - 1) {
+                    return [];
+                }
+                return [
+                    {
+                        glyphName: key.slice(0, separator),
+                        layerId: key.slice(separator + 1),
+                        layerData: drawingData
+                    }
+                ];
+            }
+        ),
         ...anchorShiftDrawingUpdates(font, parsed.anchorShifts, shiftGlyphMap)
     ];
     return { drawingUpdates, features: parsed.features || '' };

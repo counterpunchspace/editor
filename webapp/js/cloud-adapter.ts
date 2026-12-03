@@ -164,6 +164,7 @@ import {
     TRANSFER_ACTIVITY_HOLD_MS,
     CloudProtocolError,
     CloudRefusalError,
+    CloudRoomHttpError,
     abortSignalWithTimeout,
     ackIsDurable,
     assertAndAssembleContiguousTailFrames,
@@ -172,7 +173,6 @@ import {
     base64ToU8,
     cloudReconnectDelayMs,
     CLOUD_RECONNECT_IDLE_AFTER_ATTEMPTS,
-    dedupeCollaborationMessages,
     getCloudRequestHeaders,
     getDefaultRoomWorkerUrl,
     importCollaborationMessageHistory,
@@ -180,6 +180,7 @@ import {
     CLOUD_SIGNED_OUT_MESSAGE,
     isForbiddenCloudCredentialError,
     isTerminalDocumentError,
+    isTransientRoomHttpAnswer,
     parseRequiredJsonResponse,
     refreshEditorAfterGlyphDocumentCatchUp,
     relayGlyphStateToLinkedWindows,
@@ -426,6 +427,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _outboundPendingTransactionIds = new Map<number, string[]>();
     private _outboundAckSentAtBySeq = new Map<number, number>();
     private _pendingDurabilityMessages: CollaborationMessageEnvelope[] = [];
+    private _pendingDurabilityMessageKeys = new Set<string>();
     /**
      * Unsent rows of this document (from the write-ahead log, or queued)
      * that do not fit on what it holds yet: they build on a change only the
@@ -1037,6 +1039,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._outboundFlushScheduled = false;
         this._outboundPendingTransactionIds.clear();
         this._pendingDurabilityMessages = [];
+        this._pendingDurabilityMessageKeys.clear();
         this._partedOutboundProgress.clear();
         this._hydratedLogIds.clear();
         this._lastSyncCollaborationMessages = undefined;
@@ -1051,6 +1054,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._partedHeldFromLogId = null;
         this._pendingTailFrames = null;
         this._pendingSyncPageMeta = null;
+        this._pendingPageCheckpointLogId = 0;
         this._inboundFlushScheduled = false;
         this._initialServerStateApplied = false;
         this._initialSyncDurable = false;
@@ -1693,6 +1697,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._inboundFlushScheduled = false;
         this._pendingTailFrames = null;
         this._pendingSyncPageMeta = null;
+        this._pendingPageCheckpointLogId = 0;
         this._outboundFlushScheduled = false;
         this._glyphRevisionRequestInFlight = false;
         // Held leading parts are not in the document: the cursor goes back
@@ -1906,6 +1911,7 @@ export class CloudAdapter implements FileSystemAdapter {
         const durableTransactionIds = new Set(clientTransactionIds);
         for (const id of durableTransactionIds) {
             this._seqByTransactionId.delete(id);
+            this._pendingDurabilityMessageKeys.delete(id);
         }
         this._inFlightPackets = this._inFlightPackets.filter(
             (packet) =>
@@ -2677,6 +2683,8 @@ export class CloudAdapter implements FileSystemAdapter {
         this._pendingTailFrames = null;
         const pageMeta = this._pendingSyncPageMeta;
         this._pendingSyncPageMeta = null;
+        const pageCheckpointLogId = this._pendingPageCheckpointLogId;
+        this._pendingPageCheckpointLogId = 0;
         // Page rows come after the cursor, so after any held leading part.
         if (!this._flushHeldParts()) {
             return;
@@ -2689,10 +2697,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._documentId,
                 frames,
                 typeof this._appliedLogId === 'number' && this._appliedLogId > 0
-                    ? Math.max(
-                          this._appliedLogId,
-                          this._pendingPageCheckpointLogId
-                      )
+                    ? Math.max(this._appliedLogId, pageCheckpointLogId)
                     : null,
                 throughLogId
             );
@@ -2967,11 +2972,38 @@ export class CloudAdapter implements FileSystemAdapter {
                                 err instanceof Error
                                     ? err.message
                                     : String(err);
-                            console.error(
-                                `CloudAdapter: HTTP seed failed (${seedErr})`
-                            );
-                            this._terminalCloseDetail = seedErr;
-                            this._setStatus('error', seedErr);
+                            const httpStatusMatch =
+                                /^seed failed:\s*(\d{3})\b/.exec(seedErr);
+                            const httpStatus = httpStatusMatch
+                                ? Number(httpStatusMatch[1])
+                                : null;
+                            const terminalSeedFailure =
+                                isTerminalDocumentError(err) ||
+                                (err instanceof CloudRoomHttpError &&
+                                    !isTransientRoomHttpAnswer(err)) ||
+                                seedErr === 'no bridge state to seed' ||
+                                seedErr === 'seed size mismatch' ||
+                                seedErr === 'seed digest mismatch' ||
+                                seedErr === 'checkpoint size mismatch' ||
+                                seedErr === 'checkpoint digest mismatch' ||
+                                (httpStatus !== null &&
+                                    httpStatus >= 400 &&
+                                    httpStatus < 500 &&
+                                    httpStatus !== 408 &&
+                                    httpStatus !== 409 &&
+                                    httpStatus !== 429);
+                            if (terminalSeedFailure) {
+                                console.error(
+                                    `CloudAdapter: HTTP seed failed (${seedErr})`
+                                );
+                                this._terminalCloseDetail = seedErr;
+                                this._setStatus('error', seedErr);
+                            } else {
+                                console.warn(
+                                    `CloudAdapter: transient HTTP seed failure (${seedErr}); will reconnect`
+                                );
+                                this._setStatus('connecting', seedErr);
+                            }
                             this._requestSocketClose(
                                 this._ws,
                                 CLIENT_RECONNECT_CLOSE_CODE,
@@ -3065,6 +3097,7 @@ export class CloudAdapter implements FileSystemAdapter {
                         serverStateVector: serverSV
                     };
                     this._pendingTailFrames = [];
+                    this._pendingPageCheckpointLogId = 0;
                     break;
                 }
 
@@ -4370,11 +4403,27 @@ export class CloudAdapter implements FileSystemAdapter {
         if (!envelopes.length) {
             return;
         }
-
-        this._pendingDurabilityMessages = dedupeCollaborationMessages([
-            ...this._pendingDurabilityMessages,
-            ...envelopes
-        ]);
+        // Keep the companion key set aligned if tests or callers replaced
+        // `_pendingDurabilityMessages` directly.
+        if (
+            this._pendingDurabilityMessageKeys.size !==
+            this._pendingDurabilityMessages.length
+        ) {
+            this._pendingDurabilityMessageKeys.clear();
+            for (const existing of this._pendingDurabilityMessages) {
+                this._pendingDurabilityMessageKeys.add(
+                    collaborationMessageKey(existing)
+                );
+            }
+        }
+        for (const envelope of envelopes) {
+            const key = collaborationMessageKey(envelope);
+            if (this._pendingDurabilityMessageKeys.has(key)) {
+                continue;
+            }
+            this._pendingDurabilityMessageKeys.add(key);
+            this._pendingDurabilityMessages.push(envelope);
+        }
     }
 
     private _reconcileDurableCollaborationMessageHistory(

@@ -575,13 +575,6 @@ export type BoundaryCrossingStats = {
     fullFontCrossings: number;
 };
 
-/**
- * Shared empty fingerprint baseline map. Returned by the (now no-op)
- * `getDrawingFingerprintsFromStoredJson` to avoid re-parsing the
- * megabyte-scale `babelfontJson` on every commit batch.
- */
-const EMPTY_FINGERPRINT_MAP: Map<string, string> = new Map();
-
 class FontDataIntegrityError extends Error {
     constructor(message: string) {
         super(message);
@@ -6251,29 +6244,6 @@ class FontManager {
         return JSON.stringify(this.normalizeDrawingForRust(drawingData));
     }
 
-    /**
-     * Baseline fingerprints for changed-drawing detection.
-     *
-     * Historically this parsed the entire `currentFont.babelfontJson`
-     * (multi-megabyte JSON) on every commit batch — a steady ~50-100ms
-     * cost per edit even though the only baseline that matters is
-     * "what is currently in the Rust worker cache". That state is
-     * already tracked incrementally in `workerDrawingFingerprintCache`:
-     * it is cleared whenever the worker cache is fully reseeded
-     * (`storeFontJson`/`forceFullWorkerCacheUpdate` via
-     * {@link recordFullFontCrossing}) and updated on every successful
-     * `forwardWorkerYjsUpdate` batch. Returning an empty Map here
-     * keeps the logic correct (a missing fingerprint forces the drawing
-     * to be included in the next batch — the safe fallback) while
-     * removing the per-commit JSON.parse from the hot path entirely.
-     * See COMPILATION_EDIT_POLICY.md.
-     */
-    private getDrawingFingerprintsFromStoredJson(
-        _glyphNames: Iterable<string>
-    ): Map<string, string> {
-        return EMPTY_FINGERPRINT_MAP;
-    }
-
     /** Build a full binary Yjs snapshot from the current in-memory font data for worker refreshes. */
     private buildWorkerYjsStateFromCurrentFont(): Uint8Array | null {
         const bridge = window.patchSyncEngine;
@@ -6309,7 +6279,7 @@ class FontManager {
         return this.buildWorkerYjsStateFromCurrentFont();
     }
 
-    buildWorkerSeedDocumentSet(): Array<{
+    buildWorkerSeedDocumentSet(options?: { copyBytes?: boolean }): Array<{
         documentId: string;
         bytes: Uint8Array;
     }> | null {
@@ -6317,6 +6287,7 @@ class FontManager {
             | (typeof window.patchSyncEngine & {
                   encodeDocumentSet?: (options?: {
                       excludeGlyphIds?: ReadonlySet<string>;
+                      copyBytes?: boolean;
                   }) => Array<{
                       documentId: string;
                       bytes: Uint8Array;
@@ -6336,8 +6307,18 @@ class FontManager {
                 }
             }
         }
+        const encodeOptions: {
+            excludeGlyphIds?: ReadonlySet<string>;
+            copyBytes?: boolean;
+        } = {};
+        if (excludeGlyphIds) {
+            encodeOptions.excludeGlyphIds = excludeGlyphIds;
+        }
+        if (options?.copyBytes === false) {
+            encodeOptions.copyBytes = false;
+        }
         const shards = bridge?.encodeDocumentSet?.(
-            excludeGlyphIds ? { excludeGlyphIds } : undefined
+            Object.keys(encodeOptions).length > 0 ? encodeOptions : undefined
         );
         if (!shards?.length) {
             return null;
@@ -6785,7 +6766,9 @@ class FontManager {
             );
         }
         const documentSet = window.patchSyncEngine?.encodeDocumentSet?.();
-        const bridgeState = window.patchSyncEngine?.encodeBridgeState?.();
+        const bridgeState = documentSet?.length
+            ? null
+            : window.patchSyncEngine?.encodeBridgeState?.();
         if (
             (!documentSet?.length && !bridgeState?.length) ||
             !fontCompilation
@@ -7329,9 +7312,6 @@ class FontManager {
             }
         }
         const glyphNameList = Array.from(glyphNames);
-        const storedJsonFingerprints = options?.skipFingerprintBaseline
-            ? new Map<string, string>()
-            : this.getDrawingFingerprintsFromStoredJson(glyphNameList);
         const sourceGlyphName =
             window.glyphCanvas?.outlineEditor?.currentGlyphName ||
             window.glyphCanvas?.getCurrentGlyphName?.() ||
@@ -7347,9 +7327,7 @@ class FontManager {
                 : null;
 
         for (const glyphName of glyphNameList) {
-            const modelGlyph = currentFont.fontModel?.glyphs?.find(
-                (entry: any) => entry?.name === glyphName
-            );
+            const modelGlyph = currentFont.fontModel?.findGlyph(glyphName);
             const storedGlyph = this.getGlyph(glyphName);
             if (!modelGlyph || !storedGlyph?.layers) {
                 return null;
@@ -7428,9 +7406,7 @@ class FontManager {
                     const baselineFingerprint =
                         this.workerDrawingFingerprintCache.get(
                             fingerprintKey
-                        ) ??
-                        storedJsonFingerprints.get(fingerprintKey) ??
-                        null;
+                        ) ?? null;
 
                     if (
                         !(

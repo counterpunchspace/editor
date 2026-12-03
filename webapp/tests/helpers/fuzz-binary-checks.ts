@@ -458,9 +458,6 @@ export async function collectBinaryFacts(
             ): Promise<string> => {
                 if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
                     const input =
-                        inputBytes.byteOffset === 0 &&
-                        inputBytes.byteLength ===
-                            inputBytes.buffer.byteLength &&
                         inputBytes.buffer instanceof ArrayBuffer
                             ? inputBytes
                             : (() => {
@@ -1202,7 +1199,9 @@ export async function collectBinaryFacts(
             }
             if (onlySeedHash) {
                 const documents =
-                    w.fontManager?.buildWorkerSeedDocumentSet?.() ?? null;
+                    w.fontManager?.buildWorkerSeedDocumentSet?.({
+                        copyBytes: false
+                    }) ?? null;
                 const seedHash = await hashDocumentSet(documents);
                 return {
                     ...empty,
@@ -1356,15 +1355,20 @@ export async function collectBinaryFacts(
                             ...(tiles ? { tiles } : {})
                         };
                     }
-                    const documents =
-                        w.fontManager.buildWorkerSeedDocumentSet();
-                    const seedHash = await hashDocumentSet(documents);
                     if (skipFreshCompile) {
+                        const documents =
+                            w.fontManager.buildWorkerSeedDocumentSet({
+                                copyBytes: false
+                            });
+                        const seedHashPromise = hashDocumentSet(documents);
                         const editingOutlines = shapeEditingBytesCached(
                             editingBytes,
                             readOutlines
                         );
-                        const tiles = await tilesPromise;
+                        const [seedHash, tiles] = await Promise.all([
+                            seedHashPromise,
+                            tilesPromise
+                        ]);
                         return {
                             ...empty,
                             compiledOutlines: {
@@ -1377,6 +1381,9 @@ export async function collectBinaryFacts(
                             ...(tiles ? { tiles } : {})
                         };
                     }
+                    const documents =
+                        w.fontManager.buildWorkerSeedDocumentSet();
+                    const seedHash = await hashDocumentSet(documents);
                     await w.fullFontCompilation.seedWorkerDocumentSet(
                         documents
                     );
@@ -1463,79 +1470,65 @@ export async function collectBinaryFacts(
                     reusedBinaryFromSeedCache = cachedFresh.binary;
                 }
                 matchedSeedCacheEntry = cachedFresh;
-            } else {
-                try {
-                    const documents =
-                        w.fontManager.buildWorkerSeedDocumentSet();
-                    if (readOutlines) {
-                        seedHash = await hashDocumentSet(documents);
-                    }
-                    const seedHit = readOutlines
-                        ? lookupFreshBySeedHash(seedHash)
-                        : null;
-                    if (readOutlines && seedHit?.bytes instanceof Uint8Array) {
-                        bytes = seedHit.bytes;
-                        if (typeof seedHit.hash === 'string') {
-                            binaryHash = seedHit.hash;
+            }
+            const compileBytesPromise = (async () => {
+                if (!matchedSeedCacheEntry) {
+                    try {
+                        const documents =
+                            w.fontManager.buildWorkerSeedDocumentSet();
+                        if (readOutlines) {
+                            seedHash = await hashDocumentSet(documents);
                         }
-                        if (seedHit.binary) {
-                            reusedBinaryFromSeedCache = seedHit.binary;
-                        }
+                        const seedHit = readOutlines
+                            ? lookupFreshBySeedHash(seedHash)
+                            : null;
                         if (
-                            seedHit.freshOutlinesKey === outlinesKey &&
-                            Array.isArray(seedHit.freshOutlines)
+                            readOutlines &&
+                            seedHit?.bytes instanceof Uint8Array
                         ) {
-                            reusedFreshOutlines = seedHit.freshOutlines;
-                        }
-                        cacheStore.last = seedHit;
-                        matchedSeedCacheEntry = seedHit;
-                    } else {
-                        await w.fullFontCompilation.seedWorkerDocumentSet(
-                            documents
-                        );
-                        w.fullFontCompilation.setCompileFeatureOverlay('');
-                        const compiled =
-                            await w.fullFontCompilation.compileCached(
-                                'user',
-                                readOutlines
-                                    ? 'fuzz-fresh.ttf'
-                                    : 'fuzz-binary-check.ttf'
+                            bytes = seedHit.bytes;
+                            if (typeof seedHit.hash === 'string') {
+                                binaryHash = seedHit.hash;
+                            }
+                            if (seedHit.binary) {
+                                reusedBinaryFromSeedCache = seedHit.binary;
+                            }
+                            if (
+                                seedHit.freshOutlinesKey === outlinesKey &&
+                                Array.isArray(seedHit.freshOutlines)
+                            ) {
+                                reusedFreshOutlines = seedHit.freshOutlines;
+                            }
+                            cacheStore.last = seedHit;
+                            matchedSeedCacheEntry = seedHit;
+                        } else {
+                            await w.fullFontCompilation.seedWorkerDocumentSet(
+                                documents
                             );
-                        bytes = new Uint8Array(compiled.result);
+                            w.fullFontCompilation.setCompileFeatureOverlay('');
+                            const compiled =
+                                await w.fullFontCompilation.compileCached(
+                                    'user',
+                                    readOutlines
+                                        ? 'fuzz-fresh.ttf'
+                                        : 'fuzz-binary-check.ttf'
+                                );
+                            bytes = new Uint8Array(compiled.result);
+                        }
+                    } catch (error) {
+                        if (readOutlines) {
+                            clearLastFreshEntry();
+                        }
+                        compileError =
+                            error instanceof Error
+                                ? error.message
+                                : String(error);
                     }
-                } catch (error) {
-                    if (readOutlines) {
-                        clearLastFreshEntry();
-                    }
-                    compileError =
-                        error instanceof Error ? error.message : String(error);
                 }
-            }
-            if (bytes && !binaryHash) {
-                binaryHash = await hashBytes(bytes);
-            }
-            if (!hb || !bytes || !font) {
-                await compileReadyPromise;
-                const composites = checkCompositesNow();
-                const tiles = await tilesPromise;
-                return {
-                    ...empty,
-                    error: compileError ?? 'no compiled font or model',
-                    ...(readOutlines
-                        ? {
-                              compiledOutlines: {
-                                  editing: null,
-                                  fresh: null,
-                                  freshHash: null,
-                                  seedHash,
-                                  error: compileError ?? 'not compiled'
-                              }
-                          }
-                        : {}),
-                    ...(composites ? { composites } : {}),
-                    ...(tiles ? { tiles } : {})
-                };
-            }
+                if (bytes && !binaryHash) {
+                    binaryHash = await hashBytes(bytes);
+                }
+            })();
             const plain = (value: unknown): any => {
                 if (value === undefined || value === null) {
                     return value;
@@ -1576,6 +1569,30 @@ export async function collectBinaryFacts(
                     .sort()
                     .map((axis) => `${axis}=${location[axis]}`)
                     .join(',');
+
+            if (!hb || !font) {
+                await compileBytesPromise;
+                await compileReadyPromise;
+                const composites = checkCompositesNow();
+                const tiles = await tilesPromise;
+                return {
+                    ...empty,
+                    error: compileError ?? 'no compiled font or model',
+                    ...(readOutlines
+                        ? {
+                              compiledOutlines: {
+                                  editing: null,
+                                  fresh: null,
+                                  freshHash: null,
+                                  seedHash,
+                                  error: compileError ?? 'not compiled'
+                              }
+                          }
+                        : {}),
+                    ...(composites ? { composites } : {}),
+                    ...(tiles ? { tiles } : {})
+                };
+            }
 
             // ── Model ────────────────────────────────────────────────────
             const axes = (font.axes ?? []).map((axis: any) => ({
@@ -1799,6 +1816,29 @@ export async function collectBinaryFacts(
             };
 
             // ── Binary ───────────────────────────────────────────────────
+            await compileBytesPromise;
+            if (!bytes) {
+                await compileReadyPromise;
+                const composites = checkCompositesNow();
+                const tiles = await tilesPromise;
+                return {
+                    ...empty,
+                    error: compileError ?? 'no compiled font or model',
+                    ...(readOutlines
+                        ? {
+                              compiledOutlines: {
+                                  editing: null,
+                                  fresh: null,
+                                  freshHash: null,
+                                  seedHash,
+                                  error: compileError ?? 'not compiled'
+                              }
+                          }
+                        : {}),
+                    ...(composites ? { composites } : {}),
+                    ...(tiles ? { tiles } : {})
+                };
+            }
             if (reusedBinaryFromSeedCache) {
                 await compileReadyPromise;
                 const composites = checkCompositesNow();
@@ -1920,6 +1960,11 @@ export async function collectBinaryFacts(
                 tableSliceHashByTag.set(tag, promise);
                 return promise;
             };
+            if (sfntTableSlices) {
+                for (const tag of sfntTableSlices.keys()) {
+                    getTableSliceHash(tag);
+                }
+            }
             const hashSfntInputs = async (
                 tags: string[],
                 metaJson: string

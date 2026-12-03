@@ -134,7 +134,8 @@ export function writeKeptRowsIntoSession<S>(
             if (!mine.length) {
                 break;
             }
-            state.rows = state.rows.filter((row) => !mine.includes(row));
+            const mineSet = new Set(mine);
+            state.rows = state.rows.filter((row) => !mineSet.has(row));
             state.writing = [...mine];
             let stopped = false;
             for (let index = 0; index < mine.length; index += 1) {
@@ -149,9 +150,7 @@ export function writeKeptRowsIntoSession<S>(
                     // A session refuses a row by throwing; `false` is a row
                     // with nothing to write or one kept in the WAL's memory.
                     const value = await row.write(session);
-                    state.writing = state.writing.filter(
-                        (held) => held !== row
-                    );
+                    state.writing.shift();
                     written += 1;
                     row.settle({ value });
                 } catch (error) {
@@ -164,9 +163,7 @@ export function writeKeptRowsIntoSession<S>(
                         stopped = true;
                         break;
                     }
-                    state.writing = state.writing.filter(
-                        (held) => held !== row
-                    );
+                    state.writing.shift();
                     row.settle({ error });
                     // A storage failure keeps the row in the session's WAL
                     // memory; anything else is the session refusing it.

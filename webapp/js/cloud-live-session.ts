@@ -980,14 +980,20 @@ export class CloudLiveSession {
                 pending,
                 CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
                 async (target) => {
+                    if (this._disconnected) {
+                        return;
+                    }
                     try {
                         const ok = await this._withAuthRetry(() =>
                             runCatchUp(target)
                         );
-                        if (ok) {
+                        if (ok && !this._disconnected) {
                             succeeded.push(target.documentId);
                         }
                     } catch (error) {
+                        if (this._disconnected) {
+                            return;
+                        }
                         const failure =
                             error instanceof Error
                                 ? error
@@ -1000,6 +1006,9 @@ export class CloudLiveSession {
                     }
                 }
             );
+            if (this._disconnected) {
+                return [];
+            }
             // A glyph loaded by this catch-up applies the socket rows that
             // waited for it, in order, and the unsent rows of this window
             // that waited for its state. One of those that still does not
@@ -1235,7 +1244,6 @@ export class CloudLiveSession {
     disconnect(): void {
         this._disconnected = true;
         this._lifetimeAbort.abort();
-        this._lifetimeAbort = new AbortController();
         for (const timer of this._timers) {
             clearTimeout(timer);
         }

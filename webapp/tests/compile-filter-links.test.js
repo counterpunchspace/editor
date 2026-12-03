@@ -343,4 +343,127 @@ describe('compile filter links', () => {
             delete window.pyodide;
         }
     });
+
+    test('prepareCompileFilters skips full toJSON for boundsOnly above-vowel glyphs and ignores malformed drawing keys', async () => {
+        invalidateCompileFilterCache();
+        const runPythonAsync = jest.fn(async (code) => {
+            if (code.startsWith('_cp_compile_filters_discover')) {
+                return JSON.stringify([
+                    {
+                        id: 'de.yanone.drawingfilter',
+                        name: 'Drawing Filter',
+                        description: 'Transforms drawings',
+                        hasDrawing: true,
+                        hasPropagated: false,
+                        hasFont: false,
+                        hasSetup: false,
+                        hasTakedown: false,
+                        hasGuide: false
+                    }
+                ]);
+            }
+            return JSON.stringify({
+                drawings: {
+                    'a\u001fm1': { width: 520, shapes: [] },
+                    'malformedNoSep': { width: 100 },
+                    '\u001fmissingGlyph': { width: 100 },
+                    'missingLayer\u001f': { width: 100 }
+                },
+                features: ''
+            });
+        });
+        const globals = new Map([
+            ['_cp_compile_filters_discover', () => '[]'],
+            ['_cp_compile_filters_run', () => '{}']
+        ]);
+        window.pyodide = {
+            runPythonAsync,
+            globals: {
+                has: (name) => globals.has(name),
+                get: (name) => globals.get(name)
+            }
+        };
+        const toJsonA = jest.fn(() => ({
+            id: 'm1',
+            width: 500,
+            shapes: [],
+            anchors: []
+        }));
+        const toJsonVowel = jest.fn(() => ({
+            id: 'm1',
+            width: 0,
+            shapes: [{ nodes: [{ x: 0, y: 600, nodetype: 'line' }] }],
+            anchors: [{ name: '_top', x: 0, y: 550 }]
+        }));
+        window.currentFontModel = {
+            upm: 1000,
+            format_specific: {
+                [KEY]: [{ id: 'de.yanone.drawingfilter', active: true }]
+            },
+            axes: [],
+            features: {},
+            stations: [
+                {
+                    id: 'm1',
+                    name: { dflt: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'a',
+                    exported: true,
+                    category: 'Base',
+                    codepoints: [97],
+                    drawings: [
+                        { id: 'm1', is_background: false, toJSON: toJsonA }
+                    ]
+                },
+                {
+                    name: 'fatha-ar',
+                    exported: true,
+                    category: 'Mark',
+                    codepoints: [0x064e],
+                    drawings: [
+                        {
+                            id: 'm1',
+                            is_background: false,
+                            anchors: [{ name: '_top', x: 0, y: 550 }],
+                            data: {
+                                shapes: [
+                                    {
+                                        nodes: [
+                                            { x: 0, y: 600, nodetype: 'line' },
+                                            { x: 50, y: 680, nodetype: 'line' }
+                                        ]
+                                    }
+                                ]
+                            },
+                            toJSON: toJsonVowel
+                        }
+                    ]
+                }
+            ]
+        };
+        try {
+            await discoverCompileFilters();
+            runPythonAsync.mockClear();
+
+            const result = await prepareCompileFilters(['a']);
+            expect(toJsonA).toHaveBeenCalledTimes(1);
+            expect(toJsonVowel).not.toHaveBeenCalled();
+            expect(result.drawingUpdates).toEqual([
+                {
+                    glyphName: 'a',
+                    layerId: 'm1',
+                    layerData: { width: 520, shapes: [] }
+                }
+            ]);
+        } finally {
+            invalidateCompileFilterCache();
+            delete window.currentFontModel;
+            delete window.pyodide;
+        }
+    });
 });

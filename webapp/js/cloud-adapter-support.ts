@@ -1023,6 +1023,20 @@ export function resetGlyphLogCursors(): void {
     glyphLogCursors = new WeakMap();
 }
 
+function throwIfRoomAuthError(
+    status: number,
+    label: string,
+    documentId: string
+): void {
+    if (status === 401 || status === 403) {
+        const error = new Error(
+            `${label} failed (${status}) for ${documentId}`
+        ) as Error & { status?: number };
+        error.status = status;
+        throw error;
+    }
+}
+
 export async function catchUpCloudDocument(options: {
     bridge: PatchSyncEngine;
     token: string;
@@ -1191,13 +1205,11 @@ export async function catchUpCloudDocument(options: {
             }));
         if (!response.ok) {
             if (!stateResponse) {
-                if (response.status === 401 || response.status === 403) {
-                    const error = new Error(
-                        `Live glyph catch-up failed (${response.status}) for ${options.documentId}`
-                    ) as Error & { status?: number };
-                    error.status = response.status;
-                    throw error;
-                }
+                throwIfRoomAuthError(
+                    response.status,
+                    'Live glyph catch-up',
+                    options.documentId
+                );
                 const body = await readRoomErrorBody(response);
                 const refusal = cloudRefusalFromBody(
                     options.documentId,
@@ -1258,13 +1270,11 @@ export async function catchUpCloudDocument(options: {
                 },
                 signal: abortSignalWithTimeout(options.signal, fetchTimeoutMs)
             });
-            if (response.status === 401 || response.status === 403) {
-                const error = new Error(
-                    `Live glyph catch-up failed (${response.status}) for ${options.documentId}`
-                ) as Error & { status?: number };
-                error.status = response.status;
-                throw error;
-            }
+            throwIfRoomAuthError(
+                response.status,
+                'Live glyph catch-up',
+                options.documentId
+            );
             if (response.status === 404) {
                 lastError = new Error(
                     `Live glyph catch-up not found for ${options.documentId}`
@@ -1752,13 +1762,11 @@ async function publishCloudDocumentPart(
             options.fetchTimeoutMs ?? CLOUD_GLYPH_PUBLISH_FETCH_TIMEOUT_MS
         )
     });
-    if (response.status === 401 || response.status === 403) {
-        const error = new Error(
-            `Live glyph publish failed (${response.status}) for ${options.documentId}`
-        ) as Error & { status?: number };
-        error.status = response.status;
-        throw error;
-    }
+    throwIfRoomAuthError(
+        response.status,
+        'Live glyph publish',
+        options.documentId
+    );
     if (!response.ok) {
         const refusal = await readRoomErrorBody(response);
         const refusalError = cloudRefusalFromBody(

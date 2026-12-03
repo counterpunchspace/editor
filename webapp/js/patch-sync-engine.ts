@@ -5906,24 +5906,28 @@ export class PatchSyncEngine {
 
     encodeDocumentSet(options?: {
         excludeGlyphIds?: ReadonlySet<string>;
+        copyBytes?: boolean;
     }): EncodedShard[] {
         const excludeGlyphIds = options?.excludeGlyphIds;
+        const copyBytes = options?.copyBytes !== false;
+        const maybeCopy = (bytes: Uint8Array): Uint8Array =>
+            copyBytes ? bytes.slice() : bytes;
         const shards: EncodedShard[] = [
             {
                 documentId: FONT_CORE_DOCUMENT_ID,
-                bytes: this._encodeDocCached(this.yDoc).slice()
+                bytes: maybeCopy(this._encodeDocCached(this.yDoc))
             },
             {
                 documentId: FONT_DEPS_DOCUMENT_ID,
-                bytes: this._encodeDocCached(this.depsDoc).slice()
+                bytes: maybeCopy(this._encodeDocCached(this.depsDoc))
             }
         ];
         for (const documentId of this.layoutDocumentIds()) {
             shards.push({
                 documentId,
-                bytes: this._encodeDocCached(
-                    this._ensureLayoutDoc(documentId)
-                ).slice()
+                bytes: maybeCopy(
+                    this._encodeDocCached(this._ensureLayoutDoc(documentId))
+                )
             });
         }
         for (const [glyphId, doc] of this._glyphDocs) {
@@ -5932,7 +5936,7 @@ export class PatchSyncEngine {
             }
             shards.push({
                 documentId: glyphDocumentId(glyphId),
-                bytes: this._encodeDocCached(doc).slice()
+                bytes: maybeCopy(this._encodeDocCached(doc))
             });
         }
         for (const [glyphId, bytes] of this._dormantGlyphStates) {
@@ -5941,7 +5945,7 @@ export class PatchSyncEngine {
             }
             shards.push({
                 documentId: glyphDocumentId(glyphId),
-                bytes: bytes.slice()
+                bytes: maybeCopy(bytes)
             });
         }
         for (const shard of shards) {
