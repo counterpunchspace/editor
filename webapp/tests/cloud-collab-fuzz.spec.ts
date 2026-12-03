@@ -4313,25 +4313,80 @@ test.describe('cloud collaboration fuzz', () => {
                         `mid-loop WS drop at step ${step}: closing O2 sockets`
                     );
                     try {
-                        await ownerSecondPage.evaluate(() => {
-                            const session = (window as any).cloudPlugin
-                                ?._liveSession;
-                            const adapters: Map<string, any> | undefined =
-                                session?._adapters;
-                            if (!adapters) return;
-                            for (const [docId, adapter] of adapters) {
-                                if (
-                                    (docId === 'font-core' ||
-                                        docId.startsWith('glyph:')) &&
-                                    adapter?._ws?.readyState === WebSocket.OPEN
-                                ) {
-                                    adapter._ws.close(4000, 'fuzz-mid-loop');
+                        const closedCore = await ownerSecondPage.evaluate(
+                            () => {
+                                const w = window as any;
+                                const session = w.cloudPlugin?._liveSession;
+                                const adapters: Map<string, any> | undefined =
+                                    session?._adapters;
+                                if (!adapters) return false;
+                                const core = adapters.get('font-core');
+                                const hadOpenCore =
+                                    core?._ws?.readyState === WebSocket.OPEN;
+                                w.__fuzzMidLoopPrevCoreWs = hadOpenCore
+                                    ? core._ws
+                                    : null;
+                                for (const [docId, adapter] of adapters) {
+                                    if (
+                                        (docId === 'font-core' ||
+                                            docId.startsWith('glyph:')) &&
+                                        adapter?._ws?.readyState ===
+                                            WebSocket.OPEN
+                                    ) {
+                                        adapter._ws.close(
+                                            4000,
+                                            'fuzz-mid-loop'
+                                        );
+                                    }
                                 }
+                                return hadOpenCore;
                             }
-                        });
+                        );
+                        if (closedCore) {
+                            await expect
+                                .poll(
+                                    () =>
+                                        ownerSecondPage.evaluate(async () => {
+                                            const w = window as any;
+                                            const session =
+                                                w.cloudPlugin?._liveSession;
+                                            const core =
+                                                session?._adapters?.get?.(
+                                                    'font-core'
+                                                );
+                                            const reconnected =
+                                                !!core?._ws &&
+                                                core._ws !==
+                                                    w.__fuzzMidLoopPrevCoreWs &&
+                                                core._ws.readyState ===
+                                                    WebSocket.OPEN &&
+                                                core._hasSynced === true;
+                                            if (!reconnected) return false;
+                                            const unsettled =
+                                                (await session?.settleLiveDocuments?.()) ??
+                                                [];
+                                            return unsettled.length === 0;
+                                        }),
+                                    {
+                                        timeout: 60000,
+                                        intervals: [50, 100, 250],
+                                        message: `mid-loop WS drop at step ${step}: O2 font-core reconnected and settled`
+                                    }
+                                )
+                                .toBe(true);
+                        }
                     } finally {
+                        await ownerSecondPage
+                            .evaluate(() => {
+                                delete (window as any).__fuzzMidLoopPrevCoreWs;
+                            })
+                            .catch(() => {});
                         await waitForCloudLiveIdle(ownerSecondPage, 120000);
                     }
+                    await converge(
+                        `after mid-loop WS drop at step ${step}`,
+                        180000
+                    );
                 }
                 if (step === midLoopReorderStep) {
                     record(
