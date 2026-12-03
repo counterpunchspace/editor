@@ -1452,9 +1452,8 @@ export async function collectBinaryFacts(
                             ...(tiles ? { tiles } : {})
                         };
                     }
-                    const documents = w.fontManager.buildWorkerSeedDocumentSet({
-                        copyBytes: false
-                    });
+                    const documents =
+                        w.fontManager.buildWorkerSeedDocumentSet();
                     const seedHash = await hashDocumentSet(documents);
                     await w.fullFontCompilation.seedWorkerDocumentSet(
                         documents
@@ -1576,8 +1575,22 @@ export async function collectBinaryFacts(
                             cacheStore.last = seedHit;
                             matchedSeedCacheEntry = seedHit;
                         } else {
+                            // `seedWorkerDocumentSet` transfers and detaches
+                            // `bytes.buffer` via postMessage transferList; slice
+                            // on LRU miss so `_encodedDocCache` is never detached.
+                            const seedDocs = Array.isArray(documents)
+                                ? documents.map(
+                                      (doc: {
+                                          documentId: string;
+                                          bytes: Uint8Array;
+                                      }) => ({
+                                          documentId: doc.documentId,
+                                          bytes: doc.bytes.slice()
+                                      })
+                                  )
+                                : documents;
                             await w.fullFontCompilation.seedWorkerDocumentSet(
-                                documents
+                                seedDocs
                             );
                             w.fullFontCompilation.setCompileFeatureOverlay('');
                             const compiled =

@@ -154,15 +154,16 @@ describe('Mega-Round 39 audit fixes', () => {
         engine.destroy();
     });
 
-    test('#1816.4: PatchSyncEngine.encodeDocumentSetForSeed passes copyBytes: false', () => {
+    test('#1816.4: PatchSyncEngine.encodeDocumentSetForSeed returns fresh buffers isolated from _encodedDocCache', () => {
         const engine = new PatchSyncEngine('w-m39-seed');
         engine.initFromJson(makeTwoGlyphFontJson());
-        const spy = jest.spyOn(engine, 'encodeDocumentSet');
+        const cachedShards = engine.encodeDocumentSet({ copyBytes: false });
+        const cachedBuffers = new Set(cachedShards.map((s) => s.bytes.buffer));
         const shards = engine.encodeDocumentSetForSeed();
-        expect(spy).toHaveBeenCalledWith({ copyBytes: false });
         expect(shards.length).toBeGreaterThan(0);
         for (const shard of shards) {
             expect(shard.bytes).toBeInstanceOf(Uint8Array);
+            expect(cachedBuffers.has(shard.bytes.buffer)).toBe(false);
             const doc = new Y.Doc();
             expect(() => Y.applyUpdate(doc, shard.bytes)).not.toThrow();
             doc.destroy();

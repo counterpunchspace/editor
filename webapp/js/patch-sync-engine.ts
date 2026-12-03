@@ -5988,7 +5988,7 @@ export class PatchSyncEngine {
      * edits) is not uploaded. State vectors stay the same.
      */
     encodeDocumentSetForSeed(): EncodedShard[] {
-        return this.encodeDocumentSet({ copyBytes: false }).map((shard) => {
+        return this.encodeDocumentSet().map((shard) => {
             const doc = new Y.Doc({ gc: true });
             try {
                 Y.applyUpdate(doc, shard.bytes);
