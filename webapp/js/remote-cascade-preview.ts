@@ -90,6 +90,12 @@ export type RemoteCascadePreviewHost = {
      * checked when remote kerning or kerning-group edits arrive.
      */
     listAutomaticLigatureGlyphNames?(): string[];
+    /**
+     * True while an HTTP catch-up for `glyphName` is actively in flight so
+     * `expire()` defers settling until the slow catch-up finishes (bounded by
+     * `REMOTE_CASCADE_CATCH_UP_MAX_WAIT_MS`).
+     */
+    isCatchUpInFlight?(glyphName: string): boolean;
 };
 
 export type RemoteCascadeClock = {
@@ -122,6 +128,10 @@ export const REMOTE_CASCADE_CHECK_MAX_WAIT_MS = 60_000;
 
 /** A revert waits this long while the window is busy with its own edit. */
 export const REMOTE_CASCADE_BUSY_RETRY_MS = 500;
+
+/** Upper bound on deferring settle while a glyph's HTTP catch-up is in flight. */
+export const REMOTE_CASCADE_CATCH_UP_MAX_WAIT_MS =
+    REMOTE_CASCADE_PREVIEW_MAX_MS * 3;
 
 function targetKey(target: CascadeDrawingTarget): string {
     return `${target.glyphName}\u0000${target.layerId}`;
@@ -159,6 +169,7 @@ export class RemoteCascadePreview {
         {
             target: CascadeDrawingTarget;
             expiresAt: number;
+            maxExpiresAt: number;
             /** The edits whose cascade last recomposed it. */
             sources: CascadeSource[];
         }
@@ -411,7 +422,16 @@ export class RemoteCascadePreview {
         }
         const expiresAt = now + REMOTE_CASCADE_PREVIEW_MAX_MS;
         for (const target of changed) {
-            this.pending.set(targetKey(target), { target, expiresAt, sources });
+            const key = targetKey(target);
+            const prev = this.pending.get(key);
+            this.pending.set(key, {
+                target,
+                expiresAt,
+                maxExpiresAt: prev
+                    ? prev.maxExpiresAt
+                    : now + REMOTE_CASCADE_CATCH_UP_MAX_WAIT_MS,
+                sources
+            });
         }
         this.armTimer();
         if (!this.pending.size) {
@@ -494,6 +514,16 @@ export class RemoteCascadePreview {
         const groups = new Map<CascadeSource[], CascadeDrawingTarget[]>();
         for (const entry of this.pending.values()) {
             if (entry.expiresAt > now) {
+                continue;
+            }
+            if (
+                now < entry.maxExpiresAt &&
+                this.host.isCatchUpInFlight?.(entry.target.glyphName) === true
+            ) {
+                entry.expiresAt = Math.min(
+                    now + REMOTE_CASCADE_BUSY_RETRY_MS,
+                    entry.maxExpiresAt
+                );
                 continue;
             }
             expired.push(entry.target);

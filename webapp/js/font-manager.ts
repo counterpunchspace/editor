@@ -3667,13 +3667,19 @@ class FontManager {
         return explicitFeatures;
     }
 
-    getLiveVisibleGlyphNames(): string[] {
+    getLiveVisibleGlyphNames(options?: {
+        includeSnapshot?: boolean;
+    }): string[] {
         const glyphNameBuffer =
             window.glyphCanvas?.textRunEditor?.glyphNameBuffer || [];
         const activeGlyphName = this.getActiveEditorGlyphName();
+        const snapshot =
+            options?.includeSnapshot === false
+                ? []
+                : this.getEditingSubsetSnapshot();
 
         return this.normalizeSubsetGlyphs([
-            ...this.getEditingSubsetSnapshot(),
+            ...snapshot,
             ...glyphNameBuffer,
             ...(activeGlyphName ? [activeGlyphName] : [])
         ]);
@@ -4086,13 +4092,25 @@ class FontManager {
         const explicitList = Array.isArray(explicitGlyphNames)
             ? explicitGlyphNames.filter(Boolean)
             : [];
-        const requestGlyphNames = [
+        const liveVisibleGlyphNames =
+            this.getLiveVisibleGlyphNames({ includeSnapshot: false }) || [];
+        const liveRequestGlyphNames = [
             ...new Set([
                 ...explicitList,
                 ...(currentGlyphName ? [currentGlyphName] : []),
-                ...this.getLiveVisibleGlyphNames()
+                ...liveVisibleGlyphNames
             ])
         ];
+        const requestGlyphNames =
+            text.length === 0 && liveRequestGlyphNames.length === 0
+                ? [
+                      ...new Set(
+                          (this.getEditingSubsetSnapshot?.() ?? []).filter(
+                              Boolean
+                          )
+                      )
+                  ]
+                : liveRequestGlyphNames;
         const sortedGlyphNames = [...requestGlyphNames].sort();
         const changeVersion = this.currentFont?.changeVersion ?? 0;
         const coverageKey = `${changeVersion}\0${text}\0${sortedGlyphNames.join(',')}`;

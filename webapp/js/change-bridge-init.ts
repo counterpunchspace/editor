@@ -2261,7 +2261,15 @@ export function createRemoteCascadePreviewHost(
                 }
             }
             return names;
-        }
+        },
+        isCatchUpInFlight: (glyphName) =>
+            (
+                window as Window & {
+                    cloudPlugin?: {
+                        isGlyphCatchUpInFlight?: (name: string) => boolean;
+                    };
+                }
+            ).cloudPlugin?.isGlyphCatchUpInFlight?.(glyphName) === true
     };
 }
 

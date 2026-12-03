@@ -508,4 +508,38 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
             }
         });
     });
+
+    describe('#1994: CloudPlugin.isGlyphCatchUpInFlight tracks active and retry-queued catch-ups', () => {
+        test('returns true for in-flight, queued-again, and retry-queued glyphs and false otherwise', () => {
+            const plugin = new CloudPlugin();
+            plugin._activeAssetSizeBridge = {
+                glyphDocumentIdForName: (name) =>
+                    name === 'a'
+                        ? 'glyph:gid-a'
+                        : name === 'b'
+                          ? 'glyph:gid-b'
+                          : null
+            };
+
+            expect(plugin.isGlyphCatchUpInFlight('a')).toBe(false);
+            expect(plugin.isGlyphCatchUpInFlight('')).toBe(false);
+
+            plugin._glyphCatchUpInFlight.add('glyph:gid-a');
+            expect(plugin.isGlyphCatchUpInFlight('a')).toBe(true);
+            expect(plugin.isGlyphCatchUpInFlight('b')).toBe(false);
+            expect(plugin.isGlyphCatchUpInFlight('unknown')).toBe(false);
+
+            plugin._glyphCatchUpInFlight.clear();
+            plugin._glyphCatchUpAgain.add('glyph:gid-a');
+            expect(plugin.isGlyphCatchUpInFlight('a')).toBe(true);
+
+            plugin._glyphCatchUpAgain.clear();
+            plugin._glyphCatchUpRetryIds.add('gid-b');
+            expect(plugin.isGlyphCatchUpInFlight('b')).toBe(true);
+            expect(plugin.isGlyphCatchUpInFlight('a')).toBe(false);
+
+            plugin._disconnectCurrent();
+            expect(plugin.isGlyphCatchUpInFlight('b')).toBe(false);
+        });
+    });
 });

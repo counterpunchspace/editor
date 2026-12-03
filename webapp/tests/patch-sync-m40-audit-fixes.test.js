@@ -22,7 +22,13 @@ jest.mock('../js/feature-tag-dialog', () => ({
 
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const { LinkedLivePreviewReceiver } = require('../js/linked-live-preview');
-const { RemoteCascadePreview } = require('../js/remote-cascade-preview');
+const { joinPathWithGlyphSeparator } = require('../js/change-log');
+const {
+    RemoteCascadePreview,
+    REMOTE_CASCADE_PREVIEW_MAX_MS,
+    REMOTE_CASCADE_BUSY_RETRY_MS,
+    REMOTE_CASCADE_CATCH_UP_MAX_WAIT_MS
+} = require('../js/remote-cascade-preview');
 const {
     getUndoRedoContext,
     resetUndoRedoContextStickyState
@@ -716,6 +722,162 @@ describe('Mega-Round 40 sync/model/undo/overview/font-info audit fixes', () => {
             });
             expect(fallback.layerData.width).toBe(600);
             expect(getGlyphSpy).toHaveBeenCalledWith('b');
+        });
+    });
+
+    describe('#1998 FontManager.ensureSparseHydrationForCompile skips stale editingSubsetSnapshotGlyphs', () => {
+        test('does not re-hydrate evicted glyphs from stale editingSubsetSnapshotGlyphs when live text/buffer is active', async () => {
+            const fontManager = require('../js/font-manager').default;
+            const fm = Object.create(Object.getPrototypeOf(fontManager));
+            fm.editingSubsetSnapshotGlyphs = [
+                'idieresis',
+                'dieresiscomb',
+                'beh-ar',
+                'a_o',
+                'l'
+            ];
+            fm.editingSubsetSnapshotKey = 'stale';
+            fm.coveredSparseHydrationKey = null;
+            fm.coveredSparseHydrationState = null;
+            fm.pendingSparseHydrationForCompile = null;
+            fm.localSparseHydrator = null;
+            Object.defineProperty(fm, 'currentFont', {
+                value: { changeVersion: 1 },
+                configurable: true
+            });
+            fm.isHydrationSparse = () => true;
+            fm.resolveEditingTextForCompile = () => 'lnm';
+            window.glyphCanvas = {
+                outlineEditor: { active: true, currentGlyphName: 'l' },
+                textRunEditor: { glyphNameBuffer: ['l', 'n', 'm'] }
+            };
+            const ensureHydrationMock = jest.fn(async () => []);
+            window.cloudPlugin = {
+                activeAssetId: 'asset-1',
+                ensureSparseHydration: ensureHydrationMock
+            };
+
+            await fm.ensureSparseHydrationForCompile();
+
+            expect(ensureHydrationMock).toHaveBeenCalledTimes(1);
+            expect(ensureHydrationMock.mock.calls[0][0]).toEqual({
+                text: 'lnm',
+                glyphNames: ['l', 'n', 'm'],
+                purpose: 'ui'
+            });
+        });
+
+        test('falls back to editingSubsetSnapshot only when text and live editor inputs are all empty', async () => {
+            const fontManager = require('../js/font-manager').default;
+            const fm = Object.create(Object.getPrototypeOf(fontManager));
+            fm.editingSubsetSnapshotGlyphs = ['a', 'b'];
+            fm.editingSubsetSnapshotKey = 'fallback';
+            fm.coveredSparseHydrationKey = null;
+            fm.coveredSparseHydrationState = null;
+            fm.pendingSparseHydrationForCompile = null;
+            fm.localSparseHydrator = null;
+            Object.defineProperty(fm, 'currentFont', {
+                value: { changeVersion: 2 },
+                configurable: true
+            });
+            fm.isHydrationSparse = () => true;
+            fm.resolveEditingTextForCompile = () => '';
+            window.glyphCanvas = {
+                outlineEditor: { active: false, currentGlyphName: null },
+                textRunEditor: { glyphNameBuffer: [] }
+            };
+            const ensureHydrationMock = jest.fn(async () => []);
+            window.cloudPlugin = {
+                activeAssetId: 'asset-1',
+                ensureSparseHydration: ensureHydrationMock
+            };
+
+            await fm.ensureSparseHydrationForCompile();
+
+            expect(ensureHydrationMock).toHaveBeenCalledTimes(1);
+            expect(ensureHydrationMock.mock.calls[0][0]).toEqual({
+                text: '',
+                glyphNames: ['a', 'b'],
+                purpose: 'ui'
+            });
+        });
+    });
+
+    describe('#1994 RemoteCascadePreview.expire defers settle while catch-up is in flight (bounded)', () => {
+        test('defers settling while isCatchUpInFlight is true, settles once catch-up finishes or after 3x max wait', () => {
+            let now = 1000;
+            let scheduledCb = null;
+            let scheduledDelay = null;
+            let catchUpInFlight = true;
+            const settled = [];
+            const preview = new RemoteCascadePreview(
+                {
+                    isBusyLocally: () => false,
+                    recompose: () => [
+                        { glyphName: 'adieresis.ss01', layerId: 'M2' }
+                    ],
+                    stageOverlay: async () => true,
+                    requestCompile: () => {},
+                    repaint: () => {},
+                    settle: (targets) => {
+                        settled.push(...targets);
+                        return targets;
+                    },
+                    repairComposites: () => [],
+                    isCatchUpInFlight: (glyphName) =>
+                        glyphName === 'adieresis.ss01' && catchUpInFlight
+                },
+                {
+                    now: () => now,
+                    setTimer: (cb, ms) => {
+                        scheduledCb = cb;
+                        scheduledDelay = ms;
+                        return 1;
+                    },
+                    clearTimer: () => {
+                        scheduledCb = null;
+                    },
+                    queue: (cb) => cb()
+                }
+            );
+
+            preview.noteCollaboratorEdit([
+                {
+                    path: joinPathWithGlyphSeparator([
+                        'glyphs',
+                        'adieresis',
+                        'layers',
+                        'M2',
+                        'anchors',
+                        0,
+                        'y'
+                    ]),
+                    oldValue: 500,
+                    newValue: 540,
+                    compileEditType: 'anchor'
+                }
+            ]);
+            expect(preview.pendingTargets).toEqual([
+                { glyphName: 'adieresis.ss01', layerId: 'M2' }
+            ]);
+
+            // At 10s (REMOTE_CASCADE_PREVIEW_MAX_MS): catch-up is still in flight -> defer!
+            now += REMOTE_CASCADE_PREVIEW_MAX_MS;
+            scheduledCb();
+            expect(settled).toEqual([]);
+            expect(preview.pendingTargets).toEqual([
+                { glyphName: 'adieresis.ss01', layerId: 'M2' }
+            ]);
+            expect(scheduledDelay).toBe(REMOTE_CASCADE_BUSY_RETRY_MS);
+
+            // At 30s (3 * REMOTE_CASCADE_PREVIEW_MAX_MS): cap reached -> settles even if still in flight!
+            now = 1000 + REMOTE_CASCADE_CATCH_UP_MAX_WAIT_MS;
+            scheduledCb();
+            expect(settled).toEqual([
+                { glyphName: 'adieresis.ss01', layerId: 'M2' }
+            ]);
+            expect(preview.pendingTargets).toEqual([]);
+            preview.destroy();
         });
     });
 });

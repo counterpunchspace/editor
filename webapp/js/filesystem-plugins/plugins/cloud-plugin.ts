@@ -344,6 +344,44 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return [...ids];
     }
+
+    /** True while an HTTP catch-up for `glyphName` is in flight or queued for retry. */
+    isGlyphCatchUpInFlight(glyphName: string): boolean {
+        if (
+            !glyphName ||
+            (this._glyphCatchUpInFlight.size === 0 &&
+                this._glyphCatchUpAgain.size === 0 &&
+                this._glyphCatchUpRetryIds.size === 0)
+        ) {
+            return false;
+        }
+        const bridge = this._activeAssetSizeBridge ?? window.patchSyncEngine;
+        let documentId = bridge?.glyphDocumentIdForName?.(glyphName) ?? null;
+        if (!documentId) {
+            const glyph =
+                window.currentFontModel?.resolveGlyphView?.(glyphName);
+            const fallbackId =
+                glyph && 'id' in glyph && typeof glyph.id === 'string'
+                    ? glyph.id
+                    : '';
+            if (fallbackId) {
+                documentId = glyphDocumentId(fallbackId);
+            }
+        }
+        if (!documentId) {
+            return false;
+        }
+        if (
+            this._glyphCatchUpInFlight.has(documentId) ||
+            this._glyphCatchUpAgain.has(documentId)
+        ) {
+            return true;
+        }
+        const glyphId = documentId.startsWith('glyph:')
+            ? documentId.slice('glyph:'.length)
+            : '';
+        return Boolean(glyphId && this._glyphCatchUpRetryIds.has(glyphId));
+    }
     private _glyphCatchUpAgain = new Set<string>();
     private _glyphCatchUpAttempts = new Map<string, number>();
     private _glyphCatchUpRetryTimer: number | null = null;
