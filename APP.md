@@ -30,6 +30,8 @@ The test files must be named (and renamed) according to their topic and tests re
 
 Every function must be accompanied by a human-readable description, which must also be kept up-to-date.
 
+Multi-phase lifecycles — especially live collaboration connections, per-glyph transport ownership, linked-window bootstrap and liveness, worker document sync gates, and post-edit compile loops — must be modelled as explicit state machines (discriminated unions with explicit transitions) rather than loose combinations of booleans, nullable timers, and parallel maps. Impossible states must be prevented by the type system, and every transition must cleanly release timers, promises, and resources from the state it leaves.
+
 Wherever the `cmd` key is mentioned, on Windows and Linux the `ctrl` key is to be used instead.
 
 ## Signing In

@@ -1,256 +1,308 @@
 // Auto-Compile Manager
 // Automatically recompiles the font when data changes (using DIRTY_COMPILE flag)
-// Uses continuous loop for instant compilation during editing
+// Uses an explicit state machine to schedule and drain compilations without overlap.
 import fontManager from './font-manager';
 
-(function () {
-    'use strict';
+export type CompileRunnerState =
+    | { kind: 'idle' }
+    | {
+          kind: 'scheduled';
+          timerId: ReturnType<typeof setTimeout> | null;
+          viaMicrotask: boolean;
+      }
+    | { kind: 'compiling'; rerunRequested: boolean }
+    | { kind: 'failed-latched'; font: unknown; version: number | null };
 
-    let isEnabled = true;
-    let isCompiling = false; // Prevent overlapping compilations
-    let loopRunning = false;
-    let initialCheckTimeoutId: number | null = null;
-    let isStartupBlocked = false;
-    let triggerQueued = false;
-    let pendingTriggerWhileCompiling = false;
-    let failedCompileRequestVersion: number | null = null;
-    let failedCompileFont: unknown = null;
+let enabled = true;
+let startupBlocked = false;
+let state: CompileRunnerState = { kind: 'idle' };
 
-    function getCurrentCompileRequestVersion() {
-        return fontManager.currentFont?.compileRequestVersion ?? null;
+function getCurrentState(): CompileRunnerState {
+    return state;
+}
+
+function transitionTo(next: CompileRunnerState): void {
+    if (state.kind === 'scheduled' && state.timerId !== null) {
+        clearTimeout(state.timerId);
     }
+    state = next;
+}
 
-    function isCurrentRequestFailureLatched() {
-        return (
-            failedCompileRequestVersion !== null &&
-            failedCompileFont === fontManager.currentFont &&
-            failedCompileRequestVersion === getCurrentCompileRequestVersion()
-        );
-    }
+function getCurrentCompileRequestVersion(): number | null {
+    return fontManager.currentFont?.compileRequestVersion ?? null;
+}
 
-    function queueImmediateTrigger() {
-        if (triggerQueued) {
+function isCurrentRequestFailureLatched(): boolean {
+    return (
+        state.kind === 'failed-latched' &&
+        state.version !== null &&
+        state.font === fontManager.currentFont &&
+        state.version === getCurrentCompileRequestVersion()
+    );
+}
+
+/**
+ * Return a read-only snapshot of the current compile runner state (for tests).
+ */
+export function getCompileRunnerState(): Readonly<CompileRunnerState> {
+    return Object.freeze({ ...state });
+}
+
+function enterScheduledMicrotask(): void {
+    const scheduledState: Extract<CompileRunnerState, { kind: 'scheduled' }> = {
+        kind: 'scheduled',
+        timerId: null,
+        viaMicrotask: true
+    };
+    transitionTo(scheduledState);
+    queueMicrotask(() => {
+        if (state !== scheduledState) {
             return;
         }
+        runScheduledCheck();
+    });
+}
 
-        triggerQueued = true;
-        queueMicrotask(() => {
-            triggerQueued = false;
-            triggerCompilation().catch((err) => {
-                console.error('Compilation error:', err);
-                isCompiling = false;
-            });
+function scheduleMicrotaskCheck(): void {
+    if (!enabled || startupBlocked) {
+        return;
+    }
+    if (state.kind === 'compiling') {
+        transitionTo({ kind: 'compiling', rerunRequested: true });
+        return;
+    }
+    if (state.kind === 'scheduled' && state.viaMicrotask) {
+        return;
+    }
+    if (isCurrentRequestFailureLatched()) {
+        return;
+    }
+    enterScheduledMicrotask();
+}
+
+/**
+ * Schedule a deferred one-shot check (used on startup / enable / unblock).
+ */
+function scheduleDeferredCheck(): void {
+    if (!enabled || startupBlocked) {
+        return;
+    }
+    if (state.kind === 'scheduled') {
+        return;
+    }
+    if (state.kind === 'compiling') {
+        transitionTo({ kind: 'compiling', rerunRequested: true });
+        return;
+    }
+    if (isCurrentRequestFailureLatched()) {
+        return;
+    }
+
+    const scheduledState: Extract<CompileRunnerState, { kind: 'scheduled' }> = {
+        kind: 'scheduled',
+        timerId: null,
+        viaMicrotask: false
+    };
+    transitionTo(scheduledState);
+    scheduledState.timerId = setTimeout(() => {
+        if (state !== scheduledState) {
+            return;
+        }
+        runScheduledCheck();
+    }, 0);
+}
+
+/**
+ * Cancel any scheduled check or pending mid-flight rerun.
+ */
+function cancelScheduledOrPendingRerun(): void {
+    if (state.kind === 'scheduled') {
+        transitionTo({ kind: 'idle' });
+    } else if (state.kind === 'compiling' && state.rerunRequested) {
+        transitionTo({ kind: 'compiling', rerunRequested: false });
+    }
+}
+
+/**
+ * Execute a previously scheduled check (from either microtask or timer).
+ */
+function runScheduledCheck(): void {
+    if (!enabled || startupBlocked) {
+        transitionTo({ kind: 'idle' });
+        return;
+    }
+
+    if (
+        fontManager.currentFont?.needsRecompile &&
+        !isCurrentRequestFailureLatched()
+    ) {
+        triggerCompilation().catch((err) => {
+            console.error('Compilation error:', err);
         });
+    } else {
+        transitionTo({ kind: 'idle' });
+    }
+}
+
+/**
+ * Check if font needs compilation and trigger it.
+ * Keeps compiling in a loop while data changes during compilation,
+ * ensuring only one compilation is in flight at a time.
+ */
+async function triggerCompilation(): Promise<void> {
+    if (!enabled || startupBlocked) {
+        if (state.kind === 'scheduled') {
+            transitionTo({ kind: 'idle' });
+        }
+        return;
     }
 
-    /**
-     * One-shot check invoked on startup or when re-enabled / unblocked.
-     */
-    function checkLoop() {
-        if (!isEnabled) {
-            loopRunning = false;
-            return;
-        }
+    if (state.kind === 'compiling') {
+        transitionTo({ kind: 'compiling', rerunRequested: true });
+        return;
+    }
 
-        if (isStartupBlocked) {
-            loopRunning = false;
-            return;
-        }
+    if (isCurrentRequestFailureLatched()) {
+        return;
+    }
 
-        // Check if font needs recompilation and we're not already compiling
-        if (
-            fontManager.currentFont?.needsRecompile &&
-            !isCompiling &&
-            !isCurrentRequestFailureLatched()
+    if (!fontManager.currentFont?.needsRecompile) {
+        if (state.kind === 'scheduled' || state.kind === 'failed-latched') {
+            transitionTo({ kind: 'idle' });
+        }
+        return;
+    }
+
+    transitionTo({ kind: 'compiling', rerunRequested: false });
+
+    let latchedFailure: { font: unknown; version: number | null } | null = null;
+
+    try {
+        // Keep compiling in a loop while data changes during compilation
+        let needsRecompile = true;
+
+        while (
+            enabled &&
+            !startupBlocked &&
+            needsRecompile &&
+            fontManager.currentFont?.needsRecompile
         ) {
-            // Trigger compilation immediately (non-blocking); triggerCompilation
-            // drains any edits arriving mid-flight, so no polling loop is needed.
-            loopRunning = false;
-            triggerCompilation().catch((err) => {
-                console.error('Compilation error:', err);
-                isCompiling = false; // Reset flag on error
-            });
-        } else {
-            // Nothing to do (or compilation already in flight)
-            loopRunning = false;
-        }
-    }
+            // Clear any rerun request before starting this pass; a trigger
+            // arriving during the await below will set it back to true.
+            transitionTo({ kind: 'compiling', rerunRequested: false });
 
-    /**
-     * Schedule a deferred one-shot check (used on startup / enable / unblock).
-     */
-    function startLoop() {
-        if (loopRunning) {
-            return; // Already scheduled
-        }
-        loopRunning = true;
-        if (initialCheckTimeoutId !== null) {
-            clearTimeout(initialCheckTimeoutId);
-        }
-        initialCheckTimeoutId = window.setTimeout(() => {
-            initialCheckTimeoutId = null;
-            checkLoop();
-        }, 0);
-    }
-
-    /**
-     * Cancel any pending deferred check.
-     */
-    function stopLoop() {
-        if (initialCheckTimeoutId !== null) {
-            clearTimeout(initialCheckTimeoutId);
-            initialCheckTimeoutId = null;
-        }
-        loopRunning = false;
-    }
-
-    /**
-     * Check if font needs compilation and trigger it.
-     * Keeps compiling in a loop while data changes during compilation,
-     * ensuring only one compilation is in flight at a time.
-     */
-    async function triggerCompilation() {
-        if (!isEnabled || isStartupBlocked) {
-            return;
-        }
-        if (isCompiling) {
-            pendingTriggerWhileCompiling = true;
-            return;
-        }
-
-        if (
-            fontManager.currentFont?.needsRecompile &&
-            !isCurrentRequestFailureLatched()
-        ) {
-            isCompiling = true;
-            pendingTriggerWhileCompiling = false;
-
+            // Trigger recompilation - returns true if data changed and needs another compile.
+            // The initial editing compile is the operation that makes
+            // the manager ready. Requiring an existing result here
+            // turns a transient startup failure into a permanent one.
+            const startedFont: unknown = fontManager.currentFont;
+            const startedVersion = getCurrentCompileRequestVersion();
             try {
-                // Keep compiling in a loop while data changes during compilation
-                let needsRecompile = true;
-
-                while (
-                    isEnabled &&
-                    !isStartupBlocked &&
-                    needsRecompile &&
-                    fontManager.currentFont?.needsRecompile
-                ) {
-                    // Trigger recompilation - returns true if data changed and needs another compile
-                    // The initial editing compile is the operation that makes
-                    // the manager ready. Requiring an existing result here
-                    // turns a transient startup failure into a permanent one.
-                    if (fontManager?.currentFont) {
-                        const startedFont: unknown = fontManager.currentFont;
-                        const startedVersion =
-                            getCurrentCompileRequestVersion();
-                        try {
-                            needsRecompile =
-                                await fontManager.recompileEditingFont();
-                            failedCompileRequestVersion = null;
-                            failedCompileFont = null;
-                        } catch (err) {
-                            console.error('Compilation error:', err);
-                            if (
-                                fontManager.currentFont === startedFont &&
-                                getCurrentCompileRequestVersion() ===
-                                    startedVersion
-                            ) {
-                                failedCompileRequestVersion = startedVersion;
-                                failedCompileFont = startedFont;
-                                if (fontManager.currentFont) {
-                                    fontManager.currentFont.needsRecompile = false;
-                                }
-                                needsRecompile = false;
-                            } else {
-                                // A newer compile request or font switch arrived
-                                // while this one failed; do not latch failure on it.
-                                failedCompileRequestVersion = null;
-                                failedCompileFont = null;
-                                needsRecompile = true;
-                            }
-                        }
-                    } else {
-                        needsRecompile = false;
-                    }
-                }
-            } finally {
-                isCompiling = false;
+                needsRecompile = await fontManager.recompileEditingFont();
+                latchedFailure = null;
+            } catch (err) {
+                console.error('Compilation error:', err);
                 if (
-                    pendingTriggerWhileCompiling &&
-                    isEnabled &&
-                    !isStartupBlocked &&
-                    fontManager.currentFont?.needsRecompile &&
-                    !isCurrentRequestFailureLatched()
+                    fontManager.currentFont === startedFont &&
+                    getCurrentCompileRequestVersion() === startedVersion
                 ) {
-                    pendingTriggerWhileCompiling = false;
-                    queueImmediateTrigger();
+                    latchedFailure = {
+                        font: startedFont,
+                        version: startedVersion
+                    };
+                    if (fontManager.currentFont) {
+                        fontManager.currentFont.needsRecompile = false;
+                    }
+                    needsRecompile = false;
                 } else {
-                    pendingTriggerWhileCompiling = false;
+                    // A newer compile request or font switch arrived
+                    // while this one failed; do not latch failure on it.
+                    latchedFailure = null;
+                    needsRecompile = true;
                 }
             }
         }
-    }
-
-    /**
-     * Called when data changes to trigger compilation via a microtask.
-     */
-    function checkAndSchedule() {
-        if (!isEnabled) {
-            return;
-        }
-        queueImmediateTrigger();
-    }
-
-    /**
-     * Enable or disable auto-compilation.
-     */
-    function setEnabled(enabled: boolean) {
-        isEnabled = enabled;
-        if (!enabled) {
-            stopLoop();
-        } else if (enabled && !loopRunning) {
-            startLoop();
+    } finally {
+        const current = getCurrentState();
+        const shouldRerun =
+            current.kind === 'compiling' && current.rerunRequested;
+        if (latchedFailure !== null) {
+            transitionTo({
+                kind: 'failed-latched',
+                font: latchedFailure.font,
+                version: latchedFailure.version
+            });
+        } else if (
+            shouldRerun &&
+            enabled &&
+            !startupBlocked &&
+            fontManager.currentFont?.needsRecompile
+        ) {
+            enterScheduledMicrotask();
+        } else {
+            transitionTo({ kind: 'idle' });
         }
     }
+}
 
-    function setStartupBlocked(blocked: boolean) {
-        isStartupBlocked = blocked;
-        if (!blocked && isEnabled && !loopRunning) {
-            startLoop();
-        }
+/**
+ * Called when data changes to trigger compilation via a microtask.
+ */
+function checkAndSchedule(): void {
+    scheduleMicrotaskCheck();
+}
+
+/**
+ * Enable or disable auto-compilation.
+ */
+function setEnabled(nextEnabled: boolean): void {
+    enabled = nextEnabled;
+    if (!nextEnabled) {
+        cancelScheduledOrPendingRerun();
+    } else {
+        scheduleDeferredCheck();
     }
+}
 
-    /**
-     * Manual test function to check compile-pending state without waiting.
-     */
-    async function testDirtyCheck() {
-        return fontManager.currentFont?.needsRecompile;
+function setStartupBlocked(blocked: boolean): void {
+    startupBlocked = blocked;
+    if (blocked) {
+        cancelScheduledOrPendingRerun();
+    } else {
+        scheduleDeferredCheck();
     }
+}
 
-    /**
-     * Force trigger a compilation check immediately (for testing).
-     */
-    async function forceTrigger() {
-        await triggerCompilation();
-    }
+/**
+ * Manual test function to check compile-pending state without waiting.
+ */
+async function testDirtyCheck() {
+    return fontManager.currentFont?.needsRecompile;
+}
 
-    // Export API
-    window.autoCompileManager = {
-        checkAndSchedule,
-        setEnabled,
-        setStartupBlocked,
-        scheduleCompilation: checkAndSchedule, // Alias for compatibility
-        testDirtyCheck,
-        forceTrigger,
-        getStatus: () => ({
-            isEnabled,
-            isCompiling,
-            loopRunning,
-            isStartupBlocked,
-            isCurrentRequestFailureLatched: isCurrentRequestFailureLatched()
-        })
-    };
+/**
+ * Force trigger a compilation check immediately (for testing).
+ */
+async function forceTrigger(): Promise<void> {
+    await triggerCompilation();
+}
 
-    // Start the loop immediately
-    startLoop();
-})();
+// Export API
+window.autoCompileManager = {
+    checkAndSchedule,
+    setEnabled,
+    setStartupBlocked,
+    scheduleCompilation: checkAndSchedule, // Alias for compatibility
+    testDirtyCheck,
+    forceTrigger,
+    getStatus: () => ({
+        isEnabled: enabled,
+        isCompiling: state.kind === 'compiling',
+        loopRunning: state.kind === 'scheduled',
+        isStartupBlocked: startupBlocked,
+        isCurrentRequestFailureLatched: isCurrentRequestFailureLatched()
+    })
+};
+
+// Start the initial deferred check
+scheduleDeferredCheck();

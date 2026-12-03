@@ -630,6 +630,47 @@ async function shapeTextWithFont(
     return Array.from(glyphNames);
 }
 
+export type WorkerDocCacheState =
+    | { kind: 'unseeded'; epoch: number; replaceEpoch: number }
+    | {
+          kind: 'seeding';
+          epoch: number;
+          replaceEpoch: number;
+          inFlight: number;
+          queuedMirrors: number;
+          loadedIds: Set<string>;
+      }
+    | {
+          kind: 'ready';
+          epoch: number;
+          replaceEpoch: number;
+          seeded: boolean;
+          loadedIds: Set<string>;
+      }
+    | {
+          kind: 'mutating';
+          epoch: number;
+          replaceEpoch: number;
+          seeded: boolean;
+          inFlight: number;
+          queuedMirrors: number;
+          loadedIds: Set<string>;
+      }
+    | {
+          kind: 'poisoned';
+          epoch: number;
+          replaceEpoch: number;
+          inFlight: number;
+          reason?: unknown;
+      };
+
+type WorkerDocumentMutationType =
+    | 'storeFontJson'
+    | 'seedYdoc'
+    | 'replaceYdocDocuments'
+    | 'unloadYdocDocuments'
+    | 'applyYjsUpdate';
+
 export class FontCompilation {
     worker: Worker | null;
     isInitialized: boolean;
@@ -651,18 +692,7 @@ export class FontCompilation {
     pendingStoreFontJsonPromise: Promise<any> | null;
     pendingStoreFontJsonPayload: string | null;
     lastEditingSubsetKey: string | null;
-    workerCacheDocumentReady: boolean;
-    private inFlightDocumentMutationCount: number;
-    private queuedMirrorYjsUpdateCount: number;
-    private documentMutationPoisoned: boolean;
-    private documentTrackingEpoch: number;
-    private replaceFlushEpoch: number;
-    /**
-     * The worker holds the bridge's documents (it was seeded from them), so
-     * the bridge's Yjs updates apply on top. Unlike `workerCacheDocumentReady`
-     * this stays true while a sync is in flight.
-     */
-    workerDocumentsSeeded: boolean;
+    private _workerDocCacheState: WorkerDocCacheState;
     pendingWorkerDocumentSync: Promise<void>;
     pendingWorkerDocumentSyncCount: number;
     pendingWorkerDocumentReplaces: Map<string, Uint8Array>;
@@ -671,12 +701,6 @@ export class FontCompilation {
         () => Uint8Array | null | undefined
     >;
     workerDocumentReplaceFlush: Promise<unknown> | null;
-    /**
-     * Documents the worker holds whole: set by a seed, extended by a
-     * replace. A Yjs update for a glyph document outside this set is never
-     * sent; the document's whole state goes first.
-     */
-    workerLoadedDocumentIds: Set<string>;
     compileFeatureOverlay: string;
 
     constructor(options?: { connectInterpolation?: boolean }) {
@@ -690,20 +714,399 @@ export class FontCompilation {
         this.pendingStoreFontJsonPromise = null;
         this.pendingStoreFontJsonPayload = null;
         this.lastEditingSubsetKey = null;
-        this.workerCacheDocumentReady = false;
-        this.inFlightDocumentMutationCount = 0;
-        this.queuedMirrorYjsUpdateCount = 0;
-        this.documentMutationPoisoned = false;
-        this.documentTrackingEpoch = 0;
-        this.replaceFlushEpoch = 0;
-        this.workerDocumentsSeeded = false;
+        this._workerDocCacheState = {
+            kind: 'unseeded',
+            epoch: 0,
+            replaceEpoch: 0
+        };
         this.pendingWorkerDocumentSync = Promise.resolve();
         this.pendingWorkerDocumentSyncCount = 0;
         this.pendingWorkerDocumentReplaces = new Map();
         this.pendingWorkerDocumentReaders = new Map();
         this.workerDocumentReplaceFlush = null;
-        this.workerLoadedDocumentIds = new Set();
         this.compileFeatureOverlay = '';
+    }
+
+    /** Current explicit state of the worker document cache and sync gate. */
+    get workerDocCacheState(): WorkerDocCacheState {
+        return this._workerDocCacheState;
+    }
+
+    /** Compatibility projection for whether the worker document cache is ready. */
+    get workerCacheDocumentReady(): boolean {
+        return this._workerDocCacheState.kind === 'ready';
+    }
+
+    set workerCacheDocumentReady(isReady: boolean) {
+        this.setWorkerCacheDocumentReady(isReady);
+    }
+
+    /**
+     * Compatibility projection for whether the worker holds the bridge's
+     * documents (it was seeded from them), so the bridge's Yjs updates apply
+     * on top. Unlike `workerCacheDocumentReady` this stays true while a sync
+     * is in flight.
+     */
+    get workerDocumentsSeeded(): boolean {
+        return this.hasSeededWorkerDocuments();
+    }
+
+    set workerDocumentsSeeded(seeded: boolean) {
+        const state = this._workerDocCacheState;
+        if (seeded) {
+            if (state.kind === 'seeding') {
+                return;
+            }
+            if (state.kind === 'ready' || state.kind === 'mutating') {
+                this._workerDocCacheState = { ...state, seeded: true };
+                return;
+            }
+            this._workerDocCacheState = {
+                kind: 'mutating',
+                epoch: state.epoch,
+                replaceEpoch: state.replaceEpoch,
+                seeded: true,
+                inFlight: state.kind === 'poisoned' ? state.inFlight : 0,
+                queuedMirrors: 0,
+                loadedIds: new Set()
+            };
+            return;
+        }
+        if (state.kind === 'ready' || state.kind === 'mutating') {
+            this._workerDocCacheState = { ...state, seeded: false };
+            return;
+        }
+        if (state.kind === 'seeding') {
+            this._workerDocCacheState = {
+                kind: 'unseeded',
+                epoch: state.epoch,
+                replaceEpoch: state.replaceEpoch
+            };
+        }
+    }
+
+    /**
+     * Compatibility projection for documents the worker holds whole: set by a
+     * seed, extended by a replace. A Yjs update for a glyph document outside
+     * this set is never sent; the document's whole state goes first.
+     */
+    get workerLoadedDocumentIds(): Set<string> {
+        const state = this._workerDocCacheState;
+        if (
+            state.kind === 'seeding' ||
+            state.kind === 'ready' ||
+            state.kind === 'mutating'
+        ) {
+            return state.loadedIds;
+        }
+        return new Set();
+    }
+
+    set workerLoadedDocumentIds(ids: Set<string>) {
+        const state = this._workerDocCacheState;
+        if (
+            state.kind === 'seeding' ||
+            state.kind === 'ready' ||
+            state.kind === 'mutating'
+        ) {
+            this._workerDocCacheState = {
+                ...state,
+                loadedIds: new Set(ids)
+            };
+        }
+    }
+
+    private getInFlightMutationCount(): number {
+        const state = this._workerDocCacheState;
+        return state.kind === 'seeding' ||
+            state.kind === 'mutating' ||
+            state.kind === 'poisoned'
+            ? state.inFlight
+            : 0;
+    }
+
+    private poisonWorkerDocCache(reason?: unknown): void {
+        const prev = this._workerDocCacheState;
+        this._workerDocCacheState = {
+            kind: 'poisoned',
+            epoch: prev.epoch,
+            replaceEpoch: prev.replaceEpoch,
+            inFlight: this.getInFlightMutationCount(),
+            reason
+        };
+    }
+
+    private incrementQueuedMirrorCount(): void {
+        const state = this._workerDocCacheState;
+        if (state.kind === 'ready') {
+            this._workerDocCacheState = {
+                kind: 'mutating',
+                epoch: state.epoch,
+                replaceEpoch: state.replaceEpoch,
+                seeded: state.seeded,
+                inFlight: 0,
+                queuedMirrors: 1,
+                loadedIds: state.loadedIds
+            };
+            return;
+        }
+        if (state.kind === 'mutating' || state.kind === 'seeding') {
+            this._workerDocCacheState = {
+                ...state,
+                queuedMirrors: state.queuedMirrors + 1
+            };
+        }
+    }
+
+    private decrementQueuedMirrorCount(
+        startEpoch: number,
+        startReplaceEpoch: number
+    ): void {
+        const state = this._workerDocCacheState;
+        if (
+            state.epoch !== startEpoch ||
+            state.replaceEpoch !== startReplaceEpoch
+        ) {
+            return;
+        }
+        if (state.kind === 'seeding') {
+            this._workerDocCacheState = {
+                ...state,
+                queuedMirrors: Math.max(0, state.queuedMirrors - 1)
+            };
+            return;
+        }
+        if (state.kind === 'mutating') {
+            const nextQueued = Math.max(0, state.queuedMirrors - 1);
+            if (state.inFlight === 0 && nextQueued === 0) {
+                this._workerDocCacheState = {
+                    kind: 'ready',
+                    epoch: state.epoch,
+                    replaceEpoch: state.replaceEpoch,
+                    seeded: state.seeded,
+                    loadedIds: state.loadedIds
+                };
+            } else {
+                this._workerDocCacheState = {
+                    ...state,
+                    queuedMirrors: nextQueued
+                };
+            }
+        }
+    }
+
+    private deleteWorkerLoadedDocumentId(documentId: string): void {
+        const state = this._workerDocCacheState;
+        if (
+            state.kind === 'seeding' ||
+            state.kind === 'ready' ||
+            state.kind === 'mutating'
+        ) {
+            state.loadedIds.delete(documentId);
+        }
+    }
+
+    private beginWorkerDocumentMutation(
+        messageType: WorkerDocumentMutationType
+    ): void {
+        const state = this._workerDocCacheState;
+        if (messageType === 'seedYdoc') {
+            // A full seed replaces the worker's document set; discard any
+            // older queued shard replaces and fence any already-flushing
+            // pre-seed replace or update so it cannot poison readiness or add
+            // stale shard ids after this seed.
+            this.pendingWorkerDocumentReplaces.clear();
+            this.pendingWorkerDocumentReaders.clear();
+            this._workerDocCacheState = {
+                kind: 'seeding',
+                epoch: state.epoch,
+                replaceEpoch: state.replaceEpoch + 1,
+                inFlight: 1,
+                queuedMirrors: 0,
+                loadedIds: new Set()
+            };
+            return;
+        }
+        if (state.kind === 'poisoned') {
+            if (messageType === 'storeFontJson' && state.inFlight === 0) {
+                this._workerDocCacheState = {
+                    kind: 'mutating',
+                    epoch: state.epoch,
+                    replaceEpoch: state.replaceEpoch,
+                    seeded: false,
+                    inFlight: 1,
+                    queuedMirrors: 0,
+                    loadedIds: new Set()
+                };
+                return;
+            }
+            this._workerDocCacheState = {
+                ...state,
+                inFlight: state.inFlight + 1
+            };
+            return;
+        }
+        if (state.kind === 'unseeded') {
+            this._workerDocCacheState = {
+                kind: 'mutating',
+                epoch: state.epoch,
+                replaceEpoch: state.replaceEpoch,
+                seeded: false,
+                inFlight: 1,
+                queuedMirrors: 0,
+                loadedIds: new Set()
+            };
+            return;
+        }
+        if (state.kind === 'ready') {
+            this._workerDocCacheState = {
+                kind: 'mutating',
+                epoch: state.epoch,
+                replaceEpoch: state.replaceEpoch,
+                seeded: state.seeded,
+                inFlight: 1,
+                queuedMirrors: 0,
+                loadedIds: state.loadedIds
+            };
+            return;
+        }
+        this._workerDocCacheState = {
+            ...state,
+            inFlight: state.inFlight + 1
+        };
+    }
+
+    private completeWorkerDocumentMutation(
+        messageType: WorkerDocumentMutationType,
+        mutationEpoch: number,
+        mutationReplaceEpoch: number,
+        data: Record<string, unknown>,
+        value: Record<string, unknown> | undefined
+    ): void {
+        const state = this._workerDocCacheState;
+        if (
+            state.epoch !== mutationEpoch ||
+            state.replaceEpoch !== mutationReplaceEpoch
+        ) {
+            return;
+        }
+
+        const nextInFlight = Math.max(0, this.getInFlightMutationCount() - 1);
+
+        if (messageType === 'applyYjsUpdate') {
+            if (value?.skipped === 'ydoc_not_initialized') {
+                this._workerDocCacheState = {
+                    kind: 'poisoned',
+                    epoch: state.epoch,
+                    replaceEpoch: state.replaceEpoch,
+                    inFlight: nextInFlight,
+                    reason: 'ydoc_not_initialized'
+                };
+                return;
+            }
+            if (!value?.skipped) {
+                this.lastStoredFontJson = null;
+            }
+        } else if (
+            messageType === 'seedYdoc' ||
+            messageType === 'replaceYdocDocuments'
+        ) {
+            this.lastStoredFontJson = null;
+        }
+
+        if (state.kind === 'poisoned') {
+            this._workerDocCacheState = {
+                ...state,
+                inFlight: nextInFlight
+            };
+            return;
+        }
+
+        if (state.kind === 'seeding') {
+            const loadedIds =
+                messageType === 'seedYdoc' ||
+                messageType === 'replaceYdocDocuments'
+                    ? this.computeLoadedDocumentIds(
+                          messageType,
+                          data,
+                          state.loadedIds
+                      )
+                    : state.loadedIds;
+            if (nextInFlight === 0 && state.queuedMirrors === 0) {
+                this._workerDocCacheState = {
+                    kind: 'ready',
+                    epoch: state.epoch,
+                    replaceEpoch: state.replaceEpoch,
+                    seeded: true,
+                    loadedIds
+                };
+            } else if (nextInFlight === 0) {
+                this._workerDocCacheState = {
+                    kind: 'mutating',
+                    epoch: state.epoch,
+                    replaceEpoch: state.replaceEpoch,
+                    seeded: true,
+                    inFlight: 0,
+                    queuedMirrors: state.queuedMirrors,
+                    loadedIds
+                };
+            } else {
+                this._workerDocCacheState = {
+                    ...state,
+                    inFlight: nextInFlight,
+                    loadedIds
+                };
+            }
+            return;
+        }
+
+        if (state.kind === 'mutating') {
+            const loadedIds =
+                messageType === 'replaceYdocDocuments'
+                    ? this.computeLoadedDocumentIds(
+                          messageType,
+                          data,
+                          state.loadedIds
+                      )
+                    : state.loadedIds;
+            if (nextInFlight === 0 && state.queuedMirrors === 0) {
+                this._workerDocCacheState = {
+                    kind: 'ready',
+                    epoch: state.epoch,
+                    replaceEpoch: state.replaceEpoch,
+                    seeded: state.seeded,
+                    loadedIds
+                };
+            } else {
+                this._workerDocCacheState = {
+                    ...state,
+                    inFlight: nextInFlight,
+                    loadedIds
+                };
+            }
+        }
+    }
+
+    private failWorkerDocumentMutation(
+        mutationEpoch: number,
+        mutationReplaceEpoch: number,
+        reason: unknown
+    ): void {
+        const state = this._workerDocCacheState;
+        if (
+            state.epoch !== mutationEpoch ||
+            state.replaceEpoch !== mutationReplaceEpoch
+        ) {
+            return;
+        }
+        const nextInFlight = Math.max(0, this.getInFlightMutationCount() - 1);
+        this._workerDocCacheState = {
+            kind: 'poisoned',
+            epoch: state.epoch,
+            replaceEpoch: state.replaceEpoch,
+            inFlight: nextInFlight,
+            reason
+        };
     }
 
     /**
@@ -729,21 +1132,37 @@ export class FontCompilation {
 
     /** Mark whether editing compiles may rely on the worker's current document cache. */
     setWorkerCacheDocumentReady(isReady: boolean): void {
-        this.workerCacheDocumentReady = isReady;
+        const state = this._workerDocCacheState;
         if (isReady) {
-            this.documentMutationPoisoned = false;
+            const loadedIds =
+                state.kind === 'seeding' ||
+                state.kind === 'ready' ||
+                state.kind === 'mutating'
+                    ? state.loadedIds
+                    : new Set<string>();
+            this._workerDocCacheState = {
+                kind: 'ready',
+                epoch: state.epoch,
+                replaceEpoch: state.replaceEpoch,
+                seeded: this.hasSeededWorkerDocuments(),
+                loadedIds
+            };
         } else {
             // Callers clear readiness when the worker's documents are no
             // longer the bridge's; poison any in-flight document mutation so
             // its resolution cannot reopen readiness before the next seed.
-            this.documentMutationPoisoned = true;
-            this.workerDocumentsSeeded = false;
+            this.poisonWorkerDocCache();
         }
     }
 
     /** Whether the bridge's Yjs updates may be applied on this worker's documents. */
     hasSeededWorkerDocuments(): boolean {
-        return this.workerDocumentsSeeded;
+        const state = this._workerDocCacheState;
+        return (
+            state.kind === 'seeding' ||
+            ((state.kind === 'ready' || state.kind === 'mutating') &&
+                state.seeded)
+        );
     }
 
     /**
@@ -757,30 +1176,28 @@ export class FontCompilation {
         if (!this.hasSeededWorkerDocuments()) {
             return Promise.resolve();
         }
-        const startEpoch = this.documentTrackingEpoch;
-        const startReplaceEpoch = this.replaceFlushEpoch;
+        const startEpoch = this._workerDocCacheState.epoch;
+        const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
         const previous = this.pendingWorkerDocumentSync;
         const documentId =
             typeof message.documentId === 'string'
                 ? message.documentId
                 : undefined;
-        this.queuedMirrorYjsUpdateCount += 1;
+        this.incrementQueuedMirrorCount();
         let handedOffToSend = false;
         const releaseQueuedMirror = () => {
             if (!handedOffToSend) {
                 handedOffToSend = true;
-                this.queuedMirrorYjsUpdateCount = Math.max(
-                    0,
-                    this.queuedMirrorYjsUpdateCount - 1
-                );
+                this.decrementQueuedMirrorCount(startEpoch, startReplaceEpoch);
             }
         };
         const work = (async () => {
             try {
                 await previous.catch(() => undefined);
                 if (
-                    this.documentTrackingEpoch !== startEpoch ||
-                    this.replaceFlushEpoch !== startReplaceEpoch ||
+                    this._workerDocCacheState.epoch !== startEpoch ||
+                    this._workerDocCacheState.replaceEpoch !==
+                        startReplaceEpoch ||
                     !this.hasSeededWorkerDocuments()
                 ) {
                     return;
@@ -789,8 +1206,9 @@ export class FontCompilation {
                     skipSyncTracking: true
                 });
                 if (
-                    this.documentTrackingEpoch !== startEpoch ||
-                    this.replaceFlushEpoch !== startReplaceEpoch ||
+                    this._workerDocCacheState.epoch !== startEpoch ||
+                    this._workerDocCacheState.replaceEpoch !==
+                        startReplaceEpoch ||
                     !this.hasSeededWorkerDocuments()
                 ) {
                     return;
@@ -805,7 +1223,7 @@ export class FontCompilation {
                         undefined,
                         { skipSyncTracking: true }
                     );
-                    // sendMessage synchronously closed workerCacheDocumentReady.
+                    // sendMessage synchronously transitioned state out of ready.
                     releaseQueuedMirror();
                     result = await sendPromise;
                 } catch (error) {
@@ -823,6 +1241,14 @@ export class FontCompilation {
                         `The compile worker holds no font document, so it refused the update for ${documentId ?? 'font-core'}.`
                     );
                 }
+            } catch (error) {
+                if (
+                    this._workerDocCacheState.epoch === startEpoch &&
+                    this._workerDocCacheState.replaceEpoch === startReplaceEpoch
+                ) {
+                    this.poisonWorkerDocCache(error);
+                }
+                throw error;
             } finally {
                 releaseQueuedMirror();
             }
@@ -833,7 +1259,13 @@ export class FontCompilation {
 
     /** Whether the worker holds `documentId` whole (seeded or replaced). */
     workerHoldsDocument(documentId: string): boolean {
-        return this.workerLoadedDocumentIds.has(documentId);
+        const state = this._workerDocCacheState;
+        return (
+            (state.kind === 'seeding' ||
+                state.kind === 'ready' ||
+                state.kind === 'mutating') &&
+            state.loadedIds.has(documentId)
+        );
     }
 
     /**
@@ -856,7 +1288,7 @@ export class FontCompilation {
         if (
             !documentId ||
             !documentId.startsWith('glyph:') ||
-            this.workerLoadedDocumentIds.has(documentId)
+            this.workerHoldsDocument(documentId)
         ) {
             return;
         }
@@ -872,8 +1304,7 @@ export class FontCompilation {
     /** Return whether the worker already holds a document suitable for editing compiles. */
     hasWorkerCacheDocument(): boolean {
         return (
-            this.workerCacheDocumentReady &&
-            this.queuedMirrorYjsUpdateCount === 0 &&
+            this._workerDocCacheState.kind === 'ready' &&
             this.pendingWorkerDocumentReplaces.size === 0
         );
     }
@@ -888,8 +1319,8 @@ export class FontCompilation {
     }
 
     trackWorkerDocumentSync(syncPromise: Promise<unknown>): Promise<unknown> {
-        const startEpoch = this.documentTrackingEpoch;
-        const startReplaceEpoch = this.replaceFlushEpoch;
+        const startEpoch = this._workerDocCacheState.epoch;
+        const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
         this.pendingWorkerDocumentSyncCount += 1;
         const settledCurrent = this.pendingWorkerDocumentSync.catch(
             () => undefined
@@ -898,10 +1329,10 @@ export class FontCompilation {
             .then(() => undefined)
             .catch((error) => {
                 if (
-                    this.documentTrackingEpoch === startEpoch &&
-                    this.replaceFlushEpoch === startReplaceEpoch
+                    this._workerDocCacheState.epoch === startEpoch &&
+                    this._workerDocCacheState.replaceEpoch === startReplaceEpoch
                 ) {
-                    this.workerCacheDocumentReady = false;
+                    this.poisonWorkerDocCache(error);
                 }
                 throw error;
             })
@@ -965,15 +1396,13 @@ export class FontCompilation {
         state: Uint8Array | ArrayBufferLike | null | undefined
     ): Promise<void> {
         if (!state) {
-            this.workerCacheDocumentReady = false;
+            this.poisonWorkerDocCache(
+                new Error('Cannot seed worker Yjs document without state')
+            );
             throw new Error('Cannot seed worker Yjs document without state');
         }
 
         await this.ensureInitialized();
-
-        this.workerCacheDocumentReady = false;
-        // Updates the bridge sends from now on queue behind this seed.
-        this.workerDocumentsSeeded = true;
 
         const seedResult = await this.sendMessage({
             type: 'seedYdoc',
@@ -993,20 +1422,20 @@ export class FontCompilation {
         options?: { preserveLocalFont?: boolean }
     ): Promise<void> {
         if (!documents.length) {
-            this.workerCacheDocumentReady = false;
+            this.poisonWorkerDocCache(
+                new Error('Cannot seed worker document set without shards')
+            );
             throw new Error('Cannot seed worker document set without shards');
         }
 
         await this.ensureInitialized();
 
-        this.workerCacheDocumentReady = false;
-
         const seedWork = (async () => {
-            // Updates the bridge sends from now on queue behind this seed.
-            this.workerDocumentsSeeded = true;
             const preserveLocalFont =
                 options?.preserveLocalFont ??
                 window.fontManager?.isLocalSparseFont?.() === true;
+            // sendMessage synchronously transitions to 'seeding', so bridge
+            // updates from now on queue behind this seed.
             const seedResult = await this.sendMessage(
                 {
                     type: 'seedYdoc',
@@ -1055,7 +1484,6 @@ export class FontCompilation {
 
         await this.ensureInitialized();
 
-        this.workerCacheDocumentReady = false;
         const preserveLocalFont =
             options?.preserveLocalFont ??
             window.fontManager?.isLocalSparseFont?.() === true;
@@ -1074,7 +1502,7 @@ export class FontCompilation {
             { skipSyncTracking: options?.skipSyncTracking }
         );
         if (result?.error) {
-            this.workerCacheDocumentReady = false;
+            this.poisonWorkerDocCache(result.error);
             throw new Error(
                 `Failed to replace worker Yjs documents: ${result.error}`
             );
@@ -1099,27 +1527,27 @@ export class FontCompilation {
         }
         if (!this.worker || !this.hasSeededWorkerDocuments()) {
             for (const id of ids) {
-                this.workerLoadedDocumentIds.delete(id);
+                this.deleteWorkerLoadedDocumentId(id);
                 this.pendingWorkerDocumentReplaces.delete(id);
                 this.pendingWorkerDocumentReaders.delete(id);
             }
             return;
         }
-        const startEpoch = this.documentTrackingEpoch;
-        const startReplaceEpoch = this.replaceFlushEpoch;
+        const startEpoch = this._workerDocCacheState.epoch;
+        const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
         const previous = this.pendingWorkerDocumentSync;
         const work = (async () => {
             await previous.catch(() => undefined);
             if (
-                this.documentTrackingEpoch !== startEpoch ||
-                this.replaceFlushEpoch !== startReplaceEpoch ||
+                this._workerDocCacheState.epoch !== startEpoch ||
+                this._workerDocCacheState.replaceEpoch !== startReplaceEpoch ||
                 !this.worker ||
                 !this.hasSeededWorkerDocuments()
             ) {
                 return;
             }
             for (const id of ids) {
-                this.workerLoadedDocumentIds.delete(id);
+                this.deleteWorkerLoadedDocumentId(id);
                 this.pendingWorkerDocumentReplaces.delete(id);
                 this.pendingWorkerDocumentReaders.delete(id);
             }
@@ -1165,11 +1593,12 @@ export class FontCompilation {
             : [];
     }
 
-    /** Record which documents the worker holds after a seed or replace. */
-    private noteWorkerDocumentsLoaded(
-        messageType: string,
-        data: Record<string, unknown>
-    ): void {
+    /** Compute the worker's loaded document id set after a seed or replace. */
+    private computeLoadedDocumentIds(
+        messageType: 'seedYdoc' | 'replaceYdocDocuments',
+        data: Record<string, unknown>,
+        currentIds: Set<string>
+    ): Set<string> {
         const documents = Array.isArray(data.documents)
             ? (data.documents as Array<{ documentId?: unknown }>)
             : null;
@@ -1181,14 +1610,13 @@ export class FontCompilation {
         if (messageType === 'seedYdoc') {
             // A seed replaces the worker's whole document set; one without
             // shards seeds font-core alone.
-            this.workerLoadedDocumentIds = new Set(
-                documents ? ids : ['font-core']
-            );
-            return;
+            return new Set(documents ? ids : ['font-core']);
         }
+        const nextIds = new Set(currentIds);
         for (const id of ids) {
-            this.workerLoadedDocumentIds.add(id);
+            nextIds.add(id);
         }
+        return nextIds;
     }
 
     /**
@@ -1230,11 +1658,11 @@ export class FontCompilation {
         if (this.workerDocumentReplaceFlush) {
             return;
         }
-        const flushEpoch = this.documentTrackingEpoch;
-        const flushReplaceEpoch = this.replaceFlushEpoch;
+        const flushEpoch = this._workerDocCacheState.epoch;
+        const flushReplaceEpoch = this._workerDocCacheState.replaceEpoch;
         const isCurrentFlush = () =>
-            this.documentTrackingEpoch === flushEpoch &&
-            this.replaceFlushEpoch === flushReplaceEpoch;
+            this._workerDocCacheState.epoch === flushEpoch &&
+            this._workerDocCacheState.replaceEpoch === flushReplaceEpoch;
         const flush = (async () => {
             await Promise.resolve();
             try {
@@ -1286,7 +1714,7 @@ export class FontCompilation {
                                 error instanceof Error
                                     ? error
                                     : new Error(String(error));
-                            this.workerLoadedDocumentIds.delete(documentId);
+                            this.deleteWorkerLoadedDocumentId(documentId);
                             continue;
                         }
                         // The editor unloaded the document (sparse
@@ -1743,12 +2171,11 @@ export class FontCompilation {
 
     /** Clear JS-side tracking of worker documents and any queued shard replaces. */
     resetWorkerDocumentTracking(): void {
-        this.documentTrackingEpoch += 1;
-        this.replaceFlushEpoch += 1;
-        this.inFlightDocumentMutationCount = 0;
-        this.workerCacheDocumentReady = false;
-        this.workerDocumentsSeeded = false;
-        this.workerLoadedDocumentIds = new Set();
+        this._workerDocCacheState = {
+            kind: 'unseeded',
+            epoch: this._workerDocCacheState.epoch + 1,
+            replaceEpoch: this._workerDocCacheState.replaceEpoch + 1
+        };
         this.lastStoredFontJson = null;
         this.lastEditingSubsetKey = null;
         this.pendingStoreFontJsonPromise = null;
@@ -1766,7 +2193,7 @@ export class FontCompilation {
             `Font compilation worker error: ${e.message || 'unknown error'}`
         );
         this.resetWorkerDocumentTracking();
-        this.documentMutationPoisoned = true;
+        this.poisonWorkerDocCache(workerError);
         const pending = Array.from(this.pendingCompilations.values());
         this.pendingCompilations.clear();
         for (const entry of pending) {
@@ -1868,7 +2295,7 @@ export class FontCompilation {
             // After the worker has a cached document (seedYdoc completed), this
             // indicates a regression — steady-state edits should use applyYjsUpdate
             // or incremental replay-target paths.
-            if (this.workerCacheDocumentReady) {
+            if (this._workerDocCacheState.kind === 'ready') {
                 console.warn(
                     '[FontCompilation] GUARDRAIL: storeFontJson called when worker cache is already ready. This should not happen during steady-state editing — use incremental Yjs update paths instead.'
                 );
@@ -1906,28 +2333,21 @@ export class FontCompilation {
             }
         }
 
-        const isDocumentMutation =
+        const documentMutationType: WorkerDocumentMutationType | null =
             messageType === 'storeFontJson' ||
             messageType === 'seedYdoc' ||
             messageType === 'replaceYdocDocuments' ||
             messageType === 'unloadYdocDocuments' ||
-            messageType === 'applyYjsUpdate';
-        if (isDocumentMutation) {
+            messageType === 'applyYjsUpdate'
+                ? messageType
+                : null;
+        const isDocumentMutation = documentMutationType !== null;
+        if (documentMutationType) {
             // These messages mutate the Rust worker's document/cache state and
             // may clear the primed layout closure. Close the ready gate before
             // posting so any compile requested in the same turn waits for the
             // tracked document sync instead of racing stale JS readiness.
-            this.inFlightDocumentMutationCount += 1;
-            this.workerCacheDocumentReady = false;
-            if (messageType === 'seedYdoc') {
-                // A full seed replaces the worker's document set; discard any
-                // older queued shard replaces and fence any already-flushing
-                // pre-seed replace so it cannot poison readiness or add stale
-                // shard ids after this seed.
-                this.replaceFlushEpoch += 1;
-                this.pendingWorkerDocumentReplaces.clear();
-                this.pendingWorkerDocumentReaders.clear();
-            }
+            this.beginWorkerDocumentMutation(documentMutationType);
         } else if (messageType === 'clearCache') {
             // Reset worker document tracking synchronously before posting so
             // same-turn compiles wait for the cache wipe and any seedYdoc
@@ -1942,109 +2362,62 @@ export class FontCompilation {
             traceContext
         );
 
-        const mutationEpoch = this.documentTrackingEpoch;
-        const mutationReplaceEpoch = this.replaceFlushEpoch;
+        const mutationEpoch = this._workerDocCacheState.epoch;
+        const mutationReplaceEpoch = this._workerDocCacheState.replaceEpoch;
         let postMessageThrew = false;
         const requestPromise = new Promise((resolve, reject) => {
             const id = requestId;
 
             const wrappedResolve = (value: any) => {
                 const isCurrentEpoch =
-                    mutationEpoch === this.documentTrackingEpoch;
-                const isSupersededReplace =
-                    messageType === 'replaceYdocDocuments' &&
-                    mutationReplaceEpoch !== this.replaceFlushEpoch;
-                if (isCurrentEpoch) {
-                    if (messageType === 'storeFontJson') {
-                        if (storeFontJsonFingerprint) {
-                            this.lastStoredFontJsonFingerprint =
-                                storeFontJsonFingerprint;
-                        }
-                        this.pendingStoreFontJsonPromise = null;
-                        this.pendingStoreFontJsonPayload = null;
+                    mutationEpoch === this._workerDocCacheState.epoch &&
+                    mutationReplaceEpoch ===
+                        this._workerDocCacheState.replaceEpoch;
+                if (isCurrentEpoch && messageType === 'storeFontJson') {
+                    if (storeFontJsonFingerprint) {
+                        this.lastStoredFontJsonFingerprint =
+                            storeFontJsonFingerprint;
                     }
-                    if (
-                        messageType === 'seedYdoc' ||
-                        (messageType === 'replaceYdocDocuments' &&
-                            !isSupersededReplace)
-                    ) {
-                        this.noteWorkerDocumentsLoaded(messageType, data);
-                        this.lastStoredFontJson = null;
-                    }
-                    if (messageType === 'seedYdoc') {
-                        this.workerDocumentsSeeded = true;
-                    }
-                    if (
-                        messageType === 'seedYdoc' ||
-                        messageType === 'storeFontJson'
-                    ) {
-                        this.documentMutationPoisoned = false;
-                    }
-                    if (messageType === 'applyYjsUpdate') {
-                        if (value?.skipped === 'ydoc_not_initialized') {
-                            this.documentMutationPoisoned = true;
-                        } else if (!value?.skipped) {
-                            this.lastStoredFontJson = null;
-                        }
-                    }
+                    this.pendingStoreFontJsonPromise = null;
+                    this.pendingStoreFontJsonPayload = null;
                 }
-                if (isDocumentMutation) {
-                    if (isCurrentEpoch) {
-                        this.inFlightDocumentMutationCount = Math.max(
-                            0,
-                            this.inFlightDocumentMutationCount - 1
-                        );
-                        if (
-                            this.inFlightDocumentMutationCount === 0 &&
-                            !this.documentMutationPoisoned
-                        ) {
-                            this.workerCacheDocumentReady = true;
-                        }
-                    }
-                } else if (messageType === 'clearCache') {
-                    if (isCurrentEpoch) {
-                        this.documentMutationPoisoned = false;
-                    }
+                if (documentMutationType) {
+                    this.completeWorkerDocumentMutation(
+                        documentMutationType,
+                        mutationEpoch,
+                        mutationReplaceEpoch,
+                        data as Record<string, unknown>,
+                        value as Record<string, unknown> | undefined
+                    );
+                } else if (
+                    messageType === 'clearCache' &&
+                    isCurrentEpoch &&
+                    this._workerDocCacheState.kind === 'poisoned'
+                ) {
+                    this._workerDocCacheState = {
+                        kind: 'unseeded',
+                        epoch: this._workerDocCacheState.epoch,
+                        replaceEpoch: this._workerDocCacheState.replaceEpoch
+                    };
                 }
                 resolve(value);
             };
 
             const wrappedReject = (reason?: any) => {
                 const isCurrentEpoch =
-                    mutationEpoch === this.documentTrackingEpoch;
-                const isSupersededBySeed =
-                    (messageType === 'replaceYdocDocuments' ||
-                        messageType === 'applyYjsUpdate') &&
-                    mutationReplaceEpoch !== this.replaceFlushEpoch;
-                if (isDocumentMutation && isCurrentEpoch) {
-                    this.inFlightDocumentMutationCount = Math.max(
-                        0,
-                        this.inFlightDocumentMutationCount - 1
-                    );
-                    if (!isSupersededBySeed) {
-                        this.documentMutationPoisoned = true;
-                        this.workerCacheDocumentReady = false;
-                    } else if (
-                        this.inFlightDocumentMutationCount === 0 &&
-                        !this.documentMutationPoisoned
-                    ) {
-                        this.workerCacheDocumentReady = true;
-                    }
-                }
+                    mutationEpoch === this._workerDocCacheState.epoch &&
+                    mutationReplaceEpoch ===
+                        this._workerDocCacheState.replaceEpoch;
                 if (isCurrentEpoch && messageType === 'storeFontJson') {
                     this.pendingStoreFontJsonPromise = null;
                     this.pendingStoreFontJsonPayload = null;
                 }
-                if (
-                    isCurrentEpoch &&
-                    !isSupersededBySeed &&
-                    (messageType === 'seedYdoc' ||
-                        messageType === 'replaceYdocDocuments' ||
-                        messageType === 'applyYjsUpdate')
-                ) {
-                    // The worker discards its documents when one of these fails.
-                    this.workerDocumentsSeeded = false;
-                    this.workerLoadedDocumentIds = new Set();
+                if (documentMutationType) {
+                    this.failWorkerDocumentMutation(
+                        mutationEpoch,
+                        mutationReplaceEpoch,
+                        reason
+                    );
                 }
                 reject(reason);
             };
@@ -2348,7 +2721,7 @@ export class FontCompilation {
 
             await this.awaitWorkerDocumentReadyForCompile();
 
-            if (!this.workerCacheDocumentReady) {
+            if (this._workerDocCacheState.kind !== 'ready') {
                 throw new Error(
                     'Cached compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
                 );
@@ -2627,7 +3000,7 @@ export class FontCompilation {
 
             await this.awaitWorkerDocumentReadyForCompile();
 
-            if (!this.workerCacheDocumentReady) {
+            if (this._workerDocCacheState.kind !== 'ready') {
                 throw new Error(
                     'Editing compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
                 );
@@ -2693,7 +3066,7 @@ export class FontCompilation {
 
             await this.awaitWorkerDocumentReadyForCompile();
 
-            if (!this.workerCacheDocumentReady) {
+            if (this._workerDocCacheState.kind !== 'ready') {
                 throw new Error(
                     'Debug cached compile requires a ready worker Yjs document.'
                 );

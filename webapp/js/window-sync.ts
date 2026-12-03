@@ -134,6 +134,53 @@ export type SparseResidencyRelay = {
     previewOnly: boolean;
 };
 
+export type FullStateBootstrapState =
+    | { kind: 'idle' }
+    | {
+          kind: 'requested';
+          resolve: (() => void) | null;
+          reject: ((error: unknown) => void) | null;
+          timer: ReturnType<typeof setTimeout> | null;
+      }
+    | {
+          kind: 'receiving';
+          transferId: string;
+          residency: SparseResidencyRelay | null;
+          seedDocuments: Array<{ documentId: string; bytes: Uint8Array }>;
+          glyphCount: number;
+          resolve: (() => void) | null;
+          reject: ((error: unknown) => void) | null;
+          timer: ReturnType<typeof setTimeout> | null;
+      }
+    | {
+          kind: 'seeding';
+          seedDocuments: Array<{ documentId: string; bytes: Uint8Array }>;
+          resolve: (() => void) | null;
+          reject: ((error: unknown) => void) | null;
+      }
+    | { kind: 'applied' }
+    | { kind: 'failed'; error: unknown };
+
+export type MainLivenessState =
+    | { kind: 'main'; lockRelease: (() => void) | null }
+    | {
+          kind: 'linked-alive';
+          misses: number;
+          awaitingReply: boolean;
+          lockWatch: AbortController | null;
+          pingTimer: ReturnType<typeof setInterval> | null;
+      }
+    | {
+          kind: 'linked-missing';
+          lockWatch: AbortController | null;
+          pingTimer: ReturnType<typeof setInterval> | null;
+      }
+    | { kind: 'linked-detached' }
+    | {
+          kind: 'claiming-main';
+          probeTimer: ReturnType<typeof setTimeout> | null;
+      };
+
 export type LinkedWindowHydrationRequest = {
     text?: string;
     glyphNames?: string[];
@@ -497,12 +544,7 @@ export class WindowSync {
         new HeldDocumentDeltas<YjsUpdatePacket>();
     /** Packets already handed to main's cloud relay (prevents double-relay after read-only -> held transition). */
     private readonly _relayedToCloud = new WeakSet<YjsUpdatePacket>();
-    private _awaitingFullState = false;
-    private _hasAppliedFullState = false;
-    private _fullStateBootstrapResolve: (() => void) | null = null;
-    private _fullStateBootstrapReject: ((error: unknown) => void) | null = null;
-    private _fullStateBootstrapTimeout: ReturnType<typeof setTimeout> | null =
-        null;
+    private _fullStateBootstrap: FullStateBootstrapState = { kind: 'idle' };
     private _mainWindowClosingListeners = new Set<() => void>();
     private _pendingOutboundPackets: YjsUpdatePacket[] = [];
     private _outboundFlushScheduled = false;
@@ -533,13 +575,6 @@ export class WindowSync {
     private _channelName: string;
     private _cloudBootstrapReady = true;
     private _pendingFullStateRequests = 0;
-    private _inboundTransferId: string | null = null;
-    private _inboundResidency: SparseResidencyRelay | null = null;
-    private _inboundGlyphCount = 0;
-    private _inboundSeedDocuments: Array<{
-        documentId: string;
-        bytes: Uint8Array;
-    }> = [];
     private _residentSnapshotConsumer:
         ((fontData: Record<string, unknown>) => void) | null = null;
     private _pendingResidency: SparseResidencyRelay | null = null;
@@ -559,14 +594,10 @@ export class WindowSync {
         }
     >();
     private _inFlightHydrationByKey = new Map<string, Promise<string[]>>();
-    private _mainLockRelease: (() => void) | null = null;
-    private _mainLockWatch: AbortController | null = null;
-    private _mainPingTimer: ReturnType<typeof setInterval> | null = null;
-    private _mainClaimProbeTimer: ReturnType<typeof setTimeout> | null = null;
-    private _mainPingAnswered = true;
-    private _mainPingMisses = 0;
-    private _mainMissingLatched = false;
-    private _mainDetached = false;
+    private _mainLiveness: MainLivenessState = {
+        kind: 'main',
+        lockRelease: null
+    };
     private _destroyed = false;
     private _localUpdateUnsubscribe: () => void = () => {};
     private _glyphRevisionFeedUnsubscribe: () => void = () => {};
@@ -758,7 +789,7 @@ export class WindowSync {
         this._pendingHistoryTakeBacks.push(takeBack);
         if (
             this._inboundFlushScheduled ||
-            this._fullStateBootstrapResolve ||
+            this._hasBootstrapPromise() ||
             this._pendingYjsMessages.length
         ) {
             // Packets that arrived before it apply first; the inbound
@@ -777,11 +808,234 @@ export class WindowSync {
         );
     };
 
+    /** Current full-state bootstrap lifecycle state. */
+    get fullStateBootstrapState(): FullStateBootstrapState {
+        return this._fullStateBootstrap;
+    }
+
+    /** Current main-window liveness lifecycle state. */
+    get mainLivenessState(): MainLivenessState {
+        return this._mainLiveness;
+    }
+
     /**
-     * True when a linked window has latched read-only because main went away.
+     * True when a linked window has latched read-only because main went away
+     * or detached from this document.
      */
     get mainMissingLatched(): boolean {
-        return this._mainMissingLatched;
+        return (
+            this._mainLiveness.kind === 'linked-missing' ||
+            this._mainLiveness.kind === 'linked-detached'
+        );
+    }
+
+    private _hasBootstrapPromise(): boolean {
+        const state = this._fullStateBootstrap;
+        return (
+            (state.kind === 'requested' ||
+                state.kind === 'receiving' ||
+                state.kind === 'seeding') &&
+            state.resolve !== null
+        );
+    }
+
+    private _isAwaitingFullState(): boolean {
+        return (
+            this._fullStateBootstrap.kind === 'requested' ||
+            this._fullStateBootstrap.kind === 'receiving'
+        );
+    }
+
+    private _hasAppliedFullStateSnapshot(): boolean {
+        return (
+            this._fullStateBootstrap.kind === 'seeding' ||
+            this._fullStateBootstrap.kind === 'applied'
+        );
+    }
+
+    private _ensureReceivingForCompat(): Extract<
+        FullStateBootstrapState,
+        { kind: 'receiving' }
+    > {
+        const state = this._fullStateBootstrap;
+        if (state.kind === 'receiving') {
+            return state;
+        }
+        const receiving: Extract<
+            FullStateBootstrapState,
+            { kind: 'receiving' }
+        > = {
+            kind: 'receiving',
+            transferId: '',
+            residency: null,
+            seedDocuments: state.kind === 'seeding' ? state.seedDocuments : [],
+            glyphCount: 0,
+            resolve:
+                state.kind === 'requested' || state.kind === 'seeding'
+                    ? state.resolve
+                    : null,
+            reject:
+                state.kind === 'requested' || state.kind === 'seeding'
+                    ? state.reject
+                    : null,
+            timer: state.kind === 'requested' ? state.timer : null
+        };
+        this._fullStateBootstrap = receiving;
+        return receiving;
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _awaitingFullState(): boolean {
+        return this._isAwaitingFullState();
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _hasAppliedFullState(): boolean {
+        return this._hasAppliedFullStateSnapshot();
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _inboundTransferId(): string | null {
+        return this._fullStateBootstrap.kind === 'receiving'
+            ? this._fullStateBootstrap.transferId
+            : null;
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _inboundResidency(): SparseResidencyRelay | null {
+        return this._fullStateBootstrap.kind === 'receiving'
+            ? this._fullStateBootstrap.residency
+            : null;
+    }
+
+    private set _inboundResidency(value: SparseResidencyRelay | null) {
+        if (value === null) {
+            if (this._fullStateBootstrap.kind === 'receiving') {
+                this._fullStateBootstrap.residency = null;
+            }
+            return;
+        }
+        this._ensureReceivingForCompat().residency = value;
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _inboundGlyphCount(): number {
+        return this._fullStateBootstrap.kind === 'receiving'
+            ? this._fullStateBootstrap.glyphCount
+            : 0;
+    }
+
+    private set _inboundGlyphCount(value: number) {
+        if (value === 0 && this._fullStateBootstrap.kind !== 'receiving') {
+            return;
+        }
+        this._ensureReceivingForCompat().glyphCount = value;
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _inboundSeedDocuments(): Array<{
+        documentId: string;
+        bytes: Uint8Array;
+    }> {
+        if (
+            this._fullStateBootstrap.kind === 'receiving' ||
+            this._fullStateBootstrap.kind === 'seeding'
+        ) {
+            return this._fullStateBootstrap.seedDocuments;
+        }
+        return [];
+    }
+
+    private set _inboundSeedDocuments(
+        value: Array<{ documentId: string; bytes: Uint8Array }>
+    ) {
+        if (
+            value.length === 0 &&
+            this._fullStateBootstrap.kind !== 'receiving' &&
+            this._fullStateBootstrap.kind !== 'seeding'
+        ) {
+            return;
+        }
+        this._ensureReceivingForCompat().seedDocuments = value;
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _fullStateBootstrapResolve(): (() => void) | null {
+        const state = this._fullStateBootstrap;
+        if (
+            state.kind === 'requested' ||
+            state.kind === 'receiving' ||
+            state.kind === 'seeding'
+        ) {
+            return state.resolve;
+        }
+        return null;
+    }
+
+    private set _fullStateBootstrapResolve(value: (() => void) | null) {
+        const state = this._fullStateBootstrap;
+        if (
+            state.kind === 'requested' ||
+            state.kind === 'receiving' ||
+            state.kind === 'seeding'
+        ) {
+            state.resolve = value;
+        } else if (value) {
+            this._fullStateBootstrap = {
+                kind: 'requested',
+                resolve: value,
+                reject: null,
+                timer: null
+            };
+        }
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _fullStateBootstrapReject(): ((error: unknown) => void) | null {
+        const state = this._fullStateBootstrap;
+        if (
+            state.kind === 'requested' ||
+            state.kind === 'receiving' ||
+            state.kind === 'seeding'
+        ) {
+            return state.reject;
+        }
+        return null;
+    }
+
+    private set _fullStateBootstrapReject(
+        value: ((error: unknown) => void) | null
+    ) {
+        const state = this._fullStateBootstrap;
+        if (
+            state.kind === 'requested' ||
+            state.kind === 'receiving' ||
+            state.kind === 'seeding'
+        ) {
+            state.reject = value;
+        } else if (value) {
+            this._fullStateBootstrap = {
+                kind: 'requested',
+                resolve: null,
+                reject: value,
+                timer: null
+            };
+        }
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _mainPingTimer(): ReturnType<typeof setInterval> | null {
+        return this._mainLiveness.kind === 'linked-alive' ||
+            this._mainLiveness.kind === 'linked-missing'
+            ? this._mainLiveness.pingTimer
+            : null;
+    }
+
+    /** @internal Compatibility projection for legacy tests. */
+    private get _mainLockRelease(): (() => void) | null {
+        return this._mainLiveness.kind === 'main'
+            ? this._mainLiveness.lockRelease
+            : null;
     }
 
     /**
@@ -790,7 +1044,10 @@ export class WindowSync {
      * it until it unloads, so a second linked window cannot also claim.
      */
     claimMainWindow(): void {
-        if (window.windowRole?.isMainWindow()) {
+        if (
+            window.windowRole?.isMainWindow?.() === true ||
+            this._mainLiveness.kind === 'linked-detached'
+        ) {
             return;
         }
         const locks = lockManager();
@@ -813,22 +1070,22 @@ export class WindowSync {
                 });
             return;
         }
-        this._mainPingAnswered = false;
+        this._releaseMainLivenessTimersAndWatch();
         this._sendMainPing();
-        if (this._mainClaimProbeTimer !== null) {
-            clearTimeout(this._mainClaimProbeTimer);
-        }
-        this._mainClaimProbeTimer = setTimeout(() => {
-            this._mainClaimProbeTimer = null;
-            if (this._destroyed) {
+        const probeTimer = setTimeout(() => {
+            if (
+                this._destroyed ||
+                this._mainLiveness.kind !== 'claiming-main'
+            ) {
                 return;
             }
-            if (this._mainPingAnswered) {
-                this._noteMainAlive();
-                return;
-            }
+            this._mainLiveness.probeTimer = null;
             this._becomeMainWindow();
         }, MAIN_CLAIM_PROBE_MS);
+        this._mainLiveness = {
+            kind: 'claiming-main',
+            probeTimer
+        };
     }
 
     private _becomeMainWindow(): void {
@@ -855,16 +1112,32 @@ export class WindowSync {
      * for the tracked worker-document sync whenever the gate is closed.)
      */
     requestFullState(): void {
-        this._awaitingFullState = true;
-        this._hasAppliedFullState = false;
+        if (
+            this._fullStateBootstrap.kind === 'requested' ||
+            this._fullStateBootstrap.kind === 'receiving'
+        ) {
+            // Preserve the active in-flight bootstrap promise/timer; just
+            // re-send the request so main can answer if the first was missed.
+            this._send({
+                type: 'full-state-request',
+                windowId: this._bridge.windowId,
+                sessionId: this._sessionId
+            });
+            return;
+        }
+        if (this._fullStateBootstrap.kind === 'seeding') {
+            return;
+        }
 
         const fontCompilation = window.fontCompilation;
-        if (fontCompilation && !this._fullStateBootstrapResolve) {
+        let resolve: (() => void) | null = null;
+        let reject: ((error: unknown) => void) | null = null;
+        if (fontCompilation) {
             fontCompilation.setWorkerCacheDocumentReady?.(false);
 
-            const bootstrapPromise = new Promise<void>((resolve, reject) => {
-                this._fullStateBootstrapResolve = resolve;
-                this._fullStateBootstrapReject = reject;
+            const bootstrapPromise = new Promise<void>((res, rej) => {
+                resolve = res;
+                reject = rej;
             });
 
             // Track this as a pending worker-document sync so
@@ -873,7 +1146,15 @@ export class WindowSync {
             // The ready gate is closed above before the request is sent, so
             // early compiles always wait for this pending bootstrap.
             fontCompilation.trackWorkerDocumentSync(bootstrapPromise);
+        }
 
+        this._fullStateBootstrap = {
+            kind: 'requested',
+            resolve,
+            reject,
+            timer: null
+        };
+        if (fontCompilation) {
             // Safety timeouts: if the main window never responds (closed,
             // crashed, or on a different font), reject the bootstrap promise
             // so compiles don't hang forever. workerCacheDocumentReady is
@@ -908,23 +1189,33 @@ export class WindowSync {
     /**
      * Resolve or reject the pending full-state bootstrap promise.
      * Pass null to resolve (bootstrap succeeded), or an Error to reject.
-     * Clears the timeout and nulls the resolver/rejector so subsequent
-     * calls are no-ops.
+     * Clears the timeout and transitions the bootstrap state machine so
+     * subsequent calls are no-ops and failed transfers never flush queued
+     * updates or history take-backs.
      */
     private _resolveFullStateBootstrap(error: unknown | null): void {
-        if (this._fullStateBootstrapTimeout) {
-            clearTimeout(this._fullStateBootstrapTimeout);
-            this._fullStateBootstrapTimeout = null;
+        const prev = this._fullStateBootstrap;
+        let resolve: (() => void) | null = null;
+        let reject: ((error: unknown) => void) | null = null;
+        if (prev.kind === 'requested' || prev.kind === 'receiving') {
+            if (prev.timer !== null) {
+                clearTimeout(prev.timer);
+            }
+            resolve = prev.resolve;
+            reject = prev.reject;
+        } else if (prev.kind === 'seeding') {
+            resolve = prev.resolve;
+            reject = prev.reject;
         }
-        const resolve = this._fullStateBootstrapResolve;
-        const reject = this._fullStateBootstrapReject;
-        this._fullStateBootstrapResolve = null;
-        this._fullStateBootstrapReject = null;
+
         if (error) {
+            this._fullStateBootstrap = { kind: 'failed', error };
             reject?.(error);
-        } else {
-            resolve?.();
+            return;
         }
+
+        this._fullStateBootstrap = { kind: 'applied' };
+        resolve?.();
         if (this._destroyed) {
             return;
         }
@@ -946,7 +1237,7 @@ export class WindowSync {
             queueMicrotask(() => {
                 if (
                     !this._inboundFlushScheduled &&
-                    !this._fullStateBootstrapResolve
+                    !this._hasBootstrapPromise()
                 ) {
                     this._applyHistoryTakeBacks();
                 }
@@ -954,12 +1245,7 @@ export class WindowSync {
         }
     }
 
-    private _failFullStateTransfer(error: Error): void {
-        this._inboundTransferId = null;
-        this._awaitingFullState = false;
-        this._inboundGlyphCount = 0;
-        this._inboundSeedDocuments = [];
-        this._inboundResidency = null;
+    private _failFullStateTransfer(error: unknown): void {
         this._resolveFullStateBootstrap(error);
     }
 
@@ -1056,7 +1342,8 @@ export class WindowSync {
     get linkedReadOnly(): boolean {
         return (
             window.windowRole?.isLinkedWindow?.() === true &&
-            (this._mainMissingLatched || this._mainDetached)
+            (this._mainLiveness.kind === 'linked-missing' ||
+                this._mainLiveness.kind === 'linked-detached')
         );
     }
 
@@ -1174,10 +1461,16 @@ export class WindowSync {
     }
 
     private _armFullStateTimeout(): void {
-        if (this._fullStateBootstrapTimeout) {
-            clearTimeout(this._fullStateBootstrapTimeout);
+        if (
+            this._fullStateBootstrap.kind !== 'requested' &&
+            this._fullStateBootstrap.kind !== 'receiving'
+        ) {
+            return;
         }
-        this._fullStateBootstrapTimeout = setTimeout(() => {
+        if (this._fullStateBootstrap.timer !== null) {
+            clearTimeout(this._fullStateBootstrap.timer);
+        }
+        this._fullStateBootstrap.timer = setTimeout(() => {
             this._failFullStateTransfer(
                 new Error(
                     'Linked-window full-state transfer timed out — no part of the resident snapshot arrived for 60s'
@@ -1329,14 +1622,15 @@ export class WindowSync {
     }
 
     private _rememberSnapshotDocuments(documents: SnapshotDocument[]): void {
+        const receiving = this._ensureReceivingForCompat();
         for (const document of documents) {
             const bytes = toUint8Array(document.state);
-            this._inboundSeedDocuments.push({
+            receiving.seedDocuments.push({
                 documentId: document.documentId,
                 bytes
             });
             if (document.documentId.startsWith('glyph:')) {
-                this._inboundGlyphCount += 1;
+                receiving.glyphCount += 1;
             }
         }
     }
@@ -1570,15 +1864,30 @@ export class WindowSync {
     }
 
     private _acceptInboundTransfer(transferId: string): boolean {
-        if (this._hasAppliedFullState || !this._awaitingFullState) {
-            return false;
+        const state = this._fullStateBootstrap;
+        if (state.kind === 'requested') {
+            this._fullStateBootstrap = {
+                kind: 'receiving',
+                transferId,
+                residency: null,
+                seedDocuments: [],
+                glyphCount: 0,
+                resolve: state.resolve,
+                reject: state.reject,
+                timer: state.timer
+            };
+            this._armFullStateTimeout();
+            return true;
         }
-        if (this._inboundTransferId && this._inboundTransferId !== transferId) {
-            return false;
+        if (state.kind === 'receiving') {
+            if (state.transferId && state.transferId !== transferId) {
+                return false;
+            }
+            state.transferId = transferId;
+            this._armFullStateTimeout();
+            return true;
         }
-        this._inboundTransferId = transferId;
-        this._armFullStateTimeout();
-        return true;
+        return false;
     }
 
     private _serveHydrationRequest(msg: HydrationRequestMsg): void {
@@ -1804,8 +2113,17 @@ export class WindowSync {
                 );
             }
 
-            const transferred = this._inboundSeedDocuments;
-            this._inboundSeedDocuments = [];
+            const transferred =
+                this._fullStateBootstrap.kind === 'seeding' ||
+                this._fullStateBootstrap.kind === 'receiving'
+                    ? this._fullStateBootstrap.seedDocuments
+                    : [];
+            if (
+                this._fullStateBootstrap.kind === 'seeding' ||
+                this._fullStateBootstrap.kind === 'receiving'
+            ) {
+                this._fullStateBootstrap.seedDocuments = [];
+            }
             if (!transferred.length && !fontManager?.currentFont) {
                 throw new Error(
                     'No font loaded for linked-window worker bootstrap'
@@ -1919,15 +2237,7 @@ export class WindowSync {
             this._missingGlyphHydrationTimer = null;
         }
         this._pendingMissingWorkingGlyphIds.clear();
-        if (this._mainPingTimer !== null) {
-            clearInterval(this._mainPingTimer);
-            this._mainPingTimer = null;
-        }
-        if (this._mainClaimProbeTimer !== null) {
-            clearTimeout(this._mainClaimProbeTimer);
-            this._mainClaimProbeTimer = null;
-        }
-        this._stopWatchingMainLock();
+        this._releaseMainLivenessTimersAndWatch();
         const destroyed = new Error('WindowSync destroyed');
         for (const [requestId, pending] of this._hydrationRequests) {
             clearTimeout(pending.timer);
@@ -1945,16 +2255,11 @@ export class WindowSync {
         this._mainWindowClosingListeners.clear();
         this._inboundFlushScheduled = false;
         if (
-            this._fullStateBootstrapResolve ||
-            this._fullStateBootstrapTimeout
+            this._fullStateBootstrap.kind === 'requested' ||
+            this._fullStateBootstrap.kind === 'receiving' ||
+            this._fullStateBootstrap.kind === 'seeding'
         ) {
             this._failFullStateTransfer(destroyed);
-        } else {
-            this._inboundTransferId = null;
-            this._awaitingFullState = false;
-            this._inboundGlyphCount = 0;
-            this._inboundSeedDocuments = [];
-            this._inboundResidency = null;
         }
         this._livePreviewThrottle.cancel();
         this._livePreviewReceiver?.destroy();
@@ -1968,8 +2273,14 @@ export class WindowSync {
             });
         }
         this.announceClose();
-        this._mainLockRelease?.();
-        this._mainLockRelease = null;
+        if (
+            this._mainLiveness.kind === 'main' &&
+            this._mainLiveness.lockRelease
+        ) {
+            const release = this._mainLiveness.lockRelease;
+            this._mainLiveness.lockRelease = null;
+            release();
+        }
         this._channel?.close();
         this._channel = null;
     }
@@ -2123,7 +2434,7 @@ export class WindowSync {
 
     private _queueYjsUpdate(msg: YjsUpdateMsg): void {
         this._pendingYjsMessages.push(msg);
-        if (this._fullStateBootstrapResolve) {
+        if (this._hasBootstrapPromise()) {
             return;
         }
         if (this._inboundFlushScheduled) {
@@ -2138,7 +2449,7 @@ export class WindowSync {
             return;
         }
         this._inboundFlushScheduled = false;
-        if (this._fullStateBootstrapResolve) {
+        if (this._hasBootstrapPromise()) {
             return;
         }
         const messages = this._pendingYjsMessages;
@@ -2611,7 +2922,7 @@ export class WindowSync {
             case 'live-preview':
                 if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
-                if (this._fullStateBootstrapResolve) return;
+                if (this._hasBootstrapPromise()) return;
                 this._livePreviewReceiver?.receive(msg.previewId, msg.payload);
                 break;
 
@@ -2649,7 +2960,7 @@ export class WindowSync {
             case 'full-state-begin':
                 if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
-                if (this._hasAppliedFullState) {
+                if (this._hasAppliedFullStateSnapshot()) {
                     if (msg.cloudRelayState) {
                         window.cloudPlugin?.applyRelayedConnectionState?.(
                             msg.cloudRelayState
@@ -2664,9 +2975,11 @@ export class WindowSync {
                 this._bridge.importCollaborationMessages(
                     msg.collaborationLog ?? []
                 );
-                this._inboundResidency = msg.residency;
-                this._inboundGlyphCount = 0;
-                this._inboundSeedDocuments = [];
+                if (this._fullStateBootstrap.kind === 'receiving') {
+                    this._fullStateBootstrap.residency = msg.residency;
+                    this._fullStateBootstrap.glyphCount = 0;
+                    this._fullStateBootstrap.seedDocuments = [];
+                }
                 this._rememberSnapshotDocuments(msg.documents);
                 try {
                     this._applySnapshotDocuments(msg.documents);
@@ -2704,15 +3017,15 @@ export class WindowSync {
                 }
                 break;
 
-            case 'full-state-end':
+            case 'full-state-end': {
                 if (msg.windowId === this._bridge.windowId) return;
-                if (this._inboundTransferId !== msg.transferId) {
+                if (
+                    this._fullStateBootstrap.kind !== 'receiving' ||
+                    this._fullStateBootstrap.transferId !== msg.transferId
+                ) {
                     return;
                 }
-                if (this._hasAppliedFullState || !this._awaitingFullState) {
-                    return;
-                }
-                if (msg.glyphCount !== this._inboundGlyphCount) {
+                if (msg.glyphCount !== this._fullStateBootstrap.glyphCount) {
                     this._failFullStateTransfer(
                         new Error(
                             'Linked-window snapshot glyph count did not match'
@@ -2720,18 +3033,21 @@ export class WindowSync {
                     );
                     return;
                 }
-                this._hasAppliedFullState = true;
-                this._awaitingFullState = false;
-                this._inboundTransferId = null;
-                if (this._fullStateBootstrapTimeout) {
-                    clearTimeout(this._fullStateBootstrapTimeout);
-                    this._fullStateBootstrapTimeout = null;
+                const { residency, seedDocuments, resolve, reject, timer } =
+                    this._fullStateBootstrap;
+                if (timer !== null) {
+                    clearTimeout(timer);
                 }
-                if (this._inboundResidency) {
-                    this._applySparseResidency(this._inboundResidency, {
+                this._fullStateBootstrap = {
+                    kind: 'seeding',
+                    seedDocuments,
+                    resolve,
+                    reject
+                };
+                if (residency) {
+                    this._applySparseResidency(residency, {
                         unload: true
                     });
-                    this._inboundResidency = null;
                 }
                 // Packets that waited for a document the snapshot loaded.
                 this.drainDeltasHeldUntilLoaded();
@@ -2750,12 +3066,19 @@ export class WindowSync {
                 }
                 this._seedLinkedWorker();
                 break;
+            }
 
             case 'full-state-abort':
                 if (msg.windowId === this._bridge.windowId) return;
                 if (
-                    this._inboundTransferId &&
-                    this._inboundTransferId !== msg.transferId
+                    this._fullStateBootstrap.kind !== 'requested' &&
+                    this._fullStateBootstrap.kind !== 'receiving'
+                ) {
+                    return;
+                }
+                if (
+                    this._fullStateBootstrap.kind === 'receiving' &&
+                    this._fullStateBootstrap.transferId !== msg.transferId
                 ) {
                     return;
                 }
@@ -2792,8 +3115,8 @@ export class WindowSync {
                 if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
                 if (
-                    this._awaitingFullState ||
-                    this._fullStateBootstrapResolve
+                    this._isAwaitingFullState() ||
+                    this._hasBootstrapPromise()
                 ) {
                     this._pendingResidency = msg.residency;
                     break;
@@ -2822,7 +3145,8 @@ export class WindowSync {
             case 'main-detached':
                 if (msg.windowId === this._bridge.windowId) return;
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
-                this._mainDetached = true;
+                this._releaseMainLivenessTimersAndWatch();
+                this._mainLiveness = { kind: 'linked-detached' };
                 this._setLinkedReadOnly(true);
                 // Replaces a take-over offer if the freed lock came first.
                 this._showMainMissingOverlay();
@@ -2885,12 +3209,21 @@ export class WindowSync {
      */
     private _startMainLiveness(): void {
         if (window.windowRole?.isMainWindow?.() === true) {
+            this._mainLiveness = { kind: 'main', lockRelease: null };
             this._holdMainLock();
             return;
         }
         if (window.windowRole?.isLinkedWindow?.() !== true) {
+            this._mainLiveness = { kind: 'main', lockRelease: null };
             return;
         }
+        this._mainLiveness = {
+            kind: 'linked-alive',
+            misses: 0,
+            awaitingReply: false,
+            lockWatch: null,
+            pingTimer: null
+        };
         if (lockManager()) {
             this._watchMainLock();
             return;
@@ -2898,13 +3231,39 @@ export class WindowSync {
         this._startMainPings();
     }
 
+    private _releaseMainLivenessTimersAndWatch(): void {
+        const state = this._mainLiveness;
+        if (state.kind === 'linked-alive' || state.kind === 'linked-missing') {
+            if (state.pingTimer !== null) {
+                clearInterval(state.pingTimer);
+                state.pingTimer = null;
+            }
+            if (state.lockWatch !== null) {
+                const watch = state.lockWatch;
+                state.lockWatch = null;
+                watch.abort();
+            }
+        } else if (state.kind === 'claiming-main') {
+            if (state.probeTimer !== null) {
+                clearTimeout(state.probeTimer);
+                state.probeTimer = null;
+            }
+        }
+    }
+
     private _holdMainLock(): void {
         const locks = lockManager();
-        if (!locks || this._mainLockRelease) {
+        if (
+            !locks ||
+            this._mainLiveness.kind !== 'main' ||
+            this._mainLiveness.lockRelease
+        ) {
             return;
         }
         const held = new Promise<void>((resolve) => {
-            this._mainLockRelease = resolve;
+            if (this._mainLiveness.kind === 'main') {
+                this._mainLiveness.lockRelease = resolve;
+            }
         });
         void locks
             .request(this._mainLockName(), () => held)
@@ -2915,17 +3274,25 @@ export class WindowSync {
 
     private _watchMainLock(): void {
         const locks = lockManager();
-        if (!locks || this._mainLockWatch || this._destroyed) {
+        if (
+            !locks ||
+            this._destroyed ||
+            this._mainLiveness.kind !== 'linked-alive' ||
+            this._mainLiveness.lockWatch !== null
+        ) {
             return;
         }
         const watch = new AbortController();
-        this._mainLockWatch = watch;
+        this._mainLiveness.lockWatch = watch;
         void locks
             .request(this._mainLockName(), { signal: watch.signal }, () => {
-                if (this._mainLockWatch !== watch) {
+                if (
+                    this._mainLiveness.kind !== 'linked-alive' ||
+                    this._mainLiveness.lockWatch !== watch
+                ) {
                     return;
                 }
-                this._mainLockWatch = null;
+                this._mainLiveness.lockWatch = null;
                 this._latchMainMissing();
             })
             .catch((error: unknown) => {
@@ -2938,14 +3305,11 @@ export class WindowSync {
             });
     }
 
-    private _stopWatchingMainLock(): void {
-        const watch = this._mainLockWatch;
-        this._mainLockWatch = null;
-        watch?.abort();
-    }
-
     private _startMainPings(): void {
-        if (this._mainPingTimer !== null) {
+        if (
+            this._mainLiveness.kind !== 'linked-alive' ||
+            this._mainLiveness.pingTimer !== null
+        ) {
             return;
         }
         // Jest (and other fake-timer hosts) must not arm intervals from construct.
@@ -2956,17 +3320,27 @@ export class WindowSync {
         ) {
             return;
         }
-        this._mainPingTimer = setInterval(() => {
-            // A throttled tick here only stretches the interval: a miss
-            // counts only for a ping main did not answer.
-            if (!this._mainPingAnswered) {
-                this._mainPingMisses += 1;
-                if (this._mainPingMisses >= MAIN_PING_MISSES_BEFORE_LATCH) {
-                    this._latchMainMissing();
-                }
+        this._mainLiveness.pingTimer = setInterval(() => {
+            if (this._destroyed) {
+                return;
             }
-            this._mainPingAnswered = false;
-            this._sendMainPing();
+            const state = this._mainLiveness;
+            if (state.kind === 'linked-alive') {
+                // A throttled tick here only stretches the interval: a miss
+                // counts only for a ping main did not answer.
+                if (state.awaitingReply) {
+                    state.misses += 1;
+                    if (state.misses >= MAIN_PING_MISSES_BEFORE_LATCH) {
+                        this._latchMainMissing();
+                    }
+                }
+                if (this._mainLiveness.kind === 'linked-alive') {
+                    this._mainLiveness.awaitingReply = true;
+                }
+                this._sendMainPing();
+            } else if (state.kind === 'linked-missing') {
+                this._sendMainPing();
+            }
         }, MAIN_PING_INTERVAL_MS);
     }
 
@@ -2988,22 +3362,76 @@ export class WindowSync {
     }
 
     private _noteMainAlive(): void {
-        this._mainPingAnswered = true;
-        this._mainPingMisses = 0;
-        if (this._mainMissingLatched) {
-            this._mainMissingLatched = false;
-            if (!this._mainDetached) {
-                this._setLinkedReadOnly(false);
-            }
+        if (this._destroyed) {
+            return;
         }
-        this._watchMainLock();
+        const prev = this._mainLiveness;
+        if (prev.kind === 'main' || prev.kind === 'linked-detached') {
+            // Once detached (main opened another font), a late heartbeat must
+            // stay in linked-detached and never re-arm lock watching or clear
+            // the read-only state.
+            return;
+        }
+        if (prev.kind === 'linked-alive') {
+            prev.awaitingReply = false;
+            prev.misses = 0;
+            this._watchMainLock();
+            return;
+        }
+        if (prev.kind === 'linked-missing') {
+            this._mainLiveness = {
+                kind: 'linked-alive',
+                misses: 0,
+                awaitingReply: false,
+                lockWatch: prev.lockWatch,
+                pingTimer: prev.pingTimer
+            };
+            this._setLinkedReadOnly(false);
+            this._watchMainLock();
+            return;
+        }
+        // prev.kind === 'claiming-main'
+        if (prev.probeTimer !== null) {
+            clearTimeout(prev.probeTimer);
+        }
+        this._mainLiveness = {
+            kind: 'linked-alive',
+            misses: 0,
+            awaitingReply: false,
+            lockWatch: null,
+            pingTimer: null
+        };
+        this._setLinkedReadOnly(false);
+        if (lockManager()) {
+            this._watchMainLock();
+        } else {
+            this._startMainPings();
+        }
     }
 
     private _latchMainMissing(): void {
-        if (this._mainMissingLatched || window.windowRole?.isMainWindow()) {
+        if (
+            this._destroyed ||
+            window.windowRole?.isMainWindow?.() === true ||
+            this._mainLiveness.kind === 'linked-missing' ||
+            this._mainLiveness.kind === 'linked-detached'
+        ) {
             return;
         }
-        this._mainMissingLatched = true;
+        const prev = this._mainLiveness;
+        let lockWatch: AbortController | null = null;
+        let pingTimer: ReturnType<typeof setInterval> | null = null;
+        if (prev.kind === 'linked-alive') {
+            lockWatch = prev.lockWatch;
+            pingTimer = prev.pingTimer;
+        } else if (prev.kind === 'claiming-main' && prev.probeTimer !== null) {
+            clearTimeout(prev.probeTimer);
+        }
+        this._mainLiveness = {
+            kind: 'linked-missing',
+            lockWatch,
+            pingTimer
+        };
         this._setLinkedReadOnly(true);
         this._showMainMissingOverlay();
     }
@@ -3030,9 +3458,10 @@ export class WindowSync {
      * over: main reloads or closes this window.
      */
     private _showMainMissingOverlay(): void {
+        const detached = this._mainLiveness.kind === 'linked-detached';
         const existing = document.getElementById('linked-make-main-banner');
         if (existing) {
-            if (existing.dataset.detached === String(this._mainDetached)) {
+            if (existing.dataset.detached === String(detached)) {
                 return;
             }
             existing.remove();
@@ -3040,8 +3469,8 @@ export class WindowSync {
         const banner = document.createElement('div');
         banner.id = 'linked-make-main-banner';
         banner.className = 'info-popup-overlay';
-        banner.dataset.detached = String(this._mainDetached);
-        banner.innerHTML = this._mainDetached
+        banner.dataset.detached = String(detached);
+        banner.innerHTML = detached
             ? '<div class="info-popup confirm-dialog"><div class="info-popup-header"><h2>Font closed in the main window</h2></div><div class="info-popup-content"><p>The main window opened another font. This linked window is read-only.</p></div></div>'
             : '<div class="info-popup confirm-dialog"><div class="info-popup-header"><h2>Main window closed</h2></div><div class="info-popup-content"><p>This linked window is read-only. Make it the main window to continue editing (reloads and replays the WAL).</p><div class="dialog-actions"><button type="button" class="dialog-button dialog-button-primary" data-action="make-main">Make this the main window</button></div></div></div>';
         banner
