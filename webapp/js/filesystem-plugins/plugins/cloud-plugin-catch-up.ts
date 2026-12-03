@@ -256,11 +256,21 @@ export const cloudPluginCatchUpMethods = {
                 subsetIdSet,
                 next
             );
-        const missingCatalogIds =
+        const rawMissingCatalogIds =
             cloudPluginCatchUpMethods._missingCatalogGlyphIds.call(
                 this,
                 bridge
             );
+        // Match the layout-2 `isCatalogDoc` guard above: during a live
+        // `glyph-add`, `catalog:N` and `font-core` (`glyphOrder`) can both
+        // arrive before the glyph's HTTP POST and revision feed land. Wait
+        // for the revision feed instead of issuing a premature 404 GET /live.
+        const missingCatalogIds =
+            snapshotReady && bridge.roomLayout
+                ? rawMissingCatalogIds.filter(
+                      (glyphId) => next.has(glyphId) || previous.has(glyphId)
+                  )
+                : rawMissingCatalogIds;
         const toCatchUp = [
             ...new Set([
                 ...extraUnloadedIds,

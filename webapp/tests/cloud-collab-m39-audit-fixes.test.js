@@ -407,4 +407,44 @@ describe('Mega-Round 39 Collab / Network / Storage / WAL / Live-Session fixes (#
         expect(r2.body).toBeNull();
         expect(r2.rawText).toBe('upstream timeout');
     });
+
+    // ── #1869: Layout-2 glyph-add premature GET guard in _catchUpFromCoreRevisionMap ─
+    test('#1869: steady-state layout-2 font-core glyphOrder update defers unrevised catalog glyph until revision-feed arrives', () => {
+        const enqueued = [];
+        const bridge = {
+            roomLayout: { version: 2, catalogBuckets: 3, kerningBuckets: 3 },
+            hasSparseWorkingSet: () => false,
+            listGlyphRevisionTokens: () => [],
+            listLiveCatalogGlyphIds: () => ['g-existing', 'g-new'],
+            hasResidentGlyphDocument: (docId) => docId === 'glyph:g-existing',
+            glyphDocumentIdForName: () => null,
+            glyphHasCatchUpRevision: () => false
+        };
+        const host = {
+            _activeAssetSizeBridge: bridge,
+            _seenGlyphRevisions: new Map(),
+            _glyphRevisionSnapshotReady: true,
+            _editingSubsetGlyphIdsForCatchUp: () => [],
+            _enqueueGlyphCatchUp: (ids) => enqueued.push(...ids)
+        };
+
+        // Live font-core glyphOrder arrives after catalog:1 added g-new, before revision-feed
+        cloudPluginCatchUpMethods._catchUpFromCoreRevisionMap.call(host, []);
+        expect(enqueued).toEqual([]);
+
+        // Once revision-feed has a token for g-new, catch-up enqueues it
+        bridge.listGlyphRevisionTokens = () => [
+            { glyphId: 'g-new', revision: 'w1:1' }
+        ];
+        cloudPluginCatchUpMethods._catchUpFromCoreRevisionMap.call(host, []);
+        expect(enqueued).toEqual(['g-new']);
+
+        // Initial snapshot (!snapshotReady) still fetches missing catalog glyphs without revisions
+        enqueued.length = 0;
+        bridge.listGlyphRevisionTokens = () => [];
+        host._glyphRevisionSnapshotReady = false;
+        host._seenGlyphRevisions = new Map();
+        cloudPluginCatchUpMethods._catchUpFromCoreRevisionMap.call(host, []);
+        expect(enqueued).toEqual(['g-new']);
+    });
 });

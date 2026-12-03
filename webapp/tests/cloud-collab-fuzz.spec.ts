@@ -7267,7 +7267,7 @@ test.describe('cloud collaboration fuzz', () => {
                 expect(
                     snapshot.features,
                     'author-only feature undo: O2 reverted own ss01 edit'
-                ).toContain(`# ${mFeatureMark}`);
+                ).toContain(`# fuzz mark ${mFeatureMark}`);
 
                 await windows[2].page.evaluate(async () => {
                     const w = window as any;
@@ -7373,7 +7373,7 @@ test.describe('cloud collaboration fuzz', () => {
             ).toBe(JSON.stringify(mainCompiled.editing));
             // Verify normalized `.babelfont` serialization parity between M
             // and the freshly opened cloud window.
-            const readNormalizedBabelfontJson = async (page: Page) =>
+            const readNormalizedBabelfont = async (page: Page) =>
                 page.evaluate(() => {
                     const raw = JSON.parse(
                         (window as any).currentFontModel.toJSONString()
@@ -7382,25 +7382,29 @@ test.describe('cloud collaboration fuzz', () => {
                     if (raw.format_specific) {
                         delete raw.format_specific['com.counterpunch.cloud'];
                     }
-                    const sortByKey = (
-                        obj: Record<string, unknown> | undefined
-                    ) =>
-                        obj
-                            ? Object.fromEntries(
-                                  Object.entries(obj).sort(([a], [b]) =>
-                                      a.localeCompare(b)
-                                  )
-                              )
-                            : obj;
-                    for (const station of raw.masters ?? []) {
-                        station.kerning = sortByKey(station.kerning);
-                        station.kerning_rtl = sortByKey(station.kerning_rtl);
-                        if (Array.isArray(station.guides)) {
-                            station.guides.sort((a: any, b: any) =>
-                                JSON.stringify(a).localeCompare(
-                                    JSON.stringify(b)
-                                )
+                    const canonicalize = (value: unknown): unknown => {
+                        if (Array.isArray(value)) {
+                            return value.map(canonicalize);
+                        }
+                        if (value && typeof value === 'object') {
+                            return Object.fromEntries(
+                                Object.entries(value as Record<string, unknown>)
+                                    .filter(([, v]) => v !== undefined)
+                                    .sort(([a], [b]) => a.localeCompare(b))
+                                    .map(([k, v]) => [k, canonicalize(v)])
                             );
+                        }
+                        return value;
+                    };
+                    for (const station of raw.masters ?? []) {
+                        if (Array.isArray(station.guides)) {
+                            station.guides = station.guides
+                                .map(canonicalize)
+                                .sort((a: any, b: any) =>
+                                    JSON.stringify(a).localeCompare(
+                                        JSON.stringify(b)
+                                    )
+                                );
                         }
                     }
                     for (const side of [
@@ -7408,14 +7412,11 @@ test.describe('cloud collaboration fuzz', () => {
                         'second_kern_groups'
                     ] as const) {
                         if (raw[side]) {
-                            raw[side] = Object.fromEntries(
-                                Object.entries(raw[side])
-                                    .sort(([a], [b]) => a.localeCompare(b))
-                                    .map(([k, v]: [string, any]) => [
-                                        k,
-                                        Array.isArray(v) ? [...v].sort() : v
-                                    ])
-                            );
+                            for (const [k, v] of Object.entries(raw[side])) {
+                                if (Array.isArray(v)) {
+                                    raw[side][k] = [...v].sort();
+                                }
+                            }
                         }
                     }
                     if (Array.isArray(raw.glyphs)) {
@@ -7434,33 +7435,37 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                                 for (const layer of glyph.layers) {
                                     if (Array.isArray(layer.anchors)) {
-                                        layer.anchors.sort((a: any, b: any) =>
-                                            String(a.name).localeCompare(
-                                                String(b.name)
-                                            )
-                                        );
+                                        layer.anchors = layer.anchors
+                                            .map(canonicalize)
+                                            .sort((a: any, b: any) =>
+                                                String(a.name).localeCompare(
+                                                    String(b.name)
+                                                )
+                                            );
                                     }
                                     if (Array.isArray(layer.guides)) {
-                                        layer.guides.sort((a: any, b: any) =>
-                                            JSON.stringify(a).localeCompare(
-                                                JSON.stringify(b)
-                                            )
-                                        );
+                                        layer.guides = layer.guides
+                                            .map(canonicalize)
+                                            .sort((a: any, b: any) =>
+                                                JSON.stringify(a).localeCompare(
+                                                    JSON.stringify(b)
+                                                )
+                                            );
                                     }
                                 }
                             }
                         }
                     }
-                    return JSON.stringify(raw);
+                    return canonicalize(raw);
                 });
-            const [mainBabelfontJson, freshBabelfontJson] = await Promise.all([
-                readNormalizedBabelfontJson(mainPage),
-                readNormalizedBabelfontJson(freshPage)
+            const [mainBabelfont, freshBabelfont] = await Promise.all([
+                readNormalizedBabelfont(mainPage),
+                readNormalizedBabelfont(freshPage)
             ]);
             expect(
-                freshBabelfontJson,
+                freshBabelfont,
                 '.babelfont export: fresh window toJSONString() matches M'
-            ).toBe(mainBabelfontJson);
+            ).toEqual(mainBabelfont);
             expect(freshErrors).toEqual([]);
             record(`done: ${items.length} edits, seed ${SEED}`);
         } catch (error) {
