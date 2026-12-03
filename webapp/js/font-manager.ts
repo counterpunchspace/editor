@@ -5976,20 +5976,48 @@ class FontManager {
         return this.editingFont !== null;
     }
 
+    private _glyphByNameCache: {
+        glyphsRef: Babelfont.Glyph[];
+        length: number;
+        byName: Map<string, Babelfont.Glyph>;
+    } | null = null;
+
     private getGlyph(glyphName: string): Babelfont.Glyph | null {
-        // Get glyph data for a specific glyph name
+        // Get glyph data for a specific glyph name in O(1) via a self-validating index.
         if (!this.currentFont) {
             return null;
         }
-        let glyphs: Babelfont.Glyph[] = this.currentFont.babelfontData?.glyphs;
+        const glyphs: Babelfont.Glyph[] | undefined =
+            this.currentFont.babelfontData?.glyphs;
         if (!glyphs) {
             return null;
         }
-        let glyph = glyphs.find((g) => g.name === glyphName);
-        if (!glyph) {
-            return null;
+        let cache = this._glyphByNameCache;
+        if (
+            !cache ||
+            cache.glyphsRef !== glyphs ||
+            cache.length !== glyphs.length
+        ) {
+            const byName = new Map<string, Babelfont.Glyph>();
+            for (let i = 0; i < glyphs.length; i += 1) {
+                const entry = glyphs[i];
+                if (entry?.name && !byName.has(entry.name)) {
+                    byName.set(entry.name, entry);
+                }
+            }
+            cache = { glyphsRef: glyphs, length: glyphs.length, byName };
+            this._glyphByNameCache = cache;
         }
-        return glyph;
+        const cached = cache.byName.get(glyphName);
+        if (cached && cached.name === glyphName) {
+            return cached;
+        }
+        // In-place rename can mutate `glyph.name` without changing array ref/length.
+        const live = glyphs.find((g) => g?.name === glyphName) ?? null;
+        if (cached !== undefined || live !== null) {
+            this._glyphByNameCache = null;
+        }
+        return live;
     }
 
     private serializeDrawingForStorage(
@@ -7164,14 +7192,14 @@ class FontManager {
         drawingId: string,
         rawDrawingData: Babelfont.Layer
     ): DrawingCacheUpdate {
-        const storedWidth = this.getGlyph(glyphName)?.layers?.find(
-            (entry: { id?: string }) => entry?.id === drawingId
-        )?.width;
-        const resolvedWidth =
+        const hasFiniteRawWidth =
             typeof rawDrawingData?.width === 'number' &&
-            Number.isFinite(rawDrawingData.width)
-                ? rawDrawingData.width
-                : storedWidth;
+            Number.isFinite(rawDrawingData.width);
+        const resolvedWidth = hasFiniteRawWidth
+            ? rawDrawingData.width
+            : this.getGlyph(glyphName)?.layers?.find(
+                  (entry: { id?: string }) => entry?.id === drawingId
+              )?.width;
         assertFiniteDrawingWidth(resolvedWidth, {
             glyphName,
             layerId: drawingId,

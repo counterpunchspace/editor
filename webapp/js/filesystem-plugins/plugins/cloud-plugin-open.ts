@@ -3,6 +3,7 @@ import {
     abortSignalWithTimeout,
     CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
     rememberLoadedDocumentLogCursors,
+    ROOM_TOKEN_REUSE_MIN_TTL_MS,
     roomTokenExpiresAt,
     sha256Hex,
     type CloudShardIoOptions
@@ -37,7 +38,6 @@ import {
 const OPEN_RETRY_BASE_MS = 1000;
 const OPEN_RETRY_MAX_MS = 15000;
 const OPEN_RETRY_DEADLINE_MS = 10 * 60 * 1000;
-const OPEN_TOKEN_REUSE_MIN_TTL_MS = 120_000;
 
 function isCloudNetworkFailure(error: unknown): boolean {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -75,6 +75,7 @@ export interface CloudPluginOpenHost {
             sparseHydration?: boolean;
             deferGlyphHydration?: boolean;
             openGeneration?: number;
+            openGenerationRef?: { current: number };
         }
     ): Promise<void>;
     _ensureCloudUser(options: { allowSignInPrompt: boolean }): Promise<unknown>;
@@ -236,7 +237,7 @@ export const cloudPluginOpenMethods = {
 
         beginLoadingCursor();
         this._openGeneration = (this._openGeneration ?? 0) + 1;
-        const openGeneration = this._openGeneration;
+        const openGenerationRef = { current: this._openGeneration };
         const urlSparse = readUrlState().sparse === true;
         const deferGlyphHydration =
             window.windowRole?.isLinkedWindow?.() === true ||
@@ -246,7 +247,8 @@ export const cloudPluginOpenMethods = {
             awaitLiveBridge: true,
             sparseHydration: this._pendingSparseHydration || urlSparse,
             deferGlyphHydration,
-            openGeneration
+            openGeneration: openGenerationRef.current,
+            openGenerationRef
         });
         this._pendingSparseHydration = false;
         this._pendingOpenAsset = {
@@ -262,11 +264,11 @@ export const cloudPluginOpenMethods = {
             ).__cloudOpenError =
                 error instanceof Error ? error.message : String(error);
             if (
-                this._openGeneration === openGeneration &&
+                this._openGeneration === openGenerationRef.current &&
                 !isRetryInFlightForAsset() &&
                 (isCloudNetworkFailure(error) ||
                     (await this._authFailureIsUnreachableBackend(error))) &&
-                this._openGeneration === openGeneration
+                this._openGeneration === openGenerationRef.current
             ) {
                 this._scheduleOpenRetry(assetId);
             }
@@ -286,10 +288,14 @@ export const cloudPluginOpenMethods = {
             sparseHydration?: boolean;
             deferGlyphHydration?: boolean;
             openGeneration?: number;
+            openGenerationRef?: { current: number };
         }
     ): Promise<void> {
         let expectedGeneration =
-            options?.openGeneration ?? this._openGeneration ?? 0;
+            options?.openGenerationRef?.current ??
+            options?.openGeneration ??
+            this._openGeneration ??
+            0;
         const isSuperseded = (): boolean =>
             (this._openGeneration ?? 0) !== expectedGeneration;
 
@@ -309,6 +315,9 @@ export const cloudPluginOpenMethods = {
 
         this._disconnectCurrent();
         expectedGeneration = this._openGeneration ?? 0;
+        if (options?.openGenerationRef) {
+            options.openGenerationRef.current = expectedGeneration;
+        }
         void this._fetchAssetLimits(assetId);
 
         let { token, roomUrl } = await this._fetchRoomToken(assetId);
@@ -724,7 +733,7 @@ export const cloudPluginOpenMethods = {
                         );
                         const liveTokenResponse =
                             roomTokenExpiresAt(token) >
-                            Date.now() + OPEN_TOKEN_REUSE_MIN_TTL_MS
+                            Date.now() + ROOM_TOKEN_REUSE_MIN_TTL_MS
                                 ? { token, roomUrl }
                                 : await this._fetchRoomToken(assetId);
                         if (this._activeAssetId !== assetId || isSuperseded()) {

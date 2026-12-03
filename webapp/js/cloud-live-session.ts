@@ -2061,10 +2061,19 @@ export class CloudLiveSession {
             if (this._disconnected || !next?.token || !next?.roomUrl) {
                 return false;
             }
+            const previousRole = this._currentTokenRole();
             this._token = next.token;
             this._roomUrl = next.roomUrl;
             this._credentialsFetchedAt = Date.now();
             this._notifyHttpFlushWaiters();
+            if (
+                previousRole !== 'viewer' &&
+                this._currentTokenRole() === 'viewer' &&
+                !this._writeAccessLost &&
+                (this._httpOutboxes.size > 0 || this._wal.pendingCount > 0)
+            ) {
+                void this.keepUnsentEditsAfterWriteAccessLost();
+            }
             return true;
         } catch (error) {
             if (this._disconnected) {
@@ -2467,7 +2476,7 @@ export class CloudLiveSession {
                 }
             }
             if (
-                status === 403 &&
+                (status === 401 || status === 403) &&
                 outbox.refreshed &&
                 this._currentTokenRole() === 'viewer'
             ) {

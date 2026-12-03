@@ -78,6 +78,7 @@ import {
 import {
     deriveGlyphNamesFromPaths,
     deriveGlyphName,
+    deriveGlyphNameFromPath,
     deriveDrawingId,
     deriveDrawingIdFromPath,
     getDrawingTouchKey,
@@ -2234,6 +2235,32 @@ export function createRemoteCascadePreviewHost(
                 stillPending
             );
             return stale.length ? bridge.writeLivePreviewDrawings(stale) : [];
+        },
+        listAutomaticLigatureGlyphNames: () => {
+            const fontModel = window.currentFontModel;
+            if (!fontModel?.glyphs?.length) {
+                return [];
+            }
+            const names: string[] = [];
+            for (const glyph of fontModel.glyphs) {
+                const glyphName =
+                    typeof glyph?.name === 'string' ? glyph.name : '';
+                if (!glyphName) {
+                    continue;
+                }
+                const hasMultiComponentAutoDrawing = (
+                    glyph.drawings ?? []
+                ).some(
+                    (drawing) =>
+                        !drawing?.is_background &&
+                        drawing?.isAutomaticAlignedDrawing?.() &&
+                        (drawing?.components?.length ?? 0) >= 2
+                );
+                if (hasMultiComponentAutoDrawing) {
+                    names.push(glyphName);
+                }
+            }
+            return names;
         }
     };
 }
@@ -3975,17 +4002,22 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         } else {
             remoteCascadePreview.noteStoredChange(entries);
         }
-        const touchedDrawingIds = new Set<string>();
+        const touchedTargets = new Set<string>();
         for (const entry of entries) {
             for (const target of entry.workerReplayTargets ?? []) {
-                touchedDrawingIds.add(target.layerId);
+                if (target.glyphName && target.layerId) {
+                    touchedTargets.add(
+                        `${target.glyphName}\u0000${target.layerId}`
+                    );
+                }
             }
+            const glyphName = deriveGlyphNameFromPath(entry.path);
             const drawingId = deriveDrawingIdFromPath(entry.path);
-            if (drawingId) {
-                touchedDrawingIds.add(drawingId);
+            if (glyphName && drawingId) {
+                touchedTargets.add(`${glyphName}\u0000${drawingId}`);
             }
         }
-        livePreviewReceiver.settle(touchedDrawingIds);
+        livePreviewReceiver.settle(touchedTargets);
     });
     if (linkedPeerBootstrapActive && linkedPeerOpenDetail) {
         const openDetail = linkedPeerOpenDetail;

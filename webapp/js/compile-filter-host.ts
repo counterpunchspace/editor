@@ -529,7 +529,7 @@ function componentDepth(
 function glyphNamesClosedBySubstitutions(
     features: { features?: Array<[string, { code?: string }]> } | undefined,
     roots: Set<string>,
-    known: Set<string>
+    known: { has(name: string): boolean }
 ): Set<string> {
     const closed = new Set(roots);
     const rules: Array<{ input: string; outputs: string[] }> = [];
@@ -1175,7 +1175,7 @@ export async function prepareCompileFilters(
                 features?: Array<[string, { code?: string }]>;
             },
             selected,
-            new Set(glyphs.keys())
+            glyphs
         )) {
             selected.add(name);
         }
@@ -1251,7 +1251,7 @@ export async function prepareCompileFilters(
                               drawing as {
                                   id?: string;
                                   is_background?: boolean;
-                                  master?: { type?: string; master?: string };
+                                  station?: { type?: string; master?: string };
                                   location?: Record<string, number>;
                                   anchors?: Array<{
                                       name?: string;
@@ -1350,24 +1350,58 @@ export async function prepareCompileFilters(
         }>;
     };
 
-    const drawingUpdates = [
-        ...Object.entries(parsed.drawings || {}).flatMap(
-            ([key, drawingData]) => {
-                const separator = key.indexOf('\u001f');
-                if (separator <= 0 || separator >= key.length - 1) {
-                    return [];
-                }
-                return [
-                    {
-                        glyphName: key.slice(0, separator),
-                        layerId: key.slice(separator + 1),
-                        layerData: drawingData
-                    }
-                ];
-            }
-        ),
-        ...anchorShiftDrawingUpdates(font, parsed.anchorShifts, shiftGlyphMap)
-    ];
+    const drawingUpdates: Array<{
+        glyphName: string;
+        layerId: string;
+        layerData: unknown;
+    }> = [];
+    const drawingUpdatesByKey = new Map<
+        string,
+        { glyphName: string; layerId: string; layerData: unknown }
+    >();
+    for (const [key, drawingData] of Object.entries(parsed.drawings || {})) {
+        const separator = key.indexOf('\u001f');
+        if (separator <= 0 || separator >= key.length - 1) {
+            continue;
+        }
+        const entry = {
+            glyphName: key.slice(0, separator),
+            layerId: key.slice(separator + 1),
+            layerData: drawingData
+        };
+        drawingUpdates.push(entry);
+        drawingUpdatesByKey.set(key, entry);
+    }
+    const unmergedShifts: Array<{
+        glyph: string;
+        drawingId: string;
+        dx: number;
+    }> = [];
+    for (const shift of parsed.anchorShifts || []) {
+        if (!shift.dx) {
+            continue;
+        }
+        const existing = drawingUpdatesByKey.get(
+            `${shift.glyph}\u001f${shift.drawingId}`
+        );
+        if (
+            existing &&
+            existing.layerData &&
+            typeof existing.layerData === 'object'
+        ) {
+            shiftCompileLayerX(
+                existing.layerData as Parameters<typeof shiftCompileLayerX>[0],
+                shift.dx
+            );
+        } else {
+            unmergedShifts.push(shift);
+        }
+    }
+    if (unmergedShifts.length > 0) {
+        drawingUpdates.push(
+            ...anchorShiftDrawingUpdates(font, unmergedShifts, shiftGlyphMap)
+        );
+    }
     return { drawingUpdates, features: parsed.features || '' };
 }
 

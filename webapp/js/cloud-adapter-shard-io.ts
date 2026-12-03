@@ -204,6 +204,35 @@ const CLIENT_PACK_CONCURRENCY = 6;
 const CLIENT_PACK_INFLIGHT_BYTES = 48 * 1024 * 1024;
 const SEED_PACK_FETCH_TIMEOUT_MS = HYDRATE_PACK_FETCH_TIMEOUT_MS;
 
+async function readPackResponseStream(
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal | undefined,
+    onFrame: (frame: PackFrame) => void | Promise<void>
+): Promise<void> {
+    const parser = createPackParser();
+    const reader = body.getReader();
+    try {
+        while (true) {
+            throwIfAborted(signal);
+            const { done, value } = await reader.read();
+            if (value) {
+                for (const frame of parser.push(value)) {
+                    await onFrame(frame);
+                }
+            }
+            if (done) {
+                break;
+            }
+        }
+        parser.finish();
+    } catch (streamError) {
+        await reader.cancel?.(streamError)?.catch?.(() => undefined);
+        throw streamError;
+    } finally {
+        reader.releaseLock();
+    }
+}
+
 async function recordPackShardProgress(
     shardId: string,
     bytes: number,
@@ -802,56 +831,38 @@ export const cloudAdapterShardIoMethods = {
                     );
                 };
                 let packError: PackStreamError | null = null;
-                const parser = createPackParser();
-                const reader = response.body.getReader();
                 try {
-                    while (true) {
-                        throwIfAborted(options?.signal);
-                        const { done, value } = await reader.read();
-                        if (value) {
-                            for (const frame of parser.push(value)) {
-                                const before = rows.length;
-                                this._collectPackSeedFrame(
-                                    frame,
-                                    rows,
-                                    (error) => {
-                                        packError = error;
-                                    }
-                                );
-                                if (rows.length > before) {
-                                    const row = rows[rows.length - 1];
-                                    if (row?.attestation) {
-                                        await options?.onShardLanded?.(
+                    await readPackResponseStream(
+                        response.body,
+                        options?.signal,
+                        async (frame) => {
+                            const before = rows.length;
+                            this._collectPackSeedFrame(frame, rows, (error) => {
+                                packError = error;
+                            });
+                            if (rows.length > before) {
+                                const row = rows[rows.length - 1];
+                                if (row?.attestation) {
+                                    await options?.onShardLanded?.(
+                                        row.attestation
+                                    );
+                                    await recordPackShardProgress(
+                                        row.attestation.shardId,
+                                        bytesById.get(
+                                            row.attestation.shardId
+                                        ) ||
                                             row.attestation
-                                        );
-                                        await recordPackShardProgress(
-                                            row.attestation.shardId,
-                                            bytesById.get(
-                                                row.attestation.shardId
-                                            ) ||
-                                                row.attestation
-                                                    .checkpointByteLength ||
-                                                0,
-                                            countedShards,
-                                            cursor,
-                                            options
-                                        );
-                                    }
+                                                .checkpointByteLength ||
+                                            0,
+                                        countedShards,
+                                        cursor,
+                                        options
+                                    );
                                 }
                             }
                         }
-                        if (done) {
-                            break;
-                        }
-                    }
-                    parser.finish();
-                } catch (streamError) {
-                    await reader
-                        .cancel?.(streamError)
-                        ?.catch?.(() => undefined);
-                    throw streamError;
+                    );
                 } finally {
-                    reader.releaseLock();
                     // Preserve already-landed shards across mid-stream errors
                     // so retries only re-send unlanded shards.
                     commitLandedSeedRows();
@@ -1300,87 +1311,73 @@ export const cloudAdapterShardIoMethods = {
             receipt: Record<string, unknown>;
             shardId: string;
         } | null = null;
-        const parser = createPackParser();
-        const reader = response.body.getReader();
         try {
-            while (true) {
-                throwIfAborted(options?.signal);
-                const { done, value } = await reader.read();
-                if (value) {
-                    for (const frame of parser.push(value)) {
-                        if (frame.type === PACK_FRAME_TYPE.ERROR) {
-                            packError = parsePackErrorFrame(
-                                frame,
-                                'pack hydrate failed',
-                                'shard pack hydrate failed'
-                            );
-                        } else if (frame.type === PACK_FRAME_TYPE.DEFERRED) {
-                            const ids = frame.receipt?.shardIds;
-                            if (Array.isArray(ids)) {
-                                for (const id of ids) {
-                                    if (typeof id === 'string') {
-                                        deferred.push(id);
-                                    }
+            await readPackResponseStream(
+                response.body,
+                options?.signal,
+                async (frame) => {
+                    if (frame.type === PACK_FRAME_TYPE.ERROR) {
+                        packError = parsePackErrorFrame(
+                            frame,
+                            'pack hydrate failed',
+                            'shard pack hydrate failed'
+                        );
+                    } else if (frame.type === PACK_FRAME_TYPE.DEFERRED) {
+                        const ids = frame.receipt?.shardIds;
+                        if (Array.isArray(ids)) {
+                            for (const id of ids) {
+                                if (typeof id === 'string') {
+                                    deferred.push(id);
                                 }
                             }
-                        } else if (frame.type === PACK_FRAME_TYPE.RECEIPT) {
-                            // A shard's receipt may name the log id its
-                            // state holds every row through.
-                            const receipt = frame.receipt || {};
-                            const shardId =
-                                typeof receipt.shardId === 'string'
-                                    ? receipt.shardId
-                                    : frame.shardId;
-                            if (shardId) {
-                                receiptLogIds.set(
-                                    shardId,
+                        }
+                    } else if (frame.type === PACK_FRAME_TYPE.RECEIPT) {
+                        // A shard's receipt may name the log id its
+                        // state holds every row through.
+                        const receipt = frame.receipt || {};
+                        const shardId =
+                            typeof receipt.shardId === 'string'
+                                ? receipt.shardId
+                                : frame.shardId;
+                        if (shardId) {
+                            receiptLogIds.set(
+                                shardId,
+                                typeof receipt.throughLogId === 'number' &&
                                     Number.isSafeInteger(receipt.throughLogId)
-                                        ? receipt.throughLogId
-                                        : null
-                                );
-                            }
-                        } else if (
-                            frame.type === PACK_FRAME_TYPE.SHARD &&
-                            frame.missing
-                        ) {
-                            missingShards?.add(frame.shardId);
-                            await recordPackShardProgress(
-                                frame.shardId,
-                                0,
-                                countedShards,
-                                cursor,
-                                options
-                            );
-                        } else if (
-                            frame.type === PACK_FRAME_TYPE.SHARD &&
-                            !frame.missing
-                        ) {
-                            if (frame.payload.byteLength) {
-                                result.set(
-                                    frame.shardId,
-                                    frame.payload.slice()
-                                );
-                            }
-                            await recordPackShardProgress(
-                                frame.shardId,
-                                frame.payload.byteLength,
-                                countedShards,
-                                cursor,
-                                options
+                                    ? receipt.throughLogId
+                                    : null
                             );
                         }
+                    } else if (
+                        frame.type === PACK_FRAME_TYPE.SHARD &&
+                        frame.missing
+                    ) {
+                        missingShards?.add(frame.shardId);
+                        await recordPackShardProgress(
+                            frame.shardId,
+                            0,
+                            countedShards,
+                            cursor,
+                            options
+                        );
+                    } else if (
+                        frame.type === PACK_FRAME_TYPE.SHARD &&
+                        !frame.missing
+                    ) {
+                        if (frame.payload.byteLength) {
+                            result.set(frame.shardId, frame.payload.slice());
+                        }
+                        await recordPackShardProgress(
+                            frame.shardId,
+                            frame.payload.byteLength,
+                            countedShards,
+                            cursor,
+                            options
+                        );
                     }
                 }
-                if (done) {
-                    break;
-                }
-            }
-            parser.finish();
-        } catch (streamError) {
-            await reader.cancel?.(streamError)?.catch?.(() => undefined);
-            throw streamError;
+            );
         } finally {
-            reader.releaseLock();
             // Record log ids and preserve received shards even on mid-stream
             // errors so retries only request the unreceived remainder.
             for (const [documentId, bytes] of result) {

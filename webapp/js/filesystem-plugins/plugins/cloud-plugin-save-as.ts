@@ -5,6 +5,7 @@ import {
 } from '../../cloud-adapter';
 import {
     rememberLoadedDocumentLogCursors,
+    ROOM_TOKEN_REUSE_MIN_TTL_MS,
     roomTokenExpiresAt,
     type CloudAssetRole
 } from '../../cloud-adapter-support';
@@ -152,7 +153,8 @@ export const cloudPluginSaveAsMethods = {
             }
             const tokenExp = roomTokenExpiresAt(token);
             const attachCredentials =
-                tokenExp > 0 && tokenExp <= Date.now() + 120_000
+                tokenExp > 0 &&
+                tokenExp <= Date.now() + ROOM_TOKEN_REUSE_MIN_TTL_MS
                     ? await host._fetchRoomToken(assetId)
                     : { token, roomUrl };
             const attachStartedAt = performance.now();

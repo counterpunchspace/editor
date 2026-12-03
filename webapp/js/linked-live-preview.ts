@@ -190,17 +190,33 @@ export class LinkedLivePreviewReceiver {
     }
 
     /**
-     * A committed update arrived. When it covers the previewed drawings it is
-     * the authority and nothing needs reverting; an unrelated commit (another
-     * glyph, a collaborator) leaves the preview in place.
+     * A committed update arrived. When it covers previewed drawings it is the
+     * authority for those drawings and nothing needs reverting for them; an
+     * unrelated commit (another glyph or a collaborator) leaves the preview
+     * (and any queued preview frame) in place.
+     *
+     * Callers pass composite `${glyphName}\u0000${layerId}` keys so two glyphs
+     * sharing a station `layerId` never collide; bare `layerId` keys are still
+     * matched for backward compatibility with unit tests.
      */
-    settle(touchedDrawingIds: Set<string>): void {
-        if (
-            this.active &&
-            !this.active.targets.some((target) =>
-                touchedDrawingIds.has(target.layerId)
-            )
-        ) {
+    settle(touchedTargets: Set<string>): void {
+        if (!this.active || touchedTargets.size === 0) {
+            return;
+        }
+        const remaining = this.active.targets.filter(
+            (target) =>
+                !touchedTargets.has(
+                    `${target.glyphName}\u0000${target.layerId}`
+                ) && !touchedTargets.has(target.layerId)
+        );
+        if (remaining.length === this.active.targets.length) {
+            return;
+        }
+        if (remaining.length > 0) {
+            this.active = {
+                previewId: this.active.previewId,
+                targets: remaining
+            };
             return;
         }
         this.active = null;

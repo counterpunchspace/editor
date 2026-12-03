@@ -1470,9 +1470,22 @@ export async function runFuzzWindowPrep(
                 plugin.connectionStatus === 'connected' &&
                 plugin.getAssetPendingSyncCount(assetId) === 0;
             const session = plugin?._liveSession;
-            const unsettledLive = isIdle
+            let unsettledLive: string[] | null = isIdle
                 ? ((await session?.settleLiveDocuments?.()) ?? [])
                 : null;
+            if (isIdle && unsettledLive && unsettledLive.length > 0) {
+                const settleDeadline = Date.now() + 400;
+                while (
+                    unsettledLive.length > 0 &&
+                    Date.now() < settleDeadline
+                ) {
+                    await new Promise<void>((resolve) =>
+                        setTimeout(resolve, 20)
+                    );
+                    unsettledLive =
+                        (await session?.settleLiveDocuments?.()) ?? [];
+                }
+            }
             const bridge = w.changeBridge;
             const liveIds: string[] = session?.liveDocumentIds?.() ?? [];
             const liveGlyphs = liveIds
@@ -1690,6 +1703,7 @@ export type ExtendedFuzzEdit =
           glyph: string;
           master: FuzzStationId;
           rect: [number, number, number, number];
+          quadratic?: boolean;
       }
     | {
           kind: 'contour-remove' | 'contour-reverse';
@@ -1749,6 +1763,7 @@ export type ExtendedFuzzEdit =
           dx: number;
           dy: number;
           scale: number;
+          scaleY?: number;
           rotation?: number;
           skew?: [number, number];
       }
@@ -2647,7 +2662,22 @@ async function applyExtendedFuzzEdit(
                 case 'contour-add':
                     outline('Add contour', () => {
                         for (const drawing of compatible()) {
-                            appendRect(drawing.addPath(true), step.rect);
+                            const newPath = drawing.addPath(true);
+                            if (step.quadratic) {
+                                const [x0, y0, x1, y1] = step.rect;
+                                const mx = Math.round((x0 + x1) / 2);
+                                const my = Math.round((y0 + y1) / 2);
+                                newPath.appendNode(x0, my, 'QCurve', false);
+                                newPath.appendNode(x0, y0, 'OffCurve', false);
+                                newPath.appendNode(mx, y0, 'QCurve', false);
+                                newPath.appendNode(x1, y0, 'OffCurve', false);
+                                newPath.appendNode(x1, my, 'QCurve', false);
+                                newPath.appendNode(x1, y1, 'OffCurve', false);
+                                newPath.appendNode(mx, y1, 'QCurve', false);
+                                newPath.appendNode(x0, y1, 'OffCurve', false);
+                            } else {
+                                appendRect(newPath, step.rect);
+                            }
                         }
                     });
                     break;
@@ -2849,7 +2879,7 @@ async function applyExtendedFuzzEdit(
                             component.transform = {
                                 ...transform,
                                 translation: [x + step.dx, y + step.dy],
-                                scale: [step.scale, step.scale],
+                                scale: [step.scale, step.scaleY ?? step.scale],
                                 ...(step.rotation !== undefined
                                     ? { rotation: step.rotation }
                                     : {}),

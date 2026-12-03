@@ -2761,13 +2761,14 @@ export class CloudAdapter implements FileSystemAdapter {
         if (
             this._documentId !== FONT_CORE_DOCUMENT_ID ||
             this._glyphRevisionRequestInFlight ||
-            this._ws?.readyState !== WebSocket.OPEN
+            !isWebSocketOpen(this._ws)
         ) {
             return;
         }
+        const ws = this._ws!;
         this._glyphRevisionRequestInFlight = true;
         try {
-            this._ws.send(
+            ws.send(
                 JSON.stringify({
                     type: 'glyph-revisions-request',
                     afterSeq: this._glyphRevisionSeq
@@ -3968,11 +3969,7 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
 
-        if (
-            !this._ws ||
-            this._ws.readyState !== WebSocket.OPEN ||
-            !this._bridge
-        ) {
+        if (!isWebSocketOpen(this._ws) || !this._bridge) {
             pushCollabIntegrityEvent('flush-skip-ws', {
                 documentId: this._documentId,
                 pending: this._pendingOutboundPackets.length,
@@ -5062,7 +5059,9 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._lastClose?.reason === 'missing-access-epoch' ||
                     this._lastClose?.reason === 'server-access-change' ||
                     this._staleAccessPending;
-                this._staleAccessPending = false;
+                if (forceRefresh) {
+                    this._staleAccessPending = true;
+                }
                 const next = await this._refreshCredentials({
                     force: forceRefresh
                 });
@@ -5073,6 +5072,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     token = next.token;
                     roomUrl = next.roomUrl;
                     this._directConnection = { token, roomUrl };
+                    this._staleAccessPending = false;
                 }
             } catch (error) {
                 if (this._destroyed || generation !== this._connectGeneration) {

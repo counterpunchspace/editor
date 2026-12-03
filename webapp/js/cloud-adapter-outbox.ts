@@ -161,21 +161,23 @@ export function sendableOutboxPrefix(
     documentId: string,
     packets: CloudOutboundUpdatePacket[]
 ): CloudOutboundUpdatePacket[] {
-    const walTransactionIds = wal.transactionIdsFor(documentId);
+    const hasDirectLookup = typeof wal.getRecord === 'function';
+    let walTransactionIds: Set<string> | null = null;
     const prefix: CloudOutboundUpdatePacket[] = [];
     for (const packet of packets) {
         const id = packet.clientTransactionId;
         if (!id || !packet.collaborationMessage) {
             throw new MissingEnvelopeError(documentId);
         }
-        if (
-            !walTransactionIds.has(id) ||
-            wal.isHeldStaged({
-                assetId,
-                documentId,
-                clientTransactionId: id
-            })
-        ) {
+        const key = {
+            assetId,
+            documentId,
+            clientTransactionId: id
+        };
+        const inWal = hasDirectLookup
+            ? wal.getRecord(key) !== undefined
+            : (walTransactionIds ??= wal.transactionIdsFor(documentId)).has(id);
+        if (!inWal || wal.isHeldStaged(key)) {
             break;
         }
         prefix.push(packet);

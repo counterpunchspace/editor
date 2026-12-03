@@ -87,31 +87,33 @@ fn assert_no_pending_state<T: ReadTxn>(txn: &T, document_id: &str) -> Result<(),
     Ok(())
 }
 
-/// Check that `update` integrates completely into the document `txn` reads:
-/// every client's structs start at or below the document's clock, there is
-/// no skip, every origin, right origin and parent is known or inside the
-/// update, and every deleted range is known or inside the update.
-fn assert_update_integrates<T: ReadTxn>(
-    txn: &T,
-    update: &[u8],
-    document_id: &str,
-) -> Result<(), String> {
-    assert_no_pending_state(txn, document_id)?;
-    let local = txn.state_vector();
-    check_update_against(&local, update, document_id)
+/// Pre-decoded update + extracted structural metadata so binary parsing and
+/// `BROKEN_DOCUMENTS` checks run outside any global Y.Doc mutex (CW-05).
+pub(crate) struct PreparedUpdate {
+    decoded: Update,
+    client_segments: Vec<(ClientID, u32, u32)>,
+    references: Vec<ID>,
+    delete_set: DeleteSet,
+}
+
+pub(crate) enum PreparedApplyError {
+    /// Refused before `txn.apply_update` — document is unchanged.
+    PreApply(String),
+    /// `txn.apply_update` left pending state — caller must mark document broken
+    /// after dropping any outer Y.Doc mutex.
+    PostApplyBroken(String),
 }
 
 fn decode_error(document_id: &str, error: impl std::fmt::Debug) -> String {
     format!("update for document {document_id} does not decode: {error:?}")
 }
 
-fn check_update_against(
-    local: &StateVector,
+fn parse_update_structure(
     update: &[u8],
     document_id: &str,
-) -> Result<(), String> {
+) -> Result<(Vec<(ClientID, u32, u32)>, Vec<ID>, DeleteSet), String> {
     let mut decoder = DecoderV1::from(update);
-    let mut ranges: HashMap<ClientID, (u32, u32)> = HashMap::new();
+    let mut client_segments: Vec<(ClientID, u32, u32)> = Vec::new();
     let mut references: Vec<ID> = Vec::new();
 
     let clients_len: u32 = decoder
@@ -197,73 +199,133 @@ fn check_update_against(
         if clock == start {
             continue;
         }
-        let have = local.get(&client);
-        if start > have {
-            return Err(clock_gap(
-                document_id,
-                format!("client {client} needs clock {start}, have {have}"),
-            ));
-        }
-        let entry = ranges.entry(client).or_insert((start, clock));
-        entry.0 = entry.0.min(start);
-        entry.1 = entry.1.max(clock);
+        client_segments.push((client, start, clock));
     }
     let delete_set =
         DeleteSet::decode(&mut decoder).map_err(|error| decode_error(document_id, error))?;
+    Ok((client_segments, references, delete_set))
+}
 
-    // Every update range starts at or below the local clock, so the clocks
-    // the document will hold for a client are exactly 0..known_end.
-    let known_end = |client: &ClientID| -> u32 {
-        let have = local.get(client);
-        ranges.get(client).map_or(have, |(_, end)| have.max(*end))
-    };
-    for id in references {
-        if id.clock >= known_end(&id.client) {
-            return Err(clock_gap(
-                document_id,
-                format!(
-                    "update references client {} clock {}, have {}",
-                    id.client,
-                    id.clock,
-                    known_end(&id.client)
-                ),
-            ));
+impl PreparedUpdate {
+    fn check_against(&self, local: &StateVector, document_id: &str) -> Result<(), String> {
+        let mut ranges: HashMap<ClientID, (u32, u32)> =
+            HashMap::with_capacity(self.client_segments.len());
+        for &(client, start, clock) in &self.client_segments {
+            let have = local.get(&client);
+            if start > have {
+                return Err(clock_gap(
+                    document_id,
+                    format!("client {client} needs clock {start}, have {have}"),
+                ));
+            }
+            let entry = ranges.entry(client).or_insert((start, clock));
+            entry.0 = entry.0.min(start);
+            entry.1 = entry.1.max(clock);
         }
-    }
-    for (client, range) in delete_set.iter() {
-        let end = known_end(client);
-        for deleted in range.iter() {
-            if deleted.end > end {
+
+        // Every update range starts at or below the local clock, so the clocks
+        // the document will hold for a client are exactly 0..known_end.
+        let known_end = |client: &ClientID| -> u32 {
+            let have = local.get(client);
+            ranges.get(client).map_or(have, |(_, end)| have.max(*end))
+        };
+        for id in &self.references {
+            if id.clock >= known_end(&id.client) {
                 return Err(clock_gap(
                     document_id,
                     format!(
-                        "update deletes client {} clocks {}..{}, have {}",
-                        client, deleted.start, deleted.end, end
+                        "update references client {} clock {}, have {}",
+                        id.client,
+                        id.clock,
+                        known_end(&id.client)
                     ),
                 ));
             }
         }
+        for (client, range) in self.delete_set.iter() {
+            let end = known_end(client);
+            for deleted in range.iter() {
+                if deleted.end > end {
+                    return Err(clock_gap(
+                        document_id,
+                        format!(
+                            "update deletes client {} clocks {}..{}, have {}",
+                            client, deleted.start, deleted.end, end
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// CW-05 pre-lock step: check `BROKEN_DOCUMENTS` and decode the binary update
+/// before acquiring any global Y.Doc mutex.
+pub(crate) fn prepare_update_for_apply(
+    update: &[u8],
+    document_id: &str,
+) -> Result<PreparedUpdate, String> {
+    assert_document_not_broken(document_id)?;
+    let (client_segments, references, delete_set) = parse_update_structure(update, document_id)?;
+    let decoded = Update::decode_v1(update).map_err(|error| decode_error(document_id, error))?;
+    Ok(PreparedUpdate {
+        decoded,
+        client_segments,
+        references,
+        delete_set,
+    })
+}
+
+/// CW-05 in-lock step: verify clock bounds and apply an already-decoded update
+/// without touching `BROKEN_DOCUMENTS` or performing binary decoding.
+pub(crate) fn apply_prepared_update_in_txn(
+    txn: &mut TransactionMut,
+    prepared: PreparedUpdate,
+    document_id: &str,
+) -> Result<(), PreparedApplyError> {
+    assert_no_pending_state(txn, document_id).map_err(PreparedApplyError::PreApply)?;
+    let local = txn.state_vector();
+    prepared
+        .check_against(&local, document_id)
+        .map_err(PreparedApplyError::PreApply)?;
+    txn.apply_update(prepared.decoded);
+    if let Err(error) = assert_no_pending_state(txn, document_id) {
+        return Err(PreparedApplyError::PostApplyBroken(error));
     }
     Ok(())
+}
+
+/// CW-05 post-lock step: mark `document_id` broken in `BROKEN_DOCUMENTS` after
+/// the caller has dropped its outer Y.Doc mutex.
+pub(crate) fn finish_prepared_apply(
+    document_id: &str,
+    result: Result<(), PreparedApplyError>,
+) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(PreparedApplyError::PreApply(error)) => Err(error),
+        Err(PreparedApplyError::PostApplyBroken(error)) => {
+            mark_document_broken(document_id, &error);
+            Err(error)
+        }
+    }
 }
 
 /// Gate, apply and verify one outside update. On a refusal before the apply
 /// nothing changes; when the apply still leaves pending state the document
 /// is marked broken and every later apply to it is refused.
+/// Callers that hold a global Y.Doc mutex must instead use
+/// `prepare_update_for_apply` -> `apply_prepared_update_in_txn` ->
+/// `finish_prepared_apply` so `BROKEN_DOCUMENTS` is never nested under a doc lock.
 pub(crate) fn apply_update_with_integrity(
     txn: &mut TransactionMut,
     update: &[u8],
     document_id: &str,
 ) -> Result<(), String> {
-    assert_document_not_broken(document_id)?;
-    assert_update_integrates(txn, update, document_id)?;
-    let decoded = Update::decode_v1(update).map_err(|error| decode_error(document_id, error))?;
-    txn.apply_update(decoded);
-    if let Err(error) = assert_no_pending_state(txn, document_id) {
-        mark_document_broken(document_id, &error);
-        return Err(error);
-    }
-    Ok(())
+    let prepared = prepare_update_for_apply(update, document_id)?;
+    let result = apply_prepared_update_in_txn(txn, prepared, document_id);
+    finish_prepared_apply(document_id, result)
 }
 
 #[cfg(test)]
@@ -408,11 +470,54 @@ mod tests {
         encoder.write_var(0u32); // empty delete set
         let malformed = encoder.to_vec();
 
-        let error = check_update_against(&StateVector::default(), &malformed, "glyph:overflow")
-            .expect_err("clock overflow must return decode error");
+        let error = prepare_update_for_apply(&malformed, "glyph:overflow")
+            .err()
+            .expect("clock overflow must return decode error");
         assert!(
             error.contains("clock overflow"),
             "expected clock overflow error, got: {error}"
         );
+    }
+
+    #[test]
+    fn m40_prepared_update_decouples_broken_documents_and_decode_from_txn() {
+        let doc_id = "glyph:m40-prepared";
+        clear_broken_document(doc_id);
+        let author = doc_with_client(51);
+        let first = set_width(&author, 420.0);
+        let _missed = set_width(&author, 520.0);
+        let third = set_width(&author, 620.0);
+
+        let receiver = doc_with_client(52);
+        let prepared_first = prepare_update_for_apply(&first, doc_id).expect("prepare first");
+        let first_res = {
+            let mut txn = receiver.transact_mut();
+            apply_prepared_update_in_txn(&mut txn, prepared_first, doc_id)
+        };
+        finish_prepared_apply(doc_id, first_res).expect("finish first");
+
+        // Clock gap is rejected in-txn as PreApply without marking the doc broken.
+        let prepared_third = prepare_update_for_apply(&third, doc_id).expect("prepare third");
+        let third_res = {
+            let mut txn = receiver.transact_mut();
+            apply_prepared_update_in_txn(&mut txn, prepared_third, doc_id)
+        };
+        let err = finish_prepared_apply(doc_id, third_res).unwrap_err();
+        assert!(err.starts_with(CLOCK_GAP_ERROR), "{err}");
+
+        // PostApplyBroken marks the document broken only in finish_prepared_apply.
+        let broken_err = finish_prepared_apply(
+            doc_id,
+            Err(PreparedApplyError::PostApplyBroken(
+                "simulated pending state".to_string(),
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(broken_err, "simulated pending state");
+        let refused = prepare_update_for_apply(&first, doc_id)
+            .err()
+            .expect("broken doc must be refused before locking doc");
+        assert!(refused.starts_with(BROKEN_DOCUMENT_ERROR), "{refused}");
+        clear_broken_document(doc_id);
     }
 }

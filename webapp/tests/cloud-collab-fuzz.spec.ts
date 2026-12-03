@@ -2089,7 +2089,8 @@ test.describe('cloud collaboration fuzz', () => {
                         y,
                         x + 30 + Math.floor(random() * 50),
                         y + 30 + Math.floor(random() * 40)
-                    ]
+                    ],
+                    ...(random() < 0.35 ? { quadratic: true } : {})
                 };
             };
             const nodeEdit = (
@@ -2373,6 +2374,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         ...(includeAffine
                             ? {
+                                  scaleY: pick([0.85, 1, 1.15]),
                                   rotation: pick([-10, 0, 10]),
                                   skew: pick([
                                       [0, 0],
@@ -4271,9 +4273,41 @@ test.describe('cloud collaboration fuzz', () => {
 
             // ── Phase 1: one window at a time ────────────────────────────
             let step = 0;
+            const midLoopOfflineStep =
+                STEPS >= 10 ? Math.floor(STEPS * 0.35) : -1;
             const midLoopWsDropStep = STEPS >= 4 ? Math.floor(STEPS / 2) : -1;
+            const midLoopReorderStep =
+                STEPS >= 10 ? Math.floor(STEPS * 0.7) : -1;
             for (; step < STEPS; step++) {
                 await runStep(step);
+                if (step === midLoopOfflineStep) {
+                    record(
+                        `mid-loop micro-offline at step ${step}: O2 offline (2 edits + 1 undo)`
+                    );
+                    await ownerSecondContext.setOffline(true);
+                    try {
+                        await applyFuzzEdit(ownerSecondPage, outlineEdit('o'), {
+                            awaitCloud: false
+                        });
+                        await applyFuzzEdit(ownerSecondPage, anchorEdit('o'), {
+                            awaitCloud: false
+                        });
+                        await applyFuzzEdit(
+                            ownerSecondPage,
+                            { kind: 'undo', glyph: 'o', master: 'M1' },
+                            { awaitCloud: false }
+                        );
+                    } finally {
+                        await ownerSecondContext.setOffline(false);
+                    }
+                    await converge(
+                        `after mid-loop micro-offline at step ${step}`,
+                        180000
+                    );
+                    snapshot = await checkAll(
+                        `after mid-loop micro-offline at step ${step}`
+                    );
+                }
                 if (step === midLoopWsDropStep) {
                     record(
                         `mid-loop WS drop at step ${step}: closing O2 sockets`
@@ -4298,6 +4332,59 @@ test.describe('cloud collaboration fuzz', () => {
                     } finally {
                         await waitForCloudLiveIdle(ownerSecondPage, 120000);
                     }
+                }
+                if (step === midLoopReorderStep) {
+                    record(
+                        `mid-loop HTTP /live reorder at step ${step}: delaying first GET /live on I`
+                    );
+                    let reorderDelayLeft = 1;
+                    const isBenignRouteError = (err: unknown) => {
+                        const msg =
+                            err instanceof Error ? err.message : String(err);
+                        return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                            msg
+                        );
+                    };
+                    const reorderHandler = async (route: any) => {
+                        try {
+                            if (
+                                route.request().method() === 'GET' &&
+                                reorderDelayLeft > 0
+                            ) {
+                                reorderDelayLeft -= 1;
+                                await new Promise<void>((resolve) =>
+                                    setTimeout(resolve, 300)
+                                );
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    try {
+                        await inviteePage.route('**/live*', reorderHandler);
+                        await Promise.all([
+                            applyFuzzEdit(mainPage, outlineEdit('a'), {
+                                awaitCloud: false
+                            }),
+                            applyFuzzEdit(ownerSecondPage, outlineEdit(P), {
+                                awaitCloud: false
+                            })
+                        ]);
+                        await converge(
+                            `after mid-loop HTTP /live reorder at step ${step}`,
+                            180000
+                        );
+                    } finally {
+                        await inviteePage
+                            .unroute('**/live*', reorderHandler)
+                            .catch(() => {});
+                    }
+                    snapshot = await checkAll(
+                        `after mid-loop HTTP /live reorder at step ${step}`
+                    );
                 }
                 if (STOP_AT !== null && step >= STOP_AT) {
                     printProfileSummary();
@@ -4584,6 +4671,94 @@ test.describe('cloud collaboration fuzz', () => {
                     'second kerning group followed glyph rename'
                 ).toContain(renamed);
                 expect(snapshot.deps[referencing]?.[renamed]).toBe('both');
+                // Undo and redo the glyph rename on O2, verifying all
+                // component, metrics-key, kerning, group and deps references
+                // revert and re-apply cleanly across all 5 windows.
+                record(
+                    `glyph lifecycle: O2 undoes rename ${renamed} -> ${added}`
+                );
+                await ownerSecondPage.evaluate(async () => {
+                    const w = window as any;
+                    w.patchSyncEngine.undo();
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                await expectPresence('rename undone', [true, false]);
+                snapshot = await checkAll('glyph lifecycle: rename undone');
+                expect(
+                    (snapshot.glyphs[referencing] as any)?.M1?.shapes?.[0]
+                        ?.reference,
+                    'component reference reverted on glyph-rename undo'
+                ).toBe(added);
+                expect(
+                    (snapshot.props[referencing] as any)?.rightMetricsKey,
+                    'metrics key reverted on glyph-rename undo'
+                ).toBe(`=${added}`);
+                expect(
+                    snapshot.kerning.M1?.[`${added}:o`],
+                    'kerning pair reverted on glyph-rename undo'
+                ).toBe(-25);
+                expect(snapshot.deps[referencing]?.[added]).toBe('both');
+                record(
+                    `glyph lifecycle: O2 redoes rename ${added} -> ${renamed}`
+                );
+                await ownerSecondPage.evaluate(async () => {
+                    const w = window as any;
+                    w.patchSyncEngine.redo();
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                await expectPresence('rename redone', [false, true]);
+                snapshot = await checkAll('glyph lifecycle: rename redone');
+                expect(
+                    (snapshot.glyphs[referencing] as any)?.M1?.shapes?.[0]
+                        ?.reference,
+                    'component reference restored on glyph-rename redo'
+                ).toBe(renamed);
+                expect(snapshot.deps[referencing]?.[renamed]).toBe('both');
+                // Cross-author undo refusal: M touches `renamed`, then O2
+                // attempts to undo its rename (must be refused).
+                record(
+                    `glyph lifecycle: M edits ${renamed}/M1 width, then O2 rename undo must be refused`
+                );
+                await mainPage.evaluate(
+                    async ({ name }) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        bridge.beginTransaction(
+                            'Peer touch renamed glyph',
+                            null,
+                            {
+                                compileChangeSource: 'keyboard-sidebearing',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const d = w.currentFontModel
+                                .findGlyph(name)
+                                ?.findDrawingById('M1');
+                            if (d) {
+                                d.width = (d.width ?? 400) + 17;
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                    },
+                    { name: renamed }
+                );
+                await converge('after M edits renamed glyph', 90000);
+                await ownerSecondPage.evaluate(async () => {
+                    const w = window as any;
+                    try {
+                        w.patchSyncEngine.undo();
+                    } catch {
+                        // Refused by author-only undo.
+                    }
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                await expectPresence('rename undo refused', [false, true]);
+                snapshot = await checkAll(
+                    'glyph lifecycle: rename undo refused'
+                );
                 const width = 400 + delta(50);
                 const station = pick(FUZZ_STATIONS).id;
                 record(
@@ -5849,6 +6024,122 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3b-parted: multipart large-update split + mid-part tail_full ─
+            // Commits a >1 MiB Yjs update on a scratch glyph (`fuzz.parted`) on
+            // O2 so `planOutboundParts` splits it across 2+ room transactions,
+            // injects a transient `tail_full` during parted send (`try/finally`),
+            // verifies 5-window convergence, then deletes `fuzz.parted` cleanly.
+            {
+                const partedGlyph = `${FUZZ_NEW_GLYPH_PREFIX}parted`;
+                record(
+                    `multipart split: O2 adds ${partedGlyph} and commits >1 MiB format_specific payload`
+                );
+                await applyFuzzEdit(windows[2].page, {
+                    kind: 'glyph-add',
+                    master: 'M1',
+                    name: partedGlyph
+                });
+                await converge('after adding fuzz.parted', 90000);
+                let tailFullInjected = false;
+                try {
+                    const partedResult = await windows[2].page.evaluate(
+                        async (name) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const glyph = font?.findGlyph?.(name);
+                            const drawing = glyph?.findDrawingById?.('M1');
+                            if (!drawing) {
+                                return { sent: false, keys: 0 };
+                            }
+                            const docId =
+                                bridge?.glyphDocumentIdForName?.(name);
+                            const adapter = docId
+                                ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                      docId
+                                  )
+                                : null;
+                            const payloadChunk = 'x'.repeat(2048);
+                            const keyCount = 600;
+                            bridge.beginTransaction(
+                                'Large parted format_specific update',
+                                null,
+                                {
+                                    compileChangeSource: 'font-info',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const nextFs: Record<string, string> = {
+                                    ...(drawing.format_specific ?? {})
+                                };
+                                for (let i = 0; i < keyCount; i += 1) {
+                                    nextFs[`com.counterpunch.fuzzParted.${i}`] =
+                                        `${i}:${payloadChunk}`;
+                                }
+                                drawing.format_specific = nextFs;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            let injected = false;
+                            if (
+                                adapter?._handleMessage &&
+                                adapter?._ws?.readyState === WebSocket.OPEN
+                            ) {
+                                adapter._handleMessage(
+                                    JSON.stringify({
+                                        type: 'error',
+                                        code: 'tail_full',
+                                        retryable: true,
+                                        seq: adapter._seq ?? null,
+                                        message: 'tail_full'
+                                    })
+                                );
+                                injected = true;
+                            }
+                            return { sent: true, keys: keyCount, injected };
+                        },
+                        partedGlyph
+                    );
+                    tailFullInjected = partedResult.injected === true;
+                    expect(
+                        partedResult.sent,
+                        'multipart split: large update committed on O2'
+                    ).toBe(true);
+                    await waitForCloudLiveIdle(windows[2].page, 120000);
+                    await converge('after multipart split update', 180000);
+                    const mainHasPartedKeys = await mainPage.evaluate(
+                        (name) => {
+                            const drawing = (window as any).currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1');
+                            const fs = drawing?.format_specific ?? {};
+                            return (
+                                typeof fs['com.counterpunch.fuzzParted.0'] ===
+                                    'string' &&
+                                typeof fs['com.counterpunch.fuzzParted.599'] ===
+                                    'string'
+                            );
+                        },
+                        partedGlyph
+                    );
+                    expect(
+                        mainHasPartedKeys,
+                        `multipart split: M received all parted keys (tail_full injected=${tailFullInjected})`
+                    ).toBe(true);
+                } finally {
+                    record(`multipart split: O2 deletes ${partedGlyph}`);
+                    await applyFuzzEdit(windows[2].page, {
+                        kind: 'glyph-delete',
+                        master: 'M1',
+                        name: partedGlyph
+                    }).catch(() => {});
+                }
+                await converge('after deleting fuzz.parted', 120000);
+                snapshot = await checkAll('after multipart split cleanup');
+                step++;
+            }
+
             // ── Phase 3c: a window closes with unsent edits, then reopens ─
             // Offline, so a glyph-shard edit (p/M1 vertical move, FH-42), a
             // kerning edit, and a cross-shard dependsOn glyph-add + component
@@ -6408,14 +6699,20 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll(
                     'after HTTP 409 rebaseline_required + /state 503 + 401 + abort'
                 );
-                const o2PendingRebase = await o2Page.evaluate(
-                    () =>
-                        (window as any).cloudPlugin?._liveSession
-                            ?.pendingSyncCount ?? 0
-                );
+                const o2PendingRebase = await o2Page.evaluate(() => {
+                    const session = (window as any).cloudPlugin?._liveSession;
+                    return {
+                        pendingSyncCount: session?.pendingSyncCount ?? 0,
+                        httpOutboxCount: session?._httpOutboxes?.size ?? 0
+                    };
+                });
                 expect(
-                    o2PendingRebase,
+                    o2PendingRebase.pendingSyncCount,
                     'HTTP 409/401: O2 WAL drained cleanly'
+                ).toBe(0);
+                expect(
+                    o2PendingRebase.httpOutboxCount,
+                    'HTTP 409/401: O2 HTTP outboxes drained cleanly without stalling'
                 ).toBe(0);
                 step++;
             }
@@ -6453,9 +6750,12 @@ test.describe('cloud collaboration fuzz', () => {
                         bridge?.beginSparseWorkingSet?.(keepIds);
                         const unloaded =
                             bridge?.unloadCleanGlyphDocuments?.(keepIds) ?? [];
+                        const residency =
+                            w.fontManager?.getGlyphResidency?.() ?? null;
                         return {
                             sparse: bridge?.hasSparseWorkingSet?.() === true,
                             unloadedCount: unloaded.length,
+                            residency,
                             compResident: compDocId
                                 ? bridge?.hasResidentGlyphDocument?.(
                                       compDocId
@@ -6473,6 +6773,13 @@ test.describe('cloud collaboration fuzz', () => {
                         'sparse eviction: O2 entered sparse working set'
                     ).toBe(true);
                     expect(
+                        eviction.residency &&
+                            eviction.residency.resident > 0 &&
+                            eviction.residency.resident <
+                                eviction.residency.total,
+                        'sparse eviction: getGlyphResidency reports partial residency for binary export guard'
+                    ).toBe(true);
+                    expect(
                         eviction.compResident,
                         'sparse eviction: idieresis is non-resident on O2'
                     ).toBe(false);
@@ -6480,6 +6787,76 @@ test.describe('cloud collaboration fuzz', () => {
                         eviction.markResident,
                         'sparse eviction: dieresiscomb is non-resident on O2'
                     ).toBe(false);
+                    // Sparse kerning guard (#1877.2): while automatic ligature
+                    // `a_o` is evicted on O2, writing `a:o` kerning must either
+                    // refuse until `a_o` is hydrated or recompose `a_o` cleanly
+                    // once hydrated, leaving zero stale ligature mismatches.
+                    const sparseKernCheck = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const ligDocId =
+                            bridge?.glyphDocumentIdForName?.('a_o');
+                        const ligResidentBefore = ligDocId
+                            ? bridge?.hasResidentGlyphDocument?.(ligDocId) ===
+                              true
+                            : false;
+                        const blockersBefore: string[] =
+                            bridge?.listSparseWriteBlockers?.(['a', 'o']) ?? [];
+                        let blockedWhenEvicted = false;
+                        if (!ligResidentBefore) {
+                            try {
+                                bridge.beginTransaction(
+                                    'Sparse kerning guard probe',
+                                    null,
+                                    {
+                                        compileChangeSource: 'kerning',
+                                        compileEditType: 'kerning'
+                                    }
+                                );
+                                try {
+                                    const st = w.currentFontModel.stations.find(
+                                        (s: any) => s.id === 'M1'
+                                    );
+                                    if (st) {
+                                        st.kerning['a:o'] =
+                                            (st.kerning['a:o'] ?? 0) - 10;
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                            } catch {
+                                blockedWhenEvicted = true;
+                            }
+                        }
+                        await w.cloudPlugin?.ensureSparseHydration?.({
+                            glyphNames: ['a', 'o'],
+                            purpose: 'ui'
+                        });
+                        const ligResidentAfter = ligDocId
+                            ? bridge?.hasResidentGlyphDocument?.(ligDocId) ===
+                              true
+                            : false;
+                        return {
+                            ligResidentBefore,
+                            blockersBefore,
+                            blockedWhenEvicted,
+                            ligResidentAfter
+                        };
+                    });
+                    if (!sparseKernCheck.ligResidentBefore) {
+                        expect(
+                            sparseKernCheck.blockersBefore,
+                            'sparse kerning: listSparseWriteBlockers detects evicted automatic ligature a_o'
+                        ).toContain('a_o');
+                        expect(
+                            sparseKernCheck.blockedWhenEvicted,
+                            'sparse kerning: editing a:o while a_o is evicted is refused by sparse write guard'
+                        ).toBe(true);
+                    }
+                    expect(
+                        sparseKernCheck.ligResidentAfter,
+                        'sparse kerning: a_o hydrated on demand before kerning edit'
+                    ).toBe(true);
                     const evictedEdits: FuzzEdit[] = [
                         outlineEdit(P),
                         anchorEdit('dieresiscomb')
@@ -7055,6 +7432,71 @@ test.describe('cloud collaboration fuzz', () => {
             ).toBeNull();
             expect((snapshot.font as any).info?.custom_ot_values).toBeNull();
 
+            // Verify localized font.names (`de`) + station custom_ot_values
+            // set and clear converge cleanly across all 5 windows.
+            record(
+                'font-info: M sets and clears localized family_name[de] and station custom_ot_values'
+            );
+            await mainPage.evaluate(async () => {
+                const w = window as any;
+                const mgr = w.fontInfoManager;
+                const font = w.currentFontModel;
+                const prevFamily = { ...(font?.names?.family_name ?? {}) };
+                mgr.commitNameFieldValue?.('family_name', {
+                    ...prevFamily,
+                    de: 'Fuzz Deutsch'
+                });
+                const bridge = w.patchSyncEngine;
+                bridge.beginTransaction('Set station custom_ot_values', null, {
+                    compileChangeSource: 'font-info',
+                    compileEditType: null
+                });
+                try {
+                    const st = font.stations.find((s: any) => s.id === 'M1');
+                    if (st) {
+                        st.custom_ot_values = {
+                            ...(st.custom_ot_values ?? {}),
+                            os2_us_weight_class: 350
+                        };
+                    }
+                } finally {
+                    bridge.endTransaction();
+                }
+                await bridge.waitForPendingCloudCommits?.();
+            });
+            snapshot = await checkAll(
+                'localized name and station custom OT set'
+            );
+            await mainPage.evaluate(async () => {
+                const w = window as any;
+                const mgr = w.fontInfoManager;
+                const font = w.currentFontModel;
+                const nextFamily = { ...(font?.names?.family_name ?? {}) };
+                delete nextFamily.de;
+                mgr.commitNameFieldValue?.('family_name', nextFamily);
+                const bridge = w.patchSyncEngine;
+                bridge.beginTransaction(
+                    'Clear station custom_ot_values',
+                    null,
+                    {
+                        compileChangeSource: 'font-info',
+                        compileEditType: null
+                    }
+                );
+                try {
+                    const st = font.stations.find((s: any) => s.id === 'M1');
+                    if (st) {
+                        st.custom_ot_values = {};
+                    }
+                } finally {
+                    bridge.endTransaction();
+                }
+                await bridge.waitForPendingCloudCommits?.();
+            });
+            snapshot = await checkAll(
+                'localized name and station custom OT cleared'
+            );
+
             // ── Phase 4c-features: #feature author-only undo/redo, class rename & automatic flag ─
             // Extends FH-44 (`feature:ss01:1`) while honoring FH-30 (isolated
             // from canvas redo): verifies `automatic` flag parity, class rename
@@ -7285,6 +7727,146 @@ test.describe('cloud collaboration fuzz', () => {
                     'author-only feature redo: O2 restored own ss01 edit'
                 ).toBe(o2FeatureCode);
                 step++;
+            }
+
+            // ── Phase 4d: linked live preview cross-glyph station-layerId isolation ─
+            // Verifies #1877.1: while M streams a live drag preview of a/M1 to
+            // linked window L1, O2 commits an unrelated edit to p/M1 (same
+            // station layerId `M1`). When M cancels the drag (`endLivePreview`),
+            // L1 must still revert a/M1 with zero model-vs-document drift.
+            {
+                const pContour = contoursOf(P)[0];
+                const pNodesBefore =
+                    pContour !== undefined
+                        ? ((snapshot.glyphs[P] as any)?.M1?.shapes?.[pContour]
+                              ?.nodes ?? [])
+                        : [];
+                const aNodesBefore =
+                    (snapshot.glyphs.a as any)?.M1?.shapes?.[0]?.nodes ?? [];
+                if (
+                    pContour !== undefined &&
+                    pNodesBefore.length >= 3 &&
+                    aNodesBefore.length >= 1
+                ) {
+                    const aN0YBefore = aNodesBefore[0][1];
+                    const pN2YBefore = pNodesBefore[2][1];
+                    record(
+                        'live preview isolation: M previews a/M1, O2 commits p/M1, M cancels preview'
+                    );
+                    try {
+                        await mainPage.evaluate(() => {
+                            const w = window as any;
+                            const glyph = w.currentFontModel?.findGlyph?.('a');
+                            const drawing = glyph?.findDrawingById?.('M1');
+                            if (!drawing) return;
+                            const cloned = JSON.parse(
+                                JSON.stringify(drawing.data)
+                            );
+                            if (cloned?.shapes?.[0]?.nodes?.[0]) {
+                                cloned.shapes[0].nodes[0].y =
+                                    Number(cloned.shapes[0].nodes[0].y) + 77;
+                            }
+                            const record = {
+                                glyphName: 'a',
+                                layerId: 'M1',
+                                layerData: cloned
+                            };
+                            w.windowSync?.queueLivePreview?.({
+                                overlay: [record],
+                                model: [record],
+                                compile: null
+                            });
+                        });
+                        await expect
+                            .poll(
+                                () =>
+                                    linkedPage.evaluate(
+                                        () =>
+                                            (window as any).windowSync
+                                                ?._livePreviewReceiver
+                                                ?.isPreviewing === true
+                                    ),
+                                {
+                                    timeout: 15000,
+                                    message:
+                                        'live preview isolation: L1 entered active live preview for a/M1'
+                                }
+                            )
+                            .toBe(true);
+                        await applyFuzzEdit(windows[2].page, {
+                            kind: 'outline',
+                            glyph: P,
+                            master: 'M1',
+                            shape: pContour,
+                            node: 2,
+                            dx: 0,
+                            dy: 9
+                        });
+                        await expect
+                            .poll(
+                                () =>
+                                    linkedPage.evaluate(
+                                        ({ shape, expectedY }) => {
+                                            const node = (
+                                                window as any
+                                            ).currentFontModel
+                                                ?.findGlyph?.('p')
+                                                ?.findDrawingById?.('M1')
+                                                ?.shapes?.[shape]?.nodes?.[2];
+                                            return node?.y === expectedY;
+                                        },
+                                        {
+                                            shape: pContour,
+                                            expectedY: pN2YBefore + 9
+                                        }
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    message:
+                                        'live preview isolation: L1 received O2 p/M1 commit during M a/M1 preview'
+                                }
+                            )
+                            .toBe(true);
+                    } finally {
+                        await mainPage
+                            .evaluate(() => {
+                                (window as any).windowSync?.endLivePreview?.();
+                            })
+                            .catch(() => {});
+                    }
+                    await expect
+                        .poll(
+                            () =>
+                                linkedPage.evaluate(
+                                    () =>
+                                        (window as any).currentFontModel
+                                            ?.findGlyph?.('a')
+                                            ?.findDrawingById?.('M1')
+                                            ?.shapes?.[0]?.nodes?.[0]?.y
+                                ),
+                            {
+                                timeout: 15000,
+                                message:
+                                    'live preview isolation: L1 reverted cancelled a/M1 preview after unrelated p/M1 commit'
+                            }
+                        )
+                        .toBe(aN0YBefore);
+                    const l1Drift = await readModelVsDocuments(linkedPage, [
+                        ['a', 'M1']
+                    ]);
+                    expect(
+                        l1Drift[0],
+                        'live preview isolation: L1 a/M1 has zero model-vs-document drift'
+                    ).not.toContain('DRIFTED');
+                    await converge(
+                        'after linked live preview isolation',
+                        90000
+                    );
+                    snapshot = await checkAll(
+                        'after linked live preview isolation'
+                    );
+                    step++;
+                }
             }
 
             // ── Phase 5: the cloud kept it all ───────────────────────────

@@ -85,6 +85,11 @@ export type RemoteCascadePreviewHost = {
         glyphNames: string[],
         stillPending: CascadeDrawingTarget[]
     ): CascadeDrawingTarget[];
+    /**
+     * Resident glyph names that hold multi-component automatic ligatures,
+     * checked when remote kerning or kerning-group edits arrive.
+     */
+    listAutomaticLigatureGlyphNames?(): string[];
 };
 
 export type RemoteCascadeClock = {
@@ -325,11 +330,32 @@ export class RemoteCascadePreview {
 
     private noteToCheck(entries: CascadeEntry[]): void {
         let added = false;
+        let touchesKerningOrGroups = false;
         for (const entry of entries) {
-            const target = entryTarget(String(entry.path || ''));
+            const path = String(entry.path || '');
+            const target = entryTarget(path);
             if (target) {
                 this.toCheck.add(target.glyphName);
                 added = true;
+                continue;
+            }
+            const segs = getPathSegments(path);
+            if (
+                (segs[0] === 'masters' &&
+                    (segs[2] === 'kerning' || segs[2] === 'kerning_rtl')) ||
+                segs[0] === 'first_kern_groups' ||
+                segs[0] === 'second_kern_groups'
+            ) {
+                touchesKerningOrGroups = true;
+            }
+        }
+        if (touchesKerningOrGroups) {
+            for (const glyphName of this.host.listAutomaticLigatureGlyphNames?.() ??
+                []) {
+                if (glyphName) {
+                    this.toCheck.add(glyphName);
+                    added = true;
+                }
             }
         }
         if (added) {

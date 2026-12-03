@@ -4450,19 +4450,180 @@ export class PatchSyncEngine {
         );
     }
 
-    /** Refuse a glyph write whose dependents are not resident. */
+    /**
+     * Expand a kerning operand (`glyphName` or `@groupName`) to concrete glyph
+     * names using the current `_fontJson` kerning groups.
+     */
+    private _expandKerningOperandGlyphNames(
+        operand: string,
+        side: 'first' | 'second'
+    ): string[] {
+        if (!operand) {
+            return [];
+        }
+        if (operand.startsWith('@')) {
+            const groupKey = operand.slice(1);
+            const groups = (
+                side === 'first'
+                    ? this._fontJson?.first_kern_groups
+                    : this._fontJson?.second_kern_groups
+            ) as Record<string, unknown> | undefined;
+            const members = groups?.[groupKey];
+            if (!Array.isArray(members)) {
+                return [];
+            }
+            return members.filter(
+                (member): member is string =>
+                    typeof member === 'string' && member.length > 0
+            );
+        }
+        return [operand];
+    }
+
+    /** Refuse a write whose dependent glyphs (composites/ligatures/metrics-key followers) are not resident. */
     private _assertSparseWriteClosureResident(
-        path: Array<string | number>
+        path: Array<string | number>,
+        oldVal?: unknown,
+        newVal?: unknown
     ): void {
-        if (!this._sparseSession || path[0] !== 'glyphs' || !path[1]) {
+        if (!this._sparseSession || path.length === 0) {
             return;
         }
-        const glyphName = String(path[1]);
-        const blockers = this.listSparseWriteBlockers([glyphName]);
-        if (blockers.length) {
-            throw new Error(
-                `“${glyphName}” cannot be edited yet: glyphs that depend on it are still on the server (${blockers.slice(0, 5).join(', ')}${blockers.length > 5 ? ', …' : ''}).`
-            );
+        if (path[0] === 'glyphs' && path[1]) {
+            const glyphName = String(path[1]);
+            const blockers = this.listSparseWriteBlockers([glyphName]);
+            if (blockers.length) {
+                throw new Error(
+                    `“${glyphName}” cannot be edited yet: glyphs that depend on it are still on the server (${blockers.slice(0, 5).join(', ')}${blockers.length > 5 ? ', …' : ''}).`
+                );
+            }
+            return;
+        }
+        if (
+            path[0] === 'masters' &&
+            (path[2] === 'kerning' || path[2] === 'kerning_rtl')
+        ) {
+            const changedPairs: string[] = [];
+            if (path.length >= 4 && typeof path[3] === 'string') {
+                changedPairs.push(path[3]);
+            } else {
+                const prevMap =
+                    oldVal &&
+                    typeof oldVal === 'object' &&
+                    !Array.isArray(oldVal)
+                        ? (oldVal as Record<string, unknown>)
+                        : {};
+                const nextMap =
+                    newVal &&
+                    typeof newVal === 'object' &&
+                    !Array.isArray(newVal)
+                        ? (newVal as Record<string, unknown>)
+                        : {};
+                const pairKeys = new Set([
+                    ...Object.keys(prevMap),
+                    ...Object.keys(nextMap)
+                ]);
+                for (const key of pairKeys) {
+                    if (prevMap[key] !== nextMap[key]) {
+                        changedPairs.push(key);
+                    }
+                }
+            }
+            const blockers = new Set<string>();
+            for (const pairKey of changedPairs) {
+                const sep = pairKey.indexOf(':');
+                if (sep <= 0 || sep >= pairKey.length - 1) {
+                    continue;
+                }
+                const firstGlyphs = this._expandKerningOperandGlyphNames(
+                    pairKey.slice(0, sep),
+                    'first'
+                );
+                const secondGlyphs = this._expandKerningOperandGlyphNames(
+                    pairKey.slice(sep + 1),
+                    'second'
+                );
+                if (!firstGlyphs.length || !secondGlyphs.length) {
+                    continue;
+                }
+                const firstBlockers = this.listSparseWriteBlockers(firstGlyphs);
+                if (!firstBlockers.length) {
+                    continue;
+                }
+                const secondBlockerSet = new Set(
+                    this.listSparseWriteBlockers(secondGlyphs)
+                );
+                for (const name of firstBlockers) {
+                    if (secondBlockerSet.has(name)) {
+                        blockers.add(name);
+                    }
+                }
+            }
+            if (blockers.size) {
+                const list = [...blockers];
+                throw new Error(
+                    `Kerning cannot be edited yet: ligature glyphs that depend on this pair are still on the server (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}).`
+                );
+            }
+            return;
+        }
+        if (
+            path[0] === 'first_kern_groups' ||
+            path[0] === 'second_kern_groups'
+        ) {
+            const changedMembers = new Set<string>();
+            const diffMembers = (prevList: unknown, nextList: unknown) => {
+                const prev = new Set(
+                    Array.isArray(prevList)
+                        ? prevList.filter(
+                              (m): m is string =>
+                                  typeof m === 'string' && m.length > 0
+                          )
+                        : []
+                );
+                const next = new Set(
+                    Array.isArray(nextList)
+                        ? nextList.filter(
+                              (m): m is string =>
+                                  typeof m === 'string' && m.length > 0
+                          )
+                        : []
+                );
+                for (const m of prev) {
+                    if (!next.has(m)) changedMembers.add(m);
+                }
+                for (const m of next) {
+                    if (!prev.has(m)) changedMembers.add(m);
+                }
+            };
+            if (path.length >= 2) {
+                diffMembers(oldVal, newVal);
+            } else {
+                const prevMap =
+                    oldVal &&
+                    typeof oldVal === 'object' &&
+                    !Array.isArray(oldVal)
+                        ? (oldVal as Record<string, unknown>)
+                        : {};
+                const nextMap =
+                    newVal &&
+                    typeof newVal === 'object' &&
+                    !Array.isArray(newVal)
+                        ? (newVal as Record<string, unknown>)
+                        : {};
+                for (const key of new Set([
+                    ...Object.keys(prevMap),
+                    ...Object.keys(nextMap)
+                ])) {
+                    diffMembers(prevMap[key], nextMap[key]);
+                }
+            }
+            const blockers = this.listSparseWriteBlockers(changedMembers);
+            if (blockers.length) {
+                throw new Error(
+                    `Kerning groups cannot be edited yet: glyphs that depend on them are still on the server (${blockers.slice(0, 5).join(', ')}${blockers.length > 5 ? ', …' : ''}).`
+                );
+            }
         }
     }
 
@@ -5393,6 +5554,10 @@ export class PatchSyncEngine {
             glyphId,
             revision
         }));
+    }
+
+    getGlyphRevisionToken(glyphId: string): string | undefined {
+        return this._glyphRevisionFeed.get(glyphId);
     }
 
     /**
@@ -9125,7 +9290,7 @@ export class PatchSyncEngine {
     ): void {
         if (this._suppressRecording || this._isSyncing) return;
         assertCloudAssetMutable();
-        this._assertSparseWriteClosureResident(path);
+        this._assertSparseWriteClosureResident([...path, prop], oldVal, newVal);
 
         const fullPath = this._stabilizeRecordedPath([...path, prop]);
         this._queueOrCommitOperations(
@@ -9153,7 +9318,7 @@ export class PatchSyncEngine {
     recordAdd(path: (string | number)[], value: unknown): void {
         if (this._suppressRecording || this._isSyncing) return;
         assertCloudAssetMutable();
-        this._assertSparseWriteClosureResident(path);
+        this._assertSparseWriteClosureResident(path, undefined, value);
 
         const isObjectValue =
             !!value && typeof value === 'object' && !Array.isArray(value);
@@ -9199,7 +9364,7 @@ export class PatchSyncEngine {
     recordRemove(path: (string | number)[], oldValue: unknown): void {
         if (this._suppressRecording || this._isSyncing) return;
         assertCloudAssetMutable();
-        this._assertSparseWriteClosureResident(path);
+        this._assertSparseWriteClosureResident(path, oldValue, undefined);
 
         const operations: TransactionBufferedOperation[] = [
             {

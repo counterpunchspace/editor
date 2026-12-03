@@ -27,31 +27,24 @@ import {
 } from './perf-timeline';
 import * as Y from 'yjs';
 import {
+    FONT_JSON_FINGERPRINT_PREFIX,
+    fingerprintFontJson
+} from './font-json-fingerprint';
+import {
     adoptUniqueTransferableBytes,
     toTransferableArrayBuffer
 } from './transferable-bytes';
 
+export { fingerprintFontJson };
+
 const console = new Logger('FontCompilation');
 
-const FONT_JSON_FINGERPRINT_PREFIX = 'fp:';
-
-/**
- * Compute a compact 64-bit dual-hash + length fingerprint for a font JSON string
- * so dedup caches never retain multi-MB raw JSON strings on the JS heap.
- */
-export function fingerprintFontJson(input: string): string {
-    let h1 = 0x811c9dc5;
-    let h2 = 0x9e3779b1;
-    for (let i = 0; i < input.length; i += 1) {
-        const code = input.charCodeAt(i);
-        h1 = Math.imul(h1 ^ code, 0x01000193);
-        h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
-        h2 = (h2 << 13) | (h2 >>> 19);
-    }
-    h2 ^= h2 >>> 16;
-    h2 = Math.imul(h2, 0xc2b2ae35);
-    h2 ^= h2 >>> 16;
-    return `${FONT_JSON_FINGERPRINT_PREFIX}${input.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+function normalizeSubsetGlyphs(
+    subsetGlyphs: Array<string> | undefined
+): string[] {
+    return Array.from(
+        new Set((subsetGlyphs || []).filter((glyph) => !!glyph))
+    ).sort();
 }
 
 /** Own a Uint8Array without copying when it already covers a standalone ArrayBuffer. */
@@ -2596,9 +2589,7 @@ export class FontCompilation {
             // validate against the worker's cached full font, but the displayed
             // editing font remains the subsetted incremental compile.
 
-            const normalizedSubsetGlyphs = Array.from(
-                new Set((subsetGlyphs || []).filter((glyph) => !!glyph))
-            ).sort();
+            const normalizedSubsetGlyphs = normalizeSubsetGlyphs(subsetGlyphs);
             const subsetKey = normalizedSubsetGlyphs.join('\u001f');
             // Rust GSUB layout closure closes over all GSUB rules independent of
             // UI-toggled `selectedFeatures`; keep the trailing separator format
@@ -2681,9 +2672,7 @@ export class FontCompilation {
 
             const options: CompilationOptions =
                 resolveCompilationOptions(target);
-            const normalizedSubsetGlyphs = Array.from(
-                new Set((subsetGlyphs || []).filter((glyph) => !!glyph))
-            ).sort();
+            const normalizedSubsetGlyphs = normalizeSubsetGlyphs(subsetGlyphs);
 
             const result = await this.sendMessage({
                 type: 'compileDebugCached',

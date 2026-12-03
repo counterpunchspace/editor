@@ -2047,11 +2047,6 @@ export async function collectBinaryFacts(
                 tableSliceHashByTag.set(tag, promise);
                 return promise;
             };
-            if (sfntTableSlices) {
-                for (const tag of sfntTableSlices.keys()) {
-                    getTableSliceHash(tag);
-                }
-            }
             const hashSfntInputs = async (
                 tags: string[],
                 metaJson: string
@@ -3748,6 +3743,28 @@ function analyzeSvgPath(path: string): {
     return entry;
 }
 
+const MODEL_CONTOURS_CACHE_MAX = 512;
+const modelContoursCache = new Map<string, ContourSummary[]>();
+
+function cachedModelContours(paths: ModelPath[]): ContourSummary[] {
+    const key = JSON.stringify(paths);
+    const hit = modelContoursCache.get(key);
+    if (hit) {
+        modelContoursCache.delete(key);
+        modelContoursCache.set(key, hit);
+        return hit;
+    }
+    const contours = modelContours(paths);
+    modelContoursCache.set(key, contours);
+    if (modelContoursCache.size > MODEL_CONTOURS_CACHE_MAX) {
+        const oldest = modelContoursCache.keys().next().value;
+        if (oldest !== undefined) {
+            modelContoursCache.delete(oldest);
+        }
+    }
+    return contours;
+}
+
 export function compareBinaryWithModel(
     raw: RawFacts,
     defaults: Record<string, string>
@@ -3841,7 +3858,7 @@ export function compareBinaryWithModel(
             }
             if (drawing.paths) {
                 for (const problem of compareContours(
-                    modelContours(drawing.paths),
+                    cachedModelContours(drawing.paths),
                     actual
                 )) {
                     problems.push(`${glyph.name} ${label}: ${problem}`);
@@ -3936,7 +3953,7 @@ export function compareBinaryWithModel(
                 } = analyzeSvgPath(path);
                 if (drawing.paths) {
                     for (const problem of compareContours(
-                        modelContours(drawing.paths),
+                        cachedModelContours(drawing.paths),
                         binaryContours
                     )) {
                         problems.push(

@@ -1193,8 +1193,6 @@ export function open_font_file_sparse(filename, contents) {
 }
 
 /**
- * Patch only the named seeded glyph shards into the existing `FONT_CACHE`
- * in O(k) without rebuilding untouched local glyphs.
  * @param {string} glyph_ids_json
  */
 export function patch_seeded_glyph_shards_into_font_cache(glyph_ids_json) {

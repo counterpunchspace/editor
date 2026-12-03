@@ -557,6 +557,9 @@ export function extractRoleFromRoomToken(token: string): CloudAssetRole | null {
     return null;
 }
 
+/** Minimum remaining TTL (ms) to reuse an existing room token across open/save-as. */
+export const ROOM_TOKEN_REUSE_MIN_TTL_MS = 120_000;
+
 /** A room token's expiry (ms), or 0 when it cannot be read. */
 export function roomTokenExpiresAt(token: string | null | undefined): number {
     const payload = String(token || '').split('.')[1];
@@ -1972,7 +1975,9 @@ export const INITIAL_SYNC_MAX_WAIT_MS = 30000;
 export const TRANSFER_ACTIVITY_HOLD_MS = 450;
 
 /** Safe WebSocket.OPEN check that works even in environments without global WebSocket. */
-export function isWebSocketOpen(ws: WebSocket | null | undefined): boolean {
+export function isWebSocketOpen(
+    ws: WebSocket | null | undefined
+): ws is WebSocket {
     if (!ws) {
         return false;
     }

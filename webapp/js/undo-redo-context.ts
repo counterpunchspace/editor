@@ -188,9 +188,11 @@ export function getUndoRedoContext(): UndoRedoContext {
         return buildAutomationContext(rootGlyphName);
     }
 
-    // History and other auxiliary panels: keep last main editing surface.
+    // History and other auxiliary panels: keep last main editing surface,
+    // re-validating live canvas/feature targets so cleared glyphs or
+    // switched/deleted features do not leave stale sticky targets.
     if (!mainViewFocused && lastMainUndoContext) {
-        if (lastMainUndoContext.surface === 'canvas' && rootGlyphName) {
+        if (lastMainUndoContext.surface === 'canvas') {
             return rememberMainUndoContext(
                 buildCanvasContext(
                     rootGlyphName,
@@ -198,6 +200,18 @@ export function getUndoRedoContext(): UndoRedoContext {
                     fallbackUndoDrawingId
                 )
             );
+        }
+        if (lastMainUndoContext.surface === 'feature') {
+            if (featuresTabVisible) {
+                const featureTarget =
+                    window.fontInfoManager?.getHistoryScopeTarget?.() ?? null;
+                if (featureTarget?.key) {
+                    return rememberMainUndoContext(
+                        buildFeatureContext(rootGlyphName, featureTarget.key)
+                    );
+                }
+            }
+            return rememberMainUndoContext(buildFontContext(rootGlyphName));
         }
         return lastMainUndoContext;
     }

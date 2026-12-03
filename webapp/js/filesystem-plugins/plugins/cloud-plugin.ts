@@ -47,7 +47,8 @@ import {
     CLOUD_SUBSCRIPTION_LAPSED_MESSAGE,
     createMicrotaskRevisionLookup,
     rememberLoadedDocumentLogCursor,
-    rememberLoadedDocumentLogCursors
+    rememberLoadedDocumentLogCursors,
+    waitForRetry
 } from '../../cloud-adapter-support';
 import {
     cloudPluginOpenMethods,
@@ -299,6 +300,7 @@ export class CloudPlugin extends FilesystemPlugin {
     private _assetLimitsEpoch = 0;
     private _assetLimitsRefreshTimer: number | null = null;
     private _catalogSyncEpoch = 0;
+    private _catalogSyncAbortController: AbortController | null = null;
     private _catalogGlyphCountTarget: { assetId: string } | null = null;
     private _catalogGlyphCountDrain: Promise<void> | null = null;
     private _glyphOrphanState: {
@@ -1775,7 +1777,31 @@ export class CloudPlugin extends FilesystemPlugin {
                     Array.isArray(glyphIds) &&
                     glyphIds.length > 0
                 ) {
-                    const tokenMap = buildGlyphRevisionTokenMap(bridge);
+                    const getRevisionToken = (
+                        bridge as PatchSyncEngine & {
+                            getGlyphRevisionToken?: (
+                                glyphId: string
+                            ) => string | undefined;
+                        }
+                    ).getGlyphRevisionToken;
+                    let tokenMap: Map<string, string>;
+                    if (typeof getRevisionToken === 'function') {
+                        tokenMap = new Map<string, string>();
+                        for (const glyphId of glyphIds) {
+                            if (!glyphId || tokenMap.has(glyphId)) {
+                                continue;
+                            }
+                            const revision = getRevisionToken.call(
+                                bridge,
+                                glyphId
+                            );
+                            if (revision) {
+                                tokenMap.set(glyphId, revision);
+                            }
+                        }
+                    } else {
+                        tokenMap = buildGlyphRevisionTokenMap(bridge);
+                    }
                     const changed: string[] = [];
                     const seenChanged = new Set<string>();
                     for (const glyphId of glyphIds) {
@@ -3128,22 +3154,34 @@ export class CloudPlugin extends FilesystemPlugin {
                 // carry non-resident catalog tokens into `keepIds`.
                 const unfetchedRevisionIds: string[] = [];
                 if (typeof bridge.glyphHasCatchUpRevision === 'function') {
-                    for (const token of bridge.listGlyphRevisionTokens?.() ??
-                        []) {
-                        if (
-                            !token.glyphId ||
-                            !liveGlyphIds.has(token.glyphId) ||
-                            alreadyKept.has(token.glyphId)
-                        ) {
-                            continue;
+                    const evictableIds: string[] = [];
+                    for (const glyphId of liveGlyphIds) {
+                        if (!alreadyKept.has(glyphId)) {
+                            evictableIds.push(glyphId);
                         }
-                        if (
-                            !bridge.glyphHasCatchUpRevision(
-                                `glyph:${token.glyphId}`,
-                                token.revision
-                            )
-                        ) {
-                            unfetchedRevisionIds.push(token.glyphId);
+                    }
+                    if (evictableIds.length > 0) {
+                        const getRevisionToken = (
+                            bridge as PatchSyncEngine & {
+                                getGlyphRevisionToken?: (
+                                    glyphId: string
+                                ) => string | undefined;
+                            }
+                        ).getGlyphRevisionToken;
+                        for (const glyphId of evictableIds) {
+                            const revision =
+                                typeof getRevisionToken === 'function'
+                                    ? getRevisionToken.call(bridge, glyphId)
+                                    : resolveHydrateGlyphRevision(glyphId);
+                            if (
+                                revision &&
+                                !bridge.glyphHasCatchUpRevision(
+                                    `glyph:${glyphId}`,
+                                    revision
+                                )
+                            ) {
+                                unfetchedRevisionIds.push(glyphId);
+                            }
                         }
                     }
                 }
@@ -4108,10 +4146,21 @@ export class CloudPlugin extends FilesystemPlugin {
         return ids.every(Boolean) ? new Set(ids) : null;
     }
 
+    private _getCatalogSyncAbortSignal(): AbortSignal {
+        if (
+            !this._catalogSyncAbortController ||
+            this._catalogSyncAbortController.signal.aborted
+        ) {
+            this._catalogSyncAbortController = new AbortController();
+        }
+        return this._catalogSyncAbortController.signal;
+    }
+
     private async _drainCatalogGlyphCount(): Promise<void> {
         while (this._catalogGlyphCountTarget) {
             const { assetId } = this._catalogGlyphCountTarget;
             const syncEpoch = this._catalogSyncEpoch;
+            const syncSignal = this._getCatalogSyncAbortSignal();
             this._catalogGlyphCountTarget = null;
             let stillActive =
                 this._catalogSyncEpoch === syncEpoch &&
@@ -4133,7 +4182,12 @@ export class CloudPlugin extends FilesystemPlugin {
                     offline = true;
                     break;
                 }
-                await new Promise((resolve) => setTimeout(resolve, 250));
+                try {
+                    await waitForRetry(250, syncSignal);
+                } catch {
+                    stillActive = false;
+                    break;
+                }
                 stillActive =
                     this._catalogSyncEpoch === syncEpoch &&
                     this._isAssetStillActiveForCatalogSync(assetId) &&
@@ -4194,9 +4248,14 @@ export class CloudPlugin extends FilesystemPlugin {
                         break;
                     }
                 }
-                await new Promise((resolve) =>
-                    setTimeout(resolve, Math.min(1000, 250 * (attempt + 1)))
-                );
+                try {
+                    await waitForRetry(
+                        Math.min(1000, 250 * (attempt + 1)),
+                        syncSignal
+                    );
+                } catch {
+                    break;
+                }
             }
         }
     }
@@ -4295,6 +4354,8 @@ export class CloudPlugin extends FilesystemPlugin {
         this._lastPreparedSeed = null;
         this._assetLimitsEpoch += 1;
         this._catalogSyncEpoch += 1;
+        this._catalogSyncAbortController?.abort('disconnect');
+        this._catalogSyncAbortController = null;
         this._catalogGlyphCountTarget = null;
         this._glyphOrphanState = null;
         this._assetLimits = null;
@@ -4706,17 +4767,20 @@ export class CloudPlugin extends FilesystemPlugin {
             onResponse?: (resp: Response) => 'done' | 'retry';
         }
     ): Promise<boolean> {
+        const syncSignal = this._getCatalogSyncAbortSignal();
         for (let attempt = 0; attempt < options.attempts; attempt += 1) {
             if (options.shouldContinue && !options.shouldContinue()) {
                 return false;
             }
             if (attempt > 0) {
-                await new Promise((resolve) =>
-                    setTimeout(
-                        resolve,
-                        options.retryDelayMs * 2 ** (attempt - 1)
-                    )
-                );
+                try {
+                    await waitForRetry(
+                        options.retryDelayMs * 2 ** (attempt - 1),
+                        syncSignal
+                    );
+                } catch {
+                    return false;
+                }
                 if (options.shouldContinue && !options.shouldContinue()) {
                     return false;
                 }

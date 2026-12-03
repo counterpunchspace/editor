@@ -338,10 +338,9 @@ fn splice_hmtx_and_hhea(
     if new_hhea.len() < 36 || mini_hhea.len() < 36 {
         return None;
     }
-    let merged_adv_max = read_u16_be(&new_hhea, 10)?
-        .max(read_u16_be(mini_hhea, 10)?)
-        .max(max_adv);
-    new_hhea[10..12].copy_from_slice(&merged_adv_max.to_be_bytes());
+    // `max_adv` is the exact maximum across all `0..num_glyphs` written into
+    // `new_hmtx`, so narrowing the widest glyph stays exact vs full fontc.
+    new_hhea[10..12].copy_from_slice(&max_adv.to_be_bytes());
     new_hhea[34..36].copy_from_slice(&(num_glyphs as u16).to_be_bytes());
     Some((new_hmtx, new_hhea))
 }
@@ -1097,6 +1096,50 @@ mod tests {
         assert_eq!(
             rewrite_gvar_glyph_data(&mini, usize::MAX, &[], &HashMap::new()),
             None
+        );
+    }
+
+    #[test]
+    fn m40_splice_hmtx_and_hhea_updates_advance_width_max_when_widest_glyph_narrowed() {
+        // Build minimal base_font (2 glyphs: adv 600, 900 -> hhea.advanceWidthMax = 900)
+        // and mini_font (2 glyphs: adv 600, 400 -> hhea.advanceWidthMax = 600).
+        // Splicing gid 1 from mini into base must lower hhea.advanceWidthMax to 600.
+        let make_font = |adv0: u16, adv1: u16, hhea_max: u16| -> Vec<u8> {
+            let mut hmtx = Vec::new();
+            hmtx.extend_from_slice(&adv0.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+            hmtx.extend_from_slice(&adv1.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+
+            let mut hhea = vec![0u8; 36];
+            hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+            hhea[10..12].copy_from_slice(&hhea_max.to_be_bytes()); // advanceWidthMax
+            hhea[34..36].copy_from_slice(&2u16.to_be_bytes()); // numberOfHMetrics
+
+            let mut builder = FontBuilder::new();
+            builder.add_raw(TAG_HMTX, hmtx);
+            builder.add_raw(TAG_HHEA, hhea);
+            builder.build()
+        };
+
+        let base_bytes = make_font(600, 900, 900);
+        let mini_bytes = make_font(600, 400, 600);
+        let base_font = FontRef::new(&base_bytes).unwrap();
+        let mini_font = FontRef::new(&mini_bytes).unwrap();
+        let base_hmtx = base_font.table_data(TAG_HMTX).unwrap().as_bytes();
+        let mini_hmtx = mini_font.table_data(TAG_HMTX).unwrap().as_bytes();
+        let mut dirty = HashMap::new();
+        dirty.insert(1u16, 1u16);
+
+        let (_new_hmtx, new_hhea) = splice_hmtx_and_hhea(
+            &base_font, &mini_font, base_hmtx, 2, mini_hmtx, 2, 2, &dirty,
+        )
+        .expect("splice_hmtx_and_hhea");
+
+        assert_eq!(
+            read_u16_be(&new_hhea, 10),
+            Some(600),
+            "hhea.advanceWidthMax must decrease to exact max_adv when widest glyph is narrowed"
         );
     }
 }

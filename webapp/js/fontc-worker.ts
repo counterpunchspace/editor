@@ -71,6 +71,7 @@ import {
 import { buildApplyYjsUpdateMetadataJson } from './apply-yjs-update-metadata';
 // Keep the WASM import static so development rebuilds re-emit its worker chunk.
 import { ensureCoreUpdateHasGlyphsMap } from './change-bridge-ydoc';
+import { fingerprintFontJson } from './font-json-fingerprint';
 import {
     adoptUniqueTransferableBytes,
     toTransferableArrayBuffer
@@ -142,21 +143,6 @@ const SOURCE_WASM_OPS: Record<string, (...opArgs: string[]) => string> = {
         designspace_glyph_files_for_paths(a, b, c),
     load_designspace_glyphs: (a, b, c, d) => load_designspace_glyphs(a, b, c, d)
 };
-
-function fingerprintFontJson(input: string): string {
-    let h1 = 0x811c9dc5;
-    let h2 = 0x9e3779b1;
-    for (let i = 0; i < input.length; i += 1) {
-        const code = input.charCodeAt(i);
-        h1 = Math.imul(h1 ^ code, 0x01000193);
-        h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
-        h2 = (h2 << 13) | (h2 >>> 19);
-    }
-    h2 ^= h2 >>> 16;
-    h2 = Math.imul(h2, 0xc2b2ae35);
-    h2 ^= h2 >>> 16;
-    return `fp:${input.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
-}
 
 function resetWorkerClosureSentinels(
     epochAction: 'bump' | 'zero' | 'keep'

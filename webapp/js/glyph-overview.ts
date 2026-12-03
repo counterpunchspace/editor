@@ -2077,9 +2077,11 @@ class GlyphOverview extends GlyphOverviewView {
         return defaultDrawing || drawings[0] || null;
     }
 
-    private getSelectedOverviewDrawings(): OverviewSidebearingDrawing[] {
+    private getSelectedOverviewDrawings(
+        glyphNames: string[] = this.getSelectedGlyphNames()
+    ): OverviewSidebearingDrawing[] {
         const drawings: OverviewSidebearingDrawing[] = [];
-        for (const glyphName of this.getSelectedGlyphNames()) {
+        for (const glyphName of glyphNames) {
             const drawing = this.resolveOverviewDrawingForGlyph(glyphName);
             if (drawing) {
                 drawings.push(drawing);
@@ -2598,6 +2600,12 @@ class GlyphOverview extends GlyphOverviewView {
         side: SidebearingSide,
         rawValue: string
     ): Promise<void> {
+        const fontBefore = window.currentFontModel;
+        const targetGlyphNames = this.getSelectedGlyphNames();
+        if (!fontBefore || targetGlyphNames.length === 0) {
+            this.updatePropertyPanel();
+            return;
+        }
         const trimmed = rawValue.trim();
         if (
             trimmed &&
@@ -2608,10 +2616,14 @@ class GlyphOverview extends GlyphOverviewView {
             this.updatePropertyPanel();
             return;
         }
-        const drawings = this.getSelectedOverviewDrawings();
+        if (window.currentFontModel !== fontBefore) {
+            this.updatePropertyPanel();
+            return;
+        }
+        const drawings = this.getSelectedOverviewDrawings(targetGlyphNames);
         if (
             drawings.length === 0 ||
-            !this.canEditSparseGlyphs(this.getSelectedGlyphNames())
+            !this.canEditSparseGlyphs(targetGlyphNames)
         ) {
             this.updatePropertyPanel();
             return;
