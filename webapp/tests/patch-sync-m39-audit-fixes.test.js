@@ -415,4 +415,43 @@ describe('Mega-Round 39 audit fixes', () => {
         selectSpy.mockRestore();
         closeSettingsSpy.mockRestore();
     });
+
+    test('#1889: _syncAllGlyphsFromYDoc preserves live non-tombstoned catalog/resident glyphs absent from glyphOrder while omitting deleted ones', () => {
+        const engine = new PatchSyncEngine('w-m39-order-gap');
+        const fontJson = makeTwoGlyphFontJson();
+        // Add a third tombstoned glyph in catalog to prove deleted entries stay omitted.
+        fontJson.format_specific['com.counterpunch.cloud'].glyphCatalog[
+            'gid-deleted'
+        ] = {
+            glyphId: 'gid-deleted',
+            name: 'deletedGlyph',
+            deleted: true,
+            generation: 2
+        };
+        engine.initFromJson(fontJson);
+
+        // Remove `aacute` from font-core `glyphOrder` while keeping it live in
+        // `glyphCatalog` and resident in `_glyphDocs` (reproducing 41003 pass #3).
+        engine.yDoc.transact(() => {
+            const order = engine.fontMap.get('glyphOrder');
+            const idx = order.toArray().indexOf('aacute');
+            if (idx >= 0) {
+                order.delete(idx, 1);
+            }
+        });
+        expect(engine.fontMap.get('glyphOrder').toArray()).not.toContain(
+            'aacute'
+        );
+
+        // Trigger a full model glyph sync (as font-deps / unload does).
+        engine._syncAllGlyphsFromYDoc();
+
+        const syncedNames = engine
+            .getFontJsonSnapshot()
+            .glyphs.map((g) => g.name);
+        expect(syncedNames).toContain('a');
+        expect(syncedNames).toContain('aacute');
+        expect(syncedNames).not.toContain('deletedGlyph');
+        engine.destroy();
+    });
 });

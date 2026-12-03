@@ -13054,14 +13054,10 @@ export class PatchSyncEngine {
         });
     }
 
-    private _captureYDocFontJson(): Record<string, unknown> {
-        const snapshot: Record<string, unknown> = {};
-        this.fontMap.forEach((value: unknown, key: string) => {
-            if (key === 'glyphs' || key === 'glyphOrder') {
-                return;
-            }
-            snapshot[key] = fromYType(value);
-        });
+    private _orderedGlyphNamesFromYDoc(
+        liveCatalog?: Parameters<typeof isCatalogTombstone>[0],
+        dropGlyphIds?: ReadonlySet<string>
+    ): string[] {
         const glyphOrder = this.fontMap.get('glyphOrder');
         const fromOrder =
             glyphOrder instanceof Y.Array
@@ -13070,6 +13066,59 @@ export class PatchSyncEngine {
         const orderedGlyphNames = fromOrder.length
             ? [...new Set(fromOrder)]
             : [...this._glyphIdByName.keys()];
+        if (fromOrder.length) {
+            const orderedSet = new Set(orderedGlyphNames);
+            const missingLiveNames = new Set<string>();
+            if (liveCatalog) {
+                for (const [glyphId, entry] of Object.entries(liveCatalog)) {
+                    if (
+                        !entry ||
+                        entry.deleted === true ||
+                        dropGlyphIds?.has(glyphId)
+                    ) {
+                        continue;
+                    }
+                    const name =
+                        typeof entry.name === 'string' ? entry.name : '';
+                    if (name && !orderedSet.has(name)) {
+                        missingLiveNames.add(name);
+                    }
+                }
+            }
+            for (const [name, glyphId] of this._glyphIdByName) {
+                if (
+                    !name ||
+                    orderedSet.has(name) ||
+                    dropGlyphIds?.has(glyphId) ||
+                    isCatalogTombstone(liveCatalog, glyphId)
+                ) {
+                    continue;
+                }
+                const liveDoc = this._glyphDocs.get(glyphId);
+                if (
+                    (liveDoc && liveDoc.getMap('glyph').size > 0) ||
+                    this._dormantGlyphStates.has(glyphId)
+                ) {
+                    missingLiveNames.add(name);
+                }
+            }
+            if (missingLiveNames.size > 0) {
+                orderedGlyphNames.push(...[...missingLiveNames].sort());
+            }
+        }
+        return orderedGlyphNames;
+    }
+
+    private _captureYDocFontJson(): Record<string, unknown> {
+        const snapshot: Record<string, unknown> = {};
+        this.fontMap.forEach((value: unknown, key: string) => {
+            if (key === 'glyphs' || key === 'glyphOrder') {
+                return;
+            }
+            snapshot[key] = fromYType(value);
+        });
+        const liveCatalog = catalogFromCoreJson(snapshot)?.glyphCatalog;
+        const orderedGlyphNames = this._orderedGlyphNamesFromYDoc(liveCatalog);
         const glyphs: Unsafe[] = [];
         for (const glyphName of orderedGlyphNames) {
             const glyphSnapshot =
@@ -13222,9 +13271,10 @@ export class PatchSyncEngine {
         const preserveLiveExisting = options?.preserveLiveExisting === true;
 
         const fontRecord = this._fontJson as Record<string, unknown>;
+        const liveCatalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
         const catalog =
             preserveDormantExisting || preserveLiveExisting
-                ? catalogFromCoreJson(fontRecord)?.glyphCatalog
+                ? liveCatalog
                 : undefined;
         const existingGlyphs = Array.isArray(fontRecord.glyphs)
             ? (fontRecord.glyphs as Unsafe[])
@@ -13245,14 +13295,10 @@ export class PatchSyncEngine {
             }
         }
         const nextGlyphs: Unsafe[] = [];
-        const glyphOrder = this.fontMap.get('glyphOrder');
-        const fromOrder =
-            glyphOrder instanceof Y.Array
-                ? glyphOrder.toArray().map(String)
-                : [];
-        const orderedGlyphNames = fromOrder.length
-            ? [...new Set(fromOrder)]
-            : [...this._glyphIdByName.keys()];
+        const orderedGlyphNames = this._orderedGlyphNamesFromYDoc(
+            liveCatalog,
+            dropGlyphIds
+        );
         const reconstructed: Array<{
             glyphName: string;
             glyphId?: string;
