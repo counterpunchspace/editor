@@ -175,6 +175,49 @@ describe('Mega-Round 40 sync/model/undo/overview/font-info audit fixes', () => {
         });
     });
 
+    describe('#1943 Part A repeated revision-feed re-triggers catch-up for incomplete multipart glyph', () => {
+        test('re-emits changed glyphId while resident glyph doc lacks the revision stamp, and skips once stamped', () => {
+            const engine = new PatchSyncEngine();
+            engine.initFromJson(makeSparseLigatureFontJson());
+            const feedEvents = [];
+            engine.onGlyphRevisionFeed((glyphIds, meta) => {
+                feedEvents.push({ glyphIds, initial: meta.initial });
+            });
+
+            // Part 0 lands: peer receives revision 'peer:177' for resident 'gid-a'.
+            const first = engine.applyGlyphRevisionFeed([
+                { glyphId: 'gid-a', revision: 'peer:177' }
+            ]);
+            expect(first).toEqual(['gid-a']);
+            expect(feedEvents).toHaveLength(1);
+
+            // Peer fetched only Part 0 (cursor advanced, but final part's
+            // GLYPH_SYNC_REVISION_KEY stamp is NOT in the glyph Y.Doc yet).
+            // Part 1/2 lands and re-broadcasts 'peer:177': must still trigger catch-up!
+            const second = engine.applyGlyphRevisionFeed([
+                { glyphId: 'gid-a', revision: 'peer:177' }
+            ]);
+            expect(second).toEqual(['gid-a']);
+            expect(feedEvents).toHaveLength(2);
+
+            // Once the final part stamps 'peer:177' into the glyph Y.Doc's sync map,
+            // a duplicate 'peer:177' feed event must be ignored (no redundant fetch).
+            const glyphDoc = engine.getDocumentInstance('glyph:gid-a');
+            glyphDoc.getMap('sync').set('revision', 'peer:177');
+            expect(
+                engine.glyphHasCatchUpRevision('glyph:gid-a', 'peer:177')
+            ).toBe(true);
+
+            const third = engine.applyGlyphRevisionFeed([
+                { glyphId: 'gid-a', revision: 'peer:177' }
+            ]);
+            expect(third).toEqual([]);
+            expect(feedEvents).toHaveLength(2);
+
+            engine.destroy();
+        });
+    });
+
     describe('#1877.1 LinkedLivePreviewReceiver.settle composite keys & queued preservation', () => {
         test('unrelated glyph sharing the same station layerId does not settle active preview', async () => {
             const applied = [];

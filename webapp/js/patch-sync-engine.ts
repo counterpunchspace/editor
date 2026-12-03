@@ -5681,13 +5681,35 @@ export class PatchSyncEngine {
             }
             if (this._glyphRevisionFeed.get(item.glyphId) !== item.revision) {
                 this._glyphRevisionFeed.set(item.glyphId, item.revision);
-                changed.push(item.glyphId);
+                if (!changed.includes(item.glyphId)) {
+                    changed.push(item.glyphId);
+                }
                 if (!own && !initial) {
                     this._glyphRevisionsAwaitingFetch.set(
                         item.glyphId,
                         item.revision
                     );
                 }
+            } else if (
+                !own &&
+                !initial &&
+                this._hasHeldGlyphDoc(item.glyphId) &&
+                !this.glyphHasCatchUpRevision(
+                    glyphDocumentId(item.glyphId),
+                    item.revision
+                )
+            ) {
+                // Multi-part HTTP publishes emit the same revision per part;
+                // if an earlier catch-up only saw leading parts before the
+                // final part stamped the revision in the glyph Y.Doc, keep
+                // re-triggering catch-up so trailing parts are fetched.
+                if (!changed.includes(item.glyphId)) {
+                    changed.push(item.glyphId);
+                }
+                this._glyphRevisionsAwaitingFetch.set(
+                    item.glyphId,
+                    item.revision
+                );
             }
         }
         if (changed.length || initial) {

@@ -6788,10 +6788,11 @@ test.describe('cloud collaboration fuzz', () => {
                         'sparse eviction: dieresiscomb is non-resident on O2'
                     ).toBe(false);
                     // Sparse kerning guard (#1877.2): while automatic ligature
-                    // `a_o` is evicted on O2, writing `a:o` kerning must either
-                    // refuse until `a_o` is hydrated or recompose `a_o` cleanly
-                    // once hydrated, leaving zero stale ligature mismatches.
-                    const sparseKernCheck = await o2Page.evaluate(async () => {
+                    // `a_o` is evicted on O2, writing `a:o` kerning must refuse
+                    // until `a_o` is hydrated (hydration runs after `onDemand`
+                    // below so `dieresiscomb` and `idieresis` stay evicted for
+                    // `evictedEdits` and `onDemand`).
+                    const sparseKernCheck = await o2Page.evaluate(() => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
                         const ligDocId =
@@ -6828,19 +6829,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 blockedWhenEvicted = true;
                             }
                         }
-                        await w.cloudPlugin?.ensureSparseHydration?.({
-                            glyphNames: ['a', 'o'],
-                            purpose: 'ui'
-                        });
-                        const ligResidentAfter = ligDocId
-                            ? bridge?.hasResidentGlyphDocument?.(ligDocId) ===
-                              true
-                            : false;
                         return {
                             ligResidentBefore,
                             blockersBefore,
-                            blockedWhenEvicted,
-                            ligResidentAfter
+                            blockedWhenEvicted
                         };
                     });
                     if (!sparseKernCheck.ligResidentBefore) {
@@ -6853,10 +6845,6 @@ test.describe('cloud collaboration fuzz', () => {
                             'sparse kerning: editing a:o while a_o is evicted is refused by sparse write guard'
                         ).toBe(true);
                     }
-                    expect(
-                        sparseKernCheck.ligResidentAfter,
-                        'sparse kerning: a_o hydrated on demand before kerning edit'
-                    ).toBe(true);
                     const evictedEdits: FuzzEdit[] = [
                         outlineEdit(P),
                         anchorEdit('dieresiscomb')
@@ -6921,6 +6909,27 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         onDemand.markResident && onDemand.compResident,
                         'sparse eviction: dieresiscomb and idieresis hydrated on demand'
+                    ).toBe(true);
+                    const sparseKernHydrated = await o2Page.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            await w.cloudPlugin?.ensureSparseHydration?.({
+                                glyphNames: ['a', 'o'],
+                                purpose: 'ui'
+                            });
+                            const ligDocIdAfter =
+                                bridge?.glyphDocumentIdForName?.('a_o');
+                            return ligDocIdAfter
+                                ? bridge?.hasResidentGlyphDocument?.(
+                                      ligDocIdAfter
+                                  ) === true
+                                : false;
+                        }
+                    );
+                    expect(
+                        sparseKernHydrated,
+                        'sparse kerning: a_o hydrated on demand before kerning edit'
                     ).toBe(true);
                 } finally {
                     record('sparse eviction: O2 restores full residency');
