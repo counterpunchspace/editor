@@ -54,12 +54,21 @@ Every auditor must evaluate their area across five lenses:
    - Once all 3 seeds are stepping cleanly, pipeline Cycle `N+1`’s 4 fresh read-only auditors + `fix-ledger` triage in the background.
 6. **Diagnose & Fix Until 3/3 × 500 Green:**
    - Fix all failures surfaced in a pass before re-running (production fixes re-run 3-way parallel; test-only fixes or local-`workerd` retries when 2/3 already passed on identical production code may re-run the remaining seed(s) with `--no-build`).
-   - Whenever reporting a failure or fix to the user, explain concisely what happened and **explicitly classify its source**:
-     - **[State-machine refactor]**
-     - **[Network / fault simulation]**
-     - **[Core editor / CRDT / compile]**
-     - **[Test harness / oracle / local `workerd` infra]**
-7. **Scoreboard & Rollover:** Once 3/3 × 500 pass, print the updated cumulative **Refinement Cycle Scoreboard** (`Pre-emptive Items`, `Gap-Audit Confirmed Bugs`, `App Bugs Caught (Fuzz)`, `Oracle/Harness Fixes`, `Avg s/step (3×500)`, `Verification`), retire the 4 `cN-*` workers, and immediately dispatch Cycle `N+1`.
+7. **Scoreboard & Rollover:** Once 3/3 × 500 pass, print the updated cumulative **Refinement Cycle Scoreboard**, retire the 4 `cN-*` workers, and immediately dispatch Cycle `N+1`.
+
+---
+
+### Regular Status Updates & Scoreboard
+
+- **During fuzz runs (~every 9–10 minutes):** Relay a concise progress update to the user showing each seed’s current step (`X / 500`), elapsed time, pace (`s/step`), and ETA.
+- **On every failure or fix (never go silent):** Briefly explain what failed, what root cause was found, what fix is being applied, and **explicitly classify its source**:
+  - **[State-machine refactor]** — regression or invariant caught by an explicit state machine
+  - **[Network / fault simulation]** — outage, delay, reconnect, token-expiry, multipart, or HTTP catch-up fault
+  - **[Core editor / CRDT / compile]** — steady-state model, sync, undo, sparse-residency, or WASM/compile bug
+  - **[Test harness / oracle / local `workerd` infra]** — harness race, oracle mismatch, or local runner hiccup
+- **After EVERY completed cycle (mandatory):** Print the updated cumulative **Refinement Cycle Scoreboard** in a Markdown table with these columns:
+  `| Round | Pre-emptive Items | Gap-Audit Confirmed Bugs | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Avg s/step (3×500) | Verification |`
+  Include a short bullet summary of the real production bugs caught & fixed in that cycle, plus updated cumulative totals (and `fix-ledger.md` entry/commit counts).
 
 ---
 
