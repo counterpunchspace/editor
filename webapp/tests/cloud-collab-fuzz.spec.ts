@@ -6787,8 +6787,14 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 try {
                     await openFuzzGlyph(o2Page, 'l', FUZZ_STATIONS[0].id);
-                    const eviction = await o2Page.evaluate(() => {
+                    const eviction = await o2Page.evaluate(async () => {
                         const w = window as any;
+                        const editor = w.glyphCanvas?.textRunEditor;
+                        if (editor) {
+                            editor.setTextBuffer?.('lnm');
+                            await editor.shapeText?.(true);
+                            await editor.selectGlyphByIndex?.(0, true);
+                        }
                         const bridge = w.patchSyncEngine;
                         const keepNames = ['.notdef', 'l', 'n', 'm'];
                         const keepIds = keepNames
