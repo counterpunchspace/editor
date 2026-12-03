@@ -4,6 +4,7 @@
  */
 
 const Y = require('yjs');
+jest.mock('@playwright/test', () => ({ expect: {} }));
 const { CloudAdapter } = require('../js/cloud-adapter');
 const {
     CloudRefusalError,
@@ -622,6 +623,92 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
             expect(adapter._walInstance).toBeNull();
             adapter.disconnect();
             expect(adapter._walInstance).toBeNull();
+        });
+    });
+
+    describe('Fuzz oracle: onlyMetricsKeyGeometryChanged handles 3-decimal off-curves', () => {
+        const {
+            onlyMetricsKeyGeometryChanged
+        } = require('./helpers/cloud-collab-fuzz');
+
+        const baseDrawing = {
+            width: 500,
+            shapes: [
+                {
+                    closed: true,
+                    nodes: [
+                        [100, 0, 'L', 0],
+                        [133.333, 100, 'O', 0],
+                        [166.667, 200, 'O', 0],
+                        [200, 300, 'C', 1]
+                    ]
+                }
+            ],
+            anchors: [['top', 150.333, 600]],
+            guides: []
+        };
+
+        test('allowHorizontalShift=true with shift=0 and width-only change on 3-decimal .333/.667 returns true', () => {
+            const nextDrawing = { ...baseDrawing, width: 525 };
+            expect(
+                onlyMetricsKeyGeometryChanged(
+                    JSON.stringify(baseDrawing),
+                    JSON.stringify(nextDrawing),
+                    true
+                )
+            ).toBe(true);
+        });
+
+        test('uniform shift=12.5 with 3-decimal coordinates returns true', () => {
+            const nextDrawing = {
+                ...baseDrawing,
+                width: 512.5,
+                shapes: [
+                    {
+                        closed: true,
+                        nodes: [
+                            [112.5, 0, 'L', 0],
+                            [145.833, 100, 'O', 0],
+                            [179.167, 200, 'O', 0],
+                            [212.5, 300, 'C', 1]
+                        ]
+                    }
+                ],
+                anchors: [['top', 162.833, 600]]
+            };
+            expect(
+                onlyMetricsKeyGeometryChanged(
+                    JSON.stringify(baseDrawing),
+                    JSON.stringify(nextDrawing),
+                    true
+                )
+            ).toBe(true);
+        });
+
+        test('non-uniform node mutation returns false', () => {
+            const nextDrawing = {
+                ...baseDrawing,
+                width: 512.5,
+                shapes: [
+                    {
+                        closed: true,
+                        nodes: [
+                            [112.5, 0, 'L', 0],
+                            [145.833, 100, 'O', 0],
+                            [190.0, 200, 'O', 0],
+                            [212.5, 300, 'C', 1]
+                        ]
+                    }
+                ],
+                anchors: [['top', 162.833, 600]]
+            };
+            expect(
+                onlyMetricsKeyGeometryChanged(
+                    JSON.stringify(baseDrawing),
+                    JSON.stringify(nextDrawing),
+                    true
+                )
+            ).toBe(false);
         });
     });
 });

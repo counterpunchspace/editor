@@ -3906,3 +3906,78 @@ export async function describeGlyphLayers(
         });
     }, glyphNames);
 }
+
+/**
+ * True when a metrics-key follower’s drawing changed only in width (and, when
+ * `allowHorizontalShift` is true, a uniform horizontal shift across every
+ * outline node, component translation, and anchor). Both shifted `prev` and
+ * `next` are normalized with the same rounding precision so 3-decimal off-curve
+ * coordinates (e.g. `.333` / `.667` from `segment-curve`) never false-fail.
+ */
+export function onlyMetricsKeyGeometryChanged(
+    beforeValue: string | undefined,
+    afterValue: string | undefined,
+    allowHorizontalShift: boolean
+): boolean {
+    if (!beforeValue || !afterValue) {
+        return false;
+    }
+    const prev = JSON.parse(beforeValue);
+    const next = JSON.parse(afterValue);
+    if (
+        JSON.stringify({ ...prev, width: null }) ===
+        JSON.stringify({ ...next, width: null })
+    ) {
+        return true;
+    }
+    if (!allowHorizontalShift) {
+        return false;
+    }
+    const round = (value: number) => Math.round(value * 100) / 100;
+    let dx: number | null = null;
+    for (let i = 0; i < (prev?.shapes?.length ?? 0) && dx === null; i++) {
+        const prevShape = prev.shapes[i];
+        const nextShape = next?.shapes?.[i];
+        if (prevShape?.nodes?.length && nextShape?.nodes?.length) {
+            dx = nextShape.nodes[0][0] - prevShape.nodes[0][0];
+        } else if (prevShape?.translation && nextShape?.translation) {
+            dx = nextShape.translation[0] - prevShape.translation[0];
+        }
+    }
+    if (dx === null && prev?.anchors?.length && next?.anchors?.length) {
+        dx = next.anchors[0][1] - prev.anchors[0][1];
+    }
+    const shift = dx ?? 0;
+    const normalizeDrawing = (drawing: any, deltaX: number) => ({
+        ...drawing,
+        width: null,
+        shapes: (drawing?.shapes ?? []).map((shape: any) =>
+            shape?.reference
+                ? {
+                      ...shape,
+                      translation: shape.translation
+                          ? [
+                                round(shape.translation[0] + deltaX),
+                                shape.translation[1]
+                            ]
+                          : shape.translation
+                  }
+                : {
+                      ...shape,
+                      nodes: (shape?.nodes ?? []).map((node: any[]) => [
+                          round(node[0] + deltaX),
+                          ...node.slice(1)
+                      ])
+                  }
+        ),
+        anchors: (drawing?.anchors ?? []).map((anchor: any[]) => [
+            anchor[0],
+            round(anchor[1] + deltaX),
+            anchor[2]
+        ])
+    });
+    return (
+        JSON.stringify(normalizeDrawing(prev, shift)) ===
+        JSON.stringify(normalizeDrawing(next, 0))
+    );
+}

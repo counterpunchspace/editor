@@ -116,6 +116,7 @@ import {
     runFuzzWindowPrep,
     expectedFontDepsFromSnapshot,
     metricsKeyMismatches,
+    onlyMetricsKeyGeometryChanged,
     parseMetricsKey,
     readChangeLogTail,
     readCompiledOutlines,
@@ -311,70 +312,6 @@ function compositePlacementKey(value: string | undefined): string | null {
         width: drawing.width ?? null,
         translations: shapes.map((shape: any) => shape.translation ?? null)
     });
-}
-
-function onlyMetricsKeyGeometryChanged(
-    beforeValue: string | undefined,
-    afterValue: string | undefined,
-    allowHorizontalShift: boolean
-): boolean {
-    if (!beforeValue || !afterValue) {
-        return false;
-    }
-    const prev = JSON.parse(beforeValue);
-    const next = JSON.parse(afterValue);
-    if (!allowHorizontalShift) {
-        return (
-            JSON.stringify({ ...prev, width: null }) ===
-            JSON.stringify({ ...next, width: null })
-        );
-    }
-    const round = (value: number) => Math.round(value * 100) / 100;
-    let dx: number | null = null;
-    for (let i = 0; i < (prev?.shapes?.length ?? 0) && dx === null; i++) {
-        const prevShape = prev.shapes[i];
-        const nextShape = next?.shapes?.[i];
-        if (prevShape?.nodes?.length && nextShape?.nodes?.length) {
-            dx = nextShape.nodes[0][0] - prevShape.nodes[0][0];
-        } else if (prevShape?.translation && nextShape?.translation) {
-            dx = nextShape.translation[0] - prevShape.translation[0];
-        }
-    }
-    if (dx === null && prev?.anchors?.length && next?.anchors?.length) {
-        dx = next.anchors[0][1] - prev.anchors[0][1];
-    }
-    const shift = dx ?? 0;
-    const shiftedPrev = {
-        ...prev,
-        width: null,
-        shapes: (prev?.shapes ?? []).map((shape: any) =>
-            shape?.reference
-                ? {
-                      ...shape,
-                      translation: shape.translation
-                          ? [
-                                round(shape.translation[0] + shift),
-                                shape.translation[1]
-                            ]
-                          : shape.translation
-                  }
-                : {
-                      ...shape,
-                      nodes: (shape?.nodes ?? []).map((node: any[]) => [
-                          round(node[0] + shift),
-                          ...node.slice(1)
-                      ])
-                  }
-        ),
-        anchors: (prev?.anchors ?? []).map((anchor: any[]) => [
-            anchor[0],
-            round(anchor[1] + shift),
-            anchor[2]
-        ])
-    };
-    return (
-        JSON.stringify(shiftedPrev) === JSON.stringify({ ...next, width: null })
-    );
 }
 
 /** Keys whose value changed, appeared or disappeared. */
@@ -6505,6 +6442,21 @@ test.describe('cloud collaboration fuzz', () => {
                             editor.active = true;
                             editor.currentGlyphName = name;
                         }
+                        // Pin `getActiveEditorGlyphName` while fuzz.parted is
+                        // active so an intermediate compile/re-render (which
+                        // can clear `outlineEditor.active` for an unencoded
+                        // glyph outside FUZZ_TEXT) does not gracefully drain
+                        // the live socket mid-FG-1.
+                        if (
+                            w.fontManager &&
+                            !w.__fuzzOrigGetActiveEditorGlyphName
+                        ) {
+                            w.__fuzzOrigGetActiveEditorGlyphName =
+                                w.fontManager.getActiveEditorGlyphName.bind(
+                                    w.fontManager
+                                );
+                            w.fontManager.getActiveEditorGlyphName = () => name;
+                        }
                         w.fontManager?.notifyActiveEditorGlyphRoom?.();
                     }, partedGlyph);
                     await page.waitForFunction(
@@ -6528,6 +6480,21 @@ test.describe('cloud collaboration fuzz', () => {
                         partedGlyph,
                         { timeout: 30000 }
                     );
+                };
+                const releaseLivePartedPin = async (page: Page) => {
+                    await page
+                        .evaluate(() => {
+                            const w = window as any;
+                            if (
+                                w.fontManager &&
+                                w.__fuzzOrigGetActiveEditorGlyphName
+                            ) {
+                                w.fontManager.getActiveEditorGlyphName =
+                                    w.__fuzzOrigGetActiveEditorGlyphName;
+                                delete w.__fuzzOrigGetActiveEditorGlyphName;
+                            }
+                        })
+                        .catch(() => {});
                 };
                 await Promise.all([
                     activateLiveParted(windows[2].page),
@@ -6878,6 +6845,10 @@ test.describe('cloud collaboration fuzz', () => {
                     // 1/N before part 2/N lands. Deletes 20 contours + 300 keys
                     // while adding 10 contours + 600 keys (DeleteSet in final part).
                     await Promise.all([
+                        releaseLivePartedPin(windows[2].page),
+                        releaseLivePartedPin(mainPage)
+                    ]);
+                    await Promise.all([
                         openFuzzGlyph(
                             windows[2].page,
                             'a',
@@ -7161,6 +7132,10 @@ test.describe('cloud collaboration fuzz', () => {
                         'multipart split: M contour count matches after multipart delete+add'
                     ).toBe(partedDeleteResult.contours);
                 } finally {
+                    await Promise.all([
+                        releaseLivePartedPin(windows[2].page),
+                        releaseLivePartedPin(mainPage)
+                    ]);
                     await windows[2].page
                         .evaluate(() => {
                             (window as any).__fuzzReleasePart2?.();
