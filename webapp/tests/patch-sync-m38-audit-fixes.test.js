@@ -284,4 +284,77 @@ describe('Mega-Round 38 sync / model / font-info audit fixes', () => {
             expect(shared1[i].bytes).toBe(shared2[i].bytes);
         }
     });
+
+    test('#1831: listSparseWriteBlockers resolves evicted source glyphs from live catalog and reports evicted dependents', () => {
+        const fontJson = makeFontJson();
+        fontJson.glyphs.push(
+            {
+                name: 'dieresiscomb',
+                category: 'Mark',
+                codepoints: [0x0308],
+                exported: true,
+                layers: [
+                    {
+                        id: 'L_dieresis',
+                        width: 0,
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        shapes: [],
+                        anchors: []
+                    }
+                ]
+            },
+            {
+                name: 'idieresis',
+                category: 'Base',
+                codepoints: [0x00ef],
+                exported: true,
+                layers: [
+                    {
+                        id: 'L_idieresis',
+                        width: 300,
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        shapes: [
+                            {
+                                id: 'comp-1',
+                                reference: 'dieresiscomb',
+                                transform: { translation: [0, 0] }
+                            }
+                        ],
+                        anchors: []
+                    }
+                ]
+            }
+        );
+
+        const {
+            applyCloudOwnedData
+        } = require('../js/filesystem-plugins/cloud-glyph-catalog');
+        const {
+            buildFontDepsIndex,
+            writeFontDepsYMap
+        } = require('../js/filesystem-plugins/cloud-font-deps');
+
+        applyCloudOwnedData(fontJson);
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(fontJson);
+        writeFontDepsYMap(
+            engine.depsDoc.getMap('deps'),
+            buildFontDepsIndex(engine.getFontJsonSnapshot())
+        );
+
+        const keepId = engine
+            .glyphDocumentIdForName('A')
+            .replace(/^glyph:/, '');
+        const markDocId = engine.glyphDocumentIdForName('dieresiscomb');
+        const compDocId = engine.glyphDocumentIdForName('idieresis');
+
+        engine.beginSparseWorkingSet([keepId]);
+        engine.unloadCleanGlyphDocuments([keepId]);
+
+        expect(engine.hasResidentGlyphDocument(markDocId)).toBe(false);
+        expect(engine.hasResidentGlyphDocument(compDocId)).toBe(false);
+
+        const blockers = engine.listSparseWriteBlockers(['dieresiscomb']);
+        expect(blockers).toEqual(['idieresis']);
+    });
 });

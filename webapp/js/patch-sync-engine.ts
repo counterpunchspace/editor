@@ -4364,10 +4364,34 @@ export class PatchSyncEngine {
         if (!this._sparseSession) {
             return [];
         }
-        const sourceIds = [...new Set(glyphNames)]
-            .map((name) => this._glyphIdByName.get(name))
-            .filter((id): id is string => Boolean(id))
-            .sort();
+        const uniqueNames = [...new Set(glyphNames)];
+        if (!uniqueNames.length) {
+            return [];
+        }
+        let liveCatalogIds: Set<string> | null = null;
+        let catalogIdByName: Map<string, string> | null = null;
+        const sourceIdSet = new Set<string>();
+        for (const name of uniqueNames) {
+            let id = this._glyphIdByName.get(name);
+            if (!id) {
+                if (!catalogIdByName) {
+                    const liveIds = this.listLiveCatalogGlyphIds();
+                    liveCatalogIds = new Set(liveIds);
+                    catalogIdByName = new Map<string, string>();
+                    for (const glyphId of liveIds) {
+                        const catalogName = this._catalogGlyphName(glyphId);
+                        if (catalogName && !catalogIdByName.has(catalogName)) {
+                            catalogIdByName.set(catalogName, glyphId);
+                        }
+                    }
+                }
+                id = catalogIdByName.get(name);
+            }
+            if (id) {
+                sourceIdSet.add(id);
+            }
+        }
+        const sourceIds = [...sourceIdSet].sort();
         if (!sourceIds.length) {
             return [];
         }
@@ -4395,7 +4419,7 @@ export class PatchSyncEngine {
         if (!missing.length) {
             return [];
         }
-        const live = new Set(this.listLiveCatalogGlyphIds());
+        const live = liveCatalogIds ?? new Set(this.listLiveCatalogGlyphIds());
         return missing
             .filter((id) => live.has(id))
             .map((id) => this._catalogGlyphName(id) || id);
