@@ -4284,9 +4284,11 @@ test.describe('cloud collaboration fuzz', () => {
                     record(
                         `mid-loop micro-offline at step ${step}: O2 offline (2 edits + 1 undo)`
                     );
+                    const before = flatten(snapshot);
+                    const offlineOutline = outlineEdit('o');
                     await ownerSecondContext.setOffline(true);
                     try {
-                        await applyFuzzEdit(ownerSecondPage, outlineEdit('o'), {
+                        await applyFuzzEdit(ownerSecondPage, offlineOutline, {
                             awaitCloud: false
                         });
                         await applyFuzzEdit(ownerSecondPage, anchorEdit('o'), {
@@ -4307,6 +4309,29 @@ test.describe('cloud collaboration fuzz', () => {
                     snapshot = await checkAll(
                         `after mid-loop micro-offline at step ${step}`
                     );
+                    const after = flatten(snapshot);
+                    const changed = changedKeys(before, after);
+                    if (changed.length) {
+                        const midStep = step + 0.5;
+                        changeLog.push({
+                            step: midStep,
+                            keys: changed,
+                            by: null
+                        });
+                        items.push({
+                            group: 'owner-second-browser',
+                            historyGlyph: 'o',
+                            fontWide: false,
+                            glyphWide: false,
+                            master: offlineOutline.master,
+                            description: `O2 mid-loop ${describeFuzzEdit(offlineOutline)}`,
+                            changed,
+                            before,
+                            after,
+                            step: midStep,
+                            undone: false
+                        });
+                    }
                 }
                 if (step === midLoopWsDropStep) {
                     record(
@@ -4392,6 +4417,9 @@ test.describe('cloud collaboration fuzz', () => {
                     record(
                         `mid-loop HTTP /live reorder at step ${step}: delaying first GET /live on I`
                     );
+                    const before = flatten(snapshot);
+                    const mainReorderEdit = outlineEdit('a');
+                    const ownerSecondReorderEdit = outlineEdit(P);
                     let reorderDelayLeft = 1;
                     const isBenignRouteError = (err: unknown) => {
                         const msg =
@@ -4421,12 +4449,16 @@ test.describe('cloud collaboration fuzz', () => {
                     try {
                         await inviteePage.route('**/live*', reorderHandler);
                         await Promise.all([
-                            applyFuzzEdit(mainPage, outlineEdit('a'), {
+                            applyFuzzEdit(mainPage, mainReorderEdit, {
                                 awaitCloud: false
                             }),
-                            applyFuzzEdit(ownerSecondPage, outlineEdit(P), {
-                                awaitCloud: false
-                            })
+                            applyFuzzEdit(
+                                ownerSecondPage,
+                                ownerSecondReorderEdit,
+                                {
+                                    awaitCloud: false
+                                }
+                            )
                         ]);
                         await converge(
                             `after mid-loop HTTP /live reorder at step ${step}`,
@@ -4440,6 +4472,53 @@ test.describe('cloud collaboration fuzz', () => {
                     snapshot = await checkAll(
                         `after mid-loop HTTP /live reorder at step ${step}`
                     );
+                    const after = flatten(snapshot);
+                    const changed = changedKeys(before, after);
+                    if (changed.length) {
+                        const midStep = step + 0.5;
+                        changeLog.push({
+                            step: midStep,
+                            keys: changed,
+                            by: null
+                        });
+                        const pChanged = changed.filter(
+                            (key) =>
+                                key.startsWith(`${P}/`) || key === `props:${P}`
+                        );
+                        const aChanged = changed.filter(
+                            (key) => !pChanged.includes(key)
+                        );
+                        if (aChanged.length) {
+                            items.push({
+                                group: 'owner',
+                                historyGlyph: 'a',
+                                fontWide: false,
+                                glyphWide: false,
+                                master: mainReorderEdit.master,
+                                description: `M mid-loop ${describeFuzzEdit(mainReorderEdit)}`,
+                                changed: aChanged,
+                                before,
+                                after,
+                                step: midStep,
+                                undone: false
+                            });
+                        }
+                        if (pChanged.length) {
+                            items.push({
+                                group: 'owner-second-browser',
+                                historyGlyph: P,
+                                fontWide: false,
+                                glyphWide: false,
+                                master: ownerSecondReorderEdit.master,
+                                description: `O2 mid-loop ${describeFuzzEdit(ownerSecondReorderEdit)}`,
+                                changed: pChanged,
+                                before,
+                                after,
+                                step: midStep,
+                                undone: false
+                            });
+                        }
+                    }
                 }
                 if (STOP_AT !== null && step >= STOP_AT) {
                     printProfileSummary();
