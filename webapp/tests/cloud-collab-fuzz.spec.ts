@@ -6471,14 +6471,19 @@ test.describe('cloud collaboration fuzz', () => {
                     name: partedGlyph
                 });
                 await converge('after adding fuzz.parted', 90000);
-                // Open fuzz.parted on O2 so it has a live glyph WebSocket
-                // adapter and genuinely enters `sending-parted` (with mid-part
-                // `tail_full` retry + mid-part WS drop & resume at part 1).
-                await openFuzzGlyph(
-                    windows[2].page,
-                    partedGlyph,
-                    FUZZ_STATIONS[0].id
-                );
+                // Activate fuzz.parted (unencoded, not in FUZZ_TEXT) as O2's
+                // active editor glyph so cloudPlugin opens its live glyph
+                // WebSocket and genuinely enters `sending-parted` (with
+                // mid-part `tail_full` retry + mid-part WS drop & resume).
+                await windows[2].page.evaluate((name) => {
+                    const w = window as any;
+                    const editor = w.glyphCanvas?.outlineEditor;
+                    if (editor) {
+                        editor.active = true;
+                        editor.currentGlyphName = name;
+                    }
+                    w.fontManager?.notifyActiveEditorGlyphRoom?.();
+                }, partedGlyph);
                 await windows[2].page.waitForFunction(
                     (name) => {
                         const w = window as any;
