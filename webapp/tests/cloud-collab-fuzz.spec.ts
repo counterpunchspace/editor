@@ -8039,6 +8039,12 @@ test.describe('cloud collaboration fuzz', () => {
                     delete raw.date;
                     if (raw.format_specific) {
                         delete raw.format_specific['com.counterpunch.cloud'];
+                        delete raw.format_specific[
+                            'org.context.fonteditor.display_string'
+                        ];
+                        if (Object.keys(raw.format_specific).length === 0) {
+                            delete raw.format_specific;
+                        }
                     }
                     const canonicalize = (value: unknown): unknown => {
                         if (Array.isArray(value)) {
