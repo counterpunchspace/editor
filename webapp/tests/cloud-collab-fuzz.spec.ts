@@ -6492,6 +6492,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 w.fontManager.getActiveEditorGlyphName =
                                     w.__fuzzOrigGetActiveEditorGlyphName;
                                 delete w.__fuzzOrigGetActiveEditorGlyphName;
+                                w.fontManager.notifyActiveEditorGlyphRoom?.();
                             }
                         })
                         .catch(() => {});
