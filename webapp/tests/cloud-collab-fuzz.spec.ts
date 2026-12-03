@@ -4531,7 +4531,7 @@ test.describe('cloud collaboration fuzz', () => {
                 expect(
                     (snapshot.props[referencing] as any)?.layers?.M1?.[4],
                     'drawing-level leftMetricsKey followed glyph rename'
-                ).toBe(`=${renamed}`);
+                ).toBe(`==${renamed}`);
                 expect(
                     snapshot.kerning.M1?.[`${renamed}:o`],
                     'kerning pair followed glyph rename'
