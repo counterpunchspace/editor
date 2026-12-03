@@ -31,6 +31,8 @@ export type CloudOutboundWirePart = {
     /** Zero-based position and count of the parts of this edit. */
     index: number;
     total: number;
+    /** True once `collaborationMessage` has already passed `fitEnvelopeForWire`. */
+    envelopeFitted?: boolean;
 };
 
 /** True when the update is too large for one room transaction. */

@@ -1165,6 +1165,17 @@ class OpenedFont {
     }
 }
 
+export type WorkerMirrorState =
+    | {
+          kind: 'synced';
+          documentEpoch: number;
+          filterEpoch: number;
+          fontCacheEpoch: number;
+          drawingFingerprints: Map<string, string>;
+      }
+    | { kind: 'quarantined'; reason: string }
+    | { kind: 'broken'; errors: Map<string, Error> };
+
 class FontManager {
     fontDisplay: HTMLElement | null;
     fontIconElement: HTMLElement | null;
@@ -1246,19 +1257,116 @@ class FontManager {
     } | null = null;
     forceFullEditingCacheRefresh: boolean;
     private lastEditingCompileSkippedNotReady: boolean;
-    workerDrawingFingerprintCache: Map<string, string>;
-    lastWorkerDocumentEpoch: number;
-    lastWorkerFilterEpoch: number;
-    lastWorkerFontCacheEpoch: number;
-    /** True while the worker document is quarantined after a failed sync. */
-    private workerMirrorQuarantined: boolean;
     /**
-     * Documents the worker reported as having lost an update
-     * (`ClockGapError`) or as broken (`BrokenDocumentError`). Updates for
-     * them are refused, and the worker is never reseeded behind them, until
-     * the font is opened again.
+     * Explicit worker Y.Doc mirror health state machine:
+     * - `synced`: mirror is coherent with the bridge and holds live epochs + drawing fingerprints
+     * - `quarantined`: mirror needs a bridge reseed before incremental updates resume
+     * - `broken`: terminal document integrity failure (`ClockGapError` / `BrokenDocumentError`);
+     *   never reseeded or marked ready until a new font session resets the state.
      */
-    private workerBrokenDocumentErrors: Map<string, Error> = new Map();
+    private _workerMirrorState: WorkerMirrorState = {
+        kind: 'synced',
+        documentEpoch: 0,
+        filterEpoch: 0,
+        fontCacheEpoch: 0,
+        drawingFingerprints: new Map()
+    };
+
+    /** Current worker mirror health state. */
+    get workerMirrorState(): WorkerMirrorState {
+        return this._workerMirrorState;
+    }
+
+    /** @internal Compatibility projection over `workerMirrorState`. */
+    get workerDrawingFingerprintCache(): Map<string, string> {
+        return this._workerMirrorState.kind === 'synced'
+            ? this._workerMirrorState.drawingFingerprints
+            : new Map();
+    }
+
+    set workerDrawingFingerprintCache(cache: Map<string, string>) {
+        if (this._workerMirrorState.kind === 'synced') {
+            this._workerMirrorState.drawingFingerprints = cache;
+        }
+    }
+
+    /** @internal Compatibility projection over `workerMirrorState`. */
+    get lastWorkerDocumentEpoch(): number {
+        return this._workerMirrorState.kind === 'synced'
+            ? this._workerMirrorState.documentEpoch
+            : 0;
+    }
+
+    /** @internal Compatibility projection over `workerMirrorState`. */
+    get lastWorkerFilterEpoch(): number {
+        return this._workerMirrorState.kind === 'synced'
+            ? this._workerMirrorState.filterEpoch
+            : 0;
+    }
+
+    /** @internal Compatibility projection over `workerMirrorState`. */
+    get lastWorkerFontCacheEpoch(): number {
+        return this._workerMirrorState.kind === 'synced'
+            ? this._workerMirrorState.fontCacheEpoch
+            : 0;
+    }
+
+    /** @internal Compatibility projection over `workerMirrorState`. */
+    get workerMirrorQuarantined(): boolean {
+        return this._workerMirrorState.kind !== 'synced';
+    }
+
+    set workerMirrorQuarantined(quarantined: boolean) {
+        if (quarantined) {
+            this.quarantineWorkerMirror('compat');
+        } else if (this._workerMirrorState.kind === 'quarantined') {
+            this.resetWorkerMirrorState();
+        }
+    }
+
+    /** @internal Compatibility projection over `workerMirrorState`. */
+    get workerBrokenDocumentErrors(): Map<string, Error> {
+        return this._workerMirrorState.kind === 'broken'
+            ? this._workerMirrorState.errors
+            : new Map();
+    }
+
+    private resetWorkerMirrorState(): void {
+        this._workerMirrorState = {
+            kind: 'synced',
+            documentEpoch: 0,
+            filterEpoch: 0,
+            fontCacheEpoch: 0,
+            drawingFingerprints: new Map()
+        };
+    }
+
+    private quarantineWorkerMirror(reason: string): void {
+        if (this._workerMirrorState.kind !== 'broken') {
+            this._workerMirrorState = { kind: 'quarantined', reason };
+        }
+        fontCompilation?.setWorkerCacheDocumentReady(false);
+    }
+
+    private markWorkerDocumentBroken(documentId: string, error: Error): void {
+        if (this._workerMirrorState.kind === 'broken') {
+            this._workerMirrorState.errors.set(documentId, error);
+        } else {
+            const errors = new Map<string, Error>([[documentId, error]]);
+            const nativeClear = errors.clear.bind(errors);
+            errors.clear = () => {
+                nativeClear();
+                if (
+                    this._workerMirrorState.kind === 'broken' &&
+                    this._workerMirrorState.errors === errors
+                ) {
+                    this.resetWorkerMirrorState();
+                }
+            };
+            this._workerMirrorState = { kind: 'broken', errors };
+        }
+        fontCompilation?.setWorkerCacheDocumentReady(false);
+    }
     private editingCompileContextsByRevision: Map<
         string,
         EditingCompileContext
@@ -1349,11 +1457,7 @@ class FontManager {
         this.workerCacheUpdatePromise = null;
         this.forceFullEditingCacheRefresh = false;
         this.lastEditingCompileSkippedNotReady = false;
-        this.workerDrawingFingerprintCache = new Map();
-        this.lastWorkerDocumentEpoch = 0;
-        this.lastWorkerFilterEpoch = 0;
-        this.lastWorkerFontCacheEpoch = 0;
-        this.workerMirrorQuarantined = false;
+        this.resetWorkerMirrorState();
         this.editingCompileContextsByRevision = new Map();
         this.workerYjsSendQueue = Promise.resolve();
         this.workerPreviewSendQueue = Promise.resolve();
@@ -2469,12 +2573,10 @@ class FontManager {
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.pendingCommittedKeyboardDriftCheckAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
-        this.workerDrawingFingerprintCache.clear();
         this.editingCompileContextsByRevision.clear();
         this._validatedFontSerialization = null;
         fontCompilation.lastStoredFontJson = null;
-        this.workerMirrorQuarantined = false;
-        this.workerBrokenDocumentErrors.clear();
+        this.resetWorkerMirrorState();
         window.currentFontModel = null;
         (window.fontInterpolation as any)?.resetRequestTracking?.();
 
@@ -6458,13 +6560,8 @@ class FontManager {
      * Y.Doc with the empty font before the normal pipeline runs.
      */
     /** Discard JS fingerprint/epoch state that must stay coherent with the worker document. */
-    private invalidateWorkerCacheMirror(): void {
-        this.workerDrawingFingerprintCache.clear();
-        this.lastWorkerDocumentEpoch = 0;
-        this.lastWorkerFilterEpoch = 0;
-        this.lastWorkerFontCacheEpoch = 0;
-        this.workerMirrorQuarantined = true;
-        fontCompilation?.setWorkerCacheDocumentReady(false);
+    private invalidateWorkerCacheMirror(reason = 'invalidated'): void {
+        this.quarantineWorkerMirror(reason);
     }
 
     private readBridgeDrawingYValue(
@@ -6576,10 +6673,12 @@ class FontManager {
             // A document the worker lost an update for stays refused: its
             // later updates would build on the gap.
             const workerDocumentId = documentId ?? 'font-core';
-            const brokenError =
-                this.workerBrokenDocumentErrors.get(workerDocumentId);
-            if (brokenError) {
-                throw brokenError;
+            if (this._workerMirrorState.kind === 'broken') {
+                const brokenError =
+                    this._workerMirrorState.errors.get(workerDocumentId);
+                if (brokenError) {
+                    throw brokenError;
+                }
             }
 
             // Quarantine is an exceptional failure state (e.g. a prior
@@ -6588,12 +6687,12 @@ class FontManager {
             // the same recovery class as cloud reconnect rebaseline. A
             // terminal document error is never reseeded (see
             // recoverWorkerCacheFromAuthoritativeState).
-            if (this.workerMirrorQuarantined) {
+            if (this._workerMirrorState.kind === 'quarantined') {
                 const recovered =
                     await this.recoverWorkerCacheFromAuthoritativeState(
                         'sendWorkerYjsUpdate while quarantined'
                     );
-                if (!recovered || this.workerMirrorQuarantined) {
+                if (!recovered || this.workerMirrorState.kind !== 'synced') {
                     return false;
                 }
             }
@@ -6705,17 +6804,18 @@ class FontManager {
                     return false;
                 }
 
-                this.lastWorkerDocumentEpoch = workerCacheStatus.documentEpoch;
-                this.lastWorkerFilterEpoch = Number.isFinite(
-                    workerCacheStatus.filterEpoch
-                )
-                    ? workerCacheStatus.filterEpoch
-                    : this.lastWorkerFilterEpoch;
-                this.lastWorkerFontCacheEpoch = Number.isFinite(
-                    workerCacheStatus.fontCacheEpoch
-                )
-                    ? workerCacheStatus.fontCacheEpoch
-                    : this.lastWorkerFontCacheEpoch;
+                if (this._workerMirrorState.kind === 'synced') {
+                    this._workerMirrorState.documentEpoch =
+                        workerCacheStatus.documentEpoch;
+                    if (Number.isFinite(workerCacheStatus.filterEpoch)) {
+                        this._workerMirrorState.filterEpoch =
+                            workerCacheStatus.filterEpoch;
+                    }
+                    if (Number.isFinite(workerCacheStatus.fontCacheEpoch)) {
+                        this._workerMirrorState.fontCacheEpoch =
+                            workerCacheStatus.fontCacheEpoch;
+                    }
+                }
 
                 return true;
             } catch (error) {
@@ -6727,7 +6827,7 @@ class FontManager {
                         error,
                         workerDocumentId
                     );
-                    this.workerBrokenDocumentErrors.set(
+                    this.markWorkerDocumentBroken(
                         terminalWorkerErrorDocumentId(
                             failure,
                             workerDocumentId
@@ -6741,7 +6841,9 @@ class FontManager {
                     );
                     throw failure;
                 }
-                this.invalidateWorkerCacheMirror();
+                this.invalidateWorkerCacheMirror(
+                    'sendWorkerYjsUpdate threw error'
+                );
                 console.error(
                     '[FontManager] Failed to send worker Yjs update:',
                     {
@@ -6878,10 +6980,12 @@ class FontManager {
         // A reseed would clear the worker's record of a document that lost
         // an update; that document stays broken until the font is opened
         // again.
-        for (const [documentId, error] of this.workerBrokenDocumentErrors) {
-            throw new Error(
-                `The compile worker is not reseeded (${reason}): document ${documentId} is broken. ${error.message}`
-            );
+        if (this._workerMirrorState.kind === 'broken') {
+            for (const [documentId, error] of this._workerMirrorState.errors) {
+                throw new Error(
+                    `The compile worker is not reseeded (${reason}): document ${documentId} is broken. ${error.message}`
+                );
+            }
         }
         const documentSet = window.patchSyncEngine?.encodeDocumentSet?.();
         const bridgeState = documentSet?.length
@@ -6891,8 +6995,7 @@ class FontManager {
             (!documentSet?.length && !bridgeState?.length) ||
             !fontCompilation
         ) {
-            this.workerMirrorQuarantined = true;
-            fontCompilation?.setWorkerCacheDocumentReady(false);
+            this.quarantineWorkerMirror(reason);
             throw new Error(
                 `Cannot rebuild the compile worker’s documents without the editor’s documents (${reason}).`
             );
@@ -6914,8 +7017,6 @@ class FontManager {
             }
             return true;
         } catch (error) {
-            this.workerMirrorQuarantined = true;
-            fontCompilation.setWorkerCacheDocumentReady(false);
             console.error(
                 '[FontManager] Failed to recover worker cache from bridge state:',
                 reason,
@@ -6926,12 +7027,13 @@ class FontManager {
                     error,
                     'font-core'
                 );
-                this.workerBrokenDocumentErrors.set(
+                this.markWorkerDocumentBroken(
                     terminalWorkerErrorDocumentId(failure, 'font-core'),
                     failure
                 );
                 throw failure;
             }
+            this.quarantineWorkerMirror(reason);
             throw error;
         }
     }
@@ -6939,11 +7041,15 @@ class FontManager {
     /**
      * Mark the editing worker as aligned with the bridge after an explicit
      * bootstrap/rebaseline `seedYdoc`. Clears quarantine so later incremental
-     * packets are not forced through a redundant recover.
+     * packets are not forced through a redundant recover. Refuses to clear a
+     * terminal `broken` state (only opening a new font session resets it).
      */
     acknowledgeWorkerBridgeReseed(): void {
-        this.workerDrawingFingerprintCache.clear();
-        this.workerMirrorQuarantined = false;
+        if (this._workerMirrorState.kind === 'broken') {
+            fontCompilation?.setWorkerCacheDocumentReady(false);
+            return;
+        }
+        this.resetWorkerMirrorState();
         fontCompilation?.setWorkerCacheDocumentReady(true);
     }
 

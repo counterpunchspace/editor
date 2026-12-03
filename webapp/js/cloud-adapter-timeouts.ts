@@ -23,7 +23,6 @@ export interface CloudAdapterTimeoutHost {
     _clientId: string | null;
     _hasSynced: boolean;
     _initialServerStateApplied: boolean;
-    _initialSyncDurable: boolean;
     _lastInboundMessageAt: number;
     _lastReconnectReason: string | null;
     _initialSyncTimer: ReturnType<typeof setTimeout> | null;
@@ -66,11 +65,7 @@ function isInitialSyncStillPending(adapter: CloudAdapterTimeoutHost): boolean {
         return false;
     }
 
-    return !(
-        adapter._hasSynced &&
-        adapter._initialServerStateApplied &&
-        adapter._initialSyncDurable
-    );
+    return !(adapter._hasSynced && adapter._initialServerStateApplied);
 }
 
 export function teardownSocketForReconnect(
@@ -208,9 +203,7 @@ export const cloudAdapterTimeoutMethods = {
 
         const detail = !this._hasSynced
             ? 'Cloud initial sync timed out before server response'
-            : !this._initialServerStateApplied
-              ? 'Cloud initial sync timed out before applying server state'
-              : 'Cloud initial sync durability ack timed out';
+            : 'Cloud initial sync timed out before applying server state';
         reconnectAfterTimeout(this, {
             reason: 'sync-timeout',
             detail

@@ -1851,6 +1851,16 @@ export type ExtendedFuzzEdit =
           quadratic?: boolean;
       }
     | {
+          kind: 'path-boolean';
+          glyph: string;
+          master: FuzzStationId;
+          op: 'union' | 'difference';
+          rects: [
+              [number, number, number, number],
+              [number, number, number, number]
+          ];
+      }
+    | {
           kind: 'contour-remove' | 'contour-reverse';
           glyph: string;
           master: FuzzStationId;
@@ -2044,6 +2054,7 @@ const EXTENDED_KINDS = new Set<string>([
     'smooth',
     'segment-curve',
     'contour-add',
+    'path-boolean',
     'contour-remove',
     'contour-reverse',
     'contour-open',
@@ -2094,6 +2105,8 @@ function describeExtendedFuzzEdit(edit: ExtendedFuzzEdit): string {
             return `segment-curve ${at} shape ${edit.shape} seg ${edit.segment} bow ${edit.bow}`;
         case 'contour-add':
             return `contour-add ${at} [${edit.rect.join(', ')}]`;
+        case 'path-boolean':
+            return `path-boolean ${at} ${edit.op}`;
         case 'contour-remove':
         case 'contour-reverse':
         case 'component-remove':
@@ -2826,6 +2839,50 @@ async function applyExtendedFuzzEdit(
                         }
                     });
                     break;
+                case 'path-boolean': {
+                    const drawings = compatible();
+                    const rectToJson = ([x0, y0, x1, y1]: [
+                        number,
+                        number,
+                        number,
+                        number
+                    ]) => ({
+                        closed: true,
+                        nodes: [
+                            { x: x0, y: y0, nodetype: 'Line' },
+                            { x: x1, y: y0, nodetype: 'Line' },
+                            { x: x1, y: y1, nodetype: 'Line' },
+                            { x: x0, y: y1, nodetype: 'Line' }
+                        ]
+                    });
+                    const pathSet = [
+                        rectToJson(step.rects[0]),
+                        rectToJson(step.rects[1])
+                    ];
+                    const results =
+                        await w.fontCompilation.requestBooleanOpPaths(
+                            step.op,
+                            drawings.map(() => pathSet)
+                        );
+                    outline(`Path boolean ${step.op}`, () => {
+                        drawings.forEach((drawing: any, idx: number) => {
+                            for (const produced of results[idx] ?? []) {
+                                const newPath = drawing.addPath(
+                                    produced.closed !== false
+                                );
+                                for (const node of produced.nodes ?? []) {
+                                    newPath.appendNode(
+                                        node.x,
+                                        node.y,
+                                        node.nodetype,
+                                        false
+                                    );
+                                }
+                            }
+                        });
+                    });
+                    break;
+                }
                 case 'contour-remove':
                     outline('Delete contour', () => {
                         for (const drawing of compatible()) {
@@ -3479,6 +3536,7 @@ export async function readCompiledOutlines(
             deferFixedOutlinesUntilClean?: boolean;
             awaitCleanMs?: number;
         };
+        checkStateMachines?: { expectLinked: boolean };
     }
 ): Promise<{
     editing: Array<{ path: string; advance: number }> | null;
@@ -3488,6 +3546,7 @@ export async function readCompiledOutlines(
     unchanged?: boolean;
     composites?: { mismatches: string[]; compileReady: boolean };
     tiles?: { staleNames: string[]; outlinesHash: string | null };
+    stateMachineIssues?: string[];
     error?: string;
 }> {
     const raw = await collectBinaryFacts(page, {
@@ -3508,7 +3567,8 @@ export async function readCompiledOutlines(
             options?.checkComposites === true
                 ? FUZZ_COMPOSITES.concat(['adieresis.ss01'])
                 : undefined,
-        readTiles: options?.readTiles
+        readTiles: options?.readTiles,
+        checkStateMachines: options?.checkStateMachines
     });
     const compiled = raw.compiledOutlines ?? {
         editing: null,
@@ -3520,7 +3580,10 @@ export async function readCompiledOutlines(
     return {
         ...compiled,
         ...(raw.composites ? { composites: raw.composites } : {}),
-        ...(raw.tiles ? { tiles: raw.tiles } : {})
+        ...(raw.tiles ? { tiles: raw.tiles } : {}),
+        ...(raw.stateMachineIssues
+            ? { stateMachineIssues: raw.stateMachineIssues }
+            : {})
     };
 }
 

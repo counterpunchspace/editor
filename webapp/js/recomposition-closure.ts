@@ -985,3 +985,46 @@ export function resolveDrawingSyncTargetsFromClosure(
         ])
     };
 }
+
+/**
+ * List resident glyph names that contain at least one non-background,
+ * automatically aligned drawing with two or more components (automatic
+ * ligatures affected by kerning and kerning-group edits).
+ */
+export function listAutomaticLigatureGlyphNames(
+    fontModel:
+        | {
+              glyphs?: ReadonlyArray<{
+                  name?: unknown;
+                  drawings?: ReadonlyArray<{
+                      is_background?: unknown;
+                      isAutomaticAlignedDrawing?: () => boolean;
+                      components?: ReadonlyArray<unknown>;
+                  }>;
+              }>;
+          }
+        | null
+        | undefined
+): string[] {
+    const glyphs = fontModel?.glyphs;
+    if (!glyphs?.length) {
+        return [];
+    }
+    const names: string[] = [];
+    for (const glyph of glyphs) {
+        const glyphName = typeof glyph?.name === 'string' ? glyph.name : '';
+        if (!glyphName) {
+            continue;
+        }
+        const hasMultiComponentAutoDrawing = (glyph.drawings ?? []).some(
+            (drawing) =>
+                !drawing?.is_background &&
+                drawing?.isAutomaticAlignedDrawing?.() &&
+                (drawing?.components?.length ?? 0) >= 2
+        );
+        if (hasMultiComponentAutoDrawing) {
+            names.push(glyphName);
+        }
+    }
+    return names;
+}

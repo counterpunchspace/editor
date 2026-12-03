@@ -4427,10 +4427,17 @@ export class CloudPlugin extends FilesystemPlugin {
         );
     }
 
-    private _disconnectCurrent(): void {
+    private _disconnectCurrent(options?: {
+        preserveOpeningState?: boolean;
+    }): void {
+        const preserveOpeningState = options?.preserveOpeningState === true;
         this._cancelPendingBootstrap?.();
         this._cancelPendingBootstrap = null;
-        if (this._openAssetState.kind === 'retry-scheduled') {
+        if (
+            !preserveOpeningState &&
+            (this._openAssetState.kind === 'retry-scheduled' ||
+                this._openAssetState.kind === 'retrying')
+        ) {
             cloudPluginOpenMethods._cancelOpenRetry.call(
                 this as unknown as CloudPluginOpenHost
             );
@@ -4478,7 +4485,14 @@ export class CloudPlugin extends FilesystemPlugin {
         this._readOnlyEngine = null;
         this._offlineEditLimit.reset();
         this._openGeneration += 1;
-        if (this._openAssetState.kind === 'opening') {
+        if (preserveOpeningState) {
+            if (
+                this._openAssetState.kind === 'opening' ||
+                this._openAssetState.kind === 'retrying'
+            ) {
+                this._openAssetState.generation = this._openGeneration;
+            }
+        } else if (this._openAssetState.kind === 'opening') {
             this._openAssetState = {
                 kind: 'idle',
                 generation: this._openGeneration

@@ -11,6 +11,7 @@ import {
     needsOutboundParts,
     planOutboundParts
 } from './cloud-adapter-outbound-parts';
+import { fitEnvelopeForWire } from './cloud-envelope-budget';
 import type { PatchSyncEngine } from './patch-sync-engine';
 import {
     FONT_CORE_DOCUMENT_ID,
@@ -1256,6 +1257,60 @@ function throwIfRoomAuthError(
     }
 }
 
+/**
+ * Merge contiguous non-empty tail updates into one atomic Yjs update so a
+ * parted geometry edit (whose topology and node/shape maps were split across
+ * adjacent room rows) never triggers `DrawingGeometryIntegrityError`
+ * mid-application. Falls back to per-part application if synthetic non-Yjs
+ * test bytes cannot be merged by `Y.mergeUpdates`.
+ */
+export function mergeContiguousTailUpdates(
+    updates: readonly Uint8Array[]
+): Uint8Array[] {
+    const nonEmpty = updates.filter((part) => part.byteLength > 0);
+    if (nonEmpty.length <= 1) {
+        return nonEmpty;
+    }
+    try {
+        return [Y.mergeUpdates(nonEmpty)];
+    } catch {
+        return nonEmpty;
+    }
+}
+
+type ApplyDocumentCatchUpWithOptions = (
+    documentId: string,
+    update: Uint8Array,
+    collaborationMessages?: CollaborationMessageEnvelope[],
+    remoteEntries?: unknown[],
+    expectedRevision?: string,
+    options?: { deferGeometryIntegrityPoison?: boolean }
+) => boolean;
+
+function applyCatchUpWithDeferredGeometryPoison(
+    bridge: PatchSyncEngine,
+    documentId: string,
+    update: Uint8Array,
+    collaborationMessages: CollaborationMessageEnvelope[] | undefined,
+    expectedRevision: string | undefined
+): boolean {
+    const fn = bridge.applyDocumentCatchUp as
+        ApplyDocumentCatchUpWithOptions | undefined;
+    if (typeof fn === 'function') {
+        return fn.call(
+            bridge,
+            documentId,
+            update,
+            collaborationMessages,
+            undefined,
+            expectedRevision,
+            { deferGeometryIntegrityPoison: true }
+        );
+    }
+    bridge.applyDocumentCheckpoint?.(documentId, update);
+    return true;
+}
+
 export async function catchUpCloudDocument(options: {
     bridge: PatchSyncEngine;
     token: string;
@@ -1379,19 +1434,14 @@ export async function catchUpCloudDocument(options: {
         if (!bytes.byteLength) {
             return false;
         }
-        let applied = false;
-        if (typeof options.bridge.applyDocumentCatchUp === 'function') {
-            applied = options.bridge.applyDocumentCatchUp(
-                options.documentId,
-                bytes,
-                undefined,
-                undefined,
-                certifiedThrough ? undefined : resolvedCatchUpRevision(options)
-            );
-        } else {
-            options.bridge.applyDocumentCheckpoint?.(options.documentId, bytes);
-            applied = true;
-        }
+        const appliedResult = applyCatchUpWithDeferredGeometryPoison(
+            options.bridge,
+            options.documentId,
+            bytes,
+            undefined,
+            certifiedThrough ? undefined : resolvedCatchUpRevision(options)
+        );
+        let applied = appliedResult;
         // Main keeps what it received even when the revision is not there yet
         // or its own document had it already; its linked windows may not.
         relayGlyphStateToLinkedWindows(options.bridge, options.documentId);
@@ -1709,55 +1759,16 @@ export async function catchUpCloudDocument(options: {
             const updatesToApply = payloadsToApply.length
                 ? payloadsToApply
                 : [update];
-            // Merge contiguous non-empty tail updates into one atomic Yjs
-            // update before applying so a parted geometry edit (whose topology
-            // and node/shape maps were split across adjacent room rows) never
-            // triggers `DrawingGeometryIntegrityError` mid-application. Fall
-            // back to per-part application if synthetic non-Yjs bytes cannot
-            // be merged by `Y.mergeUpdates`.
-            const nonEmptyParts = updatesToApply.filter(
-                (part) => part.byteLength > 0
-            );
-            let mergedUpdate: Uint8Array | null = null;
-            if (nonEmptyParts.length === 1) {
-                mergedUpdate = nonEmptyParts[0];
-            } else if (nonEmptyParts.length > 1) {
-                try {
-                    mergedUpdate = Y.mergeUpdates(nonEmptyParts);
-                } catch {
-                    mergedUpdate = null;
-                }
-            }
-            const applySinglePart = (
-                part: Uint8Array,
-                history: CollaborationMessageEnvelope[] | undefined
-            ): boolean => {
-                if (typeof options.bridge.applyDocumentCatchUp === 'function') {
-                    return options.bridge.applyDocumentCatchUp(
-                        options.documentId,
-                        part,
-                        history
-                    );
-                }
-                options.bridge.applyDocumentCheckpoint?.(
+            const mergedParts = mergeContiguousTailUpdates(updatesToApply);
+            for (let i = 0; i < mergedParts.length; i += 1) {
+                const partApplied = applyCatchUpWithDeferredGeometryPoison(
+                    options.bridge,
                     options.documentId,
-                    part
+                    mergedParts[i],
+                    i === 0 ? collaborationMessageHistory : undefined,
+                    undefined
                 );
-                return true;
-            };
-            if (mergedUpdate && mergedUpdate.byteLength > 0) {
-                applied = applySinglePart(
-                    mergedUpdate,
-                    collaborationMessageHistory
-                );
-            } else if (nonEmptyParts.length > 1) {
-                for (let i = 0; i < nonEmptyParts.length; i += 1) {
-                    const partApplied = applySinglePart(
-                        nonEmptyParts[i],
-                        i === 0 ? collaborationMessageHistory : undefined
-                    );
-                    applied = applied || partApplied;
-                }
+                applied = applied || partApplied;
             }
             // Everything through the tail’s high-water log id is now in the
             // document; a retry or the next catch-up starts after it.
@@ -1852,6 +1863,8 @@ type PublishCloudDocumentUpdateOptions = {
      */
     partSeqs?: (count: number) => readonly number[];
     clientTransactionId?: string | null;
+    /** True once `collaborationMessage` has already passed `fitEnvelopeForWire`. */
+    envelopeFitted?: boolean;
     signal?: AbortSignal;
     fetchTimeoutMs?: number;
 };
@@ -1938,6 +1951,7 @@ export function planOutboundPartsOrThrow(
         update: Uint8Array;
         collaborationMessage?: CollaborationMessageEnvelope | null;
         clientTransactionId?: string | null;
+        envelopeFitted?: boolean;
     }
 ): ReturnType<typeof planOutboundParts> & {} {
     const parts = planOutboundParts(packet);
@@ -1946,6 +1960,30 @@ export function planOutboundPartsOrThrow(
             code: 'update_too_large',
             message: `Update (${packet.update.byteLength} bytes) exceeds the room packet limit and cannot be split into smaller parts`
         });
+    }
+    if (parts.length > 1) {
+        // Leading-part envelopes are newly synthesized by `partEnvelope()` with
+        // `part: { of, index, total }` and a `#part-N/M` suffix, which can push
+        // a near-cap envelope over the wire budget. Fit each leading part once
+        // here for both WS and HTTP paths; preserve CT-79 by skipping the final
+        // part when the base envelope was already fitted.
+        for (const part of parts) {
+            if (!part.collaborationMessage) {
+                continue;
+            }
+            const isLast = part.index === part.total - 1;
+            if (isLast && packet.envelopeFitted) {
+                part.envelopeFitted = true;
+                continue;
+            }
+            part.collaborationMessage = fitEnvelopeForWire(
+                part.collaborationMessage,
+                { documentId }
+            );
+            part.envelopeFitted = true;
+        }
+    } else if (parts.length === 1 && packet.envelopeFitted) {
+        parts[0].envelopeFitted = true;
     }
     return parts;
 }
@@ -1968,7 +2006,8 @@ export async function publishCloudDocumentUpdate(
         ? planOutboundPartsOrThrow(options.documentId, {
               update: options.update,
               collaborationMessage: options.collaborationMessage,
-              clientTransactionId
+              clientTransactionId,
+              envelopeFitted: options.envelopeFitted
           })
         : null;
     if (!parts || parts.length <= 1) {

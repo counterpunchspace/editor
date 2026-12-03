@@ -175,18 +175,32 @@ export class RecordListDragController {
 
     constructor(
         private readonly options: {
-            getItems: () => HTMLElement[];
+            getItems?: () => HTMLElement[];
+            getItemByIndex?: (index: number) => HTMLElement | undefined;
             getContainer: () => HTMLElement | null;
+            itemSelector?: string;
+            canReorder?: (fromIndex: number, targetIndex: number) => boolean;
+            commitOnDragEnd?: boolean;
             onReorder: (fromIndex: number, insertionIndex: number) => void;
-            onRefresh: () => void;
+            onRefresh?: () => void;
         }
     ) {}
+
+    private resolveItem(index: number): HTMLElement | undefined {
+        if (this.options.getItemByIndex) {
+            return this.options.getItemByIndex(index);
+        }
+        return this.options.getItems?.()[index];
+    }
 
     onDragStart(event: DragEvent, index: number): void {
         this.draggedIndex = index;
         this.dragCommitted = false;
         this.clearDropIndicator();
-        (event.currentTarget as HTMLElement | null)?.classList.add('dragging');
+        (
+            (event.currentTarget as HTMLElement | null) ??
+            (event.target as HTMLElement | null)
+        )?.classList.add('dragging');
         if (event.dataTransfer) {
             event.dataTransfer.effectAllowed = 'move';
             try {
@@ -205,6 +219,13 @@ export class RecordListDragController {
         if (this.draggedIndex === null) {
             return;
         }
+        if (
+            this.options.canReorder &&
+            !this.options.canReorder(this.draggedIndex, targetIndex)
+        ) {
+            this.clearDropIndicator();
+            return;
+        }
         const target = event.currentTarget as HTMLElement | null;
         if (!target) {
             return;
@@ -217,6 +238,7 @@ export class RecordListDragController {
 
     onDrop(event: DragEvent, targetIndex: number): void {
         event.preventDefault();
+        const effectiveTargetIndex = this.dropTargetIndex ?? targetIndex;
         const insertionIndex = this.getDropInsertionIndex(targetIndex);
         this.clearDropIndicator();
         if (this.draggedIndex === null || insertionIndex === null) {
@@ -225,32 +247,45 @@ export class RecordListDragController {
         const originalIndex = this.draggedIndex;
         this.dragCommitted = true;
         this.draggedIndex = null;
+        if (
+            this.options.canReorder &&
+            !this.options.canReorder(originalIndex, effectiveTargetIndex)
+        ) {
+            return;
+        }
         this.options.onReorder(originalIndex, insertionIndex);
     }
 
     onDragEnd(): void {
         const originalIndex = this.draggedIndex;
+        const targetIndex = this.dropTargetIndex;
         const insertionIndex =
-            originalIndex !== null && this.dropTargetIndex !== null
-                ? this.getDropInsertionIndex(this.dropTargetIndex)
+            originalIndex !== null && targetIndex !== null
+                ? this.getDropInsertionIndex(targetIndex)
                 : null;
         const shouldCommitFallback =
+            this.options.commitOnDragEnd !== false &&
             !this.dragCommitted &&
             originalIndex !== null &&
-            insertionIndex !== null;
+            targetIndex !== null &&
+            insertionIndex !== null &&
+            (!this.options.canReorder ||
+                this.options.canReorder(originalIndex, targetIndex));
 
         this.clearDropIndicator();
         this.draggedIndex = null;
         this.dragCommitted = false;
+        const selector = this.options.itemSelector ?? '.fontinfo-record-item';
         this.options
             .getContainer()
-            ?.querySelectorAll('.fontinfo-record-item')
+            ?.querySelectorAll(selector)
             .forEach((item) => item.classList.remove('dragging'));
 
         if (shouldCommitFallback) {
             this.options.onReorder(originalIndex, insertionIndex);
-        } else {
-            requestAnimationFrame(() => this.options.onRefresh());
+        } else if (this.options.onRefresh) {
+            const refresh = this.options.onRefresh;
+            requestAnimationFrame(() => refresh());
         }
     }
 
@@ -265,7 +300,7 @@ export class RecordListDragController {
             return;
         }
         this.clearDropIndicator();
-        const target = this.options.getItems()[targetIndex];
+        const target = this.resolveItem(targetIndex);
         if (!target) {
             return;
         }
@@ -278,10 +313,9 @@ export class RecordListDragController {
         this.dropTargetPlacement = placement;
     }
 
-    private clearDropIndicator(): void {
+    clearDropIndicator(): void {
         if (this.dropTargetIndex !== null) {
-            const previousTarget =
-                this.options.getItems()[this.dropTargetIndex];
+            const previousTarget = this.resolveItem(this.dropTargetIndex);
             previousTarget?.classList.remove(
                 'feature-drop-target-before',
                 'feature-drop-target-after'
@@ -1475,9 +1509,28 @@ class FontInfoManager {
     private classListItems: Map<string, HTMLElement> = new Map();
     private featureListItems: Map<number, HTMLElement> = new Map();
     private selectedShaper: string = 'default';
-    private draggedFeatureIndex: number | null = null;
-    private featureDropTargetIndex: number | null = null;
-    private featureDropTargetPlacement: 'before' | 'after' | null = null;
+    private readonly featureDragController = new RecordListDragController({
+        getItemByIndex: (index) => this.featureListItems.get(index),
+        getContainer: () => this.featuresTab,
+        itemSelector: '.draggable-feature',
+        commitOnDragEnd: false,
+        canReorder: (fromIndex, targetIndex) => {
+            const features = window.currentFontModel?.features?.features;
+            if (!features) {
+                return false;
+            }
+            const draggedTag = features[fromIndex]?.[0];
+            const targetTag = features[targetIndex]?.[0];
+            return Boolean(
+                draggedTag &&
+                targetTag &&
+                isDiscretionary(draggedTag) &&
+                isDiscretionary(targetTag)
+            );
+        },
+        onReorder: (fromIndex, insertionIndex) =>
+            this.reorderFeaturesList(fromIndex, insertionIndex)
+    });
     private featureCodeDirty = false;
     private pluginSettingsOpenId: string | null = null;
     private pendingGeneratedFeatureReveal = false;
@@ -9647,7 +9700,7 @@ class FontInfoManager {
         console.log('[FontInfo] loadFeaturesList - container:', listContainer);
         if (!listContainer) return;
 
-        this.clearFeatureDropIndicator();
+        this.featureDragController.clearDropIndicator();
 
         const font = window.currentFontModel;
         if (!font || !font.features) {
@@ -10260,15 +10313,17 @@ class FontInfoManager {
             item.dataset.featureIndex = String(key);
             item.classList.add('draggable-feature');
             item.addEventListener('dragstart', (e) =>
-                this.onFeatureDragStart(e, key as number)
+                this.featureDragController.onDragStart(e, key as number)
             );
             item.addEventListener('dragover', (e) =>
-                this.onFeatureDragOver(e, key as number)
+                this.featureDragController.onDragOver(e, key as number)
             );
             item.addEventListener('drop', (e) =>
-                this.onFeatureDrop(e, key as number)
+                this.featureDragController.onDrop(e, key as number)
             );
-            item.addEventListener('dragend', () => this.onFeatureDragEnd());
+            item.addEventListener('dragend', () =>
+                this.featureDragController.onDragEnd()
+            );
         }
 
         // Three columns line every row up: the GSUB/GPOS dots (empty for
@@ -10858,54 +10913,14 @@ class FontInfoManager {
         }
     }
 
-    private onFeatureDragStart(e: DragEvent, index: number) {
-        this.draggedFeatureIndex = index;
-        this.clearFeatureDropIndicator();
-        const target = e.target as HTMLElement;
-        target.classList.add('dragging');
-        if (e.dataTransfer) {
-            e.dataTransfer.effectAllowed = 'move';
-        }
-    }
-
-    private onFeatureDragOver(e: DragEvent, targetIndex: number) {
-        e.preventDefault();
-        if (e.dataTransfer) {
-            e.dataTransfer.dropEffect = 'move';
-        }
-
-        if (this.draggedFeatureIndex === null) {
-            return;
-        }
-
-        const target = e.currentTarget as HTMLElement | null;
-        if (!target) {
-            return;
-        }
-
-        const rect = target.getBoundingClientRect();
-        const placement =
-            e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-        this.setFeatureDropIndicator(targetIndex, placement);
-    }
-
-    private onFeatureDrop(e: DragEvent, targetIndex: number) {
-        e.preventDefault();
-
-        const insertionIndex = this.getFeatureDropInsertionIndex(targetIndex);
-        this.clearFeatureDropIndicator();
-
-        if (this.draggedFeatureIndex === null || insertionIndex === null) {
-            return;
-        }
-
+    private reorderFeaturesList(
+        originalDraggedIndex: number,
+        insertionIndex: number
+    ) {
         const font = window.currentFontModel;
         if (!font || !font.features || !font.features.features) return;
 
         const features = font.features.features;
-        const draggedTag = features[this.draggedFeatureIndex]?.[0];
-        const targetTag = features[targetIndex]?.[0];
-        const originalDraggedIndex = this.draggedFeatureIndex;
         const adjustedTargetIndex =
             originalDraggedIndex < insertionIndex
                 ? insertionIndex - 1
@@ -10914,16 +10929,6 @@ class FontInfoManager {
             features,
             originalDraggedIndex
         );
-
-        // Only allow reordering discretionary features
-        if (
-            !draggedTag ||
-            !targetTag ||
-            !isDiscretionary(draggedTag) ||
-            !isDiscretionary(targetTag)
-        ) {
-            return;
-        }
 
         if (adjustedTargetIndex === originalDraggedIndex) {
             return;
@@ -10968,71 +10973,6 @@ class FontInfoManager {
         if (newIndex >= 0) {
             this.selectItem('feature', newIndex);
         }
-    }
-
-    private onFeatureDragEnd() {
-        this.clearFeatureDropIndicator();
-        this.draggedFeatureIndex = null;
-        // Reset dragging class
-        document
-            .querySelectorAll('.draggable-feature')
-            .forEach((item: Element) => {
-                item.classList.remove('dragging');
-            });
-    }
-
-    private setFeatureDropIndicator(
-        targetIndex: number,
-        placement: 'before' | 'after'
-    ) {
-        if (
-            this.featureDropTargetIndex === targetIndex &&
-            this.featureDropTargetPlacement === placement
-        ) {
-            return;
-        }
-
-        this.clearFeatureDropIndicator();
-
-        const target = this.featureListItems.get(targetIndex);
-        if (!target) {
-            return;
-        }
-
-        target.classList.add(
-            placement === 'before'
-                ? 'feature-drop-target-before'
-                : 'feature-drop-target-after'
-        );
-        this.featureDropTargetIndex = targetIndex;
-        this.featureDropTargetPlacement = placement;
-    }
-
-    private clearFeatureDropIndicator() {
-        if (this.featureDropTargetIndex !== null) {
-            const previousTarget = this.featureListItems.get(
-                this.featureDropTargetIndex
-            );
-            previousTarget?.classList.remove(
-                'feature-drop-target-before',
-                'feature-drop-target-after'
-            );
-        }
-
-        this.featureDropTargetIndex = null;
-        this.featureDropTargetPlacement = null;
-    }
-
-    private getFeatureDropInsertionIndex(
-        fallbackTargetIndex: number
-    ): number | null {
-        if (this.draggedFeatureIndex === null) {
-            return null;
-        }
-
-        const targetIndex = this.featureDropTargetIndex ?? fallbackTargetIndex;
-        const placement = this.featureDropTargetPlacement ?? 'before';
-        return placement === 'after' ? targetIndex + 1 : targetIndex;
     }
 
     private initFeatureStructureControls() {

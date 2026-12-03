@@ -104,6 +104,23 @@ export function walUpdateBytes(record: CloudWalRecord): Uint8Array {
 
 export type CloudWalHealth = 'initializing' | 'ready' | 'unavailable';
 
+/**
+ * Explicit lifecycle state machine for `CloudDurableWal`.
+ * Once `closed`, health/recovery transitions and change emissions are no-ops;
+ * late `append()`/`acknowledgeMany()` calls may still flush via a short-lived
+ * IndexedDB handle that closes immediately in `finally`.
+ */
+export type WalLifecycleState =
+    | { kind: 'initializing'; loaded: boolean }
+    | { kind: 'ready'; loaded: boolean }
+    | {
+          kind: 'unavailable';
+          loaded: boolean;
+          recoveryTimer: ReturnType<typeof setTimeout> | null;
+          recoveryAttempts: number;
+      }
+    | { kind: 'closed'; loaded: boolean };
+
 const WRITE_ATTEMPTS = 3;
 const WRITE_RETRY_DELAY_MS = 100;
 const RECOVERY_BASE_DELAY_MS = 1_000;
@@ -194,7 +211,10 @@ function persistableRecord(record: CloudWalRecord): CloudWalRecord & {
 }
 
 export class CloudDurableWal {
-    private _health: CloudWalHealth = 'initializing';
+    private _lifecycle: WalLifecycleState = {
+        kind: 'initializing',
+        loaded: false
+    };
     private _records = new Map<string, CloudWalRecord>();
     /** Lazily built set of pending clientTransactionIds; nulled on any `_records` mutation. */
     private _pendingTxIds: Set<string> | null = null;
@@ -206,7 +226,6 @@ export class CloudDurableWal {
     private _db: IDBDatabase | null = null;
     private _openPromise: Promise<IDBDatabase> | null = null;
     private _changeListeners = new Set<() => void>();
-    private _loaded = false;
     /** Keys of rows held only in memory because IndexedDB refused them. */
     private _unpersisted = new Set<string>();
     /** Keys already acknowledged by the room whose IndexedDB delete failed. */
@@ -225,10 +244,7 @@ export class CloudDurableWal {
      * an already-acknowledged row.
      */
     private _ackedKeys = new Set<string>();
-    private _recoveryTimer: ReturnType<typeof setTimeout> | null = null;
-    private _recoveryAttempts = 0;
     private _recoverPromise: Promise<boolean> | null = null;
-    private _closed = false;
     /** Bumped on `close()`/`_resetDb()` so an in-flight `indexedDB.open` never leaks its handle. */
     private _openGeneration = 0;
     /**
@@ -237,6 +253,113 @@ export class CloudDurableWal {
      * do not wait for a row that is already gone.
      */
     private _peerChannel: BroadcastChannel | null = null;
+
+    get lifecycleState(): WalLifecycleState {
+        return this._lifecycle;
+    }
+
+    private _transitionLifecycle(next: WalLifecycleState): void {
+        const prev = this._lifecycle;
+        if (prev === next || prev.kind === 'closed') {
+            return;
+        }
+        if (prev.kind === 'unavailable' && prev.recoveryTimer !== null) {
+            const keptTimer =
+                next.kind === 'unavailable' &&
+                next.recoveryTimer === prev.recoveryTimer;
+            if (!keptTimer) {
+                clearTimeout(prev.recoveryTimer);
+                prev.recoveryTimer = null;
+            }
+        }
+        this._lifecycle = next;
+    }
+
+    private get _closed(): boolean {
+        return this._lifecycle.kind === 'closed';
+    }
+
+    private get _loaded(): boolean {
+        return this._lifecycle.loaded;
+    }
+
+    private set _loaded(loaded: boolean) {
+        if (this._lifecycle.kind === 'closed') {
+            return;
+        }
+        this._lifecycle.loaded = loaded;
+    }
+
+    private get _health(): CloudWalHealth {
+        return this._lifecycle.kind === 'closed'
+            ? 'unavailable'
+            : this._lifecycle.kind;
+    }
+
+    private set _health(health: CloudWalHealth) {
+        const prev = this._lifecycle;
+        if (prev.kind === 'closed' || prev.kind === health) {
+            return;
+        }
+        if (health === 'unavailable') {
+            this._transitionLifecycle({
+                kind: 'unavailable',
+                loaded: prev.loaded,
+                recoveryTimer: null,
+                recoveryAttempts: 0
+            });
+        } else if (health === 'ready') {
+            this._transitionLifecycle({
+                kind: 'ready',
+                loaded: prev.loaded
+            });
+        } else {
+            this._transitionLifecycle({
+                kind: 'initializing',
+                loaded: prev.loaded
+            });
+        }
+    }
+
+    private get _recoveryTimer(): ReturnType<typeof setTimeout> | null {
+        return this._lifecycle.kind === 'unavailable'
+            ? this._lifecycle.recoveryTimer
+            : null;
+    }
+
+    private set _recoveryTimer(timer: ReturnType<typeof setTimeout> | null) {
+        const prev = this._lifecycle;
+        if (prev.kind === 'closed') {
+            if (timer !== null) {
+                clearTimeout(timer);
+            }
+            return;
+        }
+        if (prev.kind === 'unavailable') {
+            prev.recoveryTimer = timer;
+            return;
+        }
+        if (timer !== null) {
+            this._transitionLifecycle({
+                kind: 'unavailable',
+                loaded: prev.loaded,
+                recoveryTimer: timer,
+                recoveryAttempts: 0
+            });
+        }
+    }
+
+    private get _recoveryAttempts(): number {
+        return this._lifecycle.kind === 'unavailable'
+            ? this._lifecycle.recoveryAttempts
+            : 0;
+    }
+
+    private set _recoveryAttempts(attempts: number) {
+        if (this._lifecycle.kind === 'unavailable') {
+            this._lifecycle.recoveryAttempts = attempts;
+        }
+    }
 
     private _ensurePeerChannel(): void {
         if (
@@ -559,7 +682,12 @@ export class CloudDurableWal {
         return result;
     }
 
-    private async _ensureDb(): Promise<IDBDatabase> {
+    private async _ensureDb(options?: {
+        allowWhenClosed?: boolean;
+    }): Promise<IDBDatabase> {
+        if (this._closed && !options?.allowWhenClosed) {
+            throw new Error('Cloud WAL is closed');
+        }
         if (this._db) {
             return this._db;
         }
@@ -567,6 +695,7 @@ export class CloudDurableWal {
             return this._openPromise;
         }
         const openGeneration = this._openGeneration;
+        const allowWhenClosed = options?.allowWhenClosed === true;
         this._openPromise = new Promise<IDBDatabase>((resolve, reject) => {
             if (typeof indexedDB === 'undefined') {
                 reject(new Error('IndexedDB is unavailable'));
@@ -603,7 +732,11 @@ export class CloudDurableWal {
                 }
             };
             request.onsuccess = () => {
-                if (settled || openGeneration !== this._openGeneration) {
+                if (
+                    settled ||
+                    openGeneration !== this._openGeneration ||
+                    (this._closed && !allowWhenClosed)
+                ) {
                     request.result.close();
                     if (!settled) {
                         settle(() => reject(new Error('Cloud WAL is closed')));
@@ -721,7 +854,9 @@ export class CloudDurableWal {
                     : 'ready';
             return [...this._records.values()];
         } catch (error) {
-            this._health = 'unavailable';
+            if (!this._closed) {
+                this._health = 'unavailable';
+            }
             this._resetDb();
             throw error;
         }
@@ -743,7 +878,7 @@ export class CloudDurableWal {
     private async _putRows(
         rows: Array<CloudWalRecord & { key: string }>
     ): Promise<void> {
-        const db = await this._ensureDb();
+        const db = await this._ensureDb({ allowWhenClosed: true });
         try {
             await new Promise<void>((resolve, reject) => {
                 const tx = db.transaction(STORE, 'readwrite');
@@ -818,15 +953,17 @@ export class CloudDurableWal {
         } else {
             this._unpersisted.clear();
         }
-        if (this._unpersisted.size > 0 || this._pendingDeletes.size > 0) {
+        if (
+            this._closed ||
+            this._unpersisted.size > 0 ||
+            this._pendingDeletes.size > 0
+        ) {
             return;
         }
-        this._recoveryAttempts = 0;
-        if (this._recoveryTimer) {
-            clearTimeout(this._recoveryTimer);
-            this._recoveryTimer = null;
-        }
-        this._health = 'ready';
+        this._transitionLifecycle({
+            kind: 'ready',
+            loaded: this._lifecycle.loaded
+        });
     }
 
     private _scheduleRecovery(): void {
@@ -837,13 +974,27 @@ export class CloudDurableWal {
         ) {
             return;
         }
+        if (this._lifecycle.kind !== 'unavailable') {
+            this._transitionLifecycle({
+                kind: 'unavailable',
+                loaded: this._lifecycle.loaded,
+                recoveryTimer: null,
+                recoveryAttempts: 0
+            });
+        }
+        if (this._lifecycle.kind !== 'unavailable') {
+            return;
+        }
+        const state = this._lifecycle;
         const delay = Math.min(
             RECOVERY_MAX_DELAY_MS,
-            RECOVERY_BASE_DELAY_MS * 2 ** Math.min(this._recoveryAttempts, 5)
+            RECOVERY_BASE_DELAY_MS * 2 ** Math.min(state.recoveryAttempts, 5)
         );
-        this._recoveryAttempts += 1;
-        this._recoveryTimer = setTimeout(() => {
-            this._recoveryTimer = null;
+        state.recoveryAttempts += 1;
+        state.recoveryTimer = setTimeout(() => {
+            if (this._lifecycle === state) {
+                state.recoveryTimer = null;
+            }
             void this.recover();
         }, delay);
     }
@@ -1003,7 +1154,7 @@ export class CloudDurableWal {
     }
 
     private async _deleteKeys(keys: string[]): Promise<void> {
-        const db = await this._ensureDb();
+        const db = await this._ensureDb({ allowWhenClosed: true });
         try {
             await new Promise<void>((resolve, reject) => {
                 const tx = db.transaction(STORE, 'readwrite');
@@ -1117,12 +1268,11 @@ export class CloudDurableWal {
     }
 
     close(): void {
-        this._closed = true;
+        this._transitionLifecycle({
+            kind: 'closed',
+            loaded: this._lifecycle.loaded
+        });
         this._openGeneration += 1;
-        if (this._recoveryTimer) {
-            clearTimeout(this._recoveryTimer);
-            this._recoveryTimer = null;
-        }
         if (this._db) {
             this._db.close();
             this._db = null;

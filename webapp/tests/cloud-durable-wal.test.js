@@ -600,3 +600,48 @@ test('recover deletes unpersisted row from IDB if acknowledged mid-write and que
     expect(idb.records.has('asset-1:font-core:tx-recover-a')).toBe(false);
     wal.close();
 });
+
+test('FG-3: WalLifecycleState stays closed across _ensureDb, load catch, append, and acknowledgeMany', async () => {
+    const idb = createIndexedDbMock();
+    globalThis.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    expect(wal.lifecycleState).toEqual({ kind: 'initializing', loaded: false });
+
+    await wal.load('asset-fg3');
+    expect(wal.lifecycleState).toEqual({ kind: 'ready', loaded: true });
+    expect(wal.health).toBe('ready');
+    expect(wal.isLoaded).toBe(true);
+
+    const onChange = jest.fn();
+    wal.onChange(onChange);
+    wal.close();
+    expect(wal.lifecycleState).toEqual({ kind: 'closed', loaded: true });
+    expect(wal.health).toBe('unavailable');
+
+    // Direct _ensureDb() after close() rejects immediately.
+    await expect(wal._ensureDb()).rejects.toThrow('Cloud WAL is closed');
+
+    // Late append() after close() persists via short-lived handle without leaving closed state.
+    const rec = {
+        assetId: 'asset-fg3',
+        documentId: 'font-core',
+        clientTransactionId: 'tx-after-close',
+        updateBytes: new Uint8Array([1, 2, 3]),
+        createdAt: 100,
+        attempts: 0
+    };
+    await wal.append(rec);
+    expect(wal.lifecycleState.kind).toBe('closed');
+    expect(idb.records.has('asset-fg3:font-core:tx-after-close')).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+
+    // Late acknowledgeMany() after close() deletes without leaving closed state.
+    await wal.acknowledgeMany('asset-fg3', 'font-core', ['tx-after-close']);
+    expect(wal.lifecycleState.kind).toBe('closed');
+    expect(idb.records.has('asset-fg3:font-core:tx-after-close')).toBe(false);
+    expect(onChange).not.toHaveBeenCalled();
+
+    // load() after close() returns [] and never overwrites closed state.
+    await expect(wal.load('asset-fg3')).resolves.toEqual([]);
+    expect(wal.lifecycleState.kind).toBe('closed');
+});

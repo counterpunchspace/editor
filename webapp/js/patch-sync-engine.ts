@@ -39,6 +39,7 @@ import {
 } from './change-bridge-ydoc';
 import {
     assertDrawingGeometryComplete,
+    DrawingGeometryIntegrityError,
     readDrawingGeometry,
     writeDrawingGeometry
 } from './drawing-geometry-ydoc';
@@ -227,6 +228,7 @@ import {
 import {
     computeDrawingRecompositionClosure,
     deriveEditKindsFromChangeLogEntries,
+    listAutomaticLigatureGlyphNames,
     shouldResettleDerivedDrawingsOnHistoryReplay,
     type FontModelLike
 } from './recomposition-closure';
@@ -1634,6 +1636,17 @@ type PatchSyncTransactionPayload = {
     afterOutermostCommit: Array<() => void>;
 };
 
+export type ApplyDocumentCatchUpOptions = {
+    /**
+     * When true, a `DrawingGeometryIntegrityError` raised by post-catch-up
+     * geometry validation is rethrown raw without poisoning the document via
+     * `markDocumentBroken` or wrapping in `DrawingInvariantError`, allowing
+     * callers to retry or wait for missing sibling rows without advancing the
+     * catch-up log cursor.
+     */
+    deferGeometryIntegrityPoison?: boolean;
+};
+
 export type PatchSyncTransactionState =
     | { kind: 'idle' }
     | ({ kind: 'open'; depth: number } & PatchSyncTransactionPayload)
@@ -1811,6 +1824,8 @@ export class PatchSyncEngine {
         flush: (packets) => this._flushHeldCloudPackets(packets),
         onHeld: (packet) => this._stageHeldCloudPacket(packet)
     });
+    /** Count of packets currently held in `_cloudHold` per documentId (unload guard). */
+    private _heldCloudDocumentCounts = new Map<string, number>();
     /**
      * Per document, the cloud delivery still waiting for an earlier one to
      * take its queue place (a held linked-window run waits for its device
@@ -4796,7 +4811,10 @@ export class PatchSyncEngine {
     private _applyDocumentCheckpoint(
         documentId: string,
         state: YjsUpdate,
-        options?: { skipRebuildIfUnchanged?: boolean }
+        options?: {
+            skipRebuildIfUnchanged?: boolean;
+            deferGeometryIntegrityPoison?: boolean;
+        }
     ): { didChange: boolean } {
         if (!state?.length) {
             return { didChange: false };
@@ -4961,7 +4979,10 @@ export class PatchSyncEngine {
                 ]);
             }
         }
-        this._assertGeometryCompleteAfterConvergedState(documentId);
+        this._assertGeometryCompleteAfterConvergedState(documentId, {
+            deferGeometryIntegrityPoison:
+                options?.deferGeometryIntegrityPoison === true
+        });
         this._flushStrandedOutboxes();
         return { didChange };
     }
@@ -4969,13 +4990,37 @@ export class PatchSyncEngine {
     applyDocumentCatchUp(
         documentId: string,
         update: YjsUpdate,
+        options: ApplyDocumentCatchUpOptions
+    ): boolean;
+    applyDocumentCatchUp(
+        documentId: string,
+        update: YjsUpdate,
         _collaborationMessages?: CollaborationMessageEnvelope[],
         _remoteEntries?: ChangeLogEntry[],
-        expectedRevision?: string
+        expectedRevision?: string,
+        options?: ApplyDocumentCatchUpOptions
+    ): boolean;
+    applyDocumentCatchUp(
+        documentId: string,
+        update: YjsUpdate,
+        _collaborationMessagesOrOptions?:
+            CollaborationMessageEnvelope[] | ApplyDocumentCatchUpOptions,
+        _remoteEntries?: ChangeLogEntry[],
+        expectedRevision?: string,
+        options?: ApplyDocumentCatchUpOptions
     ): boolean {
         if (!update?.length) {
             return false;
         }
+        const isOptionsArg =
+            !!_collaborationMessagesOrOptions &&
+            !Array.isArray(_collaborationMessagesOrOptions);
+        const collaborationMessages = isOptionsArg
+            ? undefined
+            : _collaborationMessagesOrOptions;
+        const resolvedOptions = isOptionsArg
+            ? _collaborationMessagesOrOptions
+            : options;
         return this._withGlyphModelRebuild(
             'catch-up',
             this._glyphNamesForRebuildHint(documentId, _remoteEntries),
@@ -4983,9 +5028,10 @@ export class PatchSyncEngine {
                 this._applyDocumentCatchUp(
                     documentId,
                     update,
-                    _collaborationMessages,
+                    collaborationMessages,
                     _remoteEntries,
-                    expectedRevision
+                    expectedRevision,
+                    resolvedOptions
                 )
         );
     }
@@ -4995,7 +5041,8 @@ export class PatchSyncEngine {
         update: YjsUpdate,
         _collaborationMessages?: CollaborationMessageEnvelope[],
         _remoteEntries?: ChangeLogEntry[],
-        expectedRevision?: string
+        expectedRevision?: string,
+        options?: ApplyDocumentCatchUpOptions
     ): boolean {
         if (!update?.length) {
             return false;
@@ -5128,7 +5175,9 @@ export class PatchSyncEngine {
                 documentId,
                 update,
                 {
-                    skipRebuildIfUnchanged: true
+                    skipRebuildIfUnchanged: true,
+                    deferGeometryIntegrityPoison:
+                        options?.deferGeometryIntegrityPoison === true
                 }
             );
         } finally {
@@ -6247,10 +6296,16 @@ export class PatchSyncEngine {
         glyphId: string,
         glyphName: string | undefined
     ): boolean {
-        if (this._tx.kind === 'open') {
+        if (this._tx.kind !== 'idle') {
             return true;
         }
-        if (this.hasUnsentLocalUpdates(glyphDocumentId(glyphId))) {
+        const documentId = glyphDocumentId(glyphId);
+        if (
+            this.hasUnsentLocalUpdates(documentId) ||
+            (this._heldCloudDocumentCounts.get(documentId) ?? 0) > 0 ||
+            this._cloudDeliveryGates.has(documentId) ||
+            this._heldStageChains.has(documentId)
+        ) {
             return true;
         }
         // A deleted glyph's name is forgotten for its id, but history may
@@ -8437,6 +8492,10 @@ export class PatchSyncEngine {
     }
 
     private _stageHeldCloudPacket(packet: HeldCloudPacket): void {
+        this._heldCloudDocumentCounts.set(
+            packet.documentId,
+            (this._heldCloudDocumentCounts.get(packet.documentId) ?? 0) + 1
+        );
         // Every held packet advances the cursor, staged or not, so the runs
         // match the ones the flush finds.
         const groupKey = this._heldRunKey(this._heldRunCursor, packet);
@@ -8542,6 +8601,15 @@ export class PatchSyncEngine {
     }
 
     private _flushHeldCloudPackets(packets: HeldCloudPacket[]): void {
+        for (const packet of packets) {
+            const count =
+                (this._heldCloudDocumentCounts.get(packet.documentId) ?? 0) - 1;
+            if (count > 0) {
+                this._heldCloudDocumentCounts.set(packet.documentId, count);
+            } else {
+                this._heldCloudDocumentCounts.delete(packet.documentId);
+            }
+        }
         // Staging starts over with the next held packet.
         this._heldRunCursor.clear();
         // Runs, not kinds: one document's relayed and own packets keep
@@ -8770,8 +8838,11 @@ export class PatchSyncEngine {
     }
 
     /** Register a callback for committed local and remote changes. */
-    onCommittedChange(cb: CommittedChangeListener): void {
+    onCommittedChange(cb: CommittedChangeListener): () => void {
         this._committedChangeListeners.add(cb);
+        return () => {
+            this._committedChangeListeners.delete(cb);
+        };
     }
 
     /**
@@ -9269,6 +9340,7 @@ export class PatchSyncEngine {
     destroy(): void {
         this._cloudHold.flushAll();
         this._cloudHold.destroy();
+        this._heldCloudDocumentCounts.clear();
         this._editBursts.destroy();
         this._unbindBurstFinalize?.();
         this._unbindBurstFinalize = null;
@@ -15390,7 +15462,13 @@ export class PatchSyncEngine {
     ): CollabSubmitRequest[] {
         const byDocument = new Map<
             string,
-            { total: number; leaf: number; replaced: number }
+            {
+                total: number;
+                operations: Array<{
+                    value: unknown;
+                    oldValue: unknown;
+                }>;
+            }
         >();
         for (const operation of operations) {
             const applyPath = this._toYDocPath(
@@ -15400,38 +15478,49 @@ export class PatchSyncEngine {
                 operation.applyNewValue === undefined
                     ? operation.newValue
                     : operation.applyNewValue;
+            const oldValue =
+                operation.applyOldValue === undefined
+                    ? operation.oldValue
+                    : operation.applyOldValue;
             const docId = this.documentIdForPath(applyPath);
             const size = byDocument.get(docId) ?? {
                 total: 0,
-                leaf: 0,
-                replaced: 0
+                operations: []
             };
             size.total += jsonByteLength(value) + jsonByteLength(applyPath);
-            size.leaf = Math.max(size.leaf, largestLeafByteLength(value));
-            size.replaced += jsonByteLength(
-                operation.applyOldValue === undefined
-                    ? operation.oldValue
-                    : operation.applyOldValue
-            );
+            size.operations.push({ value, oldValue });
             byDocument.set(docId, size);
         }
         return [...byDocument].map(([documentId, size]) => {
             const doc = this._docForId(documentId);
-            const packetBytes =
-                size.total < MAX_YJS_PACKET_BYTES ? size.total : size.leaf;
+            let packetBytes = size.total;
+            if (size.total >= MAX_YJS_PACKET_BYTES) {
+                let largestLeaf = 0;
+                for (const item of size.operations) {
+                    largestLeaf = Math.max(
+                        largestLeaf,
+                        largestLeafByteLength(item.value)
+                    );
+                }
+                packetBytes = largestLeaf;
+            }
             const measured = measureShardBytesForSubmit({
                 lastEncodedBytes:
                     this._lastEncodedShardBytes.get(documentId) || 0,
                 packetBytes: size.total,
-                encodeFullShard: () =>
-                    doc
-                        ? Math.max(
-                              0,
-                              collectedEncodedByteLength(doc) +
-                                  size.total -
-                                  size.replaced
-                          )
-                        : size.total
+                encodeFullShard: () => {
+                    if (!doc) {
+                        return size.total;
+                    }
+                    let replaced = 0;
+                    for (const item of size.operations) {
+                        replaced += jsonByteLength(item.oldValue);
+                    }
+                    return Math.max(
+                        0,
+                        collectedEncodedByteLength(doc) + size.total - replaced
+                    );
+                }
             });
             return {
                 documentId,
@@ -16412,7 +16501,8 @@ export class PatchSyncEngine {
      * it, the document is refused.
      */
     private _assertGeometryCompleteAfterConvergedState(
-        documentId?: string
+        documentId?: string,
+        options?: ApplyDocumentCatchUpOptions
     ): void {
         let glyphNamesToCheck: Iterable<string>;
         if (documentId !== undefined) {
@@ -16448,6 +16538,12 @@ export class PatchSyncEngine {
                 try {
                     assertDrawingGeometryComplete(drawing);
                 } catch (cause) {
+                    if (
+                        options?.deferGeometryIntegrityPoison === true &&
+                        cause instanceof DrawingGeometryIntegrityError
+                    ) {
+                        throw cause;
+                    }
                     const error = new DrawingInvariantError(
                         drawingId,
                         cause instanceof Error ? cause.message : String(cause),
@@ -17065,22 +17161,9 @@ export class PatchSyncEngine {
             this._syncTopLevelFontKeyFromYDoc('first_kern_groups');
             this._syncTopLevelFontKeyFromYDoc('second_kern_groups');
         }
-        const ligatureSeeds = new Set<string>();
-        for (const glyph of fontModel.glyphs ?? []) {
-            const glyphName = typeof glyph?.name === 'string' ? glyph.name : '';
-            if (!glyphName) {
-                continue;
-            }
-            const hasMultiComponentAutoDrawing = (glyph.drawings ?? []).some(
-                (drawing: Unsafe) =>
-                    !drawing?.is_background &&
-                    drawing?.isAutomaticAlignedDrawing?.() &&
-                    (drawing?.components?.length ?? 0) >= 2
-            );
-            if (hasMultiComponentAutoDrawing) {
-                ligatureSeeds.add(glyphName);
-            }
-        }
+        const ligatureSeeds = new Set<string>(
+            listAutomaticLigatureGlyphNames(fontModel)
+        );
         if (!ligatureSeeds.size) {
             return [];
         }

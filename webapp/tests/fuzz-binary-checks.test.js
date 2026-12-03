@@ -12,7 +12,8 @@ const {
     parseFvar,
     parseAvar,
     serializeDrawableOutline,
-    sfntHasGsubFeatureVariations
+    sfntHasGsubFeatureVariations,
+    hashDocumentSetWithCache
 } = require('./helpers/fuzz-binary-checks');
 
 const rect = (x0, y0, x1, y1) => ({
@@ -1015,5 +1016,91 @@ describe('decomposed negative-determinant component winding (seed 43003)', () =>
         const normalCw = modelContours([{ closed: true, nodes: cwNodes }]);
         expect(normalCw[0].area).toBeLessThan(0);
         expect(compareContours(normalCw, compiled).length).toBeGreaterThan(0);
+    });
+});
+
+describe('hashDocumentSetWithCache (SY-6)', () => {
+    const fakeHash = (calls) => async (bytes) => {
+        calls.push(bytes.byteLength);
+        let h = 2166136261;
+        for (let i = 0; i < bytes.length; i += 1) {
+            h ^= bytes[i];
+            h = Math.imul(h, 16777619);
+        }
+        return `${bytes.byteLength}:${(h >>> 0).toString(16).padStart(8, '0')}`;
+    };
+
+    it('reuses cached per-shard digests for unchanged Uint8Array references and re-hashes only mutated shards', async () => {
+        const cache = new WeakMap();
+        const core = new Uint8Array([1, 2, 3, 4]);
+        const glyphA = new Uint8Array([10, 20, 30]);
+        const glyphB = new Uint8Array([40, 50, 60, 70, 80]);
+
+        const calls1 = [];
+        const digest1 = await hashDocumentSetWithCache(
+            [
+                { documentId: 'glyph:b', bytes: glyphB },
+                { documentId: 'font-core', bytes: core },
+                { documentId: 'glyph:a', bytes: glyphA }
+            ],
+            fakeHash(calls1),
+            cache
+        );
+        // 3 shards + 1 manifest hash.
+        expect(calls1).toHaveLength(4);
+
+        // Same references in different order: 0 shard re-hashes, only 1 manifest hash, identical digest.
+        const calls2 = [];
+        const digest2 = await hashDocumentSetWithCache(
+            [
+                { documentId: 'font-core', bytes: core },
+                { documentId: 'glyph:a', bytes: glyphA },
+                { documentId: 'glyph:b', bytes: glyphB }
+            ],
+            fakeHash(calls2),
+            cache
+        );
+        expect(calls2).toHaveLength(1);
+        expect(digest2).toBe(digest1);
+
+        // Replacing one shard with a new Uint8Array re-hashes only that shard + manifest.
+        const glyphAUpdated = new Uint8Array([10, 20, 99]);
+        const calls3 = [];
+        const digest3 = await hashDocumentSetWithCache(
+            [
+                { documentId: 'font-core', bytes: core },
+                { documentId: 'glyph:a', bytes: glyphAUpdated },
+                { documentId: 'glyph:b', bytes: glyphB }
+            ],
+            fakeHash(calls3),
+            cache
+        );
+        expect(calls3).toHaveLength(2);
+        expect(digest3).not.toBe(digest1);
+
+        // FH-60 isolation: slicing a shard for transfer never detaches/invalidates the cached original.
+        const transferCopy = core.slice();
+        transferCopy[0] = 255;
+        const calls4 = [];
+        const digest4 = await hashDocumentSetWithCache(
+            [
+                { documentId: 'font-core', bytes: core },
+                { documentId: 'glyph:a', bytes: glyphAUpdated },
+                { documentId: 'glyph:b', bytes: glyphB }
+            ],
+            fakeHash(calls4),
+            cache
+        );
+        expect(calls4).toHaveLength(1);
+        expect(digest4).toBe(digest3);
+    });
+
+    it('returns null for empty or null document sets', async () => {
+        const calls = [];
+        expect(
+            await hashDocumentSetWithCache(null, fakeHash(calls))
+        ).toBeNull();
+        expect(await hashDocumentSetWithCache([], fakeHash(calls))).toBeNull();
+        expect(calls).toHaveLength(0);
     });
 });

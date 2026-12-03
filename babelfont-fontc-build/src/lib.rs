@@ -3861,6 +3861,47 @@ fn subset_has_gpos_partner_for_anchors(
     false
 }
 
+fn collect_component_transitive_anchor_names(
+    base_font: &babelfont::Font,
+    seed_refs: &[&str],
+    out: &mut HashSet<String>,
+) {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = seed_refs.to_vec();
+    while let Some(glyph_name) = stack.pop() {
+        if !visited.insert(glyph_name) {
+            continue;
+        }
+        let Some(glyph) = base_font.glyphs.get(glyph_name) else {
+            continue;
+        };
+        for layer in &glyph.layers {
+            if layer.is_background {
+                continue;
+            }
+            for anchor in &layer.anchors {
+                out.insert(anchor.name.clone());
+            }
+            for shape in &layer.shapes {
+                if let babelfont::Shape::Component(comp) = shape {
+                    if !visited.contains(comp.reference.as_str()) {
+                        stack.push(comp.reference.as_str());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn component_transforms_differ(
+    existing: &babelfont::Component,
+    incoming: &babelfont::Component,
+) -> bool {
+    let a = existing.transform.as_affine().as_coeffs();
+    let b = incoming.transform.as_affine().as_coeffs();
+    a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 1e-6)
+}
+
 fn overlay_layers_change_anchors(
     base_font: &babelfont::Font,
     overlay_layers: &[(LayerTarget, serde_json::Value)],
@@ -3877,6 +3918,70 @@ fn overlay_layers_change_anchors(
         else {
             return true;
         };
+        // Check whether any component reference or transform changed on this
+        // layer: `fontc` propagates component anchors onto composites using
+        // the composite's component transform, so moving/replacing a component
+        // moves the composite's propagated `GPOS` anchor even when the
+        // composite itself defines zero explicit anchors.
+        if let Some(shapes_arr) = layer_json.get("shapes").and_then(|v| v.as_array()) {
+            let existing_components: Vec<&babelfont::Component> = existing_layer
+                .shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    babelfont::Shape::Component(comp) => Some(comp),
+                    _ => None,
+                })
+                .collect();
+            let incoming_component_jsons: Vec<&serde_json::Value> = shapes_arr
+                .iter()
+                .filter(|shape| shape.get("reference").and_then(|r| r.as_str()).is_some())
+                .collect();
+            if !existing_components.is_empty() || !incoming_component_jsons.is_empty() {
+                let mut incoming_parsed: Vec<babelfont::Component> =
+                    Vec::with_capacity(incoming_component_jsons.len());
+                let mut parse_failed = false;
+                for shape_json in &incoming_component_jsons {
+                    match serde_json::from_value::<babelfont::Component>((*shape_json).clone()) {
+                        Ok(comp) => incoming_parsed.push(comp),
+                        Err(_) => {
+                            parse_failed = true;
+                            break;
+                        }
+                    }
+                }
+                let components_changed = parse_failed
+                    || existing_components.len() != incoming_parsed.len()
+                    || existing_components.iter().zip(incoming_parsed.iter()).any(
+                        |(existing, incoming)| {
+                            existing.reference != incoming.reference
+                                || component_transforms_differ(existing, incoming)
+                        },
+                    );
+                if components_changed {
+                    let mut refs: Vec<&str> = existing_components
+                        .iter()
+                        .map(|comp| comp.reference.as_str())
+                        .collect();
+                    for comp in &incoming_parsed {
+                        refs.push(comp.reference.as_str());
+                    }
+                    if parse_failed {
+                        for shape_json in &incoming_component_jsons {
+                            if let Some(reference) =
+                                shape_json.get("reference").and_then(|r| r.as_str())
+                            {
+                                refs.push(reference);
+                            }
+                        }
+                    }
+                    collect_component_transitive_anchor_names(
+                        base_font,
+                        &refs,
+                        &mut changed_anchor_names,
+                    );
+                }
+            }
+        }
         // Sparse overlay snapshots may omit `anchors` when untouched;
         // `apply_sparse_layer_json_to_cached_layer` preserves `existing_layer.anchors`
         // in that case, so do not treat omission as deleting every anchor.
@@ -10367,23 +10472,55 @@ pub fn get_glyphs_json_batch(glyph_names_json: &str) -> Result<String, JsValue> 
     let font = get_or_rebuild_font_cache()?;
     let matched: Vec<&babelfont::Glyph> = {
         let index_guard = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
-        let mut out = Vec::with_capacity(glyph_names.len());
-        for name in &glyph_names {
-            if let Some(idx) = index_guard.as_ref().and_then(|map| map.get(name)).copied() {
-                if let Some(glyph) = font
-                    .glyphs
-                    .get_by_index(idx)
+        if let Some(index_map) = index_guard.as_ref() {
+            let mut out: Vec<Option<&babelfont::Glyph>> = Vec::with_capacity(glyph_names.len());
+            let mut unresolved: Vec<(usize, &str)> = Vec::new();
+            for name in &glyph_names {
+                if let Some(glyph) = index_map
+                    .get(name)
+                    .copied()
+                    .and_then(|idx| font.glyphs.get_by_index(idx))
                     .filter(|glyph| glyph.name.as_str() == name.as_str())
                 {
-                    out.push(glyph);
-                    continue;
+                    out.push(Some(glyph));
+                } else {
+                    unresolved.push((out.len(), name.as_str()));
+                    out.push(None);
                 }
             }
-            if let Some(glyph) = font.glyphs.get(name.as_str()) {
-                out.push(glyph);
+            drop(index_guard);
+            if !unresolved.is_empty() {
+                if unresolved.len() <= 4 {
+                    for (slot, name) in unresolved {
+                        out[slot] = font.glyphs.get(name);
+                    }
+                } else {
+                    let local_index: HashMap<&str, &babelfont::Glyph> = font
+                        .glyphs
+                        .iter()
+                        .map(|glyph| (glyph.name.as_str(), glyph))
+                        .collect();
+                    for (slot, name) in unresolved {
+                        out[slot] = local_index.get(name).copied();
+                    }
+                }
             }
+            out.into_iter().flatten().collect()
+        } else {
+            drop(index_guard);
+            let local_index: HashMap<&str, &babelfont::Glyph> = font
+                .glyphs
+                .iter()
+                .map(|glyph| (glyph.name.as_str(), glyph))
+                .collect();
+            let mut out = Vec::with_capacity(glyph_names.len());
+            for name in &glyph_names {
+                if let Some(&glyph) = local_index.get(name.as_str()) {
+                    out.push(glyph);
+                }
+            }
+            out
         }
-        out
     };
     serde_json::to_string(&matched)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize glyph batch: {}", e)))
@@ -27017,6 +27154,172 @@ mod tests {
             Some(720),
             "overlaid advance width must match preview overlay in subsetted compile"
         );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m44_cm1_composite_component_transform_overlay_detects_propagated_gpos_anchor() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.masters.push(babelfont::Master::new(
+            "Regular",
+            "m0",
+            babelfont::DesignLocation::new(),
+        ));
+
+        // Base glyph `a` with `top` anchor.
+        let mut a = babelfont::Glyph::new("a");
+        a.exported = true;
+        let mut a_layer = babelfont::Layer::new(500.0);
+        a_layer.id = Some("m0".to_string());
+        a_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        a_layer.anchors.push(babelfont::Anchor {
+            x: 250.0,
+            y: 500.0,
+            name: "top".to_string(),
+            format_specific: Default::default(),
+            id: None,
+        });
+        a.layers.push(a_layer);
+        font.glyphs.push(a);
+
+        // Composite glyph `adieresis` with NO explicit anchors, referencing `a`.
+        let mut adieresis = babelfont::Glyph::new("adieresis");
+        adieresis.exported = true;
+        let mut ad_layer = babelfont::Layer::new(500.0);
+        ad_layer.id = Some("m0".to_string());
+        ad_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        ad_layer
+            .shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("a"),
+                transform: Default::default(),
+                location: Default::default(),
+                format_specific: Default::default(),
+                id: None,
+            }));
+        adieresis.layers.push(ad_layer);
+        font.glyphs.push(adieresis);
+
+        // Mark glyph `acutecomb` with partner `_top` anchor.
+        let mut acute = babelfont::Glyph::new("acutecomb");
+        acute.exported = true;
+        let mut acute_layer = babelfont::Layer::new(0.0);
+        acute_layer.id = Some("m0".to_string());
+        acute_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        acute_layer.anchors.push(babelfont::Anchor {
+            x: 0.0,
+            y: 500.0,
+            name: "_top".to_string(),
+            format_specific: Default::default(),
+            id: None,
+        });
+        acute.layers.push(acute_layer);
+        font.glyphs.push(acute);
+
+        let target = LayerTarget {
+            glyph_name: "adieresis".to_string(),
+            layer_id: "m0".to_string(),
+        };
+
+        // 1. Unchanged component transform + empty anchors -> stays fast-patch eligible.
+        let unchanged_overlay = vec![(
+            target.clone(),
+            serde_json::json!({
+                "id": "m0",
+                "width": 500.0,
+                "anchors": [],
+                "shapes": [{
+                    "reference": "a",
+                    "transform": { "translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0] }
+                }]
+            }),
+        )];
+        assert!(
+            !overlay_layers_change_anchors(&font, &unchanged_overlay),
+            "unchanged component transform must not force GPOS fallback"
+        );
+
+        // 2. Shifted component transform + empty anchors -> must detect propagated `top` anchor!
+        let shifted_overlay = vec![(
+            target.clone(),
+            serde_json::json!({
+                "id": "m0",
+                "width": 540.0,
+                "anchors": [],
+                "shapes": [{
+                    "reference": "a",
+                    "transform": { "translation": [40.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0] }
+                }]
+            }),
+        )];
+        assert!(
+            overlay_layers_change_anchors(&font, &shifted_overlay),
+            "shifted composite component transform must trigger GPOS recompile when mark partner exists"
+        );
+
+        // 3. Without any `_top` mark partner in the subset, fast-patch remains eligible.
+        let mut font_without_mark = font.clone();
+        font_without_mark
+            .glyphs
+            .0
+            .retain(|g| g.name.as_str() != "acutecomb");
+        assert!(
+            !overlay_layers_change_anchors(&font_without_mark, &shifted_overlay),
+            "composite shift without a GPOS anchor partner in subset must stay fast-patch eligible"
+        );
+    }
+
+    #[test]
+    fn m44_cm4_get_glyphs_json_batch_cold_and_stale_index_preserves_order() {
+        reset_ydoc_set();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.masters.push(babelfont::Master::new(
+            "Regular",
+            "m0",
+            babelfont::DesignLocation::new(),
+        ));
+        for name in ["A", "B", "C", "D", "E", "F"] {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = true;
+            let mut l = babelfont::Layer::new(500.0);
+            l.id = Some("m0".to_string());
+            l.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+            g.layers.push(l);
+            font.glyphs.push(g);
+        }
+        let font_json = serde_json::to_string(&font).expect("serialize font");
+        store_font(&font_json).expect("store_font");
+
+        // 1. Cold CANONICAL_GLYPH_INDEX_CACHE (None -> single O(N) local HashMap fallback).
+        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
+        let cold_json = get_glyphs_json_batch(r#"["F","B","missing","A"]"#)
+            .expect("get_glyphs_json_batch cold");
+        let cold_glyphs: Vec<serde_json::Value> =
+            serde_json::from_str(&cold_json).expect("parse cold batch");
+        let cold_names: Vec<&str> = cold_glyphs
+            .iter()
+            .filter_map(|g| g.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(cold_names, vec!["F", "B", "A"]);
+
+        // 2. Stale/corrupted CANONICAL_GLYPH_INDEX_CACHE (>4 misses -> O(N) local fallback, CW-80).
+        let mut stale = HashMap::new();
+        for name in ["A", "B", "C", "D", "E", "F"] {
+            stale.insert(name.to_string(), 0usize);
+        }
+        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(stale);
+        let stale_json = get_glyphs_json_batch(r#"["F","E","D","C","B","A"]"#)
+            .expect("get_glyphs_json_batch stale");
+        let stale_glyphs: Vec<serde_json::Value> =
+            serde_json::from_str(&stale_json).expect("parse stale batch");
+        let stale_names: Vec<&str> = stale_glyphs
+            .iter()
+            .filter_map(|g| g.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(stale_names, vec!["F", "E", "D", "C", "B", "A"]);
+
         reset_ydoc_set();
     }
 }

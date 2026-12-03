@@ -1116,6 +1116,7 @@ export const cloudPluginCatchUpMethods = {
                     return;
                 }
                 let settleTargets = targets;
+                const deferredGeometryRetryIds: string[] = [];
                 if (failure) {
                     const outcome = catchUpBatchOutcome(failure);
                     if (outcome) {
@@ -1127,11 +1128,21 @@ export const cloudPluginCatchUpMethods = {
                     // A gap, a broken document or a drawing that breaks
                     // its invariants is not retried: it is surfaced and
                     // that document stops here. Only that one.
-                    const stopped = outcome
+                    // Exception (FG-2): `DrawingGeometryIntegrityError` on a
+                    // mid-part catch-up is boundedly retried up to
+                    // `MAX_CATCH_UP_RETRIES` (matching `_settleOneGlyphCatchUp`)
+                    // before marking the glyph terminally broken.
+                    const isCatchUpTerminalCandidate = (
+                        error: unknown
+                    ): boolean =>
+                        isTerminalDocumentError(error) ||
+                        (error instanceof Error &&
+                            error.name === 'DrawingGeometryIntegrityError');
+                    const terminalCandidates = outcome
                         ? outcome.failed.filter((entry) =>
-                              isTerminalDocumentError(entry.error)
+                              isCatchUpTerminalCandidate(entry.error)
                           )
-                        : isTerminalDocumentError(failure)
+                        : isCatchUpTerminalCandidate(failure)
                           ? targets.map((target) => ({
                                 documentId: target.documentId,
                                 error:
@@ -1140,11 +1151,59 @@ export const cloudPluginCatchUpMethods = {
                                         : new Error(String(failure))
                             }))
                           : [];
-                    if (stopped.length) {
-                        const stoppedIds = new Set(
-                            stopped.map((entry) => entry.documentId)
+                    const stopped: Array<{ documentId: string; error: Error }> =
+                        [];
+                    const retryableGeometry: Array<{
+                        documentId: string;
+                        error: Error;
+                        nextAttempts: number;
+                    }> = [];
+                    for (const entry of terminalCandidates) {
+                        const isGeometryIntegrity =
+                            entry.error.name ===
+                            'DrawingGeometryIntegrityError';
+                        const nextAttempts =
+                            (this._glyphCatchUpAttempts.get(entry.documentId) ??
+                                0) + 1;
+                        if (
+                            isGeometryIntegrity &&
+                            nextAttempts < MAX_CATCH_UP_RETRIES
+                        ) {
+                            retryableGeometry.push({
+                                ...entry,
+                                nextAttempts
+                            });
+                        } else {
+                            stopped.push(entry);
+                        }
+                    }
+                    const handledIds = new Set<string>();
+                    for (const entry of retryableGeometry) {
+                        handledIds.add(entry.documentId);
+                        const retryGlyphId =
+                            glyphIdFromDocumentId(entry.documentId) ?? '';
+                        this._glyphCatchUpAgain.delete(entry.documentId);
+                        this._glyphCatchUpInFlight.delete(entry.documentId);
+                        bridge.noteGlyphCatchUpInFlight?.(
+                            entry.documentId,
+                            false
                         );
+                        bridge.noteGlyphCatchUpPending?.(
+                            entry.documentId,
+                            false
+                        );
+                        if (retryGlyphId) {
+                            this._glyphCatchUpForceBody?.add(retryGlyphId);
+                            this._glyphCatchUpAttempts?.set(
+                                entry.documentId,
+                                entry.nextAttempts
+                            );
+                            deferredGeometryRetryIds.push(retryGlyphId);
+                        }
+                    }
+                    if (stopped.length) {
                         for (const entry of stopped) {
+                            handledIds.add(entry.documentId);
                             const stoppedGlyphId =
                                 glyphIdFromDocumentId(entry.documentId) ?? '';
                             this._glyphCatchUpInFlight.delete(entry.documentId);
@@ -1184,8 +1243,10 @@ export const cloudPluginCatchUpMethods = {
                                 entry.error
                             );
                         }
+                    }
+                    if (handledIds.size) {
                         settleTargets = targets.filter(
-                            (target) => !stoppedIds.has(target.documentId)
+                            (target) => !handledIds.has(target.documentId)
                         );
                     }
                 }
@@ -1194,7 +1255,8 @@ export const cloudPluginCatchUpMethods = {
                         this,
                         bridge,
                         settleTargets,
-                        reachedTail
+                        reachedTail,
+                        deferredGeometryRetryIds
                     );
                 } catch (error) {
                     // Settling settles each glyph on its own; what still
@@ -1222,9 +1284,11 @@ export const cloudPluginCatchUpMethods = {
         this: CloudPluginCatchUpHost,
         bridge: PatchSyncEngine,
         targets: Array<{ documentId: string; expectedRevision?: string }>,
-        reachedTail: Set<string>
+        reachedTail: Set<string>,
+        initialRetryIds: string[] = []
     ): void {
-        const retryIds: string[] = [];
+        const retryIds: string[] = [...initialRetryIds];
+        const rerunIds: string[] = [];
         const workingSetBatch =
             bridge.hasSparseWorkingSet?.() === true
                 ? {
@@ -1243,8 +1307,8 @@ export const cloudPluginCatchUpMethods = {
                 bridge.noteGlyphCatchUpPending?.(target.documentId, false);
                 const rerunGlyphId =
                     glyphIdFromDocumentId(target.documentId) ?? '';
-                if (rerunGlyphId && !retryIds.includes(rerunGlyphId)) {
-                    retryIds.push(rerunGlyphId);
+                if (rerunGlyphId && !rerunIds.includes(rerunGlyphId)) {
+                    rerunIds.push(rerunGlyphId);
                 }
             }
             this._glyphCatchUpInFlight.delete(target.documentId);
@@ -1275,7 +1339,8 @@ export const cloudPluginCatchUpMethods = {
         cloudPluginCatchUpMethods._finishGlyphCatchUpSettle.call(
             this,
             bridge,
-            retryIds
+            retryIds,
+            rerunIds
         );
     },
 
@@ -1501,7 +1566,8 @@ export const cloudPluginCatchUpMethods = {
     _finishGlyphCatchUpSettle(
         this: CloudPluginCatchUpHost,
         bridge: PatchSyncEngine,
-        retryIds: string[]
+        retryIds: string[],
+        rerunIds: string[] = []
     ): void {
         const retrySet = new Set(retryIds);
         for (const documentId of [...this._glyphCatchUpAgain]) {
@@ -1516,12 +1582,32 @@ export const cloudPluginCatchUpMethods = {
                 retryIds.push(glyphId);
             }
         }
+        const immediateRerunIds = rerunIds.filter((glyphId) => {
+            if (!glyphId || retrySet.has(glyphId)) {
+                return false;
+            }
+            const state = this._glyphCatchUpStates?.get(
+                glyphDocumentId(glyphId)
+            );
+            return state?.kind !== 'terminal';
+        });
         if (bridge.hasSparseWorkingSet?.()) {
             this._scheduleResidentClosureHydration();
         }
         window.dispatchEvent(
             new CustomEvent(CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT)
         );
+        if (immediateRerunIds.length && this._liveSession) {
+            const session = this._liveSession;
+            queueMicrotask(() => {
+                if (this._liveSession !== session) {
+                    return;
+                }
+                this._enqueueGlyphCatchUp(immediateRerunIds, {
+                    includeUnloaded: true
+                });
+            });
+        }
         if (retryIds.length) {
             this._scheduleGlyphCatchUpRetry(retryIds);
         }

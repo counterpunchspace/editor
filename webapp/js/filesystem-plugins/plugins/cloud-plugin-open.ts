@@ -68,6 +68,9 @@ export type OpenAssetState =
           assetId: string;
           generation: number;
           sparseHydration: boolean;
+          attempt: number;
+          deadline: number;
+          timer: ReturnType<typeof setTimeout> | null;
           cancel: () => void;
       }
     | {
@@ -75,6 +78,8 @@ export type OpenAssetState =
           assetId: string;
           generation: number;
           sparseHydration: boolean;
+          attempt: number;
+          deadline: number;
           promise: Promise<void> | null;
           cancel: () => void;
       };
@@ -107,7 +112,7 @@ export interface CloudPluginOpenHost {
     ): Promise<void>;
     _ensureCloudUser(options: { allowSignInPrompt: boolean }): Promise<unknown>;
     _ensureCloudSizePolicy(): Promise<unknown>;
-    _disconnectCurrent(): void;
+    _disconnectCurrent(options?: { preserveOpeningState?: boolean }): void;
     _fetchAssetLimits(assetId: string): Promise<unknown>;
     _fetchRoomToken(
         assetId: string
@@ -150,68 +155,83 @@ export const cloudPluginOpenMethods = {
         this._cancelOpenRetry();
         const sparseHydration = options?.sparseHydration === true;
         const deadline = Date.now() + OPEN_RETRY_DEADLINE_MS;
-        let attempt = 0;
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        let cancelled = false;
-        let inFlight = false;
         const onOnline = (): void => {
             void run();
         };
-        const cleanup = (): void => {
-            cancelled = true;
-            if (timer) {
-                clearTimeout(timer);
-                timer = null;
-            }
-            window.removeEventListener('online', onOnline);
+        const isOwnedRetryState = (): boolean => {
+            const state = this._openAssetState;
+            return (
+                (state?.kind === 'retry-scheduled' ||
+                    state?.kind === 'retrying') &&
+                state.cancel === cleanup
+            );
+        };
+        const clearScheduledTimer = (): void => {
+            const state = this._openAssetState;
             if (
-                (this._openAssetState?.kind === 'retry-scheduled' ||
-                    this._openAssetState?.kind === 'retrying') &&
-                this._openAssetState.cancel === cleanup
+                state?.kind === 'retry-scheduled' &&
+                state.cancel === cleanup &&
+                state.timer !== null
             ) {
+                clearTimeout(state.timer);
+                state.timer = null;
+            }
+        };
+        const cleanup = (): void => {
+            clearScheduledTimer();
+            window.removeEventListener('online', onOnline);
+            if (isOwnedRetryState()) {
                 this._openAssetState = {
                     kind: 'idle',
                     generation: this._openGeneration ?? 0
                 };
             }
         };
-        const schedule = (): void => {
-            if (timer) {
-                clearTimeout(timer);
-                timer = null;
-            }
-            if (cancelled || Date.now() > deadline) {
+        const schedule = (attempt: number): void => {
+            clearScheduledTimer();
+            if (Date.now() > deadline) {
                 cleanup();
                 return;
             }
-            this._openAssetState = {
-                kind: 'retry-scheduled',
-                assetId,
-                generation: this._openGeneration ?? 0,
-                sparseHydration,
-                cancel: cleanup
-            };
             const delay = Math.min(
                 OPEN_RETRY_BASE_MS * 2 ** attempt,
                 OPEN_RETRY_MAX_MS
             );
-            attempt += 1;
-            timer = setTimeout(() => void run(), delay);
+            const scheduled: Extract<
+                OpenAssetState,
+                { kind: 'retry-scheduled' }
+            > = {
+                kind: 'retry-scheduled',
+                assetId,
+                generation: this._openGeneration ?? 0,
+                sparseHydration,
+                attempt: attempt + 1,
+                deadline,
+                timer: null,
+                cancel: cleanup
+            };
+            scheduled.timer = setTimeout(() => {
+                if (this._openAssetState === scheduled) {
+                    scheduled.timer = null;
+                }
+                void run();
+            }, delay);
+            this._openAssetState = scheduled;
         };
         const run = async (): Promise<void> => {
-            if (cancelled || inFlight) {
+            const state = this._openAssetState;
+            if (state?.kind !== 'retry-scheduled' || state.cancel !== cleanup) {
                 return;
             }
-            if (timer) {
-                clearTimeout(timer);
-                timer = null;
-            }
-            inFlight = true;
+            clearScheduledTimer();
+            const attempt = state.attempt;
             this._openAssetState = {
                 kind: 'retrying',
                 assetId,
                 generation: this._openGeneration ?? 0,
                 sparseHydration,
+                attempt,
+                deadline,
                 promise: null,
                 cancel: cleanup
             };
@@ -223,20 +243,19 @@ export const cloudPluginOpenMethods = {
                 cleanup();
             } catch (error) {
                 if (
-                    !cancelled &&
+                    isOwnedRetryState() &&
                     (isCloudNetworkFailure(error) ||
-                        (await this._authFailureIsUnreachableBackend(error)))
+                        (await this._authFailureIsUnreachableBackend(error))) &&
+                    isOwnedRetryState()
                 ) {
-                    schedule();
+                    schedule(attempt);
                 } else {
                     cleanup();
                 }
-            } finally {
-                inFlight = false;
             }
         };
         window.addEventListener('online', onOnline);
-        schedule();
+        schedule(0);
     },
     /**
      * "Authentication required" is also what an unreachable website looks like
@@ -288,12 +307,12 @@ export const cloudPluginOpenMethods = {
         ) {
             return existingState.promise;
         }
-        const retryCancel =
+        const retryingState =
             existingState?.kind === 'retrying' &&
             existingState.assetId === assetId
-                ? existingState.cancel
+                ? existingState
                 : null;
-        if (!retryCancel) {
+        if (!retryingState) {
             this._cancelOpenRetry();
         }
 
@@ -315,14 +334,16 @@ export const cloudPluginOpenMethods = {
             openGenerationRef
         });
         this._pendingSparseHydration = false;
-        this._openAssetState = retryCancel
+        this._openAssetState = retryingState
             ? {
                   kind: 'retrying',
                   assetId,
                   generation: openGenerationRef.current,
                   sparseHydration: requestedSparseHydration,
+                  attempt: retryingState.attempt,
+                  deadline: retryingState.deadline,
                   promise: openPromise,
-                  cancel: retryCancel
+                  cancel: retryingState.cancel
               }
             : {
                   kind: 'opening',
@@ -341,7 +362,7 @@ export const cloudPluginOpenMethods = {
                 error instanceof Error ? error.message : String(error);
             if (
                 this._openGeneration === openGenerationRef.current &&
-                !retryCancel &&
+                !retryingState &&
                 (isCloudNetworkFailure(error) ||
                     (await this._authFailureIsUnreachableBackend(error))) &&
                 this._openGeneration === openGenerationRef.current
@@ -406,7 +427,7 @@ export const cloudPluginOpenMethods = {
             void window.fontManager?.updateFontDisplay?.();
         });
 
-        this._disconnectCurrent();
+        this._disconnectCurrent({ preserveOpeningState: true });
         expectedGeneration = this._openGeneration ?? 0;
         if (options?.openGenerationRef) {
             options.openGenerationRef.current = expectedGeneration;

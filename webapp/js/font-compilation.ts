@@ -683,6 +683,17 @@ export type ReplaceFlushState =
           promise: Promise<unknown>;
       };
 
+export type StoreFontJsonState =
+    | { kind: 'idle' }
+    | {
+          kind: 'storing';
+          requestId: number;
+          fingerprint: string;
+          promise: Promise<unknown>;
+          lastStoredFingerprint: string | null;
+      }
+    | { kind: 'stored'; fingerprint: string };
+
 type WorkerDocumentMutationType =
     | 'storeFontJson'
     | 'seedYdoc'
@@ -705,9 +716,7 @@ export class FontCompilation {
         }
     >;
     compilationId: number;
-    private lastStoredFontJsonFingerprint: string | null;
-    pendingStoreFontJsonPromise: Promise<any> | null;
-    pendingStoreFontJsonPayload: string | null;
+    private _storeFontJsonState: StoreFontJsonState;
     lastEditingSubsetKey: string | null;
     private _workerDocCacheState: WorkerDocCacheState;
     pendingWorkerDocumentSync: Promise<void>;
@@ -725,9 +734,7 @@ export class FontCompilation {
         this.connectInterpolation = options?.connectInterpolation ?? true;
         this.pendingCompilations = new Map();
         this.compilationId = 0;
-        this.lastStoredFontJsonFingerprint = null;
-        this.pendingStoreFontJsonPromise = null;
-        this.pendingStoreFontJsonPayload = null;
+        this._storeFontJsonState = { kind: 'idle' };
         this.lastEditingSubsetKey = null;
         this._workerDocCacheState = {
             kind: 'unseeded',
@@ -1020,11 +1027,14 @@ export class FontCompilation {
             return;
         }
         if (state.kind === 'poisoned') {
-            if (messageType === 'storeFontJson' && state.inFlight === 0) {
+            if (messageType === 'storeFontJson') {
+                // Bump replaceEpoch to fence any still-in-flight pre-poison
+                // mutation so its resolution cannot clobber this recovery,
+                // matching seedYdoc.
                 this._workerDocCacheState = {
                     kind: 'mutating',
                     epoch: state.epoch,
-                    replaceEpoch: state.replaceEpoch,
+                    replaceEpoch: state.replaceEpoch + 1,
                     seeded: false,
                     inFlight: 1,
                     queuedMirrors: 0,
@@ -1221,25 +1231,103 @@ export class FontCompilation {
         };
     }
 
+    /** Current explicit state of the `storeFontJson` dedup/in-flight lifecycle. */
+    get storeFontJsonState(): StoreFontJsonState {
+        return this._storeFontJsonState;
+    }
+
+    /** Thin projection of any in-flight `storeFontJson` promise. */
+    get pendingStoreFontJsonPromise(): Promise<unknown> | null {
+        return this._storeFontJsonState.kind === 'storing'
+            ? this._storeFontJsonState.promise
+            : null;
+    }
+
+    set pendingStoreFontJsonPromise(promise: Promise<unknown> | null) {
+        if (promise === null) {
+            if (this._storeFontJsonState.kind === 'storing') {
+                const prev = this._storeFontJsonState.lastStoredFingerprint;
+                this._storeFontJsonState = prev
+                    ? { kind: 'stored', fingerprint: prev }
+                    : { kind: 'idle' };
+            }
+            return;
+        }
+        if (this._storeFontJsonState.kind === 'storing') {
+            this._storeFontJsonState = {
+                ...this._storeFontJsonState,
+                promise
+            };
+        }
+    }
+
+    /** Thin projection of the in-flight `storeFontJson` payload fingerprint. */
+    get pendingStoreFontJsonPayload(): string | null {
+        return this._storeFontJsonState.kind === 'storing'
+            ? this._storeFontJsonState.fingerprint
+            : null;
+    }
+
+    set pendingStoreFontJsonPayload(payload: string | null) {
+        if (payload === null) {
+            if (this._storeFontJsonState.kind === 'storing') {
+                const prev = this._storeFontJsonState.lastStoredFingerprint;
+                this._storeFontJsonState = prev
+                    ? { kind: 'stored', fingerprint: prev }
+                    : { kind: 'idle' };
+            }
+            return;
+        }
+        if (this._storeFontJsonState.kind === 'storing') {
+            const fingerprint = payload.startsWith(FONT_JSON_FINGERPRINT_PREFIX)
+                ? payload
+                : fingerprintFontJson(payload);
+            this._storeFontJsonState = {
+                ...this._storeFontJsonState,
+                fingerprint
+            };
+        }
+    }
+
     /**
      * Compatibility accessor for `storeFontJson` dedup state. Stores only a
      * compact 64-bit + length fingerprint so multi-MB raw JSON strings are
      * never retained on the main-thread heap.
      */
     get lastStoredFontJson(): string | null {
-        return this.lastStoredFontJsonFingerprint;
+        const state = this._storeFontJsonState;
+        if (state.kind === 'stored') {
+            return state.fingerprint;
+        }
+        if (state.kind === 'storing') {
+            return state.lastStoredFingerprint;
+        }
+        return null;
     }
 
     set lastStoredFontJson(value: string | null) {
         if (!value) {
-            this.lastStoredFontJsonFingerprint = null;
+            if (this._storeFontJsonState.kind === 'storing') {
+                this._storeFontJsonState = {
+                    ...this._storeFontJsonState,
+                    lastStoredFingerprint: null
+                };
+            } else {
+                this._storeFontJsonState = { kind: 'idle' };
+            }
             return;
         }
-        this.lastStoredFontJsonFingerprint = value.startsWith(
-            FONT_JSON_FINGERPRINT_PREFIX
-        )
+        const fingerprint = value.startsWith(FONT_JSON_FINGERPRINT_PREFIX)
             ? value
             : fingerprintFontJson(value);
+        if (this._storeFontJsonState.kind === 'storing') {
+            this._storeFontJsonState = {
+                ...this._storeFontJsonState,
+                lastStoredFingerprint: fingerprint
+            };
+        } else {
+            this._storeFontJsonState = { kind: 'stored', fingerprint };
+        }
     }
 
     /** Mark whether editing compiles may rely on the worker's current document cache. */
@@ -2367,10 +2455,8 @@ export class FontCompilation {
             epoch: this._workerDocCacheState.epoch + 1,
             replaceEpoch: this._workerDocCacheState.replaceEpoch + 1
         };
-        this.lastStoredFontJson = null;
+        this._storeFontJsonState = { kind: 'idle' };
         this.lastEditingSubsetKey = null;
-        this.pendingStoreFontJsonPromise = null;
-        this.pendingStoreFontJsonPayload = null;
         this.pendingWorkerDocumentReplaces.clear();
         this.pendingWorkerDocumentReaders.clear();
         this._replaceFlushState = { kind: 'idle' };
@@ -2512,7 +2598,7 @@ export class FontCompilation {
             if (
                 !forceStore &&
                 storeFontJsonFingerprint &&
-                storeFontJsonFingerprint === this.lastStoredFontJsonFingerprint
+                storeFontJsonFingerprint === this.lastStoredFontJson
             ) {
                 timelineMark(
                     'fontCompilation.workerMessage.storeFontJson.skippedCached'
@@ -2528,13 +2614,14 @@ export class FontCompilation {
             if (
                 !forceStore &&
                 storeFontJsonFingerprint &&
-                this.pendingStoreFontJsonPromise &&
-                storeFontJsonFingerprint === this.pendingStoreFontJsonPayload
+                this._storeFontJsonState.kind === 'storing' &&
+                storeFontJsonFingerprint ===
+                    this._storeFontJsonState.fingerprint
             ) {
                 timelineMark(
                     'fontCompilation.workerMessage.storeFontJson.joinedInFlight'
                 );
-                return this.pendingStoreFontJsonPromise;
+                return this._storeFontJsonState.promise;
             }
         }
 
@@ -2569,164 +2656,182 @@ export class FontCompilation {
 
         const mutationEpoch = this._workerDocCacheState.epoch;
         const mutationReplaceEpoch = this._workerDocCacheState.replaceEpoch;
-        let postMessageThrew = false;
+        let resolveRequest!: (value: any) => void;
+        let rejectRequest!: (reason?: any) => void;
         const requestPromise = new Promise((resolve, reject) => {
-            const id = requestId;
-
-            const wrappedResolve = (value: any) => {
-                const isCurrentEpoch =
-                    mutationEpoch === this._workerDocCacheState.epoch &&
-                    mutationReplaceEpoch ===
-                        this._workerDocCacheState.replaceEpoch;
-                if (isCurrentEpoch && messageType === 'storeFontJson') {
-                    if (storeFontJsonFingerprint) {
-                        this.lastStoredFontJsonFingerprint =
-                            storeFontJsonFingerprint;
-                    }
-                    this.pendingStoreFontJsonPromise = null;
-                    this.pendingStoreFontJsonPayload = null;
-                }
-                if (documentMutationType) {
-                    this.completeWorkerDocumentMutation(
-                        documentMutationType,
-                        mutationEpoch,
-                        mutationReplaceEpoch,
-                        data as Record<string, unknown>,
-                        value as Record<string, unknown> | undefined
-                    );
-                } else if (
-                    messageType === 'clearCache' &&
-                    isCurrentEpoch &&
-                    this._workerDocCacheState.kind === 'poisoned'
-                ) {
-                    this._workerDocCacheState = {
-                        kind: 'unseeded',
-                        epoch: this._workerDocCacheState.epoch,
-                        replaceEpoch: this._workerDocCacheState.replaceEpoch
-                    };
-                }
-                resolve(value);
-            };
-
-            const wrappedReject = (reason?: any) => {
-                const isCurrentEpoch =
-                    mutationEpoch === this._workerDocCacheState.epoch &&
-                    mutationReplaceEpoch ===
-                        this._workerDocCacheState.replaceEpoch;
-                if (isCurrentEpoch && messageType === 'storeFontJson') {
-                    this.pendingStoreFontJsonPromise = null;
-                    this.pendingStoreFontJsonPayload = null;
-                }
-                if (documentMutationType) {
-                    this.failWorkerDocumentMutation(
-                        mutationEpoch,
-                        mutationReplaceEpoch,
-                        reason
-                    );
-                }
-                reject(reason);
-            };
-
-            this.pendingCompilations.set(id, {
-                resolve: wrappedResolve,
-                reject: wrappedReject,
-                filename: data.filename || 'unknown',
-                messageType,
-                spanId,
-                traceContext
-            });
-
-            timelineMark(`fontCompilation.workerMessage.${messageType}.sent`, {
-                ...traceContext,
-                process: 'main',
-                parentSpanId: spanId
-            });
-            try {
-                const message: Record<string, unknown> = {
-                    ...data,
-                    ...(shouldAttachFeatureOverlay
-                        ? { featureOverlay: this.compileFeatureOverlay }
-                        : undefined),
-                    ...(shouldAttachFusedFeatureOverlay
-                        ? {
-                              compileRequest: {
-                                  ...data.compileRequest,
-                                  featureOverlay: this.compileFeatureOverlay
-                              }
-                          }
-                        : undefined),
-                    id,
-                    traceContext: {
-                        ...traceContext,
-                        parentSpanId: spanId
-                    }
-                };
-                const transferList = [...(transfer || [])];
-                this.appendBinaryTransfer(
-                    message,
-                    'state',
-                    messageType === 'seedYdoc',
-                    transferList
-                );
-                if (
-                    (messageType === 'seedYdoc' ||
-                        messageType === 'replaceYdocDocuments') &&
-                    Array.isArray(message.documents)
-                ) {
-                    const seenBuffers = new Set<Transferable>(transferList);
-                    message.documents = message.documents.map(
-                        (doc: { documentId: string; state: unknown }) => {
-                            if (
-                                !(doc.state instanceof Uint8Array) ||
-                                doc.state.byteLength <= 2
-                            ) {
-                                return doc;
-                            }
-                            return {
-                                ...doc,
-                                state: adoptUniqueTransferableBytes(
-                                    doc.state,
-                                    seenBuffers,
-                                    transferList
-                                )
-                            };
-                        }
-                    );
-                }
-                // Do not transfer applyYjsUpdate bytes. Yrs/Yjs encode
-                // buffers are often reused; detaching them drops later
-                // incremental packets (worker Y.Doc then lags the bridge).
-                if (transferList.length > 0) {
-                    this.worker!.postMessage(message, transferList);
-                } else {
-                    this.worker!.postMessage(message);
-                }
-            } catch (error) {
-                postMessageThrew = true;
-                this.pendingCompilations.delete(id);
-                timelineMark(
-                    `fontCompilation.workerMessage.${messageType}.failed`,
-                    {
-                        ...traceContext,
-                        process: 'main',
-                        parentSpanId: spanId
-                    }
-                );
-                timelineSpanEnd(spanId);
-                wrappedReject(error);
-            }
+            resolveRequest = resolve;
+            rejectRequest = reject;
         });
+
+        const id = requestId;
+
+        const wrappedResolve = (value: any) => {
+            const isCurrentEpoch =
+                mutationEpoch === this._workerDocCacheState.epoch &&
+                mutationReplaceEpoch === this._workerDocCacheState.replaceEpoch;
+            if (
+                isCurrentEpoch &&
+                messageType === 'storeFontJson' &&
+                this._storeFontJsonState.kind === 'storing' &&
+                this._storeFontJsonState.requestId === requestId
+            ) {
+                this._storeFontJsonState = storeFontJsonFingerprint
+                    ? {
+                          kind: 'stored',
+                          fingerprint: storeFontJsonFingerprint
+                      }
+                    : { kind: 'idle' };
+            }
+            if (documentMutationType) {
+                this.completeWorkerDocumentMutation(
+                    documentMutationType,
+                    mutationEpoch,
+                    mutationReplaceEpoch,
+                    data as Record<string, unknown>,
+                    value as Record<string, unknown> | undefined
+                );
+            } else if (
+                messageType === 'clearCache' &&
+                isCurrentEpoch &&
+                this._workerDocCacheState.kind === 'poisoned'
+            ) {
+                this._workerDocCacheState = {
+                    kind: 'unseeded',
+                    epoch: this._workerDocCacheState.epoch,
+                    replaceEpoch: this._workerDocCacheState.replaceEpoch
+                };
+            }
+            resolveRequest(value);
+        };
+
+        const wrappedReject = (reason?: any) => {
+            const isCurrentEpoch =
+                mutationEpoch === this._workerDocCacheState.epoch &&
+                mutationReplaceEpoch === this._workerDocCacheState.replaceEpoch;
+            if (
+                isCurrentEpoch &&
+                messageType === 'storeFontJson' &&
+                this._storeFontJsonState.kind === 'storing' &&
+                this._storeFontJsonState.requestId === requestId
+            ) {
+                const prev = this._storeFontJsonState.lastStoredFingerprint;
+                this._storeFontJsonState = prev
+                    ? { kind: 'stored', fingerprint: prev }
+                    : { kind: 'idle' };
+            }
+            if (documentMutationType) {
+                this.failWorkerDocumentMutation(
+                    mutationEpoch,
+                    mutationReplaceEpoch,
+                    reason
+                );
+            }
+            rejectRequest(reason);
+        };
+
+        this.pendingCompilations.set(id, {
+            resolve: wrappedResolve,
+            reject: wrappedReject,
+            filename: data.filename || 'unknown',
+            messageType,
+            spanId,
+            traceContext
+        });
+
+        if (messageType === 'storeFontJson' && storeFontJsonFingerprint) {
+            this._storeFontJsonState = {
+                kind: 'storing',
+                requestId,
+                fingerprint: storeFontJsonFingerprint,
+                promise: requestPromise,
+                lastStoredFingerprint: this.lastStoredFontJson
+            };
+        }
+
+        timelineMark(`fontCompilation.workerMessage.${messageType}.sent`, {
+            ...traceContext,
+            process: 'main',
+            parentSpanId: spanId
+        });
+        try {
+            const message: Record<string, unknown> = {
+                ...data,
+                ...(shouldAttachFeatureOverlay
+                    ? { featureOverlay: this.compileFeatureOverlay }
+                    : undefined),
+                ...(shouldAttachFusedFeatureOverlay
+                    ? {
+                          compileRequest: {
+                              ...data.compileRequest,
+                              featureOverlay: this.compileFeatureOverlay
+                          }
+                      }
+                    : undefined),
+                id,
+                traceContext: {
+                    ...traceContext,
+                    parentSpanId: spanId
+                }
+            };
+            const transferList = [...(transfer || [])];
+            this.appendBinaryTransfer(
+                message,
+                'state',
+                messageType === 'seedYdoc',
+                transferList
+            );
+            if (
+                (messageType === 'seedYdoc' ||
+                    messageType === 'replaceYdocDocuments') &&
+                Array.isArray(message.documents)
+            ) {
+                const seenBuffers = new Set<Transferable>(transferList);
+                message.documents = message.documents.map(
+                    (doc: { documentId: string; state: unknown }) => {
+                        if (
+                            !(doc.state instanceof Uint8Array) ||
+                            doc.state.byteLength <= 2
+                        ) {
+                            return doc;
+                        }
+                        return {
+                            ...doc,
+                            state: adoptUniqueTransferableBytes(
+                                doc.state,
+                                seenBuffers,
+                                transferList
+                            )
+                        };
+                    }
+                );
+            }
+            // Do not transfer applyYjsUpdate bytes. Yrs/Yjs encode
+            // buffers are often reused; detaching them drops later
+            // incremental packets (worker Y.Doc then lags the bridge).
+            if (transferList.length > 0) {
+                this.worker!.postMessage(message, transferList);
+            } else {
+                this.worker!.postMessage(message);
+            }
+        } catch (error) {
+            this.pendingCompilations.delete(id);
+            timelineMark(
+                `fontCompilation.workerMessage.${messageType}.failed`,
+                {
+                    ...traceContext,
+                    process: 'main',
+                    parentSpanId: spanId
+                }
+            );
+            timelineSpanEnd(spanId);
+            wrappedReject(error);
+        }
 
         if (
             (isDocumentMutation || messageType === 'clearCache') &&
             !options?.skipSyncTracking
         ) {
             this.trackWorkerDocumentSync(requestPromise);
-        }
-
-        if (messageType === 'storeFontJson' && !postMessageThrew) {
-            this.pendingStoreFontJsonPromise = requestPromise;
-            this.pendingStoreFontJsonPayload = storeFontJsonFingerprint;
         }
 
         return requestPromise;

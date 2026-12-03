@@ -66,7 +66,8 @@ import {
 } from './edit-intent';
 import {
     computeDrawingRecompositionClosure,
-    deriveEditKindsFromOperations
+    deriveEditKindsFromOperations,
+    listAutomaticLigatureGlyphNames
 } from './recomposition-closure';
 import { sidebarErrorDisplay } from './sidebar-error-display';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
@@ -2155,7 +2156,7 @@ export function createRemoteCascadePreviewHost(
      * without a commit: nothing is settled or repaired from it meanwhile.
      */
     isLinkedPreviewActive: () => boolean = () => false
-): RemoteCascadePreviewHost {
+): RemoteCascadePreviewHost & { dispose: () => void } {
     const notifyGlyphs = (glyphNames: string[]) => {
         if (!glyphNames.length) {
             return;
@@ -2189,17 +2190,48 @@ export function createRemoteCascadePreviewHost(
     const invalidateLigatureCache = () => {
         cachedLigatureNames = null;
     };
-    bridge.onGlyphModelRebuilt?.((event) => {
+    const entryMayAffectAutomaticLigatures = (
+        entry: ChangeLogEntry
+    ): boolean => {
+        if (entry.glyphRenames?.length) {
+            return true;
+        }
+        const semantic = entry.semanticChangeLogEntries;
+        if (semantic?.length) {
+            return semantic.some(entryMayAffectAutomaticLigatures);
+        }
+        const segments = getPathSegments(entry.path);
+        if (segments[0] === 'glyphs') {
+            if (segments.length <= 4) {
+                return true;
+            }
+            const drawingField = segments[4];
+            return (
+                drawingField === 'shapes' ||
+                drawingField === DRAWING_SHAPE_DATA_KEY ||
+                drawingField === 'format_specific' ||
+                drawingField === 'is_background' ||
+                drawingField === 'master'
+            );
+        }
+        return segments[0] === 'glyphOrder';
+    };
+    const unsubRebuilt = bridge.onGlyphModelRebuilt?.((event) => {
         if (event.glyphs === null || event.glyphs.length > 0) {
             invalidateLigatureCache();
         }
     });
-    bridge.onCommittedChange?.((entries) => {
-        if (entries.some((entry) => !isKerningOnlyEntry(entry))) {
+    const unsubCommitted = bridge.onCommittedChange?.((entries) => {
+        if (entries.some(entryMayAffectAutomaticLigatures)) {
             invalidateLigatureCache();
         }
     });
     return {
+        dispose: () => {
+            unsubRebuilt?.();
+            unsubCommitted?.();
+            invalidateLigatureCache();
+        },
         isBusyLocally: () => isBusyWithOwnEdit() || isLinkedPreviewActive(),
         recompose: (sources) => recomposeCollaboratorCascade(bridge, sources),
         stageOverlay: (targets, shouldCommit) =>
@@ -2271,25 +2303,7 @@ export function createRemoteCascadePreviewHost(
             ) {
                 return cachedLigatureNames;
             }
-            const names: string[] = [];
-            for (const glyph of fontModel.glyphs) {
-                const glyphName =
-                    typeof glyph?.name === 'string' ? glyph.name : '';
-                if (!glyphName) {
-                    continue;
-                }
-                const hasMultiComponentAutoDrawing = (
-                    glyph.drawings ?? []
-                ).some(
-                    (drawing) =>
-                        !drawing?.is_background &&
-                        drawing?.isAutomaticAlignedDrawing?.() &&
-                        (drawing?.components?.length ?? 0) >= 2
-                );
-                if (hasMultiComponentAutoDrawing) {
-                    names.push(glyphName);
-                }
-            }
+            const names = listAutomaticLigatureGlyphNames(fontModel);
             cachedLigatureFontModel = fontModel;
             cachedLigatureGlyphCount = fontModel.glyphs.length;
             cachedLigatureNames = names;
@@ -3524,6 +3538,8 @@ let linkedPeerOpenDetail: {
     sourcePlugin: FilesystemPlugin | null;
 } | null = null;
 
+let activeCascadePreviewHostDispose: (() => void) | null = null;
+
 /**
  * Tear down any existing PatchSyncEngine / WindowSync before loading a new font.
  */
@@ -3532,6 +3548,8 @@ function destroyExisting(): void {
     resetUndoRedoContextStickyState();
     pendingCatchUpRefresh = null;
     pendingLocalUndoRedoContext = null;
+    activeCascadePreviewHostDispose?.();
+    activeCascadePreviewHostDispose = null;
     const activeCascadePreview = (
         window as Window & {
             remoteCascadePreview?: RemoteCascadePreview;
@@ -4044,11 +4062,13 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         createLinkedPreviewHost(bridge)
     );
     sync.setLivePreviewReceiver(livePreviewReceiver);
+    const remoteCascadePreviewHost = createRemoteCascadePreviewHost(
+        bridge,
+        () => livePreviewReceiver.isPreviewing
+    );
+    activeCascadePreviewHostDispose = remoteCascadePreviewHost.dispose;
     const remoteCascadePreview = new RemoteCascadePreview(
-        createRemoteCascadePreviewHost(
-            bridge,
-            () => livePreviewReceiver.isPreviewing
-        )
+        remoteCascadePreviewHost
     );
     (window as any).remoteCascadePreview = remoteCascadePreview;
     bridge.onCommittedChange((entries, context) => {

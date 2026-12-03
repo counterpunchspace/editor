@@ -138,6 +138,7 @@ export type RawFacts = {
         }>;
         description?: string[];
     };
+    stateMachineIssues?: string[];
 };
 
 export function locationKey(location: Location): string {
@@ -426,7 +427,44 @@ export type CollectBinaryFactsOptions = {
         awaitCleanMs?: number;
         mode?: 'digest' | 'state' | 'describe';
     };
+    /**
+     * When provided, also check all 12 explicit state machines inside the same
+     * Playwright evaluate (FG-4), eliminating a separate 5-window IPC pass.
+     */
+    checkStateMachines?: { expectLinked: boolean };
+    /** Only evaluate and return `stateMachineIssues` (used by transient-reconnect poll). */
+    onlyStateMachines?: { expectLinked: boolean };
 };
+
+/**
+ * Two-level Merkle hash over an encoded document set using a caller-supplied
+ * `WeakMap<Uint8Array, string>` shard cache (SY-6). Unchanged shards retain
+ * their immutable `Uint8Array` reference across steps (preserved by FH-60
+ * `.slice()` before worker transfer), so only mutated shards are re-hashed.
+ */
+export async function hashDocumentSetWithCache(
+    docs: Array<{ documentId: string; bytes: Uint8Array }> | null,
+    hashBytesFn: (inputBytes: Uint8Array) => Promise<string>,
+    shardCache?: WeakMap<Uint8Array, string>
+): Promise<string | null> {
+    if (!Array.isArray(docs) || docs.length === 0) {
+        return null;
+    }
+    const sorted = [...docs].sort((a, b) =>
+        a.documentId < b.documentId ? -1 : a.documentId > b.documentId ? 1 : 0
+    );
+    const shardHashes = await Promise.all(
+        sorted.map(async (doc) => {
+            let digest = shardCache?.get(doc.bytes);
+            if (digest === undefined) {
+                digest = await hashBytesFn(doc.bytes);
+                shardCache?.set(doc.bytes, digest);
+            }
+            return `${doc.documentId}\0${doc.bytes.byteLength}:${digest}\n`;
+        })
+    );
+    return hashBytesFn(new TextEncoder().encode(shardHashes.join('')));
+}
 
 /**
  * Everything the comparison needs, from one window. The binary is a full
@@ -454,9 +492,162 @@ export async function collectBinaryFacts(
             onlyTiles,
             skipReadIfNotCompileReady,
             awaitCompileReady,
-            readTiles
+            readTiles,
+            checkStateMachines,
+            onlyStateMachines
         }) => {
             const w = window as any;
+            const readStateMachineIssuesNow = (
+                spec: { expectLinked: boolean } | null | undefined
+            ): string[] | undefined => {
+                if (!spec) {
+                    return undefined;
+                }
+                const { expectLinked } = spec;
+                const problems: string[] = [];
+                const cacheState = w.fontCompilation?.workerDocCacheState;
+                if (cacheState && cacheState.kind !== 'ready') {
+                    problems.push(`workerDocCacheState=${cacheState.kind}`);
+                }
+                const autoStatus = w.autoCompileManager?.getStatus?.();
+                if (autoStatus?.isCurrentRequestFailureLatched) {
+                    problems.push('CompileRunnerState=failed-latched');
+                }
+                const ws = w.windowSync;
+                if (ws) {
+                    const boot = ws.fullStateBootstrapState;
+                    if (expectLinked && boot && boot.kind !== 'applied') {
+                        problems.push(`fullStateBootstrapState=${boot.kind}`);
+                    }
+                    const liveness = ws.mainLivenessState;
+                    const expectedLiveness = expectLinked
+                        ? 'linked-alive'
+                        : 'main';
+                    if (liveness && liveness.kind !== expectedLiveness) {
+                        problems.push(
+                            `mainLivenessState=${liveness.kind} (expected ${expectedLiveness})`
+                        );
+                    }
+                    const gate = ws.cloudBootstrapGateState;
+                    if (gate && gate.kind !== 'ready') {
+                        problems.push(`cloudBootstrapGate=${gate.kind}`);
+                    }
+                }
+                const session = w.cloudPlugin?._liveSession;
+                if (!expectLinked && session) {
+                    const sessionLc = session.sessionLifecycleState;
+                    if (
+                        sessionLc &&
+                        (sessionLc.kind !== 'active' ||
+                            sessionLc.writeAccess !== 'writable')
+                    ) {
+                        problems.push(
+                            `sessionLifecycle=${sessionLc.kind}${sessionLc.kind === 'active' ? `(${sessionLc.writeAccess})` : ''}`
+                        );
+                    }
+                    const barrier = session.readyBarrierState;
+                    if (barrier && barrier.kind !== 'idle') {
+                        problems.push(`readyBarrier=${barrier.kind}`);
+                    }
+                    const states: Map<string, any> | undefined =
+                        session._transportStates;
+                    const desired: Set<string> | undefined =
+                        session._desiredDocumentIds;
+                    if (states) {
+                        for (const [docId, st] of states) {
+                            if (st?.kind === 'errored') {
+                                problems.push(
+                                    `transport[${docId}]=errored(${st.detail ?? ''})`
+                                );
+                            } else if (
+                                st?.kind === 'connecting' &&
+                                st.retryTimer !== null &&
+                                desired &&
+                                !desired.has(docId)
+                            ) {
+                                problems.push(
+                                    `transport[${docId}]=orphaned-connecting-retry`
+                                );
+                            }
+                        }
+                    }
+                    const adapters: Map<string, any> | undefined =
+                        session._adapters;
+                    if (adapters) {
+                        for (const [docId, adapter] of adapters) {
+                            const lc = adapter?.connectionLifecycleState;
+                            if (lc && lc.kind !== 'live') {
+                                problems.push(
+                                    `adapter[${docId}].lifecycle=${lc.kind}`
+                                );
+                            }
+                            const oq = adapter?.outboundQueueState;
+                            if (
+                                oq &&
+                                (oq.kind === 'halted' ||
+                                    oq.kind === 'transient-hold' ||
+                                    oq.kind === 'sending-parted' ||
+                                    oq.kind === 'read-only-kept')
+                            ) {
+                                problems.push(
+                                    `adapter[${docId}].outbound=${oq.kind}`
+                                );
+                            }
+                        }
+                    }
+                    const catchUpStates: Map<string, any> | undefined =
+                        w.cloudPlugin?._glyphCatchUpStates;
+                    if (catchUpStates) {
+                        for (const [docId, st] of catchUpStates) {
+                            if (st?.kind === 'terminal') {
+                                problems.push(
+                                    `catchUp[${docId}]=terminal(${st.error?.message ?? ''})`
+                                );
+                            } else if (
+                                st?.kind === 'in-flight' ||
+                                st?.kind === 'rerun-queued' ||
+                                (st?.kind === 'pending-retry' &&
+                                    (st.queuedForRetry || st.attempts > 0))
+                            ) {
+                                problems.push(`catchUp[${docId}]=${st.kind}`);
+                            }
+                        }
+                    }
+                    const wal = session._wal;
+                    if (wal) {
+                        if (wal.health && wal.health !== 'ready') {
+                            problems.push(`wal.health=${wal.health}`);
+                        }
+                        const unpersisted = wal._unpersisted?.size ?? 0;
+                        if (unpersisted > 0) {
+                            problems.push(`wal.unpersisted=${unpersisted}`);
+                        }
+                        const pendingDeletes = wal._pendingDeletes?.size ?? 0;
+                        if (pendingDeletes > 0) {
+                            problems.push(
+                                `wal.pendingDeletes=${pendingDeletes}`
+                            );
+                        }
+                        const heldStaged = wal._heldStaged?.size ?? 0;
+                        if (heldStaged > 0) {
+                            problems.push(`wal.heldStaged=${heldStaged}`);
+                        }
+                        const pendingCount = wal.pendingCount ?? 0;
+                        if (pendingCount > 0) {
+                            problems.push(`wal.pendingCount=${pendingCount}`);
+                        }
+                    }
+                }
+                return problems;
+            };
+            if (onlyStateMachines) {
+                return {
+                    model: null,
+                    binary: null,
+                    stateMachineIssues:
+                        readStateMachineIssuesNow(onlyStateMachines)
+                } as any;
+            }
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const font = w.currentFontModel;
             const isCompileReady = (): boolean => {
@@ -537,6 +728,11 @@ export async function collectBinaryFacts(
                 if (!Array.isArray(docs) || docs.length === 0) {
                     return null;
                 }
+                const shardCache: WeakMap<Uint8Array, string> =
+                    (w.__fuzzShardHashCache ??= new WeakMap<
+                        Uint8Array,
+                        string
+                    >());
                 const sorted = [...docs].sort((a, b) =>
                     a.documentId < b.documentId
                         ? -1
@@ -544,34 +740,19 @@ export async function collectBinaryFacts(
                           ? 1
                           : 0
                 );
-                const encoder = new TextEncoder();
-                const encodedIds = sorted.map((doc) =>
-                    encoder.encode(doc.documentId)
+                const shardHashes = await Promise.all(
+                    sorted.map(async (doc) => {
+                        let digest = shardCache.get(doc.bytes);
+                        if (digest === undefined) {
+                            digest = await hashBytes(doc.bytes);
+                            shardCache.set(doc.bytes, digest);
+                        }
+                        return `${doc.documentId}\0${doc.bytes.byteLength}:${digest}\n`;
+                    })
                 );
-                let totalLen = 0;
-                for (let i = 0; i < sorted.length; i++) {
-                    totalLen +=
-                        4 +
-                        encodedIds[i].byteLength +
-                        4 +
-                        sorted[i].bytes.byteLength;
-                }
-                const combined = new Uint8Array(totalLen);
-                const view = new DataView(combined.buffer);
-                let offset = 0;
-                for (let i = 0; i < sorted.length; i++) {
-                    const idBytes = encodedIds[i];
-                    const docBytes = sorted[i].bytes;
-                    view.setUint32(offset, idBytes.byteLength, true);
-                    offset += 4;
-                    combined.set(idBytes, offset);
-                    offset += idBytes.byteLength;
-                    view.setUint32(offset, docBytes.byteLength, true);
-                    offset += 4;
-                    combined.set(docBytes, offset);
-                    offset += docBytes.byteLength;
-                }
-                return hashBytes(combined);
+                return hashBytes(
+                    new TextEncoder().encode(shardHashes.join(''))
+                );
             };
             const readOverviewTiles = async (): Promise<
                 | {
@@ -1314,7 +1495,13 @@ export async function collectBinaryFacts(
                 const tiles = await readOverviewTiles();
                 return {
                     ...empty,
-                    ...(tiles ? { tiles } : {})
+                    ...(tiles ? { tiles } : {}),
+                    ...(checkStateMachines
+                        ? {
+                              stateMachineIssues:
+                                  readStateMachineIssuesNow(checkStateMachines)
+                          }
+                        : {})
                 };
             }
             if (onlySeedHash) {
@@ -1439,7 +1626,15 @@ export async function collectBinaryFacts(
                             seedHash: null
                         },
                         ...(composites ? { composites } : {}),
-                        ...(tiles ? { tiles } : {})
+                        ...(tiles ? { tiles } : {}),
+                        ...(checkStateMachines
+                            ? {
+                                  stateMachineIssues:
+                                      readStateMachineIssuesNow(
+                                          checkStateMachines
+                                      )
+                              }
+                            : {})
                     };
                 }
                 const editingBytes: Uint8Array | null =
@@ -1458,7 +1653,15 @@ export async function collectBinaryFacts(
                             error: 'not compiled'
                         },
                         ...(composites ? { composites } : {}),
-                        ...(tiles ? { tiles } : {})
+                        ...(tiles ? { tiles } : {}),
+                        ...(checkStateMachines
+                            ? {
+                                  stateMachineIssues:
+                                      readStateMachineIssuesNow(
+                                          checkStateMachines
+                                      )
+                              }
+                            : {})
                     };
                 }
                 if (
@@ -1476,7 +1679,15 @@ export async function collectBinaryFacts(
                             unchanged: true
                         },
                         ...(composites ? { composites } : {}),
-                        ...(tiles ? { tiles } : {})
+                        ...(tiles ? { tiles } : {}),
+                        ...(checkStateMachines
+                            ? {
+                                  stateMachineIssues:
+                                      readStateMachineIssuesNow(
+                                          checkStateMachines
+                                      )
+                              }
+                            : {})
                     };
                 }
                 try {
@@ -1495,7 +1706,15 @@ export async function collectBinaryFacts(
                                 seedHash: null
                             },
                             ...(composites ? { composites } : {}),
-                            ...(tiles ? { tiles } : {})
+                            ...(tiles ? { tiles } : {}),
+                            ...(checkStateMachines
+                                ? {
+                                      stateMachineIssues:
+                                          readStateMachineIssuesNow(
+                                              checkStateMachines
+                                          )
+                                  }
+                                : {})
                         };
                     }
                     if (skipFreshCompile) {
@@ -1521,7 +1740,15 @@ export async function collectBinaryFacts(
                                 seedHash
                             },
                             ...(composites ? { composites } : {}),
-                            ...(tiles ? { tiles } : {})
+                            ...(tiles ? { tiles } : {}),
+                            ...(checkStateMachines
+                                ? {
+                                      stateMachineIssues:
+                                          readStateMachineIssuesNow(
+                                              checkStateMachines
+                                          )
+                                  }
+                                : {})
                         };
                     }
                     const documents = w.fontManager.buildWorkerSeedDocumentSet({
@@ -1585,7 +1812,15 @@ export async function collectBinaryFacts(
                             seedHash
                         },
                         ...(composites ? { composites } : {}),
-                        ...(tiles ? { tiles } : {})
+                        ...(tiles ? { tiles } : {}),
+                        ...(checkStateMachines
+                            ? {
+                                  stateMachineIssues:
+                                      readStateMachineIssuesNow(
+                                          checkStateMachines
+                                      )
+                              }
+                            : {})
                     };
                 } catch (error) {
                     clearLastFreshEntry();
@@ -1603,7 +1838,15 @@ export async function collectBinaryFacts(
                             error: errMsg
                         },
                         ...(composites ? { composites } : {}),
-                        ...(tiles ? { tiles } : {})
+                        ...(tiles ? { tiles } : {}),
+                        ...(checkStateMachines
+                            ? {
+                                  stateMachineIssues:
+                                      readStateMachineIssuesNow(
+                                          checkStateMachines
+                                      )
+                              }
+                            : {})
                     };
                 }
             }
@@ -1745,7 +1988,13 @@ export async function collectBinaryFacts(
                           }
                         : {}),
                     ...(composites ? { composites } : {}),
-                    ...(tiles ? { tiles } : {})
+                    ...(tiles ? { tiles } : {}),
+                    ...(checkStateMachines
+                        ? {
+                              stateMachineIssues:
+                                  readStateMachineIssuesNow(checkStateMachines)
+                          }
+                        : {})
                 };
             }
 
@@ -2105,7 +2354,13 @@ export async function collectBinaryFacts(
                           }
                         : {}),
                     ...(composites ? { composites } : {}),
-                    ...(tiles ? { tiles } : {})
+                    ...(tiles ? { tiles } : {}),
+                    ...(checkStateMachines
+                        ? {
+                              stateMachineIssues:
+                                  readStateMachineIssuesNow(checkStateMachines)
+                          }
+                        : {})
                 };
             }
             if (reusedBinaryFromSeedCache) {
@@ -2153,7 +2408,13 @@ export async function collectBinaryFacts(
                     binary: reusedBinaryFromSeedCache,
                     ...(compiledOutlines ? { compiledOutlines } : {}),
                     ...(composites ? { composites } : {}),
-                    ...(tiles ? { tiles } : {})
+                    ...(tiles ? { tiles } : {}),
+                    ...(checkStateMachines
+                        ? {
+                              stateMachineIssues:
+                                  readStateMachineIssuesNow(checkStateMachines)
+                          }
+                        : {})
                 };
             }
             const blob = hb.createBlob(new Uint8Array(bytes));
@@ -3503,7 +3764,13 @@ export async function collectBinaryFacts(
                     binary: extractedBinary,
                     ...(compiledOutlines ? { compiledOutlines } : {}),
                     ...(composites ? { composites } : {}),
-                    ...(tiles ? { tiles } : {})
+                    ...(tiles ? { tiles } : {}),
+                    ...(checkStateMachines
+                        ? {
+                              stateMachineIssues:
+                                  readStateMachineIssuesNow(checkStateMachines)
+                          }
+                        : {})
                 };
             } catch (error) {
                 await compileReadyPromise.catch(() => {});
@@ -3530,7 +3797,13 @@ export async function collectBinaryFacts(
                           }
                         : {}),
                     ...(composites ? { composites } : {}),
-                    ...(tiles ? { tiles } : {})
+                    ...(tiles ? { tiles } : {}),
+                    ...(checkStateMachines
+                        ? {
+                              stateMachineIssues:
+                                  readStateMachineIssuesNow(checkStateMachines)
+                          }
+                        : {})
                 };
             } finally {
                 sharedBuffer?.destroy?.();
@@ -3557,7 +3830,9 @@ export async function collectBinaryFacts(
             skipReadIfNotCompileReady:
                 options?.skipReadIfNotCompileReady === true,
             awaitCompileReady: options?.awaitCompileReady === true,
-            readTiles: options?.readTiles ?? null
+            readTiles: options?.readTiles ?? null,
+            checkStateMachines: options?.checkStateMachines ?? null,
+            onlyStateMachines: options?.onlyStateMachines ?? null
         }
     ) as Promise<RawFacts>;
 }
@@ -5006,6 +5281,7 @@ export function confirmEditChanged(
         case 'width':
         case 'segment-curve':
         case 'contour-add':
+        case 'path-boolean':
         case 'contour-remove':
         case 'contour-reverse':
         case 'transform':

@@ -3371,6 +3371,7 @@ export class CloudLiveSession {
                 partSeqs: (count) => this._partSeqsFor(head, seq, count),
                 clientId: this.httpWriterIdFor(documentId),
                 clientTransactionId: head.clientTransactionId,
+                envelopeFitted: head.envelopeFitted,
                 signal: this._abortSignal
             });
             if (!durable) {
@@ -4227,8 +4228,11 @@ export class CloudLiveSession {
                     this._erroredDocuments.delete(READY_BARRIER_ERROR_KEY)
                 ].some(Boolean) && !this._hasErroredDocuments();
             const wasDegraded = runningState?.priorRetry?.mode === 'degraded';
-            const wasRetryingReconnectBarrier =
-                runningState?.priorRetry?.mode === 'reconnect';
+            const priorReconnectRetries =
+                runningState?.priorRetry?.mode === 'reconnect'
+                    ? runningState.priorRetry.retries
+                    : 0;
+            const wasRetryingReconnectBarrier = priorReconnectRetries > 0;
             if (runningState) {
                 delete runningState.priorRetry;
             }
@@ -4275,7 +4279,7 @@ export class CloudLiveSession {
                     );
                     this._scheduleReadyBarrierRetry(
                         'reconnect',
-                        wasRetryingReconnectBarrier ? 1 : 0
+                        priorReconnectRetries
                     );
                 }
             } else {
@@ -4335,17 +4339,6 @@ export class CloudLiveSession {
             }
             throw error;
         }
-    }
-
-    private _scheduleDegradedBarrierRetry(): void {
-        this._scheduleReadyBarrierRetry('degraded', this._degradedRetries);
-    }
-
-    private _scheduleReconnectBarrierRetry(): void {
-        this._scheduleReadyBarrierRetry(
-            'reconnect',
-            this._reconnectBarrierRetries
-        );
     }
 
     private _clearReadyBarrierRetryTimer(): void {

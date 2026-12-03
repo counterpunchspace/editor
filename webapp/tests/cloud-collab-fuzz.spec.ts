@@ -1237,12 +1237,15 @@ test.describe('cloud collaboration fuzz', () => {
                                       outlinesHash: string | null;
                                   }
                                 | undefined;
+                            let stateMachineIssues: string[] | undefined;
+                            const expectLinked =
+                                window.name === 'L1' || window.name === 'L2';
                             if (isReference) {
                                 // Fuse M's fresh compile, seedHash, outline
                                 // shaping, binary fact collection, in-browser
-                                // compileReady wait, composite check, and
-                                // initial overview tile digest into one
-                                // Playwright IPC round-trip.
+                                // compileReady wait, composite check, initial
+                                // overview tile digest, and 12-machine state
+                                // check into one Playwright IPC round-trip.
                                 rawBinary = await withinTime(
                                     collectBinaryFacts(window.page, {
                                         readOutlines: {
@@ -1257,7 +1260,8 @@ test.describe('cloud collaboration fuzz', () => {
                                                 FUZZ_COMPARE_LOCATION,
                                             deferFixedOutlinesUntilClean: false,
                                             awaitCleanMs: 1200
-                                        }
+                                        },
+                                        checkStateMachines: { expectLinked }
                                     }),
                                     180000,
                                     `${window.name}: compiling its font fresh & collecting binary facts`
@@ -1274,6 +1278,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 compileReady =
                                     rawBinary.composites?.compileReady ?? false;
                                 tileDigest = rawBinary.tiles;
+                                stateMachineIssues =
+                                    rawBinary.stateMachineIssues;
                             } else {
                                 compiled = await withinTime(
                                     readCompiledOutlines(window.page, {
@@ -1287,7 +1293,8 @@ test.describe('cloud collaboration fuzz', () => {
                                                 FUZZ_COMPARE_LOCATION,
                                             deferFixedOutlinesUntilClean: false,
                                             awaitCleanMs: 1200
-                                        }
+                                        },
+                                        checkStateMachines: { expectLinked }
                                     }),
                                     180000,
                                     `${window.name}: reading its editing font & seed hash`
@@ -1297,6 +1304,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 compileReady =
                                     compiled.composites?.compileReady ?? false;
                                 tileDigest = compiled.tiles;
+                                stateMachineIssues =
+                                    compiled.stateMachineIssues;
                             }
                             if (!compileReady) {
                                 const tWaitC = performance.now();
@@ -1515,7 +1524,12 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                                 binMs = performance.now() - tBin;
                             }
-                            return { compiled, rawBinary, tileDigest };
+                            return {
+                                compiled,
+                                rawBinary,
+                                tileDigest,
+                                stateMachineIssues
+                            };
                         };
                         const settleTiles = async (initialTileDigest?: {
                             staleNames: string[];
@@ -1588,7 +1602,8 @@ test.describe('cloud collaboration fuzz', () => {
                         const {
                             compiled,
                             rawBinary,
-                            tileDigest: initialTileDigest
+                            tileDigest: initialTileDigest,
+                            stateMachineIssues
                         } = await readOutlinesAndBinary();
                         // Start M's Node-side binary-vs-model verification as
                         // soon as `rawBinary` arrives so its CPU work overlaps
@@ -1611,7 +1626,8 @@ test.describe('cloud collaboration fuzz', () => {
                             tilesMs,
                             tilePolls,
                             run: JSON.stringify(compiled.editing),
-                            outlinesHash: tileDigest.outlinesHash
+                            outlinesHash: tileDigest.outlinesHash,
+                            stateMachineIssues
                         };
                     })
                 );
@@ -1819,156 +1835,44 @@ test.describe('cloud collaboration fuzz', () => {
                         0
                     );
                 }
-                // Verify all 7 explicit state machines settled cleanly across
-                // every window (zero overhead: one parallel evaluate per window
-                // on the 99.9% clean fast path; polls up to 15s only if every
-                // issue is a transient in-flight reconnect such as 15m 4008
-                // token-expiry).
+                // Verify all 12 explicit state machines settled cleanly across
+                // every window (FG-4: fused into each window's existing
+                // `collectBinaryFacts` IPC on the clean fast path so 0 extra
+                // round-trips run; polls up to 15s only if every issue is a
+                // transient in-flight reconnect such as 15m 4008 token-expiry
+                // or `transient-hold` / `readyBarrier=running`).
                 const readStateMachineIssues = async (): Promise<string[]> =>
                     (
                         await Promise.all(
                             windows.map(async (win) => {
                                 const isLinked =
                                     win.name === 'L1' || win.name === 'L2';
-                                const issues = await win.page.evaluate(
-                                    (expectLinked) => {
-                                        const w = window as any;
-                                        const problems: string[] = [];
-                                        const cacheState =
-                                            w.fontCompilation
-                                                ?.workerDocCacheState;
-                                        if (
-                                            cacheState &&
-                                            cacheState.kind !== 'ready'
-                                        ) {
-                                            problems.push(
-                                                `workerDocCacheState=${cacheState.kind}`
-                                            );
-                                        }
-                                        const autoStatus =
-                                            w.autoCompileManager?.getStatus?.();
-                                        if (
-                                            autoStatus?.isCurrentRequestFailureLatched
-                                        ) {
-                                            problems.push(
-                                                'CompileRunnerState=failed-latched'
-                                            );
-                                        }
-                                        const ws = w.windowSync;
-                                        if (ws) {
-                                            const boot =
-                                                ws.fullStateBootstrapState;
-                                            if (
-                                                expectLinked &&
-                                                boot &&
-                                                boot.kind !== 'applied'
-                                            ) {
-                                                problems.push(
-                                                    `fullStateBootstrapState=${boot.kind}`
-                                                );
-                                            }
-                                            const liveness =
-                                                ws.mainLivenessState;
-                                            const expectedLiveness =
-                                                expectLinked
-                                                    ? 'linked-alive'
-                                                    : 'main';
-                                            if (
-                                                liveness &&
-                                                liveness.kind !==
-                                                    expectedLiveness
-                                            ) {
-                                                problems.push(
-                                                    `mainLivenessState=${liveness.kind} (expected ${expectedLiveness})`
-                                                );
-                                            }
-                                        }
-                                        const session =
-                                            w.cloudPlugin?._liveSession;
-                                        if (!expectLinked && session) {
-                                            const states:
-                                                Map<string, any> | undefined =
-                                                session._transportStates;
-                                            const desired:
-                                                Set<string> | undefined =
-                                                session._desiredDocumentIds;
-                                            if (states) {
-                                                for (const [
-                                                    docId,
-                                                    st
-                                                ] of states) {
-                                                    if (
-                                                        st?.kind === 'errored'
-                                                    ) {
-                                                        problems.push(
-                                                            `transport[${docId}]=errored(${st.detail ?? ''})`
-                                                        );
-                                                    } else if (
-                                                        st?.kind ===
-                                                            'connecting' &&
-                                                        st.retryTimer !==
-                                                            null &&
-                                                        desired &&
-                                                        !desired.has(docId)
-                                                    ) {
-                                                        problems.push(
-                                                            `transport[${docId}]=orphaned-connecting-retry`
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            const adapters:
-                                                Map<string, any> | undefined =
-                                                session._adapters;
-                                            if (adapters) {
-                                                for (const [
-                                                    docId,
-                                                    adapter
-                                                ] of adapters) {
-                                                    const lc =
-                                                        adapter?.connectionLifecycleState;
-                                                    if (
-                                                        lc &&
-                                                        lc.kind !== 'live'
-                                                    ) {
-                                                        problems.push(
-                                                            `adapter[${docId}].lifecycle=${lc.kind}`
-                                                        );
-                                                    }
-                                                    const oq =
-                                                        adapter?.outboundQueueState;
-                                                    if (
-                                                        oq &&
-                                                        (oq.kind === 'halted' ||
-                                                            oq.kind ===
-                                                                'transient-hold' ||
-                                                            oq.kind ===
-                                                                'sending-parted' ||
-                                                            oq.kind ===
-                                                                'read-only-kept')
-                                                    ) {
-                                                        problems.push(
-                                                            `adapter[${docId}].outbound=${oq.kind}`
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        return problems;
-                                    },
-                                    isLinked
-                                );
-                                return issues.map(
+                                const res = await collectBinaryFacts(win.page, {
+                                    skipBinary: true,
+                                    onlyStateMachines: {
+                                        expectLinked: isLinked
+                                    }
+                                });
+                                return (res.stateMachineIssues ?? []).map(
                                     (issue) => `${win.name}: ${issue}`
                                 );
                             })
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued))$/.test(
                         issue
                     );
-                const stateMachineIssues = await readStateMachineIssues();
+                const allFusedStateMachines = results.every(
+                    (entry) => entry.stateMachineIssues !== undefined
+                );
+                const stateMachineIssues = allFusedStateMachines
+                    ? results.flatMap((entry) =>
+                          (entry.stateMachineIssues ?? []).map(
+                              (issue) => `${entry.window.name}: ${issue}`
+                          )
+                      )
+                    : await readStateMachineIssues();
                 if (stateMachineIssues.length > 0) {
                     if (stateMachineIssues.every(isTransientReconnectIssue)) {
                         await expect
@@ -2213,6 +2117,20 @@ test.describe('cloud collaboration fuzz', () => {
                         y + 30 + Math.floor(random() * 40)
                     ],
                     ...(random() < 0.35 ? { quadratic: true } : {})
+                };
+            };
+            const pathBooleanEdit = (): FuzzEdit => {
+                const x = 140 + Math.floor(random() * 140);
+                const y = 520 + Math.floor(random() * 60);
+                return {
+                    kind: 'path-boolean',
+                    glyph: P,
+                    master: pick(FUZZ_STATIONS).id,
+                    op: pick(['union', 'difference'] as const),
+                    rects: [
+                        [x, y, x + 70, y + 70],
+                        [x + 35, y + 25, x + 105, y + 95]
+                    ]
                 };
             };
             const nodeEdit = (
@@ -2891,6 +2809,7 @@ test.describe('cloud collaboration fuzz', () => {
                     make: segmentCurveEdit
                 },
                 { kinds: ['contour-add'], weight: 2, make: contourAddEdit },
+                { kinds: ['path-boolean'], weight: 1, make: pathBooleanEdit },
                 {
                     kinds: ['contour-remove'],
                     weight: 1,
@@ -6797,6 +6716,64 @@ test.describe('cloud collaboration fuzz', () => {
                             mainMidPartHealth.lifecycleKind,
                             'multipart split (FG-1): M live socket stayed healthy across interleaved ownRow'
                         ).toBe('live');
+                        // FG-2 (WS mid-part): while O2 still holds Part 2/N,
+                        // trigger an HTTP GET /live catch-up on I (passing
+                        // `matchCoreRevision: false`) so I observes Part 1/N
+                        // alone and must recover via bounded retry once Part
+                        // 2/N lands, with zero broken documents.
+                        const wsPartedDocId = await inviteePage.evaluate(
+                            (name) =>
+                                (
+                                    window as any
+                                ).patchSyncEngine?.glyphDocumentIdForName?.(
+                                    name
+                                ) ?? null,
+                            partedGlyph
+                        );
+                        if (wsPartedDocId) {
+                            const wsPartedGlyphId = String(wsPartedDocId).slice(
+                                'glyph:'.length
+                            );
+                            record(
+                                `multipart split (FG-2): triggering I HTTP GET /live catch-up while O2 holds WS part 2/N`
+                            );
+                            await inviteePage.evaluate((glyphId) => {
+                                const w = window as any;
+                                const plugin = w.cloudPlugin;
+                                const session = plugin?._liveSession;
+                                if (session?.catchUpDocuments) {
+                                    const origCatchUp =
+                                        session.catchUpDocuments.bind(session);
+                                    session.catchUpDocuments = (
+                                        targets: unknown,
+                                        opts: Record<string, unknown>
+                                    ) => {
+                                        session.catchUpDocuments = origCatchUp;
+                                        return origCatchUp(targets, {
+                                            ...opts,
+                                            matchCoreRevision: false
+                                        });
+                                    };
+                                }
+                                plugin?._glyphCatchUpForceBody?.add?.(glyphId);
+                                plugin?._enqueueGlyphCatchUp?.([glyphId], {
+                                    includeUnloaded: true
+                                });
+                            }, wsPartedGlyphId);
+                            await inviteePage
+                                .waitForFunction(
+                                    (docId) => {
+                                        const plugin = (window as any)
+                                            .cloudPlugin;
+                                        return !plugin?._glyphCatchUpInFlight?.has?.(
+                                            docId
+                                        );
+                                    },
+                                    wsPartedDocId,
+                                    { timeout: 10000 }
+                                )
+                                .catch(() => {});
+                        }
                     } finally {
                         await windows[2].page
                             .evaluate(() => {
@@ -6805,6 +6782,69 @@ test.describe('cloud collaboration fuzz', () => {
                             .catch(() => {});
                     }
                     await waitForCloudLiveIdle(windows[2].page, 120000);
+                    // FG-1 (WS sync-page over uncompacted parted geometry tail):
+                    // connect I's glyph WebSocket and force a reconnect while
+                    // O2's parted geometry tail is uncompacted in the room,
+                    // asserting zero broken documents and live recovery.
+                    record(
+                        `multipart split (FG-1): I connects & reconnects glyph WebSocket over uncompacted parted geometry tail`
+                    );
+                    try {
+                        await activateLiveParted(inviteePage);
+                        await inviteePage.evaluate((name) => {
+                            const w = window as any;
+                            const docId =
+                                w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                    name
+                                );
+                            const adapter = docId
+                                ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                      docId
+                                  )
+                                : null;
+                            adapter?._ws?.close?.(
+                                4000,
+                                'fuzz-parted-sync-page-reconnect'
+                            );
+                        }, partedGlyph);
+                        await inviteePage.waitForFunction(
+                            (name) => {
+                                const w = window as any;
+                                const docId =
+                                    w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                        name
+                                    );
+                                const adapter = docId
+                                    ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                          docId
+                                      )
+                                    : null;
+                                return (
+                                    adapter?.connectionLifecycleState?.kind ===
+                                        'live' &&
+                                    adapter?._ws?.readyState === WebSocket.OPEN
+                                );
+                            },
+                            partedGlyph,
+                            { timeout: 30000 }
+                        );
+                        const iSyncPageBroken = await inviteePage.evaluate(
+                            () =>
+                                ((window as any).__collabBrokenDocuments?.() ??
+                                    []) as string[]
+                        );
+                        expect(
+                            iSyncPageBroken,
+                            'multipart split (FG-1): I has zero broken documents after WS connect/reconnect over parted geometry tail'
+                        ).toEqual([]);
+                    } finally {
+                        await releaseLivePartedPin(inviteePage);
+                        await openFuzzGlyph(
+                            inviteePage,
+                            'a',
+                            FUZZ_STATIONS[0].id
+                        ).catch(() => {});
+                    }
                     await converge(
                         'after multipart split geometry update',
                         180000
@@ -6894,6 +6934,8 @@ test.describe('cloud collaboration fuzz', () => {
                     let o2HttpPartCount = 0;
                     let o2HttpPart2Held = false;
                     let httpPart2Released = false;
+                    let o2HttpPart2503Left = 1;
+                    let o2HttpPart2401Left = 1;
                     let iMidPartGetCount = 0;
                     let resolvePart2Held: (() => void) | null = null;
                     const part2HeldPromise = new Promise<void>((resolve) => {
@@ -6920,6 +6962,32 @@ test.describe('cloud collaboration fuzz', () => {
                                     o2HttpPart2Held = true;
                                     resolvePart2Held?.();
                                     await releasePart2Promise;
+                                }
+                                if (o2HttpPartCount >= 2) {
+                                    if (o2HttpPart2503Left > 0) {
+                                        o2HttpPart2503Left -= 1;
+                                        await route.fulfill({
+                                            status: 503,
+                                            contentType: 'application/json',
+                                            body: JSON.stringify({
+                                                code: 'validator_unavailable',
+                                                retryable: true,
+                                                error: 'fuzz transient 503 on HTTP multipart part 2/N'
+                                            })
+                                        });
+                                        return;
+                                    }
+                                    if (o2HttpPart2401Left > 0) {
+                                        o2HttpPart2401Left -= 1;
+                                        await route.fulfill({
+                                            status: 401,
+                                            contentType: 'application/json',
+                                            body: JSON.stringify({
+                                                error: 'fuzz transient 401 on HTTP multipart part 2/N'
+                                            })
+                                        });
+                                        return;
+                                    }
                                 }
                             }
                             await route.fallback();
@@ -7099,6 +7167,10 @@ test.describe('cloud collaboration fuzz', () => {
                             .catch(() => {});
                     } finally {
                         releasePart2?.();
+                        await waitForCloudLiveIdle(
+                            windows[2].page,
+                            120000
+                        ).catch(() => {});
                         await windows[2].page
                             .unroute('**/live*', o2HttpPartHandler)
                             .catch(() => {});
@@ -7110,6 +7182,14 @@ test.describe('cloud collaboration fuzz', () => {
                         o2HttpPart2Held,
                         'multipart split (FG-2): O2 published multipart update over HTTP /live'
                     ).toBe(true);
+                    expect(
+                        o2HttpPart2503Left,
+                        'multipart split (FG-5): O2 HTTP multipart part 2/N hit injected transient 503'
+                    ).toBe(0);
+                    expect(
+                        o2HttpPart2401Left,
+                        'multipart split (FG-5): O2 HTTP multipart part 2/N hit injected transient 401 and resumed via httpPartProgress'
+                    ).toBe(0);
                     expect(
                         iMidPartGetCount,
                         'multipart split (FG-2): I ran overlapping GET /live mid-multipart'
@@ -8159,42 +8239,114 @@ test.describe('cloud collaboration fuzz', () => {
                     // `idieresis` depends on `dieresiscomb` and is evicted, so
                     // `listSparseWriteBlockers(['dieresiscomb'])` reports it
                     // before `ensureSparseHydration` hydrates both on demand.
-                    const onDemand = await o2Page.evaluate(async () => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const blockersBefore: string[] =
-                            bridge?.listSparseWriteBlockers?.([
-                                'dieresiscomb'
-                            ]) ?? [];
-                        await w.cloudPlugin?.ensureSparseHydration?.({
-                            glyphNames: ['dieresiscomb'],
-                            purpose: 'ui'
+                    // FG-5: inject 1 transient 401 + 1 transient 503 on O2's
+                    // `POST **/room/*/pack*` to exercise sparse pack token
+                    // refresh (`cloud-plugin.ts`) and transport retry
+                    // (`cloud-adapter-shard-io.ts`).
+                    let o2Pack401Left = 1;
+                    let o2Pack503Left = 1;
+                    const isBenignPackRouteError = (err: unknown) => {
+                        const msg =
+                            err instanceof Error ? err.message : String(err);
+                        return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                            msg
+                        );
+                    };
+                    const o2PackFaultHandler = async (route: any) => {
+                        try {
+                            if (route.request().method() === 'POST') {
+                                if (o2Pack401Left > 0) {
+                                    o2Pack401Left -= 1;
+                                    await route.fulfill({
+                                        status: 401,
+                                        contentType: 'application/json',
+                                        body: JSON.stringify({
+                                            error: 'fuzz transient 401 on sparse pack hydrate'
+                                        })
+                                    });
+                                    return;
+                                }
+                                if (o2Pack503Left > 0) {
+                                    o2Pack503Left -= 1;
+                                    await route.fulfill({
+                                        status: 503,
+                                        contentType: 'application/json',
+                                        body: JSON.stringify({
+                                            code: 'state_unavailable',
+                                            retryable: true,
+                                            error: 'fuzz transient 503 on sparse pack hydrate'
+                                        })
+                                    });
+                                    return;
+                                }
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignPackRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    let onDemand: {
+                        stillSparse: boolean;
+                        blockersBefore: string[];
+                        blockersAfter: string[];
+                        compResident: boolean;
+                        markResident: boolean;
+                    };
+                    await o2Page.route('**/room/*/pack*', o2PackFaultHandler);
+                    try {
+                        onDemand = await o2Page.evaluate(async () => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const blockersBefore: string[] =
+                                bridge?.listSparseWriteBlockers?.([
+                                    'dieresiscomb'
+                                ]) ?? [];
+                            await w.cloudPlugin?.ensureSparseHydration?.({
+                                glyphNames: ['dieresiscomb'],
+                                purpose: 'ui'
+                            });
+                            const blockersAfter: string[] =
+                                bridge?.listSparseWriteBlockers?.([
+                                    'dieresiscomb'
+                                ]) ?? [];
+                            const compDocId =
+                                bridge?.glyphDocumentIdForName?.('idieresis');
+                            const markDocId =
+                                bridge?.glyphDocumentIdForName?.(
+                                    'dieresiscomb'
+                                );
+                            return {
+                                stillSparse:
+                                    bridge?.hasSparseWorkingSet?.() === true,
+                                blockersBefore,
+                                blockersAfter,
+                                compResident: compDocId
+                                    ? bridge?.hasResidentGlyphDocument?.(
+                                          compDocId
+                                      ) === true
+                                    : false,
+                                markResident: markDocId
+                                    ? bridge?.hasResidentGlyphDocument?.(
+                                          markDocId
+                                      ) === true
+                                    : false
+                            };
                         });
-                        const blockersAfter: string[] =
-                            bridge?.listSparseWriteBlockers?.([
-                                'dieresiscomb'
-                            ]) ?? [];
-                        const compDocId =
-                            bridge?.glyphDocumentIdForName?.('idieresis');
-                        const markDocId =
-                            bridge?.glyphDocumentIdForName?.('dieresiscomb');
-                        return {
-                            stillSparse:
-                                bridge?.hasSparseWorkingSet?.() === true,
-                            blockersBefore,
-                            blockersAfter,
-                            compResident: compDocId
-                                ? bridge?.hasResidentGlyphDocument?.(
-                                      compDocId
-                                  ) === true
-                                : false,
-                            markResident: markDocId
-                                ? bridge?.hasResidentGlyphDocument?.(
-                                      markDocId
-                                  ) === true
-                                : false
-                        };
-                    });
+                    } finally {
+                        await o2Page
+                            .unroute('**/room/*/pack*', o2PackFaultHandler)
+                            .catch(() => {});
+                    }
+                    expect(
+                        o2Pack401Left,
+                        'sparse eviction (FG-5): O2 POST /room/*/pack hit injected transient 401 and refreshed token'
+                    ).toBe(0);
+                    expect(
+                        o2Pack503Left,
+                        'sparse eviction (FG-5): O2 POST /room/*/pack hit injected transient 503 and retried cleanly'
+                    ).toBe(0);
                     expect(
                         onDemand.stillSparse,
                         'sparse eviction: O2 stayed sparse during on-demand hydration'

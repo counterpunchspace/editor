@@ -938,10 +938,15 @@ export async function commitTransientAnchor(change: {
         };
         wroteResult = decision.ok !== false;
         applyTransientAnchorDecision(change, decision);
+        if (wroteResult) {
+            invalidateCompileFilterCache();
+        }
     } finally {
         bridge?.endTransaction();
     }
-    await recompileAfterCompileFilterChange();
+    if (!bridge && wroteResult) {
+        await recompileAfterCompileFilterChange();
+    }
     return wroteResult;
 }
 

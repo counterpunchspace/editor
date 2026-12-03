@@ -180,6 +180,7 @@ import {
     isForbiddenCloudCredentialError,
     isTerminalDocumentError,
     isTransientRoomHttpAnswer,
+    mergeContiguousTailUpdates,
     parseRequiredJsonResponse,
     planOutboundPartsOrThrow,
     refreshEditorAfterGlyphDocumentCatchUp,
@@ -391,6 +392,42 @@ export type ConnectionLifecycleState =
           detail: unknown;
       };
 
+export type SyncPageMeta = {
+    hasMore: boolean;
+    throughLogId: number | null;
+    serverStateVector: Uint8Array;
+};
+
+export type SyncTailFrame = {
+    type: number;
+    logId: number;
+    payload: Uint8Array;
+};
+
+/**
+ * Explicit state machine for initial sync, framed sync-page accumulation,
+ * and inbound-halt lifecycle on `CloudAdapter`.
+ * Leaving `awaiting-pages` or `receiving-page` automatically cancels any
+ * armed initial-sync timeout timer.
+ */
+export type InitialSyncState =
+    | { kind: 'idle' }
+    | {
+          kind: 'awaiting-pages';
+          timer: ReturnType<typeof setTimeout> | null;
+          serverStateApplied: boolean;
+      }
+    | {
+          kind: 'receiving-page';
+          timer: ReturnType<typeof setTimeout> | null;
+          meta: SyncPageMeta | null;
+          tailFrames: SyncTailFrame[];
+          checkpointLogId: number;
+          serverStateApplied: boolean;
+      }
+    | { kind: 'synced'; serverStateApplied: boolean }
+    | { kind: 'halted' };
+
 export class CloudAdapter implements FileSystemAdapter {
     private _assetId: string;
     private _websiteBaseUrl: string;
@@ -430,7 +467,6 @@ export class CloudAdapter implements FileSystemAdapter {
     private _authenticationTimer: ReturnType<typeof setTimeout> | null = null;
     private _authenticationStartedAt = 0;
     private _outboundAckTimer: ReturnType<typeof setTimeout> | null = null;
-    private _initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
     private _lastInboundMessageAt = 0;
     private _livenessTimeoutCount = 0;
     private _lastReconnectReason: string | null = null;
@@ -440,7 +476,7 @@ export class CloudAdapter implements FileSystemAdapter {
     /** One-shot flag set on `Access epoch is stale`; cleared once consumed. */
     private _staleAccessPending = false;
     private _assetRoles = new Map<string, CloudAssetRole>();
-    private _hasSynced = false;
+    private _initialSyncState: InitialSyncState = { kind: 'idle' };
     /** Sockets that finished their initial sync, for close traces. */
     private _syncedSockets = new WeakSet<WebSocket>();
     private _checkpointLogId: number | null = null;
@@ -492,26 +528,11 @@ export class CloudAdapter implements FileSystemAdapter {
     private _pendingInboundUpdates: CloudLiveUpdateMessage[] = [];
     private _inboundFlushScheduled = false;
     private _bootstrappedRoomState = false;
-    private _initialServerStateApplied = false;
-    private _initialSyncDurable = false;
     private _canSkipBootstrapOnReconnect = false;
     private _needsVisibleRebaseline = false;
     private _visibleRebaselinePromise: Promise<void> | null = null;
     private _workerBridgeSyncPromise: Promise<void> | null = null;
     private _syncGeneration = 0;
-    /** Tracks paging metadata for a chunked sync-response page. */
-    private _pendingSyncPageMeta: {
-        hasMore: boolean;
-        throughLogId: number | null;
-        serverStateVector: Uint8Array;
-    } | null = null;
-    private _pendingTailFrames: Array<{
-        type: number;
-        logId: number;
-        payload: Uint8Array;
-    }> | null = null;
-    /** The room checkpoint log id named by the sync page being received. */
-    private _pendingPageCheckpointLogId = 0;
     private _directConnection: { token: string; roomUrl: string } | null = null;
     private _lastAppliedServerUpdate: Uint8Array | null = null;
     private _onWriteAccessLost: (() => void) | null = null;
@@ -539,8 +560,6 @@ export class CloudAdapter implements FileSystemAdapter {
         | null = null;
     /** Terminal close detail staged before `ws.onclose` runs. */
     private _pendingTerminalCloseDetail: string | null = null;
-    /** A peer update was refused; nothing more is applied to this document. */
-    private _inboundHaltedUntilReconnect = false;
     /**
      * Seqs the room refused for a passing reason. A later `prior_refused`
      * naming one of them is a reconnect-and-resend, never terminal.
@@ -582,6 +601,231 @@ export class CloudAdapter implements FileSystemAdapter {
 
     get connectionLifecycleState(): ConnectionLifecycleState {
         return this._lifecycleState;
+    }
+
+    get initialSyncState(): InitialSyncState {
+        return this._initialSyncState;
+    }
+
+    private _transitionInitialSync(next: InitialSyncState): void {
+        const prev = this._initialSyncState;
+        if (prev === next) {
+            return;
+        }
+        if (
+            (prev.kind === 'awaiting-pages' ||
+                prev.kind === 'receiving-page') &&
+            prev.timer !== null
+        ) {
+            const keptTimer =
+                (next.kind === 'awaiting-pages' ||
+                    next.kind === 'receiving-page') &&
+                next.timer === prev.timer;
+            if (!keptTimer) {
+                clearTimeout(prev.timer);
+                prev.timer = null;
+            }
+        }
+        this._initialSyncState = next;
+    }
+
+    private _currentInitialSyncTimer(): ReturnType<typeof setTimeout> | null {
+        const state = this._initialSyncState;
+        return state.kind === 'awaiting-pages' ||
+            state.kind === 'receiving-page'
+            ? state.timer
+            : null;
+    }
+
+    private get _initialSyncTimer(): ReturnType<typeof setTimeout> | null {
+        return this._currentInitialSyncTimer();
+    }
+
+    private set _initialSyncTimer(timer: ReturnType<typeof setTimeout> | null) {
+        const state = this._initialSyncState;
+        if (timer === null) {
+            if (
+                state.kind === 'awaiting-pages' ||
+                state.kind === 'receiving-page'
+            ) {
+                state.timer = null;
+            }
+            return;
+        }
+        if (
+            state.kind === 'awaiting-pages' ||
+            state.kind === 'receiving-page'
+        ) {
+            state.timer = timer;
+            return;
+        }
+        if (state.kind === 'idle') {
+            this._transitionInitialSync({
+                kind: 'awaiting-pages',
+                timer,
+                serverStateApplied: false
+            });
+            return;
+        }
+        clearTimeout(timer);
+    }
+
+    private get _hasSynced(): boolean {
+        return this._initialSyncState.kind === 'synced';
+    }
+
+    private set _hasSynced(synced: boolean) {
+        if (synced) {
+            if (this._initialSyncState.kind !== 'synced') {
+                const applied =
+                    this._initialSyncState.kind === 'awaiting-pages' ||
+                    this._initialSyncState.kind === 'receiving-page'
+                        ? this._initialSyncState.serverStateApplied
+                        : false;
+                this._transitionInitialSync({
+                    kind: 'synced',
+                    serverStateApplied: applied
+                });
+            }
+        } else if (this._initialSyncState.kind === 'synced') {
+            this._transitionInitialSync({ kind: 'idle' });
+        }
+    }
+
+    private get _initialServerStateApplied(): boolean {
+        const state = this._initialSyncState;
+        if (
+            state.kind === 'awaiting-pages' ||
+            state.kind === 'receiving-page' ||
+            state.kind === 'synced'
+        ) {
+            return state.serverStateApplied;
+        }
+        return false;
+    }
+
+    private set _initialServerStateApplied(applied: boolean) {
+        const state = this._initialSyncState;
+        if (
+            state.kind === 'awaiting-pages' ||
+            state.kind === 'receiving-page' ||
+            state.kind === 'synced'
+        ) {
+            state.serverStateApplied = applied;
+        } else if (applied && state.kind === 'idle') {
+            this._transitionInitialSync({
+                kind: 'awaiting-pages',
+                timer: null,
+                serverStateApplied: true
+            });
+        }
+    }
+
+    /** Thin compatibility projection for tests; synced implies durable. */
+    private get _initialSyncDurable(): boolean {
+        return this._initialSyncState.kind === 'synced';
+    }
+
+    private set _initialSyncDurable(durable: boolean) {
+        if (!durable && this._initialSyncState.kind === 'synced') {
+            this._transitionInitialSync({ kind: 'idle' });
+        }
+    }
+
+    private get _pendingSyncPageMeta(): SyncPageMeta | null {
+        return this._initialSyncState.kind === 'receiving-page'
+            ? this._initialSyncState.meta
+            : null;
+    }
+
+    private set _pendingSyncPageMeta(meta: SyncPageMeta | null) {
+        const state = this._initialSyncState;
+        if (meta === null) {
+            if (state.kind === 'receiving-page') {
+                state.meta = null;
+            }
+            return;
+        }
+        if (state.kind === 'receiving-page') {
+            state.meta = meta;
+            return;
+        }
+        this._transitionInitialSync({
+            kind: 'receiving-page',
+            timer: this._currentInitialSyncTimer(),
+            meta,
+            tailFrames: [],
+            checkpointLogId: 0,
+            serverStateApplied: this._initialServerStateApplied
+        });
+    }
+
+    private get _pendingTailFrames(): SyncTailFrame[] | null {
+        return this._initialSyncState.kind === 'receiving-page'
+            ? this._initialSyncState.tailFrames
+            : null;
+    }
+
+    private set _pendingTailFrames(frames: SyncTailFrame[] | null) {
+        const state = this._initialSyncState;
+        if (frames === null) {
+            if (state.kind === 'receiving-page') {
+                this._transitionInitialSync({
+                    kind: 'awaiting-pages',
+                    timer: state.timer,
+                    serverStateApplied: state.serverStateApplied
+                });
+            }
+            return;
+        }
+        if (state.kind === 'receiving-page') {
+            state.tailFrames = frames;
+            return;
+        }
+        this._transitionInitialSync({
+            kind: 'receiving-page',
+            timer: this._currentInitialSyncTimer(),
+            meta: null,
+            tailFrames: frames,
+            checkpointLogId: 0,
+            serverStateApplied: this._initialServerStateApplied
+        });
+    }
+
+    private get _pendingPageCheckpointLogId(): number {
+        return this._initialSyncState.kind === 'receiving-page'
+            ? this._initialSyncState.checkpointLogId
+            : 0;
+    }
+
+    private set _pendingPageCheckpointLogId(logId: number) {
+        const state = this._initialSyncState;
+        if (state.kind === 'receiving-page') {
+            state.checkpointLogId = logId;
+            return;
+        }
+        if (logId !== 0) {
+            this._transitionInitialSync({
+                kind: 'receiving-page',
+                timer: this._currentInitialSyncTimer(),
+                meta: null,
+                tailFrames: [],
+                checkpointLogId: logId,
+                serverStateApplied: this._initialServerStateApplied
+            });
+        }
+    }
+
+    private get _inboundHaltedUntilReconnect(): boolean {
+        return this._initialSyncState.kind === 'halted';
+    }
+
+    private set _inboundHaltedUntilReconnect(halted: boolean) {
+        if (halted) {
+            this._transitionInitialSync({ kind: 'halted' });
+        } else if (this._initialSyncState.kind === 'halted') {
+            this._transitionInitialSync({ kind: 'idle' });
+        }
     }
 
     private _transitionOutboundQueue(next: OutboundQueueState): void {
@@ -1206,7 +1450,6 @@ export class CloudAdapter implements FileSystemAdapter {
             !this._destroyed &&
             this._hasSynced &&
             this._initialServerStateApplied &&
-            this._initialSyncDurable &&
             this._status === 'connected'
         );
     }
@@ -1556,12 +1799,8 @@ export class CloudAdapter implements FileSystemAdapter {
         this._heldUntilLoaded = [];
         this._partedInbound.clear();
         this._partedHeldFromLogId = null;
-        this._pendingTailFrames = null;
-        this._pendingSyncPageMeta = null;
-        this._pendingPageCheckpointLogId = 0;
+        this._transitionInitialSync({ kind: 'idle' });
         this._inboundFlushScheduled = false;
-        this._initialServerStateApplied = false;
-        this._initialSyncDurable = false;
         this._canSkipBootstrapOnReconnect = false;
         this._lastInboundMessageAt = 0;
         this._pendingTerminalCloseDetail = null;
@@ -1747,15 +1986,9 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _resetBootstrapStateForReconnect(): void {
-        this._hasSynced = false;
         this._bootstrappedRoomState = false;
-        this._initialServerStateApplied = false;
-        this._initialSyncDurable = false;
         this._lastInboundMessageAt = 0;
-        this._pendingSyncPageMeta = null;
-        this._pendingTailFrames = null;
-        this._pendingPageCheckpointLogId = 0;
-        this._inboundHaltedUntilReconnect = false;
+        this._transitionInitialSync({ kind: 'idle' });
         this._clearTransientHold();
         this._resetWorkerBridgeSyncState();
     }
@@ -2196,9 +2429,13 @@ export class CloudAdapter implements FileSystemAdapter {
     private _abandonSocketState(): void {
         this._pendingInboundUpdates = [];
         this._inboundFlushScheduled = false;
-        this._pendingTailFrames = null;
-        this._pendingSyncPageMeta = null;
-        this._pendingPageCheckpointLogId = 0;
+        if (this._initialSyncState.kind === 'receiving-page') {
+            this._transitionInitialSync({
+                kind: 'awaiting-pages',
+                timer: null,
+                serverStateApplied: this._initialSyncState.serverStateApplied
+            });
+        }
         this._outboundFlushScheduled = false;
         this._glyphRevisionRequestInFlight = false;
         // Held leading parts are not in the document: the cursor goes back
@@ -2276,11 +2513,10 @@ export class CloudAdapter implements FileSystemAdapter {
         });
         this._stopLiveness();
         this._clearAuthenticationTimeout();
-        this._clearInitialSyncTimeout();
         this._clearOutboundAckTimeout();
         this._clearTransientHold();
         this._clearPartedOutbound();
-        this._inboundHaltedUntilReconnect = true;
+        this._transitionInitialSync({ kind: 'halted' });
         this._pendingInboundUpdates = [];
         this._pendingTerminalCloseDetail = error.message;
         this._localUpdateUnsubscribe?.();
@@ -2630,14 +2866,16 @@ export class CloudAdapter implements FileSystemAdapter {
                 return;
             }
         }
-        this._hasSynced = true;
+        this._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         if (this._ws) {
             this._syncedSockets.add(this._ws);
         }
         this._registerOutboundHook();
         this._requeueUnackedOutboxPackets();
         // Tail replay already applied; resend unacked WAL rows in order.
-        this._initialSyncDurable = true;
         // Live frames that arrived while paging wait until now: those the
         // pages already covered are skipped, the rest apply in log order.
         if (
@@ -2907,7 +3145,11 @@ export class CloudAdapter implements FileSystemAdapter {
             );
             const superseded = this._ws;
             this._ws = ws;
-            if (superseded && superseded !== ws) {
+            if (
+                superseded &&
+                superseded !== ws &&
+                superseded.readyState !== WebSocket.CLOSED
+            ) {
                 // Two connects overlapped (a reconnect timer and the browser
                 // coming online). The older socket's handlers already ignore
                 // it; close it so the room lets it go, and trace why.
@@ -3047,15 +3289,13 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._reconnectAttempt = 0;
                 }
                 this._clearAuthenticationTimeout();
-                this._clearInitialSyncTimeout();
                 this._clearOutboundAckTimeout();
                 this._stopLiveness();
                 this._clientId = null;
                 this._markVisibleRebaselineNeeded();
-                this._hasSynced = false;
+                this._bootstrappedRoomState = false;
                 this._lastInboundMessageAt = 0;
-                this._initialServerStateApplied = false;
-                this._initialSyncDurable = false;
+                this._transitionInitialSync({ kind: 'idle' });
                 this._resetWorkerBridgeSyncState();
                 // Every unacknowledged packet goes back into the queue, in
                 // order; the WAL keeps them across a terminal close too.
@@ -3085,6 +3325,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     }
                     return;
                 }
+                this._ws = null;
                 this._lastReconnectReason = event.reason || 'ws-close';
                 this._setStatus('connecting');
                 this._scheduleReconnect();
@@ -3132,17 +3373,22 @@ export class CloudAdapter implements FileSystemAdapter {
                         this._pendingDurabilityMessages
                     );
                 }
-                this._pendingSyncPageMeta = {
-                    hasMore: meta.hasMore,
-                    throughLogId: meta.throughLogId || null,
-                    serverStateVector:
-                        this._pendingSyncPageMeta?.serverStateVector ??
-                        new Uint8Array(0)
-                };
-                this._pendingTailFrames = [];
-                this._pendingPageCheckpointLogId = Number.isInteger(frame.logId)
-                    ? frame.logId
-                    : 0;
+                this._transitionInitialSync({
+                    kind: 'receiving-page',
+                    timer: this._currentInitialSyncTimer(),
+                    meta: {
+                        hasMore: meta.hasMore,
+                        throughLogId: meta.throughLogId || null,
+                        serverStateVector:
+                            this._pendingSyncPageMeta?.serverStateVector ??
+                            new Uint8Array(0)
+                    },
+                    tailFrames: [],
+                    checkpointLogId: Number.isInteger(frame.logId)
+                        ? frame.logId
+                        : 0,
+                    serverStateApplied: this._initialServerStateApplied
+                });
                 continue;
             }
             if (frame.type === 4) {
@@ -3175,15 +3421,19 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _finishFramedSyncPage(throughLogId: number): void {
-        const frames = this._pendingTailFrames || [];
-        this._pendingTailFrames = null;
-        const pageMeta = this._pendingSyncPageMeta;
-        this._pendingSyncPageMeta = null;
-        const pageCheckpointLogId = this._pendingPageCheckpointLogId;
-        this._pendingPageCheckpointLogId = 0;
-        // Page rows come after the cursor, so after any held leading part.
-        if (!this._flushHeldParts()) {
-            return;
+        const pageState =
+            this._initialSyncState.kind === 'receiving-page'
+                ? this._initialSyncState
+                : null;
+        const frames = pageState?.tailFrames ?? [];
+        const pageMeta = pageState?.meta ?? null;
+        const pageCheckpointLogId = pageState?.checkpointLogId ?? 0;
+        if (pageState) {
+            this._transitionInitialSync({
+                kind: 'awaiting-pages',
+                timer: pageState.timer,
+                serverStateApplied: pageState.serverStateApplied
+            });
         }
         let appliedBytes = 0;
         try {
@@ -3197,10 +3447,15 @@ export class CloudAdapter implements FileSystemAdapter {
                     : null,
                 throughLogId
             );
-            for (const update of updates) {
-                if (!update.length) {
-                    continue;
-                }
+            // Prepend any held leading part(s) before merging so a held
+            // leading part + trailing part(s) in this page apply atomically
+            // in one `_applyServerStateToBridge` call.
+            const held = this._partedInbound.takeAll();
+            this._partedHeldFromLogId = null;
+            const mergedUpdates = mergeContiguousTailUpdates(
+                held ? [held, ...updates] : updates
+            );
+            for (const update of mergedUpdates) {
                 if (!this._bridge) {
                     throw new CloudProtocolError(
                         this._documentId,
@@ -3410,8 +3665,11 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._startLiveness();
                 this._requestGlyphRevisions();
                 const authenticatedSocket = this._ws;
-                this._initialServerStateApplied = false;
-                this._initialSyncDurable = false;
+                this._transitionInitialSync({
+                    kind: 'awaiting-pages',
+                    timer: null,
+                    serverStateApplied: false
+                });
                 if (
                     msg.seedRequired === true &&
                     isLayoutDocumentId(this._documentId) &&
@@ -3603,34 +3861,70 @@ export class CloudAdapter implements FileSystemAdapter {
 
                 if (msg.framed === true) {
                     this._armInitialSyncTimeout();
-                    this._pendingSyncPageMeta = {
-                        hasMore: this._syncPageHasMore(msg),
-                        throughLogId:
-                            typeof msg.throughLogId === 'number'
-                                ? (msg.throughLogId as number)
-                                : null,
-                        serverStateVector: serverSV
-                    };
-                    this._pendingTailFrames = [];
-                    this._pendingPageCheckpointLogId = 0;
+                    this._transitionInitialSync({
+                        kind: 'receiving-page',
+                        timer: this._currentInitialSyncTimer(),
+                        meta: {
+                            hasMore: this._syncPageHasMore(msg),
+                            throughLogId:
+                                typeof msg.throughLogId === 'number'
+                                    ? (msg.throughLogId as number)
+                                    : null,
+                            serverStateVector: serverSV
+                        },
+                        tailFrames: [],
+                        checkpointLogId: 0,
+                        serverStateApplied: this._initialServerStateApplied
+                    });
                     break;
                 }
 
                 this._armInitialSyncTimeout();
-                // Page rows come after the cursor, so after any held part.
-                if (!this._flushHeldParts()) {
-                    break;
-                }
                 const encodedUpdates = Array.isArray(msg.updates)
                     ? (msg.updates as string[])
                     : typeof msg.update === 'string' &&
                         (msg.update as string).length > 0
                       ? [msg.update as string]
                       : [];
+                // Prepend any held leading part(s) before merging so a held
+                // leading part + trailing part(s) apply atomically.
+                const held = this._partedInbound.takeAll();
+                this._partedHeldFromLogId = null;
+                const decodedUpdates = encodedUpdates.map((encoded) =>
+                    base64ToU8(encoded)
+                );
+                const mergedUpdates = mergeContiguousTailUpdates(
+                    held ? [held, ...decodedUpdates] : decodedUpdates
+                );
                 let applied = true;
-                if (encodedUpdates.length) {
-                    for (const encoded of encodedUpdates) {
-                        if (!this._applyServerState(base64ToU8(encoded))) {
+                if (held && mergedUpdates[0] === held) {
+                    // Could not merge `held` with synthetic/unmergeable page
+                    // rows; apply `held` as room state first, then the page.
+                    try {
+                        this._applyServerStateToBridge(held);
+                    } catch (err) {
+                        this._failDocument(
+                            err instanceof Error ? err : new Error(String(err)),
+                            'parted-update-rejected'
+                        );
+                        applied = false;
+                    }
+                    if (applied) {
+                        const rest = mergedUpdates.slice(1);
+                        if (rest.length) {
+                            for (const merged of rest) {
+                                if (!this._applyServerState(merged)) {
+                                    applied = false;
+                                    break;
+                                }
+                            }
+                        } else if (!this._applyServerState(new Uint8Array())) {
+                            applied = false;
+                        }
+                    }
+                } else if (mergedUpdates.length) {
+                    for (const merged of mergedUpdates) {
+                        if (!this._applyServerState(merged)) {
                             applied = false;
                             break;
                         }
@@ -4282,8 +4576,7 @@ export class CloudAdapter implements FileSystemAdapter {
             !this._destroyed &&
             this._syncGeneration === syncGeneration &&
             this._hasSynced &&
-            this._initialServerStateApplied &&
-            this._initialSyncDurable
+            this._initialServerStateApplied
         );
     }
 
@@ -4594,7 +4887,10 @@ export class CloudAdapter implements FileSystemAdapter {
                 try {
                     parts = planOutboundPartsOrThrow(this._documentId, packet);
                 } catch (error) {
-                    if (!(error instanceof CloudRefusalError)) {
+                    if (
+                        !(error instanceof CloudRefusalError) &&
+                        !(error instanceof EnvelopeTooLargeError)
+                    ) {
                         throw error;
                     }
                     restoreUnsent(packetIndex);
@@ -4825,11 +5121,13 @@ export class CloudAdapter implements FileSystemAdapter {
         const part = state.parts[state.next];
         let collaborationMessage: CollaborationMessageEnvelope | null;
         try {
-            collaborationMessage = part.collaborationMessage
-                ? fitEnvelopeForWire(part.collaborationMessage, {
-                      documentId: this._documentId
-                  })
-                : null;
+            collaborationMessage = !part.collaborationMessage
+                ? null
+                : part.envelopeFitted
+                  ? part.collaborationMessage
+                  : fitEnvelopeForWire(part.collaborationMessage, {
+                        documentId: this._documentId
+                    });
         } catch (error) {
             if (!(error instanceof EnvelopeTooLargeError)) {
                 throw error;

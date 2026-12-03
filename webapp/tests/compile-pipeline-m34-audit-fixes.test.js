@@ -52,11 +52,30 @@ describe('Mega-Round 34 compile-pipeline audit fixes', () => {
         expect(posted[3].compileRequest.featureOverlay).toBe('');
     });
 
-    test('M34.7b & M34.8c: fontc-worker openFontSparse resets Rust Y.Doc up front and uses postTypedWorkerError', () => {
+    test('M34.7b & M34.8c: fontc-worker openFontSparse delegates to handleOpenFontMessage which resets Rust Y.Doc up front and uses postTypedWorkerError', () => {
         const workerSrc = fs.readFileSync(
             path.join(__dirname, '../js/fontc-worker.ts'),
             'utf8'
         );
+        const helperStart = workerSrc.indexOf(
+            'function handleOpenFontMessage('
+        );
+        const helperEnd = workerSrc.indexOf(
+            'function handleDebugFontQuery(',
+            helperStart
+        );
+        expect(helperStart).toBeGreaterThan(-1);
+        expect(helperEnd).toBeGreaterThan(helperStart);
+        const helperBlock = workerSrc.slice(helperStart, helperEnd);
+
+        const resetIdx = helperBlock.indexOf('reset_ydoc_set();');
+        const prepareIdx = helperBlock.indexOf('prepareOpenFontWasmInput(');
+        expect(resetIdx).toBeGreaterThan(-1);
+        expect(prepareIdx).toBeGreaterThan(resetIdx);
+        expect(helperBlock).toContain(
+            'postTypedWorkerError(id, config.messageType, e)'
+        );
+
         const sparseStart = workerSrc.indexOf(
             "if (data.type === 'openFontSparse')"
         );
@@ -67,14 +86,11 @@ describe('Mega-Round 34 compile-pipeline audit fixes', () => {
         expect(sparseStart).toBeGreaterThan(-1);
         expect(sparseEnd).toBeGreaterThan(sparseStart);
         const sparseBlock = workerSrc.slice(sparseStart, sparseEnd);
+        expect(sparseBlock).toContain('handleOpenFontMessage(');
+        expect(sparseBlock).toContain("messageType: 'openFontSparse'");
+        expect(sparseBlock).toContain('wasmOpen: open_font_file_sparse');
+        expect(sparseBlock).toContain("resultField: 'envelopeJson'");
 
-        const resetIdx = sparseBlock.indexOf('reset_ydoc_set();');
-        const prepareIdx = sparseBlock.indexOf('prepareOpenFontWasmInput(');
-        expect(resetIdx).toBeGreaterThan(-1);
-        expect(prepareIdx).toBeGreaterThan(resetIdx);
-        expect(sparseBlock).toContain(
-            "postTypedWorkerError(id, 'openFontSparse', e)"
-        );
         expect(workerSrc).toContain(
             "postTypedWorkerError(id, 'getGlyphsJsonBatch', e)"
         );

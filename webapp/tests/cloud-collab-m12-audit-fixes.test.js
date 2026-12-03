@@ -404,7 +404,7 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
         }
     });
 
-    test('#924.9c CloudLiveSession._scheduleDegradedBarrierRetry deduplicates retry timer and clears on disconnect', () => {
+    test('#924.9c CloudLiveSession._scheduleReadyBarrierRetry deduplicates retry timer and clears on disconnect', () => {
         jest.useFakeTimers();
         const session = new CloudLiveSession({
             assetId: 'asset-m12-9',
@@ -420,11 +420,11 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
             .spyOn(session, '_runSessionReadyBarrier')
             .mockResolvedValue(undefined);
 
-        session._scheduleDegradedBarrierRetry();
+        session._scheduleReadyBarrierRetry('degraded', 0);
         const firstTimer = session._degradedBarrierTimer;
         expect(firstTimer).not.toBeNull();
 
-        session._scheduleDegradedBarrierRetry();
+        session._scheduleReadyBarrierRetry('degraded', 1);
         const secondTimer = session._degradedBarrierTimer;
         expect(secondTimer).not.toBeNull();
         expect(secondTimer).not.toBe(firstTimer);

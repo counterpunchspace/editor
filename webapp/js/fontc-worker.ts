@@ -2404,45 +2404,11 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
 
         // Handle local sparse open (zero monolithic JSON crossing)
         if (data.type === 'openFontSparse') {
-            const { id, filename, contents, packageEntries, projectEntries } =
-                data;
-            const entryMap = packageEntries || projectEntries;
-            if (!filename || (!contents && !entryMap)) {
-                self.postMessage({
-                    id,
-                    type: 'openFontSparse',
-                    error: 'Missing filename or input contents'
-                });
-                return;
-            }
-            const openFontSpanId = timelineSpanStart(
-                'font.worker.openFontSparse'
-            );
-            try {
-                timelineMark('font.worker.openFontSparse.started');
-                // Mirror openFont (CW-53): reset Rust Y.Doc/caches before input
-                // conversion so a malformed entry map cannot leave stale state.
-                reset_ydoc_set();
-                resetWorkerClosureSentinels('bump');
-                const payload =
-                    entryMap && typeof entryMap === 'object'
-                        ? prepareOpenFontWasmInput(undefined, entryMap)
-                        : prepareOpenFontWasmInput(contents);
-                const envelopeJson = open_font_file_sparse(filename, payload);
-                self.postMessage({
-                    id,
-                    type: 'openFontSparse',
-                    filename,
-                    envelopeJson
-                });
-                timelineMark('font.worker.openFontSparse.success');
-            } catch (e: unknown) {
-                timelineMark('font.worker.openFontSparse.failed');
-                console.error('[Fontc Worker] Error opening font (sparse):', e);
-                postTypedWorkerError(id, 'openFontSparse', e);
-            } finally {
-                timelineSpanEnd(openFontSpanId);
-            }
+            handleOpenFontMessage(data, {
+                messageType: 'openFontSparse',
+                wasmOpen: open_font_file_sparse,
+                resultField: 'envelopeJson'
+            });
             return;
         }
 
