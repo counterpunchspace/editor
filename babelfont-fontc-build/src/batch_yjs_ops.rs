@@ -1682,7 +1682,7 @@ fn interpolation_stub_font(
     let mut stub = babelfont::Font::new();
     stub.upm = font.upm;
     stub.axes = match next_axes {
-        Some(axes_json) => serde_json::from_value(axes_json.clone()).map_err(|error| {
+        Some(axes_json) => serde::Deserialize::deserialize(axes_json).map_err(|error| {
             JsValue::from_str(&format!(
                 "Failed to apply extended axes for add-master interpolation: {}",
                 error

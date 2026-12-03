@@ -1366,13 +1366,6 @@ class FontManager {
         this.pendingCloudBadgeDelayAssetId = null;
         this.cloudStatusTippy = null;
 
-        window.addEventListener('cloudConnectionStatusChanged', () => {
-            if (!this.dirtyIndicator && !this.fontDisplay) {
-                return;
-            }
-            this.updateFontDisplay();
-            void this.updateDirtyIndicator();
-        });
         window.addEventListener('cloudAssetRoleChanged', () => {
             this.updateFontDisplay();
         });
@@ -1413,7 +1406,6 @@ class FontManager {
             this.updateFontDisplay();
         });
         window.addEventListener('cloudConnectionStatusChanged', () => {
-            void this.updateDirtyIndicator();
             const font = this.currentFontId
                 ? (this.openedFonts.get(this.currentFontId) ?? null)
                 : null;
@@ -1427,7 +1419,12 @@ class FontManager {
                     'connected'
             ) {
                 this.cloudPersistFailed = false;
+            }
+            if (this.dirtyIndicator || this.fontDisplay) {
                 this.updateFontDisplay();
+                void this.updateDirtyIndicator();
+            } else {
+                void this.updateDirtyIndicator();
             }
         });
     }

@@ -434,6 +434,45 @@ export class GlyphOverviewView {
     protected lineBreakFocusLockTimer: number | null = null;
     protected readonly lineBreakFocusLockSettleMs = 250;
     protected tiles: Map<string, GlyphTile> = new Map();
+    protected tilesByGlyphName: Map<string, GlyphTile> = new Map();
+
+    protected registerTile(glyphId: string, tile: GlyphTile): void {
+        this.tiles.set(glyphId, tile);
+        this.tilesByGlyphName.set(tile.glyphName, tile);
+    }
+
+    protected unregisterTile(glyphId: string, tile: GlyphTile): void {
+        this.tiles.delete(glyphId);
+        if (this.tilesByGlyphName.get(tile.glyphName) === tile) {
+            this.tilesByGlyphName.delete(tile.glyphName);
+        }
+    }
+
+    protected clearTiles(): void {
+        this.tiles.clear();
+        this.tilesByGlyphName.clear();
+    }
+
+    protected getTileByGlyphName(glyphName: string): GlyphTile | undefined {
+        const indexed = this.tilesByGlyphName.get(glyphName);
+        if (
+            indexed &&
+            indexed.glyphName === glyphName &&
+            this.tiles.get(indexed.glyphId) === indexed
+        ) {
+            return indexed;
+        }
+        for (const tile of this.tiles.values()) {
+            if (tile.glyphName === glyphName) {
+                this.tilesByGlyphName.set(glyphName, tile);
+                return tile;
+            }
+        }
+        if (indexed) {
+            this.tilesByGlyphName.delete(glyphName);
+        }
+        return undefined;
+    }
     protected currentLocation: Record<string, number> = {};
     /**
      * When false, block all outline paints (including setActiveFilter / location
@@ -1847,7 +1886,7 @@ export class GlyphOverviewView {
                 const glyphData = this.glyphDataById.get(glyphId);
                 if (glyphData) {
                     tile = this.createGlyphTile(glyphData.id, glyphData.name);
-                    this.tiles.set(glyphId, tile);
+                    this.registerTile(glyphId, tile);
                 }
             }
             if (!tile) return undefined;
@@ -2625,7 +2664,7 @@ export class GlyphOverviewView {
             if (tile) {
                 this.intersectionObserver?.unobserve(tile.element);
                 tile.element.remove();
-                this.tiles.delete(previousId);
+                this.unregisterTile(previousId, tile);
             }
             this.pendingGlyphIds.delete(previousId);
             removedIds.push(previousId);
@@ -2642,7 +2681,7 @@ export class GlyphOverviewView {
                 continue;
             }
             const tile = this.createGlyphTile(glyph.id, glyph.name);
-            this.tiles.set(glyph.id, tile);
+            this.registerTile(glyph.id, tile);
             if (this.isGlyphHydrated(glyph.name)) {
                 this.pendingGlyphIds.add(glyph.id);
             } else {
@@ -2745,7 +2784,7 @@ export class GlyphOverviewView {
 
         // Clear existing tiles
         this.container.innerHTML = '';
-        this.tiles.clear();
+        this.clearTiles();
         this.pendingGlyphIds.clear();
 
         if (this.intersectionObserver) {
@@ -2764,7 +2803,7 @@ export class GlyphOverviewView {
             const fragment = document.createDocumentFragment();
             glyphs.forEach((glyph) => {
                 const tile = this.createGlyphTile(glyph.id, glyph.name);
-                this.tiles.set(glyph.id, tile);
+                this.registerTile(glyph.id, tile);
                 fragment.appendChild(tile.element);
             });
             this.container.appendChild(fragment);
@@ -2800,7 +2839,7 @@ export class GlyphOverviewView {
                 let tile = this.tiles.get(glyph.id);
                 if (!tile) {
                     tile = this.createGlyphTile(glyph.id, glyph.name);
-                    this.tiles.set(glyph.id, tile);
+                    this.registerTile(glyph.id, tile);
                 }
                 if (fragment) {
                     fragment.appendChild(tile.element);
@@ -2862,11 +2901,6 @@ export class GlyphOverviewView {
      */
     public setOutlinePaintAllowed(allowed: boolean): void {
         this.outlinePaintAllowed = allowed;
-    }
-
-    /** @deprecated Use setOutlinePaintAllowed */
-    public setLocationDrivenRendersEnabled(enabled: boolean): void {
-        this.setOutlinePaintAllowed(enabled);
     }
 
     /**
@@ -3114,14 +3148,13 @@ export class GlyphOverviewView {
         }
 
         const glyphNameToTile: Map<string, GlyphTile> = new Map();
-        const wantedGlyphNames = new Set(glyphNames);
-        for (const tile of this.tiles.values()) {
-            const name = tile.glyphName;
-            if (wantedGlyphNames.has(name) && !glyphNameToTile.has(name)) {
+        for (const name of glyphNames) {
+            if (glyphNameToTile.has(name)) {
+                continue;
+            }
+            const tile = this.getTileByGlyphName(name);
+            if (tile) {
                 glyphNameToTile.set(name, tile);
-                if (glyphNameToTile.size === wantedGlyphNames.size) {
-                    break;
-                }
             }
         }
 

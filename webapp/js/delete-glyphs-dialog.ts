@@ -12,6 +12,8 @@ import { attachOutcomePreviewTippy } from './tippy-utils';
 import type { GlyphDeletePreflight } from './delete-glyphs-preflight';
 import { mountModalOverlay } from './ui/confirm-dialog';
 import { escapeHtml } from './ui/escape-html';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
+import { loadSparseRenameDependents } from './sparse-rename';
 
 const console = new Logger('DeleteGlyphsDialog');
 
@@ -287,17 +289,34 @@ export class DeleteGlyphsDialog {
         }
 
         const uniqueNames = [...new Set(selectedNames)];
-        const preflight = font.preflightDeleteGlyphs(uniqueNames);
-        void this.showConfirm(uniqueNames, preflight).then((confirmed) => {
+        void (async () => {
+            const blockers = await loadSparseRenameDependents(uniqueNames);
+            if (blockers.length > 0) {
+                const shown = blockers.slice(0, 5).join(', ');
+                const more = blockers.length > 5 ? ', …' : '';
+                reportRefusedEdit(
+                    new Error(
+                        `Deleting has to wait until the glyphs that use it are loaded (${shown}${more}).`
+                    )
+                );
+                return;
+            }
+            const activeFont = window.currentFontModel;
+            if (!activeFont || activeFont !== font) {
+                return;
+            }
+            const preflight = activeFont.preflightDeleteGlyphs(uniqueNames);
+            const confirmed = await this.showConfirm(uniqueNames, preflight);
             if (!confirmed) {
                 return;
             }
             try {
-                font.deleteGlyphs(uniqueNames);
+                activeFont.deleteGlyphs(uniqueNames);
             } catch (error) {
                 console.error('Failed to delete glyphs', error);
+                reportRefusedEdit(error);
             }
-        });
+        })();
     }
 
     private showConfirm(

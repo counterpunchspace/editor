@@ -4136,6 +4136,7 @@ export class GlyphOverviewFilterManager {
     private async refreshPluginsWork(
         options: RefreshPluginsOptions = {}
     ): Promise<void> {
+        const generation = this.openGeneration;
         const fontSnapshotJson = this.getCurrentFontSnapshotJson();
         if (!fontSnapshotJson) {
             this.scheduleRefreshRetry();
@@ -4151,11 +4152,18 @@ export class GlyphOverviewFilterManager {
             }
 
             for (const active of [...this.activeFilters]) {
+                if (generation !== this.openGeneration) {
+                    return;
+                }
                 if (this.canUseCachedFilterResults(active)) {
                     this.applyCachedFilterResults(active);
                 } else {
                     await this.runFilter(active);
                 }
+            }
+
+            if (generation !== this.openGeneration) {
+                return;
             }
 
             if (options.deferCounts) {
@@ -4164,22 +4172,34 @@ export class GlyphOverviewFilterManager {
                     window.setTimeout(resolve, 0);
                 });
                 this.deferredCountRefreshScheduled = false;
+                if (generation !== this.openGeneration) {
+                    return;
+                }
             }
 
-            await this.refreshNonActivePluginCounts(fontSnapshotJson);
+            await this.refreshNonActivePluginCounts(
+                fontSnapshotJson,
+                generation
+            );
         } finally {
-            this.finishOpenRecount();
+            this.finishOpenRecount(generation);
         }
     }
 
-    private finishOpenRecount(): void {
+    private finishOpenRecount(generation?: number): void {
         this.pluginRefreshInFlight = false;
-        this.openRecountPending = false;
+        if (generation === undefined || generation === this.openGeneration) {
+            this.openRecountPending = false;
+        }
     }
 
     private async refreshNonActivePluginCounts(
-        fontSnapshotJson: string | null = null
+        fontSnapshotJson: string | null = null,
+        generation: number = this.openGeneration
     ): Promise<void> {
+        if (generation !== this.openGeneration) {
+            return;
+        }
         const snapshotJson =
             fontSnapshotJson || this.getCurrentFontSnapshotJson();
         if (!snapshotJson) {
@@ -4189,18 +4209,34 @@ export class GlyphOverviewFilterManager {
 
         // Run all built-in plugins to update counts
         for (const plugin of this.plugins) {
+            if (generation !== this.openGeneration) {
+                return;
+            }
             if (this.isActive(plugin)) {
                 continue;
             }
-            await this.runPluginForCount(plugin, snapshotJson);
+            await this.runPluginForCount(
+                plugin,
+                snapshotJson,
+                FULL_FILTER_REBUILD_BATCH,
+                generation
+            );
         }
 
         // Run all user filters to update counts
         for (const filter of this.userFilters) {
+            if (generation !== this.openGeneration) {
+                return;
+            }
             if (this.isActive(filter)) {
                 continue;
             }
-            await this.runPluginForCount(filter, snapshotJson);
+            await this.runPluginForCount(
+                filter,
+                snapshotJson,
+                FULL_FILTER_REBUILD_BATCH,
+                generation
+            );
         }
     }
 
@@ -4210,9 +4246,12 @@ export class GlyphOverviewFilterManager {
     private async runPluginForCount(
         plugin: GlyphFilterPlugin,
         fontSnapshotJson: string | null = null,
-        changeBatch: GlyphFilterChangeBatch = FULL_FILTER_REBUILD_BATCH
+        changeBatch: GlyphFilterChangeBatch = FULL_FILTER_REBUILD_BATCH,
+        generation: number = this.openGeneration
     ): Promise<void> {
-        if (!window.currentFontModel) return;
+        if (!window.currentFontModel || generation !== this.openGeneration) {
+            return;
+        }
         if (plugin.validationDiagnostic) {
             plugin.hasError = true;
             plugin.glyphCount = 0;
@@ -4237,12 +4276,14 @@ export class GlyphOverviewFilterManager {
         }
 
         this.inFlightCountRequests += 1;
+        let countTimeoutId: number | null = null;
         try {
             const countTimeoutMs = this.FILTER_TIMEOUT_MS + 2000;
             const execResult = (await Promise.race([
                 this.executeFilter(plugin, snapshotJson, changeBatch),
                 new Promise<never>((_, reject) => {
-                    window.setTimeout(() => {
+                    countTimeoutId = window.setTimeout(() => {
+                        countTimeoutId = null;
                         reject(
                             new Error(
                                 `Count refresh timeout after ${countTimeoutMs}ms`
@@ -4251,6 +4292,9 @@ export class GlyphOverviewFilterManager {
                     }, countTimeoutMs);
                 })
             ])) as FilterExecutionResult;
+            if (generation !== this.openGeneration) {
+                return;
+            }
             if (execResult.status === 'not_needed') {
                 return;
             }
@@ -4304,6 +4348,10 @@ export class GlyphOverviewFilterManager {
             plugin.hasError = true;
             this.updatePluginCount(plugin);
         } finally {
+            if (countTimeoutId !== null) {
+                window.clearTimeout(countTimeoutId);
+                countTimeoutId = null;
+            }
             this.inFlightCountRequests = Math.max(
                 0,
                 this.inFlightCountRequests - 1

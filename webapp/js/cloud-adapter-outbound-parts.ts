@@ -117,7 +117,7 @@ export function planOutboundParts(packet: {
 }
 
 /** How long a receiver holds parts whose last part has not arrived. */
-export const PARTED_INBOUND_HOLD_MS = 10 * 60_000;
+const PARTED_INBOUND_HOLD_MS = 10 * 60_000;
 
 type HeldEdit = { updates: Uint8Array[]; firstAt: number };
 

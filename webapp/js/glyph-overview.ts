@@ -718,14 +718,7 @@ class GlyphOverview extends GlyphOverviewView {
         const immediateGlyphNames = new Set<string>();
 
         for (const glyphName of glyphNames) {
-            let targetTile: GlyphTile | undefined;
-            for (const tile of this.tiles.values()) {
-                if (tile.glyphName === glyphName) {
-                    targetTile = tile;
-                    break;
-                }
-            }
-
+            const targetTile = this.getTileByGlyphName(glyphName);
             if (!targetTile) {
                 continue;
             }
@@ -873,17 +866,13 @@ class GlyphOverview extends GlyphOverviewView {
                 return;
             }
 
-            for (const tile of this.tiles.values()) {
-                if (tile.glyphName !== glyphName) {
-                    continue;
-                }
-
+            const tile = this.getTileByGlyphName(glyphName);
+            if (tile) {
                 tile.element.style.boxShadow =
                     'inset 0 0 0 2px var(--accent-blue)';
                 if (forceScroll && isOverviewFollowStackScrollEnabled()) {
                     this.scheduleHighlightedGlyphVisibilitySync();
                 }
-                return;
             }
 
             return;
@@ -897,25 +886,21 @@ class GlyphOverview extends GlyphOverviewView {
 
         // Remove highlight from previous tile
         if (this.highlightedGlyphName) {
-            for (const tile of this.tiles.values()) {
-                if (tile.glyphName === this.highlightedGlyphName) {
-                    tile.element.style.boxShadow = '';
-                    break;
-                }
+            const prevTile = this.getTileByGlyphName(this.highlightedGlyphName);
+            if (prevTile) {
+                prevTile.element.style.boxShadow = '';
             }
         }
 
         // Add highlight to new tile; optionally scroll when the preference is on
         this.highlightedGlyphName = glyphName;
         if (glyphName) {
-            for (const tile of this.tiles.values()) {
-                if (tile.glyphName === glyphName) {
-                    tile.element.style.boxShadow =
-                        'inset 0 0 0 2px var(--accent-blue)';
-                    if (isOverviewFollowStackScrollEnabled()) {
-                        this.scheduleHighlightedGlyphVisibilitySync();
-                    }
-                    break;
+            const nextTile = this.getTileByGlyphName(glyphName);
+            if (nextTile) {
+                nextTile.element.style.boxShadow =
+                    'inset 0 0 0 2px var(--accent-blue)';
+                if (isOverviewFollowStackScrollEnabled()) {
+                    this.scheduleHighlightedGlyphVisibilitySync();
                 }
             }
         }
@@ -938,13 +923,8 @@ class GlyphOverview extends GlyphOverviewView {
                 return;
             }
 
-            let highlightedTile: GlyphTile | null = null;
-            for (const tile of this.tiles.values()) {
-                if (tile.glyphName === this.highlightedGlyphName) {
-                    highlightedTile = tile;
-                    break;
-                }
-            }
+            const highlightedTile =
+                this.getTileByGlyphName(this.highlightedGlyphName) ?? null;
 
             if (!highlightedTile) {
                 this.highlightScrollSyncRafId = null;

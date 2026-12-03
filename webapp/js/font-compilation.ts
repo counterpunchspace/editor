@@ -33,6 +33,27 @@ import {
 
 const console = new Logger('FontCompilation');
 
+const FONT_JSON_FINGERPRINT_PREFIX = 'fp:';
+
+/**
+ * Compute a compact 64-bit dual-hash + length fingerprint for a font JSON string
+ * so dedup caches never retain multi-MB raw JSON strings on the JS heap.
+ */
+export function fingerprintFontJson(input: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    for (let i = 0; i < input.length; i += 1) {
+        const code = input.charCodeAt(i);
+        h1 = Math.imul(h1 ^ code, 0x01000193);
+        h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+        h2 = (h2 << 13) | (h2 >>> 19);
+    }
+    h2 ^= h2 >>> 16;
+    h2 = Math.imul(h2, 0xc2b2ae35);
+    h2 ^= h2 >>> 16;
+    return `${FONT_JSON_FINGERPRINT_PREFIX}${input.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
 /** Own a Uint8Array without copying when it already covers a standalone ArrayBuffer. */
 export function adoptTransferredUint8Array(bytes: Uint8Array): Uint8Array {
     if (
@@ -633,7 +654,7 @@ export class FontCompilation {
         }
     >;
     compilationId: number;
-    lastStoredFontJson: string | null;
+    private lastStoredFontJsonFingerprint: string | null;
     pendingStoreFontJsonPromise: Promise<any> | null;
     pendingStoreFontJsonPayload: string | null;
     lastEditingSubsetKey: string | null;
@@ -672,7 +693,7 @@ export class FontCompilation {
         this.connectInterpolation = options?.connectInterpolation ?? true;
         this.pendingCompilations = new Map();
         this.compilationId = 0;
-        this.lastStoredFontJson = null;
+        this.lastStoredFontJsonFingerprint = null;
         this.pendingStoreFontJsonPromise = null;
         this.pendingStoreFontJsonPayload = null;
         this.lastEditingSubsetKey = null;
@@ -690,6 +711,27 @@ export class FontCompilation {
         this.workerDocumentReplaceFlush = null;
         this.workerLoadedDocumentIds = new Set();
         this.compileFeatureOverlay = '';
+    }
+
+    /**
+     * Compatibility accessor for `storeFontJson` dedup state. Stores only a
+     * compact 64-bit + length fingerprint so multi-MB raw JSON strings are
+     * never retained on the main-thread heap.
+     */
+    get lastStoredFontJson(): string | null {
+        return this.lastStoredFontJsonFingerprint;
+    }
+
+    set lastStoredFontJson(value: string | null) {
+        if (!value) {
+            this.lastStoredFontJsonFingerprint = null;
+            return;
+        }
+        this.lastStoredFontJsonFingerprint = value.startsWith(
+            FONT_JSON_FINGERPRINT_PREFIX
+        )
+            ? value
+            : fingerprintFontJson(value);
     }
 
     /** Mark whether editing compiles may rely on the worker's current document cache. */
@@ -1796,6 +1838,7 @@ export class FontCompilation {
                     : undefined
         };
 
+        let storeFontJsonFingerprint: string | null = null;
         if (messageType === 'storeFontJson') {
             const forceStore = data?.forceStore === true;
             const payload =
@@ -1813,7 +1856,14 @@ export class FontCompilation {
                 );
             }
 
-            if (!forceStore && payload && payload === this.lastStoredFontJson) {
+            storeFontJsonFingerprint = payload
+                ? fingerprintFontJson(payload)
+                : null;
+            if (
+                !forceStore &&
+                storeFontJsonFingerprint &&
+                storeFontJsonFingerprint === this.lastStoredFontJsonFingerprint
+            ) {
                 timelineMark(
                     'fontCompilation.workerMessage.storeFontJson.skippedCached'
                 );
@@ -1827,9 +1877,9 @@ export class FontCompilation {
 
             if (
                 !forceStore &&
-                payload &&
+                storeFontJsonFingerprint &&
                 this.pendingStoreFontJsonPromise &&
-                payload === this.pendingStoreFontJsonPayload
+                storeFontJsonFingerprint === this.pendingStoreFontJsonPayload
             ) {
                 timelineMark(
                     'fontCompilation.workerMessage.storeFontJson.joinedInFlight'
@@ -1888,12 +1938,9 @@ export class FontCompilation {
                     mutationReplaceEpoch !== this.replaceFlushEpoch;
                 if (isCurrentEpoch) {
                     if (messageType === 'storeFontJson') {
-                        const payload =
-                            typeof data.babelfontJson === 'string'
-                                ? data.babelfontJson
-                                : null;
-                        if (payload) {
-                            this.lastStoredFontJson = payload;
+                        if (storeFontJsonFingerprint) {
+                            this.lastStoredFontJsonFingerprint =
+                                storeFontJsonFingerprint;
                         }
                         this.pendingStoreFontJsonPromise = null;
                         this.pendingStoreFontJsonPayload = null;
@@ -2078,12 +2125,8 @@ export class FontCompilation {
         }
 
         if (messageType === 'storeFontJson' && !postMessageThrew) {
-            const payload =
-                typeof data.babelfontJson === 'string'
-                    ? data.babelfontJson
-                    : '';
             this.pendingStoreFontJsonPromise = requestPromise;
-            this.pendingStoreFontJsonPayload = payload;
+            this.pendingStoreFontJsonPayload = storeFontJsonFingerprint;
         }
 
         return requestPromise;

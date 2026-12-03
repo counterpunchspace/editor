@@ -676,74 +676,77 @@ function drawingInkBounds(
     if (seen.has(glyphName)) {
         return undefined;
     }
-    const next = new Set(seen);
-    next.add(glyphName);
-    let yMin: number | undefined;
-    let yMax: number | undefined;
-    const consider = (x: number, y: number) => {
-        const transformed = apply(x, y);
-        if (!Number.isFinite(transformed)) {
-            return;
-        }
-        if (yMin === undefined || transformed < yMin) {
-            yMin = transformed;
-        }
-        if (yMax === undefined || transformed > yMax) {
-            yMax = transformed;
-        }
-    };
-    const stationId = drawing.station?.master;
-    for (const shape of drawing.data?.shapes || []) {
-        const nodes = shapeNodes(shape);
-        if (nodes) {
-            for (const node of nodes) {
-                if (typeof node?.y === 'number') {
-                    consider(node.x || 0, node.y);
-                }
+    seen.add(glyphName);
+    try {
+        let yMin: number | undefined;
+        let yMax: number | undefined;
+        const consider = (x: number, y: number) => {
+            const transformed = apply(x, y);
+            if (!Number.isFinite(transformed)) {
+                return;
             }
-            continue;
+            if (yMin === undefined || transformed < yMin) {
+                yMin = transformed;
+            }
+            if (yMax === undefined || transformed > yMax) {
+                yMax = transformed;
+            }
+        };
+        const stationId = drawing.station?.master;
+        for (const shape of drawing.data?.shapes || []) {
+            const nodes = shapeNodes(shape);
+            if (nodes) {
+                for (const node of nodes) {
+                    if (typeof node?.y === 'number') {
+                        consider(node.x || 0, node.y);
+                    }
+                }
+                continue;
+            }
+            const component = shapeComponent(shape);
+            if (!component || seen.has(component.reference)) {
+                continue;
+            }
+            const referenced = glyphs.get(component.reference);
+            const referencedDrawing =
+                (referenced?.drawings || []).find(
+                    (item) => item.station?.master === stationId
+                ) || referenced?.drawings?.[0];
+            if (!referencedDrawing) {
+                continue;
+            }
+            const matrix = shapeMatrix(component.transform);
+            const nestedApply = matrix
+                ? (x: number, y: number) =>
+                      apply(
+                          matrix[0] * x + matrix[2] * y + (matrix[4] || 0),
+                          matrix[1] * x + matrix[3] * y + (matrix[5] || 0)
+                      )
+                : apply;
+            const nested = drawingInkBounds(
+                referencedDrawing,
+                component.reference,
+                glyphs,
+                seen,
+                nestedApply
+            );
+            if (!nested) {
+                continue;
+            }
+            if (yMin === undefined || nested.yMin < yMin) {
+                yMin = nested.yMin;
+            }
+            if (yMax === undefined || nested.yMax > yMax) {
+                yMax = nested.yMax;
+            }
         }
-        const component = shapeComponent(shape);
-        if (!component || next.has(component.reference)) {
-            continue;
+        if (yMin === undefined || yMax === undefined) {
+            return undefined;
         }
-        const referenced = glyphs.get(component.reference);
-        const referencedDrawing =
-            (referenced?.drawings || []).find(
-                (item) => item.station?.master === stationId
-            ) || referenced?.drawings?.[0];
-        if (!referencedDrawing) {
-            continue;
-        }
-        const matrix = shapeMatrix(component.transform);
-        const nestedApply = matrix
-            ? (x: number, y: number) =>
-                  apply(
-                      matrix[0] * x + matrix[2] * y + (matrix[4] || 0),
-                      matrix[1] * x + matrix[3] * y + (matrix[5] || 0)
-                  )
-            : apply;
-        const nested = drawingInkBounds(
-            referencedDrawing,
-            component.reference,
-            glyphs,
-            next,
-            nestedApply
-        );
-        if (!nested) {
-            continue;
-        }
-        if (yMin === undefined || nested.yMin < yMin) {
-            yMin = nested.yMin;
-        }
-        if (yMax === undefined || nested.yMax > yMax) {
-            yMax = nested.yMax;
-        }
+        return { yMin, yMax };
+    } finally {
+        seen.delete(glyphName);
     }
-    if (yMin === undefined || yMax === undefined) {
-        return undefined;
-    }
-    return { yMin, yMax };
 }
 
 function pluginSettingsRecord(drawing: {
@@ -1220,6 +1223,7 @@ export async function prepareCompileFilters(
     }
 
     const inkGlyphs = glyphs as Map<string, InkGlyph>;
+    const inkBoundsSeen = new Set<string>();
     const includedNames = new Set(included.map((glyph) => glyph.name));
     const boundsOnly = (font.glyphs || []).filter(
         (glyph) =>
@@ -1266,7 +1270,7 @@ export async function prepareCompileFilters(
                         : never,
                     glyph.name,
                     inkGlyphs,
-                    new Set()
+                    inkBoundsSeen
                 );
                 return bounds === undefined
                     ? record

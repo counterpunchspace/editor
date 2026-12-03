@@ -1,7 +1,7 @@
 import { getCloudRequestHeaders } from './cloud-website-api';
 import { abortSignalWithTimeout } from './cloud-adapter-support';
 
-export const CLOUD_DELETE_MAX_MS = 15 * 60 * 1000;
+const CLOUD_DELETE_MAX_MS = 15 * 60 * 1000;
 const POLL_DELAY_MS = 150;
 const DELETE_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_CONSECUTIVE_TRANSPORT_FAILURES = 5;

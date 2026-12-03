@@ -4260,12 +4260,7 @@ function recordAndMarkDirty(
     const bridge = getPatchSyncEngine();
     if (bridgeHasRecording(bridge)) {
         const path = modelObj.getPath();
-        (bridge as any).recordChange(
-            path,
-            prop,
-            normalizeBridgeRecordedValue(prop, oldVal),
-            normalizeBridgeRecordedValue(prop, newVal)
-        );
+        (bridge as any).recordChange(path, prop, oldVal, newVal);
         return;
     }
     markFontDirty();
@@ -4283,12 +4278,7 @@ function recordPathChangeAndMarkDirty(
     const bridge = getPatchSyncEngine();
     if (bridgeHasRecording(bridge) && path.length > 0) {
         const last = path[path.length - 1];
-        (bridge as any).recordChange(
-            path.slice(0, -1),
-            last,
-            normalizeBridgeRecordedValue(String(last), oldVal),
-            normalizeBridgeRecordedValue(String(last), newVal)
-        );
+        (bridge as any).recordChange(path.slice(0, -1), last, oldVal, newVal);
         return;
     }
     markFontDirty();
@@ -5242,10 +5232,6 @@ function getReadOnlyCollectionValue<T>(value: T, errorMessage: string): T {
 
     readOnlyCollectionProxyCache.set(value as object, proxy);
     return proxy as T;
-}
-
-function normalizeBridgeRecordedValue(_prop: string, value: unknown): unknown {
-    return value;
 }
 
 /**
@@ -15821,7 +15807,12 @@ export class Font extends ModelBase {
         assertGlyphRenamePreflight(renames, existingNames);
         // Only loaded glyphs get their references rewritten: a rename in a
         // partially loaded font waits until every glyph using it is loaded.
-        const sparseBlockers = sparseRenameBlockers(renames.keys());
+        const bridgeForSparse = getPatchSyncEngine();
+        const sparseBlockers =
+            bridgeForSparse?.hasSparseWorkingSet?.() &&
+            typeof bridgeForSparse.listSparseWriteBlockers === 'function'
+                ? bridgeForSparse.listSparseWriteBlockers([...renames.keys()])
+                : sparseRenameBlockers(renames.keys());
         if (sparseBlockers.length) {
             throw new Error(sparseRenameBlockedMessage(sparseBlockers));
         }
@@ -17918,6 +17909,23 @@ export class Font extends ModelBase {
         }
         if (deletedNames.size === 0) {
             return;
+        }
+
+        // Only loaded glyphs get their component and metrics-key references
+        // cleaned: a delete in a partially loaded font waits until every
+        // dependent glyph is loaded.
+        const bridgeForSparse = getPatchSyncEngine();
+        const sparseBlockers =
+            bridgeForSparse?.hasSparseWorkingSet?.() &&
+            typeof bridgeForSparse.listSparseWriteBlockers === 'function'
+                ? bridgeForSparse.listSparseWriteBlockers([...deletedNames])
+                : sparseRenameBlockers(deletedNames);
+        if (sparseBlockers.length) {
+            const shown = sparseBlockers.slice(0, 5).join(', ');
+            const more = sparseBlockers.length > 5 ? ', …' : '';
+            throw new Error(
+                `Deleting has to wait until the glyphs that use it are loaded (${shown}${more}).`
+            );
         }
 
         const codepointsByDeletedName = new Map<string, number[]>();

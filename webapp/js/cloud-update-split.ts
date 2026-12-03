@@ -19,9 +19,7 @@ import { MAX_YJS_PACKET_BYTES } from './generated/collab-protocol-limits';
  * uncompacted journal (its hard cap is about one packet) for the next part
  * while the previous ones are compacted.
  */
-export const CLOUD_UPDATE_PART_TARGET_BYTES = Math.floor(
-    MAX_YJS_PACKET_BYTES / 2
-);
+const CLOUD_UPDATE_PART_TARGET_BYTES = Math.floor(MAX_YJS_PACKET_BYTES / 2);
 /**
  * Largest part. A single value that cannot be cut (a map entry, an embed)
  * may fill a part on its own up to this size.

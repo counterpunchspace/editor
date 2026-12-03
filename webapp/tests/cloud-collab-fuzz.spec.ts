@@ -3458,14 +3458,33 @@ test.describe('cloud collaboration fuzz', () => {
                 // glyphs have a new room, and deleted glyphs keep their room
                 // until whole-font purge (their delete/undo update lands there).
                 // Reuse M's room meta captured at convergence whenever zero
-                // room traffic arrived after convergence.
+                // room traffic arrived after convergence. Run any needed
+                // `readMainRoomMeta()` in parallel with the sender pending-sync
+                // check to avoid serial CDP round-trips.
+                const uploader = mainOf(sender);
+                const uploaderWindow = windows.find(
+                    (candidate) => candidate.name === uploader
+                );
+                const reuseConvergedMeta =
+                    !!lastConvergedMainRoomMeta &&
+                    roomTrafficQuietSignature(roomTraffic) ===
+                        lastConvergedTrafficSig;
+                const readSenderPending = async (): Promise<number> => {
+                    if (!uploaderWindow) {
+                        return 0;
+                    }
+                    return uploaderWindow.page.evaluate(() => {
+                        const plugin = (window as any).cloudPlugin;
+                        const assetId = plugin?.activeAssetId;
+                        return assetId
+                            ? (plugin.getAssetPendingSyncCount?.(assetId) ?? 0)
+                            : 0;
+                    });
+                };
                 let namesAfter: Map<string, string>;
                 let layoutIdsAfter: string[];
-                if (
-                    lastConvergedMainRoomMeta &&
-                    roomTrafficQuietSignature(roomTraffic) ===
-                        lastConvergedTrafficSig
-                ) {
+                let senderPending = 0;
+                if (reuseConvergedMeta && lastConvergedMainRoomMeta) {
                     for (const [
                         id,
                         name
@@ -3483,9 +3502,15 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     namesAfter = new Map(knownGlyphNamesById);
                     layoutIdsAfter = lastConvergedMainRoomMeta.layoutIds;
+                    senderPending = await readSenderPending();
                 } else {
-                    ({ names: namesAfter, layoutIds: layoutIdsAfter } =
-                        await readMainRoomMeta());
+                    const [metaAfter, pendingCount] = await Promise.all([
+                        readMainRoomMeta(),
+                        readSenderPending()
+                    ]);
+                    namesAfter = metaAfter.names;
+                    layoutIdsAfter = metaAfter.layoutIds;
+                    senderPending = pendingCount;
                 }
                 for (const [id, name] of namesAfter) {
                     if (!measured.names.has(id)) {
@@ -3495,24 +3520,8 @@ test.describe('cloud collaboration fuzz', () => {
                 // Wait for the sender's main window to finish draining any
                 // asynchronous follow-up WAL writes (such as font-deps patched
                 // by a CommittedChangeListener) before checking room counters.
-                const uploader = mainOf(sender);
-                const uploaderWindow = windows.find(
-                    (candidate) => candidate.name === uploader
-                );
-                if (uploaderWindow) {
-                    const senderPending = await uploaderWindow.page.evaluate(
-                        () => {
-                            const plugin = (window as any).cloudPlugin;
-                            const assetId = plugin?.activeAssetId;
-                            return assetId
-                                ? (plugin.getAssetPendingSyncCount?.(assetId) ??
-                                      0)
-                                : 0;
-                        }
-                    );
-                    if (senderPending > 0) {
-                        await waitForCloudLiveIdle(uploaderWindow.page);
-                    }
+                if (uploaderWindow && senderPending > 0) {
+                    await waitForCloudLiveIdle(uploaderWindow.page);
                 }
                 const roomDocsAfter = [
                     'font-core',
@@ -4262,8 +4271,34 @@ test.describe('cloud collaboration fuzz', () => {
 
             // ── Phase 1: one window at a time ────────────────────────────
             let step = 0;
+            const midLoopWsDropStep = STEPS >= 4 ? Math.floor(STEPS / 2) : -1;
             for (; step < STEPS; step++) {
                 await runStep(step);
+                if (step === midLoopWsDropStep) {
+                    record(
+                        `mid-loop WS drop at step ${step}: closing O2 sockets`
+                    );
+                    try {
+                        await ownerSecondPage.evaluate(() => {
+                            const session = (window as any).cloudPlugin
+                                ?._liveSession;
+                            const adapters: Map<string, any> | undefined =
+                                session?._adapters;
+                            if (!adapters) return;
+                            for (const [docId, adapter] of adapters) {
+                                if (
+                                    (docId === 'font-core' ||
+                                        docId.startsWith('glyph:')) &&
+                                    adapter?._ws?.readyState === WebSocket.OPEN
+                                ) {
+                                    adapter._ws.close(4000, 'fuzz-mid-loop');
+                                }
+                            }
+                        });
+                    } finally {
+                        await waitForCloudLiveIdle(ownerSecondPage, 120000);
+                    }
+                }
                 if (STOP_AT !== null && step >= STOP_AT) {
                     printProfileSummary();
                     record(`stopped at step ${step}`);
@@ -5539,7 +5574,10 @@ test.describe('cloud collaboration fuzz', () => {
                     const adapters: Map<string, any> | undefined =
                         session?._adapters;
                     let rebaselined = 0;
+                    let nonCoreRebaselined = 0;
                     let staleClosed = 0;
+                    let livenessTriggered = 0;
+                    let ackTimeoutTriggered = 0;
                     if (adapters) {
                         const core = adapters.get('font-core');
                         if (core?._handleMessage) {
@@ -5550,21 +5588,118 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         for (const [docId, adapter] of adapters) {
                             if (
-                                docId.startsWith('glyph:') &&
-                                adapter?._ws &&
-                                adapter._ws.readyState === WebSocket.OPEN
+                                (docId.startsWith('kerning:') ||
+                                    docId === 'features') &&
+                                adapter?._handleMessage &&
+                                adapter?._ws?.readyState === WebSocket.OPEN
                             ) {
-                                adapter._ws.close(4008, 'stale-access');
-                                staleClosed += 1;
+                                adapter._handleMessage(
+                                    JSON.stringify({
+                                        type: 'rebaseline-required'
+                                    })
+                                );
+                                nonCoreRebaselined += 1;
                                 break;
                             }
                         }
+                        let glyphAdapterCount = 0;
+                        for (const [docId, adapter] of adapters) {
+                            if (
+                                !docId.startsWith('glyph:') ||
+                                adapter?._ws?.readyState !== WebSocket.OPEN
+                            ) {
+                                continue;
+                            }
+                            if (
+                                glyphAdapterCount === 0 &&
+                                adapter?._handleMessage
+                            ) {
+                                adapter._handleMessage(
+                                    JSON.stringify({
+                                        type: 'rebaseline-required'
+                                    })
+                                );
+                                nonCoreRebaselined += 1;
+                            } else if (glyphAdapterCount === 1) {
+                                adapter._ws.close(4008, 'stale-access');
+                                staleClosed += 1;
+                            } else if (
+                                glyphAdapterCount === 2 &&
+                                typeof adapter._checkLiveness === 'function'
+                            ) {
+                                const prevInbound =
+                                    adapter._lastInboundMessageAt;
+                                try {
+                                    adapter._lastInboundMessageAt =
+                                        Date.now() - 10 * 60 * 1000;
+                                    adapter._checkLiveness();
+                                    livenessTriggered += 1;
+                                } finally {
+                                    if (
+                                        adapter._lastInboundMessageAt <
+                                        prevInbound
+                                    ) {
+                                        adapter._lastInboundMessageAt =
+                                            prevInbound;
+                                    }
+                                }
+                            } else if (
+                                glyphAdapterCount === 3 &&
+                                typeof adapter._handleOutboundAckTimeout ===
+                                    'function'
+                            ) {
+                                const pendingSeq =
+                                    adapter._outboundAckSentAtBySeq
+                                        ?.keys?.()
+                                        ?.next?.().value;
+                                if (typeof pendingSeq === 'number') {
+                                    const prevSentAt =
+                                        adapter._outboundAckSentAtBySeq.get(
+                                            pendingSeq
+                                        );
+                                    try {
+                                        adapter._outboundAckSentAtBySeq.set(
+                                            pendingSeq,
+                                            Date.now() - 10 * 60 * 1000
+                                        );
+                                        adapter._handleOutboundAckTimeout(
+                                            pendingSeq
+                                        );
+                                        ackTimeoutTriggered += 1;
+                                    } finally {
+                                        if (
+                                            typeof prevSentAt === 'number' &&
+                                            adapter._outboundAckSentAtBySeq.has(
+                                                pendingSeq
+                                            )
+                                        ) {
+                                            adapter._outboundAckSentAtBySeq.set(
+                                                pendingSeq,
+                                                prevSentAt
+                                            );
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            glyphAdapterCount += 1;
+                        }
                     }
-                    return { rebaselined, staleClosed };
+                    return {
+                        rebaselined,
+                        nonCoreRebaselined,
+                        staleClosed,
+                        livenessTriggered,
+                        ackTimeoutTriggered
+                    };
                 });
                 expect(
                     triggered.rebaselined,
                     'WS rebaseline: triggered rebaseline-required on font-core'
+                ).toBeGreaterThan(0);
+                expect(
+                    triggered.nonCoreRebaselined,
+                    'WS rebaseline: triggered rebaseline-required on layout/glyph adapter'
                 ).toBeGreaterThan(0);
                 if (canCheckP) {
                     record(
@@ -5867,6 +6002,75 @@ test.describe('cloud collaboration fuzz', () => {
                         'tab close: M online glyph edit survived'
                     ).toBe(pN2YBefore - 11);
                 }
+                step++;
+            }
+
+            // ── Phase 3c-delete-race: remote glyph deletion vs offline WAL edit ─
+            // M adds scratch glyph `fuzz.delrace` and converges; O2 goes offline
+            // and queues an outline edit to `fuzz.delrace` into its WAL while M
+            // deletes `fuzz.delrace` online. On reconnect O2 must drain its WAL
+            // cleanly with zero broken docs and all 5 windows must converge.
+            {
+                const delRaceGlyph = `${FUZZ_NEW_GLYPH_PREFIX}delrace`;
+                record(`delete-race: M adds ${delRaceGlyph}`);
+                await applyFuzzEdit(mainPage, {
+                    kind: 'glyph-add',
+                    master: 'M1',
+                    name: delRaceGlyph
+                });
+                await converge('after adding fuzz.delrace', 90000);
+                record(`delete-race: O2 offline and edits ${delRaceGlyph}`);
+                await ownerSecondContext.setOffline(true);
+                try {
+                    await windows[2].page.evaluate((name) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        const glyph = font?.findGlyph?.(name);
+                        const drawing = glyph?.findDrawingById?.('M1');
+                        if (!drawing) return;
+                        bridge.beginTransaction(
+                            'Offline edit before remote delete',
+                            null,
+                            {
+                                compileChangeSource: 'outline-edit',
+                                compileEditType: 'outline'
+                            }
+                        );
+                        try {
+                            drawing.width = (drawing.width ?? 400) + 25;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                    }, delRaceGlyph);
+                    record(
+                        `delete-race: M deletes ${delRaceGlyph} online while O2 is offline`
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'glyph-delete',
+                        master: 'M1',
+                        name: delRaceGlyph
+                    });
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                    record('delete-race: O2 online');
+                }
+                await waitForCloudLiveIdle(windows[2].page, 120000);
+                await converge('after delete-race reconnect', 180000);
+                snapshot = await checkAll('after delete-race reconnect');
+                const o2PendingDelRace = await windows[2].page.evaluate(
+                    () =>
+                        (window as any).cloudPlugin?._liveSession
+                            ?.pendingSyncCount ?? 0
+                );
+                expect(
+                    o2PendingDelRace,
+                    'delete-race: O2 WAL drained cleanly'
+                ).toBe(0);
+                expect(
+                    snapshot.glyphs[delRaceGlyph] ?? null,
+                    'delete-race: deleted glyph stays absent across all 5 windows'
+                ).toBeNull();
                 step++;
             }
 
@@ -6358,19 +6562,75 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 4: the invitee’s linked window reloads ─────────────
-            record('L2 reload');
-            inviteeLinkedErrors.length = 0;
-            await inviteeLinkedPage.reload();
-            await waitForCanvasReady(inviteeLinkedPage);
-            await waitForFontLoaded(inviteeLinkedPage);
-            await waitForFullStateSync(inviteeLinkedPage);
-            await waitForBridgeReady(inviteeLinkedPage);
-            await waitForWindowSyncReady(inviteeLinkedPage);
-            await installEditingFontCompileTracker(inviteeLinkedPage);
-            await waitForWindowSyncPeers(inviteePage, inviteeLinkedPage);
-            await openEditor(inviteeLinkedPage);
-            snapshot = await checkAll('after L2 reload');
+            // ── Phase 4: the invitee’s linked window reloads while I has an unsent edit ─
+            // Pause I's room HTTP/WS so an edit made on I sits unsent in I's
+            // local state while L2 reloads from localhost and bootstraps over
+            // BroadcastChannel; once I's room route is restored, I flushes and
+            // all 5 windows must converge.
+            {
+                const isBenignRouteError = (err: unknown) => {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        msg
+                    );
+                };
+                let blockInviteeRoom = true;
+                const inviteeRoomCutHandler = async (route: any) => {
+                    try {
+                        if (blockInviteeRoom) {
+                            await route.abort('failed');
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                record('L2 reload (while I has unsent cloud edit)');
+                try {
+                    await inviteePage.route(
+                        '**/room/**',
+                        inviteeRoomCutHandler
+                    );
+                    await inviteePage.evaluate(() => {
+                        const adapters: Map<string, any> | undefined = (
+                            window as any
+                        ).cloudPlugin?._liveSession?._adapters;
+                        if (!adapters) return;
+                        for (const adapter of adapters.values()) {
+                            if (adapter?._ws?.readyState === WebSocket.OPEN) {
+                                adapter._ws.close(4000, 'fuzz-l2-reload-cut');
+                            }
+                        }
+                    });
+                    await applyFuzzEdit(inviteePage, outlineEdit('o'), {
+                        awaitCloud: false
+                    });
+                    inviteeLinkedErrors.length = 0;
+                    await inviteeLinkedPage.reload();
+                    await waitForCanvasReady(inviteeLinkedPage);
+                    await waitForFontLoaded(inviteeLinkedPage);
+                    await waitForFullStateSync(inviteeLinkedPage);
+                    await waitForBridgeReady(inviteeLinkedPage);
+                    await waitForWindowSyncReady(inviteeLinkedPage);
+                    await installEditingFontCompileTracker(inviteeLinkedPage);
+                    await waitForWindowSyncPeers(
+                        inviteePage,
+                        inviteeLinkedPage
+                    );
+                    await openEditor(inviteeLinkedPage);
+                } finally {
+                    blockInviteeRoom = false;
+                    await inviteePage
+                        .unroute('**/room/**', inviteeRoomCutHandler)
+                        .catch(() => {});
+                }
+                await waitForCloudLiveIdle(inviteePage, 120000);
+                snapshot = await checkAll('after L2 reload');
+            }
             // A linked window learns from main whether it may edit; after a
             // reload that takes a moment, and it must not stay read-only.
             const reloadedAt = Date.now();
@@ -6795,6 +7055,238 @@ test.describe('cloud collaboration fuzz', () => {
             ).toBeNull();
             expect((snapshot.font as any).info?.custom_ot_values).toBeNull();
 
+            // ── Phase 4c-features: #feature author-only undo/redo, class rename & automatic flag ─
+            // Extends FH-44 (`feature:ss01:1`) while honoring FH-30 (isolated
+            // from canvas redo): verifies `automatic` flag parity, class rename
+            // with `@class` reference rewrite + undo, and cross-author refusal
+            // on `feature:ss01:1`.
+            {
+                record(
+                    'features: M toggles ss01 automatic flag and renames @fuzz class'
+                );
+                await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    const ss01Entry = (font?.features?.features ?? []).find(
+                        (e: any) => e?.[0] === 'ss01'
+                    );
+                    if (!ss01Entry) return;
+                    bridge.beginTransaction(
+                        'Toggle ss01 automatic on',
+                        {
+                            type: 'feature',
+                            key: 'feature:ss01:1',
+                            label: 'ss01'
+                        },
+                        {
+                            compileChangeSource: 'feature-code',
+                            compileEditType: 'feature'
+                        }
+                    );
+                    try {
+                        const features = JSON.parse(
+                            JSON.stringify(font.features)
+                        );
+                        const target = (features.features ?? []).find(
+                            (e: any) => e?.[0] === 'ss01'
+                        );
+                        if (target?.[1]) {
+                            target[1].automatic = true;
+                        }
+                        font.features = features;
+                    } finally {
+                        bridge.endTransaction();
+                    }
+                    await bridge.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll('ss01 automatic on');
+                expect(
+                    (snapshot.featureSet as any)?.automatic?.ss01,
+                    'ss01 automatic=true converged across all 5 windows'
+                ).toBe(true);
+
+                await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    bridge.beginTransaction(
+                        'Toggle ss01 automatic off',
+                        {
+                            type: 'feature',
+                            key: 'feature:ss01:1',
+                            label: 'ss01'
+                        },
+                        {
+                            compileChangeSource: 'feature-code',
+                            compileEditType: 'feature'
+                        }
+                    );
+                    try {
+                        const features = JSON.parse(
+                            JSON.stringify(font.features)
+                        );
+                        const target = (features.features ?? []).find(
+                            (e: any) => e?.[0] === 'ss01'
+                        );
+                        if (target?.[1]) {
+                            target[1].automatic = false;
+                        }
+                        font.features = features;
+                    } finally {
+                        bridge.endTransaction();
+                    }
+                    await bridge.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll('ss01 automatic off');
+                expect(
+                    (snapshot.featureSet as any)?.automatic?.ss01,
+                    'ss01 automatic=false converged across all 5 windows'
+                ).toBe(false);
+
+                await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    bridge.beginTransaction(
+                        'Rename class fuzz to fuzzRenamed',
+                        {
+                            type: 'class',
+                            key: 'class:fuzzRenamed',
+                            label: 'fuzzRenamed'
+                        },
+                        {
+                            compileChangeSource: 'feature-code',
+                            compileEditType: 'feature'
+                        }
+                    );
+                    try {
+                        const features = JSON.parse(
+                            JSON.stringify(font.features)
+                        );
+                        const existing = features.classes?.fuzz ?? {
+                            code: 'a o'
+                        };
+                        delete features.classes.fuzz;
+                        features.classes.fuzzRenamed = existing;
+                        const target = (features.features ?? []).find(
+                            (e: any) => e?.[0] === 'ss01'
+                        );
+                        if (target?.[1]) {
+                            target[1].code =
+                                'sub adieresis by adieresis.ss01; # @fuzzRenamed';
+                        }
+                        font.features = features;
+                    } finally {
+                        bridge.endTransaction();
+                    }
+                    await bridge.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll('class fuzz renamed to fuzzRenamed');
+                expect(
+                    (snapshot.featureSet as any)?.classes?.fuzzRenamed,
+                    'renamed class fuzzRenamed present across all 5 windows'
+                ).toBeDefined();
+
+                record('features: M undoes class rename on class:fuzzRenamed');
+                await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    w.patchSyncEngine.undo(
+                        undefined,
+                        undefined,
+                        'class:fuzzRenamed',
+                        'feature'
+                    );
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll('class rename undone');
+                expect(
+                    (snapshot.featureSet as any)?.classes?.fuzz,
+                    'class fuzz restored after undo'
+                ).toBeDefined();
+                expect(
+                    (snapshot.featureSet as any)?.classes?.fuzzRenamed,
+                    'class fuzzRenamed removed after undo'
+                ).toBeUndefined();
+
+                // Author-only undo on feature:ss01:1: M edits ss01, O2 edits
+                // ss01, M's undo must be refused while O2's undo succeeds.
+                const mFeatureMark = 9101;
+                const o2FeatureMark = 9102;
+                record('features: M edits ss01 then O2 edits ss01');
+                await applyFuzzEdit(mainPage, {
+                    kind: 'feature',
+                    master: 'M1',
+                    value: mFeatureMark
+                });
+                await converge('after M ss01 edit', 90000);
+                await applyFuzzEdit(windows[2].page, {
+                    kind: 'feature',
+                    master: 'M1',
+                    value: o2FeatureMark
+                });
+                snapshot = await checkAll('after O2 ss01 edit');
+                const o2FeatureCode = snapshot.features;
+                record(
+                    'features: M attempts author-only undo on feature:ss01:1 (must be refused)'
+                );
+                await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    try {
+                        w.patchSyncEngine.undo(
+                            undefined,
+                            undefined,
+                            'feature:ss01:1',
+                            'feature'
+                        );
+                    } catch {
+                        // Refused by author-only undo.
+                    }
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll('after M refused ss01 undo');
+                expect(
+                    snapshot.features,
+                    'author-only feature undo: M could not revert O2 ss01 edit'
+                ).toBe(o2FeatureCode);
+
+                record(
+                    'features: O2 undoes and redoes own feature:ss01:1 edit'
+                );
+                await windows[2].page.evaluate(async () => {
+                    const w = window as any;
+                    w.patchSyncEngine.undo(
+                        undefined,
+                        undefined,
+                        'feature:ss01:1',
+                        'feature'
+                    );
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll('after O2 ss01 undo');
+                expect(
+                    snapshot.features,
+                    'author-only feature undo: O2 reverted own ss01 edit'
+                ).toContain(`# ${mFeatureMark}`);
+
+                await windows[2].page.evaluate(async () => {
+                    const w = window as any;
+                    w.patchSyncEngine.redo(
+                        undefined,
+                        undefined,
+                        'feature:ss01:1',
+                        'feature'
+                    );
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll('after O2 ss01 redo');
+                expect(
+                    snapshot.features,
+                    'author-only feature redo: O2 restored own ss01 edit'
+                ).toBe(o2FeatureCode);
+                step++;
+            }
+
             // ── Phase 5: the cloud kept it all ───────────────────────────
             const freshContext = await newContext(ownerSession);
             const { page: freshPage, errors: freshErrors } =
@@ -6879,6 +7371,96 @@ test.describe('cloud collaboration fuzz', () => {
                 JSON.stringify(exportCheck.outlines),
                 'binary export: exported TTF outlines match M editing compile'
             ).toBe(JSON.stringify(mainCompiled.editing));
+            // Verify normalized `.babelfont` serialization parity between M
+            // and the freshly opened cloud window.
+            const readNormalizedBabelfontJson = async (page: Page) =>
+                page.evaluate(() => {
+                    const raw = JSON.parse(
+                        (window as any).currentFontModel.toJSONString()
+                    );
+                    delete raw.date;
+                    if (raw.format_specific) {
+                        delete raw.format_specific['com.counterpunch.cloud'];
+                    }
+                    const sortByKey = (
+                        obj: Record<string, unknown> | undefined
+                    ) =>
+                        obj
+                            ? Object.fromEntries(
+                                  Object.entries(obj).sort(([a], [b]) =>
+                                      a.localeCompare(b)
+                                  )
+                              )
+                            : obj;
+                    for (const station of raw.masters ?? []) {
+                        station.kerning = sortByKey(station.kerning);
+                        station.kerning_rtl = sortByKey(station.kerning_rtl);
+                        if (Array.isArray(station.guides)) {
+                            station.guides.sort((a: any, b: any) =>
+                                JSON.stringify(a).localeCompare(
+                                    JSON.stringify(b)
+                                )
+                            );
+                        }
+                    }
+                    for (const side of [
+                        'first_kern_groups',
+                        'second_kern_groups'
+                    ] as const) {
+                        if (raw[side]) {
+                            raw[side] = Object.fromEntries(
+                                Object.entries(raw[side])
+                                    .sort(([a], [b]) => a.localeCompare(b))
+                                    .map(([k, v]: [string, any]) => [
+                                        k,
+                                        Array.isArray(v) ? [...v].sort() : v
+                                    ])
+                            );
+                        }
+                    }
+                    if (Array.isArray(raw.glyphs)) {
+                        raw.glyphs.sort((a: any, b: any) =>
+                            String(a.name).localeCompare(String(b.name))
+                        );
+                        for (const glyph of raw.glyphs) {
+                            if (Array.isArray(glyph.codepoints)) {
+                                glyph.codepoints.sort(
+                                    (a: number, b: number) => a - b
+                                );
+                            }
+                            if (Array.isArray(glyph.layers)) {
+                                glyph.layers.sort((a: any, b: any) =>
+                                    String(a.id).localeCompare(String(b.id))
+                                );
+                                for (const layer of glyph.layers) {
+                                    if (Array.isArray(layer.anchors)) {
+                                        layer.anchors.sort((a: any, b: any) =>
+                                            String(a.name).localeCompare(
+                                                String(b.name)
+                                            )
+                                        );
+                                    }
+                                    if (Array.isArray(layer.guides)) {
+                                        layer.guides.sort((a: any, b: any) =>
+                                            JSON.stringify(a).localeCompare(
+                                                JSON.stringify(b)
+                                            )
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return JSON.stringify(raw);
+                });
+            const [mainBabelfontJson, freshBabelfontJson] = await Promise.all([
+                readNormalizedBabelfontJson(mainPage),
+                readNormalizedBabelfontJson(freshPage)
+            ]);
+            expect(
+                freshBabelfontJson,
+                '.babelfont export: fresh window toJSONString() matches M'
+            ).toBe(mainBabelfontJson);
             expect(freshErrors).toEqual([]);
             record(`done: ${items.length} edits, seed ${SEED}`);
         } catch (error) {

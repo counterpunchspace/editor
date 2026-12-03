@@ -2490,12 +2490,21 @@ export class CloudPlugin extends FilesystemPlugin {
                 : { allowed: true };
         }
         bridge.refreshOwnedCatalogFromYDoc?.();
-        const owned = catalogFromCoreJson(
-            this._currentFontJson() || getCloudFontJsonFromBridge(bridge) || {}
-        );
-        const catalogIds = owned
-            ? liveCatalogGlyphIds(owned.glyphCatalog)
-            : null;
+        let catalogIds: string[] | null = null;
+        if (typeof bridge.listLiveCatalogGlyphIds === 'function') {
+            const liveIds = bridge.listLiveCatalogGlyphIds();
+            if (liveIds.length > 0) {
+                catalogIds = liveIds;
+            }
+        }
+        if (catalogIds === null) {
+            const owned = catalogFromCoreJson(
+                this._currentFontJson() ||
+                    getCloudFontJsonFromBridge(bridge) ||
+                    {}
+            );
+            catalogIds = owned ? liveCatalogGlyphIds(owned.glyphCatalog) : null;
+        }
         const canReopenWithAllGlyphs =
             !window.windowRole?.isLinkedWindow?.() &&
             !!catalogIds &&
@@ -4075,8 +4084,15 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         const bridge = window.patchSyncEngine;
         bridge?.refreshOwnedCatalogFromYDoc?.();
+        if (typeof bridge?.listLiveCatalogGlyphIds === 'function') {
+            const liveIds = bridge.listLiveCatalogGlyphIds();
+            if (liveIds.length > 0) {
+                return new Set(liveIds);
+            }
+        }
+        const fontJson = this._currentFontJson();
         const owned = catalogFromCoreJson(
-            this._currentFontJson() ||
+            fontJson ||
                 (bridge ? getCloudFontJsonFromBridge(bridge) : null) ||
                 {}
         );
@@ -4086,8 +4102,8 @@ export class CloudPlugin extends FilesystemPlugin {
         if (bridge?.hasSparseWorkingSet?.()) {
             return null;
         }
-        const ids = listGlyphRecords(this._currentFontJson() || {}).map(
-            (glyph) => (typeof glyph.id === 'string' ? glyph.id : '')
+        const ids = listGlyphRecords(fontJson || {}).map((glyph) =>
+            typeof glyph.id === 'string' ? glyph.id : ''
         );
         return ids.every(Boolean) ? new Set(ids) : null;
     }
@@ -4762,6 +4778,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 ...(bridge.layoutMovedFromRoomIds?.() ?? [])
             ])
         ];
+        const syncEpoch = this._catalogSyncEpoch;
         await this._postAssetJsonWithRetry(
             assetId,
             '/layout-rooms',
@@ -4769,7 +4786,10 @@ export class CloudPlugin extends FilesystemPlugin {
             {
                 attempts: 3,
                 retryDelayMs: this._layoutRoomsRetryDelayMs,
-                logLabel: 'Layout room report'
+                logLabel: 'Layout room report',
+                shouldContinue: () =>
+                    this._catalogSyncEpoch === syncEpoch &&
+                    this._isAssetStillActiveForCatalogSync(assetId)
             }
         );
     }

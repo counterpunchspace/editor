@@ -65,6 +65,7 @@ pub fn extract_ttf_glyph_order(ttf_bytes: &[u8]) -> Option<Vec<SmolStr>> {
 ///
 /// Returns `None` if any structural precondition is not met (caller falls back
 /// cleanly to full `compile_filtered`).
+#[cfg(test)]
 pub fn splice_glyphs_into_ttf(
     base_ttf: &[u8],
     base_glyph_order: &[SmolStr],

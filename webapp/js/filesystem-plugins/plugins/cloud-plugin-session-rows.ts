@@ -64,12 +64,24 @@ export function keptSessionRowCount(
     assetId?: string | null
 ): number {
     const state = states.get(owner);
-    const rows = state ? [...state.writing, ...state.rows] : [];
-    if (assetId === undefined) {
-        return rows.length;
+    if (!state || (state.writing.length === 0 && state.rows.length === 0)) {
+        return 0;
     }
-    return rows.filter((row) => row.assetId === null || row.assetId === assetId)
-        .length;
+    if (assetId === undefined) {
+        return state.writing.length + state.rows.length;
+    }
+    let count = 0;
+    for (const row of state.writing) {
+        if (row.assetId === null || row.assetId === assetId) {
+            count += 1;
+        }
+    }
+    for (const row of state.rows) {
+        if (row.assetId === null || row.assetId === assetId) {
+            count += 1;
+        }
+    }
+    return count;
 }
 
 /** Resolves once kept rows handed to a session are written (or refused). */

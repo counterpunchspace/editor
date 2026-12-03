@@ -262,9 +262,11 @@ export const cloudPluginOpenMethods = {
             ).__cloudOpenError =
                 error instanceof Error ? error.message : String(error);
             if (
+                this._openGeneration === openGeneration &&
                 !isRetryInFlightForAsset() &&
                 (isCloudNetworkFailure(error) ||
-                    (await this._authFailureIsUnreachableBackend(error)))
+                    (await this._authFailureIsUnreachableBackend(error))) &&
+                this._openGeneration === openGeneration
             ) {
                 this._scheduleOpenRetry(assetId);
             }

@@ -423,6 +423,7 @@ pub fn clear_outline_cache_for_glyphs<'a>(glyph_names: impl IntoIterator<Item = 
 /// Clear outline/layer cache entries for a single glyph and any composites
 /// that reference it as a component.  Much cheaper than clear_outline_cache()
 /// when only one glyph has changed.
+#[cfg(test)]
 pub fn clear_outline_cache_for_glyph(glyph_name: &str) {
     clear_outline_cache_for_glyphs([glyph_name]);
 }

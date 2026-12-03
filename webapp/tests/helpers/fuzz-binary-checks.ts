@@ -953,6 +953,43 @@ export async function collectBinaryFacts(
                 ) {
                     const cleanDeadline = performance.now() + awaitCleanMs;
                     let cleanAttempt = 0;
+                    const compiledStaleStillMismatch = (
+                        expectedDigests: Map<string, string>,
+                        staleList: string[]
+                    ): boolean => {
+                        const tileByName = new Map<
+                            string,
+                            {
+                                cachedData?: {
+                                    __compiledTileGlyph?: boolean;
+                                    geometryDigest?: string;
+                                };
+                            }
+                        >();
+                        for (const tile of (overview?.tiles?.values?.() ??
+                            []) as Array<{
+                            glyphName: string;
+                            cachedData?: {
+                                __compiledTileGlyph?: boolean;
+                                geometryDigest?: string;
+                            };
+                        }>) {
+                            tileByName.set(tile.glyphName, tile);
+                        }
+                        for (const name of staleList) {
+                            const cached = tileByName.get(name)?.cachedData;
+                            if (
+                                !cached?.__compiledTileGlyph ||
+                                typeof cached.geometryDigest !== 'string' ||
+                                !expectedDigests.has(name) ||
+                                cached.geometryDigest !==
+                                    expectedDigests.get(name)
+                            ) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
                     while (
                         tileSnap.staleNames.length > 0 &&
                         performance.now() < cleanDeadline
@@ -965,6 +1002,16 @@ export async function collectBinaryFacts(
                         await new Promise<void>((resolve) =>
                             setTimeout(resolve, waitMs)
                         );
+                        if (
+                            tileSnap.atTileBinaryDigests.size > 0 &&
+                            performance.now() < cleanDeadline &&
+                            compiledStaleStillMismatch(
+                                tileSnap.atTileBinaryDigests,
+                                tileSnap.staleNames
+                            )
+                        ) {
+                            continue;
+                        }
                         tileSnap = await readTileSnapshot(false);
                     }
                 }
@@ -1024,6 +1071,24 @@ export async function collectBinaryFacts(
                         : sameLocation && atTileRawOrNull !== null
                           ? atTileRawOrNull
                           : await outlinesRawAt(fixedLocation));
+                const namesKey = names.join('\0');
+                const cachedFixedHash = w.__fuzzLastFixedOutlinesHash as
+                    | {
+                          rawFixed: string;
+                          namesKey: string;
+                          outlinesHash: string;
+                      }
+                    | undefined;
+                if (
+                    cachedFixedHash &&
+                    cachedFixedHash.rawFixed === rawFixed &&
+                    cachedFixedHash.namesKey === namesKey
+                ) {
+                    return {
+                        staleNames,
+                        outlinesHash: cachedFixedHash.outlinesHash
+                    };
+                }
                 const atFixed = JSON.parse(rawFixed) as Array<{
                     name: string;
                     shapes: unknown;
@@ -1039,9 +1104,15 @@ export async function collectBinaryFacts(
                     }))
                 );
                 const encoded = new TextEncoder().encode(canonical);
+                const outlinesHash = await hashBytes(encoded);
+                w.__fuzzLastFixedOutlinesHash = {
+                    rawFixed,
+                    namesKey,
+                    outlinesHash
+                };
                 return {
                     staleNames,
-                    outlinesHash: await hashBytes(encoded)
+                    outlinesHash
                 };
             };
             const checkCompositesNow = ():
@@ -1381,8 +1452,9 @@ export async function collectBinaryFacts(
                             ...(tiles ? { tiles } : {})
                         };
                     }
-                    const documents =
-                        w.fontManager.buildWorkerSeedDocumentSet();
+                    const documents = w.fontManager.buildWorkerSeedDocumentSet({
+                        copyBytes: false
+                    });
                     const seedHash = await hashDocumentSet(documents);
                     await w.fullFontCompilation.seedWorkerDocumentSet(
                         documents
@@ -1405,7 +1477,7 @@ export async function collectBinaryFacts(
                         ]),
                         freshOutlines
                     });
-                    const editingOutlines = shapeBytes(
+                    const editingOutlines = shapeEditingBytesCached(
                         editingBytes,
                         readOutlines
                     );
@@ -1475,7 +1547,9 @@ export async function collectBinaryFacts(
                 if (!matchedSeedCacheEntry) {
                     try {
                         const documents =
-                            w.fontManager.buildWorkerSeedDocumentSet();
+                            w.fontManager.buildWorkerSeedDocumentSet({
+                                copyBytes: false
+                            });
                         if (readOutlines) {
                             seedHash = await hashDocumentSet(documents);
                         }
@@ -3628,6 +3702,39 @@ function hashSvgPath(path: string): string {
     return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
+const SVG_PATH_ANALYSIS_CACHE_MAX = 512;
+const svgPathAnalysisCache = new Map<
+    string,
+    { contours: ContourSummary[]; sig: string; hash: string }
+>();
+
+function analyzeSvgPath(path: string): {
+    contours: ContourSummary[];
+    sig: string;
+    hash: string;
+} {
+    const hit = svgPathAnalysisCache.get(path);
+    if (hit) {
+        svgPathAnalysisCache.delete(path);
+        svgPathAnalysisCache.set(path, hit);
+        return hit;
+    }
+    const contours = svgContours(path);
+    const entry = {
+        contours,
+        sig: contourSignature(contours),
+        hash: hashSvgPath(path)
+    };
+    svgPathAnalysisCache.set(path, entry);
+    if (svgPathAnalysisCache.size > SVG_PATH_ANALYSIS_CACHE_MAX) {
+        const oldest = svgPathAnalysisCache.keys().next().value;
+        if (oldest !== undefined) {
+            svgPathAnalysisCache.delete(oldest);
+        }
+    }
+    return entry;
+}
+
 export function compareBinaryWithModel(
     raw: RawFacts,
     defaults: Record<string, string>
@@ -3709,10 +3816,8 @@ export function compareBinaryWithModel(
             const row = binary.outlines[locationKey(drawing.location)];
             if (!row) return;
             const [path, advance] = row[gid] ?? ['', 0];
-            const actual = svgContours(path);
-            parts.push(
-                `${label}:${advance}:${contourSignature(actual)}#${hashSvgPath(path)}`
-            );
+            const { contours: actual, sig, hash } = analyzeSvgPath(path);
+            parts.push(`${label}:${advance}:${sig}#${hash}`);
             const width = glyph.nonspacing ? 0 : drawing.width;
             if (
                 Math.abs(advance - width) > advanceTolerance(drawing.location)
@@ -3811,7 +3916,11 @@ export function compareBinaryWithModel(
                         `${glyph.name} variation ${stationId}: advance ${advance}, model width ${width}`
                     );
                 }
-                const binaryContours = svgContours(path);
+                const {
+                    contours: binaryContours,
+                    sig,
+                    hash
+                } = analyzeSvgPath(path);
                 if (drawing.paths) {
                     for (const problem of compareContours(
                         modelContours(drawing.paths),
@@ -3822,9 +3931,7 @@ export function compareBinaryWithModel(
                         );
                     }
                 }
-                stationParts.push(
-                    `${stationId}:${advance}:${contourSignature(binaryContours)}#${hashSvgPath(path)}`
-                );
+                stationParts.push(`${stationId}:${advance}:${sig}#${hash}`);
             }
             checkedVariationGids.set(cacheKey, stationParts);
             parts.push(...stationParts);

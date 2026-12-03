@@ -48,8 +48,7 @@ import {
 import {
     FONT_CORE_DOCUMENT_ID,
     FONT_DEPS_DOCUMENT_ID,
-    glyphDocumentId,
-    glyphIdFromDocumentId
+    glyphDocumentId
 } from './filesystem-plugins/cloud-document-set';
 import type { PatchSyncEngine } from './patch-sync-engine';
 import {
@@ -61,9 +60,9 @@ import { pushCollabIntegrityEvent } from './cloud-collab-integrity-debug';
 import { mapPool } from './filesystem-plugins/cloud-bounded-io';
 import {
     abortSignalWithTimeout,
-    buildGlyphRevisionTokenMap,
     CloudRefusalError,
     CloudRoomHttpError,
+    collectStaleResidentGlyphIds,
     createMicrotaskRevisionLookup,
     extractRoleFromRoomToken,
     isTerminalDocumentError,
@@ -2430,7 +2429,9 @@ export class CloudLiveSession {
             }
             outbox.attempts = 0;
             outbox.refreshed = false;
-            this._emitPendingSyncCount();
+            if (!this._disconnected) {
+                this._emitPendingSyncCount();
+            }
         } catch (error) {
             if (this._disconnected) {
                 return;
@@ -3880,57 +3881,13 @@ export class CloudLiveSession {
                 documentId.startsWith('glyph:')
         );
         const liveGlyphSet = new Set(liveGlyphs);
-        const bridge = this._options.bridge;
-        const staleResident: string[] = [];
-        const tokens = bridge.listGlyphRevisionTokens?.() ?? [];
-        const liveDocIds =
-            typeof bridge.listLiveGlyphDocumentIds === 'function'
-                ? bridge.listLiveGlyphDocumentIds()
-                : null;
-        if (liveDocIds && liveDocIds.length < tokens.length) {
-            const revisionByGlyphId = buildGlyphRevisionTokenMap(
-                bridge,
-                tokens
-            );
-            for (const documentId of liveDocIds) {
-                if (liveGlyphSet.has(documentId)) {
-                    continue;
-                }
-                const glyphId = glyphIdFromDocumentId(documentId);
-                const revision = glyphId
-                    ? revisionByGlyphId.get(glyphId)
-                    : undefined;
-                if (
-                    revision &&
-                    bridge.glyphHasCatchUpRevision?.(documentId, revision) !==
-                        true
-                ) {
-                    staleResident.push(documentId);
-                }
+        const staleResident = collectStaleResidentGlyphIds(
+            this._options.bridge,
+            {
+                excludeDocumentIds: liveGlyphSet,
+                residentOnly: true
             }
-        } else {
-            for (const token of tokens) {
-                if (!token?.glyphId || !token.revision) {
-                    continue;
-                }
-                const documentId = glyphDocumentId(token.glyphId);
-                if (liveGlyphSet.has(documentId)) {
-                    continue;
-                }
-                if (bridge.hasResidentGlyphDocument?.(documentId) !== true) {
-                    continue;
-                }
-                if (
-                    bridge.glyphHasCatchUpRevision?.(
-                        documentId,
-                        token.revision
-                    ) === true
-                ) {
-                    continue;
-                }
-                staleResident.push(documentId);
-            }
-        }
+        ).map(glyphDocumentId);
         const glyphTargets = [
             ...new Set([...liveGlyphs, ...staleResident])
         ].map((documentId) => ({

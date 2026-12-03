@@ -3918,66 +3918,117 @@ class FontInfoManager {
         }
     }
 
-    private preserveFontInfoScrollPosition(render: () => void) {
-        const scrollRoot = this.getCurrentTabScrollRoot();
-        const detailBefore = scrollRoot?.querySelector<HTMLElement>(
+    private pendingScrollRestoreCancel = new WeakMap<HTMLElement, () => void>();
+
+    /**
+     * Snapshot scroll offsets for `scrollRoot` (plus its nested
+     * `.fontinfo-records-detail` and `.fontinfo-records-list` panes) and return
+     * a `restore()` callback that reapplies them across layout ticks while
+     * cancelling any overlapping prior restore timers on the same root.
+     */
+    public captureScrollPosition(scrollRoot: HTMLElement | null): () => void {
+        if (!scrollRoot) {
+            return () => {};
+        }
+
+        const detailBefore = scrollRoot.querySelector<HTMLElement>(
             '.fontinfo-records-detail'
         );
-        const listBefore = scrollRoot?.querySelector<HTMLElement>(
+        const listBefore = scrollRoot.querySelector<HTMLElement>(
             '.fontinfo-records-list'
         );
-        const rootScrollTop = scrollRoot?.scrollTop ?? null;
-        const rootScrollLeft = scrollRoot?.scrollLeft ?? null;
+        const rootScrollTop = scrollRoot.scrollTop;
+        const rootScrollLeft = scrollRoot.scrollLeft;
         const detailScrollTop = detailBefore?.scrollTop ?? null;
         const detailScrollLeft = detailBefore?.scrollLeft ?? null;
         const listScrollTop = listBefore?.scrollTop ?? null;
         const listScrollLeft = listBefore?.scrollLeft ?? null;
 
-        render();
+        return () => {
+            this.pendingScrollRestoreCancel.get(scrollRoot)?.();
 
-        if (!scrollRoot) {
-            return;
-        }
+            let cancelled = false;
+            const rafIds: number[] = [];
+            const timeoutIds: number[] = [];
+            const cancel = () => {
+                cancelled = true;
+                for (const id of rafIds) {
+                    cancelAnimationFrame(id);
+                }
+                for (const id of timeoutIds) {
+                    clearTimeout(id);
+                }
+                if (
+                    this.pendingScrollRestoreCancel.get(scrollRoot) === cancel
+                ) {
+                    this.pendingScrollRestoreCancel.delete(scrollRoot);
+                }
+            };
+            this.pendingScrollRestoreCancel.set(scrollRoot, cancel);
 
-        const restore = () => {
-            if (rootScrollTop !== null) {
+            const applyRestore = () => {
+                if (cancelled) {
+                    return;
+                }
                 scrollRoot.scrollTop = rootScrollTop;
-            }
-            if (rootScrollLeft !== null) {
                 scrollRoot.scrollLeft = rootScrollLeft;
-            }
 
-            const detailAfter = scrollRoot.querySelector<HTMLElement>(
-                '.fontinfo-records-detail'
-            );
-            if (detailAfter) {
-                if (detailScrollTop !== null) {
-                    detailAfter.scrollTop = detailScrollTop;
+                const detailAfter = scrollRoot.querySelector<HTMLElement>(
+                    '.fontinfo-records-detail'
+                );
+                if (detailAfter) {
+                    if (detailScrollTop !== null) {
+                        detailAfter.scrollTop = detailScrollTop;
+                    }
+                    if (detailScrollLeft !== null) {
+                        detailAfter.scrollLeft = detailScrollLeft;
+                    }
                 }
-                if (detailScrollLeft !== null) {
-                    detailAfter.scrollLeft = detailScrollLeft;
-                }
-            }
 
-            const listAfter = scrollRoot.querySelector<HTMLElement>(
-                '.fontinfo-records-list'
+                const listAfter = scrollRoot.querySelector<HTMLElement>(
+                    '.fontinfo-records-list'
+                );
+                if (listAfter) {
+                    if (listScrollTop !== null) {
+                        listAfter.scrollTop = listScrollTop;
+                    }
+                    if (listScrollLeft !== null) {
+                        listAfter.scrollLeft = listScrollLeft;
+                    }
+                }
+            };
+
+            applyRestore();
+            rafIds.push(requestAnimationFrame(applyRestore));
+            rafIds.push(
+                requestAnimationFrame(() => {
+                    if (!cancelled) {
+                        rafIds.push(requestAnimationFrame(applyRestore));
+                    }
+                })
             );
-            if (listAfter) {
-                if (listScrollTop !== null) {
-                    listAfter.scrollTop = listScrollTop;
-                }
-                if (listScrollLeft !== null) {
-                    listAfter.scrollLeft = listScrollLeft;
-                }
-            }
+            timeoutIds.push(window.setTimeout(applyRestore, 0));
+            timeoutIds.push(window.setTimeout(applyRestore, 50));
+            timeoutIds.push(
+                window.setTimeout(() => {
+                    applyRestore();
+                    if (
+                        this.pendingScrollRestoreCancel.get(scrollRoot) ===
+                        cancel
+                    ) {
+                        this.pendingScrollRestoreCancel.delete(scrollRoot);
+                    }
+                }, 150)
+            );
         };
+    }
 
+    private preserveFontInfoScrollPosition(render: () => void) {
+        const restore = this.captureScrollPosition(
+            this.getCurrentTabScrollRoot()
+        );
+        render();
         restore();
-        requestAnimationFrame(restore);
-        requestAnimationFrame(() => requestAnimationFrame(restore));
-        setTimeout(restore, 0);
-        setTimeout(restore, 50);
-        setTimeout(restore, 150);
     }
 
     private refreshVisibleAxesContent() {
@@ -7289,6 +7340,20 @@ class FontInfoManager {
         return font?.getStationTopologyGate?.() ?? { allowed: true };
     }
 
+    private assertAxisTopologyAllowed(): boolean {
+        const gate = this.getStationTopologyGate();
+        if (gate.allowed) {
+            return true;
+        }
+        reportRefusedEdit(
+            new Error(
+                gate.reason ||
+                    'Axes cannot be deleted, reordered, or renamed while glyphs are loaded on demand. Reopen the font with all glyphs loaded first.'
+            )
+        );
+        return false;
+    }
+
     private createStationTopologyBlockedNotice(
         reason: string,
         canReopenWithAllGlyphs: boolean
@@ -7892,6 +7957,10 @@ class FontInfoManager {
         if (!font) {
             return;
         }
+        if (!this.assertAxisTopologyAllowed()) {
+            this.forceRefreshVisibleAxesContent();
+            return;
+        }
 
         const previousAxes = plainRecords<Babelfont.Axis>(font.axes).map(
             cloneAxisRecord
@@ -8140,6 +8209,9 @@ class FontInfoManager {
         if (axes.length === 0) {
             return;
         }
+        if (!this.assertAxisTopologyAllowed()) {
+            return;
+        }
 
         const indicesToRemove = new Set(
             [...this.selectedAxisIndices].filter((i) => i < axes.length)
@@ -8167,6 +8239,9 @@ class FontInfoManager {
 
         this.showDeleteConfirmDialog(message, (confirmed) => {
             if (!confirmed) {
+                return;
+            }
+            if (!this.assertAxisTopologyAllowed()) {
                 return;
             }
 
@@ -8389,6 +8464,9 @@ class FontInfoManager {
     }
 
     private reorderAxesList(fromIndex: number, insertionIndex: number) {
+        if (!this.assertAxisTopologyAllowed()) {
+            return;
+        }
         const font = window.currentFontModel ?? undefined;
         const axes = plainRecords<Babelfont.Axis>(font?.axes).map(
             cloneAxisRecord
@@ -8596,6 +8674,10 @@ class FontInfoManager {
 
         const previousValue = axis.tag;
         if (previousValue === nextValue) {
+            return;
+        }
+        if (!this.assertAxisTopologyAllowed()) {
+            this.forceRefreshVisibleAxesContent();
             return;
         }
 
@@ -11540,9 +11622,7 @@ class FontInfoManager {
             return;
         }
 
-        let referenceEdits: ReturnType<
-            typeof planClassReferenceRename
-        >['edits'] = [];
+        let updateReferences = false;
         if (type === 'class') {
             const plan = planClassReferenceRename(
                 cloneJsonValue(features),
@@ -11568,28 +11648,62 @@ class FontInfoManager {
                     ]
                 );
                 if (choice !== 'keep' && choice !== 'update') return;
-                if (choice === 'update') referenceEdits = plan.edits;
+                updateReferences = choice === 'update';
             }
         }
 
-        const entry = cloneJsonValue(codeData);
-        if (this.isManagedGeneratedCode(codeData)) {
-            entry.automatic = false;
+        // Re-check live model after awaiting the dialog so concurrent
+        // collaborator deletes/renames never crash or clobber.
+        const liveFeatures = window.currentFontModel?.features;
+        const liveMap =
+            type === 'prefix' ? liveFeatures?.prefixes : liveFeatures?.classes;
+        if (
+            !liveMap ||
+            !Object.prototype.hasOwnProperty.call(liveMap, oldName) ||
+            Object.prototype.hasOwnProperty.call(liveMap, newName)
+        ) {
+            this.loadAllLists();
+            return;
         }
+
         this.commitFeatureStructureChange({
             label: type === 'prefix' ? 'Rename prefix' : 'Rename class',
             historyTarget: this.keyedHistoryTarget(type, newName),
             mutate: (doc) => {
                 const map = type === 'prefix' ? doc.prefixes : doc.classes;
+                if (
+                    !Object.prototype.hasOwnProperty.call(map, oldName) ||
+                    Object.prototype.hasOwnProperty.call(map, newName)
+                ) {
+                    return;
+                }
+                const entry = cloneJsonValue(map[oldName]);
+                if (this.isManagedGeneratedCode(map[oldName])) {
+                    entry.automatic = false;
+                }
                 delete map[oldName];
                 map[newName] = entry;
-                for (const edit of referenceEdits) {
-                    if (edit.type === 'feature') {
-                        doc.features[edit.key][1].code = edit.code;
-                    } else {
-                        const target =
-                            edit.type === 'prefix' ? doc.prefixes : doc.classes;
-                        target[edit.key].code = edit.code;
+                if (updateReferences && type === 'class') {
+                    const freshPlan = planClassReferenceRename(
+                        cloneJsonValue(doc),
+                        oldName,
+                        newName
+                    );
+                    for (const edit of freshPlan.edits) {
+                        if (edit.type === 'feature') {
+                            const featureEntry = doc.features?.[edit.key];
+                            if (featureEntry?.[1]) {
+                                featureEntry[1].code = edit.code;
+                            }
+                        } else {
+                            const target =
+                                edit.type === 'prefix'
+                                    ? doc.prefixes
+                                    : doc.classes;
+                            if (target?.[edit.key]) {
+                                target[edit.key].code = edit.code;
+                            }
+                        }
                     }
                 }
             },

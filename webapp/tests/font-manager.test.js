@@ -1206,6 +1206,7 @@ describe('FontManager saveDrawingData', () => {
         const drawingId = '1FA54028-AD2E-4209-AA7B-72DF2DF16264';
 
         fontCompilation.lastStoredFontJson = currentFont.babelfontJson;
+        const storedFingerprintBefore = fontCompilation.lastStoredFontJson;
         window.addEventListener('glyphChanged', glyphChangedHandler);
 
         try {
@@ -1217,8 +1218,9 @@ describe('FontManager saveDrawingData', () => {
 
         expect(syncSpy).not.toHaveBeenCalled();
         expect(sendMessageSpy).not.toHaveBeenCalled();
+        expect(storedFingerprintBefore).not.toBeNull();
         expect(fontCompilation.lastStoredFontJson).toBe(
-            currentFont.babelfontJson
+            storedFingerprintBefore
         );
         expect(glyphChangedHandler).toHaveBeenCalledTimes(1);
         expect(glyphChangedHandler.mock.calls[0][0].detail).toEqual({

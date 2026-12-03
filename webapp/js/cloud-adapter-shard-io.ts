@@ -40,6 +40,7 @@ import {
     getCloudRequestHeaders,
     isTransientRoomHttpAnswer,
     readRoomErrorBody,
+    readRoomErrorBodyWithRaw,
     TRANSIENT_ROOM_HTTP_CODES,
     shardIoConcurrency,
     shardIoTotals,
@@ -73,27 +74,8 @@ async function throwPackHttpError(
     channel: 'pack seed failed' | 'pack hydrate failed',
     prefix: string
 ): Promise<never> {
-    const detail =
-        typeof response.text === 'function'
-            ? (await response.text().catch(() => '')).trim()
-            : '';
-    let body: Record<string, unknown> | null = null;
-    if (detail) {
-        try {
-            const parsed: unknown = JSON.parse(detail);
-            if (parsed && typeof parsed === 'object') {
-                body = parsed as Record<string, unknown>;
-            }
-        } catch {
-            /* plain-text error body */
-        }
-    } else if (typeof response.json === 'function') {
-        const parsed: unknown = await response.json().catch(() => null);
-        if (parsed && typeof parsed === 'object') {
-            body = parsed as Record<string, unknown>;
-        }
-    }
-    const clipped = detail.slice(0, 500);
+    const { body, rawText } = await readRoomErrorBodyWithRaw(response);
+    const clipped = rawText.slice(0, 500);
     const message = clipped
         ? `${prefix}: ${response.status} ${clipped}`
         : `${prefix}: ${response.status}`;

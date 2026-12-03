@@ -113,7 +113,7 @@ function parseRustResultJson<T>(resultJson: unknown, operation: string): T {
 
 let initialized = false;
 let initializationPromise: Promise<string> | null = null;
-let cachedBabelfontJson: string | null = null; // Cache babelfont JSON for re-use
+let cachedBabelfontJsonFingerprint: string | null = null; // Compact fingerprint for storeFontJson dedup
 let cachedBaseSubsetKey: string | null = null;
 let cachedClosureGlyphCount: number | null = null;
 let cachedPreviewBaseSubsetKey: string | null = null;
@@ -143,10 +143,25 @@ const SOURCE_WASM_OPS: Record<string, (...opArgs: string[]) => string> = {
     load_designspace_glyphs: (a, b, c, d) => load_designspace_glyphs(a, b, c, d)
 };
 
+function fingerprintFontJson(input: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    for (let i = 0; i < input.length; i += 1) {
+        const code = input.charCodeAt(i);
+        h1 = Math.imul(h1 ^ code, 0x01000193);
+        h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+        h2 = (h2 << 13) | (h2 >>> 19);
+    }
+    h2 ^= h2 >>> 16;
+    h2 = Math.imul(h2, 0xc2b2ae35);
+    h2 ^= h2 >>> 16;
+    return `fp:${input.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
 function resetWorkerClosureSentinels(
     epochAction: 'bump' | 'zero' | 'keep'
 ): void {
-    cachedBabelfontJson = null;
+    cachedBabelfontJsonFingerprint = null;
     cachedBaseSubsetKey = null;
     cachedClosureGlyphCount = null;
     cachedPreviewBaseSubsetKey = null;
@@ -1605,14 +1620,18 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     await initializeWasm();
                 }
 
-                if (!data.forceStore && cachedBabelfontJson === babelfontJson) {
+                const incomingFingerprint = fingerprintFontJson(babelfontJson);
+                if (
+                    !data.forceStore &&
+                    cachedBabelfontJsonFingerprint === incomingFingerprint
+                ) {
                     self.postMessage({
                         id,
                         type: 'storeFontJson',
                         success: true,
                         skipped: 'cached',
-                        cachedSize: cachedBabelfontJson?.length || 0,
-                        message: `Font already cached: ${cachedBabelfontJson?.length || 0} bytes`
+                        cachedSize: babelfontJson.length,
+                        message: `Font already cached: ${babelfontJson.length} bytes`
                     });
                     timelineMark('font.worker.storeFontJson.skippedCached');
                     return;
@@ -1622,16 +1641,16 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 // a mid-way failure never leaves stale priming keys behind.
                 resetWorkerClosureSentinels('bump');
 
-                // Store in cache (both in WASM and in worker)
+                // Store in cache (both in WASM and compact fingerprint in worker)
                 store_font(babelfontJson);
-                cachedBabelfontJson = babelfontJson;
+                cachedBabelfontJsonFingerprint = incomingFingerprint;
 
                 self.postMessage({
                     id,
                     type: 'storeFontJson',
                     success: true,
-                    cachedSize: cachedBabelfontJson?.length || 0,
-                    message: `Font cached: ${cachedBabelfontJson?.length || 0} bytes`
+                    cachedSize: babelfontJson.length,
+                    message: `Font cached: ${babelfontJson.length} bytes`
                 });
                 timelineMark('font.worker.storeFontJson.success');
             } catch (e: any) {
@@ -1749,7 +1768,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 if (hasNonGlyphShard) {
                     resetWorkerClosureSentinels('bump');
                 } else {
-                    cachedBabelfontJson = null;
+                    cachedBabelfontJsonFingerprint = null;
                     cachedPreviewBaseSubsetKey = null;
                     cachedPreviewClosureGlyphCount = null;
                     hasStagedPreviewDrawingOverlay = false;
@@ -1887,7 +1906,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 } | null>(resultJson, 'apply_yjs_update');
                 const wasSkipped = parsedResult?.skipped != null;
                 if (!wasSkipped) {
-                    cachedBabelfontJson = null;
+                    cachedBabelfontJsonFingerprint = null;
                     cachedPreviewBaseSubsetKey = null;
                     cachedPreviewClosureGlyphCount = null;
                     hasStagedPreviewDrawingOverlay = false;
@@ -2064,7 +2083,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     id,
                     type: 'getMemoryStats',
                     workerUsedBytes,
-                    cachedBabelfontJsonChars: cachedBabelfontJson?.length || 0,
+                    cachedBabelfontJsonChars: 0,
                     rust,
                     error: rustError
                 });
@@ -2074,7 +2093,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     id,
                     type: 'getMemoryStats',
                     workerUsedBytes,
-                    cachedBabelfontJsonChars: cachedBabelfontJson?.length || 0,
+                    cachedBabelfontJsonChars: 0,
                     rust: null,
                     error: e.toString()
                 });

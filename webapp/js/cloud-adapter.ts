@@ -1288,6 +1288,7 @@ export class CloudAdapter implements FileSystemAdapter {
         }
 
         const detail = 'Browser is online; reconnecting';
+        this._reconnectAttempt = 0;
         this._lastReconnectReason = 'browser-online';
         teardownSocketForReconnect(this._asLivenessHost(), {
             reason: 'browser-online',
@@ -3044,6 +3045,11 @@ export class CloudAdapter implements FileSystemAdapter {
                         );
                     } else {
                         this._setStatus('error', detail);
+                        this._requestSocketClose(
+                            this._ws,
+                            CLIENT_RECONNECT_CLOSE_CODE,
+                            code || 'auth-error'
+                        );
                     }
                 }
                 break;

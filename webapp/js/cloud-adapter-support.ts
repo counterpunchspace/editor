@@ -14,6 +14,7 @@ import type { PatchSyncEngine } from './patch-sync-engine';
 import {
     FONT_CORE_DOCUMENT_ID,
     FONT_DEPS_DOCUMENT_ID,
+    glyphDocumentId,
     glyphIdFromDocumentId
 } from './filesystem-plugins/cloud-document-set';
 import { throwIfAborted, yieldToUi } from './yield-to-ui';
@@ -283,28 +284,49 @@ export function isTransientRoomHttpAnswer(answer: {
     );
 }
 
+/** The JSON body and trimmed raw text of a room error answer. */
+export async function readRoomErrorBodyWithRaw(
+    response: Response
+): Promise<{ body: Record<string, unknown> | null; rawText: string }> {
+    if (typeof response.text !== 'function') {
+        const parsed: unknown = await response.json().catch(() => null);
+        const body =
+            parsed && typeof parsed === 'object'
+                ? (parsed as Record<string, unknown>)
+                : null;
+        return { body, rawText: '' };
+    }
+    const rawText = (await response.text().catch(() => '')).trim();
+    if (!rawText) {
+        if (typeof response.json === 'function') {
+            const parsed: unknown = await response.json().catch(() => null);
+            const body =
+                parsed && typeof parsed === 'object'
+                    ? (parsed as Record<string, unknown>)
+                    : null;
+            return { body, rawText: '' };
+        }
+        return { body: null, rawText: '' };
+    }
+    try {
+        const parsed: unknown = JSON.parse(rawText);
+        return {
+            body:
+                parsed && typeof parsed === 'object'
+                    ? (parsed as Record<string, unknown>)
+                    : null,
+            rawText
+        };
+    } catch {
+        return { body: null, rawText };
+    }
+}
+
 /** The JSON body of a room error answer, or null. */
 export async function readRoomErrorBody(
     response: Response
 ): Promise<Record<string, unknown> | null> {
-    if (typeof response.text !== 'function') {
-        const parsed: unknown = await response.json().catch(() => null);
-        return parsed && typeof parsed === 'object'
-            ? (parsed as Record<string, unknown>)
-            : null;
-    }
-    const text = await response.text().catch(() => '');
-    if (!text) {
-        return null;
-    }
-    try {
-        const parsed: unknown = JSON.parse(text);
-        return parsed && typeof parsed === 'object'
-            ? (parsed as Record<string, unknown>)
-            : null;
-    } catch {
-        return null;
-    }
+    return (await readRoomErrorBodyWithRaw(response)).body;
 }
 
 export class CloudRefusalError extends Error {
@@ -765,7 +787,7 @@ export function ackIsDurable(
     );
 }
 
-export const CLOUD_GLYPH_CATCH_UP_FETCH_TIMEOUT_MS = 15_000;
+const CLOUD_GLYPH_CATCH_UP_FETCH_TIMEOUT_MS = 15_000;
 
 /** Build a `glyphId -> revision` map from `bridge.listGlyphRevisionTokens()`. */
 export function buildGlyphRevisionTokenMap(
@@ -781,6 +803,99 @@ export function buildGlyphRevisionTokenMap(
         }
     }
     return map;
+}
+
+/**
+ * Glyph ids (not document ids) whose document lags its revision token in
+ * `bridge`. When restricted to resident glyphs (plus optional `eligibleSubsetIds`),
+ * scans the smaller of `listLiveGlyphDocumentIds()` and `listGlyphRevisionTokens()`.
+ */
+export function collectStaleResidentGlyphIds(
+    bridge: Pick<
+        PatchSyncEngine,
+        | 'glyphHasCatchUpRevision'
+        | 'hasResidentGlyphDocument'
+        | 'listGlyphRevisionTokens'
+        | 'listLiveGlyphDocumentIds'
+    >,
+    options?: {
+        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>;
+        prefetchedTokenMap?: ReadonlyMap<string, string>;
+        eligibleSubsetIds?: ReadonlySet<string>;
+        excludeDocumentIds?: ReadonlySet<string>;
+        residentOnly?: boolean;
+    }
+): string[] {
+    if (typeof bridge.glyphHasCatchUpRevision !== 'function') {
+        return [];
+    }
+    const tokens =
+        options?.prefetchedTokens ?? bridge.listGlyphRevisionTokens?.() ?? [];
+    const eligibleSubsetIds = options?.eligibleSubsetIds;
+    const excludeDocumentIds = options?.excludeDocumentIds;
+    const restrictToResident =
+        options?.residentOnly === true || !!eligibleSubsetIds;
+    const liveDocIds =
+        restrictToResident &&
+        typeof bridge.listLiveGlyphDocumentIds === 'function'
+            ? bridge.listLiveGlyphDocumentIds()
+            : null;
+    if (
+        liveDocIds &&
+        liveDocIds.length + (eligibleSubsetIds?.size ?? 0) < tokens.length
+    ) {
+        const revisionByGlyphId =
+            options?.prefetchedTokenMap ??
+            buildGlyphRevisionTokenMap(bridge, tokens);
+        const candidateIds = new Set<string>(eligibleSubsetIds);
+        for (const documentId of liveDocIds) {
+            if (excludeDocumentIds?.has(documentId)) {
+                continue;
+            }
+            const glyphId = glyphIdFromDocumentId(documentId);
+            if (glyphId) {
+                candidateIds.add(glyphId);
+            }
+        }
+        const stale: string[] = [];
+        for (const glyphId of candidateIds) {
+            const documentId = glyphDocumentId(glyphId);
+            if (excludeDocumentIds?.has(documentId)) {
+                continue;
+            }
+            const revision = revisionByGlyphId.get(glyphId);
+            if (
+                revision &&
+                bridge.glyphHasCatchUpRevision(documentId, revision) !== true
+            ) {
+                stale.push(glyphId);
+            }
+        }
+        return stale;
+    }
+    const stale: string[] = [];
+    for (const token of tokens) {
+        if (!token?.glyphId || !token.revision) {
+            continue;
+        }
+        const documentId = glyphDocumentId(token.glyphId);
+        if (excludeDocumentIds?.has(documentId)) {
+            continue;
+        }
+        if (
+            restrictToResident &&
+            !eligibleSubsetIds?.has(token.glyphId) &&
+            bridge.hasResidentGlyphDocument?.(documentId) !== true
+        ) {
+            continue;
+        }
+        if (
+            bridge.glyphHasCatchUpRevision(documentId, token.revision) !== true
+        ) {
+            stale.push(token.glyphId);
+        }
+    }
+    return stale;
 }
 
 /**
@@ -1558,7 +1673,7 @@ type PublishCloudDocumentUpdateOptions = {
     fetchTimeoutMs?: number;
 };
 
-export const CLOUD_GLYPH_PUBLISH_FETCH_TIMEOUT_MS = 30_000;
+const CLOUD_GLYPH_PUBLISH_FETCH_TIMEOUT_MS = 30_000;
 
 /** The writer name a publish carries; throws when it has none. */
 function requireHttpClientId(options: { clientId?: unknown }): string {
@@ -2029,7 +2144,7 @@ export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisible
     return refreshed;
 }
 
-export function dedupeCollaborationMessages(
+function dedupeCollaborationMessages(
     envelopes: CollaborationMessageEnvelope[]
 ): CollaborationMessageEnvelope[] {
     const seenEnvelopeKeys = new Set<string>();

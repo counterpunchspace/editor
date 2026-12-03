@@ -973,6 +973,12 @@ export async function readFuzzConvergeState(
                         .filter((entry: any) => entry?.[0] !== featureTag)
                         .map((entry: any) => [entry[0], entry[1]?.code ?? ''])
                 ),
+                automatic: Object.fromEntries(
+                    featureList.map((entry: any) => [
+                        entry?.[0],
+                        Boolean(entry?.[1]?.automatic)
+                    ])
+                ),
                 prefixes: Object.fromEntries(
                     Object.entries(font?.features?.prefixes ?? {}).map(
                         ([name, value]: [string, any]) => [name, value?.code]

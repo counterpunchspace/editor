@@ -31,6 +31,7 @@ import {
 import { isCollabTraceOn, recordCollabTrace } from '../../collab-trace';
 import {
     buildGlyphRevisionTokenMap,
+    collectStaleResidentGlyphIds,
     createMicrotaskRevisionLookup,
     isTerminalDocumentError
 } from '../../cloud-adapter-support';
@@ -341,61 +342,12 @@ export const cloudPluginCatchUpMethods = {
         eligibleSubsetIds?: ReadonlySet<string>,
         prefetchedTokenMap?: ReadonlyMap<string, string>
     ): string[] {
-        if (typeof bridge.glyphHasCatchUpRevision !== 'function') {
-            return [];
-        }
-        const tokens =
-            prefetchedTokens ?? bridge.listGlyphRevisionTokens?.() ?? [];
-        if (
-            eligibleSubsetIds &&
-            typeof bridge.listLiveGlyphDocumentIds === 'function'
-        ) {
-            const liveDocIds = bridge.listLiveGlyphDocumentIds();
-            if (liveDocIds.length + eligibleSubsetIds.size < tokens.length) {
-                const revisionByGlyphId =
-                    prefetchedTokenMap ??
-                    buildGlyphRevisionTokenMap(bridge, tokens);
-                const candidateIds = new Set<string>(eligibleSubsetIds);
-                for (const documentId of liveDocIds) {
-                    const glyphId = glyphIdFromDocumentId(documentId);
-                    if (glyphId) {
-                        candidateIds.add(glyphId);
-                    }
-                }
-                const stale: string[] = [];
-                for (const glyphId of candidateIds) {
-                    const revision = revisionByGlyphId.get(glyphId);
-                    if (
-                        revision &&
-                        !bridge.glyphHasCatchUpRevision(
-                            glyphDocumentId(glyphId),
-                            revision
-                        )
-                    ) {
-                        stale.push(glyphId);
-                    }
-                }
-                return stale;
-            }
-        }
-        const stale: string[] = [];
-        for (const token of tokens) {
-            if (!token.glyphId || !token.revision) {
-                continue;
-            }
-            const documentId = glyphDocumentId(token.glyphId);
-            if (
-                eligibleSubsetIds &&
-                !eligibleSubsetIds.has(token.glyphId) &&
-                bridge.hasResidentGlyphDocument?.(documentId) !== true
-            ) {
-                continue;
-            }
-            if (!bridge.glyphHasCatchUpRevision(documentId, token.revision)) {
-                stale.push(token.glyphId);
-            }
-        }
-        return stale;
+        return collectStaleResidentGlyphIds(bridge, {
+            prefetchedTokens,
+            prefetchedTokenMap,
+            eligibleSubsetIds,
+            residentOnly: !!eligibleSubsetIds
+        });
     },
 
     /**

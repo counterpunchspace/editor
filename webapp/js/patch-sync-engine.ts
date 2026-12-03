@@ -5988,7 +5988,7 @@ export class PatchSyncEngine {
      * edits) is not uploaded. State vectors stay the same.
      */
     encodeDocumentSetForSeed(): EncodedShard[] {
-        return this.encodeDocumentSet().map((shard) => {
+        return this.encodeDocumentSet({ copyBytes: false }).map((shard) => {
             const doc = new Y.Doc({ gc: true });
             try {
                 Y.applyUpdate(doc, shard.bytes);
@@ -9252,8 +9252,10 @@ export class PatchSyncEngine {
         if (!renames.length || this._suppressRecording || this._isSyncing) {
             return;
         }
+        assertCloudAssetMutable();
 
         const prepared = renames.map(({ oldName, newName }) => {
+            this._assertSparseWriteClosureResident(['glyphs', oldName]);
             if (!this.hasGlyphInYDoc(oldName)) {
                 throw new Error(
                     `Cannot rename glyph "${oldName}": absent from Y.Doc`

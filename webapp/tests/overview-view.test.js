@@ -82,7 +82,6 @@ describe('OverviewView initial active glyph sync', () => {
             renderGlyphOutlines,
             syncActiveGlyphFocus,
             setOutlinePaintAllowed,
-            setLocationDrivenRendersEnabled: setOutlinePaintAllowed,
             attachPropertyPanel: jest.fn()
         }));
         window.glyphOverviewFilterManager = null;
