@@ -8,6 +8,7 @@ jest.mock('@playwright/test', () => ({ expect: {} }));
 const { CloudAdapter } = require('../js/cloud-adapter');
 const {
     CloudRefusalError,
+    catchUpCloudDocument,
     planOutboundPartsOrThrow,
     publishCloudDocumentUpdate
 } = require('../js/cloud-adapter-support');
@@ -709,6 +710,105 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
                     true
                 )
             ).toBe(false);
+        });
+    });
+
+    describe('Sparse unloaded catch-up: non-resident glyph fetches folded /state before /live', () => {
+        test('unloaded seeded glyph downloads folded /state in 1 GET instead of hitting ClockGapError on /live?afterLogId=0', async () => {
+            const fullDoc = new Y.Doc();
+            fullDoc.clientID = 101;
+            fullDoc.getMap('glyph').set('name', 'p');
+            const fullState = Y.encodeStateAsUpdate(fullDoc);
+
+            let resident = false;
+            const appliedStates = [];
+            const bridge = {
+                hasResidentGlyphDocument: () => resident,
+                getDocumentInstance: () => (resident ? fullDoc : null),
+                applyDocumentCatchUp: jest.fn((_docId, bytes) => {
+                    appliedStates.push(bytes);
+                    resident = true;
+                    return true;
+                })
+            };
+
+            const urls = [];
+            const origFetch = global.fetch;
+            global.fetch = jest.fn(async (input) => {
+                urls.push(String(input));
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({ 'X-Checkpoint-Log-Id': '30' }),
+                    arrayBuffer: async () => fullState.slice().buffer
+                };
+            });
+            try {
+                const ok = await catchUpCloudDocument({
+                    bridge,
+                    token: 'tok',
+                    roomUrl: 'wss://rooms.example.test/room/asset-1',
+                    websiteBaseUrl: 'https://example.test',
+                    assetId: 'asset-1',
+                    documentId: 'glyph:p-id',
+                    expectedRevision: 'rev-57'
+                });
+                expect(ok).toBe(true);
+                expect(urls).toHaveLength(1);
+                expect(urls[0]).toContain('/shards/glyph/p-id/state');
+                expect(appliedStates).toHaveLength(1);
+            } finally {
+                global.fetch = origFetch;
+            }
+        });
+
+        test('brand-new unseeded glyph (404 on /state) falls back cleanly to /live?afterLogId=0', async () => {
+            const urls = [];
+            const origFetch = global.fetch;
+            global.fetch = jest.fn(async (input) => {
+                const url = String(input);
+                urls.push(url);
+                if (url.includes('/state')) {
+                    return {
+                        ok: false,
+                        status: 404,
+                        headers: new Headers(),
+                        text: async () => ''
+                    };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({
+                        'content-type': 'application/json'
+                    }),
+                    json: async () => ({
+                        update: Buffer.from([1, 2, 3]).toString('base64')
+                    })
+                };
+            });
+            const bridge = {
+                hasResidentGlyphDocument: () => false,
+                getDocumentInstance: () => null,
+                applyDocumentCatchUp: jest.fn(() => true)
+            };
+            try {
+                const ok = await catchUpCloudDocument({
+                    bridge,
+                    token: 'tok',
+                    roomUrl: 'wss://rooms.example.test/room/asset-1',
+                    websiteBaseUrl: 'https://example.test',
+                    assetId: 'asset-1',
+                    documentId: 'glyph:new-id'
+                });
+                expect(ok).toBe(true);
+                expect(urls).toHaveLength(2);
+                expect(urls[0]).toContain('/shards/glyph/new-id/state');
+                expect(urls[1]).toContain('/shards/glyph/new-id/live');
+                expect(urls[1]).toContain('afterLogId=0');
+            } finally {
+                global.fetch = origFetch;
+            }
         });
     });
 });

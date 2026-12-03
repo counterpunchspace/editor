@@ -1404,7 +1404,8 @@ export async function catchUpCloudDocument(options: {
     };
 
     const applyCertifiedCheckpoint = async (
-        stateResponse?: Response
+        stateResponse?: Response,
+        checkpointOptions?: { throwOnNon404?: boolean }
     ): Promise<boolean> => {
         const stateUrl = normalizeCloudShardHttpUrl(
             options.roomUrl,
@@ -1437,6 +1438,20 @@ export async function catchUpCloudDocument(options: {
                 );
                 if (refusal) {
                     throw refusal;
+                }
+                if (
+                    checkpointOptions?.throwOnNon404 &&
+                    response.status !== 404
+                ) {
+                    throw new CloudRoomHttpError(
+                        `Live glyph catch-up failed (${response.status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`,
+                        {
+                            status: response.status,
+                            code: body?.code,
+                            retryable: body?.retryable,
+                            retryAfterMs: parseRetryAfterMs(response.headers)
+                        }
+                    );
                 }
             }
             return false;
@@ -1481,6 +1496,22 @@ export async function catchUpCloudDocument(options: {
             return true;
         }
         try {
+            if (!resident) {
+                // An unloaded document holds neither the room's R2 seed
+                // snapshot (`checkpointLogId === 0`) nor any later checkpoint.
+                // Requesting `/live?afterLogId=0` returns only tail rows when
+                // the room's checkpoint is still 0, causing a `ClockGapError`.
+                // Download the folded `/state` directly (1 GET), falling back
+                // to `/live` only when `/state` returns 404 (brand-new glyph).
+                if (
+                    await applyCertifiedCheckpoint(undefined, {
+                        throwOnNon404: true
+                    })
+                ) {
+                    refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
+                    return true;
+                }
+            }
             const response = await fetch(liveUrl.toString(), {
                 method: 'GET',
                 headers: {
