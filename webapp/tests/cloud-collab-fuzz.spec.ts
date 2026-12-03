@@ -6786,17 +6786,22 @@ test.describe('cloud collaboration fuzz', () => {
                     'sparse eviction: O2 evicts idieresis and dieresiscomb in sparse mode'
                 );
                 try {
-                    await openFuzzGlyph(o2Page, 'l', FUZZ_STATIONS[0].id);
+                    await openFuzzGlyph(o2Page, 'reh-ar', FUZZ_STATIONS[0].id);
                     const eviction = await o2Page.evaluate(async () => {
                         const w = window as any;
                         const editor = w.glyphCanvas?.textRunEditor;
                         if (editor) {
-                            editor.setTextBuffer?.('lnm');
+                            editor.setTextBuffer?.('\u0631\u0627\u0628');
                             await editor.shapeText?.(true);
                             await editor.selectGlyphByIndex?.(0, true);
                         }
                         const bridge = w.patchSyncEngine;
-                        const keepNames = ['.notdef', 'l', 'n', 'm'];
+                        const keepNames = [
+                            '.notdef',
+                            'reh-ar',
+                            'alef-ar',
+                            'beh-ar'
+                        ];
                         const keepIds = keepNames
                             .map((name) =>
                                 bridge
