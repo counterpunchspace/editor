@@ -42,19 +42,25 @@ function partEnvelope(
     envelope: CollaborationMessageEnvelope,
     part: CloudEnvelopePart
 ): CollaborationMessageEnvelope {
-    return {
+    const copy: CollaborationMessageEnvelope = {
         ...envelope,
         transactionId: `${envelope.transactionId}#part-${part.index + 1}/${part.total}`,
         // Receivers that hold parts read the change from the last part;
         // replay snapshots would only make these envelopes larger.
         changes: envelope.changes.map((change) => {
-            const copy = { ...change };
-            delete copy.replayOldValue;
-            delete copy.replayNewValue;
-            return copy;
+            const changeCopy = { ...change };
+            delete changeCopy.replayOldValue;
+            delete changeCopy.replayNewValue;
+            return changeCopy;
         }),
         part
     };
+    // Only the final part (carrying the complete structs + DeleteSet) may
+    // advertise `glyphRevision`; broadcasting it on a leading part lets peers
+    // catch up early and mark the revision satisfied before the remaining
+    // parts land.
+    delete copy.glyphRevision;
+    return copy;
 }
 
 /**

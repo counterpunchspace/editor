@@ -16,7 +16,16 @@ import type { FuzzEdit, FuzzSnapshot } from './cloud-collab-fuzz';
 
 export type Point = { x: number; y: number };
 export type ModelNode = { x: number; y: number; nodetype?: string };
-export type ModelPath = { nodes: ModelNode[]; closed?: boolean };
+export type ModelPath = {
+    nodes: ModelNode[];
+    closed?: boolean;
+    /**
+     * True when this path was decomposed by `fontir` from a component under a
+     * negative-determinant transform (matching `fontir`'s
+     * `if xform.determinant() < 0.0 { contour.reverse_subpaths() }`).
+     */
+    decomposedNegativeDet?: boolean;
+};
 export type Location = Record<string, number>;
 
 export type ModelDrawingFacts = {
@@ -136,6 +145,46 @@ export function locationKey(location: Location): string {
         .sort()
         .map((axis) => `${axis}=${location[axis]}`)
         .join(',');
+}
+
+/**
+ * Linear determinant of a babelfont component transform (2×2 matrix or
+ * `DecomposedAffine`). Mirrors `fontir`'s `xform.determinant()` check for
+ * negative-determinant component decomposition winding reversal.
+ */
+export function affineTransformDeterminant(transformRaw: unknown): number {
+    if (!transformRaw || typeof transformRaw !== 'object') {
+        return 1;
+    }
+    if (Array.isArray(transformRaw) && transformRaw.length >= 4) {
+        const a = Number(transformRaw[0]);
+        const b = Number(transformRaw[1]);
+        const c = Number(transformRaw[2]);
+        const d = Number(transformRaw[3]);
+        return Number.isFinite(a * d - b * c) ? a * d - b * c : 1;
+    }
+    const rec = transformRaw as Record<string, unknown>;
+    if (Array.isArray(rec.coeffs) && rec.coeffs.length >= 4) {
+        return affineTransformDeterminant(rec.coeffs);
+    }
+    if ('a' in rec && 'b' in rec && 'c' in rec && 'd' in rec) {
+        const det =
+            Number(rec.a) * Number(rec.d) - Number(rec.b) * Number(rec.c);
+        return Number.isFinite(det) ? det : 1;
+    }
+    if ('xx' in rec && 'yx' in rec && 'xy' in rec && 'yy' in rec) {
+        const det =
+            Number(rec.xx) * Number(rec.yy) - Number(rec.yx) * Number(rec.xy);
+        return Number.isFinite(det) ? det : 1;
+    }
+    const scale = Array.isArray(rec.scale) ? rec.scale : [1, 1];
+    const skew = Array.isArray(rec.skew) ? rec.skew : [0, 0];
+    const sx = Number.isFinite(Number(scale[0])) ? Number(scale[0]) : 1;
+    const sy = Number.isFinite(Number(scale[1])) ? Number(scale[1]) : 1;
+    const skx = Number.isFinite(Number(skew[0])) ? Number(skew[0]) : 0;
+    const sky = Number.isFinite(Number(skew[1])) ? Number(skew[1]) : 0;
+    const det = sx * sy * (1 - Math.tan(skx) * Math.tan(sky));
+    return Number.isFinite(det) ? det : 1;
 }
 
 /**
@@ -1756,10 +1805,84 @@ export async function collectBinaryFacts(
                     rtlPairs: Object.keys(kerningRtl)
                 };
             });
-            const drawingFacts = (drawing: any, location: any) => {
+            const transformDet = (transformRaw: unknown): number => {
+                if (!transformRaw || typeof transformRaw !== 'object') {
+                    return 1;
+                }
+                if (Array.isArray(transformRaw) && transformRaw.length >= 4) {
+                    const det =
+                        Number(transformRaw[0]) * Number(transformRaw[3]) -
+                        Number(transformRaw[1]) * Number(transformRaw[2]);
+                    return Number.isFinite(det) ? det : 1;
+                }
+                const rec = transformRaw as Record<string, unknown>;
+                if (Array.isArray(rec.coeffs) && rec.coeffs.length >= 4) {
+                    return transformDet(rec.coeffs);
+                }
+                if ('a' in rec && 'b' in rec && 'c' in rec && 'd' in rec) {
+                    const det =
+                        Number(rec.a) * Number(rec.d) -
+                        Number(rec.b) * Number(rec.c);
+                    return Number.isFinite(det) ? det : 1;
+                }
+                if ('xx' in rec && 'yx' in rec && 'xy' in rec && 'yy' in rec) {
+                    const det =
+                        Number(rec.xx) * Number(rec.yy) -
+                        Number(rec.yx) * Number(rec.xy);
+                    return Number.isFinite(det) ? det : 1;
+                }
+                const scale = Array.isArray(rec.scale) ? rec.scale : [1, 1];
+                const skew = Array.isArray(rec.skew) ? rec.skew : [0, 0];
+                const sx = Number.isFinite(Number(scale[0]))
+                    ? Number(scale[0])
+                    : 1;
+                const sy = Number.isFinite(Number(scale[1]))
+                    ? Number(scale[1])
+                    : 1;
+                const skx = Number.isFinite(Number(skew[0]))
+                    ? Number(skew[0])
+                    : 0;
+                const sky = Number.isFinite(Number(skew[1]))
+                    ? Number(skew[1])
+                    : 0;
+                const det = sx * sy * (1 - Math.tan(skx) * Math.tan(sky));
+                return Number.isFinite(det) ? det : 1;
+            };
+            const drawingFacts = (
+                drawing: any,
+                location: any,
+                decomposeComponents = false
+            ) => {
                 let paths: any[] | null = null;
                 try {
-                    paths = plain(drawing.getAllPaths?.() ?? []);
+                    const components: any[] = drawing.components ?? [];
+                    if (decomposeComponents && components.length > 0) {
+                        // In mixed glyphs, `fontir` decomposes components and
+                        // reverses contours whenever `xform.determinant() < 0`
+                        // (`fontir/src/glyph.rs`) before `fontbe` flips CCW→CW.
+                        const directPaths: any[] = plain(drawing.paths ?? []);
+                        const combined: any[] = [...directPaths];
+                        for (const comp of components) {
+                            const det = transformDet(plain(comp?.transform));
+                            const compPaths: any[] = plain(
+                                comp?.getTransformedPaths?.() ?? []
+                            );
+                            if (det < 0) {
+                                for (const compPath of compPaths) {
+                                    if (
+                                        compPath &&
+                                        typeof compPath === 'object'
+                                    ) {
+                                        compPath.decomposedNegativeDet = true;
+                                    }
+                                }
+                            }
+                            combined.push(...compPaths);
+                        }
+                        paths = combined;
+                    } else {
+                        paths = plain(drawing.getAllPaths?.() ?? []);
+                    }
                 } catch {
                     paths = null;
                 }
@@ -1789,6 +1912,12 @@ export async function collectBinaryFacts(
                     const stationDrawings: Record<string, any> = {};
                     const free: any[] = [];
                     let hasComponents = false;
+                    let hasDirectPaths = false;
+                    const activeStationDrawings: Array<{
+                        master: string;
+                        drawing: any;
+                        location: any;
+                    }> = [];
                     for (const drawing of glyph.drawings ?? []) {
                         if (drawing.is_background) {
                             continue;
@@ -1800,15 +1929,27 @@ export async function collectBinaryFacts(
                         if ((drawing.components ?? []).length) {
                             hasComponents = true;
                         }
+                        if ((drawing.paths ?? []).length) {
+                            hasDirectPaths = true;
+                        }
                         if (station?.type === 'DefaultForMaster') {
                             const at = stationById.get(station.master) as any;
                             if (at) {
-                                stationDrawings[station.master] = drawingFacts(
+                                activeStationDrawings.push({
+                                    master: station.master,
                                     drawing,
-                                    at.location
-                                );
+                                    location: at.location
+                                });
                             }
                         }
+                    }
+                    const isMixedGlyph = hasComponents && hasDirectPaths;
+                    for (const entry of activeStationDrawings) {
+                        stationDrawings[entry.master] = drawingFacts(
+                            entry.drawing,
+                            entry.location,
+                            isMixedGlyph
+                        );
                     }
                     // Free drawings from the stored layers: glyph.drawings lists
                     // only those tied to a station, not free-floating ones.
@@ -1857,17 +1998,39 @@ export async function collectBinaryFacts(
                     const variations = (glyph.featureVariations ?? []).map(
                         (variation: any) => {
                             const byStation: Record<string, any> = {};
+                            const varDrawings: Array<{
+                                id: string;
+                                drawing: any;
+                                location: any;
+                            }> = [];
+                            let varHasPaths = false;
+                            let varHasComponents = false;
                             for (const station of stations) {
                                 const drawing =
                                     variation.findDrawingByStationId(
                                         station.id
                                     );
                                 if (drawing) {
-                                    byStation[station.id] = drawingFacts(
+                                    if ((drawing.paths ?? []).length) {
+                                        varHasPaths = true;
+                                    }
+                                    if ((drawing.components ?? []).length) {
+                                        varHasComponents = true;
+                                    }
+                                    varDrawings.push({
+                                        id: station.id,
                                         drawing,
-                                        station.location
-                                    );
+                                        location: station.location
+                                    });
                                 }
+                            }
+                            const varIsMixed = varHasPaths && varHasComponents;
+                            for (const entry of varDrawings) {
+                                byStation[entry.id] = drawingFacts(
+                                    entry.drawing,
+                                    entry.location,
+                                    varIsMixed
+                                );
                             }
                             return {
                                 rules: (variation.axisRules ?? []).map(
@@ -3322,7 +3485,12 @@ export function modelContours(paths: ModelPath[]): ContourSummary[] {
             offs = [];
         }
         const summary = summarize(segments);
-        if (summary) result.push(summary);
+        if (summary) {
+            if (path.decomposedNegativeDet) {
+                summary.area = -summary.area;
+            }
+            result.push(summary);
+        }
     }
     return result;
 }

@@ -23,6 +23,8 @@ import {
     COLLAB_PROTOCOL_VERSION,
     REQUIRED_CLOUD_COLLAB_CAPABILITIES
 } from '../js/filesystem-plugins/cloud-collab-capabilities';
+import { planOutboundParts } from '../js/cloud-adapter-outbound-parts';
+import { MAX_YJS_PACKET_BYTES } from '../js/generated/collab-protocol-limits';
 
 function makeJwtWithExpAndRole(expMs, role = 'editor') {
     const header = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString(
@@ -522,5 +524,56 @@ describe('Mega-Round 41 collab audit fixes', () => {
         plugin._disconnectCurrent();
         expect(capturedSignal.aborted).toBe(true);
         await expect(pending).resolves.toBe(false);
+    });
+
+    test('#2050: planOutboundParts omits glyphRevision on leading parts and preserves it on the final part', () => {
+        const doc = new Y.Doc();
+        const map = doc.getMap('glyph');
+        const chunkLen = Math.ceil(MAX_YJS_PACKET_BYTES * 0.45);
+        doc.transact(() => {
+            map.set('k1', 'a'.repeat(chunkLen));
+            map.set('k2', 'b'.repeat(chunkLen));
+            map.set('k3', 'c'.repeat(chunkLen));
+        });
+        const update = Y.encodeStateAsUpdate(doc);
+        expect(update.byteLength).toBeGreaterThanOrEqual(MAX_YJS_PACKET_BYTES);
+
+        const envelope = {
+            version: 1,
+            windowId: 'win-1',
+            transactionId: 'tx-parted-1',
+            timestamp: Date.now(),
+            source: 'local',
+            label: 'Edit',
+            summary: 'Edit',
+            glyphRevision: 'win-1:160',
+            metadata: {
+                historyItemId: 'h1',
+                historyAction: 'commit',
+                undoScope: 'glyph',
+                changedGlyphNames: ['A'],
+                changedLayerIds: [],
+                workerReplayTargets: []
+            },
+            changes: []
+        };
+        const parts = planOutboundParts({
+            update,
+            collaborationMessage: envelope,
+            clientTransactionId: 'tx-parted-1'
+        });
+        expect(parts).not.toBeNull();
+        expect(parts.length).toBeGreaterThanOrEqual(2);
+        for (let i = 0; i < parts.length - 1; i += 1) {
+            expect(parts[i].collaborationMessage.glyphRevision).toBeUndefined();
+            expect(parts[i].collaborationMessage.part).toEqual({
+                of: expect.any(String),
+                index: i,
+                total: parts.length
+            });
+        }
+        const last = parts[parts.length - 1];
+        expect(last.collaborationMessage.glyphRevision).toBe('win-1:160');
+        expect(last.collaborationMessage.part).toBeUndefined();
     });
 });

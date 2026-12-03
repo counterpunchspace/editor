@@ -2,6 +2,7 @@
 // from HarfBuzz paths, and the rules the comparison with the model applies.
 
 const {
+    affineTransformDeterminant,
     modelContours,
     svgContours,
     compareContours,
@@ -968,5 +969,51 @@ describe('fvar axes and avar checks', () => {
                 )
             ])
         );
+    });
+});
+
+describe('decomposed negative-determinant component winding (seed 43003)', () => {
+    it('computes affineTransformDeterminant for DecomposedAffine and 2x2 matrices', () => {
+        expect(
+            affineTransformDeterminant({
+                scale: [1, -0.075],
+                rotation: -9.71238898,
+                skew: [0, 0]
+            })
+        ).toBeLessThan(0);
+        expect(
+            affineTransformDeterminant({
+                scale: [-1, -1],
+                rotation: 9.42477796,
+                skew: [0, 0]
+            })
+        ).toBeGreaterThan(0);
+        expect(affineTransformDeterminant([1, 0, 0, -1, 10, 20])).toBe(-1);
+        expect(affineTransformDeterminant([1, 0, 0, 1, 10, 20])).toBe(1);
+    });
+
+    it('matches fontir reverse_subpaths winding on decomposed negative-det component without weakening normal winding checks', () => {
+        // Exact seed 43003 mixed-glyph component polygon (CW because det < 0):
+        // fontir calls reverse_subpaths() on det < 0 (CW -> CCW), then fontbe
+        // flips CCW -> CW for glyf, so compiled SVG is CW (-467).
+        const cwNodes = [
+            { x: 300.48, y: -15.66, nodetype: 'Line' },
+            { x: 235.95, y: 2.41, nodetype: 'Line' },
+            { x: 237.55, y: 7.81, nodetype: 'Line' },
+            { x: 324.01, y: -17.18, nodetype: 'Line' }
+        ];
+        const compiled = svgContours('M300,-16L236,2L238,8L324,-17Z');
+        expect(compiled[0].area).toBeLessThan(0);
+
+        const decomposed = modelContours([
+            { closed: true, nodes: cwNodes, decomposedNegativeDet: true }
+        ]);
+        expect(decomposed[0].area).toBeGreaterThan(0);
+        expect(compareContours(decomposed, compiled)).toEqual([]);
+
+        // Normal (non-decomposed) CW contour must STILL be flagged as wrong direction.
+        const normalCw = modelContours([{ closed: true, nodes: cwNodes }]);
+        expect(normalCw[0].area).toBeLessThan(0);
+        expect(compareContours(normalCw, compiled).length).toBeGreaterThan(0);
     });
 });
