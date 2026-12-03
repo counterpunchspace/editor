@@ -1883,133 +1883,171 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                 }
                 // Verify all 7 explicit state machines settled cleanly across
-                // every window (zero overhead: one parallel evaluate per window).
-                const stateMachineIssues = (
-                    await Promise.all(
-                        windows.map(async (win) => {
-                            const isLinked =
-                                win.name === 'L1' || win.name === 'L2';
-                            const issues = await win.page.evaluate(
-                                (expectLinked) => {
-                                    const w = window as any;
-                                    const problems: string[] = [];
-                                    const cacheState =
-                                        w.fontCompilation?.workerDocCacheState;
-                                    if (
-                                        cacheState &&
-                                        cacheState.kind !== 'ready'
-                                    ) {
-                                        problems.push(
-                                            `workerDocCacheState=${cacheState.kind}`
-                                        );
-                                    }
-                                    const autoStatus =
-                                        w.autoCompileManager?.getStatus?.();
-                                    if (
-                                        autoStatus?.isCurrentRequestFailureLatched
-                                    ) {
-                                        problems.push(
-                                            'CompileRunnerState=failed-latched'
-                                        );
-                                    }
-                                    const ws = w.windowSync;
-                                    if (ws) {
-                                        const boot = ws.fullStateBootstrapState;
+                // every window (zero overhead: one parallel evaluate per window
+                // on the 99.9% clean fast path; polls up to 15s only if every
+                // issue is a transient in-flight reconnect such as 15m 4008
+                // token-expiry).
+                const readStateMachineIssues = async (): Promise<string[]> =>
+                    (
+                        await Promise.all(
+                            windows.map(async (win) => {
+                                const isLinked =
+                                    win.name === 'L1' || win.name === 'L2';
+                                const issues = await win.page.evaluate(
+                                    (expectLinked) => {
+                                        const w = window as any;
+                                        const problems: string[] = [];
+                                        const cacheState =
+                                            w.fontCompilation
+                                                ?.workerDocCacheState;
                                         if (
-                                            expectLinked &&
-                                            boot &&
-                                            boot.kind !== 'applied'
+                                            cacheState &&
+                                            cacheState.kind !== 'ready'
                                         ) {
                                             problems.push(
-                                                `fullStateBootstrapState=${boot.kind}`
+                                                `workerDocCacheState=${cacheState.kind}`
                                             );
                                         }
-                                        const liveness = ws.mainLivenessState;
-                                        const expectedLiveness = expectLinked
-                                            ? 'linked-alive'
-                                            : 'main';
+                                        const autoStatus =
+                                            w.autoCompileManager?.getStatus?.();
                                         if (
-                                            liveness &&
-                                            liveness.kind !== expectedLiveness
+                                            autoStatus?.isCurrentRequestFailureLatched
                                         ) {
                                             problems.push(
-                                                `mainLivenessState=${liveness.kind} (expected ${expectedLiveness})`
+                                                'CompileRunnerState=failed-latched'
                                             );
                                         }
-                                    }
-                                    const session = w.cloudPlugin?._liveSession;
-                                    if (!expectLinked && session) {
-                                        const states:
-                                            Map<string, any> | undefined =
-                                            session._transportStates;
-                                        const desired: Set<string> | undefined =
-                                            session._desiredDocumentIds;
-                                        if (states) {
-                                            for (const [docId, st] of states) {
-                                                if (st?.kind === 'errored') {
-                                                    problems.push(
-                                                        `transport[${docId}]=errored(${st.detail ?? ''})`
-                                                    );
-                                                } else if (
-                                                    st?.kind === 'connecting' &&
-                                                    st.retryTimer !== null &&
-                                                    desired &&
-                                                    !desired.has(docId)
-                                                ) {
-                                                    problems.push(
-                                                        `transport[${docId}]=orphaned-connecting-retry`
-                                                    );
+                                        const ws = w.windowSync;
+                                        if (ws) {
+                                            const boot =
+                                                ws.fullStateBootstrapState;
+                                            if (
+                                                expectLinked &&
+                                                boot &&
+                                                boot.kind !== 'applied'
+                                            ) {
+                                                problems.push(
+                                                    `fullStateBootstrapState=${boot.kind}`
+                                                );
+                                            }
+                                            const liveness =
+                                                ws.mainLivenessState;
+                                            const expectedLiveness =
+                                                expectLinked
+                                                    ? 'linked-alive'
+                                                    : 'main';
+                                            if (
+                                                liveness &&
+                                                liveness.kind !==
+                                                    expectedLiveness
+                                            ) {
+                                                problems.push(
+                                                    `mainLivenessState=${liveness.kind} (expected ${expectedLiveness})`
+                                                );
+                                            }
+                                        }
+                                        const session =
+                                            w.cloudPlugin?._liveSession;
+                                        if (!expectLinked && session) {
+                                            const states:
+                                                Map<string, any> | undefined =
+                                                session._transportStates;
+                                            const desired:
+                                                Set<string> | undefined =
+                                                session._desiredDocumentIds;
+                                            if (states) {
+                                                for (const [
+                                                    docId,
+                                                    st
+                                                ] of states) {
+                                                    if (
+                                                        st?.kind === 'errored'
+                                                    ) {
+                                                        problems.push(
+                                                            `transport[${docId}]=errored(${st.detail ?? ''})`
+                                                        );
+                                                    } else if (
+                                                        st?.kind ===
+                                                            'connecting' &&
+                                                        st.retryTimer !==
+                                                            null &&
+                                                        desired &&
+                                                        !desired.has(docId)
+                                                    ) {
+                                                        problems.push(
+                                                            `transport[${docId}]=orphaned-connecting-retry`
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            const adapters:
+                                                Map<string, any> | undefined =
+                                                session._adapters;
+                                            if (adapters) {
+                                                for (const [
+                                                    docId,
+                                                    adapter
+                                                ] of adapters) {
+                                                    const lc =
+                                                        adapter?.connectionLifecycleState;
+                                                    if (
+                                                        lc &&
+                                                        lc.kind !== 'live'
+                                                    ) {
+                                                        problems.push(
+                                                            `adapter[${docId}].lifecycle=${lc.kind}`
+                                                        );
+                                                    }
+                                                    const oq =
+                                                        adapter?.outboundQueueState;
+                                                    if (
+                                                        oq &&
+                                                        (oq.kind === 'halted' ||
+                                                            oq.kind ===
+                                                                'transient-hold' ||
+                                                            oq.kind ===
+                                                                'sending-parted' ||
+                                                            oq.kind ===
+                                                                'read-only-kept')
+                                                    ) {
+                                                        problems.push(
+                                                            `adapter[${docId}].outbound=${oq.kind}`
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
-                                        const adapters:
-                                            Map<string, any> | undefined =
-                                            session._adapters;
-                                        if (adapters) {
-                                            for (const [
-                                                docId,
-                                                adapter
-                                            ] of adapters) {
-                                                const lc =
-                                                    adapter?.connectionLifecycleState;
-                                                if (lc && lc.kind !== 'live') {
-                                                    problems.push(
-                                                        `adapter[${docId}].lifecycle=${lc.kind}`
-                                                    );
-                                                }
-                                                const oq =
-                                                    adapter?.outboundQueueState;
-                                                if (
-                                                    oq &&
-                                                    (oq.kind === 'halted' ||
-                                                        oq.kind ===
-                                                            'transient-hold' ||
-                                                        oq.kind ===
-                                                            'sending-parted' ||
-                                                        oq.kind ===
-                                                            'read-only-kept')
-                                                ) {
-                                                    problems.push(
-                                                        `adapter[${docId}].outbound=${oq.kind}`
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    return problems;
-                                },
-                                isLinked
-                            );
-                            return issues.map(
-                                (issue) => `${win.name}: ${issue}`
-                            );
-                        })
-                    )
-                ).flat();
-                expect(
-                    stateMachineIssues,
-                    `${label}: explicit state machines did not settle cleanly`
-                ).toEqual([]);
+                                        return problems;
+                                    },
+                                    isLinked
+                                );
+                                return issues.map(
+                                    (issue) => `${win.name}: ${issue}`
+                                );
+                            })
+                        )
+                    ).flat();
+                const isTransientReconnectIssue = (issue: string) =>
+                    /\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)$/.test(
+                        issue
+                    );
+                const stateMachineIssues = await readStateMachineIssues();
+                if (stateMachineIssues.length > 0) {
+                    if (stateMachineIssues.every(isTransientReconnectIssue)) {
+                        await expect
+                            .poll(() => readStateMachineIssues(), {
+                                timeout: 15000,
+                                intervals: [100, 250, 500],
+                                message: `${label}: explicit state machines did not settle cleanly after transient reconnect`
+                            })
+                            .toEqual([]);
+                    } else {
+                        expect(
+                            stateMachineIssues,
+                            `${label}: explicit state machines did not settle cleanly`
+                        ).toEqual([]);
+                    }
+                }
                 return snapshot;
             };
             const paintTiles = async () => {
@@ -6206,6 +6244,21 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                                 glyphAdapterCount += 1;
                             }
+                            if (staleClosed === 0) {
+                                for (const [docId, adapter] of adapters) {
+                                    if (
+                                        (docId === 'font-deps' ||
+                                            docId.startsWith('catalog:') ||
+                                            docId.startsWith('kerning:')) &&
+                                        adapter?._ws?.readyState ===
+                                            WebSocket.OPEN
+                                    ) {
+                                        adapter._ws.close(4008, 'stale-access');
+                                        staleClosed += 1;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         return {
                             rebaselined,
@@ -6222,6 +6275,10 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         triggered.nonCoreRebaselined,
                         'WS rebaseline: triggered rebaseline-required on layout/glyph adapter'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        triggered.staleClosed,
+                        'WS rebaseline/4008: triggered 4008 stale-access close on an open adapter'
                     ).toBeGreaterThan(0);
                     if (canCheckP) {
                         record(
