@@ -7066,47 +7066,57 @@ export class PatchSyncEngine {
         pairSingleRename?: boolean;
     }): void {
         const remaining = new Set(this._readYGlyphOrderNames());
-        const displaced: string[] = [];
+        const displaced = new Set<string>();
         for (const [glyphName, glyphId] of [...this._glyphIdByName]) {
             if (remaining.has(glyphName)) {
                 continue;
             }
             this._glyphIdByName.delete(glyphName);
             if (this._hasHeldGlyphDoc(glyphId)) {
-                displaced.push(glyphId);
+                displaced.add(glyphId);
             } else {
                 this._forgetGlyphNameForId(glyphId);
             }
         }
+        let liveIdByName: Map<string, string> | null = null;
+        let dormantIdByName: Map<string, string> | null = null;
         for (const glyphName of remaining) {
             if (this._glyphIdByName.has(glyphName)) {
                 continue;
             }
-            let matched = false;
-            for (const [glyphId, doc] of this._glyphDocs) {
-                const nameValue = doc.getMap('glyph').get('name');
-                if (nameValue === glyphName) {
-                    this._glyphIdByName.set(glyphName, glyphId);
-                    this._glyphNameById.set(glyphId, glyphName);
-                    const displacedIndex = displaced.indexOf(glyphId);
-                    if (displacedIndex >= 0) {
-                        displaced.splice(displacedIndex, 1);
+            if (!liveIdByName) {
+                liveIdByName = new Map<string, string>();
+                for (const [glyphId, doc] of this._glyphDocs) {
+                    const nameValue = doc.getMap('glyph').get('name');
+                    if (
+                        typeof nameValue === 'string' &&
+                        nameValue &&
+                        !liveIdByName.has(nameValue)
+                    ) {
+                        liveIdByName.set(nameValue, glyphId);
                     }
-                    matched = true;
-                    break;
                 }
             }
-            if (!matched) {
+            const liveGlyphId = liveIdByName.get(glyphName);
+            if (liveGlyphId !== undefined) {
+                this._glyphIdByName.set(glyphName, liveGlyphId);
+                this._glyphNameById.set(liveGlyphId, glyphName);
+                displaced.delete(liveGlyphId);
+                continue;
+            }
+            if (!dormantIdByName) {
+                dormantIdByName = new Map<string, string>();
                 for (const glyphId of this._dormantGlyphStates.keys()) {
-                    if (this._glyphNameById.get(glyphId) === glyphName) {
-                        this._glyphIdByName.set(glyphName, glyphId);
-                        const displacedIndex = displaced.indexOf(glyphId);
-                        if (displacedIndex >= 0) {
-                            displaced.splice(displacedIndex, 1);
-                        }
-                        break;
+                    const dormantName = this._glyphNameById.get(glyphId);
+                    if (dormantName && !dormantIdByName.has(dormantName)) {
+                        dormantIdByName.set(dormantName, glyphId);
                     }
                 }
+            }
+            const dormantGlyphId = dormantIdByName.get(glyphName);
+            if (dormantGlyphId !== undefined) {
+                this._glyphIdByName.set(glyphName, dormantGlyphId);
+                displaced.delete(dormantGlyphId);
             }
         }
         const openNames = [...remaining].filter(
@@ -7114,11 +7124,12 @@ export class PatchSyncEngine {
         );
         if (
             options?.pairSingleRename &&
-            displaced.length === 1 &&
+            displaced.size === 1 &&
             openNames.length === 1
         ) {
-            this._glyphIdByName.set(openNames[0], displaced[0]);
-            this._glyphNameById.set(displaced[0], openNames[0]);
+            const [displacedId] = displaced;
+            this._glyphIdByName.set(openNames[0], displacedId);
+            this._glyphNameById.set(displacedId, openNames[0]);
             return;
         }
         for (const glyphId of displaced) {
@@ -13268,6 +13279,14 @@ export class PatchSyncEngine {
                     ) {
                         continue;
                     }
+                    // When a rename's `glyphOrder` packet lands before its
+                    // `catalog` packet, `liveCatalog` still carries the old
+                    // name for this `glyphId`; skip it once the glyph's new
+                    // indexed name is already in `orderedSet`.
+                    const currentName = this._glyphNameById.get(glyphId);
+                    if (currentName && orderedSet.has(currentName)) {
+                        continue;
+                    }
                     const name =
                         typeof entry.name === 'string' ? entry.name : '';
                     if (name && !orderedSet.has(name)) {
@@ -13496,6 +13515,7 @@ export class PatchSyncEngine {
             preserveExisting?: boolean;
         }> = [];
         const reconstructedNames = new Set<string>();
+        const reconstructedIds = new Set<string>();
         for (const glyphName of orderedGlyphNames) {
             const glyphId = this._glyphIdByName.get(glyphName);
             const existingById = glyphId
@@ -13538,6 +13558,7 @@ export class PatchSyncEngine {
                     preserveExisting: true
                 });
                 reconstructedNames.add(glyphName);
+                reconstructedIds.add(glyphId);
                 continue;
             }
             const glyphSnapshot = this._readNormalizedGlyphSnapshotFromYDoc(
@@ -13557,7 +13578,9 @@ export class PatchSyncEngine {
                         : '');
                 if (
                     existingGlyph &&
-                    (!existingId || !dropGlyphIds.has(existingId))
+                    (!existingId ||
+                        (!dropGlyphIds.has(existingId) &&
+                            !reconstructedIds.has(existingId)))
                 ) {
                     reconstructed.push({
                         glyphName,
@@ -13566,6 +13589,9 @@ export class PatchSyncEngine {
                         preserveExisting: true
                     });
                     reconstructedNames.add(glyphName);
+                    if (existingId) {
+                        reconstructedIds.add(existingId);
+                    }
                 }
                 continue;
             }
@@ -13575,6 +13601,9 @@ export class PatchSyncEngine {
                 glyphSnapshot
             });
             reconstructedNames.add(glyphName);
+            if (glyphId) {
+                reconstructedIds.add(glyphId);
+            }
         }
         for (const glyphName of this._uncommittedLocalGlyphAdds()) {
             if (reconstructedNames.has(glyphName)) {

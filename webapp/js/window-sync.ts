@@ -819,23 +819,23 @@ export class WindowSync {
     }
 
     /**
-     * True when a linked window has latched read-only because main went away
-     * or detached from this document.
+     * True when a linked window has latched read-only because main went away,
+     * detached from this document, or is currently claiming main.
      */
     get mainMissingLatched(): boolean {
         return (
             this._mainLiveness.kind === 'linked-missing' ||
-            this._mainLiveness.kind === 'linked-detached'
+            this._mainLiveness.kind === 'linked-detached' ||
+            this._mainLiveness.kind === 'claiming-main'
         );
     }
 
     private _hasBootstrapPromise(): boolean {
         const state = this._fullStateBootstrap;
         return (
-            (state.kind === 'requested' ||
-                state.kind === 'receiving' ||
-                state.kind === 'seeding') &&
-            state.resolve !== null
+            state.kind === 'requested' ||
+            state.kind === 'receiving' ||
+            state.kind === 'seeding'
         );
     }
 
@@ -1045,18 +1045,31 @@ export class WindowSync {
      */
     claimMainWindow(): void {
         if (
+            this._destroyed ||
             window.windowRole?.isMainWindow?.() === true ||
-            this._mainLiveness.kind === 'linked-detached'
+            this._mainLiveness.kind === 'linked-detached' ||
+            this._mainLiveness.kind === 'claiming-main'
         ) {
             return;
         }
         const locks = lockManager();
         if (locks) {
+            this._releaseMainLivenessTimersAndWatch();
+            this._mainLiveness = {
+                kind: 'claiming-main',
+                probeTimer: null
+            };
             void locks
                 .request(
                     this._mainLockName(),
                     { ifAvailable: true },
                     (lock: Lock | null) => {
+                        if (
+                            this._destroyed ||
+                            this._mainLiveness.kind !== 'claiming-main'
+                        ) {
+                            return undefined;
+                        }
                         if (!lock) {
                             this._noteMainAlive();
                             return undefined;
@@ -1067,6 +1080,12 @@ export class WindowSync {
                 )
                 .catch((error: unknown) => {
                     console.warn('WindowSync: claiming main failed', error);
+                    if (
+                        !this._destroyed &&
+                        this._mainLiveness.kind === 'claiming-main'
+                    ) {
+                        this._latchMainMissing();
+                    }
                 });
             return;
         }
@@ -1343,7 +1362,8 @@ export class WindowSync {
         return (
             window.windowRole?.isLinkedWindow?.() === true &&
             (this._mainLiveness.kind === 'linked-missing' ||
-                this._mainLiveness.kind === 'linked-detached')
+                this._mainLiveness.kind === 'linked-detached' ||
+                this._mainLiveness.kind === 'claiming-main')
         );
     }
 
@@ -3001,9 +3021,15 @@ export class WindowSync {
 
             case 'full-state-glyphs':
                 if (msg.windowId === this._bridge.windowId) return;
-                if (!this._acceptInboundTransfer(msg.transferId)) {
+                // Only `full-state-begin` may transition `requested -> receiving`.
+                // Ignore mid-stream glyph batches for another peer's transfer.
+                if (
+                    this._fullStateBootstrap.kind !== 'receiving' ||
+                    this._fullStateBootstrap.transferId !== msg.transferId
+                ) {
                     return;
                 }
+                this._armFullStateTimeout();
                 this._rememberSnapshotDocuments(msg.documents);
                 try {
                     this._applySnapshotDocuments(msg.documents);
@@ -3071,13 +3097,7 @@ export class WindowSync {
             case 'full-state-abort':
                 if (msg.windowId === this._bridge.windowId) return;
                 if (
-                    this._fullStateBootstrap.kind !== 'requested' &&
-                    this._fullStateBootstrap.kind !== 'receiving'
-                ) {
-                    return;
-                }
-                if (
-                    this._fullStateBootstrap.kind === 'receiving' &&
+                    this._fullStateBootstrap.kind !== 'receiving' ||
                     this._fullStateBootstrap.transferId !== msg.transferId
                 ) {
                     return;

@@ -51,10 +51,40 @@ function isCloudNetworkFailure(error: unknown): boolean {
     );
 }
 
+/**
+ * Explicit lifecycle state for opening a cloud asset (including offline retry).
+ */
+export type OpenAssetState =
+    | { kind: 'idle'; generation: number }
+    | {
+          kind: 'opening';
+          assetId: string;
+          generation: number;
+          sparseHydration: boolean;
+          promise: Promise<void>;
+      }
+    | {
+          kind: 'retry-scheduled';
+          assetId: string;
+          generation: number;
+          sparseHydration: boolean;
+          cancel: () => void;
+      }
+    | {
+          kind: 'retrying';
+          assetId: string;
+          generation: number;
+          sparseHydration: boolean;
+          promise: Promise<void>;
+          cancel: () => void;
+      };
+
 export interface CloudPluginOpenHost {
     _websiteBaseUrl: string;
     _activeAssetId: string | null;
     _openGeneration: number;
+    _openAssetState?: OpenAssetState;
+    _cancelPendingBootstrap?: (() => void) | null;
     _pendingSparseHydration: boolean;
     _pendingOpenAsset: { assetId: string; promise: Promise<void> } | null;
     _openRetryCancel: (() => void) | null;
@@ -63,7 +93,10 @@ export interface CloudPluginOpenHost {
     _openRetryInFlightAssetIds?: Set<string>;
     _sparsePreviewOnly: boolean;
     _readOnlyEngine: PatchSyncEngine | null;
-    _scheduleOpenRetry(assetId: string): void;
+    _scheduleOpenRetry(
+        assetId: string,
+        options?: { sparseHydration?: boolean }
+    ): void;
     _authFailureIsUnreachableBackend(error: unknown): Promise<boolean>;
     _cancelOpenRetry(): void;
     openAsset(assetId: string): Promise<void>;
@@ -114,8 +147,13 @@ export const cloudPluginOpenMethods = {
      * immediately when the browser reports it is online, until the asset opens,
      * the user opens something else, or the deadline passes.
      */
-    _scheduleOpenRetry(this: CloudPluginOpenHost, assetId: string): void {
+    _scheduleOpenRetry(
+        this: CloudPluginOpenHost,
+        assetId: string,
+        options?: { sparseHydration?: boolean }
+    ): void {
         this._cancelOpenRetry();
+        const sparseHydration = options?.sparseHydration === true;
         const deadline = Date.now() + OPEN_RETRY_DEADLINE_MS;
         let attempt = 0;
         let timer: ReturnType<typeof setTimeout> | null = null;
@@ -135,6 +173,15 @@ export const cloudPluginOpenMethods = {
                 this._openRetryCancel = null;
                 this._openRetryAssetId = null;
             }
+            if (
+                this._openAssetState?.kind === 'retry-scheduled' &&
+                this._openAssetState.cancel === cleanup
+            ) {
+                this._openAssetState = {
+                    kind: 'idle',
+                    generation: this._openGeneration ?? 0
+                };
+            }
         };
         const schedule = (): void => {
             if (timer) {
@@ -145,6 +192,13 @@ export const cloudPluginOpenMethods = {
                 cleanup();
                 return;
             }
+            this._openAssetState = {
+                kind: 'retry-scheduled',
+                assetId,
+                generation: this._openGeneration ?? 0,
+                sparseHydration,
+                cancel: cleanup
+            };
             const delay = Math.min(
                 OPEN_RETRY_BASE_MS * 2 ** attempt,
                 OPEN_RETRY_MAX_MS
@@ -166,6 +220,9 @@ export const cloudPluginOpenMethods = {
             }
             this._openRetryInFlightAssetIds.add(assetId);
             this._openRetryInFlight = true;
+            if (sparseHydration) {
+                this._pendingSparseHydration = true;
+            }
             try {
                 await this.openAsset(assetId);
                 cleanup();
@@ -238,13 +295,15 @@ export const cloudPluginOpenMethods = {
         this._openGeneration = (this._openGeneration ?? 0) + 1;
         const openGenerationRef = { current: this._openGeneration };
         const urlSparse = readUrlState().sparse === true;
+        const requestedSparseHydration =
+            this._pendingSparseHydration || urlSparse;
         const deferGlyphHydration =
             window.windowRole?.isLinkedWindow?.() === true ||
             (typeof location !== 'undefined' &&
                 new URLSearchParams(location.search).has('sync'));
         const openPromise = this._openAssetInternal(assetId, {
             awaitLiveBridge: true,
-            sparseHydration: this._pendingSparseHydration || urlSparse,
+            sparseHydration: requestedSparseHydration,
             deferGlyphHydration,
             openGeneration: openGenerationRef.current,
             openGenerationRef
@@ -254,6 +313,26 @@ export const cloudPluginOpenMethods = {
             assetId,
             promise: openPromise
         };
+        const retryCancel =
+            isRetryInFlightForAsset() && this._openRetryCancel
+                ? this._openRetryCancel
+                : null;
+        this._openAssetState = retryCancel
+            ? {
+                  kind: 'retrying',
+                  assetId,
+                  generation: openGenerationRef.current,
+                  sparseHydration: requestedSparseHydration,
+                  promise: openPromise,
+                  cancel: retryCancel
+              }
+            : {
+                  kind: 'opening',
+                  assetId,
+                  generation: openGenerationRef.current,
+                  sparseHydration: requestedSparseHydration,
+                  promise: openPromise
+              };
 
         try {
             await openPromise;
@@ -269,12 +348,28 @@ export const cloudPluginOpenMethods = {
                     (await this._authFailureIsUnreachableBackend(error))) &&
                 this._openGeneration === openGenerationRef.current
             ) {
-                this._scheduleOpenRetry(assetId);
+                if (requestedSparseHydration) {
+                    this._scheduleOpenRetry(assetId, {
+                        sparseHydration: true
+                    });
+                } else {
+                    this._scheduleOpenRetry(assetId);
+                }
             }
             throw error;
         } finally {
             if (this._pendingOpenAsset?.promise === openPromise) {
                 this._pendingOpenAsset = null;
+            }
+            if (
+                (this._openAssetState?.kind === 'opening' ||
+                    this._openAssetState?.kind === 'retrying') &&
+                this._openAssetState.promise === openPromise
+            ) {
+                this._openAssetState = {
+                    kind: 'idle',
+                    generation: this._openGeneration ?? 0
+                };
             }
             endLoadingCursor();
         }
@@ -657,11 +752,35 @@ export const cloudPluginOpenMethods = {
             };
             const bridgeReadyPromise = new Promise<void>((resolve, reject) => {
                 let modelReadySeen = false;
-                const timeoutId = window.setTimeout(() => {
+                let cancelledByDisconnect = false;
+                const clearCancelHook = (): void => {
+                    if (this._cancelPendingBootstrap === cancelBootstrap) {
+                        this._cancelPendingBootstrap = null;
+                    }
+                };
+                const cancelBootstrap = (): void => {
+                    if (cancelledByDisconnect || modelReadySeen) {
+                        return;
+                    }
+                    cancelledByDisconnect = true;
+                    window.clearTimeout(timeoutId);
                     window.removeEventListener(
                         'fontModelReady',
                         onFontModelReady
                     );
+                    clearCancelHook();
+                    clearPendingBootstrapGlobals();
+                    resolve();
+                };
+                const timeoutId = window.setTimeout(() => {
+                    if (cancelledByDisconnect) {
+                        return;
+                    }
+                    window.removeEventListener(
+                        'fontModelReady',
+                        onFontModelReady
+                    );
+                    clearCancelHook();
                     if (
                         !modelReadySeen &&
                         this._activeAssetId === assetId &&
@@ -674,12 +793,16 @@ export const cloudPluginOpenMethods = {
                 }, 30_000);
 
                 const onFontModelReady = async (event: Event) => {
+                    if (cancelledByDisconnect) {
+                        return;
+                    }
                     modelReadySeen = true;
                     window.clearTimeout(timeoutId);
                     window.removeEventListener(
                         'fontModelReady',
                         onFontModelReady
                     );
+                    clearCancelHook();
                     if (this._activeAssetId !== assetId || isSuperseded()) {
                         clearPendingBootstrapGlobals();
                         resolve();
@@ -765,6 +888,7 @@ export const cloudPluginOpenMethods = {
                     }
                 };
 
+                this._cancelPendingBootstrap = cancelBootstrap;
                 window.addEventListener('fontModelReady', onFontModelReady);
             });
 

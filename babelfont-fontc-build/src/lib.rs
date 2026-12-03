@@ -7347,7 +7347,11 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     // glyphs are actually in the active subset and whether any patched drawing
     // targets a station pruned from `subset_font.masters`. Off-subset glyphs
     // then move into FONT_CACHE by value with zero deep `Glyph::clone()`s.
-    let (subset_present_names, subset_lacks_patched_station): (HashSet<String>, bool) = {
+    let (subset_cache_was_warm, subset_present_names, subset_lacks_patched_station): (
+        bool,
+        HashSet<String>,
+        bool,
+    ) = {
         let subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
         match subset_guard.as_ref() {
             Some((_, _, subset_font)) => {
@@ -7370,9 +7374,9 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                         }
                     }
                 }
-                (present, lacks_station)
+                (true, present, lacks_station)
             }
-            None => (HashSet::new(), false),
+            None => (false, HashSet::new(), false),
         }
     };
 
@@ -7536,7 +7540,12 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                 .any(|name| entry.font.glyphs.get(name.as_str()).is_some())
         })
     };
-    let subset_untouched = !subset_cleared
+    // Require `subset_cache_was_warm` before treating the subset as untouched:
+    // if `SUBSET_FONT_CACHE` was cold (`None`), an unexported component glyph
+    // dropped from `FILTERED_FONT_CACHE` by `RetainGlyphs` would miss both
+    // `filtered_cache_touched` and `ttf_touched` and leave decomposed outlines stale.
+    let subset_untouched = subset_cache_was_warm
+        && !subset_cleared
         && !patched_subset
         && !filtered_cache_touched
         && names_to_remove.is_empty()
@@ -9045,16 +9054,35 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     )
                 })
                 .collect();
-        let shard_glyph_snapshots: HashMap<String, Result<Option<serde_json::Value>, String>> =
-            changed_glyphs
-                .iter()
-                .chain(
-                    glyph_renames
-                        .iter()
-                        .flat_map(|r| [&r.old_name, &r.new_name]),
-                )
-                .map(|name| (name.clone(), ydoc_glyph_json_from_shards(name)))
-                .collect();
+        let pre_layer_target_glyphs: HashSet<&str> = shard_layer_snapshots
+            .iter()
+            .map(|(target, _)| target.glyph_name.as_str())
+            .collect();
+        let mut shard_glyph_snapshots: HashMap<String, Result<Option<serde_json::Value>, String>> =
+            HashMap::new();
+        for name in &changed_glyphs {
+            if renamed_glyph_names_pre.contains(name)
+                || (pre_layer_target_glyphs.contains(name.as_str())
+                    && known_glyph_names.contains(name))
+            {
+                continue;
+            }
+            if !shard_glyph_snapshots.contains_key(name) {
+                shard_glyph_snapshots.insert(name.clone(), ydoc_glyph_json_from_shards(name));
+            }
+        }
+        // Only read `rename.old_name` when `rename.new_name` was absent from shards
+        // (and never re-read `rename.new_name`, which `shard_rename_snapshots` already read).
+        for (rename, rename_snapshot) in glyph_renames.iter().zip(shard_rename_snapshots.iter()) {
+            if matches!(rename_snapshot, Ok(None))
+                && !shard_glyph_snapshots.contains_key(&rename.old_name)
+            {
+                shard_glyph_snapshots.insert(
+                    rename.old_name.clone(),
+                    ydoc_glyph_json_from_shards(&rename.old_name),
+                );
+            }
+        }
 
         let (
             document_epoch,
@@ -12381,8 +12409,29 @@ fn compile_cached_font_inner(
         (Vec::new(), Vec::new())
     };
     let mut font_clone = match subset_glyphs.as_deref() {
-        Some(subset) if !subset.is_empty() && overlay_layers.is_empty() => {
-            subset_source_font(subset)?
+        Some(subset) if !subset.is_empty() => {
+            if overlay_layers.is_empty() {
+                subset_source_font(subset)?
+            } else {
+                let mut source_subset: Vec<String> = subset.to_vec();
+                let mut seen: HashSet<&str> = subset.iter().map(String::as_str).collect();
+                for (target, layer_json) in &overlay_layers {
+                    if seen.insert(target.glyph_name.as_str()) {
+                        source_subset.push(target.glyph_name.clone());
+                    }
+                    if let Some(shapes) = layer_json.get("shapes").and_then(|v| v.as_array()) {
+                        for shape in shapes {
+                            if let Some(reference) = shape.get("reference").and_then(|v| v.as_str())
+                            {
+                                if seen.insert(reference) {
+                                    source_subset.push(reference.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                subset_source_font(&source_subset)?
+            }
         }
         _ => get_or_rebuild_font_cache_owned()?,
     };
@@ -26625,5 +26674,165 @@ mod tests {
             cleaned.layers.iter().all(|l| l.shapes.is_empty()),
             "incompatible pure-component layers must be cleared to prevent fontir panic"
         );
+    }
+
+    #[test]
+    fn m42_patch_seeded_glyph_shard_invalidates_filtered_cache_when_subset_cache_cold() {
+        reset_ydoc_set();
+        // Build a minimal font with exported `A` and unexported `_part` component.
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let master = babelfont::Master::new("Regular", "m0", babelfont::DesignLocation::new());
+        font.masters.push(master);
+
+        let mut part = babelfont::Glyph::new("_part");
+        part.exported = false;
+        let mut part_layer = babelfont::Layer::new(200.0);
+        part_layer.id = Some("m0".to_string());
+        part_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        part.layers.push(part_layer);
+        font.glyphs.push(part);
+
+        let mut glyph_a = babelfont::Glyph::new("A");
+        glyph_a.exported = true;
+        let mut a_layer = babelfont::Layer::new(500.0);
+        a_layer.id = Some("m0".to_string());
+        a_layer.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        a_layer
+            .shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("_part"),
+                ..Default::default()
+            }));
+        glyph_a.layers.push(a_layer);
+        font.glyphs.push(glyph_a);
+
+        let font_json = serde_json::to_string(&font).expect("serialize font");
+        store_font(&font_json).expect("store_font");
+        let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+
+        // Seed a glyph shard for `_part` (unexported).
+        let part_doc = yrs::Doc::new();
+        {
+            let map = part_doc.get_or_insert_map("glyph");
+            let mut txn = part_doc.transact_mut();
+            map.insert(&mut txn, "name", "_part");
+            map.insert(&mut txn, "category", "Base");
+            map.insert(&mut txn, "exported", false);
+            let layers = map.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let layer_map = layers.insert(&mut txn, "m0", yrs::MapPrelim::<yrs::Any>::new());
+            layer_map.insert(&mut txn, "id", "m0");
+            layer_map.insert(&mut txn, "width", 250.0f64);
+            layer_map.insert(&mut txn, "shapes", yrs::ArrayPrelim::default());
+            layer_map.insert(&mut txn, "anchors", yrs::ArrayPrelim::default());
+            layer_map.insert(&mut txn, "guides", yrs::ArrayPrelim::default());
+            layer_map.insert(
+                &mut txn,
+                "format_specific",
+                yrs::MapPrelim::<yrs::Any>::new(),
+            );
+            let master_map =
+                layer_map.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            master_map.insert(&mut txn, "type", "DefaultForMaster");
+            master_map.insert(&mut txn, "master", "m0");
+        }
+        let part_bytes = part_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:g_part", &part_bytes).expect("seed _part shard");
+
+        // Warm FILTERED_FONT_CACHE with only exported `A` (as RetainGlyphs drops `_part`)
+        // while SUBSET_FONT_CACHE is cold (`None`).
+        let mut filtered_font = font.clone();
+        filtered_font.glyphs.0.retain(|g| g.exported);
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
+            subset_key: "A".to_string(),
+            filter_epoch,
+            cache_epoch: base_epoch,
+            options_fingerprint: 0,
+            skip_features: false,
+            produce_varc_table: true,
+            font: Arc::new(filtered_font),
+        });
+
+        patch_seeded_glyph_shards_into_font_cache(r#"["g_part"]"#)
+            .expect("patch_seeded_glyph_shards_into_font_cache");
+
+        assert!(
+            lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
+            "FILTERED_FONT_CACHE must be invalidated when SUBSET_FONT_CACHE was cold during unexported shard patch"
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m42_compile_cached_font_inner_subset_with_overlay_matches_full_clone() {
+        reset_ydoc_set();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let master = babelfont::Master::new("Regular", "m0", babelfont::DesignLocation::new());
+        font.masters.push(master);
+
+        for (name, width) in [(".notdef", 500.0), ("A", 600.0), ("B", 550.0), ("C", 500.0)] {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = true;
+            let mut l = babelfont::Layer::new(width);
+            l.id = Some("m0".to_string());
+            l.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+            g.layers.push(l);
+            // Include a background layer to verify CW-120 stays intact.
+            let mut bg = babelfont::Layer::new(width);
+            bg.id = Some("m0-bg".to_string());
+            bg.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+            bg.is_background = true;
+            g.layers.push(bg);
+            font.glyphs.push(g);
+        }
+
+        let font_json = serde_json::to_string(&font).expect("serialize font");
+        store_font(&font_json).expect("store_font");
+
+        let overlay_json = serde_json::json!([{
+            "glyphName": "A",
+            "layerId": "m0",
+            "layerData": {
+                "id": "m0",
+                "width": 720.0,
+                "master": { "type": "DefaultForMaster", "master": "m0" },
+                "shapes": []
+            }
+        }]);
+        apply_preview_layer_overlay_internal(&overlay_json.to_string(), "{}")
+            .expect("stage preview overlay");
+
+        let opts = CompilationOptions {
+            dont_use_production_names: true,
+            ..Default::default()
+        };
+        let subset_ttf = compile_cached_font_inner(
+            opts.clone(),
+            true,
+            Some(vec!["A".to_string(), "B".to_string()]),
+        )
+        .expect("subset compile with overlay should succeed");
+
+        // Verify A's overlaid advance width (720) landed in hmtx and background layer didn't fail CW-120.
+        use read_fonts::TableProvider;
+        let parsed = read_fonts::FontRef::new(&subset_ttf).expect("parse compiled TTF");
+        let order = fast_ttf_patch::extract_ttf_glyph_order(&subset_ttf).expect("glyph order");
+        let a_gid = order
+            .iter()
+            .position(|n| n.as_str() == "A")
+            .expect("A in subset") as u16;
+        let hmtx = parsed.hmtx().expect("hmtx");
+        assert_eq!(
+            hmtx.advance(read_fonts::types::GlyphId::from(a_gid)),
+            Some(720),
+            "overlaid advance width must match preview overlay in subsetted compile"
+        );
+        reset_ydoc_set();
     }
 }

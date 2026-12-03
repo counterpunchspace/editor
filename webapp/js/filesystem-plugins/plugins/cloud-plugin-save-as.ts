@@ -159,6 +159,10 @@ export const cloudPluginSaveAsMethods = {
                 ? { token, roomUrl }
                 : await host._fetchRoomToken(assetId);
             const attachStartedAt = performance.now();
+            // Set active asset before attaching so status, read-only, offline
+            // limit, and catch-up callbacks during attach/finalize match it.
+            // The catch block below calls _disconnectCurrent() on failure.
+            host._activeAssetId = assetId;
             await host._attachLiveSession({
                 assetId,
                 token: attachCredentials.token,
@@ -192,7 +196,6 @@ export const cloudPluginSaveAsMethods = {
             throw error;
         }
 
-        host._activeAssetId = assetId;
         host._cacheAssetRole(assetId, asset.role);
         void host._fetchAssetLimits(assetId);
         host._finalizeCurrentFontAsSavedCloudAsset(assetId);

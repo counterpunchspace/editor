@@ -144,16 +144,20 @@ const SOURCE_WASM_OPS: Record<string, (...opArgs: string[]) => string> = {
     load_designspace_glyphs: (a, b, c, d) => load_designspace_glyphs(a, b, c, d)
 };
 
+function resetPreviewOverlaySentinels(): void {
+    cachedPreviewBaseSubsetKey = null;
+    cachedPreviewClosureGlyphCount = null;
+    hasStagedPreviewDrawingOverlay = false;
+    hasStagedPreviewKerningOverlay = false;
+}
+
 function resetWorkerClosureSentinels(
     epochAction: 'bump' | 'zero' | 'keep'
 ): void {
     cachedBabelfontJsonFingerprint = null;
     cachedBaseSubsetKey = null;
     cachedClosureGlyphCount = null;
-    cachedPreviewBaseSubsetKey = null;
-    cachedPreviewClosureGlyphCount = null;
-    hasStagedPreviewDrawingOverlay = false;
-    hasStagedPreviewKerningOverlay = false;
+    resetPreviewOverlaySentinels();
     // Force the next compile to resynchronize Rust's COMPILE_FEATURE_OVERLAY,
     // because some reset paths (storeFontJson, seedYdoc with preserveLocalFont,
     // replaceYdocDocuments) do not call clear_font_cache() in Rust.
@@ -1368,10 +1372,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     // both so subsequent committed compileEditingCached calls
                     // at the same FONT_CACHE_EPOCH never inherit the failed
                     // overlay.
-                    cachedPreviewBaseSubsetKey = null;
-                    cachedPreviewClosureGlyphCount = null;
-                    hasStagedPreviewDrawingOverlay = false;
-                    hasStagedPreviewKerningOverlay = false;
+                    resetPreviewOverlaySentinels();
                     try {
                         // Clears both PREVIEW_OVERLAY and PREVIEW_KERNING_OVERLAY in Rust.
                         clear_preview_layer_overlay();
@@ -1755,10 +1756,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                     resetWorkerClosureSentinels('bump');
                 } else {
                     cachedBabelfontJsonFingerprint = null;
-                    cachedPreviewBaseSubsetKey = null;
-                    cachedPreviewClosureGlyphCount = null;
-                    hasStagedPreviewDrawingOverlay = false;
-                    hasStagedPreviewKerningOverlay = false;
+                    resetPreviewOverlaySentinels();
                 }
                 for (const document of documents) {
                     seed_ydoc_document(
@@ -1893,10 +1891,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 const wasSkipped = parsedResult?.skipped != null;
                 if (!wasSkipped) {
                     cachedBabelfontJsonFingerprint = null;
-                    cachedPreviewBaseSubsetKey = null;
-                    cachedPreviewClosureGlyphCount = null;
-                    hasStagedPreviewDrawingOverlay = false;
-                    hasStagedPreviewKerningOverlay = false;
+                    resetPreviewOverlaySentinels();
                     // Rust clears the primed layout-closure cache for any
                     // successful no-glyph update because it rebuilds top-level
                     // feature caches from the Y.Doc, and may also clear it
@@ -1991,10 +1986,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
                 if (initialized) {
                     clear_preview_layer_overlay();
                 }
-                cachedPreviewBaseSubsetKey = null;
-                cachedPreviewClosureGlyphCount = null;
-                hasStagedPreviewDrawingOverlay = false;
-                hasStagedPreviewKerningOverlay = false;
+                resetPreviewOverlaySentinels();
                 self.postMessage({
                     id,
                     type: 'clearPreviewDrawingOverlay',
@@ -2661,23 +2653,7 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
 // `await initializeWasm()`) is suspended, so subsequent messages cannot race
 // `requireInitialized` or clobber `__cpPerfTraceContext`. Synchronous post-init
 // messages complete immediately with zero microtask queueing overhead.
-self.onmessage = (event) => {
-    const run = () => handleWorkerMessage(event);
-    if (!workerMessageQueue && !workerMessageActive) {
-        const next = run();
-        if (!workerMessageActive) {
-            return next;
-        }
-        const tail = next.catch(() => undefined);
-        workerMessageQueue = tail;
-        void tail.finally(() => {
-            if (workerMessageQueue === tail) {
-                workerMessageQueue = null;
-            }
-        });
-        return next;
-    }
-    const next = (workerMessageQueue ?? Promise.resolve()).then(run, run);
+function registerWorkerMessageTail(next: Promise<void>): Promise<void> {
     const tail = next.catch(() => undefined);
     workerMessageQueue = tail;
     void tail.finally(() => {
@@ -2686,4 +2662,17 @@ self.onmessage = (event) => {
         }
     });
     return next;
+}
+
+self.onmessage = (event) => {
+    const run = () => handleWorkerMessage(event);
+    if (!workerMessageQueue && !workerMessageActive) {
+        const next = run();
+        if (!workerMessageActive) {
+            return next;
+        }
+        return registerWorkerMessageTail(next);
+    }
+    const next = (workerMessageQueue ?? Promise.resolve()).then(run, run);
+    return registerWorkerMessageTail(next);
 };

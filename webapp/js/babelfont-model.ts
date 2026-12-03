@@ -17064,6 +17064,18 @@ export class Font extends ModelBase {
                         this._data.axes ?? []
                     )
                 );
+                if (
+                    getCurrentWindowFontModel() !== this ||
+                    getWorkerUpdateBridge() !== bridge
+                ) {
+                    if (
+                        axisExtension.changed &&
+                        this._data.axes === axisExtension.axes
+                    ) {
+                        this._data.axes = previousAxes;
+                    }
+                    return null;
+                }
                 if (!workerBatchHasEdits(batchResult)) {
                     if (axisExtension.changed) {
                         this._data.axes = previousAxes;
@@ -17102,6 +17114,18 @@ export class Font extends ModelBase {
                             batchResult.updates
                         )
                     );
+                    if (
+                        getCurrentWindowFontModel() !== this ||
+                        getWorkerUpdateBridge() !== bridge
+                    ) {
+                        if (
+                            axisExtension.changed &&
+                            this._data.axes === axisExtension.axes
+                        ) {
+                            this._data.axes = previousAxes;
+                        }
+                        return null;
+                    }
                     // The refined core packet carries the base batch's
                     // transaction too, so it replaces the base packet even
                     // when it is the empty update.
@@ -17282,6 +17306,12 @@ export class Font extends ModelBase {
                     this.clonePlainValue(plan)
                 )
             );
+            if (
+                getCurrentWindowFontModel() !== this ||
+                getWorkerUpdateBridge() !== bridge
+            ) {
+                return;
+            }
             applyWorkerGeneratedYjsUpdate(
                 bridge as Parameters<typeof applyWorkerGeneratedYjsUpdate>[0],
                 batch.update,
@@ -17342,6 +17372,12 @@ export class Font extends ModelBase {
                         normalizedStationIds
                     )
                 );
+                if (
+                    getCurrentWindowFontModel() !== this ||
+                    getWorkerUpdateBridge() !== bridge
+                ) {
+                    return false;
+                }
                 if (!workerBatchHasEdits(batchResult)) {
                     return false;
                 }
@@ -17365,6 +17401,12 @@ export class Font extends ModelBase {
                             batchResult.updates
                         )
                     );
+                    if (
+                        getCurrentWindowFontModel() !== this ||
+                        getWorkerUpdateBridge() !== bridge
+                    ) {
+                        return false;
+                    }
                     // The refined core packet carries the removal too.
                     finalUpdate = refined.update;
                     if (refined.updates?.length) {

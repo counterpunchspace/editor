@@ -204,18 +204,16 @@ class ProjectedMap<V> {
         return this._hooks.entries()[Symbol.iterator]();
     }
 
-    keys(): IterableIterator<string> {
-        return this._hooks
-            .entries()
-            .map(([key]) => key)
-            [Symbol.iterator]();
+    *keys(): IterableIterator<string> {
+        for (const [key] of this._hooks.entries()) {
+            yield key;
+        }
     }
 
-    values(): IterableIterator<V> {
-        return this._hooks
-            .entries()
-            .map(([, value]) => value)
-            [Symbol.iterator]();
+    *values(): IterableIterator<V> {
+        for (const [, value] of this._hooks.entries()) {
+            yield value;
+        }
     }
 
     forEach(callback: (value: V, key: string, map: this) => void): void {
@@ -483,6 +481,10 @@ export class CloudLiveSession {
     /** First open let the user in before catch-up finished; it is retried. */
     private _degradedRetries = 0;
     private _degradedBarrierTimer: ReturnType<typeof setTimeout> | null = null;
+    /** Fail-closed reconnect ready-barrier or visible-rebaseline retry state. */
+    private _reconnectBarrierRetries = 0;
+    private _reconnectBarrierTimer: ReturnType<typeof setTimeout> | null = null;
+    private _browserOnlineHandler: (() => void) | null = null;
     private _barrierPromise: Promise<void> | null = null;
     private _httpReceivingCount = 0;
     private _coreAdapterStatus: CloudConnectionStatus | null = null;
@@ -734,10 +736,12 @@ export class CloudLiveSession {
                     return false;
                 }
                 if (prev.kind === 'http') {
+                    this._cancelOutboxRetryTimer(prev.outbox);
                     this._transportStates.delete(documentId);
                     return true;
                 }
                 if (prev.pendingOutbox !== undefined) {
+                    this._cancelOutboxRetryTimer(prev.pendingOutbox);
                     delete prev.pendingOutbox;
                     return true;
                 }
@@ -815,6 +819,12 @@ export class CloudLiveSession {
         });
         this._bindDependentPublishHook();
         this._bindDocumentLoadedHook();
+        if (typeof window !== 'undefined') {
+            this._browserOnlineHandler = () => {
+                this._wakeRetryWaitingHttpOutboxes();
+            };
+            window.addEventListener('online', this._browserOnlineHandler);
+        }
         void this._ensureWalLoaded();
     }
 
@@ -930,14 +940,44 @@ export class CloudLiveSession {
         }
     }
 
+    private _cancelOutboxRetryTimer(
+        outbox: HttpDocumentOutbox | undefined
+    ): void {
+        if (outbox?.retryTimer) {
+            clearTimeout(outbox.retryTimer);
+            this._timers.delete(outbox.retryTimer);
+            outbox.retryTimer = null;
+        }
+    }
+
     private _clearAllHttpOutboxes(): void {
         for (const [documentId, state] of [...this._transportStates]) {
             if (state.kind === 'http') {
+                this._cancelOutboxRetryTimer(state.outbox);
                 this._transportStates.delete(documentId);
             } else if (state.pendingOutbox !== undefined) {
+                this._cancelOutboxRetryTimer(state.pendingOutbox);
                 delete state.pendingOutbox;
             }
         }
+    }
+
+    private _hasErroredDocuments(): boolean {
+        if (this._sessionErrors.size > 0) {
+            return true;
+        }
+        for (const state of this._transportStates.values()) {
+            if (state.kind === 'errored') {
+                return true;
+            }
+            if (
+                (state.kind === 'socket' || state.kind === 'connecting') &&
+                state.errorDetail !== undefined
+            ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private _getErrorEntry(key: string): string | undefined {
@@ -1120,26 +1160,25 @@ export class CloudLiveSession {
     get transferActivity(): CloudTransferActivity {
         let receiving = this._httpReceivingCount > 0;
         let sending = this._httpPublishActive > 0;
-        if (
-            !sending &&
-            !this._signedOut &&
-            !this._accessRevoked &&
-            !this._writeAccessLost
-        ) {
-            for (const outbox of this._httpOutboxes.values()) {
-                if (!outbox.halted && outbox.packets.length > 0) {
+        const canSendHttp =
+            !this._signedOut && !this._accessRevoked && !this._writeAccessLost;
+        for (const state of this._transportStates.values()) {
+            if (!sending && canSendHttp) {
+                const outbox = this._outboxOfState(state);
+                if (outbox && !outbox.halted && outbox.packets.length > 0) {
                     sending = true;
-                    break;
                 }
             }
-        }
-        for (const adapter of this._adapters.values()) {
-            const activity = adapter.transferActivity;
-            if (activity === 'sending') {
-                sending = true;
+            if (state.kind === 'socket' || state.kind === 'draining') {
+                const activity = state.adapter.transferActivity;
+                if (activity === 'sending') {
+                    sending = true;
+                } else if (activity === 'receiving') {
+                    receiving = true;
+                }
             }
-            if (activity === 'receiving') {
-                receiving = true;
+            if (receiving) {
+                return 'receiving';
             }
         }
         if (receiving) {
@@ -1165,7 +1204,13 @@ export class CloudLiveSession {
     activeWebSocketCount(): number {
         let countedFromReadyState = 0;
         let sawReadyState = false;
-        for (const adapter of this._adapters.values()) {
+        let liveAdapterCount = 0;
+        for (const state of this._transportStates.values()) {
+            if (state.kind !== 'socket' && state.kind !== 'draining') {
+                continue;
+            }
+            liveAdapterCount += 1;
+            const adapter = state.adapter;
             const snapshot =
                 typeof adapter.getAccessSnapshot === 'function'
                     ? adapter.getAccessSnapshot()
@@ -1187,15 +1232,18 @@ export class CloudLiveSession {
         if (sawReadyState) {
             return countedFromReadyState;
         }
-        return this._adapters.size;
+        return liveAdapterCount;
     }
 
     get accessRevoked(): boolean {
         if (this._accessRevoked) {
             return true;
         }
-        for (const adapter of this._adapters.values()) {
-            if (adapter.accessRevoked) {
+        for (const state of this._transportStates.values()) {
+            if (
+                (state.kind === 'socket' || state.kind === 'draining') &&
+                state.adapter.accessRevoked
+            ) {
                 return true;
             }
         }
@@ -1203,8 +1251,11 @@ export class CloudLiveSession {
     }
 
     get reconnectForbidden(): boolean {
-        for (const adapter of this._adapters.values()) {
-            if (adapter.reconnectForbidden) {
+        for (const state of this._transportStates.values()) {
+            if (
+                (state.kind === 'socket' || state.kind === 'draining') &&
+                state.adapter.reconnectForbidden
+            ) {
                 return true;
             }
         }
@@ -1380,18 +1431,51 @@ export class CloudLiveSession {
 
     private _clearHttpOutboxRetryTimers(): void {
         for (const state of this._transportStates.values()) {
+            this._cancelOutboxRetryTimer(this._outboxOfState(state));
+        }
+    }
+
+    /**
+     * Wake non-halted HTTP outboxes waiting on offline backoff timers when
+     * connectivity or core transport returns so the ready barrier does not
+     * stall behind a stale 60s retry delay.
+     */
+    private _wakeRetryWaitingHttpOutboxes(): void {
+        if (
+            this._disconnected ||
+            this._signedOut ||
+            this._accessRevoked ||
+            this._isReadOnly()
+        ) {
+            return;
+        }
+        let wokeAny = false;
+        for (const state of this._transportStates.values()) {
             const outbox = this._outboxOfState(state);
-            if (outbox?.retryTimer) {
-                clearTimeout(outbox.retryTimer);
-                this._timers.delete(outbox.retryTimer);
-                outbox.retryTimer = null;
+            if (
+                !outbox ||
+                outbox.halted ||
+                outbox.retryTimer === null ||
+                outbox.packets.length === 0
+            ) {
+                continue;
             }
+            this._cancelOutboxRetryTimer(outbox);
+            outbox.attempts = 0;
+            outbox.refreshed = false;
+            wokeAny = true;
+        }
+        if (wokeAny) {
+            this._pumpHttpPublishQueue();
+            this._notifyHttpFlushWaiters();
         }
     }
 
     private _haltSessionOnAuthStop(): void {
         this._clearHttpOutboxRetryTimers();
         this._clearDegradedBarrierTimer();
+        this._clearReconnectBarrierTimer();
+        this._reconnectBarrierRetries = 0;
         for (const [documentId, state] of [...this._transportStates]) {
             if (state.kind === 'connecting' && state.retryTimer !== null) {
                 this._cancelConnectRetryTimer(documentId);
@@ -1832,6 +1916,10 @@ export class CloudLiveSession {
         this._localUpdateUnsubscribe = null;
         this._documentLoadedUnsubscribe?.();
         this._documentLoadedUnsubscribe = null;
+        if (this._browserOnlineHandler && typeof window !== 'undefined') {
+            window.removeEventListener('online', this._browserOnlineHandler);
+            this._browserOnlineHandler = null;
+        }
         for (const state of [...this._transportStates.values()]) {
             if (state.kind === 'draining') {
                 this._releaseDrainingResources(state);
@@ -1850,6 +1938,7 @@ export class CloudLiveSession {
         }
         // Unsent HTTP rows stay in the WAL and go out with the next session.
         this._transportStates.clear();
+        this._sessionErrors.clear();
         this._layoutJoinCatchUp = Promise.resolve();
         // They stay in the WAL; the next session replays them.
         this._walRowsAwaitingState.clear();
@@ -1858,6 +1947,8 @@ export class CloudLiveSession {
         this._readyOnce = false;
         this._degradedRetries = 0;
         this._degradedBarrierTimer = null;
+        this._reconnectBarrierRetries = 0;
+        this._reconnectBarrierTimer = null;
         this._walLoadRetryTimer = null;
         this._barrierPromise = null;
         this._httpReceivingCount = 0;
@@ -1930,9 +2021,14 @@ export class CloudLiveSession {
                 );
                 continue;
             }
-            const waiting = [...this._httpOutboxes.values()].some(
-                (outbox) => outbox.packets.length > 0 && !outbox.halted
-            );
+            let waiting = false;
+            for (const state of this._transportStates.values()) {
+                const outbox = this._outboxOfState(state);
+                if (outbox && outbox.packets.length > 0 && !outbox.halted) {
+                    waiting = true;
+                    break;
+                }
+            }
             if (!waiting) {
                 return;
             }
@@ -3459,6 +3555,12 @@ export class CloudLiveSession {
         const pendingOutbox = this._outboxOfState(prevState);
         const prevAttempt =
             prevState?.kind === 'connecting' ? prevState.attempt : 0;
+        if (
+            prevState?.kind === 'errored' &&
+            prevState.errorKey?.startsWith('http:')
+        ) {
+            this._sessionErrors.set(prevState.errorKey, prevState.detail);
+        }
         const prevErrorDetail =
             prevState?.kind === 'connecting' || prevState?.kind === 'socket'
                 ? prevState.errorDetail
@@ -3791,6 +3893,7 @@ export class CloudLiveSession {
                     this._caughtUpForWalReplay = null;
                 }
             }
+            this._wakeRetryWaitingHttpOutboxes();
             await this.flushPendingHttpPublishes();
             if (this._disconnected || this._signedOut || this._accessRevoked) {
                 return;
@@ -3803,19 +3906,28 @@ export class CloudLiveSession {
                 [
                     this._erroredDocuments.delete(FONT_CORE_DOCUMENT_ID),
                     this._erroredDocuments.delete(READY_BARRIER_ERROR_KEY)
-                ].some(Boolean) && this._erroredDocuments.size === 0;
+                ].some(Boolean) && !this._hasErroredDocuments();
             const wasDegraded = this._degradedRetries > 0;
+            const wasRetryingReconnectBarrier =
+                this._reconnectBarrierRetries > 0;
             this._degradedRetries = 0;
             this._clearDegradedBarrierTimer();
             this._options.onCoreTransportStatus?.('connected');
-            if (!stayConnected || recovered || wasDegraded) {
-                this._options.onConnectionStatus?.('connected');
-            }
             if (needsRebaseline) {
+                if (
+                    !stayConnected ||
+                    recovered ||
+                    wasDegraded ||
+                    wasRetryingReconnectBarrier
+                ) {
+                    this._options.onConnectionStatus?.('connected');
+                }
                 try {
                     await runCloudVisibleReconnectRebaseline();
                     this.coreAdapter?.clearVisibleRebaselineNeeded?.();
                     this._clearNonCoreRebaselineFlags();
+                    this._reconnectBarrierRetries = 0;
+                    this._clearReconnectBarrierTimer();
                 } catch (error) {
                     if (this._disconnected) {
                         return;
@@ -3828,6 +3940,18 @@ export class CloudLiveSession {
                         'syncing',
                         'Visible cloud rebaseline failed'
                     );
+                    this._scheduleReconnectBarrierRetry();
+                }
+            } else {
+                this._reconnectBarrierRetries = 0;
+                this._clearReconnectBarrierTimer();
+                if (
+                    !stayConnected ||
+                    recovered ||
+                    wasDegraded ||
+                    wasRetryingReconnectBarrier
+                ) {
+                    this._options.onConnectionStatus?.('connected');
                 }
             }
         } catch (error) {
@@ -3858,8 +3982,44 @@ export class CloudLiveSession {
             }
             this._erroredDocuments.set(READY_BARRIER_ERROR_KEY, detail);
             this._options.onConnectionStatus?.('error', detail);
+            if (!isTerminalDocumentError(error)) {
+                this._scheduleReconnectBarrierRetry();
+            }
             throw error;
         }
+    }
+
+    private _clearReconnectBarrierTimer(): void {
+        if (this._reconnectBarrierTimer !== null) {
+            clearTimeout(this._reconnectBarrierTimer);
+            this._timers.delete(this._reconnectBarrierTimer);
+            this._reconnectBarrierTimer = null;
+        }
+    }
+
+    /**
+     * Retry a failed reconnect ready barrier or visible reconnect rebaseline
+     * while the core socket stays open, keeping the fail-closed `'error'` or
+     * `'syncing'` status visible until recovery succeeds.
+     */
+    private _scheduleReconnectBarrierRetry(): void {
+        if (this._disconnected || this._signedOut || this._accessRevoked) {
+            return;
+        }
+        this._clearReconnectBarrierTimer();
+        this._reconnectBarrierRetries += 1;
+        const delayMs = Math.min(
+            DEGRADED_BARRIER_RETRY_BASE_MS *
+                2 ** (this._reconnectBarrierRetries - 1),
+            DEGRADED_BARRIER_RETRY_MAX_MS
+        );
+        this._reconnectBarrierTimer = this._scheduleTimer(() => {
+            this._reconnectBarrierTimer = null;
+            if (this._reconnectBarrierRetries === 0) {
+                return;
+            }
+            void this._runSessionReadyBarrier().catch(() => undefined);
+        }, delayMs);
     }
 
     private _clearDegradedBarrierTimer(): void {
@@ -4084,9 +4244,20 @@ export class CloudLiveSession {
     ): void {
         if (
             this._disconnected ||
-            this._desiredDocumentIds.has(documentId) ||
             this._transportStates.get(documentId) !== drain
         ) {
+            return;
+        }
+        if (this._desiredDocumentIds.has(documentId)) {
+            // Re-desired before close ran: `settle()` already released the
+            // drain timers and WAL listener, so restore live socket ownership.
+            this._transportStates.set(documentId, {
+                kind: 'socket',
+                adapter: drain.adapter,
+                ...(drain.pendingOutbox
+                    ? { pendingOutbox: drain.pendingOutbox }
+                    : {})
+            });
             return;
         }
         const pending = this._wal.pendingCountFor(documentId);

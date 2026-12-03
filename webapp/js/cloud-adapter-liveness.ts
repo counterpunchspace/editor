@@ -18,7 +18,6 @@ const console = new Logger('CloudAdapter');
 
 export interface CloudAdapterLivenessHost extends CloudAdapterTimeoutHost {
     _livenessTimer: ReturnType<typeof setInterval> | null;
-    _reconnectTimer: ReturnType<typeof setTimeout> | null;
     _livenessTimeoutCount: number;
     _startLiveness(): void;
     _sendPing(): void;
@@ -76,12 +75,5 @@ export const cloudAdapterLivenessMethods = {
             reason: 'liveness-timeout',
             detail: 'Cloud connection timed out'
         });
-    },
-
-    _clearReconnectTimer(this: CloudAdapterLivenessHost): void {
-        if (this._reconnectTimer !== null) {
-            clearTimeout(this._reconnectTimer);
-            this._reconnectTimer = null;
-        }
     }
 };

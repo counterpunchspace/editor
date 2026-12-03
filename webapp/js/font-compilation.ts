@@ -946,6 +946,26 @@ export class FontCompilation {
             };
             return;
         }
+        if (messageType === 'storeFontJson') {
+            const nextInFlight =
+                state.kind === 'seeding' || state.kind === 'mutating'
+                    ? state.inFlight + 1
+                    : 1;
+            const queuedMirrors =
+                state.kind === 'seeding' || state.kind === 'mutating'
+                    ? state.queuedMirrors
+                    : 0;
+            this._workerDocCacheState = {
+                kind: 'mutating',
+                epoch: state.epoch,
+                replaceEpoch: state.replaceEpoch,
+                seeded: false,
+                inFlight: nextInFlight,
+                queuedMirrors,
+                loadedIds: new Set()
+            };
+            return;
+        }
         if (state.kind === 'unseeded') {
             this._workerDocCacheState = {
                 kind: 'mutating',
@@ -1536,29 +1556,54 @@ export class FontCompilation {
         const startEpoch = this._workerDocCacheState.epoch;
         const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
         const previous = this.pendingWorkerDocumentSync;
+        for (const id of ids) {
+            this.pendingWorkerDocumentReplaces.delete(id);
+            this.pendingWorkerDocumentReaders.delete(id);
+        }
+        this.incrementQueuedMirrorCount();
+        let handedOffToSend = false;
+        const releaseQueuedMirror = () => {
+            if (!handedOffToSend) {
+                handedOffToSend = true;
+                this.decrementQueuedMirrorCount(startEpoch, startReplaceEpoch);
+            }
+        };
         const work = (async () => {
-            await previous.catch(() => undefined);
-            if (
-                this._workerDocCacheState.epoch !== startEpoch ||
-                this._workerDocCacheState.replaceEpoch !== startReplaceEpoch ||
-                !this.worker ||
-                !this.hasSeededWorkerDocuments()
-            ) {
-                return;
+            try {
+                await previous.catch(() => undefined);
+                if (
+                    this._workerDocCacheState.epoch !== startEpoch ||
+                    this._workerDocCacheState.replaceEpoch !==
+                        startReplaceEpoch ||
+                    !this.worker ||
+                    !this.hasSeededWorkerDocuments()
+                ) {
+                    return;
+                }
+                // Skip any document re-scheduled for replace while waiting on `previous`.
+                const idsToUnload = ids.filter(
+                    (id) => !this.pendingWorkerDocumentReplaces.has(id)
+                );
+                if (!idsToUnload.length) {
+                    return;
+                }
+                for (const id of idsToUnload) {
+                    this.deleteWorkerLoadedDocumentId(id);
+                }
+                const sendPromise = this.sendMessage(
+                    {
+                        type: 'unloadYdocDocuments',
+                        documentIds: idsToUnload
+                    },
+                    undefined,
+                    { skipSyncTracking: true }
+                );
+                // sendMessage synchronously transitioned state out of ready.
+                releaseQueuedMirror();
+                await sendPromise;
+            } finally {
+                releaseQueuedMirror();
             }
-            for (const id of ids) {
-                this.deleteWorkerLoadedDocumentId(id);
-                this.pendingWorkerDocumentReplaces.delete(id);
-                this.pendingWorkerDocumentReaders.delete(id);
-            }
-            await this.sendMessage(
-                {
-                    type: 'unloadYdocDocuments',
-                    documentIds: ids
-                },
-                undefined,
-                { skipSyncTracking: true }
-            );
         })();
         this.trackWorkerDocumentSync(work);
         await work;

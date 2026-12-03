@@ -795,6 +795,7 @@ export async function readFuzzConvergeState(
         includeRoomMeta?: boolean;
         digestOnly?: false;
         skipSnapshotIfHash?: string;
+        skipSnapshotWhenPending?: false;
     }
 ): Promise<FuzzConvergeState>;
 export async function readFuzzConvergeState(
@@ -803,6 +804,16 @@ export async function readFuzzConvergeState(
         includeRoomMeta?: boolean;
         digestOnly: true;
         skipSnapshotIfHash?: string;
+        skipSnapshotWhenPending?: boolean;
+    }
+): Promise<FuzzConvergeDigestState>;
+export async function readFuzzConvergeState(
+    page: Page,
+    options: {
+        includeRoomMeta?: boolean;
+        digestOnly?: boolean;
+        skipSnapshotIfHash?: string;
+        skipSnapshotWhenPending: true;
     }
 ): Promise<FuzzConvergeDigestState>;
 export async function readFuzzConvergeState(
@@ -811,6 +822,7 @@ export async function readFuzzConvergeState(
         includeRoomMeta?: boolean;
         digestOnly?: boolean;
         skipSnapshotIfHash?: string;
+        skipSnapshotWhenPending?: boolean;
     }
 ): Promise<FuzzConvergeDigestState> {
     return page.evaluate(
@@ -820,7 +832,8 @@ export async function readFuzzConvergeState(
             newPrefix,
             includeRoomMeta,
             digestOnly,
-            skipSnapshotIfHash
+            skipSnapshotIfHash,
+            skipSnapshotWhenPending
         }) => {
             const w = window as any;
             const bridge = w.patchSyncEngine;
@@ -854,7 +867,10 @@ export async function readFuzzConvergeState(
                       assetId: (session?._options?.assetId as string) || ''
                   }
                 : null;
-            if (digestOnly && pendingTargets.length > 0) {
+            if (
+                (digestOnly || skipSnapshotWhenPending) &&
+                (broken.length > 0 || pendingTargets.length > 0)
+            ) {
                 return {
                     snapshot: null,
                     snapshotHash: null,
@@ -1320,7 +1336,8 @@ export async function readFuzzConvergeState(
             newPrefix: FUZZ_NEW_GLYPH_PREFIX,
             includeRoomMeta: options?.includeRoomMeta === true,
             digestOnly: options?.digestOnly === true,
-            skipSnapshotIfHash: options?.skipSnapshotIfHash ?? null
+            skipSnapshotIfHash: options?.skipSnapshotIfHash ?? null,
+            skipSnapshotWhenPending: options?.skipSnapshotWhenPending === true
         }
     );
 }

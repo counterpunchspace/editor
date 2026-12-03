@@ -11,17 +11,25 @@ export type CompileRunnerState =
           viaMicrotask: boolean;
       }
     | { kind: 'compiling'; rerunRequested: boolean }
-    | { kind: 'failed-latched'; font: unknown; version: number | null };
+    | { kind: 'failed-latched'; font: unknown; version: number };
+
+type InternalCompileRunnerState =
+    | Exclude<CompileRunnerState, { kind: 'failed-latched' }>
+    | {
+          kind: 'failed-latched';
+          fontRef: WeakRef<object> | null;
+          version: number;
+      };
 
 let enabled = true;
 let startupBlocked = false;
-let state: CompileRunnerState = { kind: 'idle' };
+let state: InternalCompileRunnerState = { kind: 'idle' };
 
-function getCurrentState(): CompileRunnerState {
+function getCurrentState(): InternalCompileRunnerState {
     return state;
 }
 
-function transitionTo(next: CompileRunnerState): void {
+function transitionTo(next: InternalCompileRunnerState): void {
     if (state.kind === 'scheduled' && state.timerId !== null) {
         clearTimeout(state.timerId);
     }
@@ -33,18 +41,27 @@ function getCurrentCompileRequestVersion(): number | null {
 }
 
 function isCurrentRequestFailureLatched(): boolean {
-    return (
-        state.kind === 'failed-latched' &&
-        state.version !== null &&
-        state.font === fontManager.currentFont &&
-        state.version === getCurrentCompileRequestVersion()
-    );
+    if (state.kind !== 'failed-latched') {
+        return false;
+    }
+    const latchedFont = state.fontRef?.deref() ?? null;
+    if (latchedFont === null || latchedFont !== fontManager.currentFont) {
+        return false;
+    }
+    return state.version === getCurrentCompileRequestVersion();
 }
 
 /**
  * Return a read-only snapshot of the current compile runner state (for tests).
  */
 export function getCompileRunnerState(): Readonly<CompileRunnerState> {
+    if (state.kind === 'failed-latched') {
+        return Object.freeze({
+            kind: 'failed-latched' as const,
+            font: state.fontRef?.deref() ?? null,
+            version: state.version
+        });
+    }
     return Object.freeze({ ...state });
 }
 
@@ -175,7 +192,10 @@ async function triggerCompilation(): Promise<void> {
 
     transitionTo({ kind: 'compiling', rerunRequested: false });
 
-    let latchedFailure: { font: unknown; version: number | null } | null = null;
+    let latchedFailure: {
+        fontRef: WeakRef<object> | null;
+        version: number;
+    } | null = null;
 
     try {
         // Keep compiling in a loop while data changes during compilation
@@ -206,10 +226,18 @@ async function triggerCompilation(): Promise<void> {
                     fontManager.currentFont === startedFont &&
                     getCurrentCompileRequestVersion() === startedVersion
                 ) {
-                    latchedFailure = {
-                        font: startedFont,
-                        version: startedVersion
-                    };
+                    if (
+                        startedVersion !== null &&
+                        startedFont !== null &&
+                        typeof startedFont === 'object'
+                    ) {
+                        latchedFailure = {
+                            fontRef: new WeakRef(startedFont),
+                            version: startedVersion
+                        };
+                    } else {
+                        latchedFailure = null;
+                    }
                     if (fontManager.currentFont) {
                         fontManager.currentFont.needsRecompile = false;
                     }
@@ -229,7 +257,7 @@ async function triggerCompilation(): Promise<void> {
         if (latchedFailure !== null) {
             transitionTo({
                 kind: 'failed-latched',
-                font: latchedFailure.font,
+                fontRef: latchedFailure.fontRef,
                 version: latchedFailure.version
             });
         } else if (

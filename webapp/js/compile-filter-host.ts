@@ -338,35 +338,31 @@ export async function retireLegacyCompileFilterGuides(): Promise<void> {
     }
 }
 
-export async function setupCompileFilter(pluginId: string): Promise<void> {
+async function runCompileFilterLifecycleHook(
+    hookName: '_cp_compile_filter_setup' | '_cp_compile_filter_takedown',
+    pluginId: string
+): Promise<void> {
     if (
-        !hasPythonGlobal(pyodide(), '_cp_compile_filter_setup') &&
+        !hasPythonGlobal(pyodide(), hookName) &&
         typeof window.ensurePyodideReady === 'function'
     ) {
         await window.ensurePyodideReady();
     }
     const python = pyodide();
-    if (!python || !hasPythonGlobal(python, '_cp_compile_filter_setup')) {
+    if (!python || !hasPythonGlobal(python, hookName)) {
         return;
     }
-    await runHostPythonAsync(
-        `_cp_compile_filter_setup(${pythonString(pluginId)})`
-    );
+    await runHostPythonAsync(`${hookName}(${pythonString(pluginId)})`);
+}
+
+export async function setupCompileFilter(pluginId: string): Promise<void> {
+    await runCompileFilterLifecycleHook('_cp_compile_filter_setup', pluginId);
 }
 
 export async function takedownCompileFilter(pluginId: string): Promise<void> {
-    if (
-        !hasPythonGlobal(pyodide(), '_cp_compile_filter_takedown') &&
-        typeof window.ensurePyodideReady === 'function'
-    ) {
-        await window.ensurePyodideReady();
-    }
-    const python = pyodide();
-    if (!python || !hasPythonGlobal(python, '_cp_compile_filter_takedown')) {
-        return;
-    }
-    await runHostPythonAsync(
-        `_cp_compile_filter_takedown(${pythonString(pluginId)})`
+    await runCompileFilterLifecycleHook(
+        '_cp_compile_filter_takedown',
+        pluginId
     );
 }
 

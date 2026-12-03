@@ -3738,10 +3738,13 @@ export class CloudAdapter implements FileSystemAdapter {
                     isHeldTransientRefusal(code, detail, msg.retryable) ||
                     ((code === 'Forbidden' || detail === 'Forbidden') &&
                         refusedSeq !== null);
-                if (this._unsentKeptWhileReadOnly && heldTransient) {
+                if (
+                    (this._unsentKeptWhileReadOnly ||
+                        this._outboundQueueState.kind === 'halted') &&
+                    heldTransient
+                ) {
                     // A row held behind the refusal that removed write
-                    // access: it is kept in the write-ahead log with the
-                    // rest and not sent while this window is read-only.
+                    // access or halted the queue: it stays untouched.
                     break;
                 } else if (heldTransient) {
                     if (code === 'tail_full' || detail === 'tail_full') {
@@ -5273,6 +5276,12 @@ export class CloudAdapter implements FileSystemAdapter {
      * is never marked broken. A part of a large edit is retried in place.
      */
     private _holdOutboundTransient(seq: number | null, code: string): void {
+        if (
+            this._outboundQueueState.kind === 'halted' ||
+            this._outboundQueueState.kind === 'read-only-kept'
+        ) {
+            return;
+        }
         if (seq !== null) {
             this._transientRefusedSeqs.add(seq);
         }
@@ -5614,11 +5623,11 @@ export class CloudAdapter implements FileSystemAdapter {
                     );
                     return;
                 }
-                if (isRoomTokenExpired(token)) {
+                if (isRoomTokenExpired(token) || this._staleAccessPending) {
                     const msg =
                         error instanceof Error ? error.message : String(error);
                     console.warn(
-                        `CloudAdapter: credential refresh failed with expired token (${msg}); scheduling retry`
+                        `CloudAdapter: credential refresh failed with ${this._staleAccessPending ? 'stale' : 'expired'} token (${msg}); scheduling retry`
                     );
                     this._lastReconnectReason = 'credential-refresh-failed';
                     this._setStatus('connecting', msg);
@@ -5806,10 +5815,10 @@ export class CloudAdapter implements FileSystemAdapter {
         if (this._lifecycleState.kind !== 'reconnecting') {
             return;
         }
-        if (this._lifecycleState.timer !== null) {
-            clearTimeout(this._lifecycleState.timer);
-            this._lifecycleState.timer = null;
-        }
+        this._transitionLifecycle({
+            kind: 'disconnected',
+            generation: this._connectGenerationCounter
+        });
     }
 }
 

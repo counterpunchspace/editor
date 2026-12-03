@@ -52,7 +52,8 @@ import {
 } from '../../cloud-adapter-support';
 import {
     cloudPluginOpenMethods,
-    type CloudPluginOpenHost
+    type CloudPluginOpenHost,
+    type OpenAssetState
 } from './cloud-plugin-open';
 import { cloudPluginSaveAsMethods } from './cloud-plugin-save-as';
 import { cloudPluginLiveMethods } from './cloud-plugin-live';
@@ -60,7 +61,9 @@ import { cloudPluginSharingMethods } from './cloud-plugin-sharing';
 import { cloudPluginMeasureMethods } from './cloud-plugin-measure';
 import {
     cloudPluginCatchUpMethods,
-    type CloudPluginCatchUpHost
+    createGlyphCatchUpProjections,
+    type CloudPluginCatchUpHost,
+    type GlyphCatchUpState
 } from './cloud-plugin-catch-up';
 import { isTransferCancelled } from '../cancellable-shard-transfer';
 import {
@@ -269,10 +272,17 @@ export class CloudPlugin extends FilesystemPlugin {
     } | null = null;
     private _activeAssetId: string | null = null;
     private _openGeneration = 0;
+    private _openAssetState: OpenAssetState = { kind: 'idle', generation: 0 };
+    private _cancelPendingBootstrap: (() => void) | null = null;
     private _openRetryCancel: (() => void) | null = null;
     private _openRetryAssetId: string | null = null;
     private _openRetryInFlight = false;
     private _openRetryInFlightAssetIds = new Set<string>();
+
+    /** Read-only view of the cloud asset open / offline-retry lifecycle. */
+    get openAssetState(): OpenAssetState {
+        return this._openAssetState;
+    }
     private _relayedAssetId: string | null = null;
     private _relayedConnectionStatus: CloudConnectionStatus = 'disconnected';
     private _relayedConnectionDetail: string | undefined;
@@ -323,37 +333,42 @@ export class CloudPlugin extends FilesystemPlugin {
     private _glyphRevisionFeedUnsubscribe: (() => void) | null = null;
     private _seenGlyphRevisions = new Map<string, string>();
     private _glyphRevisionSnapshotReady = false;
-    private _glyphCatchUpInFlight = new Set<string>();
+    private readonly _glyphCatchUpStates = new Map<string, GlyphCatchUpState>();
+    private readonly _glyphCatchUpProjections = createGlyphCatchUpProjections(
+        this._glyphCatchUpStates
+    );
+    private _glyphCatchUpInFlight = this._glyphCatchUpProjections.inFlight;
+    private _glyphCatchUpAgain = this._glyphCatchUpProjections.again;
+    private _glyphCatchUpAttempts = this._glyphCatchUpProjections.attempts;
+    private _glyphCatchUpRetryTimer: number | null = null;
+    private _glyphCatchUpRetryIds = this._glyphCatchUpProjections.retryIds;
+    private _glyphCatchUpForceBody = this._glyphCatchUpProjections.forceBody;
+
+    /** Read-only view of a glyph document's catch-up lifecycle state. */
+    getGlyphCatchUpState(documentId: string): GlyphCatchUpState | undefined {
+        return this._glyphCatchUpStates.get(documentId);
+    }
 
     /** Glyph ids (not document ids) whose catch-up is in flight or pending retry. */
     private _glyphIdsWithCatchUpInFlight(): string[] {
-        const ids = new Set<string>();
-        for (const documentId of this._glyphCatchUpInFlight) {
-            if (documentId.startsWith('glyph:')) {
-                ids.add(documentId.slice('glyph:'.length));
+        const ids: string[] = [];
+        for (const [documentId, state] of this._glyphCatchUpStates) {
+            if (
+                state.kind !== 'terminal' &&
+                (state.kind === 'in-flight' ||
+                    state.rerunAfter ||
+                    state.queuedForRetry) &&
+                documentId.startsWith('glyph:')
+            ) {
+                ids.push(documentId.slice('glyph:'.length));
             }
         }
-        for (const documentId of this._glyphCatchUpAgain) {
-            if (documentId.startsWith('glyph:')) {
-                ids.add(documentId.slice('glyph:'.length));
-            }
-        }
-        for (const glyphId of this._glyphCatchUpRetryIds) {
-            if (glyphId) {
-                ids.add(glyphId);
-            }
-        }
-        return [...ids];
+        return ids;
     }
 
     /** True while an HTTP catch-up for `glyphName` is in flight or queued for retry. */
     isGlyphCatchUpInFlight(glyphName: string): boolean {
-        if (
-            !glyphName ||
-            (this._glyphCatchUpInFlight.size === 0 &&
-                this._glyphCatchUpAgain.size === 0 &&
-                this._glyphCatchUpRetryIds.size === 0)
-        ) {
+        if (!glyphName || this._glyphCatchUpStates.size === 0) {
             return false;
         }
         const bridge = this._activeAssetSizeBridge ?? window.patchSyncEngine;
@@ -372,22 +387,15 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!documentId) {
             return false;
         }
-        if (
-            this._glyphCatchUpInFlight.has(documentId) ||
-            this._glyphCatchUpAgain.has(documentId)
-        ) {
-            return true;
-        }
-        const glyphId = documentId.startsWith('glyph:')
-            ? documentId.slice('glyph:'.length)
-            : '';
-        return Boolean(glyphId && this._glyphCatchUpRetryIds.has(glyphId));
+        const state = this._glyphCatchUpStates.get(documentId);
+        return (
+            !!state &&
+            state.kind !== 'terminal' &&
+            (state.kind === 'in-flight' ||
+                state.rerunAfter ||
+                state.queuedForRetry)
+        );
     }
-    private _glyphCatchUpAgain = new Set<string>();
-    private _glyphCatchUpAttempts = new Map<string, number>();
-    private _glyphCatchUpRetryTimer: number | null = null;
-    private _glyphCatchUpRetryIds = new Set<string>();
-    private _glyphCatchUpForceBody = new Set<string>();
     private _pendingOpenAsset: {
         assetId: string;
         promise: Promise<void>;
@@ -1673,12 +1681,8 @@ export class CloudPlugin extends FilesystemPlugin {
             window.clearTimeout(this._residentClosureTimer);
             this._residentClosureTimer = null;
         }
-        this._glyphCatchUpInFlight.clear();
-        this._glyphCatchUpAgain.clear();
+        this._glyphCatchUpStates.clear();
         (previousBridge ?? window.patchSyncEngine)?.clearGlyphCatchUps?.();
-        this._glyphCatchUpAttempts.clear();
-        this._glyphCatchUpRetryIds.clear();
-        this._glyphCatchUpForceBody.clear();
         if (this._glyphCatchUpRetryTimer !== null) {
             window.clearTimeout(this._glyphCatchUpRetryTimer);
             this._glyphCatchUpRetryTimer = null;
@@ -4401,6 +4405,8 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _disconnectCurrent(): void {
+        this._cancelPendingBootstrap?.();
+        this._cancelPendingBootstrap = null;
         if (!this._openRetryInFlight) {
             this._openRetryCancel?.();
             this._openRetryCancel = null;

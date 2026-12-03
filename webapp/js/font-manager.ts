@@ -1231,6 +1231,7 @@ class FontManager {
         promise: Promise<void>;
     } | null = null;
     private localSparseHydrator: LocalSparseHydrator | null = null;
+    private fontSessionEpoch = 0;
     private editingCompileInFlight: Promise<unknown> | null = null;
     private editingCompileEnqueueGen = 0;
     isExternalReloading: boolean = false;
@@ -2447,6 +2448,7 @@ class FontManager {
     }
 
     private resetStateForNewFont(): void {
+        this.fontSessionEpoch += 1;
         this.openedFonts.clear();
         this.currentFontId = null;
         this.editingFont = null;
@@ -2457,6 +2459,9 @@ class FontManager {
         this.stickyTypingSubsetGlyphs.clear();
         this.coveredSparseHydrationKey = null;
         this.coveredSparseHydrationState = null;
+        this.pendingSparseHydrationForCompile = null;
+        this.editingCompileInFlight = null;
+        this.editingCompileEnqueueGen += 1;
         this.localSparseHydrator = null;
         this.clearEditingCompileContext();
         this.lastCompilationMode = 'full';
@@ -4139,6 +4144,8 @@ class FontManager {
             // edited. Cloud sparse rooms keep `ui` to match sparse open.
             purpose: (isLocal ? 'compile' : 'ui') as 'compile' | 'ui'
         };
+        const sessionEpoch = this.fontSessionEpoch;
+        const fontBefore = this.currentFont;
         const run = (async () => {
             if (typeof this.ensureSparseHydration === 'function') {
                 await this.ensureSparseHydration(request);
@@ -4147,7 +4154,14 @@ class FontManager {
             } else if (typeof plugin?.ensureSparseHydration === 'function') {
                 await plugin.ensureSparseHydration(request);
             }
-            this.coveredSparseHydrationKey = coverageKey;
+            // A font switch while hydration was in flight invalidates this run;
+            // never stamp the old font's coverage onto the newly opened font.
+            if (
+                this.fontSessionEpoch !== sessionEpoch ||
+                this.currentFont !== fontBefore
+            ) {
+                return;
+            }
             if (
                 this.coveredSparseHydrationState &&
                 this.coveredSparseHydrationState.version === changeVersion &&
@@ -4156,7 +4170,14 @@ class FontManager {
                 for (const name of sortedGlyphNames) {
                     this.coveredSparseHydrationState.glyphs.add(name);
                 }
+                if (
+                    this.coveredSparseHydrationState.glyphs.size ===
+                    sortedGlyphNames.length
+                ) {
+                    this.coveredSparseHydrationKey = coverageKey;
+                }
             } else {
+                this.coveredSparseHydrationKey = coverageKey;
                 this.coveredSparseHydrationState = {
                     version: changeVersion,
                     text,
@@ -4531,6 +4552,8 @@ class FontManager {
 
         this.lastEditingCompileSkippedNotReady = false;
 
+        const sessionEpoch = this.fontSessionEpoch;
+        const fontBefore = this.currentFont;
         const generation = ++this.editingCompileEnqueueGen;
         if (this.editingCompileInFlight) {
             if (
@@ -4553,7 +4576,27 @@ class FontManager {
             } catch {
                 /* in-flight compile already reported */
             }
+            if (
+                this.fontSessionEpoch !== sessionEpoch ||
+                this.currentFont !== fontBefore
+            ) {
+                return this.editingFont;
+            }
             if (generation !== this.editingCompileEnqueueGen) {
+                // Yield one microtask so the superseding caller can install its
+                // `editingCompileInFlight`, then await it instead of returning
+                // a stale `editingFont` before the newer compile has run.
+                await Promise.resolve();
+                if (
+                    this.fontSessionEpoch === sessionEpoch &&
+                    this.editingCompileInFlight
+                ) {
+                    try {
+                        await this.editingCompileInFlight;
+                    } catch {
+                        /* superseding compile already reported */
+                    }
+                }
                 return this.editingFont;
             }
         }

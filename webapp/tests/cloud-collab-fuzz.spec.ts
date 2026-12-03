@@ -814,6 +814,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 window === reference
                                     ? readFuzzConvergeState(window.page, {
                                           includeRoomMeta: true,
+                                          skipSnapshotWhenPending: true,
                                           ...(lastMainHash
                                               ? {
                                                     skipSnapshotIfHash:
@@ -829,36 +830,9 @@ test.describe('cloud collaboration fuzz', () => {
                             )
                         )
                     );
-                    const referenceHash = states[0].snapshotHash;
-                    if (states[0].snapshot) {
-                        lastMainHash = referenceHash;
-                        lastMainSnapshot = states[0].snapshot;
-                    }
-                    const snapshot =
-                        states[0].snapshot ??
-                        (referenceHash === lastMainHash
-                            ? lastMainSnapshot!
-                            : (
-                                  await withinTime(
-                                      readFuzzConvergeState(reference.page, {
-                                          includeRoomMeta: true
-                                      }),
-                                      60000,
-                                      `${reference.name}: reading its font`
-                                  )
-                              ).snapshot!);
-                    const differences: string[] = [];
-                    const mismatchedPeerIndices: number[] = [];
-                    for (let index = 1; index < windows.length; index++) {
-                        if (states[index].snapshotHash !== referenceHash) {
-                            mismatchedPeerIndices.push(index);
-                            differences.push(
-                                `${windows[index].name} state-hash: ${states[index].snapshotHash} vs ${reference.name} ${referenceHash}`
-                            );
-                        }
-                    }
                     // A document that refused an update stays refused until
-                    // reload, so a broken one fails the run at once.
+                    // reload, so a broken one fails the run at once (before
+                    // serializing any fallback snapshot).
                     for (let index = 0; index < windows.length; index++) {
                         const window = windows[index];
                         const { broken } = states[index];
@@ -866,6 +840,29 @@ test.describe('cloud collaboration fuzz', () => {
                             throw new Error(
                                 `${label}: ${window.name} has broken documents\n${broken.join('\n')}\n${(consoleTails.get(window.page) ?? []).join('\n')}`
                             );
+                        }
+                    }
+                    const referenceHash = states[0].snapshotHash;
+                    if (states[0].snapshot && referenceHash !== null) {
+                        lastMainHash = referenceHash;
+                        lastMainSnapshot = states[0].snapshot;
+                    }
+                    let snapshot: FuzzSnapshot | null =
+                        states[0].snapshot ??
+                        (referenceHash !== null &&
+                        referenceHash === lastMainHash
+                            ? lastMainSnapshot
+                            : null);
+                    const differences: string[] = [];
+                    const mismatchedPeerIndices: number[] = [];
+                    if (referenceHash !== null) {
+                        for (let index = 1; index < windows.length; index++) {
+                            if (states[index].snapshotHash !== referenceHash) {
+                                mismatchedPeerIndices.push(index);
+                                differences.push(
+                                    `${windows[index].name} state-hash: ${states[index].snapshotHash} vs ${reference.name} ${referenceHash}`
+                                );
+                            }
                         }
                     }
                     // A collaborator cascade this window still shows as a
@@ -936,11 +933,22 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                     if (!differences.length) {
+                        const resolvedSnapshot =
+                            snapshot ??
+                            (
+                                await withinTime(
+                                    readFuzzConvergeState(reference.page, {
+                                        includeRoomMeta: true
+                                    }),
+                                    60000,
+                                    `${reference.name}: reading its font`
+                                )
+                            ).snapshot;
                         lastConvergedAt = Date.now();
                         lastConvergedTrafficSig =
                             roomTrafficQuietSignature(roomTraffic);
-                        lastConvergedMainHash = referenceHash;
-                        lastConvergedMainSnapshot = snapshot;
+                        lastConvergedMainHash = referenceHash ?? undefined;
+                        lastConvergedMainSnapshot = resolvedSnapshot;
                         lastConvergedMainRoomMeta = states[0].roomMeta ?? null;
                         if (activeProfile) {
                             activeProfile.convergeMs = Math.round(
@@ -948,13 +956,24 @@ test.describe('cloud collaboration fuzz', () => {
                             );
                             activeProfile.convergePolls = attempt + 1;
                         }
-                        return snapshot;
+                        return resolvedSnapshot;
                     }
                     if (Date.now() > deadline) {
                         // Expand digest-only peer mismatches into full per-key
                         // diffs so timeout diagnostics stay 100% detailed.
                         if (mismatchedPeerIndices.length) {
-                            const expected = flatten(snapshot);
+                            const resolvedSnapshot =
+                                snapshot ??
+                                (
+                                    await withinTime(
+                                        readFuzzConvergeState(reference.page, {
+                                            includeRoomMeta: true
+                                        }),
+                                        60000,
+                                        `${reference.name}: reading full snapshot for timeout diagnostics`
+                                    )
+                                ).snapshot;
+                            const expected = flatten(resolvedSnapshot);
                             const fullPeers = await Promise.all(
                                 mismatchedPeerIndices.map((index) =>
                                     withinTime(
@@ -1863,6 +1882,134 @@ test.describe('cloud collaboration fuzz', () => {
                         0
                     );
                 }
+                // Verify all 7 explicit state machines settled cleanly across
+                // every window (zero overhead: one parallel evaluate per window).
+                const stateMachineIssues = (
+                    await Promise.all(
+                        windows.map(async (win) => {
+                            const isLinked =
+                                win.name === 'L1' || win.name === 'L2';
+                            const issues = await win.page.evaluate(
+                                (expectLinked) => {
+                                    const w = window as any;
+                                    const problems: string[] = [];
+                                    const cacheState =
+                                        w.fontCompilation?.workerDocCacheState;
+                                    if (
+                                        cacheState &&
+                                        cacheState.kind !== 'ready'
+                                    ) {
+                                        problems.push(
+                                            `workerDocCacheState=${cacheState.kind}`
+                                        );
+                                    }
+                                    const autoStatus =
+                                        w.autoCompileManager?.getStatus?.();
+                                    if (
+                                        autoStatus?.isCurrentRequestFailureLatched
+                                    ) {
+                                        problems.push(
+                                            'CompileRunnerState=failed-latched'
+                                        );
+                                    }
+                                    const ws = w.windowSync;
+                                    if (ws) {
+                                        const boot = ws.fullStateBootstrapState;
+                                        if (
+                                            expectLinked &&
+                                            boot &&
+                                            boot.kind !== 'applied'
+                                        ) {
+                                            problems.push(
+                                                `fullStateBootstrapState=${boot.kind}`
+                                            );
+                                        }
+                                        const liveness = ws.mainLivenessState;
+                                        const expectedLiveness = expectLinked
+                                            ? 'linked-alive'
+                                            : 'main';
+                                        if (
+                                            liveness &&
+                                            liveness.kind !== expectedLiveness
+                                        ) {
+                                            problems.push(
+                                                `mainLivenessState=${liveness.kind} (expected ${expectedLiveness})`
+                                            );
+                                        }
+                                    }
+                                    const session = w.cloudPlugin?._liveSession;
+                                    if (!expectLinked && session) {
+                                        const states:
+                                            Map<string, any> | undefined =
+                                            session._transportStates;
+                                        const desired: Set<string> | undefined =
+                                            session._desiredDocumentIds;
+                                        if (states) {
+                                            for (const [docId, st] of states) {
+                                                if (st?.kind === 'errored') {
+                                                    problems.push(
+                                                        `transport[${docId}]=errored(${st.detail ?? ''})`
+                                                    );
+                                                } else if (
+                                                    st?.kind === 'connecting' &&
+                                                    st.retryTimer !== null &&
+                                                    desired &&
+                                                    !desired.has(docId)
+                                                ) {
+                                                    problems.push(
+                                                        `transport[${docId}]=orphaned-connecting-retry`
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        const adapters:
+                                            Map<string, any> | undefined =
+                                            session._adapters;
+                                        if (adapters) {
+                                            for (const [
+                                                docId,
+                                                adapter
+                                            ] of adapters) {
+                                                const lc =
+                                                    adapter?.connectionLifecycleState;
+                                                if (lc && lc.kind !== 'live') {
+                                                    problems.push(
+                                                        `adapter[${docId}].lifecycle=${lc.kind}`
+                                                    );
+                                                }
+                                                const oq =
+                                                    adapter?.outboundQueueState;
+                                                if (
+                                                    oq &&
+                                                    (oq.kind === 'halted' ||
+                                                        oq.kind ===
+                                                            'transient-hold' ||
+                                                        oq.kind ===
+                                                            'sending-parted' ||
+                                                        oq.kind ===
+                                                            'read-only-kept')
+                                                ) {
+                                                    problems.push(
+                                                        `adapter[${docId}].outbound=${oq.kind}`
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return problems;
+                                },
+                                isLinked
+                            );
+                            return issues.map(
+                                (issue) => `${win.name}: ${issue}`
+                            );
+                        })
+                    )
+                ).flat();
+                expect(
+                    stateMachineIssues,
+                    `${label}: explicit state machines did not settle cleanly`
+                ).toEqual([]);
                 return snapshot;
             };
             const paintTiles = async () => {
@@ -5868,164 +6015,252 @@ test.describe('cloud collaboration fuzz', () => {
                     pContour !== undefined && pNodesBefore.length >= 3;
                 const pN2YBefore = canCheckP ? pNodesBefore[2][1] : 0;
                 record(
-                    `WS rebaseline/4008: O2 sets ${pair}/${station} ${value}, triggers rebaseline-required + 4008`
+                    `WS rebaseline/4008: O2 sets ${pair}/${station} ${value}, triggers rebaseline-required + 4008 + transient room-token 503 + reconnect /state 503`
                 );
-                await applyFuzzEdit(
-                    ownerSecondPage,
-                    { kind: 'kern', master: station, pair, value },
-                    { awaitCloud: false }
-                );
-                await applyFuzzEdit(ownerSecondPage, outlineEdit('l'), {
-                    awaitCloud: false
-                });
-                const triggered = await ownerSecondPage.evaluate(() => {
-                    const session = (window as any).cloudPlugin?._liveSession;
-                    const adapters: Map<string, any> | undefined =
-                        session?._adapters;
-                    let rebaselined = 0;
-                    let nonCoreRebaselined = 0;
-                    let staleClosed = 0;
-                    let livenessTriggered = 0;
-                    let ackTimeoutTriggered = 0;
-                    if (adapters) {
-                        const core = adapters.get('font-core');
-                        if (core?._handleMessage) {
-                            core._handleMessage(
-                                JSON.stringify({ type: 'rebaseline-required' })
-                            );
-                            rebaselined += 1;
+                let o2Token503Left = 1;
+                let o2ReconnectState503Left = 1;
+                const isBenignRebaseRouteError = (err: unknown) => {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        msg
+                    );
+                };
+                const o2Token503Handler = async (route: any) => {
+                    try {
+                        if (o2Token503Left > 0) {
+                            o2Token503Left -= 1;
+                            await route.fulfill({
+                                status: 503,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    error: 'transient room-token outage'
+                                })
+                            });
+                            return;
                         }
-                        for (const [docId, adapter] of adapters) {
-                            if (
-                                (docId.startsWith('kerning:') ||
-                                    docId === 'features') &&
-                                adapter?._handleMessage &&
-                                adapter?._ws?.readyState === WebSocket.OPEN
-                            ) {
-                                adapter._handleMessage(
-                                    JSON.stringify({
-                                        type: 'rebaseline-required'
-                                    })
-                                );
-                                nonCoreRebaselined += 1;
-                                break;
-                            }
-                        }
-                        let glyphAdapterCount = 0;
-                        for (const [docId, adapter] of adapters) {
-                            if (
-                                !docId.startsWith('glyph:') ||
-                                adapter?._ws?.readyState !== WebSocket.OPEN
-                            ) {
-                                continue;
-                            }
-                            if (
-                                glyphAdapterCount === 0 &&
-                                adapter?._handleMessage
-                            ) {
-                                adapter._handleMessage(
-                                    JSON.stringify({
-                                        type: 'rebaseline-required'
-                                    })
-                                );
-                                nonCoreRebaselined += 1;
-                            } else if (glyphAdapterCount === 1) {
-                                adapter._ws.close(4008, 'stale-access');
-                                staleClosed += 1;
-                            } else if (
-                                glyphAdapterCount === 2 &&
-                                typeof adapter._checkLiveness === 'function'
-                            ) {
-                                const prevInbound =
-                                    adapter._lastInboundMessageAt;
-                                try {
-                                    adapter._lastInboundMessageAt =
-                                        Date.now() - 10 * 60 * 1000;
-                                    adapter._checkLiveness();
-                                    livenessTriggered += 1;
-                                } finally {
-                                    if (
-                                        adapter._lastInboundMessageAt <
-                                        prevInbound
-                                    ) {
-                                        adapter._lastInboundMessageAt =
-                                            prevInbound;
-                                    }
-                                }
-                            } else if (
-                                glyphAdapterCount === 3 &&
-                                typeof adapter._handleOutboundAckTimeout ===
-                                    'function'
-                            ) {
-                                const pendingSeq =
-                                    adapter._outboundAckSentAtBySeq
-                                        ?.keys?.()
-                                        ?.next?.().value;
-                                if (typeof pendingSeq === 'number') {
-                                    const prevSentAt =
-                                        adapter._outboundAckSentAtBySeq.get(
-                                            pendingSeq
-                                        );
-                                    try {
-                                        adapter._outboundAckSentAtBySeq.set(
-                                            pendingSeq,
-                                            Date.now() - 10 * 60 * 1000
-                                        );
-                                        adapter._handleOutboundAckTimeout(
-                                            pendingSeq
-                                        );
-                                        ackTimeoutTriggered += 1;
-                                    } finally {
-                                        if (
-                                            typeof prevSentAt === 'number' &&
-                                            adapter._outboundAckSentAtBySeq.has(
-                                                pendingSeq
-                                            )
-                                        ) {
-                                            adapter._outboundAckSentAtBySeq.set(
-                                                pendingSeq,
-                                                prevSentAt
-                                            );
-                                        }
-                                    }
-                                }
-                                break;
-                            }
-                            glyphAdapterCount += 1;
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRebaseRouteError(err)) {
+                            throw err;
                         }
                     }
-                    return {
-                        rebaselined,
-                        nonCoreRebaselined,
-                        staleClosed,
-                        livenessTriggered,
-                        ackTimeoutTriggered
-                    };
-                });
-                expect(
-                    triggered.rebaselined,
-                    'WS rebaseline: triggered rebaseline-required on font-core'
-                ).toBeGreaterThan(0);
-                expect(
-                    triggered.nonCoreRebaselined,
-                    'WS rebaseline: triggered rebaseline-required on layout/glyph adapter'
-                ).toBeGreaterThan(0);
-                if (canCheckP) {
-                    record(
-                        `WS rebaseline/4008: M moves ${P}/M1 node 2 by (0, 5)`
+                };
+                const o2ReconnectState503Handler = async (route: any) => {
+                    try {
+                        if (
+                            route.request().method() === 'GET' &&
+                            o2ReconnectState503Left > 0
+                        ) {
+                            o2ReconnectState503Left -= 1;
+                            await route.fulfill({
+                                status: 503,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    code: 'tail_full',
+                                    retryable: true
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRebaseRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                try {
+                    await ownerSecondPage.route(
+                        '**/api/cloud/assets/*/room-token*',
+                        o2Token503Handler
                     );
-                    await applyFuzzEdit(mainPage, {
-                        kind: 'outline',
-                        glyph: P,
-                        master: 'M1',
-                        shape: pContour,
-                        node: 2,
-                        dx: 0,
-                        dy: 5
+                    await ownerSecondPage.route(
+                        '**/state*',
+                        o2ReconnectState503Handler
+                    );
+                    await applyFuzzEdit(
+                        ownerSecondPage,
+                        { kind: 'kern', master: station, pair, value },
+                        { awaitCloud: false }
+                    );
+                    await applyFuzzEdit(ownerSecondPage, outlineEdit('l'), {
+                        awaitCloud: false
                     });
+                    const triggered = await ownerSecondPage.evaluate(() => {
+                        const session = (window as any).cloudPlugin
+                            ?._liveSession;
+                        const adapters: Map<string, any> | undefined =
+                            session?._adapters;
+                        let rebaselined = 0;
+                        let nonCoreRebaselined = 0;
+                        let staleClosed = 0;
+                        let livenessTriggered = 0;
+                        let ackTimeoutTriggered = 0;
+                        if (adapters) {
+                            const core = adapters.get('font-core');
+                            if (core?._handleMessage) {
+                                core._handleMessage(
+                                    JSON.stringify({
+                                        type: 'rebaseline-required'
+                                    })
+                                );
+                                rebaselined += 1;
+                            }
+                            for (const [docId, adapter] of adapters) {
+                                if (
+                                    (docId.startsWith('kerning:') ||
+                                        docId === 'features') &&
+                                    adapter?._handleMessage &&
+                                    adapter?._ws?.readyState === WebSocket.OPEN
+                                ) {
+                                    adapter._handleMessage(
+                                        JSON.stringify({
+                                            type: 'rebaseline-required'
+                                        })
+                                    );
+                                    nonCoreRebaselined += 1;
+                                    break;
+                                }
+                            }
+                            let glyphAdapterCount = 0;
+                            for (const [docId, adapter] of adapters) {
+                                if (
+                                    !docId.startsWith('glyph:') ||
+                                    adapter?._ws?.readyState !== WebSocket.OPEN
+                                ) {
+                                    continue;
+                                }
+                                if (
+                                    glyphAdapterCount === 0 &&
+                                    adapter?._handleMessage
+                                ) {
+                                    adapter._handleMessage(
+                                        JSON.stringify({
+                                            type: 'rebaseline-required'
+                                        })
+                                    );
+                                    nonCoreRebaselined += 1;
+                                } else if (glyphAdapterCount === 1) {
+                                    adapter._ws.close(4008, 'stale-access');
+                                    staleClosed += 1;
+                                } else if (
+                                    glyphAdapterCount === 2 &&
+                                    typeof adapter._checkLiveness === 'function'
+                                ) {
+                                    const prevInbound =
+                                        adapter._lastInboundMessageAt;
+                                    try {
+                                        adapter._lastInboundMessageAt =
+                                            Date.now() - 10 * 60 * 1000;
+                                        adapter._checkLiveness();
+                                        livenessTriggered += 1;
+                                    } finally {
+                                        if (
+                                            adapter._lastInboundMessageAt <
+                                            prevInbound
+                                        ) {
+                                            adapter._lastInboundMessageAt =
+                                                prevInbound;
+                                        }
+                                    }
+                                } else if (
+                                    glyphAdapterCount === 3 &&
+                                    typeof adapter._handleOutboundAckTimeout ===
+                                        'function'
+                                ) {
+                                    const pendingSeq =
+                                        adapter._outboundAckSentAtBySeq
+                                            ?.keys?.()
+                                            ?.next?.().value;
+                                    if (typeof pendingSeq === 'number') {
+                                        const prevSentAt =
+                                            adapter._outboundAckSentAtBySeq.get(
+                                                pendingSeq
+                                            );
+                                        try {
+                                            adapter._outboundAckSentAtBySeq.set(
+                                                pendingSeq,
+                                                Date.now() - 10 * 60 * 1000
+                                            );
+                                            adapter._handleOutboundAckTimeout(
+                                                pendingSeq
+                                            );
+                                            ackTimeoutTriggered += 1;
+                                        } finally {
+                                            if (
+                                                typeof prevSentAt ===
+                                                    'number' &&
+                                                adapter._outboundAckSentAtBySeq.has(
+                                                    pendingSeq
+                                                )
+                                            ) {
+                                                adapter._outboundAckSentAtBySeq.set(
+                                                    pendingSeq,
+                                                    prevSentAt
+                                                );
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                                glyphAdapterCount += 1;
+                            }
+                        }
+                        return {
+                            rebaselined,
+                            nonCoreRebaselined,
+                            staleClosed,
+                            livenessTriggered,
+                            ackTimeoutTriggered
+                        };
+                    });
+                    expect(
+                        triggered.rebaselined,
+                        'WS rebaseline: triggered rebaseline-required on font-core'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        triggered.nonCoreRebaselined,
+                        'WS rebaseline: triggered rebaseline-required on layout/glyph adapter'
+                    ).toBeGreaterThan(0);
+                    if (canCheckP) {
+                        record(
+                            `WS rebaseline/4008: M moves ${P}/M1 node 2 by (0, 5)`
+                        );
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'outline',
+                            glyph: P,
+                            master: 'M1',
+                            shape: pContour,
+                            node: 2,
+                            dx: 0,
+                            dy: 5
+                        });
+                    }
+                    await waitForCloudLiveIdle(ownerSecondPage, 120000);
+                    await converge(
+                        'after WS rebaseline-required & 4008',
+                        180000
+                    );
+                } finally {
+                    await ownerSecondPage
+                        .unroute(
+                            '**/api/cloud/assets/*/room-token*',
+                            o2Token503Handler
+                        )
+                        .catch(() => {});
+                    await ownerSecondPage
+                        .unroute('**/state*', o2ReconnectState503Handler)
+                        .catch(() => {});
                 }
-                await waitForCloudLiveIdle(ownerSecondPage, 120000);
-                await converge('after WS rebaseline-required & 4008', 180000);
+                expect(
+                    o2ReconnectState503Left,
+                    'WS rebaseline: reconnect /state 503 fault actually fired and recovered'
+                ).toBe(0);
+                expect(
+                    o2Token503Left,
+                    'WS rebaseline/4008: transient room-token 503 fault actually fired and recovered'
+                ).toBe(0);
                 snapshot = await checkAll(
                     'after WS rebaseline-required & 4008'
                 );
@@ -6179,6 +6414,33 @@ test.describe('cloud collaboration fuzz', () => {
                     name: partedGlyph
                 });
                 await converge('after adding fuzz.parted', 90000);
+                // Open fuzz.parted on O2 so it has a live glyph WebSocket
+                // adapter and genuinely enters `sending-parted` (with mid-part
+                // `tail_full` retry + mid-part WS drop & resume at part 1).
+                await openFuzzGlyph(
+                    windows[2].page,
+                    partedGlyph,
+                    FUZZ_STATIONS[0].id
+                );
+                await windows[2].page.waitForFunction(
+                    (name) => {
+                        const w = window as any;
+                        const docId =
+                            w.patchSyncEngine?.glyphDocumentIdForName?.(name);
+                        const adapter = docId
+                            ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                  docId
+                              )
+                            : null;
+                        return (
+                            adapter?.connectionLifecycleState?.kind ===
+                                'live' &&
+                            adapter?._ws?.readyState === WebSocket.OPEN
+                        );
+                    },
+                    partedGlyph,
+                    { timeout: 30000 }
+                );
                 let tailFullInjected = false;
                 try {
                     const partedResult = await windows[2].page.evaluate(
@@ -6190,7 +6452,14 @@ test.describe('cloud collaboration fuzz', () => {
                             const drawings = glyph?.drawings ?? [];
                             const m1Drawing = glyph?.findDrawingById?.('M1');
                             if (!m1Drawing || !drawings.length) {
-                                return { sent: false, keys: 0, contours: 0 };
+                                return {
+                                    sent: false,
+                                    keys: 0,
+                                    contours: 0,
+                                    enteredSendingParted: false,
+                                    injected: false,
+                                    midPartDropped: false
+                                };
                             }
                             const docId =
                                 bridge?.glyphDocumentIdForName?.(name);
@@ -6222,55 +6491,137 @@ test.describe('cloud collaboration fuzz', () => {
                                     path.appendNode(x0, y0 + 25, 'Line', false);
                                 }
                             };
-                            bridge.beginTransaction(
-                                'Large parted geometry + format_specific update',
-                                null,
-                                {
-                                    compileChangeSource: 'outline-edit',
-                                    compileEditType: 'outline'
-                                }
-                            );
-                            try {
-                                for (const drawing of drawings) {
-                                    appendPartedRects(drawing, contourCount, 0);
-                                }
-                                const nextFs: Record<string, string> = {
-                                    ...(m1Drawing.format_specific ?? {})
-                                };
-                                for (let i = 0; i < keyCount; i += 1) {
-                                    nextFs[`com.counterpunch.fuzzParted.${i}`] =
-                                        `${i}:${payloadChunk}`;
-                                }
-                                m1Drawing.format_specific = nextFs;
-                            } finally {
-                                bridge.endTransaction();
-                            }
+                            let enteredSendingParted = false;
                             let injected = false;
-                            if (
-                                adapter?._handleMessage &&
-                                adapter?._ws?.readyState === WebSocket.OPEN
-                            ) {
-                                adapter._handleMessage(
-                                    JSON.stringify({
-                                        type: 'error',
-                                        code: 'tail_full',
-                                        retryable: true,
-                                        seq: adapter._seq ?? null,
-                                        message: 'tail_full'
-                                    })
+                            let midPartDropped = false;
+                            const origSendNext =
+                                adapter?._sendNextOutboundPart?.bind(adapter);
+                            const origOnAck =
+                                adapter?._onOutboundPartAcked?.bind(adapter);
+                            let resolveHooksDone: (() => void) | null = null;
+                            const hooksDone = new Promise<void>((resolve) => {
+                                resolveHooksDone = resolve;
+                            });
+                            if (adapter && origSendNext && origOnAck) {
+                                adapter._sendNextOutboundPart = function () {
+                                    origSendNext();
+                                    const oq = adapter.outboundQueueState;
+                                    if (oq?.kind === 'sending-parted') {
+                                        enteredSendingParted = true;
+                                        if (
+                                            !injected &&
+                                            oq.parted?.inFlightSeq !== null &&
+                                            adapter._ws?.readyState ===
+                                                WebSocket.OPEN
+                                        ) {
+                                            injected = true;
+                                            adapter._handleMessage(
+                                                JSON.stringify({
+                                                    type: 'error',
+                                                    code: 'tail_full',
+                                                    retryable: true,
+                                                    seq: oq.parted.inFlightSeq,
+                                                    message: 'tail_full'
+                                                })
+                                            );
+                                        }
+                                    }
+                                };
+                                adapter._onOutboundPartAcked = function (
+                                    seq: number
+                                ) {
+                                    origOnAck(seq);
+                                    const oq = adapter.outboundQueueState;
+                                    if (
+                                        !midPartDropped &&
+                                        oq?.kind === 'sending-parted' &&
+                                        oq.parted.next >= 1 &&
+                                        oq.parted.next <
+                                            oq.parted.parts.length &&
+                                        adapter._ws?.readyState ===
+                                            WebSocket.OPEN
+                                    ) {
+                                        midPartDropped = true;
+                                        adapter._ws.close(
+                                            4000,
+                                            'fuzz-mid-part-drop'
+                                        );
+                                        resolveHooksDone?.();
+                                    } else if (oq?.kind !== 'sending-parted') {
+                                        resolveHooksDone?.();
+                                    }
+                                };
+                            } else {
+                                resolveHooksDone?.();
+                            }
+                            try {
+                                bridge.beginTransaction(
+                                    'Large parted geometry + format_specific update',
+                                    null,
+                                    {
+                                        compileChangeSource: 'outline-edit',
+                                        compileEditType: 'outline'
+                                    }
                                 );
-                                injected = true;
+                                try {
+                                    for (const drawing of drawings) {
+                                        appendPartedRects(
+                                            drawing,
+                                            contourCount,
+                                            0
+                                        );
+                                    }
+                                    const nextFs: Record<string, string> = {
+                                        ...(m1Drawing.format_specific ?? {})
+                                    };
+                                    for (let i = 0; i < keyCount; i += 1) {
+                                        nextFs[
+                                            `com.counterpunch.fuzzParted.${i}`
+                                        ] = `${i}:${payloadChunk}`;
+                                    }
+                                    m1Drawing.format_specific = nextFs;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                await Promise.race([
+                                    hooksDone,
+                                    new Promise<void>((resolve) =>
+                                        setTimeout(resolve, 15000)
+                                    )
+                                ]);
+                            } finally {
+                                if (adapter && origSendNext) {
+                                    adapter._sendNextOutboundPart =
+                                        origSendNext;
+                                }
+                                if (adapter && origOnAck) {
+                                    adapter._onOutboundPartAcked = origOnAck;
+                                }
                             }
                             return {
                                 sent: true,
                                 keys: keyCount,
                                 contours: m1Drawing.shapes?.length ?? 0,
-                                injected
+                                enteredSendingParted,
+                                injected,
+                                midPartDropped
                             };
                         },
                         partedGlyph
                     );
                     tailFullInjected = partedResult.injected === true;
+                    expect(
+                        partedResult.enteredSendingParted,
+                        'multipart split: O2 glyph adapter entered sending-parted'
+                    ).toBe(true);
+                    expect(
+                        partedResult.injected,
+                        'multipart split: mid-part tail_full actually injected while sending-parted'
+                    ).toBe(true);
+                    expect(
+                        partedResult.midPartDropped,
+                        'multipart split: mid-part WS drop fired after part 0 ack for resume at part 1'
+                    ).toBe(true);
                     expect(
                         partedResult.sent,
                         'multipart split: large geometry update committed on O2'
@@ -6421,6 +6772,11 @@ test.describe('cloud collaboration fuzz', () => {
                         'multipart split: M contour count matches after multipart delete+add'
                     ).toBe(partedDeleteResult.contours);
                 } finally {
+                    await openFuzzGlyph(
+                        windows[2].page,
+                        'a',
+                        FUZZ_STATIONS[0].id
+                    ).catch(() => {});
                     record(`multipart split: O2 deletes ${partedGlyph}`);
                     await applyFuzzEdit(windows[2].page, {
                         kind: 'glyph-delete',
@@ -7093,6 +7449,22 @@ test.describe('cloud collaboration fuzz', () => {
                     };
                 });
                 expect(
+                    o2Post401Left,
+                    'HTTP 409/401: O2 POST /live 401 fault actually fired'
+                ).toBe(0);
+                expect(
+                    o2PostAbortLeft,
+                    'HTTP 409/401: O2 POST /live abort fault actually fired'
+                ).toBe(0);
+                expect(
+                    iGet409Left,
+                    'HTTP 409/401: I GET /live 409 rebaseline_required fault actually fired'
+                ).toBe(0);
+                expect(
+                    iState503Left,
+                    'HTTP 409/401: I GET /state 503 fault actually fired'
+                ).toBe(0);
+                expect(
                     o2PendingRebase.pendingSyncCount,
                     'HTTP 409/401: O2 WAL drained cleanly'
                 ).toBe(0);
@@ -7100,6 +7472,40 @@ test.describe('cloud collaboration fuzz', () => {
                     o2PendingRebase.httpOutboxCount,
                     'HTTP 409/401: O2 HTTP outboxes drained cleanly without stalling'
                 ).toBe(0);
+                // Verify offline-backed-off HTTP outbox wakes immediately on
+                // reconnect/online instead of stalling the ready barrier.
+                record(
+                    'offline HTTP-outbox wake: O2 edits offline until outbox retryTimer arms, then reconnects'
+                );
+                await ownerSecondContext.setOffline(true);
+                try {
+                    await applyFuzzEdit(o2Page, outlineEdit('o'), {
+                        awaitCloud: false
+                    });
+                    await o2Page
+                        .waitForFunction(
+                            () => {
+                                const outboxes: Map<string, any> | undefined = (
+                                    window as any
+                                ).cloudPlugin?._liveSession?._httpOutboxes;
+                                if (!outboxes) return false;
+                                for (const ob of outboxes.values()) {
+                                    if (ob?.retryTimer !== null) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            },
+                            undefined,
+                            { timeout: 10000 }
+                        )
+                        .catch(() => {});
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                }
+                await waitForCloudLiveIdle(o2Page, 60000);
+                await converge('after offline HTTP-outbox wake', 120000);
+                snapshot = await checkAll('after offline HTTP-outbox wake');
                 step++;
             }
 
@@ -7459,10 +7865,33 @@ test.describe('cloud collaboration fuzz', () => {
                         awaitCloud: false
                     });
                     inviteeLinkedErrors.length = 0;
-                    await inviteeLinkedPage.reload();
-                    await waitForCanvasReady(inviteeLinkedPage);
-                    await waitForFontLoaded(inviteeLinkedPage);
-                    await waitForFullStateSync(inviteeLinkedPage);
+                    // Inject a stray mid-stream `full-state-glyphs` message
+                    // from a foreign transferId while L2 is reloading into
+                    // `requested` state (verifies #2103.5: L2 must ignore
+                    // foreign `full-state-glyphs` and complete its real
+                    // `full-state-begin` -> `applied` bootstrap cleanly).
+                    const strayTimer = setInterval(() => {
+                        void inviteePage
+                            .evaluate(() => {
+                                const ws = (window as any).windowSync;
+                                ws?._send?.({
+                                    type: 'full-state-glyphs',
+                                    windowId: ws._bridge?.windowId,
+                                    sessionId: ws._sessionId,
+                                    transferId: 'fuzz-foreign-transfer',
+                                    documents: []
+                                });
+                            })
+                            .catch(() => {});
+                    }, 25);
+                    try {
+                        await inviteeLinkedPage.reload();
+                        await waitForCanvasReady(inviteeLinkedPage);
+                        await waitForFontLoaded(inviteeLinkedPage);
+                        await waitForFullStateSync(inviteeLinkedPage);
+                    } finally {
+                        clearInterval(strayTimer);
+                    }
                     await waitForBridgeReady(inviteeLinkedPage);
                     await waitForWindowSyncReady(inviteeLinkedPage);
                     await installEditingFontCompileTracker(inviteeLinkedPage);
@@ -7478,6 +7907,45 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                 }
                 await waitForCloudLiveIdle(inviteePage, 120000);
+                // Exercise MainLivenessState transition: linked-alive ->
+                // linked-missing -> linked-alive via real main-heartbeat.
+                try {
+                    const missingState = await inviteeLinkedPage.evaluate(
+                        () => {
+                            const ws = (window as any).windowSync;
+                            ws?._latchMainMissing?.();
+                            return {
+                                kind: ws?.mainLivenessState?.kind ?? null,
+                                readOnly: ws?.linkedReadOnly === true
+                            };
+                        }
+                    );
+                    expect(
+                        missingState,
+                        'MainLivenessState: _latchMainMissing transitions L2 to linked-missing + readOnly'
+                    ).toEqual({ kind: 'linked-missing', readOnly: true });
+                } finally {
+                    await inviteePage.evaluate(() => {
+                        (window as any).windowSync?._sendMainHeartbeat?.();
+                    });
+                }
+                await expect
+                    .poll(
+                        () =>
+                            inviteeLinkedPage.evaluate(() => {
+                                const ws = (window as any).windowSync;
+                                return {
+                                    kind: ws?.mainLivenessState?.kind ?? null,
+                                    readOnly: ws?.linkedReadOnly === true
+                                };
+                            }),
+                        {
+                            timeout: 15000,
+                            message:
+                                'MainLivenessState: main-heartbeat recovers L2 to linked-alive + editable'
+                        }
+                    )
+                    .toEqual({ kind: 'linked-alive', readOnly: false });
                 snapshot = await checkAll('after L2 reload');
             }
             // A linked window learns from main whether it may edit; after a

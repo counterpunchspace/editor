@@ -1354,18 +1354,86 @@ class FontInfoManager {
     > = new Map();
     private sectionMenuInstance: TippyInstance | null = null;
     private sectionButton: HTMLButtonElement | null = null;
-    private generalDataLoaded = false;
-    private pendingGeneralModelSyncRefresh = false;
-    private namesDataLoaded = false;
-    private pendingNamesModelSyncRefresh = false;
-    private stationsDataLoaded = false;
-    private pendingStationsModelSyncRefresh = false;
-    private instancesDataLoaded = false;
-    private pendingInstancesModelSyncRefresh = false;
-    private axesDataLoaded = false;
-    private pendingAxesModelSyncRefresh = false;
-    private customOTValuesDataLoaded = false;
-    private pendingCustomOTValuesModelSyncRefresh = false;
+    private tabSyncState = new Map<
+        | 'general'
+        | 'names'
+        | 'masters'
+        | 'instances'
+        | 'axes'
+        | 'custom_ot_values'
+        | 'features',
+        'unloaded' | 'pending-sync' | 'fresh'
+    >([
+        ['general', 'unloaded'],
+        ['names', 'unloaded'],
+        ['masters', 'unloaded'],
+        ['instances', 'unloaded'],
+        ['axes', 'unloaded'],
+        ['custom_ot_values', 'unloaded'],
+        ['features', 'unloaded']
+    ]);
+    private tabRefreshSchedule:
+        | { kind: 'idle' }
+        | { kind: 'scheduled'; tab: string; force: boolean; rafId: number } = {
+        kind: 'idle'
+    };
+
+    private isTabStale(
+        tab:
+            | 'general'
+            | 'names'
+            | 'masters'
+            | 'instances'
+            | 'axes'
+            | 'custom_ot_values'
+            | 'features'
+    ): boolean {
+        return this.tabSyncState.get(tab) !== 'fresh';
+    }
+
+    private hasPendingModelSyncRefresh(
+        tab:
+            | 'general'
+            | 'names'
+            | 'masters'
+            | 'instances'
+            | 'axes'
+            | 'custom_ot_values'
+            | 'features'
+    ): boolean {
+        return this.tabSyncState.get(tab) === 'pending-sync';
+    }
+
+    private markTabFresh(
+        tab:
+            | 'general'
+            | 'names'
+            | 'masters'
+            | 'instances'
+            | 'axes'
+            | 'custom_ot_values'
+            | 'features'
+    ): void {
+        this.tabSyncState.set(tab, 'fresh');
+    }
+
+    private setAllTabsSyncState(state: 'unloaded' | 'pending-sync'): void {
+        for (const tab of this.tabSyncState.keys()) {
+            this.tabSyncState.set(tab, state);
+        }
+    }
+
+    /** @internal Compatibility projection for tests inspecting features sync state. */
+    private get pendingModelSyncRefresh(): boolean {
+        return this.hasPendingModelSyncRefresh('features');
+    }
+
+    /** Current tab-refresh RAF schedule state. */
+    get tabRefreshScheduleState():
+        | { kind: 'idle' }
+        | { kind: 'scheduled'; tab: string; force: boolean; rafId: number } {
+        return this.tabRefreshSchedule;
+    }
     private selectedStationIndex = 0;
     private selectedInstanceIndex = 0;
     private selectedAxisIndex = 0;
@@ -1406,7 +1474,6 @@ class FontInfoManager {
     private prefixListItems: Map<string, HTMLElement> = new Map();
     private classListItems: Map<string, HTMLElement> = new Map();
     private featureListItems: Map<number, HTMLElement> = new Map();
-    private fontDataLoaded = false;
     private selectedShaper: string = 'default';
     private draggedFeatureIndex: number | null = null;
     private featureDropTargetIndex: number | null = null;
@@ -1437,7 +1504,6 @@ class FontInfoManager {
     private aceLineWidgetsCtor: any = null;
     private featureErrorTarget: SidebarFeatureErrorTarget | null = null;
     private featureErrorIssue: FeatureErrorSpanIssue | null = null;
-    private pendingModelSyncRefresh = false;
     private featureCodeCommitDebounceTimer: number | null = null;
 
     init() {
@@ -2934,9 +3000,9 @@ class FontInfoManager {
             this.featuresEditorInitialized = true;
         }
 
-        if (window.currentFontModel && !this.fontDataLoaded) {
+        if (window.currentFontModel && this.isTabStale('features')) {
             this.loadAllLists();
-            this.fontDataLoaded = true;
+            this.markTabFresh('features');
         }
 
         this.updateFeatureErrorDisplayForSelection();
@@ -3683,50 +3749,29 @@ class FontInfoManager {
                 this.featuresEditorInitialized = true;
             }
             // Load font data if available and not already loaded
-            if (
-                window.currentFontModel &&
-                (!this.fontDataLoaded || this.pendingModelSyncRefresh)
-            ) {
+            if (window.currentFontModel && this.isTabStale('features')) {
                 console.log('[FontInfo] Loading features lists (switchTab)');
                 this.refreshVisibleFeatureContent();
             }
         } else {
             if (window.currentFontModel) {
-                if (
-                    tab === 'general' &&
-                    (!this.generalDataLoaded ||
-                        this.pendingGeneralModelSyncRefresh)
-                ) {
+                if (tab === 'general' && this.isTabStale('general')) {
                     this.refreshVisibleGeneralContent();
                 }
 
-                if (
-                    tab === 'names' &&
-                    (!this.namesDataLoaded || this.pendingNamesModelSyncRefresh)
-                ) {
+                if (tab === 'names' && this.isTabStale('names')) {
                     this.refreshVisibleNamesContent();
                 }
 
-                if (
-                    tab === 'masters' &&
-                    (!this.stationsDataLoaded ||
-                        this.pendingStationsModelSyncRefresh)
-                ) {
+                if (tab === 'masters' && this.isTabStale('masters')) {
                     this.refreshVisibleStationsContent();
                 }
 
-                if (
-                    tab === 'instances' &&
-                    (!this.instancesDataLoaded ||
-                        this.pendingInstancesModelSyncRefresh)
-                ) {
+                if (tab === 'instances' && this.isTabStale('instances')) {
                     this.refreshVisibleInstancesContent();
                 }
 
-                if (
-                    tab === 'axes' &&
-                    (!this.axesDataLoaded || this.pendingAxesModelSyncRefresh)
-                ) {
+                if (tab === 'axes' && this.isTabStale('axes')) {
                     this.refreshVisibleAxesContent();
                 }
 
@@ -3736,8 +3781,7 @@ class FontInfoManager {
 
                 if (
                     tab === 'custom_ot_values' &&
-                    (!this.customOTValuesDataLoaded ||
-                        this.pendingCustomOTValuesModelSyncRefresh)
+                    this.isTabStale('custom_ot_values')
                 ) {
                     this.refreshVisibleCustomOTValuesContent();
                 }
@@ -3761,21 +3805,8 @@ class FontInfoManager {
         console.log(
             `[FontInfo] Font loaded event, current tab: ${this.currentTab}`
         );
-        // Reset font data loaded flag for new font
-        this.generalDataLoaded = false;
-        this.pendingGeneralModelSyncRefresh = false;
-        this.namesDataLoaded = false;
-        this.pendingNamesModelSyncRefresh = false;
-        this.stationsDataLoaded = false;
-        this.pendingStationsModelSyncRefresh = false;
-        this.instancesDataLoaded = false;
-        this.pendingInstancesModelSyncRefresh = false;
-        this.axesDataLoaded = false;
-        this.pendingAxesModelSyncRefresh = false;
-        this.customOTValuesDataLoaded = false;
-        this.pendingCustomOTValuesModelSyncRefresh = false;
-        this.fontDataLoaded = false;
-        this.pendingModelSyncRefresh = false;
+        // Reset font data loaded state for new font
+        this.setAllTabsSyncState('unloaded');
         this.featureCodeDirty = false;
         this.pendingGeneratedFeatureReveal = false;
         this.cancelPendingModelSyncRefresh();
@@ -3806,15 +3837,11 @@ class FontInfoManager {
                 this.featuresEditorInitialized = true;
             }
             // Defer to ensure font model is fully available and DOM is ready
-            this.pendingModelSyncTab = 'features';
-            this.pendingModelSyncForce = false;
-            this.pendingModelSyncRafId = requestAnimationFrame(() => {
-                this.pendingModelSyncRafId = null;
-                this.pendingModelSyncTab = null;
-                this.pendingModelSyncForce = false;
+            const rafId = requestAnimationFrame(() => {
+                this.tabRefreshSchedule = { kind: 'idle' };
                 if (window.currentFontModel) {
                     this.loadAllLists();
-                    this.fontDataLoaded = true;
+                    this.markTabFresh('features');
                     // A new font has no stored composition setting. Re-render
                     // the open form so the radio returns to its default.
                     if (this.pluginSettingsOpenId) {
@@ -3822,20 +3849,20 @@ class FontInfoManager {
                     }
                 }
             });
+            this.tabRefreshSchedule = {
+                kind: 'scheduled',
+                tab: 'features',
+                force: false,
+                rafId
+            };
         }
     }
 
-    private pendingModelSyncRafId: number | null = null;
-    private pendingModelSyncTab: string | null = null;
-    private pendingModelSyncForce = false;
-
     private cancelPendingModelSyncRefresh(): void {
-        if (this.pendingModelSyncRafId !== null) {
-            cancelAnimationFrame(this.pendingModelSyncRafId);
-            this.pendingModelSyncRafId = null;
+        if (this.tabRefreshSchedule.kind === 'scheduled') {
+            cancelAnimationFrame(this.tabRefreshSchedule.rafId);
+            this.tabRefreshSchedule = { kind: 'idle' };
         }
-        this.pendingModelSyncTab = null;
-        this.pendingModelSyncForce = false;
     }
 
     private scheduleVisibleTabRefresh(
@@ -3843,23 +3870,22 @@ class FontInfoManager {
         options: { force?: boolean } = {}
     ): void {
         const force = Boolean(options.force);
-        if (this.pendingModelSyncRafId !== null) {
-            if (this.pendingModelSyncTab === tab) {
+        if (this.tabRefreshSchedule.kind === 'scheduled') {
+            if (this.tabRefreshSchedule.tab === tab) {
                 if (force) {
-                    this.pendingModelSyncForce = true;
+                    this.tabRefreshSchedule.force = true;
                 }
                 return;
             }
             this.cancelPendingModelSyncRefresh();
         }
-        this.pendingModelSyncTab = tab;
-        this.pendingModelSyncForce = force;
-        this.pendingModelSyncRafId = requestAnimationFrame(() => {
-            const scheduledTab = this.pendingModelSyncTab;
-            const scheduledForce = this.pendingModelSyncForce;
-            this.pendingModelSyncRafId = null;
-            this.pendingModelSyncTab = null;
-            this.pendingModelSyncForce = false;
+        const rafId = requestAnimationFrame(() => {
+            if (this.tabRefreshSchedule.kind !== 'scheduled') {
+                return;
+            }
+            const { tab: scheduledTab, force: scheduledForce } =
+                this.tabRefreshSchedule;
+            this.tabRefreshSchedule = { kind: 'idle' };
             if (!scheduledTab || this.currentTab !== scheduledTab) {
                 return;
             }
@@ -3887,6 +3913,12 @@ class FontInfoManager {
             }
             this.refreshVisibleTab(scheduledTab, { force: scheduledForce });
         });
+        this.tabRefreshSchedule = {
+            kind: 'scheduled',
+            tab,
+            force,
+            rafId
+        };
     }
 
     private refreshVisibleTab(
@@ -3903,48 +3935,42 @@ class FontInfoManager {
                 this.preserveFontInfoScrollPosition(() =>
                     this.renderGeneralContent()
                 );
-                this.generalDataLoaded = true;
-                this.pendingGeneralModelSyncRefresh = false;
+                this.markTabFresh('general');
                 return;
             case 'names':
                 if (!force && this.isNamesEditing()) return;
                 this.preserveFontInfoScrollPosition(() =>
                     this.renderNamesContent()
                 );
-                this.namesDataLoaded = true;
-                this.pendingNamesModelSyncRefresh = false;
+                this.markTabFresh('names');
                 return;
             case 'masters':
                 if (!force && this.isStationsEditing()) return;
                 this.preserveFontInfoScrollPosition(() =>
                     this.renderStationsContent()
                 );
-                this.stationsDataLoaded = true;
-                this.pendingStationsModelSyncRefresh = false;
+                this.markTabFresh('masters');
                 return;
             case 'instances':
                 if (!force && this.isInstancesEditing()) return;
                 this.preserveFontInfoScrollPosition(() =>
                     this.renderInstancesContent()
                 );
-                this.instancesDataLoaded = true;
-                this.pendingInstancesModelSyncRefresh = false;
+                this.markTabFresh('instances');
                 return;
             case 'axes':
                 if (!force && this.isAxesEditing()) return;
                 this.preserveFontInfoScrollPosition(() =>
                     this.renderAxesContent()
                 );
-                this.axesDataLoaded = true;
-                this.pendingAxesModelSyncRefresh = false;
+                this.markTabFresh('axes');
                 return;
             case 'custom_ot_values':
                 if (!force && this.isCustomOTValuesEditing()) return;
                 this.preserveFontInfoScrollPosition(() =>
                     this.renderCustomOTValuesContent()
                 );
-                this.customOTValuesDataLoaded = true;
-                this.pendingCustomOTValuesModelSyncRefresh = false;
+                this.markTabFresh('custom_ot_values');
                 return;
             default:
                 return;
@@ -3952,20 +3978,7 @@ class FontInfoManager {
     }
 
     private onFontModelSynced() {
-        this.generalDataLoaded = false;
-        this.pendingGeneralModelSyncRefresh = true;
-        this.namesDataLoaded = false;
-        this.pendingNamesModelSyncRefresh = true;
-        this.stationsDataLoaded = false;
-        this.pendingStationsModelSyncRefresh = true;
-        this.instancesDataLoaded = false;
-        this.pendingInstancesModelSyncRefresh = true;
-        this.axesDataLoaded = false;
-        this.pendingAxesModelSyncRefresh = true;
-        this.customOTValuesDataLoaded = false;
-        this.pendingCustomOTValuesModelSyncRefresh = true;
-        this.fontDataLoaded = false;
-        this.pendingModelSyncRefresh = true;
+        this.setAllTabsSyncState('pending-sync');
 
         const tab = this.currentTab;
         if (tab === 'general') {
@@ -6654,7 +6667,7 @@ class FontInfoManager {
 
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
             if (
-                this.pendingNamesModelSyncRefresh &&
+                this.hasPendingModelSyncRefresh('names') &&
                 this.currentTab === 'names'
             ) {
                 requestAnimationFrame(() => this.refreshVisibleNamesContent());
@@ -6739,7 +6752,10 @@ class FontInfoManager {
             currentFont?.markDirty?.('font-info-name');
         }
 
-        if (this.pendingNamesModelSyncRefresh && this.currentTab === 'names') {
+        if (
+            this.hasPendingModelSyncRefresh('names') &&
+            this.currentTab === 'names'
+        ) {
             requestAnimationFrame(() => this.refreshVisibleNamesContent());
         }
     }
@@ -6965,7 +6981,7 @@ class FontInfoManager {
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
             if (
                 kind === 'station' &&
-                this.pendingStationsModelSyncRefresh &&
+                this.hasPendingModelSyncRefresh('masters') &&
                 this.currentTab === 'masters'
             ) {
                 requestAnimationFrame(() =>
@@ -6973,7 +6989,7 @@ class FontInfoManager {
                 );
             } else if (
                 kind === 'instance' &&
-                this.pendingInstancesModelSyncRefresh &&
+                this.hasPendingModelSyncRefresh('instances') &&
                 this.currentTab === 'instances'
             ) {
                 requestAnimationFrame(() =>
@@ -8535,7 +8551,7 @@ class FontInfoManager {
         const normalizedNextValue = normalizeLocalizedStringValue(nextValue);
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
             if (
-                this.pendingAxesModelSyncRefresh &&
+                this.hasPendingModelSyncRefresh('axes') &&
                 this.currentTab === 'axes'
             ) {
                 requestAnimationFrame(() => this.refreshVisibleAxesContent());
@@ -9031,7 +9047,7 @@ class FontInfoManager {
 
         if (isEqual) {
             if (
-                this.pendingGeneralModelSyncRefresh &&
+                this.hasPendingModelSyncRefresh('general') &&
                 this.currentTab === 'general'
             ) {
                 requestAnimationFrame(() =>
@@ -9132,7 +9148,7 @@ class FontInfoManager {
         }
 
         if (
-            this.pendingGeneralModelSyncRefresh &&
+            this.hasPendingModelSyncRefresh('general') &&
             this.currentTab === 'general'
         ) {
             requestAnimationFrame(() => this.refreshVisibleGeneralContent());
@@ -9178,7 +9194,7 @@ class FontInfoManager {
         )?.[key];
         if (areCustomOTFieldValuesEqual(previousValue, nextValue)) {
             if (
-                this.pendingCustomOTValuesModelSyncRefresh &&
+                this.hasPendingModelSyncRefresh('custom_ot_values') &&
                 this.currentTab === 'custom_ot_values'
             ) {
                 requestAnimationFrame(() =>
@@ -9273,7 +9289,7 @@ class FontInfoManager {
         }
 
         if (
-            this.pendingCustomOTValuesModelSyncRefresh &&
+            this.hasPendingModelSyncRefresh('custom_ot_values') &&
             this.currentTab === 'custom_ot_values'
         ) {
             requestAnimationFrame(() =>
@@ -9307,8 +9323,7 @@ class FontInfoManager {
             this.featuresEditor?.session?.getScrollLeft?.() ?? null;
 
         this.loadAllLists();
-        this.fontDataLoaded = true;
-        this.pendingModelSyncRefresh = false;
+        this.markTabFresh('features');
         if (this.pendingGeneratedFeatureReveal) {
             this.pendingGeneratedFeatureReveal = false;
             if (this.pluginSettingsOpenId) {

@@ -200,6 +200,7 @@ class GlyphOverview extends GlyphOverviewView {
     private contextMenuRequest = 0;
     private listenerAbortController = new AbortController();
     private fontModelSyncFrame: number | null = null;
+    private fontModelSyncUsedRaf = false;
     // A cloud commit fetches or publishes one glyph shard at a time, and
     // each one fires fontModelSync. Every refresh walks all tiles, so
     // refresh once per frame instead of once per shard.
@@ -207,11 +208,12 @@ class GlyphOverview extends GlyphOverviewView {
         if (this.fontModelSyncFrame !== null) {
             return;
         }
-        const schedule =
-            typeof requestAnimationFrame === 'function'
-                ? requestAnimationFrame
-                : (callback: FrameRequestCallback) =>
-                      setTimeout(() => callback(performance.now()), 16);
+        const useRaf = typeof requestAnimationFrame === 'function';
+        this.fontModelSyncUsedRaf = useRaf;
+        const schedule = useRaf
+            ? requestAnimationFrame
+            : (callback: FrameRequestCallback) =>
+                  setTimeout(() => callback(performance.now()), 16);
         this.fontModelSyncFrame = schedule(() => {
             this.fontModelSyncFrame = null;
             if (window.cloudPlugin?.isHydratingOverviewGlyphs?.()) {
@@ -3163,6 +3165,46 @@ class GlyphOverview extends GlyphOverviewView {
             clearTimeout(this.pendingChangedGlyphRefreshTimer);
             this.pendingChangedGlyphRefreshTimer = null;
         }
+        this.pendingChangedGlyphNames.clear();
+        if (this.typeaheadClearTimer !== null) {
+            clearTimeout(this.typeaheadClearTimer);
+            this.typeaheadClearTimer = null;
+        }
+        if (this.fontModelSyncFrame !== null) {
+            if (
+                this.fontModelSyncUsedRaf &&
+                typeof cancelAnimationFrame === 'function'
+            ) {
+                cancelAnimationFrame(this.fontModelSyncFrame);
+            } else {
+                clearTimeout(this.fontModelSyncFrame);
+            }
+            this.fontModelSyncFrame = null;
+        }
+        if (this.propertyPanelUpdateRafId !== null) {
+            cancelAnimationFrame(this.propertyPanelUpdateRafId);
+            this.propertyPanelUpdateRafId = null;
+        }
+        if (this.highlightScrollSyncRafId !== null) {
+            cancelAnimationFrame(this.highlightScrollSyncRafId);
+            this.highlightScrollSyncRafId = null;
+        }
+        this.contextMenuRequest += 1;
+        if (this.tileContextMenu) {
+            this.tileContextMenu.destroy();
+            this.tileContextMenu = null;
+        }
+        if (this.glyphDataPopup) {
+            this.glyphDataPopup.destroy();
+            this.glyphDataPopup = null;
+        }
+        if (this.selectionBox) {
+            this.selectionBox.remove();
+            this.selectionBox = null;
+        }
+        this.dragTileRects = null;
+        this.isDragging = false;
+        this.hasDragged = false;
         this.listenerAbortController.abort();
         super.destroy();
     }

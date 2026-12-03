@@ -1392,6 +1392,29 @@ export async function collectBinaryFacts(
                 store.last = null;
             };
             const compileReadyPromise = awaitCompileReadyIfNeeded();
+            const compileFreshFromDocuments = async (
+                documents: unknown,
+                filename: string
+            ): Promise<Uint8Array> => {
+                // `seedWorkerDocumentSet` transfers and detaches `bytes.buffer`
+                // via postMessage transferList; slice on LRU miss so
+                // `_encodedDocCache` is never detached (FH-60).
+                const seedDocs = Array.isArray(documents)
+                    ? documents.map(
+                          (doc: { documentId: string; bytes: Uint8Array }) => ({
+                              documentId: doc.documentId,
+                              bytes: doc.bytes.slice()
+                          })
+                      )
+                    : documents;
+                await w.fullFontCompilation.seedWorkerDocumentSet(seedDocs);
+                w.fullFontCompilation.setCompileFeatureOverlay('');
+                const compiled = await w.fullFontCompilation.compileCached(
+                    'user',
+                    filename
+                );
+                return new Uint8Array(compiled.result);
+            };
             const tilesPromise = compileReadyPromise.then(() =>
                 awaitCompileReady && !isCompileReady()
                     ? undefined
@@ -1533,31 +1556,10 @@ export async function collectBinaryFacts(
                             freshOutlines
                         });
                     } else {
-                        // `seedWorkerDocumentSet` transfers and detaches
-                        // `bytes.buffer` via postMessage transferList; slice
-                        // on LRU miss so `_encodedDocCache` is never detached
-                        // (FH-60).
-                        const seedDocs = Array.isArray(documents)
-                            ? documents.map(
-                                  (doc: {
-                                      documentId: string;
-                                      bytes: Uint8Array;
-                                  }) => ({
-                                      documentId: doc.documentId,
-                                      bytes: doc.bytes.slice()
-                                  })
-                              )
-                            : documents;
-                        await w.fullFontCompilation.seedWorkerDocumentSet(
-                            seedDocs
+                        freshBytes = await compileFreshFromDocuments(
+                            documents,
+                            'fuzz-fresh.ttf'
                         );
-                        w.fullFontCompilation.setCompileFeatureOverlay('');
-                        const compiled =
-                            await w.fullFontCompilation.compileCached(
-                                'user',
-                                'fuzz-fresh.ttf'
-                            );
-                        freshBytes = new Uint8Array(compiled.result);
                         freshHash = await hashBytes(freshBytes);
                         freshOutlines = shapeBytes(freshBytes, readOutlines);
                         storeFreshEntry({
@@ -1661,32 +1663,12 @@ export async function collectBinaryFacts(
                             cacheStore.last = seedHit;
                             matchedSeedCacheEntry = seedHit;
                         } else {
-                            // `seedWorkerDocumentSet` transfers and detaches
-                            // `bytes.buffer` via postMessage transferList; slice
-                            // on LRU miss so `_encodedDocCache` is never detached.
-                            const seedDocs = Array.isArray(documents)
-                                ? documents.map(
-                                      (doc: {
-                                          documentId: string;
-                                          bytes: Uint8Array;
-                                      }) => ({
-                                          documentId: doc.documentId,
-                                          bytes: doc.bytes.slice()
-                                      })
-                                  )
-                                : documents;
-                            await w.fullFontCompilation.seedWorkerDocumentSet(
-                                seedDocs
+                            bytes = await compileFreshFromDocuments(
+                                documents,
+                                readOutlines
+                                    ? 'fuzz-fresh.ttf'
+                                    : 'fuzz-binary-check.ttf'
                             );
-                            w.fullFontCompilation.setCompileFeatureOverlay('');
-                            const compiled =
-                                await w.fullFontCompilation.compileCached(
-                                    'user',
-                                    readOutlines
-                                        ? 'fuzz-fresh.ttf'
-                                        : 'fuzz-binary-check.ttf'
-                                );
-                            bytes = new Uint8Array(compiled.result);
                         }
                     } catch (error) {
                         if (readOutlines) {
@@ -2264,6 +2246,7 @@ export async function collectBinaryFacts(
                 return hashBytes(sfntHashEncoder.encode(parts.join('\u0000')));
             };
             const TABLE_CACHE_LRU_MAX = 16;
+            const GLYPH_OUTLINE_CACHE_MAX = 2048;
             const tableCache: {
                 outlines: Map<
                     string,
@@ -2273,6 +2256,7 @@ export async function collectBinaryFacts(
                         | Record<number, [string, number]>
                     >
                 >;
+                glyphOutlines: Map<string, [string, number]>;
                 cmap: Map<string, Record<string, number>>;
                 substitutions: Map<string, Record<string, number>>;
                 variationSamples: Map<
@@ -2287,6 +2271,7 @@ export async function collectBinaryFacts(
             } =
                 w.__fuzzBinaryTableCache &&
                 w.__fuzzBinaryTableCache.outlines instanceof Map &&
+                w.__fuzzBinaryTableCache.glyphOutlines instanceof Map &&
                 w.__fuzzBinaryTableCache.cmap instanceof Map &&
                 w.__fuzzBinaryTableCache.substitutions instanceof Map &&
                 w.__fuzzBinaryTableCache.variationSamples instanceof Map &&
@@ -2295,6 +2280,7 @@ export async function collectBinaryFacts(
                     ? w.__fuzzBinaryTableCache
                     : (w.__fuzzBinaryTableCache = {
                           outlines: new Map(),
+                          glyphOutlines: new Map(),
                           cmap: new Map(),
                           substitutions: new Map(),
                           variationSamples: new Map(),
@@ -2488,15 +2474,295 @@ export async function collectBinaryFacts(
                 if (cachedOutlines) {
                     outlines = cachedOutlines;
                 } else {
+                    // Per-glyph TrueType outline cache: skips re-running
+                    // HarfBuzz glyphToPath/glyphHAdvance for unchanged simple
+                    // glyphs across single-glyph edits while producing
+                    // bit-identical results. Fail-safe to full extraction on
+                    // CFF/CFF2, composite glyphs, or malformed tables.
+                    const fnvSlice = (slice: Uint8Array | null): string => {
+                        if (!slice || slice.byteLength === 0) {
+                            return '0:0';
+                        }
+                        let h1 = 2166136261;
+                        let h2 = 0x811c9dc5 ^ slice.byteLength;
+                        for (let i = 0; i < slice.byteLength; i += 1) {
+                            const b = slice[i];
+                            h1 ^= b;
+                            h1 = Math.imul(h1, 16777619);
+                            h2 ^= b + (i & 0xff);
+                            h2 = Math.imul(h2, 16777619);
+                        }
+                        return `${slice.byteLength}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+                    };
+                    const perGlyphCache = await (async () => {
+                        if (
+                            !sfntTableSlices ||
+                            !headOutlineFields ||
+                            sfntTableSlices.has('CFF ') ||
+                            sfntTableSlices.has('CFF2')
+                        ) {
+                            return null;
+                        }
+                        const glyf = sfntTableSlices.get('glyf') ?? null;
+                        const loca = sfntTableSlices.get('loca') ?? null;
+                        const hmtx = sfntTableSlices.get('hmtx') ?? null;
+                        const hhea = sfntTableSlices.get('hhea') ?? null;
+                        if (
+                            !glyf ||
+                            !loca ||
+                            !hmtx ||
+                            !hhea ||
+                            hhea.byteLength < 36
+                        ) {
+                            return null;
+                        }
+                        const indexToLocFormat = headOutlineFields[6];
+                        if (indexToLocFormat !== 0 && indexToLocFormat !== 1) {
+                            return null;
+                        }
+                        const locaStride = indexToLocFormat === 0 ? 2 : 4;
+                        if (loca.byteLength < (numGlyphs + 1) * locaStride) {
+                            return null;
+                        }
+                        const hheaView = new DataView(
+                            hhea.buffer,
+                            hhea.byteOffset,
+                            hhea.byteLength
+                        );
+                        const numberOfHMetrics = hheaView.getUint16(34, false);
+                        if (
+                            numberOfHMetrics === 0 ||
+                            hmtx.byteLength < numberOfHMetrics * 4
+                        ) {
+                            return null;
+                        }
+                        const locaView = new DataView(
+                            loca.buffer,
+                            loca.byteOffset,
+                            loca.byteLength
+                        );
+                        const glyfView = new DataView(
+                            glyf.buffer,
+                            glyf.byteOffset,
+                            glyf.byteLength
+                        );
+                        const hmtxView = new DataView(
+                            hmtx.buffer,
+                            hmtx.byteOffset,
+                            hmtx.byteLength
+                        );
+                        const gvar = sfntTableSlices.get('gvar') ?? null;
+                        let gvarInfo: {
+                            data: Uint8Array;
+                            view: DataView;
+                            isLong: boolean;
+                            dataArrayOffset: number;
+                        } | null = null;
+                        let gvarSharedDigest = '';
+                        if (gvar) {
+                            if (gvar.byteLength < 20) {
+                                return null;
+                            }
+                            const gvarView = new DataView(
+                                gvar.buffer,
+                                gvar.byteOffset,
+                                gvar.byteLength
+                            );
+                            const major = gvarView.getUint16(0, false);
+                            const minor = gvarView.getUint16(2, false);
+                            const axisCount = gvarView.getUint16(4, false);
+                            const sharedTupleCount = gvarView.getUint16(
+                                6,
+                                false
+                            );
+                            const sharedTuplesOffset = gvarView.getUint32(
+                                8,
+                                false
+                            );
+                            const gvarGlyphCount = gvarView.getUint16(
+                                12,
+                                false
+                            );
+                            const flags = gvarView.getUint16(14, false);
+                            const dataArrayOffset = gvarView.getUint32(
+                                16,
+                                false
+                            );
+                            const isLong = (flags & 1) !== 0;
+                            const offsetsLen =
+                                (gvarGlyphCount + 1) * (isLong ? 4 : 2);
+                            const sharedLen = sharedTupleCount * axisCount * 2;
+                            if (
+                                major !== 1 ||
+                                minor !== 0 ||
+                                gvarGlyphCount !== numGlyphs ||
+                                20 + offsetsLen > gvar.byteLength ||
+                                sharedTuplesOffset + sharedLen >
+                                    gvar.byteLength ||
+                                dataArrayOffset > gvar.byteLength
+                            ) {
+                                return null;
+                            }
+                            gvarSharedDigest = `${axisCount}:${sharedTupleCount}:${fnvSlice(
+                                gvar.subarray(
+                                    sharedTuplesOffset,
+                                    sharedTuplesOffset + sharedLen
+                                )
+                            )}`;
+                            gvarInfo = {
+                                data: gvar,
+                                view: gvarView,
+                                isLong,
+                                dataArrayOffset
+                            };
+                        }
+                        const baseKey = await hashSfntInputs(
+                            ['fvar', 'avar', 'HVAR', 'hhea'],
+                            JSON.stringify({
+                                headOutlineFields,
+                                numGlyphs,
+                                gvarSharedDigest
+                            })
+                        );
+                        if (!baseKey) {
+                            return null;
+                        }
+                        const glyphInputDigest = new Map<
+                            number,
+                            string | null
+                        >();
+                        const digestForGid = (gid: number): string | null => {
+                            if (glyphInputDigest.has(gid)) {
+                                return glyphInputDigest.get(gid) ?? null;
+                            }
+                            const start =
+                                indexToLocFormat === 0
+                                    ? locaView.getUint16(gid * 2, false) * 2
+                                    : locaView.getUint32(gid * 4, false);
+                            const end =
+                                indexToLocFormat === 0
+                                    ? locaView.getUint16((gid + 1) * 2, false) *
+                                      2
+                                    : locaView.getUint32((gid + 1) * 4, false);
+                            if (start > end || end > glyf.byteLength) {
+                                glyphInputDigest.set(gid, null);
+                                return null;
+                            }
+                            // Composite glyphs depend on component GIDs; never
+                            // serve them from per-glyph cache.
+                            if (
+                                end - start >= 2 &&
+                                glyfView.getInt16(start, false) < 0
+                            ) {
+                                glyphInputDigest.set(gid, null);
+                                return null;
+                            }
+                            const glyfDigest = fnvSlice(
+                                glyf.subarray(start, end)
+                            );
+                            let gvarDigest = '';
+                            if (gvarInfo) {
+                                const off0 = gvarInfo.isLong
+                                    ? gvarInfo.view.getUint32(
+                                          20 + gid * 4,
+                                          false
+                                      )
+                                    : gvarInfo.view.getUint16(
+                                          20 + gid * 2,
+                                          false
+                                      ) * 2;
+                                const off1 = gvarInfo.isLong
+                                    ? gvarInfo.view.getUint32(
+                                          20 + (gid + 1) * 4,
+                                          false
+                                      )
+                                    : gvarInfo.view.getUint16(
+                                          20 + (gid + 1) * 2,
+                                          false
+                                      ) * 2;
+                                const gs = gvarInfo.dataArrayOffset + off0;
+                                const ge = gvarInfo.dataArrayOffset + off1;
+                                if (gs > ge || ge > gvarInfo.data.byteLength) {
+                                    glyphInputDigest.set(gid, null);
+                                    return null;
+                                }
+                                gvarDigest = fnvSlice(
+                                    gvarInfo.data.subarray(gs, ge)
+                                );
+                            }
+                            let adv = 0;
+                            let lsb = 0;
+                            if (gid < numberOfHMetrics) {
+                                adv = hmtxView.getUint16(gid * 4, false);
+                                lsb = hmtxView.getInt16(gid * 4 + 2, false);
+                            } else {
+                                const lsbOff =
+                                    numberOfHMetrics * 4 +
+                                    (gid - numberOfHMetrics) * 2;
+                                if (lsbOff + 2 > hmtx.byteLength) {
+                                    glyphInputDigest.set(gid, null);
+                                    return null;
+                                }
+                                adv = hmtxView.getUint16(
+                                    (numberOfHMetrics - 1) * 4,
+                                    false
+                                );
+                                lsb = hmtxView.getInt16(lsbOff, false);
+                            }
+                            const digest = `${gid}|${glyfDigest}|${gvarDigest}|${adv}:${lsb}`;
+                            glyphInputDigest.set(gid, digest);
+                            return digest;
+                        };
+                        return { baseKey, digestForGid };
+                    })();
+                    const extractGlyphOutline = (
+                        instance: any,
+                        locationKey: string,
+                        gid: number
+                    ): [string, number] => {
+                        const gidDigest = perGlyphCache
+                            ? perGlyphCache.digestForGid(gid)
+                            : null;
+                        const cacheKey =
+                            perGlyphCache && gidDigest
+                                ? `${perGlyphCache.baseKey}|${locationKey}|${gidDigest}`
+                                : null;
+                        if (cacheKey) {
+                            const hit = tableCache.glyphOutlines.get(cacheKey);
+                            if (hit !== undefined) {
+                                tableCache.glyphOutlines.delete(cacheKey);
+                                tableCache.glyphOutlines.set(cacheKey, hit);
+                                return hit;
+                            }
+                        }
+                        const pair: [string, number] = [
+                            String(instance.glyphToPath(gid) ?? ''),
+                            Number(instance.glyphHAdvance(gid))
+                        ];
+                        if (cacheKey) {
+                            if (
+                                tableCache.glyphOutlines.size >=
+                                GLYPH_OUTLINE_CACHE_MAX
+                            ) {
+                                const oldest = tableCache.glyphOutlines
+                                    .keys()
+                                    .next().value;
+                                if (oldest !== undefined) {
+                                    tableCache.glyphOutlines.delete(oldest);
+                                }
+                            }
+                            tableCache.glyphOutlines.set(cacheKey, pair);
+                        }
+                        return pair;
+                    };
                     outlines = {};
                     for (const [locationKey, location] of stationLocations) {
                         const instance = fontAt(location, locationKey);
                         const row: Array<[string, number]> = [];
                         for (let gid = 0; gid < numGlyphs; gid += 1) {
-                            row.push([
-                                String(instance.glyphToPath(gid) ?? ''),
-                                Number(instance.glyphHAdvance(gid))
-                            ]);
+                            row.push(
+                                extractGlyphOutline(instance, locationKey, gid)
+                            );
                         }
                         outlines[locationKey] = row;
                     }
@@ -2505,20 +2771,24 @@ export async function collectBinaryFacts(
                         if (entry.gids === null) {
                             const row: Array<[string, number]> = [];
                             for (let gid = 0; gid < numGlyphs; gid += 1) {
-                                row.push([
-                                    String(instance.glyphToPath(gid) ?? ''),
-                                    Number(instance.glyphHAdvance(gid))
-                                ]);
+                                row.push(
+                                    extractGlyphOutline(
+                                        instance,
+                                        locationKey,
+                                        gid
+                                    )
+                                );
                             }
                             outlines[locationKey] = row;
                         } else {
                             const sparseRow: Record<number, [string, number]> =
                                 {};
                             for (const gid of entry.gids) {
-                                sparseRow[gid] = [
-                                    String(instance.glyphToPath(gid) ?? ''),
-                                    Number(instance.glyphHAdvance(gid))
-                                ];
+                                sparseRow[gid] = extractGlyphOutline(
+                                    instance,
+                                    locationKey,
+                                    gid
+                                );
                             }
                             outlines[locationKey] = sparseRow;
                         }
