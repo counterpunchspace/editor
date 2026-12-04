@@ -1379,6 +1379,11 @@ export class FontCompilation {
             typeof message.documentId === 'string'
                 ? message.documentId
                 : undefined;
+        if (documentId === 'font-deps' || documentId?.startsWith('catalog:')) {
+            // The worker keeps no copy of font-deps or catalog shards, so
+            // skip them without flapping worker readiness into 'mutating'.
+            return Promise.resolve();
+        }
         return this.enqueueSerializedWorkerDocumentMutation(
             async ({ startEpoch, startReplaceEpoch, releaseQueuedMirror }) => {
                 // CM-1: If a catch-up whole-document replace is queued for this
@@ -1625,20 +1630,39 @@ export class FontCompilation {
     }
 
     async awaitWorkerDocumentReadyForCompile(): Promise<void> {
-        await this.awaitWorkerDocumentSync();
-        while (
-            this._queuedWorkerDocumentReplaces.size > 0 ||
-            this.getCurrentEpochReplaceFlush() !== null
-        ) {
+        while (true) {
+            await this.awaitWorkerDocumentSync();
             const flush = this.getCurrentEpochReplaceFlush();
             if (flush) {
                 // A replace that failed left the worker without that
                 // document's current state; the compile must not run on it.
                 await flush;
-            } else {
-                await Promise.resolve();
+                continue;
             }
-            await this.awaitWorkerDocumentSync();
+            if (this._queuedWorkerDocumentReplaces.size > 0) {
+                await Promise.resolve();
+                continue;
+            }
+            if (this._docSyncChainState.kind === 'syncing') {
+                continue;
+            }
+            return;
+        }
+    }
+
+    private async requireWorkerDocumentReadyForCompile(
+        errorMessage: string
+    ): Promise<void> {
+        await this.awaitWorkerDocumentReadyForCompile();
+        while (
+            this._docSyncChainState.kind === 'syncing' ||
+            this._queuedWorkerDocumentReplaces.size > 0 ||
+            this.getCurrentEpochReplaceFlush() !== null
+        ) {
+            await this.awaitWorkerDocumentReadyForCompile();
+        }
+        if (this._workerDocCacheState.kind !== 'ready') {
+            throw new Error(errorMessage);
         }
     }
 
@@ -3052,13 +3076,9 @@ export class FontCompilation {
                 throw error;
             }
 
-            await this.awaitWorkerDocumentReadyForCompile();
-
-            if (this._workerDocCacheState.kind !== 'ready') {
-                throw new Error(
-                    'Cached compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
-                );
-            }
+            await this.requireWorkerDocumentReadyForCompile(
+                'Cached compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
+            );
 
             const options: CompilationOptions =
                 resolveCompilationOptions(target);
@@ -3331,13 +3351,9 @@ export class FontCompilation {
             // without poisoning the closure key on feature toggles.
             const layoutClosureKey = `${subsetKey}\u001e`;
 
-            await this.awaitWorkerDocumentReadyForCompile();
-
-            if (this._workerDocCacheState.kind !== 'ready') {
-                throw new Error(
-                    'Editing compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
-                );
-            }
+            await this.requireWorkerDocumentReadyForCompile(
+                'Editing compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
+            );
 
             const compilePayload = {
                 babelfontJson: '__incremental_drawing__',
@@ -3397,13 +3413,9 @@ export class FontCompilation {
         try {
             await this.ensureInitialized();
 
-            await this.awaitWorkerDocumentReadyForCompile();
-
-            if (this._workerDocCacheState.kind !== 'ready') {
-                throw new Error(
-                    'Debug cached compile requires a ready worker Yjs document.'
-                );
-            }
+            await this.requireWorkerDocumentReadyForCompile(
+                'Debug cached compile requires a ready worker Yjs document.'
+            );
 
             const options: CompilationOptions =
                 resolveCompilationOptions(target);

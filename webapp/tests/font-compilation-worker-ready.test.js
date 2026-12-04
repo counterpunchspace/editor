@@ -1762,5 +1762,111 @@ describe('FontCompilation worker document readiness', () => {
                 'applyYjsUpdate'
             ]);
         });
+
+        test('mirrorYjsUpdate skips font-deps and catalog:* shards without flapping worker readiness', async () => {
+            const posted = [];
+            fontCompilation.worker = {
+                postMessage: jest.fn((msg) => {
+                    posted.push(msg);
+                    queueMicrotask(() => {
+                        fontCompilation.handleWorkerMessage({
+                            data: {
+                                id: msg.id,
+                                type: msg.type,
+                                success: true
+                            }
+                        });
+                    });
+                })
+            };
+            fontCompilation.isInitialized = true;
+
+            await fontCompilation.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2]) }
+            ]);
+            await fontCompilation.awaitWorkerDocumentSync();
+            posted.length = 0;
+
+            expect(fontCompilation.workerDocCacheState.kind).toBe('ready');
+
+            const p1 = fontCompilation.mirrorYjsUpdate({
+                documentId: 'font-deps',
+                update: new Uint8Array([3, 4])
+            });
+            const p2 = fontCompilation.mirrorYjsUpdate({
+                documentId: 'catalog:0',
+                update: new Uint8Array([5, 6])
+            });
+
+            expect(fontCompilation.workerDocCacheState.kind).toBe('ready');
+            expect(fontCompilation.hasPendingWorkerDocumentSync()).toBe(false);
+            await Promise.all([p1, p2]);
+            expect(posted).toEqual([]);
+        });
+
+        test('compileCached waits for mirrorYjsUpdate arriving during awaitWorkerDocumentReadyForCompile return microtask', async () => {
+            const posted = [];
+            fontCompilation.worker = {
+                postMessage: jest.fn((msg) => {
+                    posted.push(msg);
+                    queueMicrotask(() => {
+                        fontCompilation.handleWorkerMessage({
+                            data: {
+                                id: msg.id,
+                                type: msg.type,
+                                success: true,
+                                result:
+                                    msg.type === 'compileCached'
+                                        ? new Uint8Array([9, 9, 9])
+                                        : undefined,
+                                time_taken: 1
+                            }
+                        });
+                    });
+                })
+            };
+            fontCompilation.isInitialized = true;
+
+            await fontCompilation.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2]) },
+                { documentId: 'glyph:g-q', bytes: new Uint8Array([3, 4]) }
+            ]);
+            posted.length = 0;
+
+            let injected = false;
+            const origAwaitReady =
+                fontCompilation.awaitWorkerDocumentReadyForCompile.bind(
+                    fontCompilation
+                );
+            const spy = jest
+                .spyOn(fontCompilation, 'awaitWorkerDocumentReadyForCompile')
+                .mockImplementation(async () => {
+                    await origAwaitReady();
+                    if (!injected) {
+                        injected = true;
+                        // Simulate a remote mirror arriving right as
+                        // awaitWorkerDocumentReadyForCompile resolves.
+                        void fontCompilation.mirrorYjsUpdate({
+                            documentId: 'glyph:g-q',
+                            update: new Uint8Array([7, 8]),
+                            changedGlyphs: ['q']
+                        });
+                    }
+                });
+
+            try {
+                const compiled = await fontCompilation.compileCached(
+                    'user',
+                    'export.ttf'
+                );
+                expect(Array.from(compiled.result)).toEqual([9, 9, 9]);
+                expect(posted.map((msg) => msg.type)).toEqual([
+                    'applyYjsUpdate',
+                    'compileCached'
+                ]);
+            } finally {
+                spy.mockRestore();
+            }
+        });
     });
 });
