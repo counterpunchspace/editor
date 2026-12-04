@@ -9597,6 +9597,10 @@ test.describe('cloud collaboration fuzz', () => {
                             return { ok: false, stalePending: false };
                         }
                         w.__fuzzTokenExpiryPrevWs = core._ws;
+                        w.__fuzzTokenExpiryPrevToken = session?._token ?? null;
+                        if (core._directConnection && session?._token) {
+                            core._directConnection.token = session._token;
+                        }
                         core._ws.dispatchEvent(
                             new MessageEvent('message', {
                                 data: JSON.stringify({
@@ -9634,7 +9638,10 @@ test.describe('cloud collaboration fuzz', () => {
                                         core._ws.readyState ===
                                             WebSocket.OPEN &&
                                         core._hasSynced === true &&
-                                        core._staleAccessPending === false
+                                        core._staleAccessPending === false &&
+                                        !!session?._token &&
+                                        session._token !==
+                                            w.__fuzzTokenExpiryPrevToken
                                     );
                                 }),
                             {
@@ -9652,6 +9659,7 @@ test.describe('cloud collaboration fuzz', () => {
                     await o2Page
                         .evaluate(() => {
                             delete (window as any).__fuzzTokenExpiryPrevWs;
+                            delete (window as any).__fuzzTokenExpiryPrevToken;
                         })
                         .catch(() => {});
                 }
