@@ -353,4 +353,64 @@ describe('Mega-Round 50 cloud/collab audit fixes', () => {
         expect(wal.health).toBe('ready');
         wal.close();
     });
+
+    test('FG-2: CloudLiveSession forwards WAL unavailable -> ready recovery at pendingSyncCount === 0 to CloudPlugin', async () => {
+        const plugin = new CloudPlugin();
+        const assetId = 'asset-fg2-wal-recovery';
+        const counts = [];
+        const events = [];
+        const onStatus = (e) => events.push(e.detail);
+        window.addEventListener('cloudConnectionStatusChanged', onStatus);
+
+        const session = new CloudLiveSession({
+            assetId,
+            roomUrl: 'https://rooms.example.test',
+            token: 'token-1',
+            bridge: {
+                getDocument: () => null,
+                onLocalUpdate: () => () => {},
+                onDocumentLoaded: () => () => {}
+            },
+            onPendingSyncCountChange: (count) => {
+                counts.push(count);
+                plugin._updatePendingSyncCount(assetId, count);
+            }
+        });
+        plugin._activeAssetId = assetId;
+        plugin._liveSession = session;
+
+        try {
+            // Simulate WAL becoming unavailable while pendingSyncCount === 0
+            session._wal._probe = jest.fn(async () => undefined);
+            session._wal._unavailableState();
+            session._wal._emitChange();
+
+            expect(session.walHealth).toBe('unavailable');
+            expect(session.pendingSyncCount).toBe(0);
+            expect(counts).toEqual([0]);
+            expect(events.at(-1)).toMatchObject({
+                assetId,
+                pendingSyncCount: 0,
+                walHealth: 'unavailable'
+            });
+
+            // Background WAL recovery heals health back to 'ready' with 0 pending
+            const recovered = await session._wal.recover();
+            expect(recovered).toBe(true);
+            expect(session.walHealth).toBe('ready');
+            expect(session.pendingSyncCount).toBe(0);
+            expect(counts).toEqual([0, 0]);
+            expect(events.at(-1)).toMatchObject({
+                assetId,
+                pendingSyncCount: 0,
+                walHealth: 'ready'
+            });
+        } finally {
+            window.removeEventListener(
+                'cloudConnectionStatusChanged',
+                onStatus
+            );
+            session.disconnect();
+        }
+    });
 });

@@ -561,9 +561,11 @@ export class CloudLiveSession {
     private readonly _transportSyncWaiters = new Set<() => void>();
     private _localUpdateUnsubscribe: (() => void) | null = null;
     private _documentLoadedUnsubscribe: (() => void) | null = null;
+    private _walUnsubscribe: (() => void) | null = null;
     private _lastEmittedTransferActivity: CloudTransferActivity = 'idle';
     private _syncLiveChain: Promise<void> = Promise.resolve();
     private readonly _wal = new CloudDurableWal();
+    private _lastWalHealth: CloudWalHealth = this._wal.health;
     _glyphSocketDrainMs = OUTBOUND_ACK_TIMEOUT_MS;
     private _walLoadState: WalLoadState = { kind: 'idle' };
     /**
@@ -602,6 +604,16 @@ export class CloudLiveSession {
             options.keepRequestedGlyphSockets === true;
         this._bindDependentPublishHook();
         this._bindDocumentLoadedHook();
+        this._walUnsubscribe = this._wal.onChange(() => {
+            if (this._isDisconnected()) {
+                return;
+            }
+            const nextHealth = this._wal.health;
+            if (nextHealth !== this._lastWalHealth) {
+                this._lastWalHealth = nextHealth;
+                this._emitPendingSyncCount();
+            }
+        });
         if (typeof window !== 'undefined') {
             this._browserOnlineHandler = () => {
                 if (
@@ -2161,6 +2173,8 @@ export class CloudLiveSession {
         this._localUpdateUnsubscribe = null;
         this._documentLoadedUnsubscribe?.();
         this._documentLoadedUnsubscribe = null;
+        this._walUnsubscribe?.();
+        this._walUnsubscribe = null;
         if (this._browserOnlineHandler && typeof window !== 'undefined') {
             window.removeEventListener('online', this._browserOnlineHandler);
             this._browserOnlineHandler = null;

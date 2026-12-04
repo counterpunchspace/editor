@@ -580,6 +580,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _unsentRowsAwaitingRoomState: CloudOutboundUpdatePacket[] = [];
     private _durableWaiters: Array<() => void> = [];
     private _walUnsubscribe: (() => void) | null = null;
+    private _lastWalHealth: CloudWalHealth | null = null;
     private _walInstance: CloudDurableWal | null = null;
     private readonly _ownsWal: boolean;
     private _pendingInboundUpdates: CloudLiveUpdateMessage[] = [];
@@ -1106,10 +1107,18 @@ export class CloudAdapter implements FileSystemAdapter {
         if (this._walUnsubscribe) {
             return;
         }
+        this._lastWalHealth = this._wal.health;
         this._walUnsubscribe = this._wal.onChange(() => {
             this._flushDurableWaiters();
             // A packet held for its dependencies goes out once they are acked.
             this.noteOutboundWalReady();
+            const nextHealth = this._wal.health;
+            if (nextHealth !== this._lastWalHealth) {
+                this._lastWalHealth = nextHealth;
+                if (!this._isDestroyed()) {
+                    this._emitPendingSyncCountChange();
+                }
+            }
         });
     }
 
