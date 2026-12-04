@@ -9167,6 +9167,7 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
                 let walPatched = false;
+                let tookOffline = false;
                 try {
                     walPatched = await o2Page.evaluate(() => {
                         const wal = (window as any).cloudPlugin?._liveSession
@@ -9176,17 +9177,32 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         const origPutRows = wal._putRows.bind(wal);
                         (window as any).__fuzzOrigWalPutRows = origPutRows;
-                        let failLeft = 1;
-                        wal._putRows = async (...args: any[]) => {
-                            if (failLeft > 0) {
-                                failLeft -= 1;
-                                const err = new Error(
-                                    'fuzz simulated QuotaExceededError'
-                                );
-                                err.name = 'QuotaExceededError';
-                                throw err;
-                            }
-                            return origPutRows(...args);
+                        const probe = {
+                            sawUnavailable: false,
+                            maxUnpersisted: 0,
+                            quotaErrors: 0
+                        };
+                        (window as any).__fuzzWalFaultProbe = probe;
+                        (window as any).__fuzzWalFaultUnsub =
+                            typeof wal.onChange === 'function'
+                                ? wal.onChange(() => {
+                                      if (wal.health === 'unavailable') {
+                                          probe.sawUnavailable = true;
+                                      }
+                                      const unpersisted =
+                                          wal._unpersisted?.size ?? 0;
+                                      if (unpersisted > probe.maxUnpersisted) {
+                                          probe.maxUnpersisted = unpersisted;
+                                      }
+                                  })
+                                : null;
+                        wal._putRows = async () => {
+                            probe.quotaErrors += 1;
+                            const err = new Error(
+                                'fuzz simulated QuotaExceededError'
+                            );
+                            err.name = 'QuotaExceededError';
+                            throw err;
                         };
                         return true;
                     });
@@ -9194,28 +9210,84 @@ test.describe('cloud collaboration fuzz', () => {
                         walPatched,
                         'WAL IDB fault (FG-5): patched O2 WAL _putRows'
                     ).toBe(true);
+                    await ownerSecondContext.setOffline(true);
+                    tookOffline = true;
                     await applyFuzzEdit(
                         o2Page,
                         { kind: 'width', glyph: 'a', master: 'M1', dw: 4 },
                         { skipOpen: true, awaitCloud: false }
                     );
-                    const walUnavailable = await o2Page.evaluate(() => {
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    const probe = (window as any)
+                                        .__fuzzWalFaultProbe;
+                                    return {
+                                        health: wal?.health ?? null,
+                                        unpersisted:
+                                            wal?._unpersisted?.size ?? 0,
+                                        sawUnavailable: Boolean(
+                                            probe?.sawUnavailable
+                                        ),
+                                        maxUnpersisted:
+                                            probe?.maxUnpersisted ?? 0,
+                                        quotaErrors: probe?.quotaErrors ?? 0
+                                    };
+                                }),
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'WAL IDB fault (FG-5): O2 WAL entered unavailable with unpersisted in-memory row on QuotaExceededError'
+                            }
+                        )
+                        .toMatchObject({
+                            health: 'unavailable',
+                            sawUnavailable: true
+                        });
+                    const faultState = await o2Page.evaluate(() => {
                         const wal = (window as any).cloudPlugin?._liveSession
                             ?._wal;
+                        const probe = (window as any).__fuzzWalFaultProbe;
                         return {
-                            health: wal?.health ?? null,
-                            unpersisted: wal?._unpersisted?.size ?? 0
+                            unpersisted: wal?._unpersisted?.size ?? 0,
+                            maxUnpersisted: probe?.maxUnpersisted ?? 0,
+                            quotaErrors: probe?.quotaErrors ?? 0
                         };
                     });
                     expect(
-                        walUnavailable.health,
-                        'WAL IDB fault (FG-5): O2 WAL entered unavailable on QuotaExceededError'
-                    ).toBe('unavailable');
+                        faultState.unpersisted,
+                        'WAL IDB fault (FG-5): O2 WAL holds unpersisted row in memory while offline'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        faultState.quotaErrors,
+                        'WAL IDB fault (FG-5): simulated QuotaExceededError fired'
+                    ).toBeGreaterThan(0);
+                    // Bring O2 back online while IDB is STILL throwing
+                    // QuotaExceededError to prove in-memory WAL rows still
+                    // flush and reach the room without IndexedDB persistence.
+                    await ownerSecondContext.setOffline(false);
+                    tookOffline = false;
+                    await waitForCloudLiveIdle(o2Page, 60000);
                 } finally {
+                    if (tookOffline) {
+                        await ownerSecondContext
+                            .setOffline(false)
+                            .catch(() => {});
+                    }
                     await o2Page
                         .evaluate(async () => {
                             const wal = (window as any).cloudPlugin
                                 ?._liveSession?._wal;
+                            const unsub = (window as any).__fuzzWalFaultUnsub;
+                            if (typeof unsub === 'function') {
+                                unsub();
+                            }
+                            delete (window as any).__fuzzWalFaultUnsub;
+                            delete (window as any).__fuzzWalFaultProbe;
                             const orig = (window as any).__fuzzOrigWalPutRows;
                             if (wal && typeof orig === 'function') {
                                 wal._putRows = orig;
