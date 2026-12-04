@@ -2786,24 +2786,26 @@ test.describe('cloud collaboration fuzz', () => {
                 const field = pick(['designer', 'version', 'vendor'] as const);
                 let value = 1 + Math.floor(random() * 999);
                 const matchesCurrent = (candidate: number): boolean => {
+                    const currentInfo = snapshot?.font?.info as
+                        | {
+                              vendor?: string | null;
+                              version?: [number, number];
+                              designer?: { dflt?: string };
+                          }
+                        | undefined;
                     if (field === 'vendor') {
                         return (
-                            snapshot?.info?.vendor ===
+                            currentInfo?.vendor ===
                             `FZ${String(candidate % 100).padStart(2, '0')}`
                         );
                     }
                     if (field === 'version') {
-                        const cur = snapshot?.info?.version as
-                            [number, number] | undefined;
+                        const cur = currentInfo?.version;
                         return (
                             Array.isArray(cur) && cur[1] === candidate % 1000
                         );
                     }
-                    const curDesigner = (
-                        snapshot?.info?.designer as
-                            { dflt?: string } | undefined
-                    )?.dflt;
-                    return curDesigner === `Fuzz ${candidate}`;
+                    return currentInfo?.designer?.dflt === `Fuzz ${candidate}`;
                 };
                 if (matchesCurrent(value)) {
                     value = (value % 999) + 1;
