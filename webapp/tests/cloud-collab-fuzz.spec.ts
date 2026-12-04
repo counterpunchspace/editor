@@ -8276,7 +8276,9 @@ test.describe('cloud collaboration fuzz', () => {
                 const staggeredHitGlyphIds = new Set<string>();
                 const iStaggerTokenHandler = async (route: any) => {
                     try {
-                        iStaggerTokenCalls += 1;
+                        if (route.request().method() !== 'OPTIONS') {
+                            iStaggerTokenCalls += 1;
+                        }
                         await route.fallback();
                     } catch (err) {
                         if (!isBenignRouteError(err)) {
@@ -8325,7 +8327,7 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 try {
                     await inviteePage.route(
-                        '**/api/room-token*',
+                        '**/api/cloud/assets/*/room-token*',
                         iStaggerTokenHandler
                     );
                     await inviteePage.route('**/live*', iStagger401Handler);
@@ -8349,7 +8351,10 @@ test.describe('cloud collaboration fuzz', () => {
                         .unroute('**/live*', iStagger401Handler)
                         .catch(() => {});
                     await inviteePage
-                        .unroute('**/api/room-token*', iStaggerTokenHandler)
+                        .unroute(
+                            '**/api/cloud/assets/*/room-token*',
+                            iStaggerTokenHandler
+                        )
                         .catch(() => {});
                 }
                 expect(
