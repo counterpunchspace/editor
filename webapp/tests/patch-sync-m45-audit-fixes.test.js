@@ -592,4 +592,134 @@ describe('Cycle 45 sync audit fixes', () => {
             }
         });
     });
+
+    describe('Seed 48003 FG-1: concurrent live-socket LWW losing __sync.revision does not stick in _glyphRevisionsAwaitingFetch', () => {
+        test('losing LWW revision arriving via applyRemoteUpdate is recognized by glyphHasCatchUpRevision and never sticks in _glyphRevisionsAwaitingFetch', () => {
+            const receiver = new PatchSyncEngine('win-recv');
+            receiver.initFromJson(makeFontWithGlyphs(2));
+            const docId = receiver.glyphDocumentIdForName('A');
+            const glyphId = docId.slice('glyph:'.length);
+            const seed = receiver.encodeDocumentSet();
+
+            const makeConcurrentEdit = (windowId, newWidth, revToken) => {
+                const peer = new PatchSyncEngine(windowId);
+                peer.applyDocumentSetState(seed);
+                const emitted = [];
+                peer.onLocalUpdate((update, envelope, _entries, dId) => {
+                    if (dId === docId) {
+                        emitted.push({
+                            update,
+                            envelope: envelope
+                                ? { ...envelope, glyphRevision: revToken }
+                                : null
+                        });
+                    }
+                });
+                // Stamp __sync.revision directly in the glyph doc during the
+                // same concurrent edit so both peers race on __sync.revision.
+                const peerDoc = peer.getDocumentInstance(docId);
+                peer.beginTransaction(`Edit ${windowId}`, null, {
+                    compileChangeSource: 'test',
+                    compileEditType: null
+                });
+                peer
+                    .getFontJsonSnapshot()
+                    .glyphs.find((g) => g.name === 'A').layers[0].width =
+                    newWidth;
+                peer.recordChange(
+                    ['glyphs', 'A', 'layers', 'L-A'],
+                    'width',
+                    600,
+                    newWidth
+                );
+                peerDoc.transact(() => {
+                    peerDoc.getMap('__sync').set('revision', revToken);
+                }, 'user-edit');
+                peer.endTransaction();
+                peer.destroy();
+                return emitted;
+            };
+
+            const revA = 'win-a:1';
+            const revB = 'win-b:1';
+            const packetsA = makeConcurrentEdit('win-a', 650, revA);
+            const packetsB = makeConcurrentEdit('win-b', 700, revB);
+            expect(packetsA.length).toBeGreaterThan(0);
+            expect(packetsB.length).toBeGreaterThan(0);
+
+            // Apply both concurrent collaborator updates to receiver.
+            for (const { update, envelope } of [...packetsA, ...packetsB]) {
+                receiver.applyRemoteUpdate(
+                    update,
+                    undefined,
+                    envelope ? [envelope] : undefined,
+                    docId,
+                    { fromCollaborator: true, captureInUndo: false }
+                );
+            }
+
+            // One of revA/revB won Y.Map LWW on __sync.revision; the other lost.
+            const liveToken = receiver
+                .getDocumentInstance(docId)
+                .getMap('__sync')
+                .get('revision');
+            expect([revA, revB]).toContain(liveToken);
+            const losingRevision = liveToken === revA ? revB : revA;
+            expect(losingRevision).not.toBe(liveToken);
+
+            // Feed arrives announcing the losing LWW revision: must be
+            // recognized as applied and NOT pinned in _glyphRevisionsAwaitingFetch.
+            receiver.applyGlyphRevisionFeed(
+                [{ glyphId, revision: losingRevision }],
+                { hold: false }
+            );
+            expect(
+                receiver.glyphHasCatchUpRevision(docId, losingRevision)
+            ).toBe(true);
+            expect(receiver._glyphRevisionsAwaitingFetch.has(glyphId)).toBe(
+                false
+            );
+
+            // Reverse order on a second receiver: feed announces losingRevision
+            // before its live-socket packet arrives (after winner already won LWW).
+            const receiver2 = new PatchSyncEngine('win-recv-2');
+            receiver2.applyDocumentSetState(seed);
+            const winningPackets = liveToken === revA ? packetsA : packetsB;
+            const losingPackets = liveToken === revA ? packetsB : packetsA;
+            for (const { update, envelope } of winningPackets) {
+                receiver2.applyRemoteUpdate(
+                    update,
+                    undefined,
+                    envelope ? [envelope] : undefined,
+                    docId,
+                    { fromCollaborator: true, captureInUndo: false }
+                );
+            }
+            receiver2.applyGlyphRevisionFeed(
+                [{ glyphId, revision: losingRevision }],
+                { hold: false }
+            );
+            expect(receiver2._glyphRevisionsAwaitingFetch.get(glyphId)).toBe(
+                losingRevision
+            );
+            for (const { update, envelope } of losingPackets) {
+                receiver2.applyRemoteUpdate(
+                    update,
+                    undefined,
+                    envelope ? [envelope] : undefined,
+                    docId,
+                    { fromCollaborator: true, captureInUndo: false }
+                );
+            }
+            expect(
+                receiver2.glyphHasCatchUpRevision(docId, losingRevision)
+            ).toBe(true);
+            expect(receiver2._glyphRevisionsAwaitingFetch.has(glyphId)).toBe(
+                false
+            );
+
+            receiver2.destroy();
+            receiver.destroy();
+        });
+    });
 });

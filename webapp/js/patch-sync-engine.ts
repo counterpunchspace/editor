@@ -4305,6 +4305,7 @@ export class PatchSyncEngine {
         this._glyphDocs.clear();
         this._dormantGlyphStates.clear();
         this._dormantDocumentCheckpoints.clear();
+        this._appliedGlyphRevisions.clear();
         this._glyphIdByName.clear();
         this._glyphNameById.clear();
         this._removedGlyphNameById.clear();
@@ -4812,6 +4813,7 @@ export class PatchSyncEngine {
         const doc = this._glyphDocs.get(glyphId);
         this._glyphDocs.delete(glyphId);
         this._deleteResidencyToken(documentId);
+        this._appliedGlyphRevisions.delete(glyphId);
         doc?.destroy();
         this._stateLoadedDocumentIds.delete(documentId);
         this._documentsLoadedPendingNotice.delete(documentId);
@@ -5271,6 +5273,13 @@ export class PatchSyncEngine {
         } finally {
             this.endDeferredAfterSync();
         }
+        if (isGlyphDoc) {
+            this._recordAppliedGlyphRevisionsFromMessages(
+                documentId,
+                _collaborationMessages,
+                this._glyphDocs.get(glyphIdBefore!)
+            );
+        }
         // Rely on `_applyDocumentCheckpoint`'s `afterTransaction` observer
         // (which checks `changed`, `deleteSet`, and `afterState`) rather than
         // comparing state vectors: Yjs delete-only updates do not advance the
@@ -5593,7 +5602,10 @@ export class PatchSyncEngine {
         const token = doc
             ?.getMap(GLYPH_SYNC_MAP_KEY)
             .get(GLYPH_SYNC_REVISION_KEY);
-        return token === revision;
+        return (
+            token === revision ||
+            this._appliedGlyphRevisions.get(glyphId)?.has(revision) === true
+        );
     }
 
     /** True when this window already has the glyph shard, even if it is not on screen. */
@@ -5777,6 +5789,9 @@ export class PatchSyncEngine {
      * revision again.
      */
     noteGlyphRevisionFetched(glyphId: string, revision?: string): void {
+        if (revision) {
+            this._recordAppliedGlyphRevision(glyphId, revision);
+        }
         if (
             !revision ||
             this._glyphRevisionsAwaitingFetch.get(glyphId) === revision
@@ -5837,7 +5852,17 @@ export class PatchSyncEngine {
                 if (!changed.includes(item.glyphId)) {
                     changed.push(item.glyphId);
                 }
-                if (!own && !initial) {
+                if (
+                    !own &&
+                    !initial &&
+                    !(
+                        this._hasHeldGlyphDoc(item.glyphId) &&
+                        this.glyphHasCatchUpRevision(
+                            glyphDocumentId(item.glyphId),
+                            item.revision
+                        )
+                    )
+                ) {
                     this._glyphRevisionsAwaitingFetch.set(
                         item.glyphId,
                         item.revision
@@ -6579,6 +6604,7 @@ export class PatchSyncEngine {
             this._dormantGlyphStates.delete(glyphId);
             this._dormantDocumentCheckpoints.delete(documentId);
             this._deleteResidencyToken(documentId);
+            this._appliedGlyphRevisions.delete(glyphId);
             this._forgetGlyphNameForId(glyphId);
             this._deleteGlyphNameIfOwned(name, glyphId);
             this._lastEncodedShardBytes.delete(documentId);
@@ -7232,6 +7258,72 @@ export class PatchSyncEngine {
      * but the write still has to be fetched.
      */
     private _lateGlyphRevisionsAwaitingFetch = new Map<string, string>();
+    /**
+     * Bounded per-glyph set of revision tokens already applied to this
+     * window's glyph Y.Doc (via live socket or catch-up envelopes).
+     * When two collaborators concurrently edit a live-socket glyph, Y.Map LWW
+     * on `__sync.revision` keeps only one token; tracking applied revisions
+     * here ensures `glyphHasCatchUpRevision` recognizes the losing LWW
+     * revision too instead of pinning it in `_glyphRevisionsAwaitingFetch`.
+     */
+    private static readonly MAX_APPLIED_GLYPH_REVISIONS_PER_GLYPH = 32;
+    private _appliedGlyphRevisions = new Map<string, Set<string>>();
+
+    private _recordAppliedGlyphRevision(
+        glyphId: string,
+        revision: unknown
+    ): void {
+        if (typeof revision !== 'string' || !revision) {
+            return;
+        }
+        let applied = this._appliedGlyphRevisions.get(glyphId);
+        if (!applied) {
+            applied = new Set<string>();
+            this._appliedGlyphRevisions.set(glyphId, applied);
+        }
+        if (applied.has(revision)) {
+            applied.delete(revision);
+        }
+        applied.add(revision);
+        if (
+            applied.size > PatchSyncEngine.MAX_APPLIED_GLYPH_REVISIONS_PER_GLYPH
+        ) {
+            const oldest = applied.values().next().value;
+            if (oldest !== undefined) {
+                applied.delete(oldest);
+            }
+        }
+        if (this._glyphRevisionsAwaitingFetch.get(glyphId) === revision) {
+            this._glyphRevisionsAwaitingFetch.delete(glyphId);
+        }
+    }
+
+    private _recordAppliedGlyphRevisionsFromMessages(
+        documentId: string,
+        collaborationMessages?: CollaborationMessageEnvelope[] | null,
+        doc?: Y.Doc | null
+    ): void {
+        const glyphId = glyphIdFromDocumentId(documentId);
+        if (!glyphId) {
+            return;
+        }
+        if (collaborationMessages?.length) {
+            for (const message of collaborationMessages) {
+                if (message?.glyphRevision) {
+                    this._recordAppliedGlyphRevision(
+                        glyphId,
+                        message.glyphRevision
+                    );
+                }
+            }
+        }
+        const liveToken = doc
+            ?.getMap(GLYPH_SYNC_MAP_KEY)
+            .get(GLYPH_SYNC_REVISION_KEY);
+        if (typeof liveToken === 'string' && liveToken) {
+            this._recordAppliedGlyphRevision(glyphId, liveToken);
+        }
+    }
     private _retiredGlyphIdByName = new Map<string, string>();
 
     private _removeGlyphDoc(glyphName: string): void {
@@ -8138,6 +8230,7 @@ export class PatchSyncEngine {
         // font-core and deps keep their document objects with new content.
         this._documentCheckpoints = new WeakMap();
         this._documentResidencyTokens.clear();
+        this._appliedGlyphRevisions.clear();
         this._fontJson = fontJson;
         this._isSyncing = true;
         stampImmutableGlyphIds(fontJson);
@@ -9486,6 +9579,7 @@ export class PatchSyncEngine {
         this._glyphRevisionFeedArrival.clear();
         this._glyphRevisionsAwaitingFetch.clear();
         this._lateGlyphRevisionsAwaitingFetch.clear();
+        this._appliedGlyphRevisions.clear();
         this._clearHeldGlyphRevisions();
         this._coreHydratedListeners.clear();
         this._clearSparseWorkingSet();
@@ -12698,6 +12792,13 @@ export class PatchSyncEngine {
             } finally {
                 targetDoc.off('afterTransaction', observeRemoteTransaction);
             }
+            if (didChange || !createdGlyphRollback) {
+                this._recordAppliedGlyphRevisionsFromMessages(
+                    resolvedDocumentId,
+                    remoteCollaborationMessages,
+                    targetDoc
+                );
+            }
             if (!didChange) {
                 // This document already had every byte (the integrity gate
                 // refuses an update that would wait for an earlier one).
@@ -14865,6 +14966,7 @@ export class PatchSyncEngine {
         this._lastBroadcastLogIndex = 0;
         this._lastLocalUpdateLogIndex = 0;
         this._glyphRevisionClock = 0;
+        this._appliedGlyphRevisions.clear();
         this._tx = { kind: 'idle' };
         this._nextTxId = 1;
         this._nextHistoryItemId = 1;

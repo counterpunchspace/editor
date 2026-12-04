@@ -2864,6 +2864,12 @@ export class CloudAdapter implements FileSystemAdapter {
         if (this._ws) {
             this._syncedSockets.add(this._ws);
         }
+        if (this._documentId.startsWith('glyph:')) {
+            const glyphId = this._documentId.slice('glyph:'.length);
+            if (glyphId) {
+                this._bridge?.noteGlyphRevisionFetched?.(glyphId);
+            }
+        }
         this._registerOutboundHook();
         this._requeueUnackedOutboxPackets();
         // Tail replay already applied; resend unacked WAL rows in order.

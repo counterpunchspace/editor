@@ -535,4 +535,40 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
         expect(loadedDocumentLogCursor(bridge, 'glyph:g2')).toBe(0);
         expect(bridge.getDocumentInstance).not.toHaveBeenCalled();
     });
+
+    test('LWW live-socket sync: _finishInitialSyncAfterPages clears awaited revision for glyph sockets', () => {
+        const noteGlyphRevisionFetched = jest.fn();
+        const bridge = {
+            noteGlyphRevisionFetched,
+            onLocalUpdate: jest.fn(),
+            offLocalUpdate: jest.fn()
+        };
+        const glyphAdapter = new CloudAdapter({
+            assetId: 'asset-lww',
+            websiteBaseUrl: 'https://example.test',
+            documentId: 'glyph:ddaa967a-9f33-4f40-a2a6-230ed96a41ad'
+        });
+        glyphAdapter._bridge = bridge;
+        glyphAdapter._ws = makeFakeWs(WebSocket.OPEN);
+
+        glyphAdapter._finishInitialSyncAfterPages(new Uint8Array());
+        expect(noteGlyphRevisionFetched).toHaveBeenCalledTimes(1);
+        expect(noteGlyphRevisionFetched).toHaveBeenCalledWith(
+            'ddaa967a-9f33-4f40-a2a6-230ed96a41ad'
+        );
+        glyphAdapter.disconnect();
+
+        // Non-glyph sockets must not call noteGlyphRevisionFetched.
+        noteGlyphRevisionFetched.mockClear();
+        const coreAdapter = new CloudAdapter({
+            assetId: 'asset-lww',
+            websiteBaseUrl: 'https://example.test',
+            documentId: 'font-core'
+        });
+        coreAdapter._bridge = bridge;
+        coreAdapter._ws = makeFakeWs(WebSocket.OPEN);
+        coreAdapter._finishInitialSyncAfterPages(new Uint8Array());
+        expect(noteGlyphRevisionFetched).not.toHaveBeenCalled();
+        coreAdapter.disconnect();
+    });
 });
