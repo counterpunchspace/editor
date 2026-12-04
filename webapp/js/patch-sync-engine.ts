@@ -220,6 +220,11 @@ import {
     markDocumentBroken
 } from './yjs-update-integrity';
 import {
+    assertDocumentNotBroken,
+    assertEncodableDocumentState,
+    assertEncodableLiveDoc
+} from './cloud-document-encode-gate';
+import {
     measureShardBytesForSubmit,
     evaluateCollabSubmit,
     type CollabSubmitDecision,
@@ -1702,6 +1707,16 @@ export type GlyphShardState =
     | { kind: 'live'; doc: Y.Doc; checkpointSha256: string | null }
     | { kind: 'dormant'; bytes: Uint8Array; checkpointSha256: string | null };
 
+export type RetiredLayoutForwardState =
+    | { kind: 'idle' }
+    | { kind: 'holding'; docs: Map<string, Y.Doc>; generation: number }
+    | {
+          kind: 'forwarding';
+          docs: Map<string, Y.Doc>;
+          generation: number;
+          scheduled: boolean;
+      };
+
 export class PatchSyncEngine {
     /** Font-core Yjs document (non-glyph fields + glyphOrder). */
     readonly yDoc: Y.Doc;
@@ -1716,6 +1731,12 @@ export class PatchSyncEngine {
      */
     private _glyphShards = new Map<string, GlyphShardState>();
     private _liveGlyphLruOrder = new Set<string>();
+    /**
+     * Dormant shard buffers already verified to have no pending structs or
+     * deletions when parked or checked, so `encodeVerifiedDocumentState` skips
+     * allocating a probe `Y.Doc` to re-decode them.
+     */
+    private readonly _verifiedDormantStates = new WeakSet<Uint8Array>();
     /** Public read-only query over a glyph shard's residency state. */
     getGlyphShardState(glyphId: string): GlyphShardState | undefined {
         return this._glyphShards.get(glyphId);
@@ -2680,8 +2701,7 @@ export class PatchSyncEngine {
             this._layoutDocs.delete(documentId);
             this._stateLoadedDocumentIds.delete(documentId);
             if (moved.has(documentId)) {
-                this._retiredLayoutDocs.set(documentId, doc);
-                this._retiredForwardReady = false;
+                this._holdRetiredLayoutDoc(documentId, doc);
                 continue;
             }
             this._docUpdateUnsubById.get(documentId)?.();
@@ -2690,32 +2710,68 @@ export class PatchSyncEngine {
             this._deleteResidencyToken(documentId);
             doc.destroy();
         }
-        for (const documentId of [...this._retiredLayoutDocs.keys()]) {
-            if (!moved.has(documentId) || keep.has(documentId)) {
-                this._dropRetiredLayoutDoc(documentId);
+        const retiredDocs = this._getRetiredLayoutDocs();
+        if (retiredDocs) {
+            for (const documentId of [...retiredDocs.keys()]) {
+                if (!moved.has(documentId) || keep.has(documentId)) {
+                    this._dropRetiredLayoutDoc(documentId);
+                }
             }
         }
     }
 
     // ── Rebase hand-over: old rooms' late edits ──────────────────
 
-    /** Rooms a rebase moved away from, held until their late edits are in. */
-    private _retiredLayoutDocs = new Map<string, Y.Doc>();
     /**
-     * True once the new rooms hold the copy here (and the old rooms are
-     * caught up): late edits may be carried over as they arrive.
+     * Explicit lifecycle for retired layout rooms after a rebase:
+     * - `idle`: no retired rooms are held.
+     * - `holding`: retired rooms are held while the new rooms are still
+     *   catching up; late edits accumulate but are not forwarded yet.
+     * - `forwarding`: the new rooms hold the rebase copy; late edits are
+     *   carried over on arrival (coalesced via `scheduled` and guarded by
+     *   `generation` so a concurrent rebase never flips `holding` back to
+     *   `forwarding`).
      */
-    private _retiredForwardReady = false;
-    private _retiredForwardScheduled = false;
+    private _retiredLayoutForward: RetiredLayoutForwardState = { kind: 'idle' };
+    private _retiredLayoutGeneration = 0;
+
+    /** Public read-only query over the retired-layout forwarding lifecycle. */
+    get retiredLayoutForwardState(): RetiredLayoutForwardState {
+        return this._retiredLayoutForward;
+    }
+
+    private _getRetiredLayoutDocs(): Map<string, Y.Doc> | null {
+        return this._retiredLayoutForward.kind === 'idle'
+            ? null
+            : this._retiredLayoutForward.docs;
+    }
+
+    private _holdRetiredLayoutDoc(documentId: string, doc: Y.Doc): void {
+        const docs =
+            this._retiredLayoutForward.kind === 'idle'
+                ? new Map<string, Y.Doc>()
+                : this._retiredLayoutForward.docs;
+        docs.set(documentId, doc);
+        this._retiredLayoutForward = {
+            kind: 'holding',
+            docs,
+            generation: ++this._retiredLayoutGeneration
+        };
+    }
 
     private _dropRetiredLayoutDoc(documentId: string): void {
-        const doc = this._retiredLayoutDocs.get(documentId);
-        if (!doc) return;
+        const docs = this._getRetiredLayoutDocs();
+        const doc = docs?.get(documentId);
+        if (!docs || !doc) return;
         this._docUpdateUnsubById.get(documentId)?.();
         this._docUpdateUnsubById.delete(documentId);
-        this._retiredLayoutDocs.delete(documentId);
+        docs.delete(documentId);
         this._deleteResidencyToken(documentId);
         doc.destroy();
+        if (docs.size === 0) {
+            this._retiredLayoutGeneration += 1;
+            this._retiredLayoutForward = { kind: 'idle' };
+        }
     }
 
     /** Room ids font-core lists as moved away from by a rebase. */
@@ -2725,7 +2781,8 @@ export class PatchSyncEngine {
 
     /** Old rooms this window still holds after a rebase. */
     retiredLayoutDocumentIds(): string[] {
-        return [...this._retiredLayoutDocs.keys()];
+        const docs = this._getRetiredLayoutDocs();
+        return docs ? [...docs.keys()] : [];
     }
 
     /**
@@ -2742,26 +2799,29 @@ export class PatchSyncEngine {
         for (const documentId of this.layoutMovedFromRoomIds()) {
             if (
                 current.has(documentId) ||
-                this._retiredLayoutDocs.has(documentId) ||
+                this._getRetiredLayoutDocs()?.has(documentId) ||
                 !isLayoutDocumentId(documentId)
             ) {
                 continue;
             }
             const doc = new Y.Doc({ gc: false });
-            this._retiredLayoutDocs.set(documentId, doc);
+            this._holdRetiredLayoutDoc(documentId, doc);
             this._allocateResidencyToken(documentId);
             this._bindDocUpdates(doc, documentId);
-            this._retiredForwardReady = false;
         }
         return this.retiredLayoutDocumentIds();
     }
 
     /** Stop holding the old rooms (their late edits were carried over). */
     dropRetiredLayoutDocs(): void {
-        for (const documentId of [...this._retiredLayoutDocs.keys()]) {
-            this._dropRetiredLayoutDoc(documentId);
+        const docs = this._getRetiredLayoutDocs();
+        if (docs) {
+            for (const documentId of [...docs.keys()]) {
+                this._dropRetiredLayoutDoc(documentId);
+            }
         }
-        this._retiredForwardReady = false;
+        this._retiredLayoutGeneration += 1;
+        this._retiredLayoutForward = { kind: 'idle' };
     }
 
     /** A room update for an old room: kept there, carried over later. */
@@ -2769,7 +2829,7 @@ export class PatchSyncEngine {
         documentId: string,
         update: Uint8Array
     ): boolean {
-        const doc = this._retiredLayoutDocs.get(documentId);
+        const doc = this._getRetiredLayoutDocs()?.get(documentId);
         if (!doc || !update?.length) {
             return false;
         }
@@ -2790,7 +2850,7 @@ export class PatchSyncEngine {
      * otherwise recreate it as a current room).
      */
     private _isReleasedLayoutRoom(documentId: string | undefined): boolean {
-        if (!documentId || this._retiredLayoutDocs.has(documentId)) {
+        if (!documentId || this._getRetiredLayoutDocs()?.has(documentId)) {
             return false;
         }
         const kind = layoutDocumentKind(documentId);
@@ -2805,14 +2865,21 @@ export class PatchSyncEngine {
         if (
             this._destroyed ||
             this._readOnlyReason !== null ||
-            !this._retiredForwardReady ||
-            this._retiredForwardScheduled
+            this._retiredLayoutForward.kind !== 'forwarding' ||
+            this._retiredLayoutForward.scheduled
         ) {
             return;
         }
-        this._retiredForwardScheduled = true;
+        const capturedGen = this._retiredLayoutForward.generation;
+        this._retiredLayoutForward.scheduled = true;
         queueMicrotask(() => {
-            this._retiredForwardScheduled = false;
+            if (
+                this._retiredLayoutForward.kind !== 'forwarding' ||
+                this._retiredLayoutForward.generation !== capturedGen
+            ) {
+                return;
+            }
+            this._retiredLayoutForward.scheduled = false;
             if (this._destroyed || this._readOnlyReason !== null) {
                 return;
             }
@@ -2835,16 +2902,27 @@ export class PatchSyncEngine {
         if (this._destroyed || this._readOnlyReason !== null) {
             return 0;
         }
-        this._retiredForwardReady = true;
+        if (this._retiredLayoutForward.kind === 'idle') {
+            return 0;
+        }
+        if (this._retiredLayoutForward.kind === 'holding') {
+            this._retiredLayoutForward = {
+                kind: 'forwarding',
+                docs: this._retiredLayoutForward.docs,
+                generation: ++this._retiredLayoutGeneration,
+                scheduled: false
+            };
+        }
+        const retiredDocs = this._retiredLayoutForward.docs;
         const layout = this.roomLayout;
-        if (!layout || !this._retiredLayoutDocs.size) {
+        if (!layout || !retiredDocs.size) {
             return 0;
         }
         const movedFrom = this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY);
         const seeds = this.yDoc.getMap(LAYOUT_SEEDS_KEY);
         const current = new Set(layoutDocumentIds(layout));
         const byTarget = new Map<string, Map<string, unknown>>();
-        for (const [documentId, doc] of this._retiredLayoutDocs) {
+        for (const [documentId, doc] of retiredDocs) {
             const kind = layoutDocumentKind(documentId);
             if (kind !== 'catalog' && kind !== 'kerning') {
                 continue;
@@ -4197,7 +4275,7 @@ export class PatchSyncEngine {
         if (isLayoutDocumentId(documentId)) {
             return (
                 this._layoutDocs.get(documentId) ||
-                this._retiredLayoutDocs.get(documentId) ||
+                this._getRetiredLayoutDocs()?.get(documentId) ||
                 null
             );
         }
@@ -4223,7 +4301,7 @@ export class PatchSyncEngine {
         if (isLayoutDocumentId(documentId)) {
             return (
                 this._layoutDocs.has(documentId) ||
-                this._retiredLayoutDocs.has(documentId)
+                this._getRetiredLayoutDocs()?.has(documentId) === true
             );
         }
         if (documentId.startsWith('glyph:')) {
@@ -4310,6 +4388,13 @@ export class PatchSyncEngine {
             return false;
         }
         const bytes = this._encodeDocCached(doc);
+        const store = doc.store as {
+            pendingStructs?: unknown;
+            pendingDs?: unknown;
+        };
+        if (!store.pendingStructs && !store.pendingDs) {
+            this._verifiedDormantStates.add(bytes);
+        }
         const checkpoint =
             this._documentCheckpoints.get(doc) ?? entry.checkpointSha256;
         this._glyphShards.set(glyphId, {
@@ -4954,6 +5039,41 @@ export class PatchSyncEngine {
         return doc ? this._encodeDocCached(doc).slice() : new Uint8Array();
     }
 
+    /**
+     * Encode `documentId` after verifying it is not broken and holds no
+     * unplaced Yjs structs or deletions. Uses O(1) `assertEncodableLiveDoc`
+     * for live docs and `_verifiedDormantStates` for verified dormant shards,
+     * falling back to `assertEncodableDocumentState` only for unverified
+     * dormant bytes. Defaults to `copyBytes: true` for buffer isolation;
+     * callers that immediately structured-clone (e.g. BroadcastChannel) may
+     * pass `copyBytes: false`.
+     */
+    encodeVerifiedDocumentState(
+        documentId: string = FONT_CORE_DOCUMENT_ID,
+        options?: { copyBytes?: boolean }
+    ): YjsUpdate {
+        const copyBytes = options?.copyBytes !== false;
+        assertDocumentNotBroken(documentId);
+        if (documentId.startsWith('glyph:')) {
+            const glyphId = documentId.slice('glyph:'.length);
+            const shard = this._glyphShards.get(glyphId);
+            if (shard?.kind === 'dormant') {
+                if (!this._verifiedDormantStates.has(shard.bytes)) {
+                    assertEncodableDocumentState(shard.bytes, documentId);
+                    this._verifiedDormantStates.add(shard.bytes);
+                }
+                return copyBytes ? shard.bytes.slice() : shard.bytes;
+            }
+        }
+        const doc = this._docForId(documentId);
+        if (!doc) {
+            return new Uint8Array();
+        }
+        assertEncodableLiveDoc(doc, documentId);
+        const cached = this._encodeDocCached(doc);
+        return copyBytes ? cached.slice() : cached;
+    }
+
     encodeDocumentStateVector(
         documentId: string = FONT_CORE_DOCUMENT_ID
     ): YjsUpdate {
@@ -5089,7 +5209,7 @@ export class PatchSyncEngine {
         if (!state?.length) {
             return { didChange: false };
         }
-        if (this._retiredLayoutDocs.has(documentId)) {
+        if (this._getRetiredLayoutDocs()?.has(documentId)) {
             const applied = this._applyRetiredLayoutUpdate(documentId, state);
             return { didChange: applied };
         }
@@ -5317,7 +5437,7 @@ export class PatchSyncEngine {
         if (!update?.length) {
             return false;
         }
-        if (this._retiredLayoutDocs.has(documentId)) {
+        if (this._getRetiredLayoutDocs()?.has(documentId)) {
             return this._applyRetiredLayoutUpdate(documentId, update);
         }
         if (this._isReleasedLayoutRoom(documentId)) {
@@ -6538,7 +6658,7 @@ export class PatchSyncEngine {
         return this.encodeDocumentSet({ copyBytes: false }).map((shard) => {
             const layoutDoc = isLayoutDocumentId(shard.documentId)
                 ? (this._layoutDocs.get(shard.documentId) ??
-                  this._retiredLayoutDocs.get(shard.documentId) ??
+                  this._getRetiredLayoutDocs()?.get(shard.documentId) ??
                   null)
                 : null;
             const liveDoc =
@@ -12766,6 +12886,13 @@ export class PatchSyncEngine {
                 errors.push(error);
             }
         }
+        if (
+            this._readOnlyReason === null &&
+            !this._destroyed &&
+            this._retiredLayoutForward.kind === 'forwarding'
+        ) {
+            this._scheduleRetiredForward();
+        }
         return errors;
     }
 
@@ -12841,7 +12968,7 @@ export class PatchSyncEngine {
         options?: ApplyRemoteUpdateOptions
     ): boolean {
         const captureInUndo = options?.captureInUndo !== false;
-        if (documentId && this._retiredLayoutDocs.has(documentId)) {
+        if (documentId && this._getRetiredLayoutDocs()?.has(documentId)) {
             return this._applyRetiredLayoutUpdate(documentId, update);
         }
         if (this._isReleasedLayoutRoom(documentId)) {
@@ -13416,7 +13543,7 @@ export class PatchSyncEngine {
             this.yDoc,
             this.depsDoc,
             ...this._layoutDocs.values(),
-            ...this._retiredLayoutDocs.values(),
+            ...(this._getRetiredLayoutDocs()?.values() ?? []),
             ...this._glyphDocs.values()
         ];
         if (
@@ -18978,17 +19105,23 @@ export class PatchSyncEngine {
                 }
             }
         }
-        const glyphMap = this._glyphMapForName(glyphName);
-        const drawingsMap =
-            glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
-        const drawingMap =
-            drawingsMap instanceof Y.Map ? drawingsMap.get(drawingId) : null;
-        if (drawingMap instanceof Y.Map) {
-            return drawingMap.get('is_background') === true;
+        const glyphId = this._glyphIdByName.get(glyphName);
+        const shard = glyphId ? this._glyphShards.get(glyphId) : undefined;
+        if (shard?.kind === 'live') {
+            const glyphMap = shard.doc.getMap('glyph');
+            const drawingsMap =
+                glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
+            const drawingMap =
+                drawingsMap instanceof Y.Map
+                    ? drawingsMap.get(drawingId)
+                    : null;
+            if (drawingMap instanceof Y.Map) {
+                return drawingMap.get('is_background') === true;
+            }
         }
-        // When a collaborator deleted a background drawing, the Y.Doc entry
-        // is already removed before `_noteCollaboratorTouches` runs, while
-        // `_fontJson` still holds the pre-sync drawing snapshot.
+        // For dormant shards (avoid waking LRU-parked Y.Docs on canUndo/canRedo
+        // or touch checks) or a background drawing a collaborator deleted,
+        // `_fontJson` still holds the drawing snapshot with `is_background`.
         const preSyncDrawing = this._getFontJsonDrawing(glyphName, drawingId);
         return preSyncDrawing?.is_background === true;
     }

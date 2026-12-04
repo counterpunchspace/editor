@@ -167,11 +167,32 @@ type CustomOTFieldKey = keyof Babelfont.CustomOTValues;
 type InstanceFieldKey = 'id' | 'variable' | 'linked_style';
 type RecordDropPlacement = 'before' | 'after';
 
+export type RecordListDragState =
+    | { kind: 'idle' }
+    | {
+          kind: 'dragging';
+          fromIndex: number;
+          dropTarget: { index: number; placement: RecordDropPlacement } | null;
+      }
+    | { kind: 'committed' };
+
+export type FeatureCodeEditState =
+    | { kind: 'unselected' }
+    | { kind: 'clean'; item: SelectedItem; featureTag: string | null }
+    | {
+          kind: 'dirty-debouncing';
+          item: SelectedItem;
+          featureTag: string | null;
+          timer: number | null;
+      };
+
 export class RecordListDragController {
-    private draggedIndex: number | null = null;
-    private dragCommitted = false;
-    private dropTargetIndex: number | null = null;
-    private dropTargetPlacement: RecordDropPlacement | null = null;
+    private state: RecordListDragState = { kind: 'idle' };
+
+    /** Current drag-reorder lifecycle state. */
+    get dragState(): RecordListDragState {
+        return this.state;
+    }
 
     constructor(
         private readonly options: {
@@ -194,9 +215,8 @@ export class RecordListDragController {
     }
 
     onDragStart(event: DragEvent, index: number): void {
-        this.draggedIndex = index;
-        this.dragCommitted = false;
         this.clearDropIndicator();
+        this.state = { kind: 'dragging', fromIndex: index, dropTarget: null };
         (
             (event.currentTarget as HTMLElement | null) ??
             (event.target as HTMLElement | null)
@@ -216,12 +236,12 @@ export class RecordListDragController {
         if (event.dataTransfer) {
             event.dataTransfer.dropEffect = 'move';
         }
-        if (this.draggedIndex === null) {
+        if (this.state.kind !== 'dragging') {
             return;
         }
         if (
             this.options.canReorder &&
-            !this.options.canReorder(this.draggedIndex, targetIndex)
+            !this.options.canReorder(this.state.fromIndex, targetIndex)
         ) {
             this.clearDropIndicator();
             return;
@@ -238,15 +258,20 @@ export class RecordListDragController {
 
     onDrop(event: DragEvent, targetIndex: number): void {
         event.preventDefault();
-        const effectiveTargetIndex = this.dropTargetIndex ?? targetIndex;
-        const insertionIndex = this.getDropInsertionIndex(targetIndex);
-        this.clearDropIndicator();
-        if (this.draggedIndex === null || insertionIndex === null) {
+        if (this.state.kind !== 'dragging') {
+            this.clearDropIndicator();
             return;
         }
-        const originalIndex = this.draggedIndex;
-        this.dragCommitted = true;
-        this.draggedIndex = null;
+        const originalIndex = this.state.fromIndex;
+        const effectiveTargetIndex =
+            this.state.dropTarget?.index ?? targetIndex;
+        const insertionIndex = this.getDropInsertionIndex(targetIndex);
+        this.clearDropIndicator();
+        if (insertionIndex === null) {
+            this.state = { kind: 'idle' };
+            return;
+        }
+        this.state = { kind: 'committed' };
         if (
             this.options.canReorder &&
             !this.options.canReorder(originalIndex, effectiveTargetIndex)
@@ -257,15 +282,20 @@ export class RecordListDragController {
     }
 
     onDragEnd(): void {
-        const originalIndex = this.draggedIndex;
-        const targetIndex = this.dropTargetIndex;
+        const current = this.state;
+        const originalIndex =
+            current.kind === 'dragging' ? current.fromIndex : null;
+        const targetIndex =
+            current.kind === 'dragging'
+                ? (current.dropTarget?.index ?? null)
+                : null;
         const insertionIndex =
             originalIndex !== null && targetIndex !== null
                 ? this.getDropInsertionIndex(targetIndex)
                 : null;
         const shouldCommitFallback =
             this.options.commitOnDragEnd !== false &&
-            !this.dragCommitted &&
+            current.kind === 'dragging' &&
             originalIndex !== null &&
             targetIndex !== null &&
             insertionIndex !== null &&
@@ -273,8 +303,7 @@ export class RecordListDragController {
                 this.options.canReorder(originalIndex, targetIndex));
 
         this.clearDropIndicator();
-        this.draggedIndex = null;
-        this.dragCommitted = false;
+        this.state = { kind: 'idle' };
         const selector = this.options.itemSelector ?? '.fontinfo-record-item';
         this.options
             .getContainer()
@@ -293,9 +322,12 @@ export class RecordListDragController {
         targetIndex: number,
         placement: RecordDropPlacement
     ): void {
+        if (this.state.kind !== 'dragging') {
+            return;
+        }
         if (
-            this.dropTargetIndex === targetIndex &&
-            this.dropTargetPlacement === placement
+            this.state.dropTarget?.index === targetIndex &&
+            this.state.dropTarget.placement === placement
         ) {
             return;
         }
@@ -309,28 +341,36 @@ export class RecordListDragController {
                 ? 'feature-drop-target-before'
                 : 'feature-drop-target-after'
         );
-        this.dropTargetIndex = targetIndex;
-        this.dropTargetPlacement = placement;
+        this.state = {
+            kind: 'dragging',
+            fromIndex: this.state.fromIndex,
+            dropTarget: { index: targetIndex, placement }
+        };
     }
 
     clearDropIndicator(): void {
-        if (this.dropTargetIndex !== null) {
-            const previousTarget = this.resolveItem(this.dropTargetIndex);
+        if (this.state.kind === 'dragging' && this.state.dropTarget !== null) {
+            const previousTarget = this.resolveItem(
+                this.state.dropTarget.index
+            );
             previousTarget?.classList.remove(
                 'feature-drop-target-before',
                 'feature-drop-target-after'
             );
+            this.state = {
+                kind: 'dragging',
+                fromIndex: this.state.fromIndex,
+                dropTarget: null
+            };
         }
-        this.dropTargetIndex = null;
-        this.dropTargetPlacement = null;
     }
 
     private getDropInsertionIndex(fallbackTargetIndex: number): number | null {
-        if (this.draggedIndex === null) {
+        if (this.state.kind !== 'dragging') {
             return null;
         }
-        const targetIndex = this.dropTargetIndex ?? fallbackTargetIndex;
-        const placement = this.dropTargetPlacement ?? 'before';
+        const targetIndex = this.state.dropTarget?.index ?? fallbackTargetIndex;
+        const placement = this.state.dropTarget?.placement ?? 'before';
         return placement === 'after' ? targetIndex + 1 : targetIndex;
     }
 }
@@ -1503,8 +1543,100 @@ class FontInfoManager {
     private featuresEditor: any = null;
     private featuresEditorInitialized = false;
     private suppressFeatureEditorChange = false;
-    private selectedItem: SelectedItem | null = null;
-    private selectedFeatureTag: string | null = null;
+    private _featureCodeEdit: FeatureCodeEditState = { kind: 'unselected' };
+
+    /** Current feature-code editor selection/dirty/debounce lifecycle state. */
+    get featureCodeEditState(): FeatureCodeEditState {
+        return this._featureCodeEdit;
+    }
+
+    private transitionFeatureCodeEdit(next: FeatureCodeEditState): void {
+        if (
+            this._featureCodeEdit.kind === 'dirty-debouncing' &&
+            this._featureCodeEdit.timer !== null &&
+            (next.kind !== 'dirty-debouncing' ||
+                next.timer !== this._featureCodeEdit.timer)
+        ) {
+            clearTimeout(this._featureCodeEdit.timer);
+        }
+        this._featureCodeEdit = next;
+    }
+
+    /** @internal Compatibility projection over `_featureCodeEdit`. */
+    private get selectedItem(): SelectedItem | null {
+        return this._featureCodeEdit.kind === 'unselected'
+            ? null
+            : this._featureCodeEdit.item;
+    }
+
+    private set selectedItem(item: SelectedItem | null) {
+        if (item === null) {
+            this.transitionFeatureCodeEdit({ kind: 'unselected' });
+            return;
+        }
+        const featureTag =
+            this._featureCodeEdit.kind === 'unselected'
+                ? null
+                : this._featureCodeEdit.featureTag;
+        if (this._featureCodeEdit.kind === 'dirty-debouncing') {
+            this.transitionFeatureCodeEdit({
+                kind: 'dirty-debouncing',
+                item,
+                featureTag,
+                timer: this._featureCodeEdit.timer
+            });
+        } else {
+            this.transitionFeatureCodeEdit({
+                kind: 'clean',
+                item,
+                featureTag
+            });
+        }
+    }
+
+    /** @internal Compatibility projection over `_featureCodeEdit`. */
+    private get selectedFeatureTag(): string | null {
+        return this._featureCodeEdit.kind === 'unselected'
+            ? null
+            : this._featureCodeEdit.featureTag;
+    }
+
+    private set selectedFeatureTag(tag: string | null) {
+        if (this._featureCodeEdit.kind === 'unselected') {
+            return;
+        }
+        this._featureCodeEdit = {
+            ...this._featureCodeEdit,
+            featureTag: tag
+        };
+    }
+
+    /** @internal Compatibility projection over `_featureCodeEdit`. */
+    private get featureCodeDirty(): boolean {
+        return this._featureCodeEdit.kind === 'dirty-debouncing';
+    }
+
+    private set featureCodeDirty(dirty: boolean) {
+        if (this._featureCodeEdit.kind === 'unselected') {
+            return;
+        }
+        if (dirty) {
+            if (this._featureCodeEdit.kind === 'clean') {
+                this.transitionFeatureCodeEdit({
+                    kind: 'dirty-debouncing',
+                    item: this._featureCodeEdit.item,
+                    featureTag: this._featureCodeEdit.featureTag,
+                    timer: null
+                });
+            }
+        } else if (this._featureCodeEdit.kind === 'dirty-debouncing') {
+            this.transitionFeatureCodeEdit({
+                kind: 'clean',
+                item: this._featureCodeEdit.item,
+                featureTag: this._featureCodeEdit.featureTag
+            });
+        }
+    }
     private prefixListItems: Map<string, HTMLElement> = new Map();
     private classListItems: Map<string, HTMLElement> = new Map();
     private featureListItems: Map<number, HTMLElement> = new Map();
@@ -1531,7 +1663,6 @@ class FontInfoManager {
         onReorder: (fromIndex, insertionIndex) =>
             this.reorderFeaturesList(fromIndex, insertionIndex)
     });
-    private featureCodeDirty = false;
     private pluginSettingsOpenId: string | null = null;
     private pendingGeneratedFeatureReveal = false;
     private featureContextMenu: TippyInstance | null = null;
@@ -1557,7 +1688,6 @@ class FontInfoManager {
     private aceLineWidgetsCtor: any = null;
     private featureErrorTarget: SidebarFeatureErrorTarget | null = null;
     private featureErrorIssue: FeatureErrorSpanIssue | null = null;
-    private featureCodeCommitDebounceTimer: number | null = null;
 
     init() {
         const viewContent = document.querySelector(
@@ -10462,6 +10592,7 @@ class FontInfoManager {
 
         let codeData: Babelfont.PossiblyAutomaticCode | undefined;
         let label = '';
+        let nextFeatureTag: string | null = null;
 
         // Get the code data based on type
         if (type === 'prefix') {
@@ -10479,12 +10610,16 @@ class FontInfoManager {
             const [tag, code] = features[key];
             codeData = code;
             label = `feature: ${tag}`;
-            this.selectedFeatureTag = tag;
+            nextFeatureTag = tag;
         }
 
         if (!codeData) return;
 
-        this.selectedItem = { type, key };
+        this.transitionFeatureCodeEdit({
+            kind: 'clean',
+            item: { type, key },
+            featureTag: nextFeatureTag
+        });
 
         // Update all list item states
         this.prefixListItems.forEach((item) =>
@@ -10584,23 +10719,46 @@ class FontInfoManager {
      * Clear any pending delayed feature-code commit.
      */
     private clearFeatureCodeCommitDebounce() {
-        if (this.featureCodeCommitDebounceTimer === null) {
+        if (
+            this._featureCodeEdit.kind !== 'dirty-debouncing' ||
+            this._featureCodeEdit.timer === null
+        ) {
             return;
         }
 
-        clearTimeout(this.featureCodeCommitDebounceTimer);
-        this.featureCodeCommitDebounceTimer = null;
+        clearTimeout(this._featureCodeEdit.timer);
+        this._featureCodeEdit = {
+            ...this._featureCodeEdit,
+            timer: null
+        };
     }
 
     /**
      * Schedule a feature-code commit after typing settles.
      */
     private scheduleFeatureCodeCommitDebounce() {
-        this.clearFeatureCodeCommitDebounce();
-        this.featureCodeCommitDebounceTimer = window.setTimeout(() => {
-            this.featureCodeCommitDebounceTimer = null;
+        if (this._featureCodeEdit.kind === 'unselected') {
+            return;
+        }
+        const { item, featureTag } = this._featureCodeEdit;
+        const timer = window.setTimeout(() => {
+            if (
+                this._featureCodeEdit.kind === 'dirty-debouncing' &&
+                this._featureCodeEdit.timer === timer
+            ) {
+                this._featureCodeEdit = {
+                    ...this._featureCodeEdit,
+                    timer: null
+                };
+            }
             this.commitFeatureCodeChanges();
         }, FEATURE_CODE_COMPILE_DEBOUNCE_MS);
+        this.transitionFeatureCodeEdit({
+            kind: 'dirty-debouncing',
+            item,
+            featureTag,
+            timer
+        });
     }
 
     private onFeatureCodeChanged() {

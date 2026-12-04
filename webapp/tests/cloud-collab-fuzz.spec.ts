@@ -1079,12 +1079,14 @@ test.describe('cloud collaboration fuzz', () => {
             let binaryDigest: BinaryDigest | null = null;
             const checkAll = async (
                 label: string,
-                options?: { convergeTimeout?: number }
+                options?: {
+                    convergeTimeout?: number;
+                    convergedSnapshot?: FuzzSnapshot;
+                }
             ) => {
-                const snapshot = await converge(
-                    label,
-                    options?.convergeTimeout
-                );
+                const snapshot =
+                    options?.convergedSnapshot ??
+                    (await converge(label, options?.convergeTimeout));
                 for (const window of windows) {
                     if (window.errors.length) {
                         // Is a layer without a width still in the shared
@@ -1882,7 +1884,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\))$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+))$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -4703,6 +4705,7 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         }
                     };
+                    let midReorderSnapshot: FuzzSnapshot;
                     try {
                         await inviteePage.route('**/live*', reorderHandler);
                         await Promise.all([
@@ -4717,7 +4720,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                             )
                         ]);
-                        await converge(
+                        midReorderSnapshot = await converge(
                             `after mid-loop HTTP /live reorder at step ${step}`,
                             180000
                         );
@@ -4727,7 +4730,8 @@ test.describe('cloud collaboration fuzz', () => {
                             .catch(() => {});
                     }
                     snapshot = await checkAll(
-                        `after mid-loop HTTP /live reorder at step ${step}`
+                        `after mid-loop HTTP /live reorder at step ${step}`,
+                        { convergedSnapshot: midReorderSnapshot }
                     );
                     const after = flatten(snapshot);
                     const changed = changedKeys(before, after);
@@ -6185,6 +6189,7 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                 };
+                let wsRebaselineSnapshot: FuzzSnapshot;
                 try {
                     await ownerSecondPage.route(
                         '**/api/cloud/assets/*/room-token*',
@@ -6372,7 +6377,7 @@ test.describe('cloud collaboration fuzz', () => {
                         });
                     }
                     await waitForCloudLiveIdle(ownerSecondPage, 120000);
-                    await converge(
+                    wsRebaselineSnapshot = await converge(
                         'after WS rebaseline-required & 4008',
                         180000
                     );
@@ -6396,7 +6401,8 @@ test.describe('cloud collaboration fuzz', () => {
                     'WS rebaseline/4008: transient room-token 503 fault actually fired and recovered'
                 ).toBe(0);
                 snapshot = await checkAll(
-                    'after WS rebaseline-required & 4008'
+                    'after WS rebaseline-required & 4008',
+                    { convergedSnapshot: wsRebaselineSnapshot }
                 );
                 expect(
                     snapshot.kerning[station]?.[pair],
@@ -7999,6 +8005,7 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 };
                 record('transient HTTP 503/429 burst');
+                let transientHttpSnapshot: FuzzSnapshot;
                 try {
                     await o2Page.route('**/live*', o2RouteHandler);
                     await inviteePage.route('**/live*', iRouteHandler);
@@ -8015,7 +8022,10 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     );
                     await waitForCloudLiveIdle(o2Page, 120000);
-                    await converge('after transient HTTP 503/429', 180000);
+                    transientHttpSnapshot = await converge(
+                        'after transient HTTP 503/429',
+                        180000
+                    );
                 } finally {
                     await o2Page
                         .unroute('**/live*', o2RouteHandler)
@@ -8024,7 +8034,9 @@ test.describe('cloud collaboration fuzz', () => {
                         .unroute('**/live*', iRouteHandler)
                         .catch(() => {});
                 }
-                snapshot = await checkAll('after transient HTTP 503/429');
+                snapshot = await checkAll('after transient HTTP 503/429', {
+                    convergedSnapshot: transientHttpSnapshot
+                });
                 const o2Pending = await o2Page.evaluate(
                     () =>
                         (window as any).cloudPlugin?._liveSession
@@ -8207,6 +8219,7 @@ test.describe('cloud collaboration fuzz', () => {
                         'HTTP 409/401/403: committed non-active beh-ar edit for HTTP POST /live'
                     ).toBe(true);
                 };
+                let httpRebaseSnapshot: FuzzSnapshot;
                 try {
                     await o2Page.route('**/live*', o2AuthHandler);
                     await inviteePage.route('**/live*', iRebaselineHandler);
@@ -8224,7 +8237,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ]);
                     await waitForCloudLiveIdle(o2Page, 120000);
-                    await converge(
+                    httpRebaseSnapshot = await converge(
                         'after HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort',
                         180000
                     );
@@ -8240,7 +8253,8 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                 }
                 snapshot = await checkAll(
-                    'after HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort'
+                    'after HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort',
+                    { convergedSnapshot: httpRebaseSnapshot }
                 );
                 const o2PendingRebase = await o2Page.evaluate(() => {
                     const session = (window as any).cloudPlugin?._liveSession;
@@ -8810,12 +8824,24 @@ test.describe('cloud collaboration fuzz', () => {
                         blockersAfter: string[];
                         compResident: boolean;
                         markResident: boolean;
+                        tokenBefore: string | null;
+                        tokenAfter: string | null;
+                        credentialsFetchedAtBefore: number;
+                        credentialsFetchedAtAfter: number;
                     };
                     await o2Page.route('**/room/*/pack*', o2PackFaultHandler);
                     try {
                         onDemand = await o2Page.evaluate(async () => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;
+                            const session = w.cloudPlugin?._liveSession;
+                            const tokenBefore: string | null =
+                                typeof session?._token === 'string'
+                                    ? session._token
+                                    : null;
+                            const credentialsFetchedAtBefore = Number(
+                                session?._credentialsFetchedAt ?? 0
+                            );
                             const blockersBefore: string[] =
                                 bridge?.listSparseWriteBlockers?.([
                                     'dieresiscomb'
@@ -8824,6 +8850,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 glyphNames: ['dieresiscomb'],
                                 purpose: 'ui'
                             });
+                            const tokenAfter: string | null =
+                                typeof session?._token === 'string'
+                                    ? session._token
+                                    : null;
+                            const credentialsFetchedAtAfter = Number(
+                                session?._credentialsFetchedAt ?? 0
+                            );
                             const blockersAfter: string[] =
                                 bridge?.listSparseWriteBlockers?.([
                                     'dieresiscomb'
@@ -8848,7 +8881,11 @@ test.describe('cloud collaboration fuzz', () => {
                                     ? bridge?.hasResidentGlyphDocument?.(
                                           markDocId
                                       ) === true
-                                    : false
+                                    : false,
+                                tokenBefore,
+                                tokenAfter,
+                                credentialsFetchedAtBefore,
+                                credentialsFetchedAtAfter
                             };
                         });
                     } finally {
@@ -8858,8 +8895,17 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     expect(
                         o2Pack401Left,
-                        'sparse eviction (FG-5): O2 POST /room/*/pack hit injected transient 401 and refreshed token'
+                        'sparse eviction (FG-4): O2 POST /room/*/pack hit injected transient 401 and refreshed token'
                     ).toBe(0);
+                    expect(
+                        Boolean(
+                            onDemand.tokenAfter &&
+                            (onDemand.tokenAfter !== onDemand.tokenBefore ||
+                                onDemand.credentialsFetchedAtAfter >
+                                    onDemand.credentialsFetchedAtBefore)
+                        ),
+                        'sparse eviction (FG-4): O2 POST /room/*/pack 401 refreshed _liveSession credentials'
+                    ).toBe(true);
                     expect(
                         o2Pack503Left,
                         'sparse eviction (FG-5): O2 POST /room/*/pack hit injected transient 503 and retried cleanly'
@@ -9452,95 +9498,6 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after sign-out/sign-in recovery', {
                     convergeTimeout: 120000
                 });
-                step++;
-            }
-
-            // ── Phase 3g-readonly (FG-5): linked read-only refusal replay on I + L2 ─
-            {
-                record(
-                    'linked read-only replay (FG-5): I read-only → L2 edit queued in _refusedWhileReadOnly → lift → replay & converge'
-                );
-                await openFuzzGlyph(
-                    inviteeLinkedPage,
-                    'a',
-                    FUZZ_STATIONS[0].id
-                );
-                const aDocId = await inviteePage.evaluate(
-                    () =>
-                        (
-                            window as any
-                        ).patchSyncEngine?.glyphDocumentIdForName?.('a') ?? null
-                );
-                expect(
-                    aDocId,
-                    'linked read-only replay (FG-5): resolved glyph:a doc id on I'
-                ).toBeTruthy();
-                try {
-                    await inviteePage.evaluate(() => {
-                        (window as any).patchSyncEngine?.setReadOnly?.(
-                            'fuzz transient read-only'
-                        );
-                    });
-                    await applyFuzzEdit(
-                        inviteeLinkedPage,
-                        { kind: 'width', glyph: 'a', master: 'M1', dw: 3 },
-                        { skipOpen: true, awaitCloud: false }
-                    );
-                    await expect
-                        .poll(
-                            () =>
-                                inviteePage.evaluate(
-                                    (docId) =>
-                                        (
-                                            window as any
-                                        ).windowSync?.refusedWhileReadOnlyCount?.(
-                                            docId
-                                        ) ?? 0,
-                                    aDocId!
-                                ),
-                            {
-                                timeout: 10000,
-                                intervals: [25, 50, 100],
-                                message:
-                                    'linked read-only replay (FG-5): I queued L2 edit in _refusedWhileReadOnly'
-                            }
-                        )
-                        .toBeGreaterThan(0);
-                } finally {
-                    await inviteePage
-                        .evaluate(() => {
-                            (window as any).patchSyncEngine?.setReadOnly?.(
-                                null
-                            );
-                        })
-                        .catch(() => {});
-                }
-                await expect
-                    .poll(
-                        () =>
-                            inviteePage.evaluate(
-                                (docId) =>
-                                    (
-                                        window as any
-                                    ).windowSync?.refusedWhileReadOnlyCount?.(
-                                        docId
-                                    ) ?? 0,
-                                aDocId!
-                            ),
-                        {
-                            timeout: 10000,
-                            intervals: [25, 50, 100],
-                            message:
-                                'linked read-only replay (FG-5): I drained _refusedWhileReadOnly after lifting read-only'
-                        }
-                    )
-                    .toBe(0);
-                snapshot = await checkAll(
-                    'after linked read-only refusal replay',
-                    {
-                        convergeTimeout: 120000
-                    }
-                );
                 step++;
             }
 

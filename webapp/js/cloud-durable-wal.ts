@@ -247,6 +247,8 @@ export class CloudDurableWal {
     private _recoverPromise: Promise<boolean> | null = null;
     /** Bumped on `close()`/`_resetDb()` so an in-flight `indexedDB.open` never leaks its handle. */
     private _openGeneration = 0;
+    /** Active readwrite DB operations; defers post-close `_resetDb()` until all finish. */
+    private _activeDbOps = 0;
     /**
      * Another tab on the same font loads the same rows. When one tab drops a
      * row, the others hear it here, so their pending count and unload prompt
@@ -878,8 +880,9 @@ export class CloudDurableWal {
     private async _putRows(
         rows: Array<CloudWalRecord & { key: string }>
     ): Promise<void> {
-        const db = await this._ensureDb({ allowWhenClosed: true });
+        this._activeDbOps += 1;
         try {
+            const db = await this._ensureDb({ allowWhenClosed: true });
             await new Promise<void>((resolve, reject) => {
                 const tx = db.transaction(STORE, 'readwrite');
                 const store = tx.objectStore(STORE);
@@ -891,7 +894,8 @@ export class CloudDurableWal {
                 tx.onabort = () => reject(tx.error);
             });
         } finally {
-            if (this._closed) {
+            this._activeDbOps -= 1;
+            if (this._closed && this._activeDbOps === 0) {
                 this._resetDb();
             }
         }
@@ -907,7 +911,9 @@ export class CloudDurableWal {
                 await this._putRows(rows);
                 return;
             } catch (error) {
-                this._resetDb();
+                if (this._activeDbOps === 0) {
+                    this._resetDb();
+                }
                 if (
                     attempt >= limit ||
                     this._closed ||
@@ -1154,8 +1160,9 @@ export class CloudDurableWal {
     }
 
     private async _deleteKeys(keys: string[]): Promise<void> {
-        const db = await this._ensureDb({ allowWhenClosed: true });
+        this._activeDbOps += 1;
         try {
+            const db = await this._ensureDb({ allowWhenClosed: true });
             await new Promise<void>((resolve, reject) => {
                 const tx = db.transaction(STORE, 'readwrite');
                 const store = tx.objectStore(STORE);
@@ -1167,7 +1174,8 @@ export class CloudDurableWal {
                 tx.onabort = () => reject(tx.error);
             });
         } finally {
-            if (this._closed) {
+            this._activeDbOps -= 1;
+            if (this._closed && this._activeDbOps === 0) {
                 this._resetDb();
             }
         }
@@ -1179,7 +1187,9 @@ export class CloudDurableWal {
                 await this._deleteKeys(keys);
                 return;
             } catch (error) {
-                this._resetDb();
+                if (this._activeDbOps === 0) {
+                    this._resetDb();
+                }
                 if (attempt >= 2 || this._closed) {
                     throw error;
                 }
@@ -1272,12 +1282,14 @@ export class CloudDurableWal {
             kind: 'closed',
             loaded: this._lifecycle.loaded
         });
-        this._openGeneration += 1;
-        if (this._db) {
-            this._db.close();
-            this._db = null;
+        if (this._activeDbOps === 0) {
+            this._openGeneration += 1;
+            if (this._db) {
+                this._db.close();
+                this._db = null;
+            }
+            this._openPromise = null;
         }
-        this._openPromise = null;
         this._peerChannel?.close();
         this._peerChannel = null;
         this._changeListeners.clear();

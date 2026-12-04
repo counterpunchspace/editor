@@ -2267,6 +2267,7 @@ export type CloudAdapterOptions = {
     wal?: CloudDurableWal;
     refreshCredentials?: (options?: {
         force?: boolean;
+        staleToken?: string;
     }) => Promise<{ token: string; roomUrl: string }>;
     /**
      * The room refused an edit because this user may no longer write. The

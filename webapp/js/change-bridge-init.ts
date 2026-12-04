@@ -1671,6 +1671,34 @@ function cascadeTargetKey(target: CascadeDrawingTarget): string {
  * sender did, in this window’s model and without recording. Returns the
  * resident drawings whose data changed: those now run ahead of the documents.
  */
+function isGlyphResidentInBridge(
+    bridge: PatchSyncEngine,
+    glyphName: string
+): boolean {
+    const documentId = bridge.glyphDocumentIdForName(glyphName);
+    return !!documentId && bridge.hasResidentGlyphDocument(documentId);
+}
+
+function collectDependentGlyphNames(
+    fontModel:
+        | {
+              collectComponentDependentGlyphs?: (
+                  names: Set<string>
+              ) => string[];
+              collectMetricsKeyDependentGlyphs?: (
+                  names: Set<string>
+              ) => string[];
+          }
+        | null
+        | undefined,
+    seeds: Set<string>
+): Set<string> {
+    return new Set<string>([
+        ...(fontModel?.collectComponentDependentGlyphs?.(seeds) ?? []),
+        ...(fontModel?.collectMetricsKeyDependentGlyphs?.(seeds) ?? [])
+    ]);
+}
+
 export function recomposeCollaboratorCascade(
     bridge: PatchSyncEngine,
     sources: CascadeSource[]
@@ -1681,10 +1709,6 @@ export function recomposeCollaboratorCascade(
     }
     const sourceKeys = new Set(sources.map(cascadeTargetKey));
     const sourceGlyphNames = new Set(sources.map((s) => s.glyphName));
-    const isResident = (glyphName: string): boolean => {
-        const documentId = bridge.glyphDocumentIdForName(glyphName);
-        return !!documentId && bridge.hasResidentGlyphDocument(documentId);
-    };
     const readDrawingData = (drawing: any): unknown => {
         if (!drawing) {
             return null;
@@ -1697,12 +1721,7 @@ export function recomposeCollaboratorCascade(
     };
 
     // What the cascade may change, as it is now.
-    const candidates = new Set<string>([
-        ...(fontModel.collectComponentDependentGlyphs?.(sourceGlyphNames) ??
-            []),
-        ...(fontModel.collectMetricsKeyDependentGlyphs?.(sourceGlyphNames) ??
-            [])
-    ]);
+    const candidates = collectDependentGlyphNames(fontModel, sourceGlyphNames);
     const readDrawingStationId = (
         drawing: { station?: string | { master?: string } } | null | undefined
     ): string | null => {
@@ -1730,7 +1749,10 @@ export function recomposeCollaboratorCascade(
     }
     const before = new Map<string, unknown>();
     for (const glyphName of candidates) {
-        if (sourceGlyphNames.has(glyphName) || !isResident(glyphName)) {
+        if (
+            sourceGlyphNames.has(glyphName) ||
+            !isGlyphResidentInBridge(bridge, glyphName)
+        ) {
             continue;
         }
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
@@ -1791,7 +1813,7 @@ export function recomposeCollaboratorCascade(
     }
 
     const changed = [...recomposed.values()].filter((target) => {
-        if (!isResident(target.glyphName)) {
+        if (!isGlyphResidentInBridge(bridge, target.glyphName)) {
             return false;
         }
         const key = cascadeTargetKey(target);
@@ -1876,12 +1898,10 @@ export function recomposeForSettle(
     );
     const fontModel = window.fontManager?.currentFont?.fontModel as any;
     const writtenGlyphNames = new Set(writtenTargets.map((t) => t.glyphName));
-    const builtOnWritten = new Set<string>([
-        ...(fontModel?.collectComponentDependentGlyphs?.(writtenGlyphNames) ??
-            []),
-        ...(fontModel?.collectMetricsKeyDependentGlyphs?.(writtenGlyphNames) ??
-            [])
-    ]);
+    const builtOnWritten = collectDependentGlyphNames(
+        fontModel,
+        writtenGlyphNames
+    );
     const write: CascadeDrawingTarget[] = [];
     const putBack: CascadeDrawingTarget[] = [];
     for (const target of changed) {
@@ -1924,10 +1944,6 @@ export function recomposeStaleComposites(
     // Held here. A document can never wait for updates it did not
     // receive: the integrity gate refuses such an update and marks the
     // document broken instead of applying part of it.
-    const isResident = (glyphName: string): boolean => {
-        const documentId = bridge.glyphDocumentIdForName(glyphName);
-        return !!documentId && bridge.hasResidentGlyphDocument(documentId);
-    };
     const references = (drawing: any): string[] =>
         ((drawing?.components ?? []) as Array<{ reference?: unknown }>)
             .map((component) => component?.reference)
@@ -1935,27 +1951,35 @@ export function recomposeStaleComposites(
                 (reference): reference is string =>
                     typeof reference === 'string'
             );
-    // Components before the composites built on them.
-    const depths = new Map<string, number>();
-    const depthInner = (
+    // Single memoized DFS computing both component-nesting depth (components
+    // before composites) and transitive residency closure.
+    const graphInfo = new Map<
+        string,
+        { depth: number; allResident: boolean }
+    >();
+    const inspectInner = (
         glyphName: string,
         seen: Set<string>
-    ): { value: number; cyclic: boolean } => {
-        const known = depths.get(glyphName);
+    ): { depth: number; allResident: boolean; cyclic: boolean } => {
+        const known = graphInfo.get(glyphName);
         if (known !== undefined) {
-            return { value: known, cyclic: false };
+            return { ...known, cyclic: false };
         }
         if (seen.has(glyphName)) {
-            return { value: 0, cyclic: true };
+            return { depth: 0, allResident: true, cyclic: true };
         }
         seen.add(glyphName);
-        let result = 0;
+        let depth = 0;
+        let allResident = isGlyphResidentInBridge(bridge, glyphName);
         let cyclic = false;
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
             for (const reference of references(drawing)) {
-                const sub = depthInner(reference, seen);
-                result = Math.max(result, sub.value + 1);
+                const sub = inspectInner(reference, seen);
+                depth = Math.max(depth, sub.depth + 1);
+                if (!sub.allResident) {
+                    allResident = false;
+                }
                 if (sub.cyclic) {
                     cyclic = true;
                 }
@@ -1963,60 +1987,22 @@ export function recomposeStaleComposites(
         }
         seen.delete(glyphName);
         if (!cyclic) {
-            depths.set(glyphName, result);
+            graphInfo.set(glyphName, { depth, allResident });
         }
-        return { value: result, cyclic };
+        return { depth, allResident, cyclic };
     };
-    const depth = (glyphName: string): number =>
-        depthInner(glyphName, new Set<string>()).value;
-    const candidates = [...names]
-        .filter((glyphName) => isResident(glyphName) && depth(glyphName) > 0)
-        .sort((left, right) => depth(left) - depth(right));
-    const residentClosure = new Map<string, boolean>();
-    const builtFromResidentInner = (
-        glyphName: string,
-        seen: Set<string>
-    ): { value: boolean; cyclic: boolean } => {
-        const known = residentClosure.get(glyphName);
-        if (known !== undefined) {
-            return { value: known, cyclic: false };
+    const candidateInfos: Array<{ glyphName: string; depth: number }> = [];
+    for (const glyphName of names) {
+        const info = inspectInner(glyphName, new Set<string>());
+        if (info.allResident && info.depth > 0) {
+            candidateInfos.push({ glyphName, depth: info.depth });
         }
-        if (seen.has(glyphName)) {
-            return { value: true, cyclic: true };
-        }
-        seen.add(glyphName);
-        let result = isResident(glyphName);
-        let cyclic = false;
-        for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
-            []) {
-            for (const reference of references(drawing)) {
-                if (!result) {
-                    break;
-                }
-                const sub = builtFromResidentInner(reference, seen);
-                result = sub.value;
-                if (sub.cyclic) {
-                    cyclic = true;
-                }
-            }
-        }
-        seen.delete(glyphName);
-        if (!cyclic) {
-            residentClosure.set(glyphName, result);
-        }
-        return { value: result, cyclic };
-    };
-    const builtFromResident = (glyphName: string): boolean =>
-        builtFromResidentInner(glyphName, new Set<string>()).value;
+    }
+    candidateInfos.sort((left, right) => left.depth - right.depth);
     const skippedKeys = new Set(stillPending.map(cascadeTargetKey));
     const rebuilt: CascadeDrawingTarget[] = [];
     const sourceDataCache = new WeakMap<object, unknown>();
-    for (const glyphName of candidates) {
-        // Only from glyphs whose documents this window holds, at
-        // every level of nesting.
-        if (!builtFromResident(glyphName)) {
-            continue;
-        }
+    for (const { glyphName } of candidateInfos) {
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
             const target = { glyphName, layerId: String(drawing?.id ?? '') };

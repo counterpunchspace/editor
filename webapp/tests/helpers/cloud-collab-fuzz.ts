@@ -736,7 +736,7 @@ export async function loadCatalogGlyphs(page: Page): Promise<string[]> {
         const fontJson = bridge?._fontJson;
         const catalog =
             fontJson?.glyphCatalog ??
-            fontJson?.format_specific?.['com.counterpunch.cloud']
+            fontJson?.format_specific?.['space.counterpunch.cloud']
                 ?.glyphCatalog ??
             {};
         const names = Object.values(catalog as Record<string, any>)

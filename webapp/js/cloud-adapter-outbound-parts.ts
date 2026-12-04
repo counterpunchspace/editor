@@ -232,19 +232,6 @@ export class CloudPartedInboundBuffer {
             : null;
     }
 
-    /** Whether this row continues or completes every edit now held. */
-    continuesHeld(
-        envelopes: CollaborationMessageEnvelope[] | undefined
-    ): boolean {
-        if (!this._held.size) {
-            return true;
-        }
-        const key =
-            CloudPartedInboundBuffer.leadingPartKey(envelopes) ??
-            CloudPartedInboundBuffer.lastPartKey(envelopes);
-        return key !== null && this._held.size === 1 && this._held.has(key);
-    }
-
     /**
      * Every held edit, merged in the order it was held, and empties the
      * buffer. Null when nothing is held.

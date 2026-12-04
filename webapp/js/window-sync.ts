@@ -1396,6 +1396,11 @@ export class WindowSync {
      * window must never start from a copy with a hole.
      */
     private _encodeWholeDocument(documentId: string): Uint8Array | undefined {
+        if (typeof this._bridge.encodeVerifiedDocumentState === 'function') {
+            return this._bridge.encodeVerifiedDocumentState(documentId, {
+                copyBytes: false
+            });
+        }
         const bytes = this._bridge.encodeDocumentState?.(documentId);
         if (bytes?.byteLength) {
             assertEncodableDocumentState(bytes, documentId);

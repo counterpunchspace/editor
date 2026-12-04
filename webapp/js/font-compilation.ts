@@ -1729,14 +1729,14 @@ export class FontCompilation {
             tail: nextTail
         };
 
-        void settledNext.then(
+        void nextTail.then(
             () => {
                 const cur = this._docSyncChainState;
                 if (cur.epoch !== startEpoch || cur.kind !== 'syncing') {
                     return;
                 }
                 const remaining = Math.max(0, cur.pendingCount - 1);
-                if (remaining === 0) {
+                if (remaining === 0 && cur.tail === nextTail) {
                     this._docSyncChainState = {
                         kind: 'idle',
                         epoch: startEpoch
@@ -1754,20 +1754,13 @@ export class FontCompilation {
                     return;
                 }
                 const remaining = Math.max(0, cur.pendingCount - 1);
-                if (remaining === 0) {
-                    if (cur.tail === nextTail) {
-                        this._docSyncChainState = {
-                            kind: 'failed',
-                            epoch: startEpoch,
-                            tail: nextTail,
-                            reason: failureReason
-                        };
-                    } else {
-                        this._docSyncChainState = {
-                            kind: 'idle',
-                            epoch: startEpoch
-                        };
-                    }
+                if (remaining === 0 && cur.tail === nextTail) {
+                    this._docSyncChainState = {
+                        kind: 'failed',
+                        epoch: startEpoch,
+                        tail: nextTail,
+                        reason: failureReason
+                    };
                 } else {
                     this._docSyncChainState = {
                         ...cur,

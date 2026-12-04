@@ -57,11 +57,24 @@ export type CompileFilterCacheState =
           anchorShifts?: CachedAnchorShift[];
       };
 
-const discovered: CompileFilterInfo[] = [];
+export type CompileFilterDiscoveryState =
+    | { kind: 'idle' }
+    | {
+          kind: 'discovering';
+          promise: Promise<CompileFilterInfo[]>;
+          previousFilters: CompileFilterInfo[];
+      }
+    | { kind: 'ready'; filters: CompileFilterInfo[] };
+
+let discoveryState: CompileFilterDiscoveryState = { kind: 'idle' };
 let compileFilterCacheState: CompileFilterCacheState = {
     kind: 'empty',
     epoch: 0
 };
+
+export function getCompileFilterDiscoveryState(): Readonly<CompileFilterDiscoveryState> {
+    return Object.freeze({ ...discoveryState });
+}
 
 export function getCompileFilterCacheState(): Readonly<CompileFilterCacheState> {
     return Object.freeze({ ...compileFilterCacheState });
@@ -208,37 +221,90 @@ export function setLinkedCompileFilters(
     }));
 }
 
+function currentDiscoveredFilters(): CompileFilterInfo[] {
+    if (discoveryState.kind === 'ready') {
+        return discoveryState.filters;
+    }
+    if (discoveryState.kind === 'discovering') {
+        return discoveryState.previousFilters;
+    }
+    return [];
+}
+
 export function discoveredCompileFilters(): CompileFilterInfo[] {
-    return discovered.slice();
+    return currentDiscoveredFilters().slice();
+}
+
+function getCurrentDiscoveryState(): CompileFilterDiscoveryState {
+    return discoveryState;
 }
 
 export async function discoverCompileFilters(): Promise<CompileFilterInfo[]> {
+    if (discoveryState.kind === 'discovering') {
+        return discoveryState.promise;
+    }
     const python = pyodide();
     if (!python || !hasPythonGlobal(python, '_cp_compile_filters_discover')) {
-        return discovered;
-    }
-    const raw = await runHostPythonAsync('_cp_compile_filters_discover()');
-    const parsed = JSON.parse(String(raw)) as CompileFilterInfo[];
-    if (!Array.isArray(parsed)) {
         return discoveredCompileFilters();
     }
-    discovered.splice(
-        0,
-        discovered.length,
-        ...parsed.map((item) => ({
-            ...item,
-            name:
-                typeof item.name === 'string' && item.name.trim()
-                    ? item.name.trim()
-                    : item.id,
-            description:
-                typeof item.description === 'string'
-                    ? item.description.trim()
-                    : ''
-        }))
-    );
-    window.dispatchEvent(new CustomEvent('compilefiltersregistered'));
-    return discoveredCompileFilters();
+    const previousFilters = currentDiscoveredFilters();
+    let run!: Promise<CompileFilterInfo[]>;
+    run = (async (): Promise<CompileFilterInfo[]> => {
+        try {
+            const raw = await runHostPythonAsync(
+                '_cp_compile_filters_discover()'
+            );
+            const parsed = JSON.parse(String(raw)) as CompileFilterInfo[];
+            if (!Array.isArray(parsed)) {
+                discoveryState =
+                    previousFilters.length > 0
+                        ? { kind: 'ready', filters: previousFilters }
+                        : { kind: 'idle' };
+                return discoveredCompileFilters();
+            }
+            const nextFilters = parsed.map((item) => ({
+                ...item,
+                name:
+                    typeof item.name === 'string' && item.name.trim()
+                        ? item.name.trim()
+                        : item.id,
+                description:
+                    typeof item.description === 'string'
+                        ? item.description.trim()
+                        : ''
+            }));
+            discoveryState = { kind: 'ready', filters: nextFilters };
+            window.dispatchEvent(new CustomEvent('compilefiltersregistered'));
+            return nextFilters.slice();
+        } catch (error) {
+            const current = getCurrentDiscoveryState();
+            if (current.kind === 'discovering' && current.promise === run) {
+                discoveryState =
+                    previousFilters.length > 0
+                        ? { kind: 'ready', filters: previousFilters }
+                        : { kind: 'idle' };
+            }
+            throw error;
+        }
+    })();
+    discoveryState = {
+        kind: 'discovering',
+        promise: run,
+        previousFilters
+    };
+    return run;
+}
+
+export async function ensureCompileFiltersDiscovered(): Promise<
+    CompileFilterInfo[]
+> {
+    if (discoveryState.kind === 'ready') {
+        return discoveryState.filters.slice();
+    }
+    if (discoveryState.kind === 'discovering') {
+        return discoveryState.promise;
+    }
+    return discoverCompileFilters();
 }
 
 let legacyGuidesRetiredFor: unknown = null;
@@ -440,9 +506,7 @@ export async function onCompileFilterGuideChange(
     ) {
         return false;
     }
-    if (discovered.length === 0) {
-        await discoverCompileFilters();
-    }
+    const filters = await ensureCompileFiltersDiscovered();
     const bridge = (
         window as unknown as {
             patchSyncEngine?: {
@@ -466,7 +530,7 @@ export async function onCompileFilterGuideChange(
     });
     let wrote = false;
     try {
-        for (const info of discovered) {
+        for (const info of filters) {
             if (!ids.includes(info.id) || !info.hasGuide) {
                 continue;
             }
@@ -896,9 +960,7 @@ export async function queryTransientAnchors(
         return [];
     }
     await retireLegacyCompileFilterGuides();
-    if (discovered.length === 0) {
-        await discoverCompileFilters();
-    }
+    await ensureCompileFiltersDiscovered();
     const raw = await runHostPythonAsync(
         `_cp_compile_filter_transient_anchors(${pythonString(glyphName)}, ${pythonString(drawingId)})`
     );
@@ -1251,10 +1313,8 @@ export async function prepareCompileFilters(
     if (!hasPythonGlobal(pyodide(), '_cp_compile_filters_run')) {
         return { drawingUpdates: [], features: '' };
     }
-    if (discovered.length === 0) {
-        await discoverCompileFilters();
-    }
-    const active = discovered.filter((info) => ids.includes(info.id));
+    const filters = await ensureCompileFiltersDiscovered();
+    const active = filters.filter((info) => ids.includes(info.id));
     if (active.length === 0) {
         return { drawingUpdates: [], features: '' };
     }

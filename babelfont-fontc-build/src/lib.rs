@@ -3271,7 +3271,6 @@ fn collect_fea_parse_universe_names_from_caches(font: &babelfont::Font) -> Vec<S
 /// It is told apart from a real glyph set not to export by this key alone.
 const FEA_PARSE_STUB_KEY: &str = "counterpunch.feaParseStub";
 
-#[cfg(test)]
 fn is_fea_parse_stub(glyph: &Glyph) -> bool {
     glyph.format_specific.contains_key(FEA_PARSE_STUB_KEY)
 }
@@ -3306,8 +3305,8 @@ fn prepare_font_for_layout_subset_from_caches(font: &mut babelfont::Font) {
     inject_stub_glyphs_for_fea_parse(font, &names);
 }
 
-fn drop_fea_parse_stub_glyphs(font: &mut babelfont::Font, real_names: &HashSet<SmolStr>) {
-    font.glyphs.retain(|glyph| real_names.contains(&glyph.name));
+fn drop_fea_parse_stub_glyphs(font: &mut babelfont::Font) {
+    font.glyphs.retain(|glyph| !is_fea_parse_stub(glyph));
 }
 
 /// C1: Apply RetainGlyphs to `font` using the cached FEA string to re-parse a
@@ -3318,7 +3317,6 @@ fn subset_font_using_cached_fea(
     font: &mut babelfont::Font,
     closure_subset: &[String],
 ) -> Result<(), JsValue> {
-    let real_names: HashSet<SmolStr> = font.glyphs.iter().map(|glyph| glyph.name.clone()).collect();
     // Only glyph names are read from caches (never cloning canonical JSON or
     // nesting CANONICAL_JSON_CACHE -> Y_DOC locks).
     let universe_names = collect_fea_parse_universe_names_from_caches(font);
@@ -3326,7 +3324,7 @@ fn subset_font_using_cached_fea(
     RetainGlyphs::new(closure_subset.to_vec())
         .apply(font)
         .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
-    drop_fea_parse_stub_glyphs(font, &real_names);
+    drop_fea_parse_stub_glyphs(font);
     Ok(())
 }
 
@@ -5803,8 +5801,6 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
 
         let _subset_span = PerfSpan::start("compile_babelfont.extract_subset_options");
         let _retain_span = PerfSpan::start("compile_babelfont.retain_glyphs");
-        let real_names: HashSet<SmolStr> =
-            font.glyphs.iter().map(|glyph| glyph.name.clone()).collect();
         prepare_font_for_layout_subset(&mut font, Some(&json_value));
         // Free the intermediate JSON DOM before RetainGlyphs and fontc run.
         drop(json_value);
@@ -5812,7 +5808,7 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
         subsetter
             .apply(&mut font)
             .map_err(|e| JsValue::from_str(&format!("Subsetting failed: {:?}", e)))?;
-        drop_fea_parse_stub_glyphs(&mut font, &real_names);
+        drop_fea_parse_stub_glyphs(&mut font);
         drop(_retain_span);
         drop(_subset_span);
         font
@@ -8500,13 +8496,25 @@ fn refresh_masters_related_caches_from_json(
         == FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
     let mut patched_font_cache = false;
     if let Some(masters) = parsed_masters {
-        if let Some((_, ref mut cached_epoch, ref mut subset_font)) =
-            *lock_unpoisoned(&SUBSET_FONT_CACHE)
         {
-            subset_font.masters = clone_pruned_masters_for_subset(&masters, subset_font);
-            let next_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
-            *cached_epoch = next_epoch;
-            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
+            let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
+            if let Some((_, ref mut cached_epoch, ref mut subset_font)) = *subset_guard {
+                let same_station_topology = subset_font.masters.len() == masters.len()
+                    && subset_font
+                        .masters
+                        .iter()
+                        .zip(masters.iter())
+                        .all(|(existing, incoming)| existing.id == incoming.id);
+                if same_station_topology {
+                    subset_font.masters = clone_pruned_masters_for_subset(&masters, subset_font);
+                    let next_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+                    *cached_epoch = next_epoch;
+                    SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
+                } else {
+                    *subset_guard = None;
+                    SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                }
+            }
         }
         if let Some(ref mut font_cache) = *lock_unpoisoned(&FONT_CACHE) {
             Arc::make_mut(font_cache).masters = masters;
@@ -9471,10 +9479,50 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         return serde_json::to_string(&result)
             .map_err(|e| JsValue::from_str(&format!("apply_yjs_update: result serialize: {}", e)));
     }
+    // -- 2. Parse JS-supplied update metadata BEFORE locking Y_DOC (CW-05) -
+    let (
+        mut changed_glyphs,
+        non_glyph_change_hints,
+        layer_targets,
+        mut glyph_renames,
+        invalidate_layout_closure,
+    ) = parse_apply_yjs_update_metadata(update_metadata_json);
+    let refresh_feature_caches = non_glyph_change_hints
+        .iter()
+        .any(|hint| hint == "feature-code");
+    let refresh_masters = non_glyph_change_hints.iter().any(|hint| hint == "masters");
+    let refresh_master_kerning = non_glyph_change_hints
+        .iter()
+        .any(|hint| hint == "kerning-value");
+    let refresh_kern_groups = non_glyph_change_hints
+        .iter()
+        .any(|hint| hint == "kerning-groups");
+    let top_level_keys: Vec<&str> = non_glyph_change_hints
+        .iter()
+        .filter_map(|hint| hint.strip_prefix("top-level:"))
+        .filter(|key| !key.is_empty())
+        .collect();
+    let refresh_axes = top_level_keys.iter().any(|key| *key == "axes");
+    let cache_neutral = non_glyph_change_hints
+        .iter()
+        .any(|hint| hint == "cache-neutral");
+    let is_purely_cache_neutral = cache_neutral
+        && changed_glyphs.is_empty()
+        && layer_targets.is_empty()
+        && glyph_renames.is_empty()
+        && !refresh_feature_caches
+        && !refresh_masters
+        && !refresh_master_kerning
+        && !refresh_kern_groups
+        && top_level_keys.is_empty();
+
     // Only drop active live-preview overlays once the packet is actually going
-    // to mutate worker Y.Doc state (never on skipped font-deps / catalog /
-    // uninitialized packets). Placed before locking Y_DOC / shards (CW-05).
-    clear_preview_overlay_internal();
+    // to mutate cached font state (never on skipped font-deps / catalog /
+    // uninitialized packets or purely cache-neutral updates). Placed before
+    // locking Y_DOC / shards (CW-05).
+    if !is_purely_cache_neutral {
+        clear_preview_overlay_internal();
+    }
     // Keep the worker doc installed in Y_DOC while mutating it. In wasm, a trap
     // inside apply_update can bypass our normal Result flow; if the doc has been
     // taken out of the global slot, the worker is stranded in
@@ -9482,30 +9530,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
     // Shard mutations run inside this closure BEFORE locking Y_DOC so any shard
     // error drops all mutex guards first and still runs reset_ydoc_set() below.
     let result = (|| -> Result<String, JsValue> {
-        // -- 2. Parse JS-supplied update metadata BEFORE locking Y_DOC (CW-05) -
-        let (
-            mut changed_glyphs,
-            non_glyph_change_hints,
-            layer_targets,
-            mut glyph_renames,
-            invalidate_layout_closure,
-        ) = parse_apply_yjs_update_metadata(update_metadata_json);
-        let refresh_feature_caches = non_glyph_change_hints
-            .iter()
-            .any(|hint| hint == "feature-code");
-        let refresh_masters = non_glyph_change_hints.iter().any(|hint| hint == "masters");
-        let refresh_master_kerning = non_glyph_change_hints
-            .iter()
-            .any(|hint| hint == "kerning-value");
-        let refresh_kern_groups = non_glyph_change_hints
-            .iter()
-            .any(|hint| hint == "kerning-groups");
-        let top_level_keys: Vec<&str> = non_glyph_change_hints
-            .iter()
-            .filter_map(|hint| hint.strip_prefix("top-level:"))
-            .filter(|key| !key.is_empty())
-            .collect();
-        let refresh_axes = top_level_keys.iter().any(|key| *key == "axes");
 
         // A brand-new glyph can arrive with both a glyph-root add and layer
         // targets (anchors on a supporting glyph). Layer-only patching then
@@ -9941,9 +9965,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             // font dependencies) says so explicitly; it is applied above so
             // the worker's copy has no gap. Anything else without metadata
             // is a sender that failed to describe its change.
-            let cache_neutral = non_glyph_change_hints
-                .iter()
-                .any(|hint| hint == "cache-neutral");
             if !refresh_feature_caches
                 && !refresh_masters
                 && !refresh_master_kerning
@@ -10474,7 +10495,8 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 "subsetCacheEpoch": lock_unpoisoned(&SUBSET_FONT_CACHE)
                     .as_ref()
                     .map(|(_, epoch, _)| *epoch),
-                "layoutClosureCleared": lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).is_none()
+                "layoutClosureCleared": lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).is_none(),
+                "cacheNeutral": is_purely_cache_neutral
             }
         });
         serde_json::to_string(&result).map_err(|e| {
@@ -28224,5 +28246,198 @@ mod tests {
         );
 
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn m47_cm2_refresh_masters_drops_subset_cache_on_station_topology_change() {
+        reset_ydoc_set();
+
+        let base_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let font: babelfont::Font = serde_json::from_value(base_json.clone()).unwrap();
+        let m0_id = font.masters[0].id.clone();
+
+        store_font_from_value(base_json.clone()).expect("store_font_from_value");
+        let subset_font = get_or_rebuild_font_cache_owned().expect("font cache");
+        store_subset_font_cache("m47-subset", &subset_font).expect("store subset");
+        assert!(lock_unpoisoned(&SUBSET_FONT_CACHE).is_some());
+
+        // 1. Pure master-metric edit (same master IDs): SUBSET_FONT_CACHE stays warm & patched.
+        let mut same_topology_masters = base_json["masters"].clone();
+        same_topology_masters[0]["metrics"]["Ascender"] = serde_json::json!(820);
+        refresh_masters_related_caches_from_json(Some(same_topology_masters))
+            .expect("same-topology master refresh");
+        {
+            let subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
+            let (_, _, cached_subset) = subset_guard
+                .as_ref()
+                .expect("SUBSET_FONT_CACHE must stay warm on same-topology master edit");
+            assert_eq!(cached_subset.masters.len(), 1);
+            assert_eq!(cached_subset.masters[0].id, m0_id);
+        }
+
+        // 2. Added station (master count changes): SUBSET_FONT_CACHE must be dropped.
+        let mut added_station_masters = base_json["masters"].clone();
+        let mut second_master = added_station_masters[0].clone();
+        second_master["id"] = serde_json::json!("m1-added");
+        added_station_masters
+            .as_array_mut()
+            .unwrap()
+            .push(second_master);
+        refresh_masters_related_caches_from_json(Some(added_station_masters.clone()))
+            .expect("added-station master refresh");
+        assert!(
+            lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
+            "SUBSET_FONT_CACHE must be dropped when a station is added"
+        );
+        assert_eq!(
+            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
+            0,
+            "SUBSET_FONT_CACHE_BUILT_AT_EPOCH must reset on station topology change"
+        );
+
+        // 3. Re-warm with 2 stations, then remove a station: SUBSET_FONT_CACHE must be dropped.
+        let two_station_font = get_or_rebuild_font_cache_owned().expect("2-station font");
+        assert_eq!(two_station_font.masters.len(), 2);
+        store_subset_font_cache("m47-subset", &two_station_font).expect("store 2-station subset");
+        assert!(lock_unpoisoned(&SUBSET_FONT_CACHE).is_some());
+
+        refresh_masters_related_caches_from_json(Some(base_json["masters"].clone()))
+            .expect("removed-station master refresh");
+        assert!(
+            lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
+            "SUBSET_FONT_CACHE must be dropped when a station is removed"
+        );
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m47_cm3_cache_neutral_apply_yjs_update_preserves_preview_overlays() {
+        reset_ydoc_set();
+
+        let doc = yrs::Doc::new();
+        {
+            let mut txn = doc.transact_mut();
+            let root = txn.get_or_insert_map("font");
+            root.insert(&mut txn, "upm", 1000i64);
+            root.insert(&mut txn, "note", "initial");
+        }
+        let initial_state = doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        store_font_from_value(font_json).expect("store_font_from_value");
+        *lock_unpoisoned(&Y_DOC) = Some(doc);
+
+        let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&PREVIEW_OVERLAY) = Some(PreviewOverlay {
+            base_font_cache_epoch: base_epoch,
+            generation: 1,
+            layer_overrides: HashMap::new(),
+            subset_font_cache: None,
+        });
+        *lock_unpoisoned(&PREVIEW_KERNING_OVERLAY) = Some(PreviewKerningOverlay {
+            base_font_cache_epoch: base_epoch,
+            entries: vec![PreviewKerningOverlayEntry {
+                master_id: "m0".to_string(),
+                is_rtl: false,
+                first_key: "A".to_string(),
+                second_key: "V".to_string(),
+                value: Some(-50),
+            }],
+        });
+
+        // Build a valid incremental Yjs update on a peer doc that only writes a
+        // cache-neutral key (`glyphRevisions`).
+        let peer = yrs::Doc::new();
+        {
+            let mut txn = peer.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&initial_state).unwrap());
+        }
+        let sv_before = peer.transact().state_vector();
+        {
+            let mut txn = peer.transact_mut();
+            let root = txn.get_or_insert_map("font");
+            root.insert(&mut txn, "glyphRevisions", 1i64);
+        }
+        let neutral_update = peer.transact().encode_diff_v1(&sv_before);
+        let neutral_meta = serde_json::json!({
+            "changedGlyphs": [],
+            "nonGlyphChangeHints": ["cache-neutral"],
+            "layerTargets": [],
+            "invalidateLayoutClosure": false
+        })
+        .to_string();
+
+        let res_json = apply_yjs_update(&neutral_update, &neutral_meta)
+            .expect("cache-neutral apply_yjs_update should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&res_json).unwrap();
+        assert_eq!(
+            parsed["workerCacheStatus"]["cacheNeutral"],
+            serde_json::json!(true),
+            "cache-neutral update must report cacheNeutral: true"
+        );
+        assert!(
+            lock_unpoisoned(&PREVIEW_OVERLAY).is_some(),
+            "cache-neutral update must preserve PREVIEW_OVERLAY"
+        );
+        assert!(
+            lock_unpoisoned(&PREVIEW_KERNING_OVERLAY).is_some(),
+            "cache-neutral update must preserve PREVIEW_KERNING_OVERLAY"
+        );
+
+        // Now send a real top-level update (`top-level:note`): overlays must clear
+        // and cacheNeutral must be false.
+        let sv_before_note = peer.transact().state_vector();
+        {
+            let mut txn = peer.transact_mut();
+            let root = txn.get_or_insert_map("font");
+            root.insert(&mut txn, "note", "updated");
+        }
+        let note_update = peer.transact().encode_diff_v1(&sv_before_note);
+        let note_meta = serde_json::json!({
+            "changedGlyphs": [],
+            "nonGlyphChangeHints": ["top-level:note"],
+            "layerTargets": [],
+            "invalidateLayoutClosure": false
+        })
+        .to_string();
+
+        let note_res_json = apply_yjs_update(&note_update, &note_meta)
+            .expect("top-level note apply_yjs_update should succeed");
+        let note_parsed: serde_json::Value = serde_json::from_str(&note_res_json).unwrap();
+        assert_eq!(
+            note_parsed["workerCacheStatus"]["cacheNeutral"],
+            serde_json::json!(false),
+            "non-cache-neutral update must report cacheNeutral: false"
+        );
+        assert!(
+            lock_unpoisoned(&PREVIEW_OVERLAY).is_none(),
+            "non-cache-neutral update must clear PREVIEW_OVERLAY"
+        );
+        assert!(
+            lock_unpoisoned(&PREVIEW_KERNING_OVERLAY).is_none(),
+            "non-cache-neutral update must clear PREVIEW_KERNING_OVERLAY"
+        );
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m47_cm4_drop_fea_parse_stub_glyphs_removes_only_stubs() {
+        let mut font = babelfont::Font::new();
+        font.glyphs.push(Glyph::new("a"));
+        font.glyphs.push(Glyph::new("b"));
+        inject_stub_glyphs_for_fea_parse(
+            &mut font,
+            &["a".to_string(), "stub1".to_string(), "stub2".to_string()],
+        );
+        assert_eq!(font.glyphs.len(), 4);
+        assert!(is_fea_parse_stub(font.glyphs.get("stub1").unwrap()));
+        assert!(!is_fea_parse_stub(font.glyphs.get("a").unwrap()));
+
+        drop_fea_parse_stub_glyphs(&mut font);
+        let remaining: Vec<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(remaining, vec!["a", "b"]);
     }
 }

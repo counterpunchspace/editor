@@ -2003,13 +2003,18 @@ function handleApplyYjsUpdateMessage(
             changedGlyphs?: unknown;
             workerCacheStatus?: {
                 layoutClosureCleared?: boolean;
+                cacheNeutral?: boolean;
                 [key: string]: unknown;
             };
         } | null>(resultJson, 'apply_yjs_update');
         const wasSkipped = parsedResult?.skipped != null;
         if (!wasSkipped) {
             workerCacheState.cachedBabelfontJsonFingerprint = null;
-            resetPreviewOverlaySentinels();
+            const isCacheNeutral =
+                parsedResult?.workerCacheStatus?.cacheNeutral === true;
+            if (!isCacheNeutral) {
+                resetPreviewOverlaySentinels();
+            }
             const rustClearedClosure =
                 parsedResult?.workerCacheStatus?.layoutClosureCleared === true;
             if (invalidateLayoutClosure !== false || rustClearedClosure) {

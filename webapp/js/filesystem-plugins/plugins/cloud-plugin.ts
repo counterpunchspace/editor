@@ -275,6 +275,24 @@ export type ResidentClosureState =
           attempts: number;
       };
 
+export type OverviewHydrationRequest = {
+    text?: string;
+    glyphNames?: string[];
+    purpose?: 'ui' | 'compile';
+};
+
+/**
+ * Explicit lifecycle state for sparse overview / compile glyph hydration.
+ */
+export type OverviewHydrationState =
+    | { kind: 'idle' }
+    | {
+          kind: 'hydrating';
+          generation: number;
+          promise: Promise<string[]>;
+          queued: OverviewHydrationRequest[];
+      };
+
 export class CloudPlugin extends FilesystemPlugin {
     private _cloudAdapter: CloudAdapter | null = null;
     private _liveSession: CloudLiveSession | null = null;
@@ -519,13 +537,32 @@ export class CloudPlugin extends FilesystemPlugin {
     private _pendingSparseHydration = false;
     private _cloudIoInFlight: Promise<unknown> | null = null;
     private _hydrationGeneration = 0;
-    private _overviewHydrateInFlight: Promise<string[]> | null = null;
-    private _overviewHydrateGeneration: number | null = null;
-    private _overviewHydrateQueued: Array<{
-        text?: string;
-        glyphNames?: string[];
-        purpose?: 'ui' | 'compile';
-    }> = [];
+    private _overviewHydrationState: OverviewHydrationState = { kind: 'idle' };
+
+    /** Read-only view of the sparse overview / compile hydration lifecycle. */
+    get overviewHydrationState(): OverviewHydrationState {
+        return this._overviewHydrationState;
+    }
+
+    /** Thin compatibility projection over `_overviewHydrationState` for tests. */
+    private get _overviewHydrateInFlight(): Promise<string[]> | null {
+        return this._overviewHydrationState.kind === 'hydrating'
+            ? this._overviewHydrationState.promise
+            : null;
+    }
+
+    private set _overviewHydrateInFlight(promise: Promise<string[]> | null) {
+        if (promise === null) {
+            this._overviewHydrationState = { kind: 'idle' };
+            return;
+        }
+        this._overviewHydrationState = {
+            kind: 'hydrating',
+            generation: this._hydrationGeneration,
+            promise,
+            queued: []
+        };
+    }
     private _cloudSessionBootstrapEmail = 'local-dev@counterpunch.test';
     private readonly _assetConnectionState = new Map<
         string,
@@ -2928,7 +2965,7 @@ export class CloudPlugin extends FilesystemPlugin {
      * Linked windows receive the shard bytes over WindowSync.
      */
     isHydratingOverviewGlyphs(): boolean {
-        return this._overviewHydrateInFlight !== null;
+        return this._overviewHydrationState.kind === 'hydrating';
     }
 
     /** True when sparse closure exceeded the residency budget and remaining glyphs stay on the server. */
@@ -2963,32 +3000,32 @@ export class CloudPlugin extends FilesystemPlugin {
             return sync.requestHydration(input);
         }
         const generation = this._hydrationGeneration;
-        if (
-            this._overviewHydrateInFlight &&
-            this._overviewHydrateGeneration !== generation
-        ) {
-            return this._overviewHydrateInFlight
-                .catch(() => [])
-                .then(() => this.ensureSparseHydration(input));
-        }
-        this._overviewHydrateQueued.push({
+        const request: OverviewHydrationRequest = {
             text: input.text,
             glyphNames: input.glyphNames,
             purpose: input.purpose
-        });
-        if (this._overviewHydrateInFlight) {
-            return this._overviewHydrateInFlight;
+        };
+        const current = this._overviewHydrationState;
+        if (current.kind === 'hydrating') {
+            if (current.generation !== generation) {
+                return current.promise
+                    .catch(() => [])
+                    .then(() => this.ensureSparseHydration(input));
+            }
+            current.queued.push(request);
+            return current.promise;
         }
+        const queued: OverviewHydrationRequest[] = [request];
         const hydrate = (async () => {
             const loaded: string[] = [];
-            while (this._overviewHydrateQueued.length) {
-                const purpose = this._overviewHydrateQueued[0].purpose || 'ui';
-                const batch: typeof this._overviewHydrateQueued = [];
+            while (queued.length) {
+                const purpose = queued[0].purpose || 'ui';
+                const batch: OverviewHydrationRequest[] = [];
                 while (
-                    this._overviewHydrateQueued.length &&
-                    (this._overviewHydrateQueued[0].purpose || 'ui') === purpose
+                    queued.length &&
+                    (queued[0].purpose || 'ui') === purpose
                 ) {
-                    batch.push(this._overviewHydrateQueued.shift()!);
+                    batch.push(queued.shift()!);
                 }
                 const glyphNames = [
                     ...new Set(batch.flatMap((entry) => entry.glyphNames || []))
@@ -3004,8 +3041,16 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             return [...new Set(loaded)];
         })();
-        this._overviewHydrateInFlight = hydrate;
-        this._overviewHydrateGeneration = generation;
+        const hydratingState: Extract<
+            OverviewHydrationState,
+            { kind: 'hydrating' }
+        > = {
+            kind: 'hydrating',
+            generation,
+            promise: hydrate,
+            queued
+        };
+        this._overviewHydrationState = hydratingState;
         window.dispatchEvent(
             new CustomEvent(CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT)
         );
@@ -3014,14 +3059,13 @@ export class CloudPlugin extends FilesystemPlugin {
         } catch (error) {
             // Drop any remaining queued entries that shared this failed batch
             // so they do not silently run on a later unrelated hydration call.
-            if (this._overviewHydrateInFlight === hydrate) {
-                this._overviewHydrateQueued = [];
+            if (this._overviewHydrationState === hydratingState) {
+                hydratingState.queued.length = 0;
             }
             throw error;
         } finally {
-            if (this._overviewHydrateInFlight === hydrate) {
-                this._overviewHydrateInFlight = null;
-                this._overviewHydrateGeneration = null;
+            if (this._overviewHydrationState === hydratingState) {
+                this._overviewHydrationState = { kind: 'idle' };
             }
             if (generation === this._hydrationGeneration) {
                 window.dispatchEvent(new CustomEvent('fontModelSync'));
@@ -3367,7 +3411,20 @@ export class CloudPlugin extends FilesystemPlugin {
                             throw error;
                         }
                         reusedSessionCredentials = false;
-                        credentials = this._fetchRoomToken(assetId);
+                        const session = this._liveSession;
+                        if (
+                            typeof session?.refreshReusableCredentials ===
+                            'function'
+                        ) {
+                            const refreshed =
+                                await session.refreshReusableCredentials(token);
+                            if (!refreshed) {
+                                throw error;
+                            }
+                            credentials = Promise.resolve(refreshed);
+                        } else {
+                            credentials = this._fetchRoomToken(assetId);
+                        }
                         const fresh = await credentials;
                         if (!isCurrent()) {
                             throw new Error('Sparse hydration session changed');
@@ -4578,15 +4635,20 @@ export class CloudPlugin extends FilesystemPlugin {
                             data.error ||
                                 `Catalog glyph count update failed (${resp.status})`
                         );
-                        break;
+                        if (resp.status === 429 || resp.status >= 500) {
+                            // Transient server/rate-limit failure: retry with backoff.
+                        } else {
+                            break;
+                        }
+                    } else {
+                        const data = (await resp.json().catch(() => ({}))) as {
+                            glyphCount?: number;
+                        };
+                        if (Number(data.glyphCount) >= glyphCount) {
+                            break;
+                        }
+                        // Reservation not visible yet; re-read the model and retry.
                     }
-                    const data = (await resp.json().catch(() => ({}))) as {
-                        glyphCount?: number;
-                    };
-                    if (Number(data.glyphCount) >= glyphCount) {
-                        break;
-                    }
-                    // Reservation not visible yet; re-read the model and retry.
                 } catch (error) {
                     transportFailures += 1;
                     if (transportFailures > 1) {
@@ -4768,7 +4830,10 @@ export class CloudPlugin extends FilesystemPlugin {
         this._hydrationGeneration += 1;
         this._hydrationAbortController?.abort('disconnect');
         this._hydrationAbortController = null;
-        this._overviewHydrateQueued = [];
+        if (this._overviewHydrationState.kind === 'hydrating') {
+            this._overviewHydrationState.queued.length = 0;
+        }
+        this._overviewHydrationState = { kind: 'idle' };
         window.windowSync?.notifyCloudBootstrapPending?.();
         // A linked window keeps the state main relayed: main owns the cloud
         // session and relays every change. A reloaded linked window opens

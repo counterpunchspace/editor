@@ -299,6 +299,28 @@ export type ReadyBarrierState =
       };
 
 /**
+ * Explicit lifecycle state machine for initial IndexedDB WAL loading and
+ * backoff retries in `CloudLiveSession`.
+ * Leaving `retry-scheduled` or `loading` into `loaded`/`stopped` automatically
+ * cancels any pending retry timer; once `stopped`, retries are no-ops.
+ */
+export type WalLoadState =
+    | { kind: 'idle' }
+    | {
+          kind: 'loading';
+          promise: Promise<void>;
+          attempts: number;
+          retryTimer: ReturnType<typeof setTimeout> | null;
+      }
+    | { kind: 'loaded' }
+    | {
+          kind: 'retry-scheduled';
+          attempts: number;
+          timer: ReturnType<typeof setTimeout>;
+      }
+    | { kind: 'stopped' };
+
+/**
  * Exclusive per-document transport ownership state in `CloudLiveSession`.
  *
  * A document is in at most one transport mode at a time. A glyph that still
@@ -720,9 +742,7 @@ export class CloudLiveSession {
     private _syncLiveChain: Promise<void> = Promise.resolve();
     private readonly _wal = new CloudDurableWal();
     _glyphSocketDrainMs = OUTBOUND_ACK_TIMEOUT_MS;
-    private _walLoad: Promise<void> | null = null;
-    private _walLoadAttempts = 0;
-    private _walLoadRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    private _walLoadState: WalLoadState = { kind: 'idle' };
     /**
      * Unsent HTTP rows per glyph that do not fit on what the glyph holds
      * yet (it is not loaded, or lacks the room's state the row builds on),
@@ -976,6 +996,69 @@ export class CloudLiveSession {
     /** Read-only view of the ready-barrier lifecycle state. */
     get readyBarrierState(): ReadyBarrierState {
         return this._readyBarrierState;
+    }
+
+    /** Read-only view of the WAL load/retry lifecycle state. */
+    get walLoadState(): WalLoadState {
+        return this._walLoadState;
+    }
+
+    private _transitionWalLoad(next: WalLoadState): void {
+        const prev = this._walLoadState;
+        if (prev === next) {
+            return;
+        }
+        const prevTimer =
+            prev.kind === 'retry-scheduled'
+                ? prev.timer
+                : prev.kind === 'loading'
+                  ? prev.retryTimer
+                  : null;
+        const nextTimer =
+            next.kind === 'retry-scheduled'
+                ? next.timer
+                : next.kind === 'loading'
+                  ? next.retryTimer
+                  : null;
+        if (prevTimer !== null && prevTimer !== nextTimer) {
+            clearTimeout(prevTimer);
+            this._timers.delete(prevTimer);
+        }
+        this._walLoadState = next;
+    }
+
+    private get _walLoad(): Promise<void> | null {
+        return this._walLoadState.kind === 'loading'
+            ? this._walLoadState.promise
+            : null;
+    }
+
+    private set _walLoad(promise: Promise<void> | null) {
+        if (promise === null) {
+            if (this._walLoadState.kind !== 'stopped') {
+                this._transitionWalLoad({ kind: 'idle' });
+            }
+            return;
+        }
+        if (this._walLoadState.kind === 'stopped') {
+            return;
+        }
+        this._transitionWalLoad({
+            kind: 'loading',
+            promise,
+            attempts: 0,
+            retryTimer: null
+        });
+    }
+
+    private get _walLoadRetryTimer(): ReturnType<typeof setTimeout> | null {
+        if (this._walLoadState.kind === 'retry-scheduled') {
+            return this._walLoadState.timer;
+        }
+        if (this._walLoadState.kind === 'loading') {
+            return this._walLoadState.retryTimer;
+        }
+        return null;
     }
 
     // ── Thin compatibility projections over explicit state machines ──
@@ -1743,6 +1826,35 @@ export class CloudLiveSession {
     }
 
     /**
+     * Force-refresh the session's shared room credentials when an auxiliary
+     * fetch (such as sparse `/pack` hydration) gets a 401/403 on a reused
+     * token, keeping the live session's token, role demotion, and sign-out /
+     * revocation state in sync.
+     */
+    async refreshReusableCredentials(
+        staleToken?: string
+    ): Promise<{ token: string; roomUrl: string } | null> {
+        if (this._disconnected || this._signedOut || this._accessRevoked) {
+            return null;
+        }
+        const refreshed = await this._refreshCredentialsOnce({
+            force: true,
+            ...(staleToken ? { staleToken } : {})
+        });
+        if (
+            !refreshed ||
+            this._disconnected ||
+            this._signedOut ||
+            this._accessRevoked ||
+            !this._token ||
+            !this._roomUrl
+        ) {
+            return null;
+        }
+        return { token: this._token, roomUrl: this._roomUrl };
+    }
+
+    /**
      * True while this window may not send edits: the room refused an edit
      * for lack of write access, or the room token says viewer. Write access
      * lost this way comes back only with a new session.
@@ -2483,7 +2595,7 @@ export class CloudLiveSession {
         this._reportedConnected = false;
         this._readyOnce = false;
         this._readyBarrierState = { kind: 'idle' };
-        this._walLoadRetryTimer = null;
+        this._transitionWalLoad({ kind: 'stopped' });
         this._httpReceivingCount = 0;
         this._httpPublishActive = 0;
         this._httpPublishInFlight.clear();
@@ -3185,43 +3297,73 @@ export class CloudLiveSession {
         return handedOver;
     }
 
-    private _clearWalLoadRetryTimer(): void {
-        if (this._walLoadRetryTimer !== null) {
-            clearTimeout(this._walLoadRetryTimer);
-            this._timers.delete(this._walLoadRetryTimer);
-            this._walLoadRetryTimer = null;
+    private async _ensureWalLoaded(retryAttempts?: number): Promise<void> {
+        const current = this._walLoadState;
+        if (current.kind === 'loaded' || current.kind === 'stopped') {
+            return;
         }
-    }
-
-    private async _ensureWalLoaded(): Promise<void> {
-        if (!this._walLoad) {
-            this._walLoad = this._wal
-                .load(this._options.assetId)
-                .then(() => {
-                    this._walLoadAttempts = 0;
-                    this._clearWalLoadRetryTimer();
-                })
-                .catch((error) => {
-                    console.warn(
-                        'CloudLiveSession: write-ahead log is unavailable:',
-                        error
-                    );
-                    // A failed open must not lock editing for the session.
-                    this._walLoad = null;
+        if (current.kind === 'loading') {
+            await current.promise;
+            return;
+        }
+        const attempts =
+            retryAttempts ??
+            (current.kind === 'retry-scheduled' ? current.attempts : 0);
+        const existingTimer =
+            current.kind === 'retry-scheduled' ? current.timer : null;
+        let loadPromise: Promise<void>;
+        loadPromise = this._wal
+            .load(this._options.assetId)
+            .then(() => {
+                if (
+                    this._walLoadState.kind === 'loading' &&
+                    this._walLoadState.promise === loadPromise
+                ) {
+                    this._transitionWalLoad({ kind: 'loaded' });
+                }
+            })
+            .catch((error) => {
+                console.warn(
+                    'CloudLiveSession: write-ahead log is unavailable:',
+                    error
+                );
+                if (
+                    this._disconnected ||
+                    this._walLoadState.kind === 'stopped'
+                ) {
+                    return;
+                }
+                if (
+                    this._walLoadState.kind !== 'loading' ||
+                    this._walLoadState.promise !== loadPromise
+                ) {
+                    return;
+                }
+                // A failed open must not lock editing for the session.
+                if (existingTimer !== null) {
+                    this._transitionWalLoad({
+                        kind: 'retry-scheduled',
+                        attempts,
+                        timer: existingTimer
+                    });
+                    return;
+                }
+                const delay = Math.min(
+                    60_000,
+                    1_000 * 2 ** Math.min(attempts, 6)
+                );
+                const nextAttempts = attempts + 1;
+                const timer = this._scheduleTimer(() => {
                     if (
-                        this._disconnected ||
-                        this._walLoadRetryTimer !== null
+                        this._walLoadState.kind !== 'retry-scheduled' ||
+                        this._walLoadState.timer !== timer
                     ) {
                         return;
                     }
-                    const delay = Math.min(
-                        60_000,
-                        1_000 * 2 ** Math.min(this._walLoadAttempts, 6)
-                    );
-                    this._walLoadAttempts += 1;
-                    this._walLoadRetryTimer = this._scheduleTimer(() => {
-                        this._walLoadRetryTimer = null;
-                        void this._ensureWalLoaded().then(async () => {
+                    const nextRetryAttempts = this._walLoadState.attempts;
+                    this._transitionWalLoad({ kind: 'idle' });
+                    void this._ensureWalLoaded(nextRetryAttempts).then(
+                        async () => {
                             if (this._disconnected || !this._wal.isLoaded) {
                                 return;
                             }
@@ -3252,11 +3394,26 @@ export class CloudLiveSession {
                                     includeLiveAdapters: false
                                 }).catch(() => undefined);
                             }
-                        });
-                    }, delay);
-                });
-        }
-        await this._walLoad;
+                        }
+                    );
+                }, delay);
+                if (timer !== null) {
+                    this._transitionWalLoad({
+                        kind: 'retry-scheduled',
+                        attempts: nextAttempts,
+                        timer
+                    });
+                } else {
+                    this._transitionWalLoad({ kind: 'idle' });
+                }
+            });
+        this._transitionWalLoad({
+            kind: 'loading',
+            promise: loadPromise,
+            attempts,
+            retryTimer: existingTimer
+        });
+        await loadPromise;
     }
 
     /** The room-token request in flight, shared by every socket. */
@@ -4082,15 +4239,25 @@ export class CloudLiveSession {
             deferVisibleRebaseline: true,
             wal: this._wal,
             onConnectionStatus: (status, detail) => {
+                const recoverableAuthRetry =
+                    status === 'error' &&
+                    adapter.hasRecoverableAuthRetryPending;
                 if (isCore) {
-                    this._onCoreAdapterStatus(status, detail);
+                    this._onCoreAdapterStatus(
+                        recoverableAuthRetry ? 'connecting' : status,
+                        detail
+                    );
                 } else {
-                    this._onGlyphAdapterStatus(status, detail, documentId);
+                    this._onGlyphAdapterStatus(
+                        recoverableAuthRetry ? 'connecting' : status,
+                        detail,
+                        documentId
+                    );
                 }
                 if (status === 'connected') {
                     resolveConnected?.();
                 }
-                if (status === 'error') {
+                if (status === 'error' && !recoverableAuthRetry) {
                     rejectConnected?.(
                         new Error(detail ?? 'cloud connection error')
                     );

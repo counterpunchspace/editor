@@ -14,7 +14,8 @@ const {
     parseAvar,
     serializeDrawableOutline,
     sfntHasGsubFeatureVariations,
-    hashDocumentSetWithCache
+    hashDocumentSetWithCache,
+    createTrueTypeGlyphDigestReader
 } = require('./helpers/fuzz-binary-checks');
 
 const rect = (x0, y0, x1, y1) => ({
@@ -1327,5 +1328,352 @@ describe('state machine oracle: transport draining & HTTP outbox phase (FG-4)', 
             global.window.fontCompilation = prevFontCompilation;
             global.window.cloudPlugin = prevCloudPlugin;
         }
+    });
+
+    it('flags unsettled missingGlyphHydration, livePreviewSender, openAsset, overviewHydration, and remoteCascadePreview states (FG-4)', async () => {
+        const prevWindowSync = global.window.windowSync;
+        const prevFontCompilation = global.window.fontCompilation;
+        const prevCloudPlugin = global.window.cloudPlugin;
+        const prevCascade = global.window.remoteCascadePreview;
+        global.window.fontCompilation = {
+            workerDocCacheState: { kind: 'ready' }
+        };
+        try {
+            const fakePage = {
+                evaluate: (fn, arg) => fn(arg)
+            };
+            global.window.windowSync = {
+                fullStateBootstrapState: { kind: 'applied' },
+                mainLivenessState: { kind: 'main' },
+                cloudBootstrapGateState: { kind: 'ready' },
+                missingGlyphHydrationState: { kind: 'idle' },
+                livePreviewSenderState: { kind: 'idle' },
+                _heldUntilLoaded: { documentIds: () => [] },
+                _refusedWhileReadOnly: new Map(),
+                _stoppedDocuments: new Set()
+            };
+            global.window.cloudPlugin = {
+                _openAssetState: { kind: 'idle', generation: 1 },
+                overviewHydrationState: { kind: 'idle' }
+            };
+            global.window.remoteCascadePreview = {
+                lifecycleState: {
+                    kind: 'active',
+                    timer: { kind: 'idle' },
+                    pending: new Map(),
+                    toCheck: new Set()
+                }
+            };
+            const clean = await collectBinaryFacts(fakePage, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            });
+            expect(clean.stateMachineIssues).toEqual([]);
+
+            global.window.windowSync.missingGlyphHydrationState = {
+                kind: 'retry-waiting',
+                attempt: 1
+            };
+            global.window.windowSync.livePreviewSenderState = {
+                kind: 'active',
+                previewId: 'p1',
+                lastAt: 1,
+                committed: false
+            };
+            global.window.cloudPlugin._openAssetState = {
+                kind: 'retrying',
+                assetId: 'a1'
+            };
+            global.window.cloudPlugin.overviewHydrationState = {
+                kind: 'hydrating',
+                generation: 1
+            };
+            global.window.remoteCascadePreview = {
+                lifecycleState: {
+                    kind: 'active',
+                    timer: { kind: 'armed' },
+                    pending: new Map([['a/M1', {}]]),
+                    toCheck: new Set(['a', 'b'])
+                }
+            };
+            const dirty = await collectBinaryFacts(fakePage, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            });
+            expect(dirty.stateMachineIssues).toEqual([
+                'windowSync.missingGlyphHydration=retry-waiting',
+                'windowSync.livePreviewSender=active',
+                'remoteCascadePreview.timer=armed',
+                'remoteCascadePreview.pending=1',
+                'remoteCascadePreview.toCheck=2',
+                'cloudPlugin.openAsset=retrying',
+                'cloudPlugin.overviewHydration=hydrating'
+            ]);
+        } finally {
+            global.window.windowSync = prevWindowSync;
+            global.window.fontCompilation = prevFontCompilation;
+            global.window.cloudPlugin = prevCloudPlugin;
+            global.window.remoteCascadePreview = prevCascade;
+        }
+    });
+});
+
+describe('SY-6 TrueType composite per-glyph outline digest cache', () => {
+    function makeSimpleGlyph(tagByte) {
+        // 12-byte simple glyph header (numberOfContours = 1) + 2 body bytes.
+        const buf = new Uint8Array(12);
+        const view = new DataView(buf.buffer);
+        view.setInt16(0, 1, false);
+        buf[10] = tagByte;
+        buf[11] = tagByte ^ 0x55;
+        return buf;
+    }
+
+    function makeCompositeGlyph(components) {
+        // Each component: { gid, flags, extraBytes }
+        let size = 10;
+        for (const c of components) {
+            size += 4 + (c.extraBytes ?? 2);
+        }
+        const buf = new Uint8Array(size);
+        const view = new DataView(buf.buffer);
+        view.setInt16(0, -1, false); // numberOfContours < 0 => composite
+        let pos = 10;
+        for (let i = 0; i < components.length; i += 1) {
+            const c = components[i];
+            const more = i < components.length - 1 ? 0x0020 : 0;
+            view.setUint16(pos, (c.flags ?? 0) | more, false);
+            view.setUint16(pos + 2, c.gid, false);
+            pos += 4 + (c.extraBytes ?? 2);
+        }
+        return buf;
+    }
+
+    function buildTables({
+        glyphs,
+        advances,
+        gvarGlyphBytes,
+        cff = null,
+        cff2 = null
+    }) {
+        const numGlyphs = glyphs.length;
+        const offsets = [0];
+        let totalGlyf = 0;
+        for (const g of glyphs) {
+            totalGlyf += g.byteLength;
+            offsets.push(totalGlyf);
+        }
+        const glyf = new Uint8Array(totalGlyf);
+        for (let i = 0; i < numGlyphs; i += 1) {
+            glyf.set(glyphs[i], offsets[i]);
+        }
+        const loca = new Uint8Array((numGlyphs + 1) * 4);
+        const locaView = new DataView(loca.buffer);
+        for (let i = 0; i <= numGlyphs; i += 1) {
+            locaView.setUint32(i * 4, offsets[i], false);
+        }
+        const hhea = new Uint8Array(36);
+        new DataView(hhea.buffer).setUint16(34, numGlyphs, false);
+        const hmtx = new Uint8Array(numGlyphs * 4);
+        const hmtxView = new DataView(hmtx.buffer);
+        for (let i = 0; i < numGlyphs; i += 1) {
+            hmtxView.setUint16(i * 4, advances[i] ?? 500, false);
+            hmtxView.setInt16(i * 4 + 2, 10, false);
+        }
+        let gvar = null;
+        if (gvarGlyphBytes) {
+            const offsetsBytes = (numGlyphs + 1) * 4;
+            const dataArrayOffset = 20 + offsetsBytes;
+            let totalGvar = 0;
+            const gOffsets = [0];
+            for (const b of gvarGlyphBytes) {
+                totalGvar += b.byteLength;
+                gOffsets.push(totalGvar);
+            }
+            gvar = new Uint8Array(dataArrayOffset + totalGvar);
+            const gView = new DataView(gvar.buffer);
+            gView.setUint16(0, 1, false); // major
+            gView.setUint16(2, 0, false); // minor
+            gView.setUint16(4, 1, false); // axisCount
+            gView.setUint16(6, 0, false); // sharedTupleCount
+            gView.setUint32(8, dataArrayOffset, false); // sharedTuplesOffset
+            gView.setUint16(12, numGlyphs, false);
+            gView.setUint16(14, 1, false); // flags: long offsets
+            gView.setUint32(16, dataArrayOffset, false);
+            for (let i = 0; i <= numGlyphs; i += 1) {
+                gView.setUint32(20 + i * 4, gOffsets[i], false);
+            }
+            for (let i = 0; i < numGlyphs; i += 1) {
+                gvar.set(gvarGlyphBytes[i], dataArrayOffset + gOffsets[i]);
+            }
+        }
+        return {
+            glyf,
+            loca,
+            hmtx,
+            hhea,
+            gvar,
+            cff,
+            cff2,
+            numGlyphs,
+            indexToLocFormat: 1
+        };
+    }
+
+    it('caches direct and nested composites and invalidates on transitive component glyf/gvar/hmtx edits', () => {
+        // gid 0 = simple base, gid 1 = simple mark, gid 2 = composite(0, 1), gid 3 = nested composite(2)
+        const baseTables = buildTables({
+            glyphs: [
+                makeSimpleGlyph(1),
+                makeSimpleGlyph(2),
+                makeCompositeGlyph([
+                    { gid: 0, flags: 0x0001, extraBytes: 4 },
+                    { gid: 1, flags: 0x0008, extraBytes: 4 }
+                ]),
+                makeCompositeGlyph([{ gid: 2, flags: 0x0000, extraBytes: 2 }])
+            ],
+            advances: [500, 0, 500, 500],
+            gvarGlyphBytes: [
+                new Uint8Array([1, 2]),
+                new Uint8Array([3, 4]),
+                new Uint8Array([5]),
+                new Uint8Array([6])
+            ]
+        });
+        const readerA = createTrueTypeGlyphDigestReader(baseTables);
+        expect(readerA).not.toBeNull();
+        const d2Before = readerA(2);
+        const d3Before = readerA(3);
+        expect(d2Before).toContain('|c:');
+        expect(d3Before).toContain('|c:');
+        // Unchanged re-read matches identically.
+        expect(createTrueTypeGlyphDigestReader(baseTables)(3)).toBe(d3Before);
+
+        // Mutating leaf component gid 0's glyf invalidates both gid 2 and nested gid 3.
+        const editedGlyf = buildTables({
+            glyphs: [
+                makeSimpleGlyph(99),
+                makeSimpleGlyph(2),
+                makeCompositeGlyph([
+                    { gid: 0, flags: 0x0001, extraBytes: 4 },
+                    { gid: 1, flags: 0x0008, extraBytes: 4 }
+                ]),
+                makeCompositeGlyph([{ gid: 2, flags: 0x0000, extraBytes: 2 }])
+            ],
+            advances: [500, 0, 500, 500],
+            gvarGlyphBytes: [
+                new Uint8Array([1, 2]),
+                new Uint8Array([3, 4]),
+                new Uint8Array([5]),
+                new Uint8Array([6])
+            ]
+        });
+        const readerGlyf = createTrueTypeGlyphDigestReader(editedGlyf);
+        expect(readerGlyf(2)).not.toBe(d2Before);
+        expect(readerGlyf(3)).not.toBe(d3Before);
+
+        // Mutating leaf component gid 1's gvar invalidates nested gid 3.
+        const editedGvar = buildTables({
+            glyphs: [
+                makeSimpleGlyph(1),
+                makeSimpleGlyph(2),
+                makeCompositeGlyph([
+                    { gid: 0, flags: 0x0001, extraBytes: 4 },
+                    { gid: 1, flags: 0x0008, extraBytes: 4 }
+                ]),
+                makeCompositeGlyph([{ gid: 2, flags: 0x0000, extraBytes: 2 }])
+            ],
+            advances: [500, 0, 500, 500],
+            gvarGlyphBytes: [
+                new Uint8Array([1, 2]),
+                new Uint8Array([3, 99]),
+                new Uint8Array([5]),
+                new Uint8Array([6])
+            ]
+        });
+        expect(createTrueTypeGlyphDigestReader(editedGvar)(3)).not.toBe(
+            d3Before
+        );
+
+        // Mutating leaf component gid 0's hmtx advance invalidates nested gid 3.
+        const editedHmtx = buildTables({
+            glyphs: [
+                makeSimpleGlyph(1),
+                makeSimpleGlyph(2),
+                makeCompositeGlyph([
+                    { gid: 0, flags: 0x0001, extraBytes: 4 },
+                    { gid: 1, flags: 0x0008, extraBytes: 4 }
+                ]),
+                makeCompositeGlyph([{ gid: 2, flags: 0x0000, extraBytes: 2 }])
+            ],
+            advances: [620, 0, 500, 500],
+            gvarGlyphBytes: [
+                new Uint8Array([1, 2]),
+                new Uint8Array([3, 4]),
+                new Uint8Array([5]),
+                new Uint8Array([6])
+            ]
+        });
+        expect(createTrueTypeGlyphDigestReader(editedHmtx)(3)).not.toBe(
+            d3Before
+        );
+    });
+
+    it('fails safe to null on cyclic composites, malformed records, and CFF/CFF2 fonts', () => {
+        // 2-node cycle: gid 0 -> gid 1 -> gid 0; self-cycle: gid 2 -> gid 2.
+        const cyclicTables = buildTables({
+            glyphs: [
+                makeCompositeGlyph([{ gid: 1, flags: 0, extraBytes: 2 }]),
+                makeCompositeGlyph([{ gid: 0, flags: 0, extraBytes: 2 }]),
+                makeCompositeGlyph([{ gid: 2, flags: 0, extraBytes: 2 }])
+            ],
+            advances: [500, 500, 500]
+        });
+        const cyclicReader = createTrueTypeGlyphDigestReader(cyclicTables);
+        expect(cyclicReader(0)).toBeNull();
+        expect(cyclicReader(1)).toBeNull();
+        expect(cyclicReader(2)).toBeNull();
+
+        // Malformed: truncated composite header (< 10 bytes), out-of-range component GID,
+        // and conflicting transform flags (WE_HAVE_A_SCALE | WE_HAVE_AN_X_AND_Y_SCALE).
+        const truncatedComposite = new Uint8Array(6);
+        new DataView(truncatedComposite.buffer).setInt16(0, -1, false);
+        const malformedTables = buildTables({
+            glyphs: [
+                makeSimpleGlyph(1),
+                truncatedComposite,
+                makeCompositeGlyph([{ gid: 99, flags: 0, extraBytes: 2 }]),
+                makeCompositeGlyph([
+                    { gid: 0, flags: 0x0008 | 0x0040, extraBytes: 6 }
+                ])
+            ],
+            advances: [500, 500, 500, 500]
+        });
+        const malformedReader =
+            createTrueTypeGlyphDigestReader(malformedTables);
+        expect(malformedReader(0)).not.toBeNull();
+        expect(malformedReader(1)).toBeNull();
+        expect(malformedReader(2)).toBeNull();
+        expect(malformedReader(3)).toBeNull();
+
+        // CFF / CFF2 fonts always fail safe to null.
+        expect(
+            createTrueTypeGlyphDigestReader(
+                buildTables({
+                    glyphs: [makeSimpleGlyph(1)],
+                    advances: [500],
+                    cff: new Uint8Array([1])
+                })
+            )
+        ).toBeNull();
+        expect(
+            createTrueTypeGlyphDigestReader(
+                buildTables({
+                    glyphs: [makeSimpleGlyph(1)],
+                    advances: [500],
+                    cff2: new Uint8Array([1])
+                })
+            )
+        ).toBeNull();
     });
 });

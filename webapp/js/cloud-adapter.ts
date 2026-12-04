@@ -182,6 +182,7 @@ import {
     isTransientRoomHttpAnswer,
     mergeContiguousTailUpdates,
     parseRequiredJsonResponse,
+    parseRoomHttpErrorResponse,
     planOutboundPartsOrThrow,
     refreshEditorAfterGlyphDocumentCatchUp,
     relayGlyphStateToLinkedWindows,
@@ -579,6 +580,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _refreshCredentials:
         | ((options?: {
               force?: boolean;
+              staleToken?: string;
           }) => Promise<{ token: string; roomUrl: string }>)
         | null = null;
     /** Terminal close detail staged before `ws.onclose` runs. */
@@ -624,6 +626,18 @@ export class CloudAdapter implements FileSystemAdapter {
 
     get connectionLifecycleState(): ConnectionLifecycleState {
         return this._lifecycleState;
+    }
+
+    /**
+     * True when this adapter received a recoverable auth error (`stale-access` /
+     * `token-expired`) and is scheduled to reconnect with a forced token refresh.
+     */
+    get hasRecoverableAuthRetryPending(): boolean {
+        return (
+            this._staleAccessPending &&
+            !this._isStopped() &&
+            this._pendingTerminalCloseDetail === null
+        );
     }
 
     get initialSyncState(): InitialSyncState {
@@ -3211,10 +3225,18 @@ export class CloudAdapter implements FileSystemAdapter {
         }
 
         if (!response.ok) {
-            const body = await response.text().catch(() => '');
-            throw new Error(
-                `seed failed: ${response.status} ${body.slice(0, 160)}`
-            );
+            throw await parseRoomHttpErrorResponse(response, {
+                documentId: this._documentId,
+                message: (status, body, rawText) => {
+                    const detail =
+                        typeof body?.code === 'string'
+                            ? body.code
+                            : rawText.slice(0, 160);
+                    return detail
+                        ? `seed failed: ${status} ${detail}`
+                        : `seed failed: ${status}`;
+                }
+            });
         }
 
         const expectedBytes = response.headers.get('X-Snapshot-Bytes');
@@ -3501,8 +3523,10 @@ export class CloudAdapter implements FileSystemAdapter {
             const msg = err instanceof Error ? err.message : String(err);
             console.error('CloudAdapter: _openWebSocket failed:', msg);
             this._lastReconnectReason = 'open-failed';
-            this._setStatus('error', msg);
-            if (!this._destroyed) this._scheduleReconnect();
+            if (!this._destroyed) {
+                this._setStatus('connecting', msg);
+                this._scheduleReconnect();
+            }
         }
     }
 
@@ -3900,15 +3924,10 @@ export class CloudAdapter implements FileSystemAdapter {
                                 err instanceof Error
                                     ? err.message
                                     : String(err);
-                            const httpStatusMatch =
-                                /^seed failed:\s*(\d{3})\b/.exec(seedErr);
-                            const httpStatus = httpStatusMatch
-                                ? Number(httpStatusMatch[1])
-                                : null;
                             const isSeedAuthExpired =
-                                httpStatus === 401 ||
                                 (err instanceof CloudRoomHttpError &&
-                                    err.status === 401);
+                                    err.status === 401) ||
+                                /^seed failed:\s*401\b/.test(seedErr);
                             const terminalSeedFailure =
                                 !isSeedAuthExpired &&
                                 (isTerminalDocumentError(err) ||
@@ -3918,13 +3937,7 @@ export class CloudAdapter implements FileSystemAdapter {
                                     seedErr === 'seed size mismatch' ||
                                     seedErr === 'seed digest mismatch' ||
                                     seedErr === 'checkpoint size mismatch' ||
-                                    seedErr === 'checkpoint digest mismatch' ||
-                                    (httpStatus !== null &&
-                                        httpStatus >= 400 &&
-                                        httpStatus < 500 &&
-                                        httpStatus !== 408 &&
-                                        httpStatus !== 409 &&
-                                        httpStatus !== 429));
+                                    seedErr === 'checkpoint digest mismatch');
                             if (isSeedAuthExpired) {
                                 // Expired cached token: force a fresh token on
                                 // reconnect instead of failing closed.
@@ -6111,7 +6124,8 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._staleAccessPending = true;
                 }
                 const next = await this._refreshCredentials({
-                    force: forceRefresh
+                    force: forceRefresh,
+                    ...(forceRefresh && token ? { staleToken: token } : {})
                 });
                 if (
                     this._destroyed ||
