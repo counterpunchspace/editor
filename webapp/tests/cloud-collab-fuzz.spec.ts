@@ -2461,27 +2461,49 @@ test.describe('cloud collaboration fuzz', () => {
                 return { kind, glyph: Q, master, shape };
             };
             const shapeReorderEdit = (): FuzzEdit => {
-                const candidates = [P, Q].filter(
-                    (glyph) => shapesOf(glyph, 'M1').length >= 2
-                );
-                if (!candidates.length) {
+                const moves: Array<{
+                    glyph: string;
+                    shape: number;
+                    command: 'forward' | 'backward';
+                }> = [];
+                for (const glyph of [P, Q]) {
+                    const count = shapesOf(glyph, 'M1').length;
+                    if (count < 2) {
+                        continue;
+                    }
+                    for (let shape = 0; shape < count; shape += 1) {
+                        for (const command of [
+                            'forward',
+                            'backward'
+                        ] as const) {
+                            const neighbor =
+                                command === 'forward' ? shape + 1 : shape - 1;
+                            if (neighbor < 0 || neighbor >= count) {
+                                continue;
+                            }
+                            const differs = FUZZ_STATIONS.some((station) => {
+                                const shapes = shapesOf(glyph, station.id);
+                                return (
+                                    JSON.stringify(shapes[shape]) !==
+                                    JSON.stringify(shapes[neighbor])
+                                );
+                            });
+                            if (differs) {
+                                moves.push({ glyph, shape, command });
+                            }
+                        }
+                    }
+                }
+                if (!moves.length) {
                     return contourAddEdit();
                 }
-                const glyph = pick(candidates);
-                const count = shapesOf(glyph, 'M1').length;
-                const shape = Math.floor(random() * count);
-                const command: 'forward' | 'backward' =
-                    shape === 0
-                        ? 'forward'
-                        : shape === count - 1
-                          ? 'backward'
-                          : pick(['forward', 'backward'] as const);
+                const move = pick(moves);
                 return {
                     kind: 'shape-reorder',
-                    glyph,
+                    glyph: move.glyph,
                     master: pick(FUZZ_STATIONS).id,
-                    shape,
-                    command
+                    shape: move.shape,
+                    command: move.command
                 };
             };
             const guideEdit = (): FuzzEdit => {
