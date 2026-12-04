@@ -8622,28 +8622,42 @@ test.describe('cloud collaboration fuzz', () => {
                     // revision-feed update yet issues ZERO `/state` or `/live`
                     // requests for it and does NOT pin it into its sparse
                     // working set; then `onDemand` hydrates it with M's edit.
-                    const evictedMarkInfo = await o2Page.evaluate(() => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const docId: string | null =
-                            bridge?.glyphDocumentIdForName?.('dieresiscomb') ??
-                            null;
-                        const glyphId = docId?.startsWith('glyph:')
-                            ? docId.slice('glyph:'.length)
+                    const evictedMarkDocId = await mainPage.evaluate(
+                        () =>
+                            (
+                                window as any
+                            ).patchSyncEngine?.glyphDocumentIdForName?.(
+                                'dieresiscomb'
+                            ) ?? null
+                    );
+                    const evictedMarkGlyphId =
+                        typeof evictedMarkDocId === 'string' &&
+                        evictedMarkDocId.startsWith('glyph:')
+                            ? evictedMarkDocId.slice('glyph:'.length)
                             : null;
-                        const revBefore: string | null = glyphId
-                            ? (bridge?.getGlyphRevisionToken?.(glyphId) ??
-                              (bridge?.listGlyphRevisionTokens?.() ?? []).find(
-                                  (t: any) => t?.glyphId === glyphId
-                              )?.revision ??
-                              null)
-                            : null;
-                        return { docId, glyphId, revBefore };
-                    });
                     expect(
-                        evictedMarkInfo.glyphId,
+                        evictedMarkGlyphId,
                         'sparse eviction (FG-1): resolved dieresiscomb glyph id'
                     ).toBeTruthy();
+                    const evictedMarkRevBefore = await o2Page.evaluate(
+                        (glyphId) => {
+                            const bridge = (window as any).patchSyncEngine;
+                            return (
+                                bridge?.getGlyphRevisionToken?.(glyphId) ??
+                                (
+                                    bridge?.listGlyphRevisionTokens?.() ?? []
+                                ).find((t: any) => t?.glyphId === glyphId)
+                                    ?.revision ??
+                                null
+                            );
+                        },
+                        evictedMarkGlyphId!
+                    );
+                    const evictedMarkInfo = {
+                        docId: evictedMarkDocId as string,
+                        glyphId: evictedMarkGlyphId as string,
+                        revBefore: evictedMarkRevBefore
+                    };
                     const evictedMarkShardPath = `/shards/glyph/${encodeURIComponent(evictedMarkInfo.glyphId!)}/`;
                     const evictedMarkFetches: string[] = [];
                     const onO2EvictedRequest = (req: any) => {
