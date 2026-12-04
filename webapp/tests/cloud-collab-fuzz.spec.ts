@@ -9999,9 +9999,10 @@ test.describe('cloud collaboration fuzz', () => {
                 ).toBe(true);
                 // FG-4 / FG-1: while O2 is signed-out, (a) M applies a
                 // `font-core` kerning edit + an edit on O2's open live-WS glyph
-                // `a` (M2), and (b) O2 commits a local edit on its open live-WS
-                // glyph `a` (M1). Both peer inbound frames and O2's local
-                // live-WS edit must survive `resumeAfterSignIn()` and converge.
+                // `a` (M2), and (b) O2 refuses new local edits (`read-only`)
+                // until `resumeAfterSignIn()` restores write access, after
+                // which O2 commits a live-WS `glyph:a` (M1) edit and all edits
+                // converge cleanly.
                 const signOutKernStation = FUZZ_STATIONS[0].id;
                 const signOutKernPair = pick(FUZZ_KERN_PAIRS);
                 const signOutKernValue =
@@ -10016,7 +10017,7 @@ test.describe('cloud collaboration fuzz', () => {
                     (snapshot.glyphs['a'] as any)?.M2?.width ?? 0
                 );
                 record(
-                    `sign-out recovery (FG-4/FG-1): while O2 is signed-out, M sets ${signOutKernPair}/${signOutKernStation}=${signOutKernValue} + a/M2 +6, and O2 edits local live-WS a/M1 +5`
+                    `sign-out recovery (FG-4/FG-1): while O2 is signed-out, M sets ${signOutKernPair}/${signOutKernStation}=${signOutKernValue} + a/M2 +6, and O2 refuses local edits until sign-in`
                 );
                 await applyFuzzEdit(mainPage, {
                     kind: 'kern',
@@ -10030,11 +10031,14 @@ test.describe('cloud collaboration fuzz', () => {
                     master: 'M2',
                     dw: 6
                 });
-                await applyFuzzEdit(
-                    o2Page,
-                    { kind: 'width', glyph: 'a', master: 'M1', dw: 5 },
-                    { skipOpen: true, awaitCloud: false }
-                );
+                await expect(
+                    applyFuzzEdit(
+                        o2Page,
+                        { kind: 'width', glyph: 'a', master: 'M1', dw: 5 },
+                        { skipOpen: true, awaitCloud: false }
+                    ),
+                    'sign-out recovery (FG-4): O2 refuses local edits while signed-out'
+                ).rejects.toThrow(/read-only/i);
                 // FG-4: inject a 1-shot 503 on `/room-token` when invoking
                 // `resumeAfterSignIn()` to verify O2 stays `signed-out` (does
                 // not assume `writable` with the stale pre-signout token) and
@@ -10097,6 +10101,11 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                 }
                 await waitForCloudLiveIdle(o2Page, 60000);
+                await applyFuzzEdit(
+                    o2Page,
+                    { kind: 'width', glyph: 'a', master: 'M1', dw: 5 },
+                    { skipOpen: true }
+                );
                 snapshot = await checkAll('after sign-out/sign-in recovery', {
                     convergeTimeout: 120000
                 });
@@ -10110,7 +10119,7 @@ test.describe('cloud collaboration fuzz', () => {
                 ).toBe(aM2WidthBeforeSignOut + 6);
                 expect(
                     (snapshot.glyphs['a'] as any)?.M1?.width,
-                    'sign-out recovery (FG-4/FG-1): O2 local live-WS glyph:a/M1 edit during sign-out flushed and converged'
+                    'sign-out recovery (FG-4/FG-1): O2 live-WS glyph:a/M1 edit after sign-in flushed and converged'
                 ).toBe(aM1WidthBeforeSignOut + 5);
                 const o2PendingAfterSignIn = await o2Page.evaluate(
                     () =>
