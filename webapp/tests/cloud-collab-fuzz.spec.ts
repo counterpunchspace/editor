@@ -1331,7 +1331,8 @@ test.describe('cloud collaboration fuzz', () => {
                                                     FUZZ_COMPARE_LOCATION,
                                                 deferFixedOutlinesUntilClean: false,
                                                 awaitCleanMs: 1200
-                                            }
+                                            },
+                                            checkStateMachines: { expectLinked }
                                         }),
                                         180000,
                                         `${window.name}: re-reading composites & editing font after compile`
@@ -1339,6 +1340,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     compositeMismatches =
                                         refreshed.composites?.mismatches ?? [];
                                     tileDigest = refreshed.tiles;
+                                    stateMachineIssues =
+                                        refreshed.stateMachineIssues;
                                     if (
                                         !compiled.error &&
                                         compiled.fresh &&
@@ -1360,12 +1363,17 @@ test.describe('cloud collaboration fuzz', () => {
                                                         FUZZ_COMPARE_LOCATION,
                                                     deferFixedOutlinesUntilClean: false,
                                                     awaitCleanMs: 1200
+                                                },
+                                                checkStateMachines: {
+                                                    expectLinked
                                                 }
                                             }),
                                             180000,
                                             `${window.name}: compiling its font fresh`
                                         );
                                         tileDigest = compiled.tiles;
+                                        stateMachineIssues =
+                                            compiled.stateMachineIssues;
                                     }
                                 } else {
                                     compiled = await withinTime(
@@ -1378,7 +1386,8 @@ test.describe('cloud collaboration fuzz', () => {
                                                     FUZZ_COMPARE_LOCATION,
                                                 deferFixedOutlinesUntilClean: false,
                                                 awaitCleanMs: 1200
-                                            }
+                                            },
+                                            checkStateMachines: { expectLinked }
                                         }),
                                         180000,
                                         `${window.name}: re-reading composites & editing font after compile`
@@ -1386,6 +1395,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     compositeMismatches =
                                         compiled.composites?.mismatches ?? [];
                                     tileDigest = compiled.tiles;
+                                    stateMachineIssues =
+                                        compiled.stateMachineIssues;
                                 }
                             }
                             if (compositeMismatches.length) {
@@ -1860,7 +1871,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued))$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding))$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
