@@ -395,7 +395,7 @@ describe('arrow-key edit across a glyph model rebuild', () => {
         engine.rebuildFromDocuments(['q']);
         engine.docs.set('q/M1', stored);
         expect(drawingFingerprint(modelDrawing())).toBe(
-            canvas.outlineEditor._previewEditGuard.editorExpected
+            canvas.outlineEditor.keyboardPreviewCommitState.guard.editorExpected
         );
         await commitAfterDebounce();
 

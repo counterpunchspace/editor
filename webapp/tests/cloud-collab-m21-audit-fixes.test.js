@@ -57,7 +57,7 @@ describe('Mega-Round 21 cloud collab audit fixes', () => {
         );
         global.fetch = fetchMock;
 
-        const gen = ++adapter._connectGeneration;
+        const gen = ++adapter._connectGenerationCounter;
         const promise = adapter._bootstrapFromR2(
             'tok-1',
             'wss://rooms.example.test/room/asset-1',
@@ -70,7 +70,7 @@ describe('Mega-Round 21 cloud collab audit fixes', () => {
         expect(init.signal).toBeDefined();
 
         // Advance connectGeneration before fetch resolves (simulates offline/superseded connect)
-        adapter._connectGeneration += 1;
+        adapter._connectGenerationCounter += 1;
         resolveFetch({
             ok: true,
             status: 200,
@@ -232,7 +232,10 @@ describe('Mega-Round 21 cloud collab audit fixes', () => {
 
         await plugin._hydrateResidentClosure();
         expect(plugin._scheduleResidentClosureHydration).not.toHaveBeenCalled();
-        expect(plugin._residentClosureAttempt).toBe(0);
+        expect(
+            plugin.residentClosureState.kind === 'idle' ||
+                plugin.residentClosureState.attempt === 0
+        ).toBe(true);
     });
 
     test('#1194.5: _attachLiveSession skips redundant ensureSparseHydration when hydratedUrlText matches URL text', async () => {
@@ -297,7 +300,11 @@ describe('Mega-Round 21 cloud collab audit fixes', () => {
         // Viewer role -> no post scheduled
         plugin._cacheAssetRole('asset-1', 'viewer');
         plugin.syncCatalogGlyphCount();
-        expect(plugin._catalogGlyphCountDrain).toBeNull();
+        expect(
+            plugin.catalogSyncState.kind === 'draining'
+                ? plugin.catalogSyncState.promise
+                : null
+        ).toBeNull();
         expect(fetchMock).not.toHaveBeenCalled();
 
         // Editor role but offline -> durability returns offline, exits without spinning or fetching
@@ -309,7 +316,9 @@ describe('Mega-Round 21 cloud collab audit fixes', () => {
         }));
         plugin.waitForCloudGlyphDurability = waitDurability;
         plugin.syncCatalogGlyphCount();
-        await plugin._catalogGlyphCountDrain;
+        await (plugin.catalogSyncState.kind === 'draining'
+            ? plugin.catalogSyncState.promise
+            : null);
         expect(waitDurability).toHaveBeenCalledTimes(1);
         expect(fetchMock).not.toHaveBeenCalled();
     });

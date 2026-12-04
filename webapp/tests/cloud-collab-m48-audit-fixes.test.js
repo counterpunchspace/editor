@@ -131,13 +131,13 @@ describe('Cycle 48 cloud-collab audit fixes', () => {
             roomUrl: 'wss://rooms.test/asset-1'
         };
         adapter._bridge = {};
-        adapter._staleAccessPending = true;
+        adapter._setStaleAccessPending(true);
         adapter._connectWithCredentials = jest
             .fn()
             .mockResolvedValue(undefined);
 
         await adapter._reconnectDirectConnection();
-        expect(adapter._staleAccessPending).toBe(true);
+        expect(adapter.isStaleAccessPending).toBe(true);
         adapter.disconnect();
     });
 
@@ -173,7 +173,11 @@ describe('Cycle 48 cloud-collab audit fixes', () => {
         // Must NOT transition to active/writable or pump HTTP outbox with stale token.
         expect(session.sessionLifecycleState.kind).toBe('signed-out');
         expect(pumpSpy).not.toHaveBeenCalled();
-        expect(session._signInResumeRetryTimer).not.toBeNull();
+        expect(
+            session.sessionLifecycleState.kind === 'signed-out'
+                ? (session.sessionLifecycleState.retryTimer ?? null)
+                : null
+        ).not.toBeNull();
 
         // Advance timers to trigger the scheduled retry, which now returns a viewer token.
         await jest.advanceTimersByTimeAsync(5000);
@@ -196,9 +200,17 @@ describe('Cycle 48 cloud-collab audit fixes', () => {
         });
         session2._sessionLifecycle = { kind: 'signed-out' };
         await session2.resumeAfterSignIn();
-        expect(session2._signInResumeRetryTimer).not.toBeNull();
+        expect(
+            session2.sessionLifecycleState.kind === 'signed-out'
+                ? (session2.sessionLifecycleState.retryTimer ?? null)
+                : null
+        ).not.toBeNull();
         session2.disconnect();
-        expect(session2._signInResumeRetryTimer).toBeNull();
+        expect(
+            session2.sessionLifecycleState.kind === 'signed-out'
+                ? (session2.sessionLifecycleState.retryTimer ?? null)
+                : null
+        ).toBeNull();
         session.disconnect();
     });
 

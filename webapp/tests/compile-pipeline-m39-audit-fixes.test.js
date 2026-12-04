@@ -63,8 +63,11 @@ describe('Mega-Round 39 compile-pipeline audit fixes (#1818.6, #1818.7)', () => 
             expect(res1.skipped).toBeUndefined();
             expect(posted).toHaveLength(1);
             // Stores compact fingerprint, not raw JSON string.
-            expect(fc.lastStoredFontJson).not.toBe(payloadA);
-            expect(fc.lastStoredFontJson.startsWith('fp:')).toBe(true);
+            expect(fc.storeFontJsonState.kind).toBe('stored');
+            expect(fc.storeFontJsonState.fingerprint).not.toBe(payloadA);
+            expect(fc.storeFontJsonState.fingerprint.startsWith('fp:')).toBe(
+                true
+            );
 
             // Identical payload skips posting to worker.
             const res2 = await fc.sendMessage({
@@ -83,19 +86,21 @@ describe('Mega-Round 39 compile-pipeline audit fixes (#1818.6, #1818.7)', () => 
             expect(res3.skipped).toBeUndefined();
             expect(posted).toHaveLength(2);
 
-            // Save-and-restore compatibility via getter/setter.
-            const saved = fc.lastStoredFontJson;
-            fc.lastStoredFontJson = null;
-            expect(fc.lastStoredFontJson).toBeNull();
-            fc.lastStoredFontJson = saved;
-            expect(fc.lastStoredFontJson).toBe(saved);
-
+            // Resetting returns to idle and re-storing caches again.
+            fc.resetStoreFontJsonState();
+            expect(fc.storeFontJsonState).toEqual({ kind: 'idle' });
             const res4 = await fc.sendMessage({
                 type: 'storeFontJson',
                 babelfontJson: payloadB
             });
-            expect(res4.skipped).toBe('cached');
-            expect(posted).toHaveLength(2);
+            expect(res4.skipped).toBeUndefined();
+            expect(posted).toHaveLength(3);
+            const res5 = await fc.sendMessage({
+                type: 'storeFontJson',
+                babelfontJson: payloadB
+            });
+            expect(res5.skipped).toBe('cached');
+            expect(posted).toHaveLength(3);
         });
 
         test('fontc-worker.ts uses cachedBabelfontJsonFingerprint and reports cachedBabelfontJsonChars: 0', () => {

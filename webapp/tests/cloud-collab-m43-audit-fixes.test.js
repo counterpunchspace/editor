@@ -103,7 +103,10 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
                 applyYDocUpdateSilent: jest.fn(),
                 markDocumentBroken: jest.fn()
             };
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             adapter._appliedLogId = 9;
 
             const part1 = makeYUpdate(10, 'p1', 'v1');
@@ -154,7 +157,10 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
             expect(adapter._partedInbound.size).toBe(0);
 
             // Re-hold part1 then complete with part2 -> merged atomic apply.
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             adapter._appliedLogId = 9;
             adapter._pendingInboundUpdates = [
                 {
@@ -204,7 +210,10 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
                 }),
                 markDocumentBroken: jest.fn()
             };
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             adapter._appliedLogId = 9;
 
             const part1 = makeYUpdate(10, 'p1', 'v1');
@@ -319,17 +328,12 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
                 error: terminalErr
             });
 
-            // Direct mutations through compatibility projections must not overwrite terminal.
-            plugin._glyphCatchUpInFlight.add('glyph:g1');
-            plugin._glyphCatchUpAgain.add('glyph:g1');
-            plugin._glyphCatchUpRetryIds.add('g1');
-            plugin._glyphCatchUpAttempts.set('glyph:g1', 3);
+            // Enqueue must skip terminal documents without calling catchUpDocuments.
+            plugin.markGlyphCatchUpForceBody('g1');
             expect(plugin.getGlyphCatchUpState('glyph:g1')).toEqual({
                 kind: 'terminal',
                 error: terminalErr
             });
-
-            // Enqueue must skip terminal documents without calling catchUpDocuments.
             plugin._enqueueGlyphCatchUp(['g1'], { includeUnloaded: true });
             expect(catchUpDocuments).not.toHaveBeenCalled();
             expect(plugin.getGlyphCatchUpState('glyph:g1')?.kind).toBe(
@@ -348,7 +352,10 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
                 resumeAfterSignIn: jest.fn(),
                 disconnect: jest.fn()
             };
-            session._adapters.set(FONT_CORE_DOCUMENT_ID, coreAdapter);
+            session._transportStates.set(FONT_CORE_DOCUMENT_ID, {
+                kind: 'socket',
+                adapter: coreAdapter
+            });
 
             // access-revoked blocks resumeAfterSignIn
             session.markAccessRevoked('Removed from font');
@@ -369,26 +376,31 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
                 resumeAfterSignIn: jest.fn(),
                 disconnect: jest.fn()
             };
-            session2._adapters.set(FONT_CORE_DOCUMENT_ID, adapter2);
-            session2._credentialsFetchedAt = Date.now();
-            const outbox = session2._httpOutbox('glyph:g1');
-            outbox.attempts = 4;
-            outbox.refreshed = true;
-            outbox.lastRefreshedToken = session2._token;
-
-            session2._signedOut = true;
-            expect(session2.sessionLifecycleState).toEqual({
-                kind: 'signed-out'
+            session2._transportStates.set(FONT_CORE_DOCUMENT_ID, {
+                kind: 'socket',
+                adapter: adapter2
             });
+            session2._credentialRefreshState.fetchedAt = Date.now();
+            const outbox = session2._httpOutbox('glyph:g1');
+            outbox.phase.attempts = 4;
+            outbox.phase.refreshed = true;
+            outbox.phase.lastRefreshedToken = session2._token;
+
+            session2._transitionSessionLifecycle({
+                kind: 'signed-out',
+                retryAttempts: 0,
+                retryTimer: null
+            });
+            expect(session2.sessionLifecycleState.kind).toBe('signed-out');
             session2.resumeAfterSignIn();
             expect(session2.sessionLifecycleState).toEqual({
                 kind: 'active',
                 writeAccess: 'writable'
             });
-            expect(session2._credentialsFetchedAt).toBe(0);
-            expect(outbox.attempts).toBe(0);
-            expect(outbox.refreshed).toBe(false);
-            expect(outbox.lastRefreshedToken).toBeNull();
+            expect(session2._credentialRefreshState.fetchedAt).toBe(0);
+            expect(outbox.phase.attempts).toBe(0);
+            expect(outbox.phase.refreshed).toBe(false);
+            expect(outbox.phase.lastRefreshedToken).toBeNull();
             expect(adapter2.resumeAfterSignIn).toHaveBeenCalledTimes(1);
             session2.disconnect();
         });
@@ -481,8 +493,8 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
             });
             const outbox = session._httpOutbox('glyph:g1');
             // Simulate a previous refresh whose token has now expired.
-            outbox.refreshed = true;
-            outbox.lastRefreshedToken = expiredToken;
+            outbox.phase.refreshed = true;
+            outbox.phase.lastRefreshedToken = expiredToken;
             outbox.packets.push({
                 clientTransactionId: 'tx-1',
                 update: new Uint8Array([1, 2, 3]),
@@ -511,7 +523,7 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
             }
 
             expect(refreshCredentials).toHaveBeenCalledTimes(1);
-            expect(outbox.lastRefreshedToken).toBe(freshToken);
+            expect(outbox.phase.lastRefreshedToken).toBe(freshToken);
             session.disconnect();
         });
 
@@ -519,15 +531,23 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
             const session = makeSession();
             const a1 = { disconnect: jest.fn() };
             const a2 = { disconnect: jest.fn() };
-            session._adapters.set('font-core', a1);
-            session._adapters.set('glyph:g1', a2);
+            session._transportStates.set('font-core', {
+                kind: 'socket',
+                adapter: a1
+            });
+            session._transportStates.set('glyph:g1', {
+                kind: 'socket',
+                adapter: a2
+            });
 
-            expect(session._adapters.size).toBe(2);
-            expect([...session._adapters.keys()]).toEqual([
+            expect(session.liveDocumentIds().length).toBe(2);
+            expect([...session.liveDocumentIds()]).toEqual([
                 'font-core',
                 'glyph:g1'
             ]);
-            expect([...session._adapters.values()]).toEqual([a1, a2]);
+            expect([
+                ...[...session._iterLiveAdapters()].map(([, a]) => a)
+            ]).toEqual([a1, a2]);
             session.disconnect();
         });
     });
@@ -592,12 +612,22 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
                 'Failed to fetch'
             );
             expect(plugin.openAssetState.kind).toBe('retry-scheduled');
-            expect(plugin._openRetryCancel).toBeTruthy();
+            expect(
+                plugin.openAssetState.kind === 'retry-scheduled' ||
+                    plugin.openAssetState.kind === 'retrying'
+                    ? plugin.openAssetState.cancel
+                    : null
+            ).toBeTruthy();
 
             plugin._disconnectCurrent();
             expect(plugin.openAssetState.kind).toBe('idle');
-            expect(plugin._openRetryCancel).toBeNull();
-            expect(plugin._openRetryInFlight).toBe(false);
+            expect(
+                plugin.openAssetState.kind === 'retry-scheduled' ||
+                    plugin.openAssetState.kind === 'retrying'
+                    ? plugin.openAssetState.cancel
+                    : null
+            ).toBeNull();
+            expect(plugin.openAssetState.kind === 'retrying').toBe(false);
         });
     });
 

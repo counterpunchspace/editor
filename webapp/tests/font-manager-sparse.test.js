@@ -242,9 +242,7 @@ describe('FontManager sparse hydration', () => {
         window.cloudPlugin = plugin;
         const host = {
             currentFont: { changeVersion: 7 },
-            coveredSparseHydrationKey: null,
-            coveredSparseHydrationState: null,
-            pendingSparseHydrationForCompile: null,
+            _sparseHydrationState: { kind: 'idle' },
             isHydrationSparse() {
                 return true;
             },

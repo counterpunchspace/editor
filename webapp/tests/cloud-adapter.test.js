@@ -386,7 +386,10 @@ describe('CloudAdapter room worker defaults', () => {
         adapter._ws = { readyState: WebSocket.OPEN, send };
         adapter._bridge = {};
         adapter._clientId = 'client-1';
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._pendingOutboundPackets = [
             {
                 update: new Uint8Array([1, 2, 3]),
@@ -407,7 +410,11 @@ describe('CloudAdapter room worker defaults', () => {
         await Promise.resolve();
         expect(send).toHaveBeenCalledTimes(1);
         expect(adapter._pendingOutboundPackets).toHaveLength(0);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('relays font-core server state to linked windows', () => {
@@ -469,7 +476,7 @@ describe('CloudAdapter room worker defaults', () => {
             assetId: 'asset-123',
             onConnectionStatus: (status) => statuses.push(status)
         });
-        adapter._status = 'connected';
+        adapter._applyStatusToLifecycle('connected');
         adapter._refreshCompactStatus = jest.fn();
         await adapter._maybeMarkInitialSyncConnected();
         expect(statuses).toEqual([]);
@@ -662,7 +669,11 @@ describe('CloudAdapter outbound updates', () => {
             expect(openWebSocket).not.toHaveBeenCalled();
             jest.advanceTimersByTime(120000);
             expect(openWebSocket).not.toHaveBeenCalled();
-            expect(adapter._reconnectTimer).toBeNull();
+            expect(
+                adapter.connectionLifecycleState.kind === 'reconnecting'
+                    ? adapter.connectionLifecycleState.timer
+                    : null
+            ).toBeNull();
         } finally {
             adapter.disconnect();
             global.fetch = originalFetch;
@@ -944,7 +955,7 @@ describe('CloudAdapter outbound updates', () => {
         );
 
         expect(finishSpy).toHaveBeenCalledTimes(1);
-        expect(adapter._hasSynced).toBe(true);
+        expect(adapter.initialSyncState.kind === 'synced').toBe(true);
         finishSpy.mockRestore();
     });
 
@@ -1026,7 +1037,7 @@ describe('CloudAdapter outbound updates', () => {
             await adapter._reconnectDirectConnection();
             expect(bootstrap).not.toHaveBeenCalled();
             sockets[1].onopen?.();
-            adapter._hasSynced = false;
+            adapter._transitionInitialSync({ kind: 'idle' });
             adapter._sendInitialSyncRequest(sockets[1]);
             const syncRequest = sockets[1].send.mock.calls
                 .map(([frame]) => JSON.parse(frame))
@@ -1137,7 +1148,7 @@ describe('CloudAdapter outbound updates', () => {
             })
         );
         expect(close).toHaveBeenCalledWith(4000, 'server-state-rejected');
-        expect(adapter._terminalCloseDetail).toBe('apply failed');
+        expect(adapter._pendingTerminalCloseDetail).toBe('apply failed');
         expect(adapter._bridge.markDocumentBroken).toHaveBeenCalledWith(
             'font-core',
             expect.objectContaining({ message: 'apply failed' })
@@ -1155,14 +1166,24 @@ describe('CloudAdapter outbound updates', () => {
         });
         const close = jest.fn();
         adapter._ws = { readyState: 1, send: jest.fn(), close };
-        adapter._pendingSyncPageMeta = {
-            hasMore: true,
-            throughLogId: 5,
-            serverStateVector: new Uint8Array()
-        };
-        adapter._pendingTailFrames = [
-            { type: 2, logId: 5, payload: tailRowPayload(new Uint8Array([7])) }
-        ];
+        adapter._transitionInitialSync({
+            kind: 'receiving-page',
+            timer: null,
+            meta: {
+                hasMore: true,
+                throughLogId: 5,
+                serverStateVector: new Uint8Array()
+            },
+            tailFrames: [
+                {
+                    type: 2,
+                    logId: 5,
+                    payload: tailRowPayload(new Uint8Array([7]))
+                }
+            ],
+            checkpointLogId: 0,
+            serverStateApplied: false
+        });
         adapter._finishFramedSyncPage(5);
         expect(adapter._appliedLogId).toBe(4);
         expect(adapter._ws.send).not.toHaveBeenCalled();
@@ -1177,19 +1198,35 @@ describe('CloudAdapter outbound updates', () => {
         adapter._applyServerStateToBridge = jest.fn();
         const close = jest.fn();
         adapter._ws = { readyState: 1, send: jest.fn(), close };
-        adapter._pendingSyncPageMeta = {
-            hasMore: false,
-            throughLogId: 7,
-            serverStateVector: new Uint8Array()
-        };
-        adapter._pendingTailFrames = [
-            { type: 2, logId: 5, payload: tailRowPayload(new Uint8Array([7])) },
-            { type: 2, logId: 7, payload: tailRowPayload(new Uint8Array([8])) }
-        ];
+        adapter._transitionInitialSync({
+            kind: 'receiving-page',
+            timer: null,
+            meta: {
+                hasMore: false,
+                throughLogId: 7,
+                serverStateVector: new Uint8Array()
+            },
+            tailFrames: [
+                {
+                    type: 2,
+                    logId: 5,
+                    payload: tailRowPayload(new Uint8Array([7]))
+                },
+                {
+                    type: 2,
+                    logId: 7,
+                    payload: tailRowPayload(new Uint8Array([8]))
+                }
+            ],
+            checkpointLogId: 0,
+            serverStateApplied: false
+        });
         adapter._finishFramedSyncPage(7);
         expect(adapter._applyServerStateToBridge).not.toHaveBeenCalled();
         expect(adapter._appliedLogId).toBe(4);
-        expect(adapter._terminalCloseDetail).toMatch(/does not follow 5/);
+        expect(adapter._pendingTerminalCloseDetail).toMatch(
+            /does not follow 5/
+        );
     });
 
     it('slows reconnects in a hidden tab with nothing to send', () => {
@@ -1225,7 +1262,10 @@ describe('CloudAdapter outbound updates', () => {
     it('advances appliedLogId for live updates only after the Yjs apply', async () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         adapter._appliedLogId = 3;
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._bridge = {
             applyRemoteUpdate: jest.fn().mockReturnValue(true)
         };
@@ -1262,13 +1302,20 @@ describe('CloudAdapter outbound updates', () => {
         await Promise.resolve();
         expect(adapter._bridge.applyRemoteUpdate).toHaveBeenCalledTimes(1);
         expect(adapter._appliedLogId).toBe(6);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('a live row after a hole is a protocol error and applies nothing', async () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         adapter._appliedLogId = 3;
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._bridge = {
             applyRemoteUpdate: jest.fn().mockReturnValue(true),
             markDocumentBroken: jest.fn()
@@ -1280,7 +1327,7 @@ describe('CloudAdapter outbound updates', () => {
         expect(adapter._bridge.applyRemoteUpdate).not.toHaveBeenCalled();
         expect(adapter._appliedLogId).toBe(3);
         expect(close).toHaveBeenCalledWith(4000, 'protocol-error');
-        expect(adapter._terminalCloseDetail).toMatch(
+        expect(adapter._pendingTerminalCloseDetail).toMatch(
             /rows between are missing/
         );
         expect(adapter.status).toBe('error');
@@ -1289,7 +1336,10 @@ describe('CloudAdapter outbound updates', () => {
     it('an ack steps the cursor over this window’s own rows after the peer rows before them', async () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         adapter._appliedLogId = 3;
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._bridge = {
             applyRemoteUpdate: jest.fn().mockReturnValue(true)
         };
@@ -1315,13 +1365,20 @@ describe('CloudAdapter outbound updates', () => {
         await Promise.resolve();
         expect(adapter._bridge.applyRemoteUpdate).toHaveBeenCalledTimes(2);
         expect(adapter._appliedLogId).toBe(7);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('an ack whose own rows start past a missing peer row is a protocol error', async () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         adapter._appliedLogId = 3;
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._bridge = {
             applyRemoteUpdate: jest.fn().mockReturnValue(true),
             markDocumentBroken: jest.fn()
@@ -1347,13 +1404,20 @@ describe('CloudAdapter outbound updates', () => {
         expect(adapter._appliedLogId).toBe(3);
         expect(close).toHaveBeenCalledWith(4000, 'protocol-error');
         expect(adapter._bridge.markDocumentBroken).toHaveBeenCalled();
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('an ack that is not durable never moves the cursor', () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         adapter._appliedLogId = 3;
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._bridge = { applyRemoteUpdate: jest.fn() };
         adapter._ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
         adapter._handleMessage(
@@ -1366,7 +1430,11 @@ describe('CloudAdapter outbound updates', () => {
             })
         );
         expect(adapter._appliedLogId).toBe(3);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('the last JSON sync page sets the cursor to its end', () => {
@@ -1406,19 +1474,27 @@ describe('CloudAdapter outbound updates', () => {
             payload.set(txn, 12);
             return payload;
         };
-        adapter._pendingTailFrames = [
-            { type: 2, logId: 4, payload: chunk(0, 2) }
-        ];
-        adapter._pendingSyncPageMeta = {
-            hasMore: true,
-            throughLogId: 4,
-            serverStateVector: new Uint8Array()
-        };
+        adapter._transitionInitialSync({
+            kind: 'receiving-page',
+            timer: null,
+            meta: {
+                hasMore: true,
+                throughLogId: 4,
+                serverStateVector: new Uint8Array()
+            },
+            tailFrames: [{ type: 2, logId: 4, payload: chunk(0, 2) }],
+            checkpointLogId: 0,
+            serverStateApplied: false
+        });
         adapter._finishFramedSyncPage(4);
         expect(adapter._bridge.applyFullState).not.toHaveBeenCalled();
         expect(adapter._appliedLogId).toBe(3);
-        expect(adapter._terminalCloseDetail).toMatch(/1 of 2 chunks/);
-        adapter._destroyed = true;
+        expect(adapter._pendingTerminalCloseDetail).toMatch(/1 of 2 chunks/);
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('applies glyph-room sync-response to that shard without rewriting font-core', () => {
@@ -1831,8 +1907,11 @@ describe('CloudAdapter outbound updates', () => {
             close: jest.fn()
         };
         adapter._clientId = 'client-1';
-        adapter._hasSynced = true;
-        adapter._status = 'connected';
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        adapter._applyStatusToLifecycle('connected');
 
         const txId = await seedAdapterWal(
             adapter,
@@ -1878,7 +1957,10 @@ describe('CloudAdapter outbound updates', () => {
             offLocalUpdate: jest.fn()
         };
         adapter._ws = { readyState: 1, send, close: jest.fn() };
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         await seedAdapterWal(adapter, update, collaborationMessage);
         adapter._pendingOutboundPackets = [
             {
@@ -1949,8 +2031,11 @@ describe('CloudAdapter outbound updates', () => {
         };
         adapter._ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
         adapter._clientId = 'client-1';
-        adapter._hasSynced = true;
-        adapter._status = 'connected';
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        adapter._applyStatusToLifecycle('connected');
 
         const txId = await seedAdapterWal(
             adapter,
@@ -1993,8 +2078,11 @@ describe('CloudAdapter outbound updates', () => {
         };
         adapter._ws = { readyState: 1, close, send: jest.fn() };
         adapter._clientId = 'client-1';
-        adapter._hasSynced = true;
-        adapter._status = 'connected';
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        adapter._applyStatusToLifecycle('connected');
 
         await seedAdapterWal(adapter, localUpdate, collaborationMessage);
         adapter._enqueueOutboundPacket(localUpdate, collaborationMessage);
@@ -2025,8 +2113,11 @@ describe('CloudAdapter outbound updates', () => {
         };
         adapter._ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
         adapter._clientId = 'client-1';
-        adapter._hasSynced = true;
-        adapter._status = 'connected';
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        adapter._applyStatusToLifecycle('connected');
 
         const txId = await seedAdapterWal(
             adapter,
@@ -2161,8 +2252,11 @@ describe('CloudAdapter outbound updates', () => {
             close: jest.fn()
         };
         adapter._clientId = 'client-1';
-        adapter._hasSynced = true;
-        adapter._status = 'connected';
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        adapter._applyStatusToLifecycle('connected');
 
         const txId = await seedAdapterWal(
             adapter,
@@ -2227,8 +2321,11 @@ describe('CloudAdapter outbound updates', () => {
             close: jest.fn()
         };
         adapter._clientId = 'client-1';
-        adapter._status = 'connected';
-        adapter._hasSynced = true;
+        adapter._applyStatusToLifecycle('connected');
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
 
         await seedAdapterWal(adapter, localUpdate, collaborationMessage);
         adapter._enqueueOutboundPacket(localUpdate, collaborationMessage);
@@ -2237,7 +2334,7 @@ describe('CloudAdapter outbound updates', () => {
 
         adapter._resetLiveAckTracking();
         adapter._resetBootstrapStateForReconnect();
-        adapter._status = 'syncing';
+        adapter._applyStatusToLifecycle('syncing');
 
         adapter._handleMessage(
             JSON.stringify({
@@ -2378,8 +2475,11 @@ describe('CloudAdapter outbound updates', () => {
         };
         adapter._ws = socket;
         adapter._clientId = 'client-1';
-        adapter._status = 'connected';
-        adapter._hasSynced = true;
+        adapter._applyStatusToLifecycle('connected');
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
 
         const scheduleReconnect = jest
             .spyOn(adapter, '_scheduleReconnect')
@@ -2402,7 +2502,7 @@ describe('CloudAdapter outbound updates', () => {
             expect(adapter._outboundPendingTransactionIds.size).toBe(0);
             expect(adapter._outboundAckSentAtBySeq.size).toBe(0);
             expect(adapter._ws).toBeNull();
-            expect(adapter._hasSynced).toBe(false);
+            expect(adapter.initialSyncState.kind === 'synced').toBe(false);
         } finally {
             scheduleReconnect.mockRestore();
             adapter.disconnect();
@@ -2442,8 +2542,11 @@ describe('CloudAdapter outbound updates', () => {
         };
         adapter._ws = socket;
         adapter._clientId = 'client-1';
-        adapter._status = 'connected';
-        adapter._hasSynced = true;
+        adapter._applyStatusToLifecycle('connected');
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
 
         const scheduleReconnect = jest
             .spyOn(adapter, '_scheduleReconnect')
@@ -2509,8 +2612,11 @@ describe('CloudAdapter outbound updates', () => {
         };
         adapter._ws = socket;
         adapter._clientId = 'client-1';
-        adapter._status = 'connected';
-        adapter._hasSynced = true;
+        adapter._applyStatusToLifecycle('connected');
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
 
         const scheduleReconnect = jest
             .spyOn(adapter, '_scheduleReconnect')
@@ -2584,8 +2690,11 @@ describe('CloudAdapter outbound updates', () => {
             close: jest.fn()
         };
         adapter._clientId = 'client-1';
-        adapter._status = 'connected';
-        adapter._hasSynced = true;
+        adapter._applyStatusToLifecycle('connected');
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         // Every packet's WAL row exists, so the queue sends it.
         adapter._wal = {
             transactionIdsFor: () => ({ has: () => true }),
@@ -2800,7 +2909,10 @@ describe('CloudAdapter durability failures', () => {
 
         adapter._bridge = { applyRemoteUpdate, markDocumentBroken: jest.fn() };
         adapter._ws = { readyState: 1, close };
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 0;
         adapter._queueInboundUpdate({ update: new Uint8Array([1]), logId: 1 });
         adapter._queueInboundUpdate({ update: new Uint8Array([2]), logId: 2 });
@@ -2824,7 +2936,10 @@ describe('CloudAdapter durability failures', () => {
         const markDocumentBroken = jest.fn();
         adapter._bridge = { applyRemoteUpdate, markDocumentBroken };
         adapter._ws = { readyState: 1, close };
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 0;
 
         adapter._queueInboundUpdate({ update: new Uint8Array([1]), logId: 1 });
@@ -2836,7 +2951,7 @@ describe('CloudAdapter durability failures', () => {
         expect(applyRemoteUpdate).toHaveBeenCalledTimes(1);
         expect(adapter._appliedLogId).toBe(0);
         expect(close).toHaveBeenCalledWith(4000, 'remote-update-rejected');
-        expect(adapter._terminalCloseDetail).toBe(
+        expect(adapter._pendingTerminalCloseDetail).toBe(
             'Cloud collaboration update rejected: layer is missing'
         );
         expect(markDocumentBroken).toHaveBeenCalledWith(
@@ -2958,7 +3073,7 @@ describe('CloudAdapter durability failures', () => {
 
         expect(onWriteAccessLost).toHaveBeenCalledTimes(1);
         expect(adapter.getCachedAssetRole('asset-123')).toBe('viewer');
-        expect(adapter._terminalCloseDetail).toBeNull();
+        expect(adapter._pendingTerminalCloseDetail).toBeNull();
     });
 
     it('without a session, a refused write keeps this room’s unsent edits and sends nothing', () => {
@@ -2978,7 +3093,10 @@ describe('CloudAdapter durability failures', () => {
         adapter._pendingOutboundPackets = [{ update: new Uint8Array([1]) }];
         const send = jest.fn();
         adapter._ws = { readyState: 1, close: jest.fn(), send };
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
 
         adapter._handleMessage(
             JSON.stringify({
@@ -3038,8 +3156,8 @@ describe('CloudAdapter durability failures', () => {
 
         expect(close).toHaveBeenLastCalledWith(4000, 'server-busy');
         expect(statuses.some(({ status }) => status === 'error')).toBe(false);
-        expect(adapter._terminalCloseDetail).toBeNull();
-        expect(adapter._reconnectAttempt).toBe(3);
+        expect(adapter._pendingTerminalCloseDetail).toBeNull();
+        expect(adapter._reconnectAttemptCount).toBe(3);
 
         adapter._handleMessage(JSON.stringify({ type: 'ack', seq: 1 }));
         expect(adapter._serverBusyCount).toBe(0);
@@ -3059,10 +3177,16 @@ describe('CloudAdapter durability failures', () => {
                 seq: 4
             })
         );
-        expect(adapter._terminalCloseDetail).toContain('packet_too_large');
-        expect(adapter._terminalCloseDetail).toContain('update 4');
+        expect(adapter._pendingTerminalCloseDetail).toContain(
+            'packet_too_large'
+        );
+        expect(adapter._pendingTerminalCloseDetail).toContain('update 4');
         expect(close).toHaveBeenLastCalledWith(4000, 'update-rejected');
-        expect(adapter._outboundHalt).toBeTruthy();
+        expect(
+            adapter.outboundQueueState.kind === 'halted'
+                ? adapter.outboundQueueState.error
+                : null
+        ).toBeTruthy();
         expect(markDocumentBroken).toHaveBeenCalledTimes(1);
     });
 
@@ -3073,7 +3197,10 @@ describe('CloudAdapter durability failures', () => {
         const markDocumentBroken = jest.fn();
         adapter._bridge = { markDocumentBroken };
         adapter._ws = { readyState: 1, close, send };
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         const packet = {
             update: new Uint8Array([1]),
             collaborationMessage: makeLiveCollabMessage({
@@ -3101,14 +3228,26 @@ describe('CloudAdapter durability failures', () => {
                 have: 10
             })
         );
-        expect(adapter._outboundHalt.name).toBe('CloudRefusalError');
-        expect(adapter._outboundHalt.seq).toBe(3);
-        expect(adapter._terminalCloseDetail).toContain(
+        expect(
+            (adapter.outboundQueueState.kind === 'halted'
+                ? adapter.outboundQueueState.error
+                : null
+            ).name
+        ).toBe('CloudRefusalError');
+        expect(
+            (adapter.outboundQueueState.kind === 'halted'
+                ? adapter.outboundQueueState.error
+                : null
+            ).seq
+        ).toBe(3);
+        expect(adapter._pendingTerminalCloseDetail).toContain(
             'client 77 needs clock 12'
         );
         expect(markDocumentBroken).toHaveBeenCalledWith(
             'font-core',
-            adapter._outboundHalt
+            adapter.outboundQueueState.kind === 'halted'
+                ? adapter.outboundQueueState.error
+                : null
         );
         adapter._outboundFlushScheduled = true;
         adapter._flushPendingOutboundUpdates();
@@ -3516,18 +3655,21 @@ describe('CloudAdapter durability failures', () => {
                 { bootstrapMode: 'skip' }
             );
 
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             socket.onopen();
             jest.advanceTimersByTime(10000);
 
             expect(adapter._ws).toBe(socket);
-            expect(adapter._hasSynced).toBe(true);
+            expect(adapter.initialSyncState.kind === 'synced').toBe(true);
             expect(scheduleReconnect).not.toHaveBeenCalled();
 
             jest.advanceTimersByTime(20000);
 
             expect(adapter._ws).toBeNull();
-            expect(adapter._hasSynced).toBe(false);
+            expect(adapter.initialSyncState.kind === 'synced').toBe(false);
             expect(scheduleReconnect).toHaveBeenCalledTimes(1);
         } finally {
             scheduleReconnect.mockRestore();
@@ -3562,8 +3704,11 @@ describe('CloudAdapter durability failures', () => {
             roomUrl: 'wss://rooms.example.com/room/asset-123'
         };
         adapter._ws = socket;
-        adapter._status = 'connected';
-        adapter._hasSynced = true;
+        adapter._applyStatusToLifecycle('connected');
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         const originalFetch = global.fetch;
         global.fetch = jest.fn().mockResolvedValue({
             ok: false,
@@ -3581,7 +3726,7 @@ describe('CloudAdapter durability failures', () => {
             });
             expect(socket.close).toHaveBeenCalledWith(4000, 'browser-offline');
             expect(adapter._ws).toBeNull();
-            expect(adapter._hasSynced).toBe(false);
+            expect(adapter.initialSyncState.kind === 'synced').toBe(false);
 
             window.dispatchEvent(new Event('online'));
             await flushCloudIo(adapter);
@@ -3634,10 +3779,13 @@ describe('CloudAdapter durability failures', () => {
             refreshVisibleContentForExternalSync: jest.fn()
         };
 
-        adapter._hasSynced = true;
-        adapter._initialServerStateApplied = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        adapter._markInitialServerStateApplied();
         adapter._initialSyncDurable = true;
-        adapter._needsVisibleRebaseline = true;
+        adapter._setNeedsVisibleRebaseline(true);
 
         try {
             await adapter._maybeMarkInitialSyncConnected();
@@ -3673,7 +3821,7 @@ describe('CloudAdapter durability failures', () => {
             expect(
                 window.fontInfoManager.refreshVisibleContentForExternalSync
             ).toHaveBeenCalled();
-            expect(adapter._needsVisibleRebaseline).toBe(false);
+            expect(adapter.needsVisibleRebaseline).toBe(false);
         } finally {
             window.fontManager = originalFontManager;
             window.syncRustCacheAndRefreshCanvas = originalRefreshCanvas;
@@ -3694,10 +3842,13 @@ describe('CloudAdapter durability failures', () => {
         const originalRefresh = window.syncRustCacheAndRefreshCanvas;
         const refresh = jest.fn();
         window.syncRustCacheAndRefreshCanvas = refresh;
-        adapter._hasSynced = true;
-        adapter._initialServerStateApplied = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        adapter._markInitialServerStateApplied();
         adapter._initialSyncDurable = true;
-        adapter._needsVisibleRebaseline = true;
+        adapter._setNeedsVisibleRebaseline(true);
 
         try {
             await adapter._maybeMarkInitialSyncConnected();
@@ -3784,7 +3935,7 @@ describe('CloudAdapter durability failures', () => {
             readyState: 1,
             close
         };
-        adapter._status = 'connected';
+        adapter._applyStatusToLifecycle('connected');
 
         adapter._handleMessage(
             JSON.stringify({
@@ -3891,9 +4042,9 @@ describe('CloudAdapter durability failures', () => {
                 'wss://rooms.example.com/room/asset-123',
                 { bootstrapMode: 'skip' }
             );
-            adapter._reconnectAttempt = 8;
+            adapter._reconnectAttemptCount = 8;
             socket.onclose?.({ code: 4008, reason: 'stale-access' });
-            expect(adapter._reconnectAttempt).toBe(0);
+            expect(adapter._reconnectAttemptCount).toBe(0);
             expect(scheduleReconnect).toHaveBeenCalled();
         } finally {
             scheduleReconnect.mockRestore();
@@ -5237,7 +5388,11 @@ describe('HTTP seed (POST /state for new rooms)', () => {
         });
         adapter._handleBinaryFanout(body);
         expect(applied).toEqual([[9, 8, 7]]);
-        expect(adapter._pendingSyncPageMeta).toBeNull();
+        expect(
+            adapter.initialSyncState.kind === 'receiving-page'
+                ? adapter.initialSyncState.meta
+                : null
+        ).toBeNull();
     });
 
     it('marks connected after an empty framed sync page without reseeding the worker', async () => {
@@ -5296,9 +5451,9 @@ describe('HTTP seed (POST /state for new rooms)', () => {
         await Promise.resolve();
         expect(adapter._bridge.applyFullState).not.toHaveBeenCalled();
         expect(scheduleSpy).not.toHaveBeenCalled();
-        expect(adapter._hasSynced).toBe(true);
-        expect(adapter._initialServerStateApplied).toBe(true);
-        expect(adapter._initialSyncDurable).toBe(true);
+        expect(adapter.initialSyncState.kind === 'synced').toBe(true);
+        expect(adapter._isInitialServerStateApplied()).toBe(true);
+        expect(adapter.initialSyncState.kind === 'synced').toBe(true);
         expect(statuses).toContain('connected');
         scheduleSpy.mockRestore();
     });
@@ -5802,7 +5957,10 @@ describe('large updates sent as several room transactions', () => {
         };
         adapter._ws = { readyState: 1, send, close: jest.fn() };
         adapter._clientId = 'client-1';
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         const txId = await seedAdapterWal(
             adapter,
             update,
@@ -5841,7 +5999,11 @@ describe('large updates sent as several room transactions', () => {
         expect(send).toHaveBeenCalledTimes(1);
         // The later packet waits for the large edit.
         expect(adapter._pendingOutboundPackets).toHaveLength(1);
-        const total = adapter._partedOutbound.parts.length;
+        const total = (
+            adapter.outboundQueueState.kind === 'sending-parted'
+                ? adapter.outboundQueueState.parted
+                : null
+        ).parts.length;
         expect(total).toBeGreaterThan(1);
 
         for (let i = 0; i < total; i += 1) {
@@ -5872,7 +6034,11 @@ describe('large updates sent as several room transactions', () => {
                 frames.slice(0, total).map((f) => f.update)
             )
         ).toBe(doc.getText('features').toString());
-        expect(adapter._partedOutbound).toBeNull();
+        expect(
+            adapter.outboundQueueState.kind === 'sending-parted'
+                ? adapter.outboundQueueState.parted
+                : null
+        ).toBeNull();
         adapter.disconnect();
     });
 
@@ -5925,7 +6091,12 @@ describe('large updates sent as several room transactions', () => {
         adapter._outboundFlushScheduled = true;
         adapter._flushPendingOutboundUpdates();
         const resumed = decodeSentLiveUpdateFrame(nextSend.mock.calls[0][0]);
-        expect(adapter._partedOutbound.parts.length).toBeGreaterThan(2);
+        expect(
+            (adapter.outboundQueueState.kind === 'sending-parted'
+                ? adapter.outboundQueueState.parted
+                : null
+            ).parts.length
+        ).toBeGreaterThan(2);
         expect(resumed.collaborationMessages[0].part.index).toBe(1);
         adapter.disconnect();
     });
@@ -5950,7 +6121,10 @@ describe('large updates sent as several room transactions', () => {
             applied.push({ bytes, envelopes });
             return true;
         });
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 9;
         parts.forEach((part, index) => {
             adapter._queueInboundUpdate({
@@ -6005,7 +6179,10 @@ describe('large updates sent as several room transactions', () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         const { parts } = partedPeerEdit(61);
         adapter._applyRemoteUpdate = jest.fn(() => true);
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
         expect(adapter._applyRemoteUpdate).not.toHaveBeenCalled();
@@ -6032,7 +6209,10 @@ describe('large updates sent as several room transactions', () => {
             order.push({ kind: 'row', bytes });
             return true;
         });
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
         const peerRow = new Uint8Array([7, 7, 7]);
@@ -6062,7 +6242,10 @@ describe('large updates sent as several room transactions', () => {
         const { parts } = partedPeerEdit(64);
         adapter._applyServerStateToBridge = jest.fn();
         adapter._applyRemoteUpdate = jest.fn(() => true);
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
         adapter._noteOwnRowsAcked({ lastLogId: 12, firstLogId: 11 });
@@ -6085,7 +6268,10 @@ describe('large updates sent as several room transactions', () => {
             throw new Error('gap');
         });
         adapter._applyRemoteUpdate = jest.fn(() => true);
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
         expect(adapter._flushHeldParts()).toBe(false);
@@ -6099,7 +6285,10 @@ describe('large updates sent as several room transactions', () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         const { parts } = partedPeerEdit(66);
         adapter._applyRemoteUpdate = jest.fn(() => true);
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
         // rebaseline-required clears the cursor before the socket closes.
@@ -6119,7 +6308,10 @@ describe('large updates sent as several room transactions', () => {
             order.push({ kind: 'held', bytes });
         });
         adapter._applyRemoteUpdate = jest.fn(() => true);
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
         adapter._applyServerState = jest.fn(() => {
@@ -6302,7 +6494,10 @@ describe('one ordered outbound queue per document', () => {
         const ids = [1, 2, 3].map((n) => collaborationMessageKey(envelope(n)));
         // Rows 1 and 3 are written; row 2 is not yet.
         const { adapter, send } = queuedAdapter(new Set([ids[0], ids[2]]));
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         for (const n of [1, 2, 3]) {
             adapter._enqueueOutboundPacket(new Uint8Array([n]), envelope(n));
         }
@@ -6312,7 +6507,11 @@ describe('one ordered outbound queue per document', () => {
         expect(
             adapter._pendingOutboundPackets.map((p) => p.clientTransactionId)
         ).toEqual([ids[1], ids[2]]);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('sends nothing before the first sync completes', () => {
@@ -6323,28 +6522,39 @@ describe('one ordered outbound queue per document', () => {
         adapter._flushPendingOutboundUpdates();
         expect(send).not.toHaveBeenCalled();
         expect(adapter._pendingOutboundPackets).toHaveLength(1);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('a close puts unacknowledged packets back in send order, ahead of the queue', () => {
         const ids = [1, 2, 3].map((n) => collaborationMessageKey(envelope(n)));
         const { adapter, send } = queuedAdapter(new Set([ids[0], ids[1]]));
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         for (const n of [1, 2, 3]) {
             adapter._enqueueOutboundPacket(new Uint8Array([n]), envelope(n));
         }
         adapter._outboundFlushScheduled = true;
         adapter._flushPendingOutboundUpdates();
         expect(send).toHaveBeenCalledTimes(2);
-        expect(adapter._inFlightPackets).toHaveLength(2);
+        expect(adapter._currentInFlightPackets()).toHaveLength(2);
         // The socket times out before any ack.
         adapter._abandonSocketState();
         expect(
             adapter._pendingOutboundPackets.map((p) => p.clientTransactionId)
         ).toEqual(ids);
-        expect(adapter._inFlightPackets).toEqual([]);
+        expect(adapter._currentInFlightPackets()).toEqual([]);
         expect(adapter._outboundPendingTransactionIds.size).toBe(0);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     function sentFrames(send) {
@@ -6364,7 +6574,10 @@ describe('one ordered outbound queue per document', () => {
                 const { adapter, send } = queuedAdapter(new Set(ids));
                 const markDocumentBroken = jest.fn();
                 adapter._bridge.markDocumentBroken = markDocumentBroken;
-                adapter._hasSynced = true;
+                adapter._transitionInitialSync({
+                    kind: 'synced',
+                    serverStateApplied: true
+                });
                 for (const n of [1, 2, 3]) {
                     adapter._enqueueOutboundPacket(
                         new Uint8Array([n]),
@@ -6398,8 +6611,12 @@ describe('one ordered outbound queue per document', () => {
                     })
                 );
                 expect(markDocumentBroken).not.toHaveBeenCalled();
-                expect(adapter._outboundHalt).toBeNull();
-                expect(adapter._terminalCloseDetail).toBeNull();
+                expect(
+                    adapter.outboundQueueState.kind === 'halted'
+                        ? adapter.outboundQueueState.error
+                        : null
+                ).toBeNull();
+                expect(adapter._pendingTerminalCloseDetail).toBeNull();
                 expect(adapter._ws.close).not.toHaveBeenCalled();
                 expect(
                     adapter._pendingOutboundPackets.map(
@@ -6421,7 +6638,11 @@ describe('one ordered outbound queue per document', () => {
                     first[1].seq,
                     first[2].seq
                 ]);
-                adapter._destroyed = true;
+                adapter._transitionLifecycle({
+                    kind: 'stopped',
+                    reason: 'destroyed',
+                    detail: null
+                });
             } finally {
                 jest.useRealTimers();
             }
@@ -6435,7 +6656,10 @@ describe('one ordered outbound queue per document', () => {
             const { adapter, send } = queuedAdapter(new Set(ids));
             const markDocumentBroken = jest.fn();
             adapter._bridge.markDocumentBroken = markDocumentBroken;
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             for (const n of [1, 2]) {
                 adapter._enqueueOutboundPacket(
                     new Uint8Array([n]),
@@ -6465,13 +6689,21 @@ describe('one ordered outbound queue per document', () => {
                 })
             );
             expect(markDocumentBroken).not.toHaveBeenCalled();
-            expect(adapter._outboundHalt).toBeNull();
+            expect(
+                adapter.outboundQueueState.kind === 'halted'
+                    ? adapter.outboundQueueState.error
+                    : null
+            ).toBeNull();
             expect(adapter._ws.close).toHaveBeenCalledWith(
                 4000,
                 'resend-after-transient-refusal'
             );
             adapter._abandonSocketState();
-            expect(adapter._transientHold).toBeNull();
+            expect(
+                adapter.outboundQueueState.kind === 'transient-hold'
+                    ? adapter.outboundQueueState
+                    : null
+            ).toBeNull();
             expect(
                 adapter._pendingOutboundPackets.map(
                     (p) => p.clientTransactionId
@@ -6479,7 +6711,11 @@ describe('one ordered outbound queue per document', () => {
             ).toEqual(ids);
             expect(adapter._seqFor(ids[0])).toBe(a.seq);
             expect(adapter._seqFor(ids[1])).toBe(b.seq);
-            adapter._destroyed = true;
+            adapter._transitionLifecycle({
+                kind: 'stopped',
+                reason: 'destroyed',
+                detail: null
+            });
         } finally {
             jest.useRealTimers();
         }
@@ -6490,7 +6726,10 @@ describe('one ordered outbound queue per document', () => {
         const { adapter, send } = queuedAdapter(new Set(ids));
         const markDocumentBroken = jest.fn();
         adapter._bridge.markDocumentBroken = markDocumentBroken;
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         for (const n of [1, 2]) {
             adapter._enqueueOutboundPacket(new Uint8Array([n]), envelope(n));
         }
@@ -6505,7 +6744,12 @@ describe('one ordered outbound queue per document', () => {
                 seq: a.seq
             })
         );
-        expect(adapter._outboundHalt.code).toBe('clock_gap');
+        expect(
+            (adapter.outboundQueueState.kind === 'halted'
+                ? adapter.outboundQueueState.error
+                : null
+            ).code
+        ).toBe('clock_gap');
         adapter._handleMessage(
             JSON.stringify({
                 type: 'error',
@@ -6516,8 +6760,17 @@ describe('one ordered outbound queue per document', () => {
             })
         );
         expect(markDocumentBroken).toHaveBeenCalled();
-        expect(adapter._outboundHalt.code).toBe('clock_gap');
-        adapter._destroyed = true;
+        expect(
+            (adapter.outboundQueueState.kind === 'halted'
+                ? adapter.outboundQueueState.error
+                : null
+            ).code
+        ).toBe('clock_gap');
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('a row held behind a viewer refusal is kept, never resent or broken', () => {
@@ -6527,7 +6780,10 @@ describe('one ordered outbound queue per document', () => {
             const { adapter, send } = queuedAdapter(new Set(ids));
             const markDocumentBroken = jest.fn();
             adapter._bridge.markDocumentBroken = markDocumentBroken;
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             for (const n of [1, 2]) {
                 adapter._enqueueOutboundPacket(
                     new Uint8Array([n]),
@@ -6557,12 +6813,20 @@ describe('one ordered outbound queue per document', () => {
                 })
             );
             expect(markDocumentBroken).not.toHaveBeenCalled();
-            expect(adapter._transientHold).toBeNull();
+            expect(
+                adapter.outboundQueueState.kind === 'transient-hold'
+                    ? adapter.outboundQueueState
+                    : null
+            ).toBeNull();
             expect(adapter._pendingOutboundPackets).toEqual([]);
             expect(adapter._lastStatusDetail).toBe(status);
             jest.advanceTimersByTime(20_000);
             expect(send).toHaveBeenCalledTimes(2);
-            adapter._destroyed = true;
+            adapter._transitionLifecycle({
+                kind: 'stopped',
+                reason: 'destroyed',
+                detail: null
+            });
         } finally {
             jest.useRealTimers();
         }
@@ -6571,7 +6835,10 @@ describe('one ordered outbound queue per document', () => {
     it('an acked packet is not put back after a close', () => {
         const ids = [1, 2].map((n) => collaborationMessageKey(envelope(n)));
         const { adapter } = queuedAdapter(new Set(ids));
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         for (const n of [1, 2]) {
             adapter._enqueueOutboundPacket(new Uint8Array([n]), envelope(n));
         }
@@ -6582,7 +6849,11 @@ describe('one ordered outbound queue per document', () => {
         expect(
             adapter._pendingOutboundPackets.map((p) => p.clientTransactionId)
         ).toEqual([ids[1]]);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('a viewer’s edit is refused loudly, never dropped silently', () => {
@@ -6608,7 +6879,10 @@ describe('one ordered outbound queue per document', () => {
         const id = collaborationMessageKey(message);
         const { adapter, send } = queuedAdapter(new Set([id]));
         adapter._bridge.markDocumentBroken = jest.fn();
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         expect(() =>
             adapter._enqueueOutboundPacket(new Uint8Array([1]), message)
         ).toThrow(EnvelopeTooLargeError);
@@ -6623,14 +6897,21 @@ describe('one ordered outbound queue per document', () => {
         adapter._flushPendingOutboundUpdates();
         expect(send).not.toHaveBeenCalled();
         expect(adapter._pendingOutboundPackets).toHaveLength(1);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('a queued packet whose envelope no longer fits stops the flush at it', () => {
         const ids = [1, 2].map((n) => collaborationMessageKey(envelope(n)));
         const { adapter, send } = queuedAdapter(new Set(ids));
         adapter._bridge.markDocumentBroken = jest.fn();
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._enqueueOutboundPacket(new Uint8Array([1]), envelope(1));
         // As a WAL restore of an oversized row would queue it.
         adapter._pendingOutboundPackets.push({
@@ -6644,9 +6925,17 @@ describe('one ordered outbound queue per document', () => {
         expect(
             adapter._pendingOutboundPackets.map((p) => p.clientTransactionId)
         ).toEqual([ids[1]]);
-        expect(adapter._outboundHalt).toBeInstanceOf(EnvelopeTooLargeError);
+        expect(
+            adapter.outboundQueueState.kind === 'halted'
+                ? adapter.outboundQueueState.error
+                : null
+        ).toBeInstanceOf(EnvelopeTooLargeError);
         expect(adapter._bridge.markDocumentBroken).toHaveBeenCalledTimes(1);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 
     it('drains held rows when the engine reports this document loaded', () => {
@@ -6667,13 +6956,17 @@ describe('one ordered outbound queue per document', () => {
         expect(drain).toHaveBeenCalledTimes(1);
         adapter._localUpdateUnsubscribe();
         expect(unsubscribe).toHaveBeenCalledTimes(1);
-        adapter._destroyed = true;
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
     });
 });
 
 describe('nothing from the room is skipped or retried past a refusal', () => {
     const {
-        assembleTailTransactionsFromFrames,
+        createTailChunkAssembler,
         decodeCollabLiveFrames,
         CollabFrameError
     } = require('../js/cloud-adapter-frames.ts');
@@ -6694,16 +6987,36 @@ describe('nothing from the room is skipped or retried past a refusal', () => {
     }
 
     it('a row payload under its header throws instead of being skipped', () => {
+        const assemble = (frames) => {
+            const assembler = createTailChunkAssembler({ assemble: true });
+            const out = [];
+            for (const f of frames) {
+                const u = assembler.push(f);
+                if (u) out.push(u);
+            }
+            assembler.assertComplete();
+            return out;
+        };
         expect(() =>
-            assembleTailTransactionsFromFrames([
+            assemble([
                 { type: 2, logId: 1, payload: new Uint8Array([0, 0, 1]) }
             ])
         ).toThrow(CollabFrameError);
     });
 
     it('a chunked transaction still incomplete at the end throws', () => {
+        const assemble = (frames) => {
+            const assembler = createTailChunkAssembler({ assemble: true });
+            const out = [];
+            for (const f of frames) {
+                const u = assembler.push(f);
+                if (u) out.push(u);
+            }
+            assembler.assertComplete();
+            return out;
+        };
         expect(() =>
-            assembleTailTransactionsFromFrames([
+            assemble([
                 {
                     type: 2,
                     logId: 1,
@@ -6712,7 +7025,7 @@ describe('nothing from the room is skipped or retried past a refusal', () => {
             ])
         ).toThrow('ended with 1 of 2 chunks');
         expect(
-            assembleTailTransactionsFromFrames([
+            assemble([
                 {
                     type: 2,
                     logId: 1,
@@ -6768,7 +7081,10 @@ describe('nothing from the room is skipped or retried past a refusal', () => {
             const markDocumentBroken = jest.fn();
             adapter._bridge = { markDocumentBroken };
             adapter._ws = { readyState: 1, close, send };
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             adapter._handleMessage(
                 JSON.stringify({
                     type: 'error',
@@ -6776,12 +7092,29 @@ describe('nothing from the room is skipped or retried past a refusal', () => {
                     ...refusal
                 })
             );
-            expect(adapter._outboundHalt.name).toBe('CloudRefusalError');
-            expect(adapter._outboundHalt.code).toBe(refusal.code);
-            expect(adapter._outboundHalt.seq).toBe(refusal.seq);
+            expect(
+                (adapter.outboundQueueState.kind === 'halted'
+                    ? adapter.outboundQueueState.error
+                    : null
+                ).name
+            ).toBe('CloudRefusalError');
+            expect(
+                (adapter.outboundQueueState.kind === 'halted'
+                    ? adapter.outboundQueueState.error
+                    : null
+                ).code
+            ).toBe(refusal.code);
+            expect(
+                (adapter.outboundQueueState.kind === 'halted'
+                    ? adapter.outboundQueueState.error
+                    : null
+                ).seq
+            ).toBe(refusal.seq);
             expect(markDocumentBroken).toHaveBeenCalledWith(
                 'font-core',
-                adapter._outboundHalt
+                adapter.outboundQueueState.kind === 'halted'
+                    ? adapter.outboundQueueState.error
+                    : null
             );
             expect(close).toHaveBeenCalledWith(4000, 'update-rejected');
             expect(send).not.toHaveBeenCalled();
@@ -6795,7 +7128,9 @@ describe('nothing from the room is skipped or retried past a refusal', () => {
         adapter._ws = { readyState: 1, close: jest.fn() };
         adapter._handleMessage('{not json');
         expect(markDocumentBroken).toHaveBeenCalled();
-        expect(adapter._terminalCloseDetail).toContain('unreadable message');
+        expect(adapter._pendingTerminalCloseDetail).toContain(
+            'unreadable message'
+        );
     });
 
     it.each(['clock_gap', 'prior_refused'])(
@@ -6840,7 +7175,10 @@ describe('nothing from the room is skipped or retried past a refusal', () => {
         adapter._bridge = { advanceBroadcastLogCursor: jest.fn() };
         const send = jest.fn();
         adapter._ws = { readyState: 1, send, close: jest.fn() };
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         const packet = {
             update: new Uint8Array([1, 2]),
             collaborationMessage: makeLiveCollabMessage({
@@ -6897,7 +7235,10 @@ describe('deltas for a document this window has not loaded', () => {
         };
         const close = jest.fn();
         adapter._ws = { readyState: 1, close, send: jest.fn() };
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 4;
         return {
             adapter,
@@ -6933,7 +7274,7 @@ describe('deltas for a document this window has not loaded', () => {
 
     it('a sync for a document not loaded asks for the full document', () => {
         const { adapter } = glyphAdapter();
-        adapter._hasSynced = false;
+        adapter._transitionInitialSync({ kind: 'idle' });
         adapter._checkpointLogId = 3;
         adapter._sendInitialSyncRequest(adapter._ws);
         const request = JSON.parse(adapter._ws.send.mock.calls[0][0]);
@@ -7010,12 +7351,21 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         adapter._bridge = { markDocumentBroken: jest.fn() };
         adapter._ws = null;
-        adapter._reconnectTimer = setTimeout(() => {}, 60_000);
+        adapter._transitionLifecycle({
+            kind: 'reconnecting',
+            generation: adapter._connectGenerationCounter,
+            attempt: adapter._reconnectAttemptCount,
+            timer: setTimeout(() => {}, 60_000)
+        });
 
         adapter._failDocument(new Error('gap'), 'unsent-row-gap');
 
-        expect(adapter._reconnectForbidden).toBe(true);
-        expect(adapter._reconnectTimer).toBeNull();
+        expect(adapter.reconnectForbidden).toBe(true);
+        expect(
+            adapter.connectionLifecycleState.kind === 'reconnecting'
+                ? adapter.connectionLifecycleState.timer
+                : null
+        ).toBeNull();
         adapter.disconnect();
     });
 

@@ -275,13 +275,19 @@ describe('Mega-Round 40 sync/model/undo/overview/font-info audit fixes', () => {
             });
 
             // When inactive, settle() must not clear a queued preview.
-            receiver.queued = {
-                previewId: 'w1:queued',
-                payload: { model: [], overlay: [] }
+            receiver.state = {
+                kind: 'active',
+                applied: null,
+                staleTimer: null,
+                drainToken: null,
+                queued: {
+                    previewId: 'w1:queued',
+                    payload: { model: [], overlay: [] }
+                }
             };
             receiver.settle(new Set(['p\u0000M1']));
-            expect(receiver.queued).not.toBeNull();
-            receiver.queued = null;
+            expect(receiver.lifecycleState.queued).not.toBeNull();
+            receiver.state = { kind: 'idle' };
 
             // Multi-target preview: settling a/M1 keeps aacute/M1 active.
             receiver.receive('w1:2', {
@@ -323,9 +329,9 @@ describe('Mega-Round 40 sync/model/undo/overview/font-info audit fixes', () => {
 
             // Sparse mode with a and o resident, a_o evicted -> blocks a:o kerning.
             engine.beginSparseWorkingSet(['gid-a', 'gid-o', 'gid-aacute']);
-            const savedAoDoc = engine._glyphDocs.get('gid-a_o');
-            engine._glyphDocs.delete('gid-a_o');
-            engine._dormantGlyphStates.delete('gid-a_o');
+            const savedAoDoc = engine.getGlyphShardState('gid-a_o')?.doc;
+            engine._glyphShards.delete('gid-a_o');
+            engine._liveGlyphLruOrder.delete('gid-a_o');
             expect(() =>
                 engine.recordChange(
                     ['masters', 0],
@@ -356,10 +362,10 @@ describe('Mega-Round 40 sync/model/undo/overview/font-info audit fixes', () => {
             ).toThrow(/Kerning groups cannot be edited yet/i);
 
             // If a_o is resident and only single-base aacute is evicted, a:o kerning is allowed.
-            engine._glyphDocs.set('gid-a_o', savedAoDoc);
+            engine._setLiveGlyphShard('gid-a_o', savedAoDoc);
             engine.beginSparseWorkingSet(['gid-a', 'gid-o', 'gid-a_o']);
-            engine._glyphDocs.delete('gid-aacute');
-            engine._dormantGlyphStates.delete('gid-aacute');
+            engine._glyphShards.delete('gid-aacute');
+            engine._liveGlyphLruOrder.delete('gid-aacute');
             expect(() =>
                 engine.recordChange(
                     ['masters', 0],
@@ -737,9 +743,7 @@ describe('Mega-Round 40 sync/model/undo/overview/font-info audit fixes', () => {
                 'l'
             ];
             fm.editingSubsetSnapshotKey = 'stale';
-            fm.coveredSparseHydrationKey = null;
-            fm.coveredSparseHydrationState = null;
-            fm.pendingSparseHydrationForCompile = null;
+            fm._sparseHydrationState = { kind: 'idle' };
             fm.localSparseHydrator = null;
             Object.defineProperty(fm, 'currentFont', {
                 value: { changeVersion: 1 },
@@ -772,9 +776,7 @@ describe('Mega-Round 40 sync/model/undo/overview/font-info audit fixes', () => {
             const fm = Object.create(Object.getPrototypeOf(fontManager));
             fm.editingSubsetSnapshotGlyphs = ['a', 'b'];
             fm.editingSubsetSnapshotKey = 'fallback';
-            fm.coveredSparseHydrationKey = null;
-            fm.coveredSparseHydrationState = null;
-            fm.pendingSparseHydrationForCompile = null;
+            fm._sparseHydrationState = { kind: 'idle' };
             fm.localSparseHydrator = null;
             Object.defineProperty(fm, 'currentFont', {
                 value: { changeVersion: 2 },

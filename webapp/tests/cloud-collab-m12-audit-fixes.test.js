@@ -64,13 +64,15 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
             const openPromise = wal._ensureDb();
             expect(pendingRequest).not.toBeNull();
 
-            // Close while indexedDB.open is still pending: handle must close and not leak into wal._db.
+            // Close while indexedDB.open is still pending: handle must close and not leak into (wal.dbState.kind === "open" ? wal.dbState.db : null).
             wal.close();
             pendingRequest.onsuccess();
 
             await expect(openPromise).rejects.toThrow('Cloud WAL is closed');
             expect(fakeDb1.close).toHaveBeenCalledTimes(1);
-            expect(wal._db).toBeNull();
+            expect(
+                wal.dbState.kind === 'open' ? wal.dbState.db : null
+            ).toBeNull();
 
             // A late append after close() still persists the edit and closes its temporary IDB handle.
             await wal.append({
@@ -82,7 +84,9 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
                 attempts: 0
             });
             expect(fakeDb2.close).toHaveBeenCalledTimes(1);
-            expect(wal._db).toBeNull();
+            expect(
+                wal.dbState.kind === 'open' ? wal.dbState.db : null
+            ).toBeNull();
         } finally {
             globalThis.indexedDB = originalIndexedDB;
         }
@@ -421,18 +425,31 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
             .mockResolvedValue(undefined);
 
         session._scheduleReadyBarrierRetry('degraded', 0);
-        const firstTimer = session._degradedBarrierTimer;
+        const firstTimer =
+            session.readyBarrierState.kind === 'retry-scheduled' &&
+            session.readyBarrierState.mode === 'degraded'
+                ? session.readyBarrierState.timer
+                : null;
         expect(firstTimer).not.toBeNull();
 
         session._scheduleReadyBarrierRetry('degraded', 1);
-        const secondTimer = session._degradedBarrierTimer;
+        const secondTimer =
+            session.readyBarrierState.kind === 'retry-scheduled' &&
+            session.readyBarrierState.mode === 'degraded'
+                ? session.readyBarrierState.timer
+                : null;
         expect(secondTimer).not.toBeNull();
         expect(secondTimer).not.toBe(firstTimer);
         expect(session._timers.has(firstTimer)).toBe(false);
         expect(session._timers.has(secondTimer)).toBe(true);
 
         session.disconnect();
-        expect(session._degradedBarrierTimer).toBeNull();
+        expect(
+            session.readyBarrierState.kind === 'retry-scheduled' &&
+                session.readyBarrierState.mode === 'degraded'
+                ? session.readyBarrierState.timer
+                : null
+        ).toBeNull();
         jest.advanceTimersByTime(120_000);
         expect(barrierSpy).not.toHaveBeenCalled();
     });
@@ -497,14 +514,14 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
         const deleteUpdate = Y.encodeStateAsUpdate(peerOldDoc, svBeforeDelete);
         peerOldDoc.destroy();
 
-        // Park oldId in _dormantGlyphStates (as happens after 64+ live glyph docs)
-        // so waking it during catch-up inserts it AFTER newId in _glyphDocs.
-        engine._dormantGlyphStates.set(
-            oldId,
-            engine.encodeDocumentState(`glyph:${oldId}`)
-        );
-        engine._glyphDocs.get(oldId)?.destroy();
-        engine._glyphDocs.delete(oldId);
+        // Park oldId as a dormant shard (as happens after 64+ live glyph docs)
+        // so waking it during catch-up inserts it AFTER newId in _glyphShards.
+        const oldBytes = engine.encodeDocumentState(`glyph:${oldId}`);
+        const oldShard = engine._glyphShards.get(oldId);
+        if (oldShard?.kind === 'live') {
+            oldShard.doc.destroy();
+        }
+        engine._glyphShards.set(oldId, { kind: 'dormant', bytes: oldBytes });
 
         // Now simulate O2 locally re-adding fuzz.renamed under newId BEFORE oldId's
         // catalog tombstone arrives (so both oldId and newId are non-tombstoned in
@@ -546,7 +563,11 @@ describe('Mega-Round 12 cloud-collab audit fixes (#924)', () => {
             layers.set('L3', lmap);
             gmap.set('layers', layers);
         });
-        engine._glyphDocs.set(newId, newDoc);
+        engine._glyphShards.set(newId, {
+            kind: 'live',
+            doc: newDoc,
+            lastAccess: Date.now()
+        });
         engine._glyphIdByName.set('fuzz.renamed', newId);
         engine._glyphNameById.set(newId, 'fuzz.renamed');
         engine._rebuildGlyphNameIndexFromDocs();

@@ -247,8 +247,7 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
             // Park glyph-A into dormant state.
             const parked = engine._parkGlyphDoc('glyph-A');
             expect(parked).toBe(true);
-            expect(engine._glyphDocs.has('glyph-A')).toBe(false);
-            expect(engine._dormantGlyphStates.has('glyph-A')).toBe(true);
+            expect(engine.getGlyphShardState('glyph-A')?.kind).toBe('dormant');
 
             // Apply a font-core checkpoint (e.g. changing upm).
             const coreClone = new Y.Doc();
@@ -262,8 +261,7 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
             );
 
             // glyph-A must still be dormant (never woken) and still in _fontJson.glyphs.
-            expect(engine._glyphDocs.has('glyph-A')).toBe(false);
-            expect(engine._dormantGlyphStates.has('glyph-A')).toBe(true);
+            expect(engine.getGlyphShardState('glyph-A')?.kind).toBe('dormant');
             expect(
                 engine._fontJson.glyphs.some((g) => g.id === 'glyph-A')
             ).toBe(true);
@@ -282,8 +280,7 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
                 { ignorePeers: true }
             );
             expect(unloaded2).toEqual(['glyph-C']);
-            expect(engine2._glyphDocs.has('glyph-A')).toBe(false);
-            expect(engine2._dormantGlyphStates.has('glyph-A')).toBe(true);
+            expect(engine2.getGlyphShardState('glyph-A')?.kind).toBe('dormant');
             expect(
                 engine2._fontJson.glyphs.some((g) => g.id === 'glyph-A')
             ).toBe(true);

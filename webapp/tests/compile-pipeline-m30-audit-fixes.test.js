@@ -68,14 +68,26 @@ describe('Mega-Round 30 compile-pipeline regressions', () => {
             })
         };
         fontCompilation.isInitialized = true;
-        fontCompilation.workerCacheDocumentReady = true;
-        fontCompilation.workerDocumentsSeeded = true;
+        fontCompilation.setWorkerCacheDocumentReady(true);
+        fontCompilation._workerDocCacheState = {
+            kind:
+                fontCompilation.workerDocCacheState.kind === 'ready'
+                    ? 'ready'
+                    : 'mutating',
+            epoch: fontCompilation.workerDocCacheState.epoch,
+            replaceEpoch: fontCompilation.workerDocCacheState.replaceEpoch,
+            seeded: true,
+            inFlight: 0,
+            queuedMirrors: 0,
+            loadedIds:
+                fontCompilation.workerDocCacheState.loadedIds ?? new Set()
+        };
 
         const clearPromise = fontCompilation.sendMessage({
             type: 'clearCache'
         });
-        expect(fontCompilation.workerCacheDocumentReady).toBe(false);
-        expect(fontCompilation.workerDocumentsSeeded).toBe(false);
+        expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
+        expect(fontCompilation.hasSeededWorkerDocuments()).toBe(false);
 
         const seedPromise = fontCompilation.sendMessage({
             type: 'seedYdoc',
@@ -98,7 +110,7 @@ describe('Mega-Round 30 compile-pipeline regressions', () => {
         });
         await seedPromise;
 
-        expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+        expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
         expect(fontCompilation.workerHoldsDocument('font-core')).toBe(true);
     });
 

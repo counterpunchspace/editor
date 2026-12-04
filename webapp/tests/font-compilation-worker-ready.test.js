@@ -12,7 +12,7 @@ describe('FontCompilation worker document readiness', () => {
             })
         };
         fontCompilation.isInitialized = true;
-        fontCompilation.workerCacheDocumentReady = true;
+        fontCompilation.setWorkerCacheDocumentReady(true);
 
         return {
             fontCompilation,
@@ -45,7 +45,7 @@ describe('FontCompilation worker document readiness', () => {
             });
 
             expect(fontCompilation.worker.postMessage).toHaveBeenCalledTimes(1);
-            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
 
             fontCompilation.handleWorkerMessage({
                 data: {
@@ -58,7 +58,7 @@ describe('FontCompilation worker document readiness', () => {
             await expect(messagePromise).resolves.toEqual(
                 expect.objectContaining({ success: true })
             );
-            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
         }
     );
 
@@ -83,7 +83,7 @@ describe('FontCompilation worker document readiness', () => {
             });
 
             expect(fontCompilation.worker.postMessage).toHaveBeenCalledTimes(1);
-            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
 
             fontCompilation.handleWorkerMessage({
                 data: {
@@ -96,7 +96,7 @@ describe('FontCompilation worker document readiness', () => {
             await expect(messagePromise).resolves.toEqual(
                 expect.objectContaining({ success: true })
             );
-            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
         }
     );
 
@@ -208,7 +208,7 @@ describe('FontCompilation worker document readiness', () => {
             changedGlyphs: ['a']
         });
 
-        expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+        expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
 
         fontCompilation.handleWorkerMessage({
             data: {
@@ -224,7 +224,7 @@ describe('FontCompilation worker document readiness', () => {
         await expect(fontCompilation.awaitWorkerDocumentSync()).rejects.toThrow(
             'RuntimeError: unreachable'
         );
-        expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+        expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
     });
 
     test('a failed worker sync nobody awaits is not an unhandled rejection', async () => {
@@ -465,7 +465,9 @@ describe('FontCompilation worker document readiness', () => {
         );
         // An edit lands before the replace runs; the worker already has it.
         current = new Uint8Array([1, 2]);
-        await fontCompilation.workerDocumentReplaceFlush;
+        await (fontCompilation.replaceFlushState.kind === 'flushing'
+            ? fontCompilation.replaceFlushState.promise
+            : null);
         expect(replaced).toEqual([['glyph:a', [1, 2]]]);
     });
 
@@ -505,7 +507,9 @@ describe('FontCompilation worker document readiness', () => {
 
         test('a document the editor unloaded before the flush is replaced with the state taken when it was scheduled', async () => {
             const { fontCompilation, posted } = createReplaceRecorder();
-            fontCompilation.workerLoadedDocumentIds.add('glyph:x');
+            (fontCompilation.workerDocCacheState.loadedIds ?? new Set()).add(
+                'glyph:x'
+            );
             const sendSpy = jest.spyOn(fontCompilation, 'sendMessage');
             fontCompilation.scheduleReplaceWorkerDocument(
                 'glyph:x',
@@ -528,8 +532,12 @@ describe('FontCompilation worker document readiness', () => {
                 { documentId: 'glyph:x', state: new Uint8Array([1]) },
                 { documentId: 'glyph:y', state: new Uint8Array([2, 3]) }
             ]);
-            expect(fontCompilation.pendingWorkerDocumentReplaces.size).toBe(0);
-            expect(fontCompilation.workerDocumentReplaceFlush).toBeNull();
+            expect(fontCompilation._queuedWorkerDocumentReplaces.size).toBe(0);
+            expect(
+                fontCompilation.replaceFlushState.kind === 'flushing'
+                    ? fontCompilation.replaceFlushState.promise
+                    : null
+            ).toBeNull();
             expect(fontCompilation.workerHoldsDocument('glyph:x')).toBe(true);
             expect(fontCompilation.workerHoldsDocument('glyph:y')).toBe(true);
         });
@@ -553,7 +561,11 @@ describe('FontCompilation worker document readiness', () => {
             expect(posted.map((message) => message.documents)).toEqual([
                 [{ documentId: 'glyph:x', state: new Uint8Array([1]) }]
             ]);
-            expect(fontCompilation.workerDocumentReplaceFlush).toBeNull();
+            expect(
+                fontCompilation.replaceFlushState.kind === 'flushing'
+                    ? fontCompilation.replaceFlushState.promise
+                    : null
+            ).toBeNull();
         });
 
         test('a reader that throws fails the flush once, after the rest of the batch', async () => {
@@ -584,7 +596,11 @@ describe('FontCompilation worker document readiness', () => {
                 expect(posted.map((message) => message.documents)).toEqual([
                     [{ documentId: 'glyph:y', state: new Uint8Array([2]) }]
                 ]);
-                expect(fontCompilation.workerDocumentReplaceFlush).toBeNull();
+                expect(
+                    fontCompilation.replaceFlushState.kind === 'flushing'
+                        ? fontCompilation.replaceFlushState.promise
+                        : null
+                ).toBeNull();
                 expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
                 expect(fontCompilation.workerHoldsDocument('glyph:x')).toBe(
                     false
@@ -647,9 +663,17 @@ describe('FontCompilation worker document readiness', () => {
                     new Uint8Array([1])
                 );
                 await settleWithin(
-                    Promise.resolve(fontCompilation.workerDocumentReplaceFlush)
+                    Promise.resolve(
+                        fontCompilation.replaceFlushState.kind === 'flushing'
+                            ? fontCompilation.replaceFlushState.promise
+                            : null
+                    )
                 );
-                expect(fontCompilation.workerDocumentReplaceFlush).toBeNull();
+                expect(
+                    fontCompilation.replaceFlushState.kind === 'flushing'
+                        ? fontCompilation.replaceFlushState.promise
+                        : null
+                ).toBeNull();
                 expect(posted.map((message) => message.documents)).toEqual([
                     [{ documentId: 'glyph:x', state: new Uint8Array([1]) }]
                 ]);
@@ -706,7 +730,11 @@ describe('FontCompilation worker document readiness', () => {
                 ).rejects.toThrow('replace failed');
                 await new Promise((resolve) => setTimeout(resolve, 10));
                 expect(posted).toHaveLength(1);
-                expect(fontCompilation.workerDocumentReplaceFlush).toBeNull();
+                expect(
+                    fontCompilation.replaceFlushState.kind === 'flushing'
+                        ? fontCompilation.replaceFlushState.promise
+                        : null
+                ).toBeNull();
             } finally {
                 errorSpy.mockRestore();
             }
@@ -1055,8 +1083,24 @@ describe('FontCompilation worker document readiness', () => {
             const fc = new FontCompilation({ connectInterpolation: false });
             fc.worker = { postMessage: jest.fn() };
             fc.isInitialized = true;
-            fc.workerDocumentsSeeded = true;
-            fc.workerLoadedDocumentIds = new Set(['font-core', 'glyph:g1']);
+            fc._workerDocCacheState = {
+                kind:
+                    fc.workerDocCacheState.kind === 'ready'
+                        ? 'ready'
+                        : 'mutating',
+                epoch: fc.workerDocCacheState.epoch,
+                replaceEpoch: fc.workerDocCacheState.replaceEpoch,
+                seeded: true,
+                inFlight: 0,
+                queuedMirrors: 0,
+                loadedIds: fc.workerDocCacheState.loadedIds ?? new Set()
+            };
+            if (fc._workerDocCacheState.loadedIds) {
+                fc._workerDocCacheState = {
+                    ...fc._workerDocCacheState,
+                    loadedIds: new Set(['font-core', 'glyph:g1'])
+                };
+            }
             fc.setWorkerCacheDocumentReady(true);
 
             const pendingCompile = fc.sendMessage({
@@ -1091,8 +1135,24 @@ describe('FontCompilation worker document readiness', () => {
                 }
             };
             fc.isInitialized = true;
-            fc.workerDocumentsSeeded = true;
-            fc.workerLoadedDocumentIds = new Set(['font-core', 'glyph:g1']);
+            fc._workerDocCacheState = {
+                kind:
+                    fc.workerDocCacheState.kind === 'ready'
+                        ? 'ready'
+                        : 'mutating',
+                epoch: fc.workerDocCacheState.epoch,
+                replaceEpoch: fc.workerDocCacheState.replaceEpoch,
+                seeded: true,
+                inFlight: 0,
+                queuedMirrors: 0,
+                loadedIds: fc.workerDocCacheState.loadedIds ?? new Set()
+            };
+            if (fc._workerDocCacheState.loadedIds) {
+                fc._workerDocCacheState = {
+                    ...fc._workerDocCacheState,
+                    loadedIds: new Set(['font-core', 'glyph:g1'])
+                };
+            }
             fc.setWorkerCacheDocumentReady(true);
 
             const pending = fc.sendMessage({
@@ -1124,8 +1184,24 @@ describe('FontCompilation worker document readiness', () => {
                 }
             };
             fc.isInitialized = true;
-            fc.workerDocumentsSeeded = true;
-            fc.workerLoadedDocumentIds = new Set(['font-core', 'glyph:g1']);
+            fc._workerDocCacheState = {
+                kind:
+                    fc.workerDocCacheState.kind === 'ready'
+                        ? 'ready'
+                        : 'mutating',
+                epoch: fc.workerDocCacheState.epoch,
+                replaceEpoch: fc.workerDocCacheState.replaceEpoch,
+                seeded: true,
+                inFlight: 0,
+                queuedMirrors: 0,
+                loadedIds: fc.workerDocCacheState.loadedIds ?? new Set()
+            };
+            if (fc._workerDocCacheState.loadedIds) {
+                fc._workerDocCacheState = {
+                    ...fc._workerDocCacheState,
+                    loadedIds: new Set(['font-core', 'glyph:g1'])
+                };
+            }
             fc.setWorkerCacheDocumentReady(true);
 
             const pending = fc.sendMessage({ type: 'clearCache' });
@@ -1246,11 +1322,11 @@ describe('FontCompilation worker document readiness', () => {
                 ]
             });
             const staleId = getPostedMessage().id;
-            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
 
             // Simulate opening a new font (which resets tracking and clears Rust cache).
             fontCompilation.resetWorkerDocumentTracking();
-            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
             expect(fontCompilation.workerHoldsDocument('glyph:old')).toBe(
                 false
             );
@@ -1267,7 +1343,7 @@ describe('FontCompilation worker document readiness', () => {
             await expect(staleReplace).resolves.toEqual(
                 expect.objectContaining({ success: true })
             );
-            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
             expect(fontCompilation.workerHoldsDocument('glyph:old')).toBe(
                 false
             );
@@ -1292,7 +1368,7 @@ describe('FontCompilation worker document readiness', () => {
             await expect(newSeed).resolves.toEqual(
                 expect.objectContaining({ success: true })
             );
-            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
             expect(fontCompilation.workerHoldsDocument('font-core')).toBe(true);
         });
 
@@ -1308,7 +1384,11 @@ describe('FontCompilation worker document readiness', () => {
                 { documentId: 'font-core', bytes: seedBytes }
             ]);
             await Promise.resolve();
-            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(1);
+            expect(
+                fontCompilation.docSyncChainState.kind === 'syncing'
+                    ? fontCompilation.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(1);
             const seedCall = worker.postMessage.mock.calls.at(-1);
             fontCompilation.handleWorkerMessage({
                 data: {
@@ -1319,7 +1399,11 @@ describe('FontCompilation worker document readiness', () => {
             });
             await seedPromise;
             await fontCompilation.awaitWorkerDocumentSync();
-            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(0);
+            expect(
+                fontCompilation.docSyncChainState.kind === 'syncing'
+                    ? fontCompilation.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(0);
 
             const replaceBytes = new Uint8Array([10, 20, 30, 40]);
             const replaceBuffer = replaceBytes.buffer;
@@ -1327,7 +1411,11 @@ describe('FontCompilation worker document readiness', () => {
                 { documentId: 'glyph:a', bytes: replaceBytes }
             ]);
             await Promise.resolve();
-            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(1);
+            expect(
+                fontCompilation.docSyncChainState.kind === 'syncing'
+                    ? fontCompilation.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(1);
             const replaceCall = worker.postMessage.mock.calls.at(-1);
             expect(replaceCall[0].type).toBe('replaceYdocDocuments');
             expect(replaceCall[1]).toContain(replaceBuffer);
@@ -1340,19 +1428,31 @@ describe('FontCompilation worker document readiness', () => {
             });
             await replacePromise;
             await fontCompilation.awaitWorkerDocumentSync();
-            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(0);
+            expect(
+                fontCompilation.docSyncChainState.kind === 'syncing'
+                    ? fontCompilation.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(0);
 
             const mirrorPromise = fontCompilation.mirrorYjsUpdate({
                 documentId: 'font-core',
                 update: new Uint8Array([7, 8, 9])
             });
-            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(1);
+            expect(
+                fontCompilation.docSyncChainState.kind === 'syncing'
+                    ? fontCompilation.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(1);
             await Promise.resolve();
             await Promise.resolve();
             await Promise.resolve();
             const mirrorCall = worker.postMessage.mock.calls.at(-1);
             expect(mirrorCall[0].type).toBe('applyYjsUpdate');
-            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(1);
+            expect(
+                fontCompilation.docSyncChainState.kind === 'syncing'
+                    ? fontCompilation.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(1);
             fontCompilation.handleWorkerMessage({
                 data: {
                     id: mirrorCall[0].id,
@@ -1362,7 +1462,11 @@ describe('FontCompilation worker document readiness', () => {
             });
             await mirrorPromise;
             await fontCompilation.awaitWorkerDocumentSync();
-            expect(fontCompilation.pendingWorkerDocumentSyncCount).toBe(0);
+            expect(
+                fontCompilation.docSyncChainState.kind === 'syncing'
+                    ? fontCompilation.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(0);
         });
 
         test('mirrorYjsUpdate drops stale update if font switches and re-seeds while queued', async () => {
@@ -1421,7 +1525,19 @@ describe('FontCompilation worker document readiness', () => {
                 postMessage: jest.fn((message) => posted.push(message))
             };
             fontCompilation.isInitialized = true;
-            fontCompilation.workerDocumentsSeeded = true;
+            fontCompilation._workerDocCacheState = {
+                kind:
+                    fontCompilation.workerDocCacheState.kind === 'ready'
+                        ? 'ready'
+                        : 'mutating',
+                epoch: fontCompilation.workerDocCacheState.epoch,
+                replaceEpoch: fontCompilation.workerDocCacheState.replaceEpoch,
+                seeded: true,
+                inFlight: 0,
+                queuedMirrors: 0,
+                loadedIds:
+                    fontCompilation.workerDocCacheState.loadedIds ?? new Set()
+            };
             fontCompilation.setWorkerCacheDocumentReady(true);
 
             const originalBridge = window.patchSyncEngine;
@@ -1538,7 +1654,7 @@ describe('FontCompilation worker document readiness', () => {
                 update: new Uint8Array([1, 2, 3]),
                 changedGlyphs: ['a']
             });
-            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
 
             // Reset tracking (e.g. openFont / clearCache) -> epoch 1.
             fontCompilation.resetWorkerDocumentTracking();
@@ -1548,7 +1664,7 @@ describe('FontCompilation worker document readiness', () => {
                 type: 'seedYdoc',
                 state: new Uint8Array([4, 5, 6])
             });
-            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
 
             // Settle the epoch-1 seedYdoc BEFORE the stale epoch-0 mutation:
             // workerCacheDocumentReady must become true immediately (not blocked by epoch 0).
@@ -1560,7 +1676,7 @@ describe('FontCompilation worker document readiness', () => {
                 }
             });
             await freshSeed;
-            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
 
             // Now start another epoch-1 mutation, then settle the stale epoch-0
             // mutation first: it must NOT decrement epoch-1's in-flight count
@@ -1570,7 +1686,7 @@ describe('FontCompilation worker document readiness', () => {
                 update: new Uint8Array([7, 8, 9]),
                 changedGlyphs: ['b']
             });
-            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
 
             fontCompilation.handleWorkerMessage({
                 data: {
@@ -1580,7 +1696,7 @@ describe('FontCompilation worker document readiness', () => {
                 }
             });
             await staleUpdate;
-            expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
 
             fontCompilation.handleWorkerMessage({
                 data: {
@@ -1590,7 +1706,7 @@ describe('FontCompilation worker document readiness', () => {
                 }
             });
             await activeUpdate;
-            expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
         });
     });
 });

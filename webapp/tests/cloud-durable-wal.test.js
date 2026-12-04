@@ -414,7 +414,7 @@ test('_markPersisted only clears keys actually written and preserves concurrent 
     wal._records.set(`asset-1:font-core:tx-2`, rec2);
     wal._unpersisted.add(`asset-1:font-core:tx-1`);
     wal._unpersisted.add(`asset-1:font-core:tx-2`);
-    wal._health = 'unavailable';
+    wal._unavailableState();
     wal._markPersisted([`asset-1:font-core:tx-1`]);
     expect(wal._unpersisted.has(`asset-1:font-core:tx-1`)).toBe(false);
     expect(wal._unpersisted.has(`asset-1:font-core:tx-2`)).toBe(true);
@@ -683,7 +683,7 @@ test('FG-1: zero-IDB-op acknowledgeMany does not flip unavailable WAL to ready, 
         attempts: 0
     };
     await wal.append(persistedRec);
-    wal._health = 'unavailable';
+    wal._unavailableState();
     await wal.acknowledgeMany('asset-fg1', 'font-core', ['tx-persisted']);
     expect(wal.health).toBe('ready');
 

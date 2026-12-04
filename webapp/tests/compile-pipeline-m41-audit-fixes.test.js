@@ -12,9 +12,26 @@ describe('Mega-Round 41 compile pipeline audit fixes', () => {
             })
         };
         fontCompilation.isInitialized = true;
-        fontCompilation.workerCacheDocumentReady = true;
-        fontCompilation.workerDocumentsSeeded = true;
-        fontCompilation.workerLoadedDocumentIds = new Set(loadedDocs);
+        fontCompilation.setWorkerCacheDocumentReady(true);
+        fontCompilation._workerDocCacheState = {
+            kind:
+                fontCompilation.workerDocCacheState.kind === 'ready'
+                    ? 'ready'
+                    : 'mutating',
+            epoch: fontCompilation.workerDocCacheState.epoch,
+            replaceEpoch: fontCompilation.workerDocCacheState.replaceEpoch,
+            seeded: true,
+            inFlight: 0,
+            queuedMirrors: 0,
+            loadedIds:
+                fontCompilation.workerDocCacheState.loadedIds ?? new Set()
+        };
+        if (fontCompilation._workerDocCacheState.loadedIds) {
+            fontCompilation._workerDocCacheState = {
+                ...fontCompilation._workerDocCacheState,
+                loadedIds: new Set(loadedDocs)
+            };
+        }
         return { fontCompilation, posted };
     }
 
@@ -65,7 +82,7 @@ describe('Mega-Round 41 compile pipeline audit fixes', () => {
 
         // Worker must remain seeded and ready so subsequent mirrorYjsUpdate calls are NOT dropped.
         expect(fontCompilation.hasSeededWorkerDocuments()).toBe(true);
-        expect(fontCompilation.workerCacheDocumentReady).toBe(true);
+        expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
         expect(fontCompilation.workerHoldsDocument('glyph:g1')).toBe(true);
 
         const nextUpdatePromise = fontCompilation.mirrorYjsUpdate({

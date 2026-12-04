@@ -172,7 +172,11 @@ describe('Mega-Round 38 collab audit fixes (#1753)', () => {
             combined.set(f1, 0);
             combined.set(f3, f1.length);
             adapter._handleBinaryFrames(combined);
-            expect(adapter._pendingPageCheckpointLogId).toBe(0);
+            expect(
+                adapter.initialSyncState.kind === 'receiving-page'
+                    ? adapter.initialSyncState.checkpointLogId
+                    : 0
+            ).toBe(0);
 
             // Simulate a reconnect where _appliedLogId was reset to 10, followed
             // by a JSON-framed sync-response (no binary type-1 frame) with row 11.
@@ -188,7 +192,11 @@ describe('Mega-Round 38 collab audit fixes (#1753)', () => {
                     collaborationMessageHistory: []
                 })
             );
-            expect(adapter._pendingPageCheckpointLogId).toBe(0);
+            expect(
+                adapter.initialSyncState.kind === 'receiving-page'
+                    ? adapter.initialSyncState.checkpointLogId
+                    : 0
+            ).toBe(0);
 
             const rowPayload = makeTailRowPayload(
                 0,
@@ -259,7 +267,7 @@ describe('Mega-Round 38 collab audit fixes (#1753)', () => {
             await new Promise((resolve) => setTimeout(resolve, 25));
 
             expect(socket.close).toHaveBeenCalledWith(4000, 'http-seed-failed');
-            expect(adapter._terminalCloseDetail).toBeNull();
+            expect(adapter._pendingTerminalCloseDetail).toBeNull();
             expect(adapter.status).toBe('connecting');
             expect(adapter.reconnectForbidden).toBe(false);
             adapter.disconnect();
@@ -289,7 +297,9 @@ describe('Mega-Round 38 collab audit fixes (#1753)', () => {
             await new Promise((resolve) => setTimeout(resolve, 25));
 
             expect(socket.close).toHaveBeenCalledWith(4000, 'http-seed-failed');
-            expect(adapter._terminalCloseDetail).toMatch(/size mismatch/);
+            expect(adapter._pendingTerminalCloseDetail).toMatch(
+                /size mismatch/
+            );
             expect(adapter.status).toBe('error');
             adapter.disconnect();
         });
@@ -334,6 +344,7 @@ describe('Mega-Round 38 collab audit fixes (#1753)', () => {
                 _activeAssetSizeBridge: bridge,
                 _seenGlyphRevisions: new Map(),
                 _glyphRevisionSnapshotReady: true,
+                _glyphCatchUpStates: new Map(),
                 _glyphCatchUpInFlight: new Set(),
                 _glyphCatchUpAgain: new Set(),
                 _glyphCatchUpForceBody: new Set(),
@@ -360,7 +371,10 @@ describe('Mega-Round 38 collab audit fixes (#1753)', () => {
 
             // Second revision arrives while first batch is in flight -> marks again + pending.
             host._enqueueGlyphCatchUp(['g1'], { includeUnloaded: true });
-            expect(host._glyphCatchUpAgain.has('glyph:g1')).toBe(true);
+            expect(host._glyphCatchUpStates.get('glyph:g1')).toMatchObject({
+                kind: 'in-flight',
+                rerunAfter: true
+            });
             expect(pendingCalls).toContainEqual(['glyph:g1', true]);
 
             // Session is replaced on the same bridge & assetId before first batch settles.
@@ -368,7 +382,9 @@ describe('Mega-Round 38 collab audit fixes (#1753)', () => {
             resolveFirstBatch(['glyph:g1']);
             await new Promise((resolve) => setTimeout(resolve, 10));
 
-            expect(host._glyphCatchUpAgain.has('glyph:g1')).toBe(false);
+            expect(
+                host._glyphCatchUpStates.get('glyph:g1')?.rerunAfter
+            ).toBeFalsy();
             expect(pendingCalls).toContainEqual(['glyph:g1', false]);
             expect(secondSession.catchUpDocuments).toHaveBeenCalledTimes(1);
         });
@@ -424,7 +440,7 @@ describe('Mega-Round 38 collab audit fixes (#1753)', () => {
             jest.spyOn(wal, '_deleteKeysWithRetry').mockResolvedValue(
                 undefined
             );
-            wal._loaded = true;
+            wal._lifecycle.loaded = true;
 
             expect(wal.pendingCount).toBe(0);
             expect(wal.pendingCountFor('font-core')).toBe(0);

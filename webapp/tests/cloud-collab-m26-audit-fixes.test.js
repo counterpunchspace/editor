@@ -4,12 +4,12 @@ const { CloudLiveSession } = require('../js/cloud-live-session');
 const {
     CloudRefusalError,
     CloudProtocolError,
-    assertContiguousTailFrames,
+    assertAndAssembleContiguousTailFrames,
     loadedDocumentLogCursor,
     resetGlyphLogCursors
 } = require('../js/cloud-adapter-support');
 const {
-    assembleTailTransactionsFromFrames,
+    createTailChunkAssembler,
     CollabFrameError
 } = require('../js/cloud-adapter-frames');
 const {
@@ -85,9 +85,12 @@ describe('Mega-Round 26 cloud collab audit fixes', () => {
             let loadCalls = 0;
             let loaded = false;
             const noteOutboundWalReady = jest.fn();
-            session._adapters.set('font-core', {
-                noteOutboundWalReady,
-                disconnect: jest.fn()
+            session._transportStates.set('font-core', {
+                kind: 'socket',
+                adapter: {
+                    noteOutboundWalReady,
+                    disconnect: jest.fn()
+                }
             });
             const replaySpy = jest
                 .spyOn(session, '_replayPendingHttpWal')
@@ -96,7 +99,7 @@ describe('Mega-Round 26 cloud collab audit fixes', () => {
                 .spyOn(session, '_emitPendingSyncCount')
                 .mockImplementation(() => {});
 
-            session._walLoad = null;
+            session._transitionWalLoad({ kind: 'idle' });
             session._wal.load = jest.fn(async () => {
                 loadCalls += 1;
                 if (loadCalls <= 2) {
@@ -114,17 +117,34 @@ describe('Mega-Round 26 cloud collab audit fixes', () => {
 
             // Two consecutive failures should schedule only one retry timer.
             await session._ensureWalLoaded();
-            const firstTimer = session._walLoadRetryTimer;
+            const firstTimer =
+                session.walLoadState.kind === 'retry-scheduled'
+                    ? session.walLoadState.timer
+                    : session.walLoadState.kind === 'loading'
+                      ? session.walLoadState.retryTimer
+                      : null;
             expect(firstTimer).not.toBeNull();
 
             await session._ensureWalLoaded();
-            expect(session._walLoadRetryTimer).toBe(firstTimer);
+            expect(
+                session.walLoadState.kind === 'retry-scheduled'
+                    ? session.walLoadState.timer
+                    : session.walLoadState.kind === 'loading'
+                      ? session.walLoadState.retryTimer
+                      : null
+            ).toBe(firstTimer);
             expect(loadCalls).toBe(2);
 
             // Firing the single retry timer succeeds and triggers replay + adapter wake.
             await jest.advanceTimersByTimeAsync(2_000);
             expect(loadCalls).toBe(3);
-            expect(session._walLoadRetryTimer).toBeNull();
+            expect(
+                session.walLoadState.kind === 'retry-scheduled'
+                    ? session.walLoadState.timer
+                    : session.walLoadState.kind === 'loading'
+                      ? session.walLoadState.retryTimer
+                      : null
+            ).toBeNull();
             expect(emitSpy).toHaveBeenCalled();
             expect(noteOutboundWalReady).toHaveBeenCalledTimes(1);
             expect(replaySpy).toHaveBeenCalledWith({
@@ -404,7 +424,7 @@ describe('Mega-Round 26 cloud collab audit fixes', () => {
     });
 
     describe('#1319.6 conflicting totalChunks validation in tail frames', () => {
-        test('assertContiguousTailFrames and assembleTailTransactionsFromFrames reject mismatched totalChunks', () => {
+        test('assertAndAssembleContiguousTailFrames and assembleTailTransactionsFromFrames reject mismatched totalChunks', () => {
             const frames = [
                 {
                     type: 2,
@@ -428,11 +448,13 @@ describe('Mega-Round 26 cloud collab audit fixes', () => {
                 }
             ];
             expect(() =>
-                assertContiguousTailFrames('font-core', frames, 0, 2)
+                assertAndAssembleContiguousTailFrames('font-core', frames, 0, 2)
             ).toThrow(CloudProtocolError);
-            expect(() => assembleTailTransactionsFromFrames(frames)).toThrow(
-                CollabFrameError
-            );
+            expect(() => {
+                const assembler = createTailChunkAssembler({ assemble: true });
+                for (const frame of frames) assembler.push(frame);
+                assembler.assertComplete();
+            }).toThrow(CollabFrameError);
         });
     });
 

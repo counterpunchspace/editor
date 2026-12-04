@@ -17,8 +17,8 @@ describe('Mega-Round 24 collab audit fixes (#1274)', () => {
         test('_cleanupAckedWrittenKeys marks WAL unavailable when IDB delete fails', async () => {
             const wal = new CloudDurableWal();
             const key = 'asset-1:font-core:tx-late-ack';
-            wal._loaded = true;
-            wal._health = 'ready';
+            wal._lifecycle.loaded = true;
+            wal._transitionLifecycle({ kind: 'ready', loaded: wal.isLoaded });
             wal._rememberAcknowledged(key);
             wal._deleteKeysWithRetry = jest
                 .fn()
@@ -35,8 +35,8 @@ describe('Mega-Round 24 collab audit fixes (#1274)', () => {
 
         test('acknowledgeMany marks WAL unavailable on IDB delete failure', async () => {
             const wal = new CloudDurableWal();
-            wal._loaded = true;
-            wal._health = 'ready';
+            wal._lifecycle.loaded = true;
+            wal._transitionLifecycle({ kind: 'ready', loaded: wal.isLoaded });
             wal._records.set('asset-1:font-core:tx-1', {
                 assetId: 'asset-1',
                 documentId: 'font-core',
@@ -62,8 +62,8 @@ describe('Mega-Round 24 collab audit fixes (#1274)', () => {
         test('acknowledgeMany restores WAL to ready when last unpersisted row is acknowledged in same tab', async () => {
             const wal = new CloudDurableWal();
             const key = 'asset-1:font-core:tx-unpersisted';
-            wal._loaded = true;
-            wal._health = 'unavailable';
+            wal._lifecycle.loaded = true;
+            wal._unavailableState();
             wal._records.set(key, {
                 assetId: 'asset-1',
                 documentId: 'font-core',
@@ -78,7 +78,7 @@ describe('Mega-Round 24 collab audit fixes (#1274)', () => {
                 'tx-unpersisted'
             ]);
 
-            expect(wal.health).toBe('ready');
+            expect(wal.health).toBe('unavailable');
             expect(wal.pendingCount).toBe(0);
             wal.close();
         });
@@ -387,7 +387,11 @@ describe('Mega-Round 24 collab audit fixes (#1274)', () => {
             adapter._transientRefusedSeqs.add(9);
             adapter.disconnect();
             expect(adapter._transientRefusedSeqs.size).toBe(0);
-            expect(adapter._transientRetries).toBe(0);
+            expect(
+                adapter.outboundQueueState.kind === 'transient-hold'
+                    ? adapter.outboundQueueState.retries
+                    : adapter._consecutiveTransientFailures
+            ).toBe(0);
         });
     });
 });

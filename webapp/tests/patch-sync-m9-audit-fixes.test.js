@@ -398,7 +398,7 @@ describe('Mega-Round 9 sync hardening', () => {
         expect(emittedRevisions[0]).toBe(`win-m9-rev:${clockBefore + 1}`);
 
         // Verify the revision stored in the glyph doc matches the emitted envelope revision
-        const glyphDoc = engine._glyphDocs.get('glyph-A');
+        const glyphDoc = engine.getGlyphShardState('glyph-A')?.doc;
         expect(
             glyphDoc.getMap(GLYPH_SYNC_MAP_KEY).get(GLYPH_SYNC_REVISION_KEY)
         ).toBe(emittedRevisions[0]);

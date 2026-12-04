@@ -321,23 +321,28 @@ describe('Cycle 45 sync audit fixes', () => {
             expect(snap0.dormantGlyphCount).toBeGreaterThan(0);
 
             // Pick a non-.notdef glyph that is currently dormant.
-            const dormantGlyphId = [...engine._dormantGlyphStates.keys()].find(
-                (id) => engine.glyphNameForId(id) !== '.notdef'
-            );
+            const dormantGlyphId = [...engine._glyphShards.entries()].find(
+                ([id, shard]) =>
+                    shard.kind === 'dormant' &&
+                    engine.glyphNameForId(id) !== '.notdef'
+            )?.[0];
             expect(dormantGlyphId).toBeTruthy();
             const dormantDocId = `glyph:${dormantGlyphId}`;
 
             // hasDocumentInstance MUST NOT wake the dormant shard.
             expect(engine.hasDocumentInstance(dormantDocId)).toBe(true);
-            expect(engine._dormantGlyphStates.has(dormantGlyphId)).toBe(true);
-            expect(engine._glyphDocs.has(dormantGlyphId)).toBe(false);
+            expect(engine.getGlyphShardState(dormantGlyphId)?.kind).toBe(
+                'dormant'
+            );
 
             // Token while dormant.
             const tokenBeforeWake =
                 engine.getDocumentResidencyToken(dormantDocId);
             expect(tokenBeforeWake).toBeTruthy();
             // Still dormant after reading token!
-            expect(engine._dormantGlyphStates.has(dormantGlyphId)).toBe(true);
+            expect(engine.getGlyphShardState(dormantGlyphId)?.kind).toBe(
+                'dormant'
+            );
 
             // Wake it -> gets a live Y.Doc.
             const doc1 = engine.getDocumentInstance(dormantDocId);
@@ -346,9 +351,11 @@ describe('Cycle 45 sync audit fixes', () => {
                 tokenBeforeWake
             );
 
-            // Park it back into _dormantGlyphStates and wake again -> new Y.Doc object, SAME token!
+            // Park it back into dormant state and wake again -> new Y.Doc object, SAME token!
             expect(engine._parkGlyphDoc(dormantGlyphId)).toBe(true);
-            expect(engine._dormantGlyphStates.has(dormantGlyphId)).toBe(true);
+            expect(engine.getGlyphShardState(dormantGlyphId)?.kind).toBe(
+                'dormant'
+            );
             expect(engine.getDocumentResidencyToken(dormantDocId)).toBe(
                 tokenBeforeWake
             );
@@ -387,11 +394,15 @@ describe('Cycle 45 sync audit fixes', () => {
             const font = makeFontWithGlyphs(80);
             engine.initFromJson(font);
 
-            const dormantIdsBefore = new Set(engine._dormantGlyphStates.keys());
+            const dormantIdsBefore = new Set(
+                [...engine._glyphShards.entries()]
+                    .filter(([, shard]) => shard.kind === 'dormant')
+                    .map(([id]) => id)
+            );
             const dormantBefore = dormantIdsBefore.size;
             expect(dormantBefore).toBeGreaterThan(50);
 
-            const liveGlyphId = [...engine._glyphDocs.keys()][0];
+            const liveGlyphId = [...engine._liveGlyphLruOrder][0];
             const liveGlyphName = engine.glyphNameForId(liveGlyphId);
             const liveGlyph = font.glyphs.find((g) => g.name === liveGlyphName);
             const liveLayerId = liveGlyph.layers[0].id;

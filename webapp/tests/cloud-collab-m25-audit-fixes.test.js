@@ -1,7 +1,5 @@
 const Y = require('yjs');
-const {
-    fetchCloudShardStateResponse
-} = require('../js/cloud-adapter-bootstrap');
+const { fetchCloudShardStateBytes } = require('../js/cloud-adapter-bootstrap');
 const { CloudAdapter } = require('../js/cloud-adapter');
 const {
     CloudPlugin
@@ -31,7 +29,7 @@ describe('Mega-Round 25 cloud collab audit fixes', () => {
     });
 
     describe('#1294.1 timeout-guarded cloud HTTP fetches', () => {
-        test('fetchCloudShardStateResponse attaches an AbortSignal even without caller signal', async () => {
+        test('fetchCloudShardStateBytes attaches an AbortSignal even without caller signal', async () => {
             let capturedSignal;
             global.fetch = jest.fn(async (_url, init) => {
                 capturedSignal = init?.signal;
@@ -43,7 +41,7 @@ describe('Mega-Round 25 cloud collab audit fixes', () => {
                 };
             });
 
-            const res = await fetchCloudShardStateResponse({
+            const res = await fetchCloudShardStateBytes({
                 url: 'https://rooms.example.test/room/a1/shards/font-core/state',
                 token: 'tok',
                 documentId: 'font-core',

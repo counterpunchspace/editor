@@ -176,19 +176,29 @@ describe('M41 #1933.2: LinkedLivePreviewReceiver hardening', () => {
         const receiver = new LinkedLivePreviewReceiver(host, clock);
 
         // Directly place a queued frame (e.g. arrived before drain ran) and settle it.
-        receiver.queued = {
-            previewId: 'winA:1',
-            payload: {
-                model: [
-                    { glyphName: 'A', layerId: 'm1', layerData: { width: 505 } }
-                ],
-                overlay: [],
-                compile: null
+        receiver.state = {
+            kind: 'active',
+            applied: null,
+            staleTimer: null,
+            drainToken: null,
+            queued: {
+                previewId: 'winA:1',
+                payload: {
+                    model: [
+                        {
+                            glyphName: 'A',
+                            layerId: 'm1',
+                            layerData: { width: 505 }
+                        }
+                    ],
+                    overlay: [],
+                    compile: null
+                }
             }
         };
         receiver.settle(new Set(['A\u0000m1']));
         busy = false;
-        expect(receiver.queued).toBeNull();
+        expect(receiver.lifecycleState).toEqual({ kind: 'idle' });
         expect(events).toEqual([]);
     });
 });
@@ -244,7 +254,7 @@ describe('M41 #1933.4: PatchSyncEngine eviction suspension & baseline check', ()
         engine.endTransaction();
 
         // After commit finishes, live glyph docs are back within MAX_LIVE_GLYPH_DOCS (64).
-        expect(engine._glyphDocs.size).toBeLessThanOrEqual(64);
+        expect(engine._liveGlyphLruOrder.size).toBeLessThanOrEqual(64);
         // Eviction ran only once in finally (at most 70 - 64 = 6 parks), not 2x thrashing mid-commit.
         expect(parkSpy.mock.calls.length).toBeLessThanOrEqual(12);
         engine.destroy();
@@ -254,7 +264,9 @@ describe('M41 #1933.4: PatchSyncEngine eviction suspension & baseline check', ()
         const engine = new PatchSyncEngine('w-base');
         engine.initFromJson(makeManyGlyphFont(70));
 
-        const dormantId = [...engine._dormantGlyphStates.keys()][0];
+        const dormantId = [...engine._glyphShards.entries()].find(
+            ([, shard]) => shard.kind === 'dormant'
+        )?.[0];
         expect(dormantId).toBeTruthy();
         const docId = `glyph:${dormantId}`;
 

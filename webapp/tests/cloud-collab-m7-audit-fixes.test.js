@@ -114,7 +114,7 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
                 wasClean: true
             });
 
-            expect(adapter._reconnectForbidden).toBe(true);
+            expect(adapter.reconnectForbidden).toBe(true);
             expect(adapter._ws).toBeNull();
 
             adapter._handleBrowserOnline();
@@ -155,6 +155,7 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
             _liveSession: session,
             _activeAssetSizeBridge: bridge,
             _activeAssetId: 'asset-1',
+            _glyphCatchUpStates: new Map(),
             _glyphCatchUpInFlight: new Set(),
             _glyphCatchUpAgain: new Set(),
             _glyphCatchUpAttempts: new Map(),
@@ -194,7 +195,13 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
             bridge: {}
         });
         const connecting1 = makeConnecting();
-        session1._connectingAdapters.set('glyph:g1', connecting1);
+        session1._transportStates.set('glyph:g1', {
+            kind: 'connecting',
+            adapter: connecting1,
+            connectPromise: null,
+            attempt: 0,
+            retryTimer: null
+        });
         session1.markAccessRevoked('Access revoked');
         expect(connecting1.markAccessRevoked).toHaveBeenCalledWith(
             'Access revoked'
@@ -212,8 +219,18 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
             bridge: {}
         });
         const connecting2 = makeConnecting();
-        session2._connectingAdapters.set('glyph:g1', connecting2);
-        session2._signedOut = true;
+        session2._transportStates.set('glyph:g1', {
+            kind: 'connecting',
+            adapter: connecting2,
+            connectPromise: null,
+            attempt: 0,
+            retryTimer: null
+        });
+        session2._transitionSessionLifecycle({
+            kind: 'signed-out',
+            retryAttempts: 0,
+            retryTimer: null
+        });
         session2.resumeAfterSignIn();
         expect(connecting2.resumeAfterSignIn).toHaveBeenCalledTimes(1);
 

@@ -308,24 +308,30 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
                 update: new Uint8Array([1, 2, 3]),
                 clientTransactionId: 'tx-big'
             };
-            adapter._inFlightPackets = [packet];
-            adapter._partedOutbound = {
-                ws: fakeWs,
-                packet,
-                parts: [
-                    {
-                        update: new Uint8Array([1]),
-                        clientTransactionId: 'tx-big#part-1/2',
-                        index: 0,
-                        total: 2
-                    }
-                ],
-                baseTransactionId: 'tx-big',
-                next: 0,
-                inFlightSeq: null,
-                tailFullRetries: 0,
-                retryTimer: null
-            };
+            adapter._transitionOutboundQueue({
+                kind: 'sending',
+                inFlight: [packet]
+            });
+            adapter._transitionOutboundQueue({
+                kind: 'sending-parted',
+                parted: {
+                    ws: fakeWs,
+                    packet,
+                    parts: [
+                        {
+                            update: new Uint8Array([1]),
+                            clientTransactionId: 'tx-big#part-1/2',
+                            index: 0,
+                            total: 2
+                        }
+                    ],
+                    baseTransactionId: 'tx-big',
+                    next: 0,
+                    inFlightSeq: null,
+                    tailFullRetries: 0,
+                    retryTimer: null
+                }
+            });
 
             adapter._sendNextOutboundPart();
             expect(adapter._outboundAckTimer).toBeNull();
@@ -353,7 +359,7 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
 
             await plugin._syncGlyphOrphans('asset-orphans');
             expect(calls).toBe(1);
-            expect(plugin._glyphOrphanState.forbidden).toBe(false);
+            expect(plugin._catalogSyncState.orphanState.forbidden).toBe(false);
         });
 
         test('_postAssetJsonWithRetry stops retrying when shouldContinue turns false', async () => {
@@ -504,15 +510,7 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
             expect(bytesResult.found).toBe(true);
             expect(bytesResult.logId).toBe(42);
             expect(Array.from(bytesResult.bytes)).toEqual([7, 8, 9]);
-
-            const resp = await fetchCloudShardStateResponse({
-                url: 'https://rooms.example.test/room/a/shards/font-core/state',
-                token: 'tok',
-                documentId: 'font-core',
-                errorPrefix: 'test'
-            });
-            expect(resp.status).toBe(200);
-            expect(calls).toBe(4);
+            expect(calls).toBe(2);
         });
 
         test('closeLayoutSubstitutionsFromFeatureCode still resolves contextual glyph substitutions', () => {

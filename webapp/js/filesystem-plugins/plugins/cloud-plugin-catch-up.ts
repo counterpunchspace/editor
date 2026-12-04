@@ -146,445 +146,79 @@ function getOrCreateActiveCatchUpState(
     return created;
 }
 
-class ProjectedStringSet implements Set<string> {
-    constructor(
-        private readonly _hooks: {
-            has: (value: string) => boolean;
-            add: (value: string) => void;
-            delete: (value: string) => boolean;
-            clear: () => void;
-            values: () => IterableIterator<string>;
-        }
-    ) {}
-
-    get size(): number {
-        let count = 0;
-        for (const _ of this._hooks.values()) {
-            count += 1;
-        }
-        return count;
-    }
-
-    has(value: string): boolean {
-        return this._hooks.has(value);
-    }
-
-    add(value: string): this {
-        this._hooks.add(value);
-        return this;
-    }
-
-    delete(value: string): boolean {
-        return this._hooks.delete(value);
-    }
-
-    clear(): void {
-        this._hooks.clear();
-    }
-
-    forEach(
-        callbackfn: (value: string, value2: string, set: Set<string>) => void,
-        thisArg?: unknown
-    ): void {
-        for (const value of this._hooks.values()) {
-            callbackfn.call(thisArg, value, value, this);
-        }
-    }
-
-    *entries(): SetIterator<[string, string]> {
-        for (const value of this._hooks.values()) {
-            yield [value, value];
-        }
-    }
-
-    keys(): SetIterator<string> {
-        return this._hooks.values() as SetIterator<string>;
-    }
-
-    values(): SetIterator<string> {
-        return this._hooks.values() as SetIterator<string>;
-    }
-
-    [Symbol.iterator](): SetIterator<string> {
-        return this._hooks.values() as SetIterator<string>;
-    }
-
-    readonly [Symbol.toStringTag] = 'Set';
+function catchUpAttempts(
+    states: Map<string, GlyphCatchUpState>,
+    documentId: string
+): number {
+    const state = states.get(documentId);
+    return state && state.kind !== 'terminal' ? state.attempts : 0;
 }
 
-class ProjectedAttemptMap implements Map<string, number> {
-    constructor(private readonly _states: Map<string, GlyphCatchUpState>) {}
+function hasCatchUpForceBody(
+    states: Map<string, GlyphCatchUpState>,
+    documentId: string
+): boolean {
+    const state = states.get(documentId);
+    return !!state && state.kind !== 'terminal' && state.forceBody;
+}
 
-    get size(): number {
-        let count = 0;
-        for (const state of this._states.values()) {
-            if (state.kind !== 'terminal' && state.attempts > 0) {
-                count += 1;
-            }
-        }
-        return count;
+function isCatchUpRerunPending(
+    states: Map<string, GlyphCatchUpState>,
+    documentId: string
+): boolean {
+    const state = states.get(documentId);
+    return (
+        !!state &&
+        ((state.kind === 'in-flight' && state.rerunAfter) ||
+            state.kind === 'rerun-queued')
+    );
+}
+
+function finishCatchUpInFlight(
+    states: Map<string, GlyphCatchUpState>,
+    documentId: string
+): boolean {
+    const state = states.get(documentId);
+    if (!state || state.kind === 'terminal') {
+        return false;
     }
-
-    get(documentId: string): number | undefined {
-        const state = this._states.get(documentId);
-        return state && state.kind !== 'terminal' && state.attempts > 0
-            ? state.attempts
-            : undefined;
+    if (state.kind === 'in-flight') {
+        const rerun = state.rerunAfter;
+        const next: ActiveGlyphCatchUpState = {
+            kind: 'pending-retry',
+            attempts: state.attempts,
+            forceBody: state.forceBody,
+            queuedForRetry: false
+        };
+        states.set(documentId, next);
+        pruneIdleCatchUpState(states, documentId, next);
+        return rerun;
     }
-
-    has(documentId: string): boolean {
-        return this.get(documentId) !== undefined;
-    }
-
-    set(documentId: string, attempts: number): this {
-        if (attempts <= 0) {
-            this.delete(documentId);
-            return this;
-        }
-        const state = getOrCreateActiveCatchUpState(this._states, documentId);
-        if (state) {
-            state.attempts = attempts;
-        }
-        return this;
-    }
-
-    delete(documentId: string): boolean {
-        const state = this._states.get(documentId);
-        if (!state || state.kind === 'terminal' || state.attempts === 0) {
-            return false;
-        }
-        state.attempts = 0;
-        pruneIdleCatchUpState(this._states, documentId, state);
+    if (state.kind === 'rerun-queued') {
+        const next: ActiveGlyphCatchUpState = {
+            kind: 'pending-retry',
+            attempts: state.attempts,
+            forceBody: state.forceBody,
+            queuedForRetry: false
+        };
+        states.set(documentId, next);
+        pruneIdleCatchUpState(states, documentId, next);
         return true;
     }
-
-    clear(): void {
-        for (const [documentId, state] of [...this._states]) {
-            if (state.kind !== 'terminal' && state.attempts > 0) {
-                state.attempts = 0;
-                pruneIdleCatchUpState(this._states, documentId, state);
-            }
-        }
-    }
-
-    forEach(
-        callbackfn: (
-            value: number,
-            key: string,
-            map: Map<string, number>
-        ) => void,
-        thisArg?: unknown
-    ): void {
-        for (const [key, value] of this.entries()) {
-            callbackfn.call(thisArg, value, key, this);
-        }
-    }
-
-    *entries(): MapIterator<[string, number]> {
-        for (const [documentId, state] of this._states) {
-            if (state.kind !== 'terminal' && state.attempts > 0) {
-                yield [documentId, state.attempts];
-            }
-        }
-    }
-
-    *keys(): MapIterator<string> {
-        for (const [documentId, state] of this._states) {
-            if (state.kind !== 'terminal' && state.attempts > 0) {
-                yield documentId;
-            }
-        }
-    }
-
-    *values(): MapIterator<number> {
-        for (const state of this._states.values()) {
-            if (state.kind !== 'terminal' && state.attempts > 0) {
-                yield state.attempts;
-            }
-        }
-    }
-
-    [Symbol.iterator](): MapIterator<[string, number]> {
-        return this.entries();
-    }
-
-    readonly [Symbol.toStringTag] = 'Map';
+    return false;
 }
 
-/**
- * Compatibility projections over `Map<string, GlyphCatchUpState>` so existing
- * unit tests and fuzz probes inspecting `_glyphCatchUpInFlight`,
- * `_glyphCatchUpAgain`, `_glyphCatchUpAttempts`, `_glyphCatchUpForceBody`,
- * and `_glyphCatchUpRetryIds` stay accurate without duplicate state.
- */
-export function createGlyphCatchUpProjections(
-    states: Map<string, GlyphCatchUpState>
-): {
-    inFlight: Set<string>;
-    again: Set<string>;
-    attempts: Map<string, number>;
-    forceBody: Set<string>;
-    retryIds: Set<string>;
-} {
-    const inFlight = new ProjectedStringSet({
-        has: (docId) => states.get(docId)?.kind === 'in-flight',
-        add: (docId) => {
-            const existing = states.get(docId);
-            if (
-                existing?.kind === 'terminal' ||
-                existing?.kind === 'in-flight'
-            ) {
-                return;
-            }
-            states.set(docId, {
-                kind: 'in-flight',
-                rerunAfter: false,
-                attempts: existing?.attempts ?? 0,
-                forceBody: existing?.forceBody ?? false
-            });
-        },
-        delete: (docId) => {
-            const existing = states.get(docId);
-            if (!existing || existing.kind !== 'in-flight') {
-                return false;
-            }
-            const next: ActiveGlyphCatchUpState = existing.rerunAfter
-                ? {
-                      kind: 'rerun-queued',
-                      attempts: existing.attempts,
-                      forceBody: existing.forceBody
-                  }
-                : {
-                      kind: 'pending-retry',
-                      attempts: existing.attempts,
-                      forceBody: existing.forceBody,
-                      queuedForRetry: false
-                  };
-            states.set(docId, next);
-            pruneIdleCatchUpState(states, docId, next);
-            return true;
-        },
-        clear: () => {
-            for (const [docId, state] of [...states]) {
-                if (state.kind === 'in-flight') {
-                    const next: ActiveGlyphCatchUpState = state.rerunAfter
-                        ? {
-                              kind: 'rerun-queued',
-                              attempts: state.attempts,
-                              forceBody: state.forceBody
-                          }
-                        : {
-                              kind: 'pending-retry',
-                              attempts: state.attempts,
-                              forceBody: state.forceBody,
-                              queuedForRetry: false
-                          };
-                    states.set(docId, next);
-                    pruneIdleCatchUpState(states, docId, next);
-                }
-            }
-        },
-        *values() {
-            for (const [docId, state] of states) {
-                if (state.kind === 'in-flight') {
-                    yield docId;
-                }
-            }
-        }
-    });
-
-    const again = new ProjectedStringSet({
-        has: (docId) => {
-            const state = states.get(docId);
-            return (
-                !!state &&
-                ((state.kind === 'in-flight' && state.rerunAfter) ||
-                    state.kind === 'rerun-queued')
-            );
-        },
-        add: (docId) => {
-            const existing = states.get(docId);
-            if (existing?.kind === 'terminal') {
-                return;
-            }
-            if (existing?.kind === 'in-flight') {
-                existing.rerunAfter = true;
-                return;
-            }
-            states.set(docId, {
-                kind: 'rerun-queued',
-                attempts: existing?.attempts ?? 0,
-                forceBody: existing?.forceBody ?? false
-            });
-        },
-        delete: (docId) => {
-            const state = states.get(docId);
-            if (!state || state.kind === 'terminal') {
-                return false;
-            }
-            if (state.kind === 'in-flight') {
-                if (!state.rerunAfter) {
-                    return false;
-                }
-                state.rerunAfter = false;
-                return true;
-            }
-            if (state.kind === 'rerun-queued') {
-                const next: ActiveGlyphCatchUpState = {
-                    kind: 'pending-retry',
-                    attempts: state.attempts,
-                    forceBody: state.forceBody,
-                    queuedForRetry: false
-                };
-                states.set(docId, next);
-                pruneIdleCatchUpState(states, docId, next);
-                return true;
-            }
-            return false;
-        },
-        clear: () => {
-            for (const [docId, state] of [...states]) {
-                if (state.kind === 'in-flight' && state.rerunAfter) {
-                    state.rerunAfter = false;
-                } else if (state.kind === 'rerun-queued') {
-                    const next: ActiveGlyphCatchUpState = {
-                        kind: 'pending-retry',
-                        attempts: state.attempts,
-                        forceBody: state.forceBody,
-                        queuedForRetry: false
-                    };
-                    states.set(docId, next);
-                    pruneIdleCatchUpState(states, docId, next);
-                }
-            }
-        },
-        *values() {
-            for (const [docId, state] of states) {
-                if (
-                    (state.kind === 'in-flight' && state.rerunAfter) ||
-                    state.kind === 'rerun-queued'
-                ) {
-                    yield docId;
-                }
-            }
-        }
-    });
-
-    const forceBody = new ProjectedStringSet({
-        has: (glyphId) => {
-            const state = states.get(glyphDocumentId(glyphId));
-            return !!state && state.kind !== 'terminal' && state.forceBody;
-        },
-        add: (glyphId) => {
-            const state = getOrCreateActiveCatchUpState(
-                states,
-                glyphDocumentId(glyphId)
-            );
-            if (state) {
-                state.forceBody = true;
-            }
-        },
-        delete: (glyphId) => {
-            const docId = glyphDocumentId(glyphId);
-            const state = states.get(docId);
-            if (!state || state.kind === 'terminal' || !state.forceBody) {
-                return false;
-            }
-            state.forceBody = false;
-            pruneIdleCatchUpState(states, docId, state);
-            return true;
-        },
-        clear: () => {
-            for (const [docId, state] of [...states]) {
-                if (state.kind !== 'terminal' && state.forceBody) {
-                    state.forceBody = false;
-                    pruneIdleCatchUpState(states, docId, state);
-                }
-            }
-        },
-        *values() {
-            for (const [docId, state] of states) {
-                if (state.kind !== 'terminal' && state.forceBody) {
-                    const glyphId = glyphIdFromDocumentId(docId);
-                    if (glyphId) {
-                        yield glyphId;
-                    }
-                }
-            }
-        }
-    });
-
-    const retryIds = new ProjectedStringSet({
-        has: (glyphId) => {
-            const state = states.get(glyphDocumentId(glyphId));
-            return (
-                !!state &&
-                state.kind === 'pending-retry' &&
-                state.queuedForRetry
-            );
-        },
-        add: (glyphId) => {
-            const state = getOrCreateActiveCatchUpState(
-                states,
-                glyphDocumentId(glyphId)
-            );
-            if (!state) {
-                return;
-            }
-            if (state.kind === 'pending-retry') {
-                state.queuedForRetry = true;
-            } else if (state.kind === 'in-flight') {
-                state.rerunAfter = true;
-            } else {
-                states.set(glyphDocumentId(glyphId), {
-                    kind: 'pending-retry',
-                    attempts: state.attempts,
-                    forceBody: state.forceBody,
-                    queuedForRetry: true
-                });
-            }
-        },
-        delete: (glyphId) => {
-            const docId = glyphDocumentId(glyphId);
-            const state = states.get(docId);
-            if (
-                !state ||
-                state.kind !== 'pending-retry' ||
-                !state.queuedForRetry
-            ) {
-                return false;
-            }
-            state.queuedForRetry = false;
-            pruneIdleCatchUpState(states, docId, state);
-            return true;
-        },
-        clear: () => {
-            for (const [docId, state] of [...states]) {
-                if (state.kind === 'pending-retry' && state.queuedForRetry) {
-                    state.queuedForRetry = false;
-                    pruneIdleCatchUpState(states, docId, state);
-                }
-            }
-        },
-        *values() {
-            for (const [docId, state] of states) {
-                if (state.kind === 'pending-retry' && state.queuedForRetry) {
-                    const glyphId = glyphIdFromDocumentId(docId);
-                    if (glyphId) {
-                        yield glyphId;
-                    }
-                }
-            }
-        }
-    });
-
-    return {
-        inFlight,
-        again,
-        attempts: new ProjectedAttemptMap(states),
-        forceBody,
-        retryIds
-    };
+function clearCatchUpAttemptsAndForceBody(
+    states: Map<string, GlyphCatchUpState>,
+    documentId: string
+): void {
+    const state = states.get(documentId);
+    if (!state || state.kind === 'terminal') {
+        return;
+    }
+    state.attempts = 0;
+    state.forceBody = false;
+    pruneIdleCatchUpState(states, documentId, state);
 }
 
 export interface CloudPluginCatchUpHost {
@@ -593,12 +227,7 @@ export interface CloudPluginCatchUpHost {
     _activeAssetSizeBridge: PatchSyncEngine | null;
     _seenGlyphRevisions: Map<string, string>;
     _glyphRevisionSnapshotReady: boolean;
-    _glyphCatchUpStates?: Map<string, GlyphCatchUpState>;
-    _glyphCatchUpInFlight: Set<string>;
-    _glyphCatchUpAgain: Set<string>;
-    _glyphCatchUpForceBody: Set<string>;
-    _glyphCatchUpAttempts: Map<string, number>;
-    _glyphCatchUpRetryIds: Set<string>;
+    _glyphCatchUpStates: Map<string, GlyphCatchUpState>;
     _glyphCatchUpRetryTimer: number | null;
     _catchUpFromCoreRevisionMap(extraUnloadedIds?: string[]): void;
     _editingSubsetGlyphIdsForCatchUp(bridge: PatchSyncEngine): string[];
@@ -931,7 +560,10 @@ export const cloudPluginCatchUpMethods = {
             revision: prefetchedTokenByGlyphId
                 ? prefetchedTokenByGlyphId.get(glyphId)
                 : lookupGlyphRevisionToken(bridge, glyphId),
-            forceBody: this._glyphCatchUpForceBody.has(glyphId)
+            forceBody: hasCatchUpForceBody(
+                this._glyphCatchUpStates,
+                glyphDocumentId(glyphId)
+            )
         }));
         // Why each glyph is fetched or not, for the collaboration trace.
         const traceOn = isCollabTraceOn();
@@ -1006,16 +638,20 @@ export const cloudPluginCatchUpMethods = {
                 if (
                     !target.forceBody &&
                     !target.expectedRevision &&
-                    !this._glyphCatchUpForceBody.has(
-                        target.documentId.slice('glyph:'.length)
+                    !hasCatchUpForceBody(
+                        this._glyphCatchUpStates,
+                        target.documentId
                     ) &&
                     bridge.hasResidentGlyphDocument?.(target.documentId) ===
                         true
                 ) {
                     return skip(target, 'resident, no revision');
                 }
-                if (this._glyphCatchUpInFlight.has(target.documentId)) {
-                    this._glyphCatchUpAgain.add(target.documentId);
+                const existingState = this._glyphCatchUpStates.get(
+                    target.documentId
+                );
+                if (existingState?.kind === 'in-flight') {
+                    existingState.rerunAfter = true;
                     bridge.noteGlyphCatchUpPending?.(target.documentId, true);
                     return skip(target, 'in flight, again after');
                 }
@@ -1055,7 +691,18 @@ export const cloudPluginCatchUpMethods = {
             return;
         }
         for (const target of targets) {
-            this._glyphCatchUpInFlight.add(target.documentId);
+            const existing = this._glyphCatchUpStates.get(target.documentId);
+            if (
+                existing?.kind !== 'terminal' &&
+                existing?.kind !== 'in-flight'
+            ) {
+                this._glyphCatchUpStates.set(target.documentId, {
+                    kind: 'in-flight',
+                    rerunAfter: false,
+                    attempts: existing?.attempts ?? 0,
+                    forceBody: existing?.forceBody ?? false
+                });
+            }
             bridge.noteGlyphCatchUpInFlight?.(target.documentId, true);
         }
         // Documents brought to the room's tail: they hold the expected
@@ -1090,10 +737,8 @@ export const cloudPluginCatchUpMethods = {
                             false
                         );
                         if (sameBridge) {
-                            const hadAgain = this._glyphCatchUpAgain.delete(
-                                target.documentId
-                            );
-                            this._glyphCatchUpInFlight.delete(
+                            const hadAgain = finishCatchUpInFlight(
+                                this._glyphCatchUpStates,
                                 target.documentId
                             );
                             if (hadAgain) {
@@ -1170,8 +815,10 @@ export const cloudPluginCatchUpMethods = {
                             entry.error.name ===
                             'DrawingGeometryIntegrityError';
                         const nextAttempts =
-                            (this._glyphCatchUpAttempts.get(entry.documentId) ??
-                                0) + 1;
+                            catchUpAttempts(
+                                this._glyphCatchUpStates,
+                                entry.documentId
+                            ) + 1;
                         if (
                             isGeometryIntegrity &&
                             nextAttempts < MAX_CATCH_UP_RETRIES
@@ -1246,22 +893,12 @@ export const cloudPluginCatchUpMethods = {
         options?: { forceBody?: boolean }
     ): void {
         const forceBody = options?.forceBody === true;
-        if (this._glyphCatchUpStates) {
-            this._glyphCatchUpStates.set(documentId, {
-                kind: 'pending-retry',
-                attempts,
-                forceBody,
-                queuedForRetry: false
-            });
-        } else {
-            const glyphId = glyphIdFromDocumentId(documentId) ?? '';
-            this._glyphCatchUpAgain.delete(documentId);
-            this._glyphCatchUpInFlight.delete(documentId);
-            if (glyphId && forceBody) {
-                this._glyphCatchUpForceBody?.add(glyphId);
-            }
-            this._glyphCatchUpAttempts?.set(documentId, attempts);
-        }
+        this._glyphCatchUpStates.set(documentId, {
+            kind: 'pending-retry',
+            attempts,
+            forceBody,
+            queuedForRetry: false
+        });
         bridge.noteGlyphCatchUpInFlight?.(documentId, false);
         bridge.noteGlyphCatchUpPending?.(documentId, false);
     },
@@ -1275,20 +912,10 @@ export const cloudPluginCatchUpMethods = {
         retryIds?: string[]
     ): void {
         const glyphId = glyphIdFromDocumentId(documentId) ?? '';
-        if (this._glyphCatchUpStates) {
-            this._glyphCatchUpStates.set(documentId, {
-                kind: 'terminal',
-                error
-            });
-        } else {
-            this._glyphCatchUpInFlight.delete(documentId);
-            this._glyphCatchUpAgain.delete(documentId);
-            this._glyphCatchUpAttempts?.delete(documentId);
-            if (glyphId) {
-                this._glyphCatchUpForceBody?.delete(glyphId);
-                this._glyphCatchUpRetryIds?.delete(glyphId);
-            }
-        }
+        this._glyphCatchUpStates.set(documentId, {
+            kind: 'terminal',
+            error
+        });
         if (glyphId && retryIds) {
             const retryIndex = retryIds.indexOf(glyphId);
             if (retryIndex >= 0) {
@@ -1340,7 +967,12 @@ export const cloudPluginCatchUpMethods = {
         // revision stamps) while the rest of the batch settles. Capture any
         // `rerunAfter` markers before `inFlight.delete` transitions the state.
         for (const target of targets) {
-            if (this._glyphCatchUpAgain.delete(target.documentId)) {
+            if (
+                finishCatchUpInFlight(
+                    this._glyphCatchUpStates,
+                    target.documentId
+                )
+            ) {
                 bridge.noteGlyphCatchUpPending?.(target.documentId, false);
                 const rerunGlyphId =
                     glyphIdFromDocumentId(target.documentId) ?? '';
@@ -1348,7 +980,6 @@ export const cloudPluginCatchUpMethods = {
                     rerunIds.push(rerunGlyphId);
                 }
             }
-            this._glyphCatchUpInFlight.delete(target.documentId);
             bridge.noteGlyphCatchUpInFlight?.(target.documentId, false);
         }
         for (const target of targets) {
@@ -1428,7 +1059,8 @@ export const cloudPluginCatchUpMethods = {
             const isGeometryIntegrity =
                 materializeError.name === 'DrawingGeometryIntegrityError';
             const nextAttempts =
-                (this._glyphCatchUpAttempts.get(target.documentId) ?? 0) + 1;
+                catchUpAttempts(this._glyphCatchUpStates, target.documentId) +
+                1;
             if (isGeometryIntegrity && nextAttempts < MAX_CATCH_UP_RETRIES) {
                 // A split geometry edit can still have trailing parts in
                 // flight to the room; retry boundedly before marking the
@@ -1537,20 +1169,31 @@ export const cloudPluginCatchUpMethods = {
         }
         if ((resident && modeled && current) || settledDeletion) {
             bridge.noteGlyphRevisionFetched?.(glyphId, target.expectedRevision);
-            this._glyphCatchUpAttempts.delete(target.documentId);
-            this._glyphCatchUpForceBody.delete(glyphId);
+            clearCatchUpAttemptsAndForceBody(
+                this._glyphCatchUpStates,
+                target.documentId
+            );
         } else if (glyphId) {
-            if (resident && !modeled) {
-                this._glyphCatchUpForceBody.add(glyphId);
+            const state = getOrCreateActiveCatchUpState(
+                this._glyphCatchUpStates,
+                target.documentId
+            );
+            if (state && resident && !modeled) {
+                state.forceBody = true;
             }
             const attempts =
-                (this._glyphCatchUpAttempts.get(target.documentId) ?? 0) + 1;
-            this._glyphCatchUpAttempts.set(target.documentId, attempts);
+                catchUpAttempts(this._glyphCatchUpStates, target.documentId) +
+                1;
+            if (state) {
+                state.attempts = attempts;
+            }
             if (attempts < MAX_CATCH_UP_RETRIES) {
                 retryIds.push(glyphId);
             } else {
-                this._glyphCatchUpAttempts.delete(target.documentId);
-                this._glyphCatchUpForceBody.delete(glyphId);
+                clearCatchUpAttemptsAndForceBody(
+                    this._glyphCatchUpStates,
+                    target.documentId
+                );
                 if (materializeError) {
                     // Eight catch-ups never reached the room's tail, so the
                     // glyph is not known to be broken: the failure shows,
@@ -1601,11 +1244,18 @@ export const cloudPluginCatchUpMethods = {
         rerunIds: string[] = []
     ): void {
         const retrySet = new Set(retryIds);
-        for (const documentId of [...this._glyphCatchUpAgain]) {
-            if (this._glyphCatchUpInFlight.has(documentId)) {
+        for (const [documentId, state] of [...this._glyphCatchUpStates]) {
+            if (state.kind !== 'rerun-queued') {
                 continue;
             }
-            this._glyphCatchUpAgain.delete(documentId);
+            const next: ActiveGlyphCatchUpState = {
+                kind: 'pending-retry',
+                attempts: state.attempts,
+                forceBody: state.forceBody,
+                queuedForRetry: false
+            };
+            this._glyphCatchUpStates.set(documentId, next);
+            pruneIdleCatchUpState(this._glyphCatchUpStates, documentId, next);
             bridge.noteGlyphCatchUpPending?.(documentId, false);
             const glyphId = glyphIdFromDocumentId(documentId) ?? '';
             if (glyphId && !retrySet.has(glyphId)) {
@@ -1654,11 +1304,26 @@ export const cloudPluginCatchUpMethods = {
         const bridge = this._activeAssetSizeBridge ?? window.patchSyncEngine;
         for (const glyphId of glyphIds) {
             if (glyphId) {
-                this._glyphCatchUpRetryIds.add(glyphId);
-                bridge?.noteGlyphCatchUpPending?.(
-                    glyphDocumentId(glyphId),
-                    true
+                const docId = glyphDocumentId(glyphId);
+                const state = getOrCreateActiveCatchUpState(
+                    this._glyphCatchUpStates,
+                    docId
                 );
+                if (state) {
+                    if (state.kind === 'pending-retry') {
+                        state.queuedForRetry = true;
+                    } else if (state.kind === 'in-flight') {
+                        state.rerunAfter = true;
+                    } else {
+                        this._glyphCatchUpStates.set(docId, {
+                            kind: 'pending-retry',
+                            attempts: state.attempts,
+                            forceBody: state.forceBody,
+                            queuedForRetry: true
+                        });
+                    }
+                }
+                bridge?.noteGlyphCatchUpPending?.(docId, true);
             }
         }
         if (this._glyphCatchUpRetryTimer !== null) {
@@ -1666,13 +1331,28 @@ export const cloudPluginCatchUpMethods = {
         }
         this._glyphCatchUpRetryTimer = window.setTimeout(() => {
             this._glyphCatchUpRetryTimer = null;
-            const ids = [...this._glyphCatchUpRetryIds];
-            this._glyphCatchUpRetryIds.clear();
+            const ids: string[] = [];
+            for (const [docId, state] of [...this._glyphCatchUpStates]) {
+                if (state.kind === 'pending-retry' && state.queuedForRetry) {
+                    state.queuedForRetry = false;
+                    pruneIdleCatchUpState(
+                        this._glyphCatchUpStates,
+                        docId,
+                        state
+                    );
+                    const glyphId = glyphIdFromDocumentId(docId);
+                    if (glyphId) {
+                        ids.push(glyphId);
+                    }
+                }
+            }
             const activeBridge =
                 this._activeAssetSizeBridge ?? window.patchSyncEngine;
             for (const glyphId of ids) {
                 const documentId = glyphDocumentId(glyphId);
-                if (!this._glyphCatchUpAgain.has(documentId)) {
+                if (
+                    !isCatchUpRerunPending(this._glyphCatchUpStates, documentId)
+                ) {
                     activeBridge?.noteGlyphCatchUpPending?.(documentId, false);
                 }
             }

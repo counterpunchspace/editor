@@ -19,14 +19,13 @@ const console = new Logger('CloudAdapter');
 export interface CloudAdapterLivenessHost extends CloudAdapterTimeoutHost {
     _livenessTimer: ReturnType<typeof setInterval> | null;
     _livenessTimeoutCount: number;
-    _isStopped?(): boolean;
     _startLiveness(): void;
     _sendPing(): void;
     _checkLiveness(): void;
 }
 
 function isAdapterStopped(host: CloudAdapterLivenessHost): boolean {
-    return host._destroyed || host._isStopped?.() === true;
+    return host._isStopped();
 }
 
 export const cloudAdapterLivenessMethods = {

@@ -35,7 +35,10 @@ test('a glyph added again under a deleted glyph’s name keeps the name', () => 
     const oldId = idOf('fuzz.renamed');
     const newId = idOf('fuzz.again');
     // The new glyph took the name; the old one is deleted but resident.
-    engine._glyphDocs.get(newId).getMap('glyph').set('name', 'fuzz.renamed');
+    engine
+        .getGlyphShardState(newId)
+        .doc.getMap('glyph')
+        .set('name', 'fuzz.renamed');
     json.glyphCatalog[newId].name = 'fuzz.renamed';
     json.glyphCatalog[oldId].deleted = true;
     engine._rebuildGlyphNameIndexFromDocs();
@@ -78,7 +81,7 @@ test('an added glyph whose name a delete removed from glyphOrder before it appli
 test('incremental name index sync prefers the glyph shard’s new name over a stale catalog name', () => {
     const { engine, json, idOf } = engineWith(['A', 'fuzz.old']);
     const glyphId = idOf('fuzz.old');
-    const doc = engine._glyphDocs.get(glyphId);
+    const doc = engine.getGlyphShardState(glyphId)?.doc;
 
     // Remote rename catch-up updates the glyph shard before catalog:2 arrives.
     doc.getMap('glyph').set('name', 'fuzz.new');

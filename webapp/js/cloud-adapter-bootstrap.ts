@@ -242,17 +242,6 @@ async function fetchCloudShardStateWithRetry<T>(
     }
 }
 
-/**
- * Fetch a shard `/state` response with retry on transient transport/room errors.
- * Throws `CloudRefusalError` on terminal room refusals and `CloudRoomHttpError`
- * on non-OK HTTP responses (other than 404, which is returned to the caller).
- */
-export async function fetchCloudShardStateResponse(
-    options: FetchCloudShardStateOptions
-): Promise<Response> {
-    return fetchCloudShardStateWithRetry(options, (response) => response);
-}
-
 export type CloudShardStateBytesResult =
     | { found: false; status: 404 }
     | {

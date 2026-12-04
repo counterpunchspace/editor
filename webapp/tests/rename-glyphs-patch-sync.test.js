@@ -776,11 +776,14 @@ describe('glyph added again after a collaborator deleted it', () => {
 
             expect(addedId).not.toBe(deletedId);
             expect(adder._glyphIdByName.get('x')).toBe(addedId);
-            const peerGlyph = deleter._glyphDocs.get(addedId)?.getMap('glyph');
+            const peerGlyph = deleter
+                .getGlyphShardState(addedId)
+                ?.doc?.getMap('glyph');
             expect(peerGlyph?.get('name')).toBe('x');
             expect(peerGlyph?.get('category')).toBe('Base');
             expect(
-                deleter._glyphDocs.get(deletedId)?.getMap('glyph').size ?? 0
+                deleter.getGlyphShardState(deletedId)?.doc?.getMap('glyph')
+                    .size ?? 0
             ).toBe(0);
         } finally {
             window.patchSyncEngine = previousBridge;

@@ -349,10 +349,14 @@ describe('Mega-Round 30 sync/Y.Doc/model audit fixes (#1423)', () => {
 
             // Make glyph 'b' dormant so we can verify glyphOrder sync does NOT wake it.
             const bId = engine._glyphIdByName.get('b');
-            const bDoc = engine._glyphDocs.get(bId);
-            engine._dormantGlyphStates.set(bId, Y.encodeStateAsUpdate(bDoc));
+            const bDoc = engine.getGlyphShardState(bId)?.doc;
+            engine._glyphShards.set(bId, {
+                kind: 'dormant',
+                bytes: Y.encodeStateAsUpdate(bDoc),
+                checkpointSha256: null
+            });
+            engine._liveGlyphLruOrder.delete(bId);
             bDoc.destroy();
-            engine._glyphDocs.delete(bId);
 
             const wakeSpy = jest.spyOn(engine, '_wakeGlyphDoc');
             const readSpy = jest.spyOn(

@@ -344,7 +344,12 @@ async function expectSameLayoutState(
                                         const name =
                                             entry?.get?.('name') ?? entry?.name;
                                         if (inJson.has(name)) continue;
-                                        const doc = engine._glyphDocs?.get(id);
+                                        const shard =
+                                            engine.getGlyphShardState?.(id);
+                                        const doc =
+                                            shard?.kind === 'live'
+                                                ? shard.doc
+                                                : undefined;
                                         out.push(
                                             `${name}:doc=${!!doc}:size=${doc?.getMap('glyph')?.size}:byName=${engine._glyphIdByName?.get(name) === id}`
                                         );

@@ -171,9 +171,11 @@ test('Fustat ss03 line-six edit compiles in the cached subset compiler', async (
     await page.waitForFunction(
         (index) => {
             const manager = (window as any).fontInfoManager;
+            const state = manager?.featureCodeEditState;
             return (
-                manager?.selectedItem?.type === 'feature' &&
-                manager.selectedItem.key === index &&
+                state?.kind !== 'unselected' &&
+                state?.item?.type === 'feature' &&
+                state.item.key === index &&
                 typeof manager.featuresEditor?.getValue?.() === 'string' &&
                 manager.featuresEditor.getValue().includes('sub a by a.ss03;')
             );

@@ -62,8 +62,11 @@ describe('CloudAdapter explicit state machines', () => {
             const ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
             adapter._ws = ws;
             adapter._bridge = { advanceBroadcastLogCursor: jest.fn() };
-            adapter._hasSynced = true;
-            adapter._status = 'connected';
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
+            adapter._applyStatusToLifecycle('connected');
 
             expect(adapter.outboundQueueState).toEqual({ kind: 'idle' });
 
@@ -152,8 +155,11 @@ describe('CloudAdapter explicit state machines', () => {
             const ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
             adapter._ws = ws;
             adapter._bridge = { advanceBroadcastLogCursor: jest.fn() };
-            adapter._hasSynced = true;
-            adapter._status = 'connected';
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
+            adapter._applyStatusToLifecycle('connected');
 
             const packet = {
                 update: new Uint8Array([1, 2, 3, 4]),
@@ -214,11 +220,15 @@ describe('CloudAdapter explicit state machines', () => {
                 documentId: 'font-core'
             });
             const timerSpy = jest.fn();
-            adapter._transientHold = {
-                seq: 1,
-                code: 'tail_full',
-                timer: setTimeout(timerSpy, 1_000)
-            };
+            adapter._transitionOutboundQueue({
+                kind: 'transient-hold',
+                retries: 0,
+                ...{
+                    seq: 1,
+                    code: 'tail_full',
+                    timer: setTimeout(timerSpy, 1_000)
+                }
+            });
             expect(adapter.outboundQueueState.kind).toBe('transient-hold');
 
             adapter.keepUnsentEditsWhileReadOnly();
@@ -241,11 +251,15 @@ describe('CloudAdapter explicit state machines', () => {
             adapter._bridge = { markDocumentBroken: jest.fn() };
             adapter._ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
             const timerSpy = jest.fn();
-            adapter._transientHold = {
-                seq: 1,
-                code: 'tail_full',
-                timer: setTimeout(timerSpy, 1_000)
-            };
+            adapter._transitionOutboundQueue({
+                kind: 'transient-hold',
+                retries: 0,
+                ...{
+                    seq: 1,
+                    code: 'tail_full',
+                    timer: setTimeout(timerSpy, 1_000)
+                }
+            });
 
             adapter._handleMessage(
                 JSON.stringify({
@@ -432,7 +446,11 @@ describe('CloudAdapter explicit state machines', () => {
                 expect(adapter.connectionLifecycleState.reason).toBe(
                     expectedReason
                 );
-                expect(adapter._reconnectTimer).toBeNull();
+                expect(
+                    adapter.connectionLifecycleState.kind === 'reconnecting'
+                        ? adapter.connectionLifecycleState.timer
+                        : null
+                ).toBeNull();
 
                 // Timer must have been cancelled
                 jest.advanceTimersByTime(60_000);
@@ -479,9 +497,12 @@ describe('CloudAdapter explicit state machines', () => {
                 documentId: 'font-core'
             });
             const timerSpy = jest.fn();
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             adapter._bootstrappedRoomState = true;
-            adapter._initialServerStateApplied = true;
+            adapter._markInitialServerStateApplied();
             adapter._initialSyncDurable = true;
             adapter._lastInboundMessageAt = 12345;
             adapter._pendingSyncPageMeta = {
@@ -494,25 +515,45 @@ describe('CloudAdapter explicit state machines', () => {
             ];
             adapter._pendingPageCheckpointLogId = 40;
             adapter._inboundHaltedUntilReconnect = true;
-            adapter._transientHold = {
-                seq: 3,
-                code: 'tail_full',
-                timer: setTimeout(timerSpy, 1_000)
-            };
+            adapter._transitionOutboundQueue({
+                kind: 'transient-hold',
+                retries: 0,
+                ...{
+                    seq: 3,
+                    code: 'tail_full',
+                    timer: setTimeout(timerSpy, 1_000)
+                }
+            });
 
             adapter._resetBootstrapStateForReconnect();
 
-            expect(adapter._hasSynced).toBe(false);
+            expect(adapter.initialSyncState.kind === 'synced').toBe(false);
             expect(adapter._bootstrappedRoomState).toBe(false);
-            expect(adapter._initialServerStateApplied).toBe(false);
-            expect(adapter._initialSyncDurable).toBe(false);
+            expect(adapter._isInitialServerStateApplied()).toBe(false);
+            expect(adapter.initialSyncState.kind === 'synced').toBe(false);
             expect(adapter._lastInboundMessageAt).toBe(0);
-            expect(adapter._pendingSyncPageMeta).toBeNull();
-            expect(adapter._pendingTailFrames).toBeNull();
-            expect(adapter._pendingPageCheckpointLogId).toBe(0);
-            expect(adapter._inboundHaltedUntilReconnect).toBe(false);
+            expect(
+                adapter.initialSyncState.kind === 'receiving-page'
+                    ? adapter.initialSyncState.meta
+                    : null
+            ).toBeNull();
+            expect(
+                adapter.initialSyncState.kind === 'receiving-page'
+                    ? adapter.initialSyncState.tailFrames
+                    : null
+            ).toBeNull();
+            expect(
+                adapter.initialSyncState.kind === 'receiving-page'
+                    ? adapter.initialSyncState.checkpointLogId
+                    : 0
+            ).toBe(0);
+            expect(adapter.initialSyncState.kind === 'halted').toBe(false);
             expect(adapter.outboundQueueState).toEqual({ kind: 'idle' });
-            expect(adapter._transientHold).toBeNull();
+            expect(
+                adapter.outboundQueueState.kind === 'transient-hold'
+                    ? adapter.outboundQueueState
+                    : null
+            ).toBeNull();
 
             jest.advanceTimersByTime(10_000);
             expect(timerSpy).not.toHaveBeenCalled();
@@ -544,7 +585,7 @@ describe('CloudAdapter explicit state machines', () => {
                 'wss://rooms.example/room/asset-co1/shards/font-core',
                 { bootstrapMode: 'skip' }
             );
-            const abortSignal = adapter._connectAbortController?.signal;
+            const abortSignal = adapter._connectAbortSignal();
             expect(abortSignal?.aborted).toBe(false);
 
             adapter._failDocument(new Error('fatal gap'), 'protocol-error');
@@ -577,15 +618,26 @@ describe('CloudAdapter explicit state machines', () => {
                 close: jest.fn()
             };
             adapter._ws = fakeWs;
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             adapter._bridge = {};
             adapter._noteTransferActivity('sending');
             expect(adapter.transferActivityState.kind).toBe('active');
-            expect(adapter._transferIdleTimer).not.toBeNull();
+            expect(
+                adapter.transferActivityState.kind === 'active'
+                    ? adapter.transferActivityState.timer
+                    : null
+            ).not.toBeNull();
 
             adapter.markSignedOut();
             expect(adapter.transferActivityState).toEqual({ kind: 'idle' });
-            expect(adapter._transferIdleTimer).toBeNull();
+            expect(
+                adapter.transferActivityState.kind === 'active'
+                    ? adapter.transferActivityState.timer
+                    : null
+            ).toBeNull();
 
             adapter._pendingOutboundPackets.push({
                 update: new Uint8Array([1, 2, 3]),

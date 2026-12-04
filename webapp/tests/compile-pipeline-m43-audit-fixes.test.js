@@ -82,7 +82,10 @@ describe('Cycle 43 compile pipeline audit fixes', () => {
                 new Uint8Array([10, 11, 12])
             );
             expect(fc.replaceFlushState.kind).toBe('flushing');
-            const freshFlushPromise = fc.workerDocumentReplaceFlush;
+            const freshFlushPromise =
+                fc.replaceFlushState.kind === 'flushing'
+                    ? fc.replaceFlushState.promise
+                    : null;
 
             // Fail the stale pre-seed replace now; it must NOT poison the new epoch
             // or clobber the fresh flush state.

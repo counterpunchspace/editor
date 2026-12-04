@@ -142,8 +142,15 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
             keepUnsentEditsWhileReadOnly: jest.fn(),
             disconnect: jest.fn()
         };
-        session._adapters.set('font-core', coreAdapter);
-        session._signedOut = true;
+        session._transportStates.set('font-core', {
+            kind: 'socket',
+            adapter: coreAdapter
+        });
+        session._transitionSessionLifecycle({
+            kind: 'signed-out',
+            retryAttempts: 0,
+            retryTimer: null
+        });
 
         await session.resumeAfterSignIn();
         expect(refreshCredentials).toHaveBeenCalledTimes(1);
@@ -175,8 +182,15 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
             resumeAfterSignIn: jest.fn(),
             disconnect: jest.fn()
         };
-        session._adapters.set('font-core', coreAdapter);
-        session._signedOut = true;
+        session._transportStates.set('font-core', {
+            kind: 'socket',
+            adapter: coreAdapter
+        });
+        session._transitionSessionLifecycle({
+            kind: 'signed-out',
+            retryAttempts: 0,
+            retryTimer: null
+        });
 
         await session.resumeAfterSignIn();
         expect(session.sessionLifecycleState.kind).toBe('access-revoked');
@@ -233,7 +247,10 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
         });
         const ws = makeFakeWs(WebSocket.OPEN);
         adapter._ws = ws;
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._appliedLogId = 5;
         adapter._bridge = {
             hasDocumentInstance: () => false,
@@ -307,7 +324,10 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
         const ws = makeFakeWs(WebSocket.OPEN);
         adapter._ws = ws;
         adapter._clientId = 'client-co2';
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._bridge = {
             getDocumentInstance: () => new Y.Doc(),
             applyRemoteUpdate: jest.fn(),
@@ -336,7 +356,10 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
         const ws = makeFakeWs(WebSocket.OPEN);
         adapter._ws = ws;
         adapter._clientId = 'c3';
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._holdOutboundTransient(1, 'tail_full');
         expect(adapter.outboundQueueState.kind).toBe('transient-hold');
 
@@ -409,7 +432,11 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
 
         adapter._setStatus('syncing');
         expect(adapter.connectionLifecycleState.kind).toBe('syncing');
-        expect(adapter._authenticationTimer).toBeNull();
+        expect(
+            adapter.connectionLifecycleState.kind === 'authenticating'
+                ? adapter.connectionLifecycleState.authTimer
+                : null
+        ).toBeNull();
 
         // Transient error is represented explicitly in ConnectionLifecycleState.
         adapter._setStatus('error', 'Transient problem');
@@ -564,7 +591,7 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
             })
         );
 
-        expect(adapter._staleAccessPending).toBe(true);
+        expect(adapter.isStaleAccessPending).toBe(true);
         expect(adapter.connectionLifecycleState.kind).toBe('connecting');
         expect(adapter.status).toBe('connecting');
         expect(statuses).not.toContainEqual(

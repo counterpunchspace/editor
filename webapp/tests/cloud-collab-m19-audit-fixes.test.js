@@ -91,40 +91,52 @@ describe('Mega-Round 19 cloud collab audit fixes', () => {
             clientTransactionId: 'base-tx',
             collaborationMessage: makeEnvelope('base-tx')
         };
-        adapter._inFlightPackets = [packet];
-        adapter._partedOutbound = {
-            ws,
-            packet,
-            parts: [
-                {
-                    update: new Uint8Array([1]),
-                    clientTransactionId: 'base-tx#part-1/2',
-                    index: 0,
-                    total: 2
-                },
-                {
-                    update: new Uint8Array([2]),
-                    clientTransactionId: 'base-tx',
-                    index: 1,
-                    total: 2
-                }
-            ],
-            baseTransactionId: 'base-tx',
-            next: 0,
-            inFlightSeq: 10,
-            tailFullRetries: 0,
-            retryTimer: null
-        };
+        adapter._transitionOutboundQueue({
+            kind: 'sending',
+            inFlight: [packet]
+        });
+        adapter._transitionOutboundQueue({
+            kind: 'sending-parted',
+            parted: {
+                ws,
+                packet,
+                parts: [
+                    {
+                        update: new Uint8Array([1]),
+                        clientTransactionId: 'base-tx#part-1/2',
+                        index: 0,
+                        total: 2
+                    },
+                    {
+                        update: new Uint8Array([2]),
+                        clientTransactionId: 'base-tx',
+                        index: 1,
+                        total: 2
+                    }
+                ],
+                baseTransactionId: 'base-tx',
+                next: 0,
+                inFlightSeq: 10,
+                tailFullRetries: 0,
+                retryTimer: null
+            }
+        });
         adapter._outboundPendingTransactionIds.set(10, ['base-tx#part-1/2']);
         adapter._outboundAckSentAtBySeq.set(10, Date.now());
 
         adapter._recordDurableAck(10);
         expect(wal.acknowledgeMany).not.toHaveBeenCalled();
-        expect(adapter._inFlightPackets).toContain(packet);
+        expect(adapter._currentInFlightPackets()).toContain(packet);
 
         // Final part ACK drops the real WAL row.
-        adapter._partedOutbound.next = 1;
-        adapter._partedOutbound.inFlightSeq = 11;
+        (adapter.outboundQueueState.kind === 'sending-parted'
+            ? adapter.outboundQueueState.parted
+            : null
+        ).next = 1;
+        (adapter.outboundQueueState.kind === 'sending-parted'
+            ? adapter.outboundQueueState.parted
+            : null
+        ).inFlightSeq = 11;
         adapter._outboundPendingTransactionIds.set(11, ['base-tx']);
         adapter._outboundAckSentAtBySeq.set(11, Date.now());
 

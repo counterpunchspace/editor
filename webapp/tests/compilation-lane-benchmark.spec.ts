@@ -1469,7 +1469,10 @@ async function benchFeatureCode(page: Page): Promise<void> {
     });
     await page.waitForFunction(() => {
         const manager = (window as any).fontInfoManager;
-        return !!manager?.featuresEditor && !!manager?.selectedItem;
+        return (
+            !!manager?.featuresEditor &&
+            manager?.featureCodeEditState?.kind !== 'unselected'
+        );
     });
 
     const original = await page.evaluate(

@@ -12,7 +12,7 @@ const {
 const { CloudAdapter } = require('../js/cloud-adapter');
 const { CloudLiveSession } = require('../js/cloud-live-session');
 const {
-    assertContiguousTailFrames,
+    assertAndAssembleContiguousTailFrames,
     CloudProtocolError,
     publishCloudDocumentUpdate
 } = require('../js/cloud-adapter-support');
@@ -395,9 +395,12 @@ describe('Mega-Round 17 cloud-collab audit fixes (#1091)', () => {
             if (this._documentId === 'catalog:broken') {
                 throw new BrokenDocumentError('catalog:broken', 'corrupt');
             }
-            this._hasSynced = true;
+            this._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             this._bootstrappedRoomState = opts?.bootstrapMode === 'if-present';
-            this._initialServerStateApplied = true;
+            this._markInitialServerStateApplied();
             this._initialSyncDurable = true;
             this._setStatus('connected');
         });
@@ -592,39 +595,43 @@ describe('Mega-Round 17 cloud-collab audit fixes (#1091)', () => {
         global.IDBKeyRange = { bound: boundSpy };
 
         const wal = new CloudDurableWal();
-        wal._db = {
-            close: () => {},
-            transaction: () => ({
-                objectStore: () => ({
-                    getAll: (range) => {
-                        getAllCalls.push(range);
-                        const req = {
-                            result: [
-                                {
-                                    key: 'asset-A:font-core:tx-1',
-                                    assetId: 'asset-A',
-                                    documentId: 'font-core',
-                                    clientTransactionId: 'tx-1',
-                                    updateBytes: new Uint8Array([1, 2]),
-                                    attempts: 0,
-                                    createdAt: 10
-                                },
-                                {
-                                    key: 'asset-B:font-core:tx-2',
-                                    assetId: 'asset-B',
-                                    documentId: 'font-core',
-                                    clientTransactionId: 'tx-2',
-                                    updateBytes: new Uint8Array([3, 4]),
-                                    attempts: 0,
-                                    createdAt: 20
-                                }
-                            ]
-                        };
-                        queueMicrotask(() => req.onsuccess?.());
-                        return req;
-                    }
+        wal._dbState = {
+            kind: 'open',
+            generation: wal._dbState.generation,
+            db: {
+                close: () => {},
+                transaction: () => ({
+                    objectStore: () => ({
+                        getAll: (range) => {
+                            getAllCalls.push(range);
+                            const req = {
+                                result: [
+                                    {
+                                        key: 'asset-A:font-core:tx-1',
+                                        assetId: 'asset-A',
+                                        documentId: 'font-core',
+                                        clientTransactionId: 'tx-1',
+                                        updateBytes: new Uint8Array([1, 2]),
+                                        attempts: 0,
+                                        createdAt: 10
+                                    },
+                                    {
+                                        key: 'asset-B:font-core:tx-2',
+                                        assetId: 'asset-B',
+                                        documentId: 'font-core',
+                                        clientTransactionId: 'tx-2',
+                                        updateBytes: new Uint8Array([3, 4]),
+                                        attempts: 0,
+                                        createdAt: 20
+                                    }
+                                ]
+                            };
+                            queueMicrotask(() => req.onsuccess?.());
+                            return req;
+                        }
+                    })
                 })
-            })
+            }
         };
         global.indexedDB = { open: jest.fn() };
 
@@ -646,7 +653,7 @@ describe('Mega-Round 17 cloud-collab audit fixes (#1091)', () => {
         wal.close();
     });
 
-    test('#1091.9: assertContiguousTailFrames uses parseTailChunkHeader and rejects out-of-bounds txnLen', () => {
+    test('#1091.9: assertAndAssembleContiguousTailFrames uses parseTailChunkHeader and rejects out-of-bounds txnLen', () => {
         // 12-byte header claiming txnLen = 999 with 0 trailing bytes.
         const payload = new Uint8Array(12);
         const view = new DataView(payload.buffer);
@@ -658,7 +665,7 @@ describe('Mega-Round 17 cloud-collab audit fixes (#1091)', () => {
             /past its end/
         );
         expect(() =>
-            assertContiguousTailFrames(
+            assertAndAssembleContiguousTailFrames(
                 'font-core',
                 [{ type: 2, logId: 5, payload }],
                 4,

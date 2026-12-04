@@ -5,12 +5,18 @@ global.TextDecoder = global.TextDecoder || TextDecoder;
 const Y = require('yjs');
 const {
     splitYjsUpdate,
-    cloudPacketBytesForLimit,
     CLOUD_UPDATE_PART_MAX_BYTES
 } = require('../js/cloud-update-split.ts');
 const {
     MAX_YJS_PACKET_BYTES
 } = require('../js/generated/collab-protocol-limits.ts');
+
+function maxPartBytes(update) {
+    const parts = splitYjsUpdate(update);
+    return parts
+        ? parts.reduce((m, p) => Math.max(m, p.byteLength), 0)
+        : update.byteLength;
+}
 
 function randomText(length, seed) {
     let state = seed;
@@ -93,9 +99,7 @@ describe('splitYjsUpdate', () => {
         const rebuilt = applyAll(base, parts);
         expect(snapshot(rebuilt)).toEqual(snapshot(doc));
         expect(Y.encodeStateVector(rebuilt)).toEqual(Y.encodeStateVector(doc));
-        expect(cloudPacketBytesForLimit(update)).toBeLessThan(
-            MAX_YJS_PACKET_BYTES
-        );
+        expect(maxPartBytes(update)).toBeLessThan(MAX_YJS_PACKET_BYTES);
     });
 
     test('a string is never cut between the halves of a surrogate pair', () => {
@@ -122,6 +126,6 @@ describe('splitYjsUpdate', () => {
         );
         const update = Y.encodeStateAsUpdate(doc, before);
         expect(splitYjsUpdate(update)).toBeNull();
-        expect(cloudPacketBytesForLimit(update)).toBe(update.byteLength);
+        expect(maxPartBytes(update)).toBe(update.byteLength);
     });
 });

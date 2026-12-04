@@ -793,7 +793,10 @@ test.describe('Font Editor Basic Workflow', () => {
             const manager = (window as any).fontInfoManager;
             return {
                 code: manager?.featuresEditor?.getValue?.() || '',
-                key: manager?.selectedItem?.key
+                key:
+                    manager?.featureCodeEditState?.kind !== 'unselected'
+                        ? manager?.featureCodeEditState?.item?.key
+                        : undefined
             };
         });
 
@@ -841,12 +844,9 @@ test.describe('Font Editor Basic Workflow', () => {
 
             if (target) {
                 manager?.selectItem?.(target.type, target.key, true);
-            } else if (manager?.selectedItem) {
-                manager.selectItem(
-                    manager.selectedItem.type,
-                    manager.selectedItem.key,
-                    true
-                );
+            } else if (manager?.featureCodeEditState?.kind !== 'unselected') {
+                const selected = manager.featureCodeEditState.item;
+                manager.selectItem(selected.type, selected.key, true);
             }
 
             const widgetRow = manager?.featureErrorLineWidget?.row;

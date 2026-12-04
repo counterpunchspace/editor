@@ -20,8 +20,22 @@ describe('Mega-Round 31 compile-pipeline audit fixes', () => {
         const postedMessages = [];
 
         fc.isInitialized = true;
-        fc.workerDocumentsSeeded = true;
-        fc.workerLoadedDocumentIds = new Set(['font-core', 'glyph:a']);
+        fc._workerDocCacheState = {
+            kind:
+                fc.workerDocCacheState.kind === 'ready' ? 'ready' : 'mutating',
+            epoch: fc.workerDocCacheState.epoch,
+            replaceEpoch: fc.workerDocCacheState.replaceEpoch,
+            seeded: true,
+            inFlight: 0,
+            queuedMirrors: 0,
+            loadedIds: fc.workerDocCacheState.loadedIds ?? new Set()
+        };
+        if (fc._workerDocCacheState.loadedIds) {
+            fc._workerDocCacheState = {
+                ...fc._workerDocCacheState,
+                loadedIds: new Set(['font-core', 'glyph:a'])
+            };
+        }
         fc.worker = {
             postMessage(msg) {
                 postedMessages.push(msg);

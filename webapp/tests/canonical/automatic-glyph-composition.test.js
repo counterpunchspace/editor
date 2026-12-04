@@ -2082,7 +2082,9 @@ describe('Automatic component editing canonical behavior', () => {
             .spyOn(canvas.renderer, 'drawComponentWithOutlines')
             .mockImplementation(() => {});
 
-        canvas.renderer.renderDrawingShapes(drawingData, 1, false, false);
+        canvas.renderer.drawComponentInstance({
+            componentDrawingData: drawingData
+        });
 
         expect(drawComponent).toHaveBeenCalledTimes(2);
         expect(drawComponent.mock.calls.map((call) => call[3])).toEqual([

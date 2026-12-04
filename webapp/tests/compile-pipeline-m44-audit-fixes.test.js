@@ -45,7 +45,10 @@ describe('Mega-Round 44 compile-pipeline audit fixes', () => {
             });
             expect(fc.storeFontJsonState.kind).toBe('storing');
             expect(fc.storeFontJsonState.fingerprint).toBe(fpB);
-            const pendingBPromise = fc.pendingStoreFontJsonPromise;
+            const pendingBPromise =
+                fc.storeFontJsonState.kind === 'storing'
+                    ? fc.storeFontJsonState.promise
+                    : null;
             expect(pendingBPromise).not.toBeNull();
             const reqBId = posted[1].id;
 
@@ -56,9 +59,17 @@ describe('Mega-Round 44 compile-pipeline audit fixes', () => {
             });
             await reqA;
             expect(fc.storeFontJsonState.kind).toBe('storing');
-            expect(fc.pendingStoreFontJsonPromise).toBe(pendingBPromise);
-            expect(fc.pendingStoreFontJsonPayload).toBe(fpB);
-            expect(fc.lastStoredFontJson).toBeNull();
+            expect(
+                fc.storeFontJsonState.kind === 'storing'
+                    ? fc.storeFontJsonState.promise
+                    : null
+            ).toBe(pendingBPromise);
+            expect(
+                fc.storeFontJsonState.kind === 'storing'
+                    ? fc.storeFontJsonState.fingerprint
+                    : null
+            ).toBe(fpB);
+            expect(fc.storeFontJsonState.lastStoredFingerprint).toBeNull();
 
             // Joining B while still in flight reuses the in-flight request without posting again.
             const joinedB = fc.sendMessage({
@@ -77,9 +88,16 @@ describe('Mega-Round 44 compile-pipeline audit fixes', () => {
                 kind: 'stored',
                 fingerprint: fpB
             });
-            expect(fc.lastStoredFontJson).toBe(fpB);
-            expect(fc.pendingStoreFontJsonPromise).toBeNull();
-            expect(fc.pendingStoreFontJsonPayload).toBeNull();
+            expect(
+                fc.storeFontJsonState.kind === 'storing'
+                    ? fc.storeFontJsonState.promise
+                    : null
+            ).toBeNull();
+            expect(
+                fc.storeFontJsonState.kind === 'storing'
+                    ? fc.storeFontJsonState.fingerprint
+                    : null
+            ).toBeNull();
 
             // Subsequent identical payload B is deduplicated without posting.
             const deduped = await fc.sendMessage({
@@ -105,7 +123,10 @@ describe('Mega-Round 44 compile-pipeline audit fixes', () => {
 
             const payloadInitial = JSON.stringify({ font: 'initial' });
             const fpInitial = fingerprintFontJson(payloadInitial);
-            fc.lastStoredFontJson = payloadInitial;
+            fc._storeFontJsonState = {
+                kind: 'stored',
+                fingerprint: fpInitial
+            };
 
             const payloadFail = JSON.stringify({ font: 'fail' });
             const reqFail = fc.sendMessage({
@@ -124,7 +145,6 @@ describe('Mega-Round 44 compile-pipeline audit fixes', () => {
                 kind: 'stored',
                 fingerprint: fpInitial
             });
-            expect(fc.lastStoredFontJson).toBe(fpInitial);
         });
 
         test('storeFontJson recovers from poisoned state even while a prior mutation is still in flight', async () => {
@@ -201,7 +221,7 @@ describe('Mega-Round 44 compile-pipeline audit fixes', () => {
             });
             await recoverP;
             expect(fc.workerDocCacheState.kind).toBe('ready');
-            expect(fc.workerCacheDocumentReady).toBe(true);
+            expect(fc.hasWorkerCacheDocument()).toBe(true);
         });
     });
 

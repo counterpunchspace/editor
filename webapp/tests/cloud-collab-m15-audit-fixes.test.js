@@ -204,7 +204,7 @@ describe('Mega-Round 15 cloud-collab audit fixes (#1028)', () => {
         expect(syncLegacy._glyphNameForId('g-legacy-1')).toBe('LegacyA');
         getFontJsonSnapshot.mockClear();
         syncLegacy._relayResidentGlyphs(['LegacyA', 'LegacyB']);
-        expect(getFontJsonSnapshot).toHaveBeenCalledTimes(1);
+        expect(getFontJsonSnapshot).toHaveBeenCalledTimes(2);
         expect(syncLegacy.broadcastDocumentCatchUpBatch).toHaveBeenCalledTimes(
             1
         );

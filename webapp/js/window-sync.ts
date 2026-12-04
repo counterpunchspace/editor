@@ -595,26 +595,6 @@ export class WindowSync {
         kind: 'idle',
         queue: []
     };
-    /** @internal Compatibility projection over `_outboundFlush` for legacy tests. */
-    private get _pendingOutboundPackets(): YjsUpdatePacket[] {
-        return this._outboundFlush.queue;
-    }
-    private set _pendingOutboundPackets(packets: YjsUpdatePacket[]) {
-        this._outboundFlush = {
-            kind: this._outboundFlush.kind,
-            queue: packets
-        };
-    }
-    /** @internal Compatibility projection over `_outboundFlush` for legacy tests. */
-    private get _outboundFlushScheduled(): boolean {
-        return this._outboundFlush.kind === 'scheduled';
-    }
-    private set _outboundFlushScheduled(scheduled: boolean) {
-        this._outboundFlush = {
-            kind: scheduled ? 'scheduled' : 'idle',
-            queue: this._outboundFlush.queue
-        };
-    }
     /** Take-backs that wait for the inbound packets queued before them. */
     private _pendingHistoryTakeBacks: HistoryEntryTakeBack[] = [];
     /** Take-backs that already removed an entry while sibling shards remain held. */
@@ -645,26 +625,6 @@ export class WindowSync {
         kind: 'idle',
         queue: []
     };
-    /** @internal Compatibility projection over `_inboundFlush` for legacy tests. */
-    private get _pendingYjsMessages(): YjsUpdateMsg[] {
-        return this._inboundFlush.queue;
-    }
-    private set _pendingYjsMessages(messages: YjsUpdateMsg[]) {
-        this._inboundFlush = {
-            kind: this._inboundFlush.kind,
-            queue: messages
-        };
-    }
-    /** @internal Compatibility projection over `_inboundFlush` for legacy tests. */
-    private get _inboundFlushScheduled(): boolean {
-        return this._inboundFlush.kind === 'scheduled';
-    }
-    private set _inboundFlushScheduled(scheduled: boolean) {
-        this._inboundFlush = {
-            kind: scheduled ? 'scheduled' : 'idle',
-            queue: this._inboundFlush.queue
-        };
-    }
     private _sessionId: string;
     private _channelName: string;
     private _cloudBootstrapGate: CloudBootstrapGateState = { kind: 'ready' };
@@ -1127,7 +1087,7 @@ export class WindowSync {
         if (fontCompilation) {
             // Safety timeouts: if the main window never responds (closed,
             // crashed, or on a different font), reject the bootstrap promise
-            // so compiles don't hang forever. workerCacheDocumentReady is
+            // so compiles don't hang forever. hasWorkerCacheDocument() is
             // already false, so the compile will fail after
             // awaitWorkerDocumentSync rejects.
             this._armFullStateTimeout();
@@ -2041,18 +2001,9 @@ export class WindowSync {
         if (window.windowRole?.isMainWindow?.() !== true) {
             return;
         }
-        let fallbackIdByName: Map<string, string> | null = null;
         const batch: Array<{ documentId: string; update: Uint8Array }> = [];
         for (const glyphName of glyphNames) {
-            let glyphId: string | null = null;
-            const bridgeDocId =
-                this._bridge.glyphDocumentIdForName?.(glyphName);
-            if (bridgeDocId?.startsWith('glyph:')) {
-                glyphId = bridgeDocId.slice('glyph:'.length);
-            } else {
-                fallbackIdByName ??= this._buildGlyphIdByNameMap();
-                glyphId = fallbackIdByName.get(glyphName) ?? null;
-            }
+            const glyphId = this._glyphIdForName(glyphName);
             if (!glyphId) {
                 continue;
             }
@@ -2549,11 +2500,21 @@ export class WindowSync {
     /** Post the newest state of a drag or key burst to the other windows. */
     queueLivePreview(payload: LivePreviewPayload): void {
         const now = performance.now?.() ?? Date.now();
+        const prev = this._livePreviewSender;
         if (
-            this._livePreviewSender.kind !== 'active' ||
-            this._livePreviewSender.committed ||
-            now - this._livePreviewSender.lastAt > 2000
+            prev.kind !== 'active' ||
+            prev.committed ||
+            now - prev.lastAt > 2000
         ) {
+            if (prev.kind === 'active') {
+                this._livePreviewThrottle.cancel();
+                this._send({
+                    type: 'live-preview-end',
+                    previewId: prev.previewId,
+                    windowId: this._bridge.windowId,
+                    sessionId: this._sessionId
+                });
+            }
             this._livePreviewSender = {
                 kind: 'active',
                 previewId: `${this._bridge.windowId}:${++this._livePreviewSerial}`,
@@ -2561,7 +2522,7 @@ export class WindowSync {
                 committed: false
             };
         } else {
-            this._livePreviewSender.lastAt = now;
+            prev.lastAt = now;
         }
         this._livePreviewThrottle.push(payload);
     }

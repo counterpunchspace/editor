@@ -7,6 +7,7 @@ function settleHost() {
         _glyphCatchUpAgain: new Set(),
         _glyphCatchUpAttempts: new Map(),
         _glyphCatchUpForceBody: new Set(),
+        _glyphCatchUpStates: new Map(),
         _glyphCatchUpInFlight: new Set(),
         _scheduleGlyphCatchUpRetry: jest.fn(),
         _scheduleResidentClosureHydration: jest.fn(),
@@ -103,8 +104,29 @@ describe('glyph catch-up settle', () => {
         // leave the in-flight set and are marked fetched, the again-list
         // drains and the retries are scheduled.
         const host = settleHost();
-        host._glyphCatchUpInFlight = new Set(['glyph:a', 'glyph:b', 'glyph:c']);
-        host._glyphCatchUpAgain = new Set(['glyph:d']);
+        host._glyphCatchUpStates.set('glyph:a', {
+            kind: 'in-flight',
+            rerunAfter: false,
+            attempts: 0,
+            forceBody: false
+        });
+        host._glyphCatchUpStates.set('glyph:b', {
+            kind: 'in-flight',
+            rerunAfter: false,
+            attempts: 0,
+            forceBody: false
+        });
+        host._glyphCatchUpStates.set('glyph:c', {
+            kind: 'in-flight',
+            rerunAfter: false,
+            attempts: 0,
+            forceBody: false
+        });
+        host._glyphCatchUpStates.set('glyph:d', {
+            kind: 'rerun-queued',
+            attempts: 0,
+            forceBody: false
+        });
         const fetched = [];
         const markDocumentBroken = jest.fn();
         const bridge = {
@@ -131,13 +153,26 @@ describe('glyph catch-up settle', () => {
                 new Set()
             )
         ).not.toThrow();
-        expect([...host._glyphCatchUpInFlight]).toEqual([]);
+        expect(
+            [...host._glyphCatchUpStates.values()].filter(
+                (s) => s.kind === 'in-flight'
+            )
+        ).toEqual([]);
         expect(fetched).toEqual(['b', 'c']);
         // Not at the room's tail: A may be partly applied, so it is fetched
         // again with its body, and nothing is marked broken.
         expect(markDocumentBroken).not.toHaveBeenCalled();
-        expect(host._glyphCatchUpForceBody.has('a')).toBe(true);
-        expect(host._glyphCatchUpAgain.size).toBe(0);
+        expect(host._glyphCatchUpStates.get('glyph:a')).toMatchObject({
+            kind: 'pending-retry',
+            forceBody: true
+        });
+        expect(
+            [...host._glyphCatchUpStates.values()].filter(
+                (s) =>
+                    s.kind === 'rerun-queued' ||
+                    (s.kind === 'in-flight' && s.rerunAfter)
+            )
+        ).toEqual([]);
         expect(host._scheduleGlyphCatchUpRetry).toHaveBeenCalledWith([
             'a',
             'd'
@@ -175,7 +210,11 @@ describe('glyph catch-up settle', () => {
             undefined
         );
         expect(host._scheduleGlyphCatchUpRetry).not.toHaveBeenCalled();
-        expect([...host._glyphCatchUpInFlight]).toEqual([]);
+        expect(
+            [...host._glyphCatchUpStates.values()].filter(
+                (s) => s.kind === 'in-flight'
+            )
+        ).toEqual([]);
     });
 
     test('a settle step that throws for one glyph is shown and the others settle', () => {

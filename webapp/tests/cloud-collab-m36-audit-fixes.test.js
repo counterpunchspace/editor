@@ -154,8 +154,11 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
             };
             adapter._ws = ws;
             adapter._bridge = {};
-            adapter._hasSynced = true;
-            adapter._status = 'connected';
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
+            adapter._applyStatusToLifecycle('connected');
             adapter._pendingOutboundPackets = [
                 {
                     update: new Uint8Array([1, 2, 3]),
@@ -170,7 +173,11 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
 
             expect(closeSpy).toHaveBeenCalledWith(4000, 'send-failed');
             expect(adapter._lastReconnectReason).toBe('send-failed');
-            expect(adapter._reconnectTimer).not.toBeNull();
+            expect(
+                adapter.connectionLifecycleState.kind === 'reconnecting'
+                    ? adapter.connectionLifecycleState.timer
+                    : null
+            ).not.toBeNull();
             expect(adapter._pendingOutboundPackets).toHaveLength(1);
             expect(adapter._pendingOutboundPackets[0].clientTransactionId).toBe(
                 'tx-send-fail-1'
@@ -202,43 +209,60 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
             };
             adapter._ws = ws;
             adapter._bridge = {};
-            adapter._hasSynced = true;
-            adapter._status = 'connected';
-            adapter._inFlightPackets = [packet];
-            adapter._partedOutbound = {
-                ws,
-                packet,
-                parts: [
-                    {
-                        update: new Uint8Array([1, 2]),
-                        collaborationMessage: makeEnvelope(
-                            'tx-part-fail-1#part-1/2'
-                        ),
-                        clientTransactionId: 'tx-part-fail-1#part-1/2',
-                        index: 0,
-                        total: 2
-                    },
-                    {
-                        update: new Uint8Array([3]),
-                        collaborationMessage: packet.collaborationMessage,
-                        clientTransactionId: 'tx-part-fail-1',
-                        index: 1,
-                        total: 2
-                    }
-                ],
-                baseTransactionId: 'tx-part-fail-1',
-                next: 0,
-                inFlightSeq: null,
-                tailFullRetries: 0,
-                retryTimer: null
-            };
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
+            adapter._applyStatusToLifecycle('connected');
+            adapter._transitionOutboundQueue({
+                kind: 'sending',
+                inFlight: [packet]
+            });
+            adapter._transitionOutboundQueue({
+                kind: 'sending-parted',
+                parted: {
+                    ws,
+                    packet,
+                    parts: [
+                        {
+                            update: new Uint8Array([1, 2]),
+                            collaborationMessage: makeEnvelope(
+                                'tx-part-fail-1#part-1/2'
+                            ),
+                            clientTransactionId: 'tx-part-fail-1#part-1/2',
+                            index: 0,
+                            total: 2
+                        },
+                        {
+                            update: new Uint8Array([3]),
+                            collaborationMessage: packet.collaborationMessage,
+                            clientTransactionId: 'tx-part-fail-1',
+                            index: 1,
+                            total: 2
+                        }
+                    ],
+                    baseTransactionId: 'tx-part-fail-1',
+                    next: 0,
+                    inFlightSeq: null,
+                    tailFullRetries: 0,
+                    retryTimer: null
+                }
+            });
 
             adapter._sendNextOutboundPart();
 
             expect(closeSpy).toHaveBeenCalledWith(4000, 'send-failed');
             expect(adapter._lastReconnectReason).toBe('send-failed');
-            expect(adapter._reconnectTimer).not.toBeNull();
-            expect(adapter._partedOutbound).toBeNull();
+            expect(
+                adapter.connectionLifecycleState.kind === 'reconnecting'
+                    ? adapter.connectionLifecycleState.timer
+                    : null
+            ).not.toBeNull();
+            expect(
+                adapter.outboundQueueState.kind === 'sending-parted'
+                    ? adapter.outboundQueueState.parted
+                    : null
+            ).toBeNull();
             expect(adapter._pendingOutboundPackets).toContain(packet);
             adapter.disconnect();
         });
@@ -280,7 +304,11 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
                 expect(ws.close).toHaveBeenCalledWith(4000, 'auth-send-failed');
                 expect(adapter._lastReconnectReason).toBe('auth-send-failed');
                 expect(adapter.status).toBe('connecting');
-                expect(adapter._reconnectTimer).not.toBeNull();
+                expect(
+                    adapter.connectionLifecycleState.kind === 'reconnecting'
+                        ? adapter.connectionLifecycleState.timer
+                        : null
+                ).not.toBeNull();
             } finally {
                 adapter.disconnect();
                 globalThis.WebSocket = OriginalWebSocket;
@@ -311,8 +339,18 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
 
     describe('#1613.5: CloudLiveSession.waitForLayoutRoomsStored bounds auth refresh spin on persistent 403', () => {
         test('sleeps instead of spinning tightly when 403 persists after credential refresh', async () => {
+            const freshJwt = [
+                'eyJhbGciOiJIUzI1NiJ9',
+                Buffer.from(
+                    JSON.stringify({
+                        role: 'editor',
+                        exp: Math.floor((Date.now() + 600_000) / 1000)
+                    })
+                ).toString('base64url'),
+                'sig'
+            ].join('.');
             const refreshCredentials = jest.fn(async () => ({
-                token: 'fresh-token',
+                token: freshJwt,
                 roomUrl: 'https://rooms.example.test'
             }));
             const session = new CloudLiveSession({
@@ -389,6 +427,7 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
                 _activeAssetSizeBridge: bridge,
                 _seenGlyphRevisions: new Map(),
                 _glyphRevisionSnapshotReady: true,
+                _glyphCatchUpStates: new Map(),
                 _glyphCatchUpInFlight: new Set(),
                 _glyphCatchUpAgain: new Set(),
                 _glyphCatchUpForceBody: new Set(),
@@ -402,7 +441,9 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
             cloudPluginCatchUpMethods._enqueueGlyphCatchUp.call(host, ['g1'], {
                 includeUnloaded: true
             });
-            expect(host._glyphCatchUpInFlight.has('glyph:g1')).toBe(true);
+            expect(host._glyphCatchUpStates.get('glyph:g1')?.kind).toBe(
+                'in-flight'
+            );
             expect(noteInFlight).toHaveBeenCalledWith('glyph:g1', true);
 
             // Replace live session on the same bridge before catch-up settles.
@@ -411,7 +452,7 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
             await new Promise((resolve) => setTimeout(resolve, 0));
 
             expect(noteInFlight).toHaveBeenCalledWith('glyph:g1', false);
-            expect(host._glyphCatchUpInFlight.has('glyph:g1')).toBe(false);
+            expect(host._glyphCatchUpStates.get('glyph:g1')).toBeUndefined();
         });
     });
 
@@ -442,6 +483,7 @@ describe('Mega-Round 36 collab audit fixes (#1613)', () => {
                     tokens.map((t) => [t.glyphId, t.revision])
                 ),
                 _glyphRevisionSnapshotReady: true,
+                _glyphCatchUpStates: new Map(),
                 _glyphCatchUpInFlight: new Set(),
                 _glyphCatchUpAgain: new Set(),
                 _glyphCatchUpForceBody: new Set(),

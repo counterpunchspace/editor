@@ -6,8 +6,7 @@ const { CloudAdapter } = require('../js/cloud-adapter.ts');
 const {
     decodeCollabLiveFrames,
     decodeLiveUpdatePayload,
-    encodeLiveUpdateFrame,
-    encodeLiveUpdatePayload
+    encodeLiveUpdateFrame
 } = require('../js/cloud-adapter-frames.ts');
 const {
     abortSignalWithTimeout,
@@ -408,6 +407,7 @@ describe('Mega-Round 13 cloud collab audit fixes', () => {
                 glyphNameForId: (id) => id
             };
             const plugin = {
+                _glyphCatchUpStates: new Map(),
                 _glyphCatchUpInFlight: new Set([
                     'glyph:g1',
                     'glyph:g2',
@@ -483,7 +483,7 @@ describe('Mega-Round 13 cloud collab audit fixes', () => {
                 ]
             };
             const frameBytes = encodeLiveUpdateFrame(fields);
-            const standalonePayload = encodeLiveUpdatePayload(fields);
+            const standalonePayload = frameBytes.subarray(16);
             const frames = decodeCollabLiveFrames(frameBytes);
             expect(frames).toHaveLength(1);
             expect(frames[0].type).toBe(FRAME_TYPE.LIVE_UPDATE);
@@ -525,8 +525,16 @@ describe('Mega-Round 13 cloud collab audit fixes', () => {
             expect(adapter._heldUntilLoaded).toEqual([]);
             expect(adapter._partedInbound.size).toBe(0);
             expect(adapter._partedHeldFromLogId).toBeNull();
-            expect(adapter._pendingTailFrames).toBeNull();
-            expect(adapter._pendingSyncPageMeta).toBeNull();
+            expect(
+                adapter.initialSyncState.kind === 'receiving-page'
+                    ? adapter.initialSyncState.tailFrames
+                    : null
+            ).toBeNull();
+            expect(
+                adapter.initialSyncState.kind === 'receiving-page'
+                    ? adapter.initialSyncState.meta
+                    : null
+            ).toBeNull();
         });
 
         test('CloudLiveSession._pumpHttpPublishQueue finally does not underflow _httpPublishActive after disconnect', async () => {
@@ -544,13 +552,17 @@ describe('Mega-Round 13 cloud collab audit fixes', () => {
                         rejectFetch = reject;
                     })
             );
-            session._httpOutboxes.set('glyph:g1', {
-                packets: [{ written: true }],
-                sending: false,
-                halted: null,
-                retryTimer: null,
-                attempts: 0,
-                refreshed: false
+            session._transportStates.set('glyph:g1', {
+                kind: 'http',
+                outbox: {
+                    packets: [{ written: true }],
+                    phase: {
+                        kind: 'idle',
+                        attempts: 0,
+                        refreshed: false,
+                        lastRefreshedToken: null
+                    }
+                }
             });
 
             session._pumpHttpPublishQueue();

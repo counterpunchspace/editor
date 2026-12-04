@@ -249,7 +249,7 @@ describe('FontManager saveDrawingData', () => {
         };
 
         originalFontCompilationInitialized = fontCompilation.isInitialized;
-        originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        originalLastStoredFontJson = fontCompilation._storeFontJsonState;
         fontCompilation.isInitialized = true;
         sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
@@ -270,7 +270,7 @@ describe('FontManager saveDrawingData', () => {
         fontManager.scheduleFullCompileDebounce =
             originalScheduleFullCompileDebounce;
         fontCompilation.isInitialized = originalFontCompilationInitialized;
-        fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+        fontCompilation._storeFontJsonState = originalLastStoredFontJson;
         delete window.autoCompileManager;
     });
 
@@ -357,7 +357,7 @@ describe('FontManager saveDrawingData', () => {
 
         expect(freeDrawing).toBeDefined();
         expect(freeDrawing.location).toEqual({ wght: 155, KSHD: 0, SWSH: 0 });
-        expect(fontCompilation.lastStoredFontJson).toBeNull();
+        expect(fontCompilation.storeFontJsonState.kind).toBe('idle');
         const editedDrawingData = {
             ...cloneJson(freeDrawing),
             location: undefined,
@@ -1205,8 +1205,14 @@ describe('FontManager saveDrawingData', () => {
         const glyphChangedHandler = jest.fn();
         const drawingId = '1FA54028-AD2E-4209-AA7B-72DF2DF16264';
 
-        fontCompilation.lastStoredFontJson = currentFont.babelfontJson;
-        const storedFingerprintBefore = fontCompilation.lastStoredFontJson;
+        fontCompilation._storeFontJsonState = {
+            kind: 'stored',
+            fingerprint: 'test-fingerprint'
+        };
+        const storedFingerprintBefore =
+            fontCompilation.storeFontJsonState.kind === 'stored'
+                ? fontCompilation.storeFontJsonState.fingerprint
+                : null;
         window.addEventListener('glyphChanged', glyphChangedHandler);
 
         try {
@@ -1219,9 +1225,11 @@ describe('FontManager saveDrawingData', () => {
         expect(syncSpy).not.toHaveBeenCalled();
         expect(sendMessageSpy).not.toHaveBeenCalled();
         expect(storedFingerprintBefore).not.toBeNull();
-        expect(fontCompilation.lastStoredFontJson).toBe(
-            storedFingerprintBefore
-        );
+        expect(
+            fontCompilation.storeFontJsonState.kind === 'stored'
+                ? fontCompilation.storeFontJsonState.fingerprint
+                : null
+        ).toBe(storedFingerprintBefore);
         expect(glyphChangedHandler).toHaveBeenCalledTimes(1);
         expect(glyphChangedHandler.mock.calls[0][0].detail).toEqual({
             glyphName: 'a',
@@ -1355,7 +1363,10 @@ describe('FontManager saveDrawingData', () => {
             .slice(0, 2)
             .map((glyph) => glyph.name);
 
-        fontCompilation.lastStoredFontJson = currentFont.babelfontJson;
+        fontCompilation._storeFontJsonState = {
+            kind: 'stored',
+            fingerprint: 'test-fingerprint'
+        };
         window.addEventListener('glyphChanged', glyphChangedHandler);
 
         try {
@@ -1630,8 +1641,8 @@ describe('FontManager editing subset inclusion', () => {
 
     test('startup compile does not call toJSONString when the worker document is ready', async () => {
         setStartupEditingCompileGateForTests({ active: true, compileCount: 0 });
-        const previousReady = fontCompilation.workerCacheDocumentReady;
-        fontCompilation.workerCacheDocumentReady = true;
+        const previousReady = fontCompilation.hasWorkerCacheDocument();
+        fontCompilation.setWorkerCacheDocumentReady(true);
         const toJSONString = jest.spyOn(
             fontManager.currentFont.fontModel,
             'toJSONString'
@@ -1644,7 +1655,7 @@ describe('FontManager editing subset inclusion', () => {
         ).not.toHaveBeenCalled();
         expect(toJSONString).not.toHaveBeenCalled();
         toJSONString.mockRestore();
-        fontCompilation.workerCacheDocumentReady = previousReady;
+        fontCompilation.setWorkerCacheDocumentReady(previousReady);
     });
 
     test('compileEditingFont adds the active edited glyph to the subset', async () => {
@@ -3464,7 +3475,7 @@ describe('FontManager boundary-crossing budget', () => {
     beforeEach(() => {
         originalOpenedFonts = fontManager.openedFonts;
         originalCurrentFontId = fontManager.currentFontId;
-        originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        originalLastStoredFontJson = fontCompilation._storeFontJsonState;
 
         const fontData = cloneJson(intermediateFontData);
         const fakeCurrentFont = {
@@ -3482,7 +3493,6 @@ describe('FontManager boundary-crossing budget', () => {
         fontManager.currentFontId = 'test-font';
         fontManager.pendingBabelfontJsonSyncAfterDrag = false;
         fontManager.scheduleFullCompileDebounce = jest.fn();
-        fontManager.workerDrawingFingerprintCache = new Map();
         fontManager.workerYjsSendQueue = Promise.resolve();
         fontManager.workerPreviewSendQueue = Promise.resolve();
         fontManager.workerCacheUpdatePromise = null;
@@ -3495,7 +3505,7 @@ describe('FontManager boundary-crossing budget', () => {
         window.autoCompileManager = { checkAndSchedule: jest.fn() };
 
         fontCompilation.isInitialized = true;
-        fontCompilation.pendingWorkerDocumentSync = Promise.resolve();
+        fontCompilation._docSyncChainState = { kind: 'idle', epoch: 0 };
         fontCompilation.setWorkerCacheDocumentReady(true);
         sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
@@ -3533,37 +3543,15 @@ describe('FontManager boundary-crossing budget', () => {
         fontManager.openedFonts = originalOpenedFonts;
         fontManager.currentFontId = originalCurrentFontId;
         fontCompilation.isInitialized = true;
-        fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+        fontCompilation._storeFontJsonState = originalLastStoredFontJson;
         fontManager.workerMirrorQuarantined = false;
         fontCompilation.setWorkerCacheDocumentReady(true);
-        fontCompilation.pendingWorkerDocumentSync = Promise.resolve();
+        fontCompilation._docSyncChainState = { kind: 'idle', epoch: 0 };
         delete window.autoCompileManager;
     });
 
     afterAll(() => {
         fontCompilation.isInitialized = originalFontCompilationInitialized;
-    });
-
-    test('getDrawingFingerprintsFromStoredJson does not parse babelfontJson on the hot path', () => {
-        const currentFont = fontManager.currentFont;
-        const parseSpy = jest.spyOn(JSON, 'parse');
-
-        try {
-            const fingerprints =
-                fontManager.getDrawingFingerprintsFromStoredJson([
-                    'a',
-                    'aacute',
-                    'n'
-                ]);
-            expect(fingerprints.size).toBe(0);
-            // Must NOT touch the megabyte-scale babelfontJson string.
-            const touched = parseSpy.mock.calls.some(
-                (args) => args[0] === currentFont.babelfontJson
-            );
-            expect(touched).toBe(false);
-        } finally {
-            parseSpy.mockRestore();
-        }
     });
 
     test('single-layer commit crosses the boundary exactly once with no full-font sync', async () => {
@@ -3623,7 +3611,7 @@ describe('FontManager boundary-crossing budget', () => {
         expect(stats.fullFontCrossings).toBe(0);
     });
 
-    test('refreshWorkerCacheForReplayTargets updates fingerprints without whole-layer encode', async () => {
+    test('refreshWorkerCacheForReplayTargets awaits worker document sync without whole-layer encode', async () => {
         const currentFont = fontManager.currentFont;
         const drawingId = currentFont.fontModel.findGlyph('a').drawings[0].id;
         const drawingN = currentFont.fontModel.findGlyph('n');
@@ -3647,167 +3635,8 @@ describe('FontManager boundary-crossing budget', () => {
             expect(
                 fontManager.getBoundaryCrossingStats().submitBatchCalls
             ).toBe(0);
-            expect(
-                fontManager.workerDrawingFingerprintCache.has(`a::${drawingId}`)
-            ).toBe(true);
-            if (drawingNId) {
-                expect(
-                    fontManager.workerDrawingFingerprintCache.has(
-                        `n::${drawingNId}`
-                    )
-                ).toBe(true);
-            }
         } finally {
             awaitWorkerDocumentSyncSpy.mockRestore();
-        }
-    });
-
-    test('refreshWorkerCacheForReplayTargets fingerprints active anchor targets from the bridge', async () => {
-        const currentFont = fontManager.currentFont;
-        const originalPatchSyncEngine = window.patchSyncEngine;
-        const glyphName = 'a';
-        const drawingId =
-            currentFont.fontModel.findGlyph(glyphName).drawings[0].id;
-        const bridgeDoc = new Y.Doc();
-        jsonToYDoc(
-            cloneJson(currentFont.babelfontData),
-            bridgeDoc.getMap('font')
-        );
-        window.patchSyncEngine = {
-            fontMap: bridgeDoc.getMap('font')
-        };
-        const bridgeDrawing = yDocToJson(bridgeDoc.getMap('font'))
-            .glyphs.find((glyph) => glyph.name === glyphName)
-            .layers.find((drawing) => drawing.id === drawingId);
-        const pathIndex = bridgeDrawing.shapes.findIndex((shape) =>
-            Array.isArray(shape.nodes)
-        );
-        const bridgeNodes = bridgeDrawing.shapes[pathIndex].nodes;
-        const bridgeNodeX = bridgeNodes[0].x + 101;
-        const staleNodeX = bridgeNodes[0].x - 101;
-
-        setYPath(
-            bridgeDoc.getMap('font'),
-            [
-                'glyphs',
-                glyphName,
-                'layers',
-                drawingId,
-                'shapes',
-                pathIndex,
-                'nodes',
-                0,
-                'x'
-            ],
-            bridgeNodeX
-        );
-        currentFont.babelfontData.glyphs
-            .find((glyph) => glyph.name === glyphName)
-            .layers.find((drawing) => drawing.id === drawingId).shapes[
-            pathIndex
-        ].nodes[0].x = staleNodeX;
-        currentFont.fontModel = Font.fromData(
-            cloneJson(currentFont.babelfontData)
-        );
-
-        try {
-            await expect(
-                fontManager.refreshWorkerCacheForReplayTargets([
-                    { glyphName, layerId: drawingId }
-                ])
-            ).resolves.toBe(true);
-
-            expect(sendMessageSpy).not.toHaveBeenCalled();
-            const fingerprint = fontManager.workerDrawingFingerprintCache.get(
-                `${glyphName}::${drawingId}`
-            );
-            expect(fingerprint).toEqual(expect.any(String));
-            expect(JSON.parse(fingerprint).shapes[pathIndex].nodes[0].x).toBe(
-                bridgeNodeX
-            );
-        } finally {
-            window.patchSyncEngine = originalPatchSyncEngine;
-        }
-    });
-
-    test('refreshWorkerCacheForReplayTargets does not preserve shapes for non-active anchor targets', async () => {
-        const currentFont = fontManager.currentFont;
-        const drawingId = currentFont.fontModel.findGlyph('a').drawings[0].id;
-        const serializeDrawingForStorageSpy = jest.spyOn(
-            fontManager,
-            'serializeDrawingForStorage'
-        );
-
-        window.glyphCanvas = {
-            ...(window.glyphCanvas || {}),
-            outlineEditor: {
-                ...(window.glyphCanvas?.outlineEditor || {}),
-                draggingSomething: false,
-                currentGlyphName: 'a',
-                selectedDrawingId: 'different-layer'
-            }
-        };
-        fontManager.lastEditType = 'anchor';
-        fontManager.lastChangeSource = 'mouse-drag-anchor';
-
-        try {
-            await fontManager.refreshWorkerCacheForReplayTargets([
-                { glyphName: 'a', layerId: drawingId }
-            ]);
-
-            expect(serializeDrawingForStorageSpy).toHaveBeenCalledWith(
-                'a',
-                drawingId,
-                expect.anything()
-            );
-            expect(serializeDrawingForStorageSpy).not.toHaveBeenCalledWith(
-                'a',
-                drawingId,
-                expect.anything(),
-                { preserveExistingShapes: true }
-            );
-        } finally {
-            serializeDrawingForStorageSpy.mockRestore();
-            fontManager.lastEditType = null;
-            fontManager.lastChangeSource = null;
-        }
-    });
-
-    test('refreshWorkerCacheForReplayTargets drops fingerprints when the bridge omits a layer', async () => {
-        const currentFont = fontManager.currentFont;
-        const originalPatchSyncEngine = window.patchSyncEngine;
-        const drawingId = currentFont.fontModel.findGlyph('a').drawings[0].id;
-        fontManager.workerDrawingFingerprintCache.set(
-            `a::${drawingId}`,
-            'stale'
-        );
-
-        const bridgeDoc = new Y.Doc();
-        jsonToYDoc(
-            cloneJson(currentFont.babelfontData),
-            bridgeDoc.getMap('font')
-        );
-        deleteYPath(bridgeDoc.getMap('font'), [
-            'glyphs',
-            'a',
-            'layers',
-            drawingId
-        ]);
-        window.patchSyncEngine = { fontMap: bridgeDoc.getMap('font') };
-
-        try {
-            await expect(
-                fontManager.refreshWorkerCacheForReplayTargets([
-                    { glyphName: 'a', layerId: drawingId }
-                ])
-            ).resolves.toBe(true);
-
-            expect(sendMessageSpy).not.toHaveBeenCalled();
-            expect(
-                fontManager.workerDrawingFingerprintCache.has(`a::${drawingId}`)
-            ).toBe(false);
-        } finally {
-            window.patchSyncEngine = originalPatchSyncEngine;
         }
     });
 
@@ -3824,9 +3653,6 @@ describe('FontManager boundary-crossing budget', () => {
         ).resolves.toBe(true);
 
         expect(sendMessageSpy).not.toHaveBeenCalled();
-        expect(
-            fontManager.workerDrawingFingerprintCache.has(`a::${drawingId}`)
-        ).toBe(true);
     });
 
     test('refreshWorkerCacheForReplayTargets surfaces a rejected worker document sync', async () => {
@@ -3848,69 +3674,7 @@ describe('FontManager boundary-crossing budget', () => {
         }
     });
 
-    test('submitDrawingToWorkerCache updates fingerprints without whole-layer encode', async () => {
-        const currentFont = fontManager.currentFont;
-        const drawingId = currentFont.fontModel.findGlyph('a').drawings[0].id;
-        const awaitWorkerDocumentSyncSpy = jest
-            .spyOn(fontCompilation, 'awaitWorkerDocumentSync')
-            .mockResolvedValue();
-
-        try {
-            await expect(
-                fontManager.submitDrawingToWorkerCache('a', drawingId)
-            ).resolves.toBe(true);
-
-            expect(awaitWorkerDocumentSyncSpy).toHaveBeenCalled();
-            expect(sendMessageSpy).not.toHaveBeenCalled();
-            expect(
-                fontManager.getBoundaryCrossingStats().submitBatchCalls
-            ).toBe(0);
-            expect(
-                fontManager.workerDrawingFingerprintCache.has(`a::${drawingId}`)
-            ).toBe(true);
-        } finally {
-            awaitWorkerDocumentSyncSpy.mockRestore();
-        }
-    });
-
-    test('multi-layer Yjs batches preserve unrelated worker fingerprints while updating transmitted layers', async () => {
-        const currentFont = fontManager.currentFont;
-        const [first, second] = currentFont.fontModel.glyphs;
-        const firstDrawing = first.drawings[0];
-        const secondDrawing = second.drawings[0];
-
-        firstDrawing.width += 9;
-        secondDrawing.width += 13;
-        fontManager.workerDrawingFingerprintCache.set('stale::layer', 'stale');
-
-        await fontManager.forwardWorkerYjsUpdate(
-            new Uint8Array([1, 2, 3]),
-            [first.name, second.name],
-            {
-                invalidateLayoutClosure: false,
-                layerTargets: [
-                    { glyphName: first.name, layerId: firstDrawing.id },
-                    { glyphName: second.name, layerId: secondDrawing.id }
-                ]
-            }
-        );
-
-        expect(
-            fontManager.workerDrawingFingerprintCache.get('stale::layer')
-        ).toBe('stale');
-        expect(
-            fontManager.workerDrawingFingerprintCache.has(
-                `${first.name}::${firstDrawing.id}`
-            )
-        ).toBe(true);
-        expect(
-            fontManager.workerDrawingFingerprintCache.has(
-                `${second.name}::${secondDrawing.id}`
-            )
-        ).toBe(true);
-    });
-
-    test('recordFullFontCrossing clears the layer fingerprint cache', () => {
+    test('recordFullFontCrossing increments full-font crossing counter', () => {
         fontManager.workerDrawingFingerprintCache.set('a::layer-1', 'abc');
         fontManager.workerDrawingFingerprintCache.set('n::layer-1', 'def');
 
@@ -4117,7 +3881,7 @@ describe('FontManager boundary-crossing budget', () => {
         delete window.patchSyncEngine;
         fontManager.workerMirrorQuarantined = false;
         fontCompilation.isInitialized = true;
-        fontCompilation.pendingWorkerDocumentSync = Promise.resolve();
+        fontCompilation._docSyncChainState = { kind: 'idle', epoch: 0 };
         seedWorkerYDocFromStateSpy.mockClear();
 
         let resolveSend;
@@ -4367,7 +4131,7 @@ describe('FontManager boundary-crossing budget', () => {
                 )
             ).rejects.toThrow('ClockGapError');
             await expect(
-                fontManager.recoverWorkerCacheFromBridgeState('test')
+                fontManager.recoverWorkerCacheFromAuthoritativeState('test')
             ).rejects.toThrow(/is broken/);
             expect(sendMessageSpy).not.toHaveBeenCalled();
             expect(seedWorkerYDocFromStateSpy).not.toHaveBeenCalled();
@@ -4406,7 +4170,9 @@ describe('FontManager boundary-crossing budget', () => {
             );
 
             await expect(
-                fontManager.recoverWorkerCacheFromBridgeState('test-reseed')
+                fontManager.recoverWorkerCacheFromAuthoritativeState(
+                    'test-reseed'
+                )
             ).resolves.toBe(true);
 
             expect(seedWorkerYDocFromStateSpy).toHaveBeenCalledWith(
@@ -4810,7 +4576,7 @@ describe('FontManager boundary-crossing budget', () => {
             expect(fontManager.getBoundaryCrossingStats()).toEqual({
                 submitBatchCalls: 1,
                 drawingsTransmitted: 1,
-                glyphsTransmitted: 1,
+                glyphsTransmitted: 2,
                 fullFontCrossings: 0
             });
         } finally {
@@ -4819,7 +4585,7 @@ describe('FontManager boundary-crossing budget', () => {
         }
     });
 
-    test('forwardWorkerYjsUpdate fingerprints model shapes when the bridge target is shape-empty', async () => {
+    test('forwardWorkerYjsUpdate forwards raw Yjs update even when the bridge target is shape-empty', async () => {
         const currentFont = fontManager.currentFont;
         const originalPatchSyncEngine = window.patchSyncEngine;
         const glyphName = 'a';
@@ -4850,13 +4616,6 @@ describe('FontManager boundary-crossing budget', () => {
                 })
             ).resolves.toBe(true);
 
-            const fingerprint = JSON.parse(
-                fontManager.workerDrawingFingerprintCache.get(
-                    `${glyphName}::${drawingId}`
-                )
-            );
-            expect(Array.isArray(fingerprint.shapes)).toBe(true);
-            expect(fingerprint.shapes.length).toBeGreaterThan(0);
             expect(sendMessageSpy).toHaveBeenCalledWith(
                 expect.objectContaining({
                     type: 'applyYjsUpdate',
@@ -5343,9 +5102,6 @@ describe('FontManager boundary-crossing budget', () => {
         expect(stats.submitBatchCalls).toBe(0);
         expect(stats.fullFontCrossings).toBe(0);
         expect(sendMessageSpy).not.toHaveBeenCalled();
-        expect(
-            fontManager.workerDrawingFingerprintCache.has(`a::${drawingId}`)
-        ).toBe(true);
     });
 });
 
@@ -5462,7 +5218,7 @@ describe('FontManager handleNewFont', () => {
         originalCurrentFontModel = window.currentFontModel;
         originalPluginRegistry = window.pluginRegistry;
         originalFontCompilationInitialized = fontCompilation.isInitialized;
-        originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        originalLastStoredFontJson = fontCompilation._storeFontJsonState;
         originalCloudPlugin = window.cloudPlugin;
 
         // Provide a mock pluginRegistry so the disk plugin lookup works
@@ -5516,7 +5272,7 @@ describe('FontManager handleNewFont', () => {
         window.currentFontModel = originalCurrentFontModel;
         window.pluginRegistry = originalPluginRegistry;
         fontCompilation.isInitialized = originalFontCompilationInitialized;
-        fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+        fontCompilation._storeFontJsonState = originalLastStoredFontJson;
         window.cloudPlugin = originalCloudPlugin;
         delete window.patchSyncEngine;
     });
@@ -6713,13 +6469,19 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
     });
 
     test('clearPendingFusedPreviewOverlay drops staged overlay without touching worker', () => {
-        fontManager.pendingFusedPreviewOverlay = staleOverlay();
+        fontManager._fusedPreviewOverlayState = {
+            kind: 'staged',
+            overlay: staleOverlay()
+        };
         fontManager.clearPendingFusedPreviewOverlay();
-        expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+        expect(fontManager.fusedPreviewOverlayState).toEqual({ kind: 'empty' });
     });
 
     test('forwardWorkerYjsUpdate clears stale pendingFusedPreviewOverlay', async () => {
-        fontManager.pendingFusedPreviewOverlay = staleOverlay();
+        fontManager._fusedPreviewOverlayState = {
+            kind: 'staged',
+            overlay: staleOverlay()
+        };
         const sendSpy = jest
             .spyOn(fontManager, 'sendWorkerYjsUpdate')
             .mockResolvedValue(true);
@@ -6733,11 +6495,14 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
         );
 
         expect(sendSpy).toHaveBeenCalled();
-        expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+        expect(fontManager.fusedPreviewOverlayState).toEqual({ kind: 'empty' });
     });
 
     test('reseedWorkerFromBridge clears stale pendingFusedPreviewOverlay', async () => {
-        fontManager.pendingFusedPreviewOverlay = staleOverlay();
+        fontManager._fusedPreviewOverlayState = {
+            kind: 'staged',
+            overlay: staleOverlay()
+        };
         const recoverSpy = jest
             .spyOn(fontManager, 'recoverWorkerCacheFromAuthoritativeState')
             .mockResolvedValue(true);
@@ -6745,11 +6510,14 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
         await fontManager.reseedWorkerFromBridge('test-reseed');
 
         expect(recoverSpy).toHaveBeenCalled();
-        expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+        expect(fontManager.fusedPreviewOverlayState).toEqual({ kind: 'empty' });
     });
 
     test('stageRemoteCascadePreview clears stale pendingFusedPreviewOverlay before staging', async () => {
-        fontManager.pendingFusedPreviewOverlay = staleOverlay();
+        fontManager._fusedPreviewOverlayState = {
+            kind: 'staged',
+            overlay: staleOverlay()
+        };
         const prevInit = fontCompilation.isInitialized;
         jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue({});
         fontCompilation.isInitialized = true;
@@ -6762,7 +6530,9 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
             await fontManager.stageRemoteCascadePreview([
                 { glyphName: 'adieresis.ss01', layerId: 'M1' }
             ]);
-            expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+            expect(fontManager.fusedPreviewOverlayState).toEqual({
+                kind: 'empty'
+            });
         } finally {
             fontCompilation.isInitialized = prevInit;
         }
@@ -6852,14 +6622,17 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
             editType: 'anchor',
             dataFreshnessMode: 'live-drag-worker-preview'
         });
-        fontManager.pendingFusedPreviewOverlay = {
-            layerUpdates: [
-                { glyphName: 'a', layerId: 'M1', layerData: dragDrawing }
-            ],
-            changedGlyphs: ['a'],
-            nonGlyphChangeHints: [],
-            layerTargets: [{ glyphName: 'a', layerId: 'M1' }],
-            invalidateLayoutClosure: false
+        fontManager._fusedPreviewOverlayState = {
+            kind: 'staged',
+            overlay: {
+                layerUpdates: [
+                    { glyphName: 'a', layerId: 'M1', layerData: dragDrawing }
+                ],
+                changedGlyphs: ['a'],
+                nonGlyphChangeHints: [],
+                layerTargets: [{ glyphName: 'a', layerId: 'M1' }],
+                invalidateLayoutClosure: false
+            }
         };
 
         try {

@@ -1497,11 +1497,6 @@ class FontInfoManager {
         }
     }
 
-    /** @internal Compatibility projection for tests inspecting features sync state. */
-    private get pendingModelSyncRefresh(): boolean {
-        return this.hasPendingModelSyncRefresh('features');
-    }
-
     /** Current tab-refresh RAF schedule state. */
     get tabRefreshScheduleState():
         | { kind: 'idle' }
@@ -1562,74 +1557,8 @@ class FontInfoManager {
         this._featureCodeEdit = next;
     }
 
-    /** @internal Compatibility projection over `_featureCodeEdit`. */
-    private get selectedItem(): SelectedItem | null {
-        return this._featureCodeEdit.kind === 'unselected'
-            ? null
-            : this._featureCodeEdit.item;
-    }
-
-    private set selectedItem(item: SelectedItem | null) {
-        if (item === null) {
-            this.transitionFeatureCodeEdit({ kind: 'unselected' });
-            return;
-        }
-        const featureTag =
-            this._featureCodeEdit.kind === 'unselected'
-                ? null
-                : this._featureCodeEdit.featureTag;
+    private markFeatureCodeClean(): void {
         if (this._featureCodeEdit.kind === 'dirty-debouncing') {
-            this.transitionFeatureCodeEdit({
-                kind: 'dirty-debouncing',
-                item,
-                featureTag,
-                timer: this._featureCodeEdit.timer
-            });
-        } else {
-            this.transitionFeatureCodeEdit({
-                kind: 'clean',
-                item,
-                featureTag
-            });
-        }
-    }
-
-    /** @internal Compatibility projection over `_featureCodeEdit`. */
-    private get selectedFeatureTag(): string | null {
-        return this._featureCodeEdit.kind === 'unselected'
-            ? null
-            : this._featureCodeEdit.featureTag;
-    }
-
-    private set selectedFeatureTag(tag: string | null) {
-        if (this._featureCodeEdit.kind === 'unselected') {
-            return;
-        }
-        this._featureCodeEdit = {
-            ...this._featureCodeEdit,
-            featureTag: tag
-        };
-    }
-
-    /** @internal Compatibility projection over `_featureCodeEdit`. */
-    private get featureCodeDirty(): boolean {
-        return this._featureCodeEdit.kind === 'dirty-debouncing';
-    }
-
-    private set featureCodeDirty(dirty: boolean) {
-        if (this._featureCodeEdit.kind === 'unselected') {
-            return;
-        }
-        if (dirty) {
-            if (this._featureCodeEdit.kind === 'clean') {
-                this.transitionFeatureCodeEdit({
-                    kind: 'dirty-debouncing',
-                    item: this._featureCodeEdit.item,
-                    featureTag: this._featureCodeEdit.featureTag,
-                    timer: null
-                });
-            }
-        } else if (this._featureCodeEdit.kind === 'dirty-debouncing') {
             this.transitionFeatureCodeEdit({
                 kind: 'clean',
                 item: this._featureCodeEdit.item,
@@ -1637,6 +1566,7 @@ class FontInfoManager {
             });
         }
     }
+
     private prefixListItems: Map<string, HTMLElement> = new Map();
     private classListItems: Map<string, HTMLElement> = new Map();
     private featureListItems: Map<number, HTMLElement> = new Map();
@@ -1816,14 +1746,14 @@ class FontInfoManager {
                 this.navigateSidebar('down');
             } else if (
                 e.key === 'Enter' &&
-                this.selectedItem &&
+                this._featureCodeEdit.kind !== 'unselected' &&
                 activeElement?.tagName !== 'BUTTON' &&
                 !document.querySelector('.info-popup-overlay')
             ) {
                 e.preventDefault();
                 this.startRenameItem(
-                    this.selectedItem.type,
-                    this.selectedItem.key
+                    this._featureCodeEdit.item.type,
+                    this._featureCodeEdit.item.key
                 );
             }
         });
@@ -1843,15 +1773,14 @@ class FontInfoManager {
 
         // Find currently selected item
         let currentIndex = -1;
-        if (this.selectedItem) {
+        if (this._featureCodeEdit.kind !== 'unselected') {
+            const { type, key } = this._featureCodeEdit.item;
             const selectedElement =
-                this.selectedItem.type === 'prefix'
-                    ? this.prefixListItems.get(this.selectedItem.key as string)
-                    : this.selectedItem.type === 'class'
-                      ? this.classListItems.get(this.selectedItem.key as string)
-                      : this.featureListItems.get(
-                            this.selectedItem.key as number
-                        );
+                type === 'prefix'
+                    ? this.prefixListItems.get(key as string)
+                    : type === 'class'
+                      ? this.classListItems.get(key as string)
+                      : this.featureListItems.get(key as number);
 
             if (selectedElement) {
                 currentIndex = items.indexOf(selectedElement);
@@ -3262,7 +3191,10 @@ class FontInfoManager {
     }
 
     private updateFeatureErrorDisplayForSelection() {
-        if (!this.featuresEditor || !this.selectedItem) {
+        if (
+            !this.featuresEditor ||
+            this._featureCodeEdit.kind === 'unselected'
+        ) {
             this.clearFeatureErrorMarker();
             return;
         }
@@ -3273,8 +3205,8 @@ class FontInfoManager {
         }
 
         if (
-            this.selectedItem.type !== this.featureErrorTarget.type ||
-            this.selectedItem.key !== this.featureErrorTarget.key
+            this._featureCodeEdit.item.type !== this.featureErrorTarget.type ||
+            this._featureCodeEdit.item.key !== this.featureErrorTarget.key
         ) {
             this.clearFeatureErrorMarker();
             return;
@@ -3560,11 +3492,11 @@ class FontInfoManager {
             return null;
         }
 
-        if (!this.selectedItem) {
+        if (this._featureCodeEdit.kind === 'unselected') {
             return null;
         }
 
-        const { type, key } = this.selectedItem;
+        const { type, key } = this._featureCodeEdit.item;
         if (type === 'prefix' && typeof key === 'string') {
             return {
                 type,
@@ -3990,7 +3922,7 @@ class FontInfoManager {
         );
         // Reset font data loaded state for new font
         this.setAllTabsSyncState('unloaded');
-        this.featureCodeDirty = false;
+        this.markFeatureCodeClean();
         this.pendingGeneratedFeatureReveal = false;
         this.cancelPendingModelSyncRefresh();
         this.clearFeatureCodeCommitDebounce();
@@ -4220,7 +4152,10 @@ class FontInfoManager {
             return;
         }
 
-        if (this.featuresEditor?.isFocused?.() && this.featureCodeDirty) {
+        if (
+            this.featuresEditor?.isFocused?.() &&
+            this._featureCodeEdit.kind === 'dirty-debouncing'
+        ) {
             this.loadFeaturesList({ preserveFeatureEditorDraft: true });
             return;
         }
@@ -7920,50 +7855,47 @@ class FontInfoManager {
         });
     }
 
+    private reorderRecordList<T>(
+        items: T[],
+        fromIndex: number,
+        insertionIndex: number
+    ): number | null {
+        if (
+            fromIndex < 0 ||
+            fromIndex >= items.length ||
+            insertionIndex < 0 ||
+            insertionIndex > items.length
+        ) {
+            return null;
+        }
+        const [moved] = items.splice(fromIndex, 1);
+        if (!moved) {
+            return null;
+        }
+        const adjustedTargetIndex =
+            fromIndex < insertionIndex ? insertionIndex - 1 : insertionIndex;
+        if (adjustedTargetIndex === fromIndex) {
+            return null;
+        }
+        items.splice(adjustedTargetIndex, 0, moved);
+        return adjustedTargetIndex;
+    }
+
     private reorderStationsList(fromIndex: number, insertionIndex: number) {
         const font = window.currentFontModel ?? undefined;
         const stations = plainRecords<Babelfont.Master>(font?.stations).map(
             cloneStationRecord
         );
-        if (
-            fromIndex < 0 ||
-            fromIndex >= stations.length ||
-            insertionIndex < 0 ||
-            insertionIndex > stations.length
-        ) {
+        const adjustedTargetIndex = this.reorderRecordList(
+            stations,
+            fromIndex,
+            insertionIndex
+        );
+        if (adjustedTargetIndex === null) {
             return;
         }
-
-        const [movedStation] = stations.splice(fromIndex, 1);
-        if (!movedStation) {
-            return;
-        }
-
-        const adjustedTargetIndex =
-            fromIndex < insertionIndex ? insertionIndex - 1 : insertionIndex;
-        if (adjustedTargetIndex === fromIndex) {
-            return;
-        }
-
-        stations.splice(adjustedTargetIndex, 0, movedStation);
         this.selectedStationIndex = adjustedTargetIndex;
         this.commitStationsListChange('Reorder stations', stations);
-    }
-
-    private onStationDragStart(event: DragEvent, index: number) {
-        this.stationDragController.onDragStart(event, index);
-    }
-
-    private onStationDragOver(event: DragEvent, targetIndex: number) {
-        this.stationDragController.onDragOver(event, targetIndex);
-    }
-
-    private onStationDrop(event: DragEvent, targetIndex: number) {
-        this.stationDragController.onDrop(event, targetIndex);
-    }
-
-    private onStationDragEnd() {
-        this.stationDragController.onDragEnd();
     }
 
     private applyLocalInstancesList(nextInstances: Babelfont.Instance[]) {
@@ -8084,45 +8016,16 @@ class FontInfoManager {
         const instances = plainRecords<Babelfont.Instance>(font?.instances).map(
             cloneInstanceRecord
         );
-        if (
-            fromIndex < 0 ||
-            fromIndex >= instances.length ||
-            insertionIndex < 0 ||
-            insertionIndex > instances.length
-        ) {
+        const adjustedTargetIndex = this.reorderRecordList(
+            instances,
+            fromIndex,
+            insertionIndex
+        );
+        if (adjustedTargetIndex === null) {
             return;
         }
-
-        const [movedInstance] = instances.splice(fromIndex, 1);
-        if (!movedInstance) {
-            return;
-        }
-
-        const adjustedTargetIndex =
-            fromIndex < insertionIndex ? insertionIndex - 1 : insertionIndex;
-        if (adjustedTargetIndex === fromIndex) {
-            return;
-        }
-
-        instances.splice(adjustedTargetIndex, 0, movedInstance);
         this.selectedInstanceIndex = adjustedTargetIndex;
         this.commitInstancesListChange('Reorder instances', instances);
-    }
-
-    private onInstanceDragStart(event: DragEvent, index: number) {
-        this.instanceDragController.onDragStart(event, index);
-    }
-
-    private onInstanceDragOver(event: DragEvent, targetIndex: number) {
-        this.instanceDragController.onDragOver(event, targetIndex);
-    }
-
-    private onInstanceDrop(event: DragEvent, targetIndex: number) {
-        this.instanceDragController.onDrop(event, targetIndex);
-    }
-
-    private onInstanceDragEnd() {
-        this.instanceDragController.onDragEnd();
     }
 
     // ── Axes list operations ──────────────────────────────────────────────────
@@ -8677,45 +8580,16 @@ class FontInfoManager {
         const axes = plainRecords<Babelfont.Axis>(font?.axes).map(
             cloneAxisRecord
         );
-        if (
-            fromIndex < 0 ||
-            fromIndex >= axes.length ||
-            insertionIndex < 0 ||
-            insertionIndex > axes.length
-        ) {
+        const adjustedTargetIndex = this.reorderRecordList(
+            axes,
+            fromIndex,
+            insertionIndex
+        );
+        if (adjustedTargetIndex === null) {
             return;
         }
-
-        const [movedAxis] = axes.splice(fromIndex, 1);
-        if (!movedAxis) {
-            return;
-        }
-
-        const adjustedTargetIndex =
-            fromIndex < insertionIndex ? insertionIndex - 1 : insertionIndex;
-        if (adjustedTargetIndex === fromIndex) {
-            return;
-        }
-
-        axes.splice(adjustedTargetIndex, 0, movedAxis);
         this.selectedAxisIndex = adjustedTargetIndex;
         this.commitAxesListChange('Reorder axes', axes);
-    }
-
-    private onAxisDragStart(event: DragEvent, index: number) {
-        this.axisDragController.onDragStart(event, index);
-    }
-
-    private onAxisDragOver(event: DragEvent, targetIndex: number) {
-        this.axisDragController.onDragOver(event, targetIndex);
-    }
-
-    private onAxisDrop(event: DragEvent, targetIndex: number) {
-        this.axisDragController.onDrop(event, targetIndex);
-    }
-
-    private onAxisDragEnd() {
-        this.axisDragController.onDragEnd();
     }
 
     // ── Axes individual field commits ────────────────────────────────────────
@@ -9486,7 +9360,10 @@ class FontInfoManager {
             return;
         }
 
-        if (this.featuresEditor?.isFocused?.() && this.featureCodeDirty) {
+        if (
+            this.featuresEditor?.isFocused?.() &&
+            this._featureCodeEdit.kind === 'dirty-debouncing'
+        ) {
             return;
         }
 
@@ -9495,9 +9372,10 @@ class FontInfoManager {
             this.featuresEditorInitialized = true;
         }
 
-        const previousSelection = this.selectedItem
-            ? { ...this.selectedItem }
-            : null;
+        const previousSelection =
+            this._featureCodeEdit.kind === 'unselected'
+                ? null
+                : { ...this._featureCodeEdit.item };
         const previousCursor =
             this.featuresEditor?.getCursorPosition?.() ?? null;
         const previousScrollTop =
@@ -9516,9 +9394,9 @@ class FontInfoManager {
 
         if (
             previousSelection &&
-            this.selectedItem &&
-            previousSelection.type === this.selectedItem.type &&
-            previousSelection.key === this.selectedItem.key
+            this._featureCodeEdit.kind !== 'unselected' &&
+            previousSelection.type === this._featureCodeEdit.item.type &&
+            previousSelection.key === this._featureCodeEdit.item.key
         ) {
             if (previousCursor) {
                 this.featuresEditor?.moveCursorTo?.(
@@ -9775,9 +9653,10 @@ class FontInfoManager {
     private revealGeneratedFeature(): void {
         const features = window.currentFontModel?.features?.features || [];
         const selectedIndex =
-            this.selectedItem?.type === 'feature' &&
-            typeof this.selectedItem.key === 'number'
-                ? this.selectedItem.key
+            this._featureCodeEdit.kind !== 'unselected' &&
+            this._featureCodeEdit.item.type === 'feature' &&
+            typeof this._featureCodeEdit.item.key === 'number'
+                ? this._featureCodeEdit.item.key
                 : -1;
         const generatedIndex = features.findIndex(([, code]) => {
             const stamp = (
@@ -10094,10 +9973,13 @@ class FontInfoManager {
         features: Array<[string, Babelfont.PossiblyAutomaticCode]>,
         options?: { preserveFeatureEditorDraft?: boolean }
     ): void {
-        if (this.selectedItem?.type !== 'feature') {
+        if (
+            this._featureCodeEdit.kind === 'unselected' ||
+            this._featureCodeEdit.item.type !== 'feature'
+        ) {
             if (
                 !options?.preserveFeatureEditorDraft &&
-                !this.selectedItem &&
+                this._featureCodeEdit.kind === 'unselected' &&
                 features.length > 0
             ) {
                 this.selectItem('feature', 0);
@@ -10105,15 +9987,30 @@ class FontInfoManager {
             return;
         }
 
-        const matchingFeatureIndex = this.selectedFeatureTag
-            ? features.findIndex(([tag]) => tag === this.selectedFeatureTag)
+        const currentTag = this._featureCodeEdit.featureTag;
+        const matchingFeatureIndex = currentTag
+            ? features.findIndex(([tag]) => tag === currentTag)
             : -1;
         if (matchingFeatureIndex >= 0) {
             if (options?.preserveFeatureEditorDraft) {
-                this.selectedItem = {
+                const nextItem: SelectedItem = {
                     type: 'feature',
                     key: matchingFeatureIndex
                 };
+                if (this._featureCodeEdit.kind === 'dirty-debouncing') {
+                    this.transitionFeatureCodeEdit({
+                        kind: 'dirty-debouncing',
+                        item: nextItem,
+                        featureTag: currentTag,
+                        timer: this._featureCodeEdit.timer
+                    });
+                } else {
+                    this.transitionFeatureCodeEdit({
+                        kind: 'clean',
+                        item: nextItem,
+                        featureTag: currentTag
+                    });
+                }
                 this.featureListItems
                     .get(matchingFeatureIndex)
                     ?.classList.add('selected');
@@ -10130,8 +10027,8 @@ class FontInfoManager {
         }
 
         const previousIndex =
-            typeof this.selectedItem.key === 'number'
-                ? this.selectedItem.key
+            typeof this._featureCodeEdit.item.key === 'number'
+                ? this._featureCodeEdit.item.key
                 : 0;
         const nextIndex = Math.min(
             Math.max(previousIndex, 0),
@@ -10145,10 +10042,13 @@ class FontInfoManager {
         previousKeys: string[],
         nextKeys: string[]
     ): void {
-        if (this.selectedItem?.type !== type) {
+        if (
+            this._featureCodeEdit.kind === 'unselected' ||
+            this._featureCodeEdit.item.type !== type
+        ) {
             return;
         }
-        const key = String(this.selectedItem.key);
+        const key = String(this._featureCodeEdit.item.key);
         if (nextKeys.includes(key)) {
             const items =
                 type === 'prefix' ? this.prefixListItems : this.classListItems;
@@ -10169,7 +10069,10 @@ class FontInfoManager {
 
     private selectedGeneratorStamp() {
         const font = window.currentFontModel;
-        const selected = this.selectedItem;
+        const selected =
+            this._featureCodeEdit.kind === 'unselected'
+                ? null
+                : this._featureCodeEdit.item;
         if (!font?.features || selected?.type !== 'feature') {
             return null;
         }
@@ -10654,9 +10557,12 @@ class FontInfoManager {
         // Load code into editor
         if (this.featuresEditor) {
             this.suppressFeatureEditorChange = true;
-            this.featuresEditor.setValue(codeData.code || '', -1);
-            this.suppressFeatureEditorChange = false;
-            this.featureCodeDirty = false;
+            try {
+                this.featuresEditor.setValue(codeData.code || '', -1);
+            } finally {
+                this.suppressFeatureEditorChange = false;
+            }
+            this.markFeatureCodeClean();
             this.setFeatureEditorEditable(!codeData.automatic);
             // Enable line wrapping for all cases (prefixes, classes, and features)
             this.featuresEditor.session.setUseWrapMode(true);
@@ -10684,17 +10590,19 @@ class FontInfoManager {
     }
 
     private clearEditor() {
-        this.selectedItem = null;
-        this.selectedFeatureTag = null;
+        this.transitionFeatureCodeEdit({ kind: 'unselected' });
         this.clearFeatureCodeCommitDebounce();
         this.clearFeatureErrorMarker();
         this.featureErrorTarget = null;
         this.notifyHistoryScopeChange();
         if (this.featuresEditor) {
             this.suppressFeatureEditorChange = true;
-            this.featuresEditor.setValue('', -1);
-            this.suppressFeatureEditorChange = false;
-            this.featureCodeDirty = false;
+            try {
+                this.featuresEditor.setValue('', -1);
+            } finally {
+                this.suppressFeatureEditorChange = false;
+            }
+            this.markFeatureCodeClean();
             // Clear search markers when editor is cleared
             this.searchMarkers.forEach((id) =>
                 this.featuresEditor.session.removeMarker(id)
@@ -10765,7 +10673,14 @@ class FontInfoManager {
         if (this.suppressFeatureEditorChange) {
             return;
         }
-        this.featureCodeDirty = true;
+        if (this._featureCodeEdit.kind === 'clean') {
+            this.transitionFeatureCodeEdit({
+                kind: 'dirty-debouncing',
+                item: this._featureCodeEdit.item,
+                featureTag: this._featureCodeEdit.featureTag,
+                timer: null
+            });
+        }
         this.scheduleFeatureCodeCommitDebounce();
         this.clearFeatureErrorMarker();
         this.featureErrorTarget = null;
@@ -10776,18 +10691,22 @@ class FontInfoManager {
     private commitFeatureCodeChanges() {
         this.clearFeatureCodeCommitDebounce();
 
-        if (!this.featuresEditor || !this.selectedItem) {
-            this.featureCodeDirty = false;
+        if (
+            !this.featuresEditor ||
+            this._featureCodeEdit.kind === 'unselected'
+        ) {
+            this.markFeatureCodeClean();
             return;
         }
 
         const font = window.currentFontModel;
         if (!font || !font.features) {
-            this.featureCodeDirty = false;
+            this.markFeatureCodeClean();
             return;
         }
 
-        const { type, key } = this.selectedItem;
+        const { type, key } = this._featureCodeEdit.item;
+        const selectedTag = this._featureCodeEdit.featureTag;
         let codeData: Babelfont.PossiblyAutomaticCode | undefined;
 
         if (type === 'prefix' && typeof key === 'string') {
@@ -10798,12 +10717,11 @@ class FontInfoManager {
             const features = font.features.features || [];
             if (
                 key < features.length &&
-                (this.selectedFeatureTag === null ||
-                    features[key][0] === this.selectedFeatureTag)
+                (selectedTag === null || features[key][0] === selectedTag)
             ) {
                 codeData = features[key][1];
             } else {
-                this.featureCodeDirty = false;
+                this.markFeatureCodeClean();
                 requestAnimationFrame(() =>
                     this.refreshVisibleFeatureContent()
                 );
@@ -10812,7 +10730,7 @@ class FontInfoManager {
         }
 
         if (!codeData) {
-            this.featureCodeDirty = false;
+            this.markFeatureCodeClean();
             return;
         }
 
@@ -10822,8 +10740,8 @@ class FontInfoManager {
         const nextAutomatic = false;
 
         if (newCode === previousCode) {
-            this.featureCodeDirty = false;
-            if (this.pendingModelSyncRefresh) {
+            this.markFeatureCodeClean();
+            if (this.hasPendingModelSyncRefresh('features')) {
                 requestAnimationFrame(() =>
                     this.refreshVisibleFeatureContent()
                 );
@@ -10850,7 +10768,7 @@ class FontInfoManager {
         if (!bridge || !path) {
             applyCode();
         }
-        this.featureCodeDirty = false;
+        this.markFeatureCodeClean();
 
         const autoCheckbox = document.getElementById(
             'feature-automatic-checkbox'
@@ -10929,7 +10847,7 @@ class FontInfoManager {
     }
 
     private getSelectedCodeHistoryTarget(): TransactionHistoryTarget | null {
-        if (!this.selectedItem) {
+        if (this._featureCodeEdit.kind === 'unselected') {
             return null;
         }
 
@@ -10938,7 +10856,7 @@ class FontInfoManager {
             return null;
         }
 
-        const { type, key } = this.selectedItem;
+        const { type, key } = this._featureCodeEdit.item;
         if (
             (type === 'prefix' || type === 'class') &&
             typeof key === 'string'
@@ -10957,11 +10875,11 @@ class FontInfoManager {
     }
 
     private getSelectedAutomaticFlagPath(): (string | number)[] | null {
-        if (!this.selectedItem) {
+        if (this._featureCodeEdit.kind === 'unselected') {
             return null;
         }
 
-        const { type, key } = this.selectedItem;
+        const { type, key } = this._featureCodeEdit.item;
         if (type === 'prefix' && typeof key === 'string') {
             return ['features', 'prefixes', key, 'automatic'];
         }
@@ -10978,11 +10896,11 @@ class FontInfoManager {
     }
 
     private getSelectedCodePath(): (string | number)[] | null {
-        if (!this.selectedItem) {
+        if (this._featureCodeEdit.kind === 'unselected') {
             return null;
         }
 
-        const { type, key } = this.selectedItem;
+        const { type, key } = this._featureCodeEdit.item;
         if (type === 'prefix' && typeof key === 'string') {
             return ['features', 'prefixes', key, 'code'];
         }
@@ -11011,10 +10929,10 @@ class FontInfoManager {
     }
 
     private setSelectedAutomatic(nextAutomatic: boolean, label: string) {
-        if (!this.selectedItem) return;
+        if (this._featureCodeEdit.kind === 'unselected') return;
         const codeData = this.codeDataFor(
-            this.selectedItem.type,
-            this.selectedItem.key
+            this._featureCodeEdit.item.type,
+            this._featureCodeEdit.item.key
         );
         if (!codeData) return;
 
@@ -11144,10 +11062,13 @@ class FontInfoManager {
                     const type = button.dataset.featuresType as FeatureItemType;
                     if (button.dataset.featuresAction === 'add') {
                         void this.addFeatureItem(type);
-                    } else if (this.selectedItem?.type === type) {
+                    } else if (
+                        this._featureCodeEdit.kind !== 'unselected' &&
+                        this._featureCodeEdit.item.type === type
+                    ) {
                         void this.deleteFeatureItem(
                             type,
-                            this.selectedItem.key
+                            this._featureCodeEdit.item.key
                         );
                     }
                 });
@@ -11160,21 +11081,30 @@ class FontInfoManager {
         this.featuresTab
             ?.querySelector('#feature-tag-issue-rename')
             ?.addEventListener('click', () => {
-                if (this.selectedItem?.type === 'feature') {
-                    this.startRenameItem('feature', this.selectedItem.key);
+                if (
+                    this._featureCodeEdit.kind !== 'unselected' &&
+                    this._featureCodeEdit.item.type === 'feature'
+                ) {
+                    this.startRenameItem(
+                        'feature',
+                        this._featureCodeEdit.item.key
+                    );
                 }
             });
         this.refreshStructureButtons();
     }
 
     private refreshStructureButtons() {
+        const selectedType =
+            this._featureCodeEdit.kind === 'unselected'
+                ? null
+                : this._featureCodeEdit.item.type;
         this.featuresTab
             ?.querySelectorAll<HTMLButtonElement>(
                 '[data-features-action="remove"]'
             )
             .forEach((button) => {
-                button.disabled =
-                    this.selectedItem?.type !== button.dataset.featuresType;
+                button.disabled = selectedType !== button.dataset.featuresType;
             });
     }
 
@@ -11236,8 +11166,9 @@ class FontInfoManager {
             return;
         }
         const tag =
-            this.selectedItem?.type === 'feature'
-                ? this.selectedFeatureTag
+            this._featureCodeEdit.kind !== 'unselected' &&
+            this._featureCodeEdit.item.type === 'feature'
+                ? this._featureCodeEdit.featureTag
                 : null;
         const check = tag === null ? null : validateFeatureTag(tag);
         const flagged = !!check && check.level !== 'ok';
@@ -11319,7 +11250,7 @@ class FontInfoManager {
         if (!font) return;
 
         // A pending code edit belongs to the item that is selected now.
-        if (this.featureCodeDirty) {
+        if (this._featureCodeEdit.kind === 'dirty-debouncing') {
             this.commitFeatureCodeChanges();
         }
 
@@ -11350,13 +11281,12 @@ class FontInfoManager {
             this.featureErrorIssue = null;
         }
 
-        this.selectedItem = null;
-        this.selectedFeatureTag = null;
+        this.transitionFeatureCodeEdit({ kind: 'unselected' });
         this.loadAllLists();
         if (options.select) {
             this.closePluginSettingsForm();
             this.selectItem(options.select.type, options.select.key, true);
-        } else if (!this.selectedItem) {
+        } else if (this._featureCodeEdit.kind === 'unselected') {
             this.clearEditor();
         }
     }
@@ -11398,9 +11328,10 @@ class FontInfoManager {
 
         const features = window.currentFontModel?.features?.features || [];
         const selected =
-            this.selectedItem?.type === 'feature' &&
-            typeof this.selectedItem.key === 'number'
-                ? this.selectedItem.key
+            this._featureCodeEdit.kind !== 'unselected' &&
+            this._featureCodeEdit.item.type === 'feature' &&
+            typeof this._featureCodeEdit.item.key === 'number'
+                ? this._featureCodeEdit.item.key
                 : -1;
         const index = selected >= 0 ? selected + 1 : features.length;
         const entry: [string, Babelfont.PossiblyAutomaticCode] = [

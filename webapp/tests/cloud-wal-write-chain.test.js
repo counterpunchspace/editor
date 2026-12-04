@@ -64,16 +64,24 @@ function session(gate = () => null) {
         holdStaged: jest.fn(),
         releaseStaged: jest.fn()
     };
-    live._walLoad = Promise.resolve();
+    live._transitionWalLoad({
+        kind: 'loading',
+        promise: Promise.resolve(),
+        attempts: 0,
+        retryTimer: null
+    });
     live._ensureWalLoaded = async () => {};
     const adapter = {
         noteOutboundWalReady: jest.fn(),
         sendForwardedUpdate: jest.fn()
     };
-    live._adapters.set('glyph:a', adapter);
-    live._adapters.set('font-core', {
-        noteOutboundWalReady: jest.fn(),
-        sendForwardedUpdate: jest.fn()
+    live._transportStates.set('glyph:a', { kind: 'socket', adapter: adapter });
+    live._transportStates.set('font-core', {
+        kind: 'socket',
+        adapter: {
+            noteOutboundWalReady: jest.fn(),
+            sendForwardedUpdate: jest.fn()
+        }
     });
     return { live, written, adapter };
 }
@@ -419,7 +427,9 @@ describe('a relay of a glyph without a socket is durable only once its HTTP row 
             settled = durable;
         });
         // Its queue place is taken at once.
-        expect(live._httpOutboxes.get('glyph:b').packets).toHaveLength(1);
+        expect(
+            live._outboxOfState(live._transportStates.get('glyph:b')).packets
+        ).toHaveLength(1);
         await new Promise((resolve) => setTimeout(resolve, 0));
         expect(settled).toBe(null);
         expect(written).toEqual([]);
@@ -441,7 +451,10 @@ describe('a relay of a glyph without a socket is durable only once its HTTP row 
             )
         ).resolves.toBe(false);
         // Never dropped: it stays queued, sendable in its place.
-        expect(live._httpOutboxes.get('glyph:b').packets[0].written).toBe(true);
+        expect(
+            live._outboxOfState(live._transportStates.get('glyph:b')).packets[0]
+                .written
+        ).toBe(true);
     });
 
     test('an HTTP row keeps call order with an own row of the same glyph', async () => {

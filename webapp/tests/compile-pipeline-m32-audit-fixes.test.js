@@ -22,8 +22,19 @@ describe('Mega-Round 32 compile-pipeline regressions', () => {
                 }
             };
             fc.isInitialized = true;
-            fc.workerDocumentsSeeded = true;
-            fc.workerCacheDocumentReady = true;
+            fc._workerDocCacheState = {
+                kind:
+                    fc.workerDocCacheState.kind === 'ready'
+                        ? 'ready'
+                        : 'mutating',
+                epoch: fc.workerDocCacheState.epoch,
+                replaceEpoch: fc.workerDocCacheState.replaceEpoch,
+                seeded: true,
+                inFlight: 0,
+                queuedMirrors: 0,
+                loadedIds: fc.workerDocCacheState.loadedIds ?? new Set()
+            };
+            fc.setWorkerCacheDocumentReady(true);
 
             let releasePrev;
             const prevPromise = new Promise((resolve) => {
@@ -136,7 +147,7 @@ describe('Mega-Round 32 compile-pipeline regressions', () => {
             };
             fontCompilation.worker = worker;
             fontCompilation.isInitialized = true;
-            fontCompilation.workerCacheDocumentReady = true;
+            fontCompilation.setWorkerCacheDocumentReady(true);
 
             const openPromise = requestOpenFontConversion({
                 filename: 'sample.glyphs',

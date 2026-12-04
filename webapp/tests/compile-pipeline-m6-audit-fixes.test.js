@@ -85,12 +85,14 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 postMessage: jest.fn((msg) => posted.push(msg))
             };
             compiler.isInitialized = true;
-            compiler.workerCacheDocumentReady = true;
-            compiler.workerDocumentsSeeded = true;
-            compiler.workerLoadedDocumentIds = new Set([
-                'font-core',
-                'glyph:a'
-            ]);
+            compiler.setWorkerCacheDocumentReady(true);
+            compiler._workerDocCacheState = {
+                kind: 'ready',
+                epoch: compiler.workerDocCacheState.epoch,
+                replaceEpoch: compiler.workerDocCacheState.replaceEpoch,
+                seeded: true,
+                loadedIds: new Set(['font-core', 'glyph:a'])
+            };
             return { compiler, posted };
         }
 
@@ -106,8 +108,12 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 type: 'seedYdoc',
                 state: new Uint8Array([1, 2, 3, 4])
             });
-            expect(compiler.pendingWorkerDocumentReplaces.size).toBe(0);
-            expect(compiler.pendingWorkerDocumentReaders.size).toBe(0);
+            expect(compiler._queuedWorkerDocumentReplaces.size).toBe(0);
+            expect(
+                Array.from(
+                    compiler._queuedWorkerDocumentReplaces.values()
+                ).filter((e) => Boolean(e.reader)).length
+            ).toBe(0);
             const seedId = compiler.worker.postMessage.mock.calls.at(-1)[0].id;
             compiler.handleWorkerMessage({
                 data: { id: seedId, type: 'seedYdoc', success: true }
@@ -127,11 +133,18 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                     data: { id: clearId, type: 'clearCache', success: true }
                 });
                 return clearPromise.then(() => {
-                    expect(compiler.pendingWorkerDocumentReplaces.size).toBe(0);
-                    expect(compiler.pendingWorkerDocumentReaders.size).toBe(0);
-                    expect(compiler.workerCacheDocumentReady).toBe(false);
-                    expect(compiler.workerDocumentsSeeded).toBe(false);
-                    expect(compiler.workerLoadedDocumentIds.size).toBe(0);
+                    expect(compiler._queuedWorkerDocumentReplaces.size).toBe(0);
+                    expect(
+                        Array.from(
+                            compiler._queuedWorkerDocumentReplaces.values()
+                        ).filter((e) => Boolean(e.reader)).length
+                    ).toBe(0);
+                    expect(compiler.hasWorkerCacheDocument()).toBe(false);
+                    expect(compiler.hasSeededWorkerDocuments()).toBe(false);
+                    expect(
+                        (compiler.workerDocCacheState.loadedIds ?? new Set())
+                            .size
+                    ).toBe(0);
 
                     compiler.enqueueWorkerDocumentReplace(
                         'glyph:c',
@@ -146,8 +159,12 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                     } finally {
                         errSpy.mockRestore();
                     }
-                    expect(compiler.pendingWorkerDocumentReplaces.size).toBe(0);
-                    expect(compiler.pendingWorkerDocumentReaders.size).toBe(0);
+                    expect(compiler._queuedWorkerDocumentReplaces.size).toBe(0);
+                    expect(
+                        Array.from(
+                            compiler._queuedWorkerDocumentReplaces.values()
+                        ).filter((e) => Boolean(e.reader)).length
+                    ).toBe(0);
                 });
             });
         });
@@ -155,9 +172,7 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
         test('requestOpenFontConversion resets fontCompilation worker document tracking before posting', async () => {
             const origWorker = fontCompilation.worker;
             const origInit = fontCompilation.isInitialized;
-            const origReady = fontCompilation.workerCacheDocumentReady;
-            const origSeeded = fontCompilation.workerDocumentsSeeded;
-            const origLoaded = fontCompilation.workerLoadedDocumentIds;
+            const origDocCacheState = fontCompilation._workerDocCacheState;
             const listeners = new Map();
             const fakeWorker = {
                 addEventListener: jest.fn((event, fn) => {
@@ -169,15 +184,20 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 }),
                 postMessage: jest.fn((msg) => {
                     // Readiness must already be cleared before the worker runs openFont.
-                    expect(fontCompilation.workerCacheDocumentReady).toBe(
+                    expect(fontCompilation.hasWorkerCacheDocument()).toBe(
                         false
                     );
-                    expect(fontCompilation.workerDocumentsSeeded).toBe(false);
-                    expect(fontCompilation.workerLoadedDocumentIds.size).toBe(
-                        0
+                    expect(fontCompilation.hasSeededWorkerDocuments()).toBe(
+                        false
                     );
                     expect(
-                        fontCompilation.pendingWorkerDocumentReplaces.size
+                        (
+                            fontCompilation.workerDocCacheState.loadedIds ??
+                            new Set()
+                        ).size
+                    ).toBe(0);
+                    expect(
+                        fontCompilation._queuedWorkerDocumentReplaces.size
                     ).toBe(0);
                     for (const fn of listeners.get('message') || []) {
                         fn({
@@ -193,12 +213,14 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
 
             fontCompilation.worker = fakeWorker;
             fontCompilation.isInitialized = true;
-            fontCompilation.workerCacheDocumentReady = true;
-            fontCompilation.workerDocumentsSeeded = true;
-            fontCompilation.workerLoadedDocumentIds = new Set([
-                'font-core',
-                'glyph:old'
-            ]);
+            fontCompilation.setWorkerCacheDocumentReady(true);
+            fontCompilation._workerDocCacheState = {
+                kind: 'ready',
+                epoch: fontCompilation.workerDocCacheState.epoch,
+                replaceEpoch: fontCompilation.workerDocCacheState.replaceEpoch,
+                seeded: true,
+                loadedIds: new Set(['font-core', 'glyph:old'])
+            };
             fontCompilation.enqueueWorkerDocumentReplace(
                 'glyph:old',
                 new Uint8Array([1, 2])
@@ -210,13 +232,11 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                     contents: '{"glyphs":[]}'
                 });
                 expect(json).toBe('{"glyphs":[]}');
-                expect(fontCompilation.workerCacheDocumentReady).toBe(false);
+                expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
             } finally {
                 fontCompilation.worker = origWorker;
                 fontCompilation.isInitialized = origInit;
-                fontCompilation.workerCacheDocumentReady = origReady;
-                fontCompilation.workerDocumentsSeeded = origSeeded;
-                fontCompilation.workerLoadedDocumentIds = origLoaded;
+                fontCompilation._workerDocCacheState = origDocCacheState;
                 fontCompilation.clearQueuedWorkerDocumentReplaces();
             }
         });
@@ -247,8 +267,16 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 })
             ).rejects.toThrow('DataCloneError');
 
-            expect(compiler.pendingStoreFontJsonPromise).toBeNull();
-            expect(compiler.pendingStoreFontJsonPayload).toBeNull();
+            expect(
+                compiler.storeFontJsonState.kind === 'storing'
+                    ? compiler.storeFontJsonState.promise
+                    : null
+            ).toBeNull();
+            expect(
+                compiler.storeFontJsonState.kind === 'storing'
+                    ? compiler.storeFontJsonState.fingerprint
+                    : null
+            ).toBeNull();
 
             // Retry with the exact same payload must post again rather than joining the failed promise.
             const retryRes = await compiler.sendMessage({
@@ -260,8 +288,24 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
             );
 
             // Sync throw on seedYdoc must also clear workerDocumentsSeeded / workerLoadedDocumentIds.
-            compiler.workerDocumentsSeeded = true;
-            compiler.workerLoadedDocumentIds = new Set(['font-core']);
+            compiler._workerDocCacheState = {
+                kind:
+                    compiler.workerDocCacheState.kind === 'ready'
+                        ? 'ready'
+                        : 'mutating',
+                epoch: compiler.workerDocCacheState.epoch,
+                replaceEpoch: compiler.workerDocCacheState.replaceEpoch,
+                seeded: true,
+                inFlight: 0,
+                queuedMirrors: 0,
+                loadedIds: compiler.workerDocCacheState.loadedIds ?? new Set()
+            };
+            if (compiler._workerDocCacheState.loadedIds) {
+                compiler._workerDocCacheState = {
+                    ...compiler._workerDocCacheState,
+                    loadedIds: new Set(['font-core'])
+                };
+            }
             compiler.worker.postMessage.mockImplementationOnce(() => {
                 throw cloneErr;
             });
@@ -271,8 +315,10 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                     state: new Uint8Array([1, 2, 3, 4])
                 })
             ).rejects.toThrow('DataCloneError');
-            expect(compiler.workerDocumentsSeeded).toBe(false);
-            expect(compiler.workerLoadedDocumentIds.size).toBe(0);
+            expect(compiler.hasSeededWorkerDocuments()).toBe(false);
+            expect(
+                (compiler.workerDocCacheState.loadedIds ?? new Set()).size
+            ).toBe(0);
         });
     });
 
@@ -392,12 +438,15 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
             const fontManager = require('../js/font-manager').default;
             fontManager.lastAppliedLivePreviewRevision = 420;
             fontManager.lastAppliedEditingRevision = 425;
-            fontManager.pendingFusedPreviewOverlay = {
-                layerUpdates: [],
-                changedGlyphs: ['a'],
-                nonGlyphChangeHints: [],
-                layerTargets: [],
-                invalidateLayoutClosure: false
+            fontManager._fusedPreviewOverlayState = {
+                kind: 'staged',
+                overlay: {
+                    layerUpdates: [],
+                    changedGlyphs: ['a'],
+                    nonGlyphChangeHints: [],
+                    layerTargets: [],
+                    invalidateLayoutClosure: false
+                }
             };
             fontManager._stagedLinkedPreview = {
                 updates: [],
@@ -408,7 +457,9 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
 
             expect(fontManager.lastAppliedLivePreviewRevision).toBe(-1);
             expect(fontManager.lastAppliedEditingRevision).toBe(-1);
-            expect(fontManager.pendingFusedPreviewOverlay).toBeNull();
+            expect(fontManager.fusedPreviewOverlayState).toEqual({
+                kind: 'empty'
+            });
             expect(fontManager._stagedLinkedPreview).toBeNull();
         });
     });

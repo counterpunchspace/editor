@@ -63,12 +63,20 @@ describe('Mega-Round 28 collab audit fixes (#1374)', () => {
             expect(adapter.status).toBe('error');
             expect(statuses).toEqual([]);
             expect(adapter._ws).toBeNull();
-            expect(adapter._reconnectTimer).toBeNull();
+            expect(
+                adapter.connectionLifecycleState.kind === 'reconnecting'
+                    ? adapter.connectionLifecycleState.timer
+                    : null
+            ).toBeNull();
 
             // _scheduleReconnect is a no-op while _signedOut is true
             adapter._reconnectForbidden = false;
             adapter._scheduleReconnect();
-            expect(adapter._reconnectTimer).toBeNull();
+            expect(
+                adapter.connectionLifecycleState.kind === 'reconnecting'
+                    ? adapter.connectionLifecycleState.timer
+                    : null
+            ).toBeNull();
 
             // Same for markAccessRevoked
             const adapter2 = new CloudAdapter({
@@ -86,7 +94,11 @@ describe('Mega-Round 28 collab audit fixes (#1374)', () => {
             expect(adapter2.status).toBe('error');
             expect(statuses).toEqual([]);
             expect(adapter2._ws).toBeNull();
-            expect(adapter2._reconnectTimer).toBeNull();
+            expect(
+                adapter2.connectionLifecycleState.kind === 'reconnecting'
+                    ? adapter2.connectionLifecycleState.timer
+                    : null
+            ).toBeNull();
 
             adapter.disconnect();
             adapter2.disconnect();
@@ -120,20 +132,39 @@ describe('Mega-Round 28 collab audit fixes (#1374)', () => {
             // (a) Pending connect retry timer is cancelled on 401 sign-out
             session._desiredDocumentIds.add('font-deps');
             session._scheduleConnectRetry('font-deps');
-            expect(session._connectRetryTimers.has('font-deps')).toBe(true);
+            expect(
+                session.getGlyphTransportState('font-deps')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('font-deps').retryTimer !==
+                        null
+            ).toBe(true);
 
             await expect(session._fetchFreshCredentials()).rejects.toThrow(
                 '401'
             );
-            expect(session._signedOut).toBe(true);
-            expect(session._connectRetryTimers.size).toBe(0);
+            expect(
+                session.sessionLifecycleState.kind === 'signed-out' ||
+                    session.sessionLifecycleState.kind === 'resuming-sign-in'
+            ).toBe(true);
+            expect(
+                [...session._transportStates.values()].filter(
+                    (s) => s.kind === 'connecting' && s.retryTimer !== null
+                ).length
+            ).toBe(0);
 
             // _scheduleConnectRetry refuses to arm while signed out
             session._scheduleConnectRetry('font-deps');
-            expect(session._connectRetryTimers.size).toBe(0);
+            expect(
+                [...session._transportStates.values()].filter(
+                    (s) => s.kind === 'connecting' && s.retryTimer !== null
+                ).length
+            ).toBe(0);
 
             // (b) Dropping a non-resident room from desired clears its retry timer & error
-            session._signedOut = false;
+            session._transitionSessionLifecycle({
+                kind: 'active',
+                writeAccess: 'writable'
+            });
             session._readyOnce = true;
             session._reportedConnected = true;
             const fakeCore = {
@@ -148,17 +179,35 @@ describe('Mega-Round 28 collab audit fixes (#1374)', () => {
                 clearVisibleRebaselineNeeded: jest.fn(),
                 disconnect: jest.fn()
             };
-            session._adapters.set('font-core', fakeCore);
-            session._adapters.set('font-deps', fakeDeps);
+            session._transportStates.set('font-core', {
+                kind: 'socket',
+                adapter: fakeCore
+            });
+            session._transportStates.set('font-deps', {
+                kind: 'socket',
+                adapter: fakeDeps
+            });
             session._desiredDocumentIds.add('catalog:0');
             session._scheduleConnectRetry('catalog:0');
-            session._erroredDocuments.set('catalog:0', 'room failed');
-            expect(session._connectRetryTimers.has('catalog:0')).toBe(true);
+            session._setErrorEntry('catalog:0', 'room failed');
+            expect(
+                session.getGlyphTransportState('catalog:0')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('catalog:0').retryTimer !==
+                        null
+            ).toBe(true);
             statuses.length = 0;
 
             await session.syncLiveDocumentIds([]);
-            expect(session._connectRetryTimers.has('catalog:0')).toBe(false);
-            expect(session._erroredDocuments.has('catalog:0')).toBe(false);
+            expect(
+                session.getGlyphTransportState('catalog:0')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('catalog:0').retryTimer !==
+                        null
+            ).toBe(false);
+            expect(session._getErrorEntry('catalog:0') !== undefined).toBe(
+                false
+            );
             expect(statuses).toContainEqual({
                 status: 'connected',
                 detail: undefined
@@ -286,25 +335,40 @@ describe('Mega-Round 28 collab audit fixes (#1374)', () => {
             assetId: 'asset-1',
             documentId: 'font-core'
         });
-        adapter._partedOutbound = {
-            ws: null,
-            packet: { update: new Uint8Array([1]) },
-            parts: [],
-            baseTransactionId: 'tx-1',
-            next: 0,
-            inFlightSeq: null,
-            tailFullRetries: 0,
-            retryTimer: setTimeout(timerSpy, 1000)
-        };
+        adapter._transitionOutboundQueue({
+            kind: 'sending-parted',
+            parted: {
+                ws: null,
+                packet: { update: new Uint8Array([1]) },
+                parts: [],
+                baseTransactionId: 'tx-1',
+                next: 0,
+                inFlightSeq: null,
+                tailFullRetries: 0,
+                retryTimer: setTimeout(timerSpy, 1000)
+            }
+        });
         adapter._clearPartedOutbound();
-        expect(adapter._partedOutbound).toBeNull();
+        expect(
+            adapter.outboundQueueState.kind === 'sending-parted'
+                ? adapter.outboundQueueState.parted
+                : null
+        ).toBeNull();
         jest.advanceTimersByTime(2000);
         expect(timerSpy).not.toHaveBeenCalled();
 
         const scheduled = [];
         const host = {
-            _glyphCatchUpAgain: new Set(['glyph:g1', 'glyph:g2']),
-            _glyphCatchUpInFlight: new Set(),
+            _glyphCatchUpStates: new Map([
+                [
+                    'glyph:g1',
+                    { kind: 'rerun-queued', attempts: 0, forceBody: false }
+                ],
+                [
+                    'glyph:g2',
+                    { kind: 'rerun-queued', attempts: 0, forceBody: false }
+                ]
+            ]),
             _scheduleResidentClosureHydration: jest.fn(),
             _scheduleGlyphCatchUpRetry: (ids) => scheduled.push(...ids)
         };

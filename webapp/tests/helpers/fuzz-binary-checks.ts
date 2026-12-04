@@ -919,10 +919,25 @@ export async function collectBinaryFacts(
                             }
                         }
                     }
-                    const adapters: Map<string, any> | undefined =
-                        session._adapters;
-                    if (adapters) {
-                        for (const [docId, adapter] of adapters) {
+                    const adapterEntries: Array<[string, any]> = [];
+                    if (states) {
+                        for (const [docId, st] of states) {
+                            if (
+                                (st?.kind === 'socket' ||
+                                    st?.kind === 'draining' ||
+                                    st?.kind === 'connecting') &&
+                                st.adapter
+                            ) {
+                                adapterEntries.push([docId, st.adapter]);
+                            }
+                        }
+                    } else if (session._adapters) {
+                        for (const [docId, adapter] of session._adapters) {
+                            adapterEntries.push([docId, adapter]);
+                        }
+                    }
+                    if (adapterEntries.length > 0) {
+                        for (const [docId, adapter] of adapterEntries) {
                             const lc = adapter?.connectionLifecycleState;
                             if (lc && lc.kind !== 'live') {
                                 problems.push(
@@ -948,6 +963,34 @@ export async function collectBinaryFacts(
                                 problems.push(
                                     `adapter[${docId}].initialSync=${initSync.kind}`
                                 );
+                            }
+                            const transferActivity =
+                                adapter?.transferActivityState ??
+                                adapter?._transferActivityState;
+                            if (
+                                transferActivity &&
+                                transferActivity.kind !== 'idle'
+                            ) {
+                                problems.push(
+                                    `adapter[${docId}].transferActivity=${transferActivity.kind}`
+                                );
+                            }
+                            const workerRebaseline =
+                                adapter?.workerRebaselineState ??
+                                adapter?._workerRebaselineState;
+                            if (workerRebaseline) {
+                                if (workerRebaseline.kind !== 'idle') {
+                                    problems.push(
+                                        `adapter[${docId}].workerRebaseline=${workerRebaseline.kind}`
+                                    );
+                                } else if (
+                                    workerRebaseline.needsVisibleRebaseline ===
+                                    true
+                                ) {
+                                    problems.push(
+                                        `adapter[${docId}].workerRebaseline=needs-visible-rebaseline`
+                                    );
+                                }
                             }
                             if (docId === 'font-core') {
                                 const revFeed =
@@ -1022,6 +1065,89 @@ export async function collectBinaryFacts(
                         }
                     }
                 }
+                const fm = w.fontManager;
+                if (fm) {
+                    const workerMirror =
+                        fm.workerMirrorState ?? fm._workerMirrorState;
+                    if (workerMirror && workerMirror.kind !== 'synced') {
+                        problems.push(
+                            `fontManager.workerMirror=${workerMirror.kind}`
+                        );
+                    }
+                    const persistFailure =
+                        fm.cloudPersistFailureState ??
+                        fm._cloudPersistFailureState;
+                    if (persistFailure && persistFailure.kind !== 'ok') {
+                        problems.push(
+                            `fontManager.cloudPersistFailure=${persistFailure.kind}`
+                        );
+                    }
+                    const badgeDelay =
+                        fm.cloudBadgeDelayState ?? fm._cloudBadgeDelayState;
+                    if (badgeDelay && badgeDelay.kind !== 'idle') {
+                        problems.push(
+                            `fontManager.cloudBadgeDelay=${badgeDelay.kind}`
+                        );
+                    }
+                    const fusedPreview =
+                        fm.fusedPreviewOverlayState ??
+                        fm._fusedPreviewOverlayState;
+                    if (fusedPreview && fusedPreview.kind !== 'empty') {
+                        problems.push(
+                            `fontManager.fusedPreviewOverlay=${fusedPreview.kind}`
+                        );
+                    }
+                    const compileRunner =
+                        fm.editingCompileRunnerState ??
+                        fm._editingCompileRunnerState;
+                    if (compileRunner) {
+                        if (compileRunner.kind !== 'idle') {
+                            problems.push(
+                                `fontManager.editingCompileRunner=${compileRunner.kind}`
+                            );
+                        }
+                        if (compileRunner.lastSkippedNotReady === true) {
+                            problems.push(
+                                'fontManager.editingCompileRunner.lastSkippedNotReady=true'
+                            );
+                        }
+                    }
+                }
+                const autoCompile = w.autoCompileManager?.getStatus?.() || null;
+                if (autoCompile?.isCurrentRequestFailureLatched === true) {
+                    problems.push('autoCompile.failureLatched=true');
+                }
+                const oe = w.glyphCanvas?.outlineEditor;
+                if (oe) {
+                    const kpc =
+                        oe.keyboardPreviewCommitState ??
+                        oe._keyboardPreviewCommitState;
+                    if (kpc) {
+                        if (kpc.kind !== 'idle') {
+                            problems.push(
+                                `outlineEditor.keyboardPreviewCommit=${kpc.kind}`
+                            );
+                        } else if (
+                            kpc.guard != null ||
+                            kpc.sidebearingActive === true
+                        ) {
+                            problems.push(
+                                'outlineEditor.keyboardPreviewCommit=idle(dirty)'
+                            );
+                        }
+                    }
+                    for (const [gateName, gate] of [
+                        ['sidebearingPreviewGate', oe._sidebearingPreviewGate],
+                        ['anchorPreviewGate', oe._anchorPreviewGate],
+                        ['outlinePreviewGate', oe._outlinePreviewGate]
+                    ] as const) {
+                        if (gate?.state && gate.state.kind !== 'idle') {
+                            problems.push(
+                                `outlineEditor.${gateName}=${gate.state.kind}`
+                            );
+                        }
+                    }
+                }
                 return problems;
             };
             if (onlyStateMachines) {
@@ -1042,7 +1168,12 @@ export async function collectBinaryFacts(
                 if (!fm.currentFont.needsRecompile) {
                     return true;
                 }
-                return !!fm.editingFont && !autoCompileStatus?.isCompiling;
+                return (
+                    !!fm.editingFont &&
+                    !autoCompileStatus?.isCompiling &&
+                    !autoCompileStatus?.loopRunning &&
+                    fm.editingCompileRunnerState?.kind !== 'running'
+                );
             };
             const awaitCompileReadyIfNeeded = async (): Promise<void> => {
                 if (!awaitCompileReady || isCompileReady()) {

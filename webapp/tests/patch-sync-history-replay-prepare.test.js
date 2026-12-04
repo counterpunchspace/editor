@@ -126,8 +126,9 @@ describe('undo refused before anything is written', () => {
         expect(familyName()).toBe('Changed');
         const glyphId = engine._glyphIdByName.get('A');
         // The glyph's document went away (it can only be loaded again).
-        engine._glyphDocs.get(glyphId).destroy();
-        engine._glyphDocs.delete(glyphId);
+        engine.getGlyphShardState(glyphId).doc.destroy();
+        engine._glyphShards.delete(glyphId);
+        engine._liveGlyphLruOrder.delete(glyphId);
         const logLength = engine.getChangeLog().length;
 
         expect(engine.undo()).toBeNull();

@@ -374,28 +374,31 @@ export type OutboundQueueState =
  * Leaving `reconnecting` or `authenticating` cancels its timer automatically;
  * once `stopped`, reconnect and browser network handlers are no-ops.
  */
+type ActiveLifecycleFields = {
+    generation: number;
+    abortController?: AbortController | null;
+    staleAccessPending?: boolean;
+};
+
 export type ConnectionLifecycleState =
-    | { kind: 'disconnected'; generation: number }
-    | { kind: 'connecting'; generation: number }
-    | {
+    | ({ kind: 'disconnected' } & ActiveLifecycleFields)
+    | ({ kind: 'connecting' } & ActiveLifecycleFields)
+    | ({
           kind: 'authenticating';
-          generation: number;
           authTimer: ReturnType<typeof setTimeout> | null;
           authStartedAt: number;
-      }
-    | { kind: 'syncing'; generation: number }
-    | { kind: 'live'; generation: number }
-    | {
+      } & ActiveLifecycleFields)
+    | ({ kind: 'syncing' } & ActiveLifecycleFields)
+    | ({ kind: 'live' } & ActiveLifecycleFields)
+    | ({
           kind: 'reconnecting';
-          generation: number;
           attempt: number;
           timer: ReturnType<typeof setTimeout> | null;
-      }
-    | {
+      } & ActiveLifecycleFields)
+    | ({
           kind: 'error';
-          generation: number;
           detail?: string;
-      }
+      } & ActiveLifecycleFields)
     | {
           kind: 'stopped';
           reason:
@@ -531,8 +534,6 @@ export class CloudAdapter implements FileSystemAdapter {
     private _lastStatusDetail: string | undefined;
     private _lastClose: CloudAccessCloseEvent | null = null;
     private _lastServerError: CloudAccessServerError | null = null;
-    /** One-shot flag set on `Access epoch is stale`; cleared once consumed. */
-    private _staleAccessPending = false;
     private _assetRoles = new Map<string, CloudAssetRole>();
     private _initialSyncState: InitialSyncState = { kind: 'idle' };
     /** Sockets that finished their initial sync, for close traces. */
@@ -625,7 +626,6 @@ export class CloudAdapter implements FileSystemAdapter {
     private readonly _transientRefusedSeqs = new Set<number>();
     private _serverBusyCount = 0;
     private _documentId: string;
-    private _connectAbortController: AbortController | null = null;
     private _lastSyncCollaborationMessages:
         CollaborationMessageEnvelope[] | undefined;
 
@@ -661,14 +661,32 @@ export class CloudAdapter implements FileSystemAdapter {
         return this._lifecycleState;
     }
 
+    get isStaleAccessPending(): boolean {
+        return (
+            this._lifecycleState.kind !== 'stopped' &&
+            this._lifecycleState.staleAccessPending === true
+        );
+    }
+
+    private _setStaleAccessPending(pending: boolean): void {
+        if (this._lifecycleState.kind !== 'stopped') {
+            this._lifecycleState.staleAccessPending = pending;
+        }
+    }
+
+    private _connectAbortSignal(): AbortSignal | undefined {
+        return this._lifecycleState.kind !== 'stopped'
+            ? this._lifecycleState.abortController?.signal
+            : undefined;
+    }
+
     /**
      * True when this adapter received a recoverable auth error (`stale-access` /
      * `token-expired`) and is scheduled to reconnect with a forced token refresh.
      */
     get hasRecoverableAuthRetryPending(): boolean {
         return (
-            this._staleAccessPending &&
-            !this._isStopped() &&
+            this.isStaleAccessPending &&
             this._pendingTerminalCloseDetail === null
         );
     }
@@ -685,20 +703,7 @@ export class CloudAdapter implements FileSystemAdapter {
         return this._workerRebaselineState;
     }
 
-    private get _transferIdleTimer(): ReturnType<typeof setTimeout> | null {
-        return this._transferActivityState.kind === 'active'
-            ? this._transferActivityState.timer
-            : null;
-    }
-
-    private get _needsVisibleRebaseline(): boolean {
-        return (
-            this._workerRebaselineState.kind === 'rebaselining-visible' ||
-            this._workerRebaselineState.needsVisibleRebaseline
-        );
-    }
-
-    private set _needsVisibleRebaseline(needed: boolean) {
+    private _setNeedsVisibleRebaseline(needed: boolean): void {
         const state = this._workerRebaselineState;
         if (state.kind === 'rebaselining-visible') {
             if (!needed) {
@@ -732,68 +737,6 @@ export class CloudAdapter implements FileSystemAdapter {
         return this._glyphRevisionFeedState;
     }
 
-    private get _glyphRevisionSeq(): number {
-        return this._glyphRevisionFeedState.seq;
-    }
-
-    private set _glyphRevisionSeq(seq: number) {
-        this._glyphRevisionFeedState.seq = seq;
-    }
-
-    private get _glyphRevisionRequestInFlight(): boolean {
-        return this._glyphRevisionFeedState.requestInFlight;
-    }
-
-    private set _glyphRevisionRequestInFlight(inFlight: boolean) {
-        this._glyphRevisionFeedState.requestInFlight = inFlight;
-    }
-
-    private get _glyphRevisionSnapshotApplied(): boolean {
-        return this._glyphRevisionFeedState.kind === 'live';
-    }
-
-    private set _glyphRevisionSnapshotApplied(applied: boolean) {
-        const state = this._glyphRevisionFeedState;
-        if (applied && state.kind === 'collecting-snapshot') {
-            this._glyphRevisionFeedState = {
-                kind: 'live',
-                seq: state.seq,
-                requestInFlight: state.requestInFlight
-            };
-        } else if (!applied && state.kind === 'live') {
-            this._glyphRevisionFeedState = {
-                kind: 'collecting-snapshot',
-                seq: state.seq,
-                requestInFlight: state.requestInFlight,
-                pages: []
-            };
-        }
-    }
-
-    private get _glyphRevisionSnapshotPages(): Array<{
-        glyphId: string;
-        revision: string;
-    }> {
-        return this._glyphRevisionFeedState.kind === 'collecting-snapshot'
-            ? this._glyphRevisionFeedState.pages
-            : [];
-    }
-
-    private set _glyphRevisionSnapshotPages(
-        pages: Array<{ glyphId: string; revision: string }>
-    ) {
-        if (this._glyphRevisionFeedState.kind === 'collecting-snapshot') {
-            this._glyphRevisionFeedState.pages = pages;
-        } else if (pages.length > 0) {
-            this._glyphRevisionFeedState = {
-                kind: 'collecting-snapshot',
-                seq: this._glyphRevisionFeedState.seq,
-                requestInFlight: this._glyphRevisionFeedState.requestInFlight,
-                pages
-            };
-        }
-    }
-
     private _transitionInitialSync(next: InitialSyncState): void {
         const prev = this._initialSyncState;
         if (prev === next) {
@@ -824,194 +767,34 @@ export class CloudAdapter implements FileSystemAdapter {
             : null;
     }
 
-    private get _initialSyncTimer(): ReturnType<typeof setTimeout> | null {
-        return this._currentInitialSyncTimer();
+    private _isInboundHalted(): boolean {
+        return this._initialSyncState.kind === 'halted';
     }
 
-    private set _initialSyncTimer(timer: ReturnType<typeof setTimeout> | null) {
+    private _isInitialServerStateApplied(): boolean {
         const state = this._initialSyncState;
-        if (timer === null) {
-            if (
-                state.kind === 'awaiting-pages' ||
-                state.kind === 'receiving-page'
-            ) {
-                state.timer = null;
-            }
-            return;
-        }
-        if (
-            state.kind === 'awaiting-pages' ||
-            state.kind === 'receiving-page'
-        ) {
-            state.timer = timer;
-            return;
-        }
-        if (state.kind === 'idle') {
-            this._transitionInitialSync({
-                kind: 'awaiting-pages',
-                timer,
-                serverStateApplied: false
-            });
-            return;
-        }
-        clearTimeout(timer);
+        return (
+            (state.kind === 'awaiting-pages' ||
+                state.kind === 'receiving-page' ||
+                state.kind === 'synced') &&
+            state.serverStateApplied
+        );
     }
 
-    private get _hasSynced(): boolean {
-        return this._initialSyncState.kind === 'synced';
-    }
-
-    private set _hasSynced(synced: boolean) {
-        if (synced) {
-            if (this._initialSyncState.kind !== 'synced') {
-                const applied =
-                    this._initialSyncState.kind === 'awaiting-pages' ||
-                    this._initialSyncState.kind === 'receiving-page'
-                        ? this._initialSyncState.serverStateApplied
-                        : false;
-                this._transitionInitialSync({
-                    kind: 'synced',
-                    serverStateApplied: applied
-                });
-            }
-        } else if (this._initialSyncState.kind === 'synced') {
-            this._transitionInitialSync({ kind: 'idle' });
-        }
-    }
-
-    private get _initialServerStateApplied(): boolean {
+    private _markInitialServerStateApplied(): void {
         const state = this._initialSyncState;
         if (
             state.kind === 'awaiting-pages' ||
             state.kind === 'receiving-page' ||
             state.kind === 'synced'
         ) {
-            return state.serverStateApplied;
-        }
-        return false;
-    }
-
-    private set _initialServerStateApplied(applied: boolean) {
-        const state = this._initialSyncState;
-        if (
-            state.kind === 'awaiting-pages' ||
-            state.kind === 'receiving-page' ||
-            state.kind === 'synced'
-        ) {
-            state.serverStateApplied = applied;
-        } else if (applied && state.kind === 'idle') {
+            state.serverStateApplied = true;
+        } else if (state.kind === 'idle') {
             this._transitionInitialSync({
                 kind: 'awaiting-pages',
                 timer: null,
                 serverStateApplied: true
             });
-        }
-    }
-
-    /** Thin compatibility projection for tests; synced implies durable. */
-    private get _initialSyncDurable(): boolean {
-        return this._initialSyncState.kind === 'synced';
-    }
-
-    private set _initialSyncDurable(durable: boolean) {
-        if (!durable && this._initialSyncState.kind === 'synced') {
-            this._transitionInitialSync({ kind: 'idle' });
-        }
-    }
-
-    private get _pendingSyncPageMeta(): SyncPageMeta | null {
-        return this._initialSyncState.kind === 'receiving-page'
-            ? this._initialSyncState.meta
-            : null;
-    }
-
-    private set _pendingSyncPageMeta(meta: SyncPageMeta | null) {
-        const state = this._initialSyncState;
-        if (meta === null) {
-            if (state.kind === 'receiving-page') {
-                state.meta = null;
-            }
-            return;
-        }
-        if (state.kind === 'receiving-page') {
-            state.meta = meta;
-            return;
-        }
-        this._transitionInitialSync({
-            kind: 'receiving-page',
-            timer: this._currentInitialSyncTimer(),
-            meta,
-            tailFrames: [],
-            checkpointLogId: 0,
-            serverStateApplied: this._initialServerStateApplied
-        });
-    }
-
-    private get _pendingTailFrames(): SyncTailFrame[] | null {
-        return this._initialSyncState.kind === 'receiving-page'
-            ? this._initialSyncState.tailFrames
-            : null;
-    }
-
-    private set _pendingTailFrames(frames: SyncTailFrame[] | null) {
-        const state = this._initialSyncState;
-        if (frames === null) {
-            if (state.kind === 'receiving-page') {
-                this._transitionInitialSync({
-                    kind: 'awaiting-pages',
-                    timer: state.timer,
-                    serverStateApplied: state.serverStateApplied
-                });
-            }
-            return;
-        }
-        if (state.kind === 'receiving-page') {
-            state.tailFrames = frames;
-            return;
-        }
-        this._transitionInitialSync({
-            kind: 'receiving-page',
-            timer: this._currentInitialSyncTimer(),
-            meta: null,
-            tailFrames: frames,
-            checkpointLogId: 0,
-            serverStateApplied: this._initialServerStateApplied
-        });
-    }
-
-    private get _pendingPageCheckpointLogId(): number {
-        return this._initialSyncState.kind === 'receiving-page'
-            ? this._initialSyncState.checkpointLogId
-            : 0;
-    }
-
-    private set _pendingPageCheckpointLogId(logId: number) {
-        const state = this._initialSyncState;
-        if (state.kind === 'receiving-page') {
-            state.checkpointLogId = logId;
-            return;
-        }
-        if (logId !== 0) {
-            this._transitionInitialSync({
-                kind: 'receiving-page',
-                timer: this._currentInitialSyncTimer(),
-                meta: null,
-                tailFrames: [],
-                checkpointLogId: logId,
-                serverStateApplied: this._initialServerStateApplied
-            });
-        }
-    }
-
-    private get _inboundHaltedUntilReconnect(): boolean {
-        return this._initialSyncState.kind === 'halted';
-    }
-
-    private set _inboundHaltedUntilReconnect(halted: boolean) {
-        if (halted) {
-            this._transitionInitialSync({ kind: 'halted' });
-        } else if (this._initialSyncState.kind === 'halted') {
-            this._transitionInitialSync({ kind: 'idle' });
         }
     }
 
@@ -1064,6 +847,24 @@ export class CloudAdapter implements FileSystemAdapter {
                 prev.authTimer = null;
             }
         }
+        if (prev.kind !== 'stopped') {
+            if (next.kind === 'stopped') {
+                prev.abortController?.abort(next.reason);
+            } else {
+                if (
+                    next.abortController === undefined &&
+                    prev.abortController
+                ) {
+                    next.abortController = prev.abortController;
+                }
+                if (
+                    next.staleAccessPending === undefined &&
+                    prev.staleAccessPending
+                ) {
+                    next.staleAccessPending = true;
+                }
+            }
+        }
         this._lifecycleState = next;
         if (next.kind === 'stopped') {
             this._transitionTransferActivity({ kind: 'idle' });
@@ -1073,38 +874,15 @@ export class CloudAdapter implements FileSystemAdapter {
         }
     }
 
-    private get _authenticationTimer(): ReturnType<typeof setTimeout> | null {
-        return this._lifecycleState.kind === 'authenticating'
-            ? this._lifecycleState.authTimer
-            : null;
-    }
-
-    private set _authenticationTimer(
-        timer: ReturnType<typeof setTimeout> | null
-    ) {
-        if (this._lifecycleState.kind === 'authenticating') {
-            this._lifecycleState.authTimer = timer;
-            return;
-        }
-        if (timer !== null) {
-            clearTimeout(timer);
-        }
-    }
-
-    private get _authenticationStartedAt(): number {
-        return this._lifecycleState.kind === 'authenticating'
-            ? this._lifecycleState.authStartedAt
-            : 0;
-    }
-
-    private set _authenticationStartedAt(startedAt: number) {
-        if (this._lifecycleState.kind === 'authenticating') {
-            this._lifecycleState.authStartedAt = startedAt;
-        }
-    }
-
     private _isStopped(): boolean {
         return this._lifecycleState.kind === 'stopped';
+    }
+
+    private _isDestroyed(): boolean {
+        return (
+            this._lifecycleState.kind === 'stopped' &&
+            this._lifecycleState.reason === 'destroyed'
+        );
     }
 
     private _currentInFlightPackets(): CloudOutboundUpdatePacket[] {
@@ -1160,31 +938,7 @@ export class CloudAdapter implements FileSystemAdapter {
         }
     }
 
-    // ── Compatibility projections for tests & host mixins ────────
-
-    private get _status(): CloudConnectionStatus {
-        const lifecycle = this._lifecycleState;
-        if (lifecycle.kind === 'stopped') {
-            return lifecycle.reason === 'destroyed' ? 'disconnected' : 'error';
-        }
-        switch (lifecycle.kind) {
-            case 'disconnected':
-                return 'disconnected';
-            case 'connecting':
-            case 'reconnecting':
-                return 'connecting';
-            case 'authenticating':
-                return 'authenticating';
-            case 'syncing':
-                return 'syncing';
-            case 'live':
-                return 'connected';
-            case 'error':
-                return 'error';
-        }
-    }
-
-    private set _status(status: CloudConnectionStatus) {
+    private _applyStatusToLifecycle(status: CloudConnectionStatus): void {
         if (this._lifecycleState.kind === 'stopped') {
             return;
         }
@@ -1231,312 +985,13 @@ export class CloudAdapter implements FileSystemAdapter {
         }
     }
 
-    private get _destroyed(): boolean {
-        return (
-            this._lifecycleState.kind === 'stopped' &&
-            this._lifecycleState.reason === 'destroyed'
-        );
-    }
-
-    private set _destroyed(destroyed: boolean) {
-        if (destroyed) {
-            this._transitionLifecycle({
-                kind: 'stopped',
-                reason: 'destroyed',
-                detail: null
-            });
-        } else if (
-            this._lifecycleState.kind === 'stopped' &&
-            this._lifecycleState.reason === 'destroyed'
-        ) {
-            this._transitionLifecycle({
-                kind: 'disconnected',
-                generation: this._connectGenerationCounter
-            });
-        }
-    }
-
-    private get _accessRevoked(): boolean {
-        return (
-            this._lifecycleState.kind === 'stopped' &&
-            this._lifecycleState.reason === 'access-revoked'
-        );
-    }
-
-    private set _accessRevoked(revoked: boolean) {
-        if (revoked) {
-            this._transitionLifecycle({
-                kind: 'stopped',
-                reason: 'access-revoked',
-                detail: 'Access revoked'
-            });
-        } else if (
-            this._lifecycleState.kind === 'stopped' &&
-            this._lifecycleState.reason === 'access-revoked'
-        ) {
-            this._transitionLifecycle({
-                kind: 'disconnected',
-                generation: this._connectGenerationCounter
-            });
-        }
-    }
-
-    private get _signedOut(): boolean {
-        return (
-            this._lifecycleState.kind === 'stopped' &&
-            this._lifecycleState.reason === 'signed-out'
-        );
-    }
-
-    private set _signedOut(signedOut: boolean) {
-        if (signedOut) {
-            this._transitionLifecycle({
-                kind: 'stopped',
-                reason: 'signed-out',
-                detail: CLOUD_SIGNED_OUT_MESSAGE
-            });
-        } else if (
-            this._lifecycleState.kind === 'stopped' &&
-            this._lifecycleState.reason === 'signed-out'
-        ) {
-            this._transitionLifecycle({
-                kind: 'disconnected',
-                generation: this._connectGenerationCounter
-            });
-        }
-    }
-
-    private get _reconnectForbidden(): boolean {
-        return (
-            this._lifecycleState.kind === 'stopped' &&
-            this._lifecycleState.reason !== 'destroyed'
-        );
-    }
-
-    private set _reconnectForbidden(forbidden: boolean) {
-        if (forbidden) {
-            if (this._lifecycleState.kind !== 'stopped') {
-                this._transitionLifecycle({
-                    kind: 'stopped',
-                    reason: 'reconnect-forbidden',
-                    detail: this._pendingTerminalCloseDetail
-                });
-            }
-        } else if (
-            this._lifecycleState.kind === 'stopped' &&
-            this._lifecycleState.reason === 'reconnect-forbidden'
-        ) {
-            this._transitionLifecycle({
-                kind: 'disconnected',
-                generation: this._connectGenerationCounter
-            });
-        }
-    }
-
-    private get _reconnectTimer(): ReturnType<typeof setTimeout> | null {
-        return this._lifecycleState.kind === 'reconnecting'
-            ? this._lifecycleState.timer
-            : null;
-    }
-
-    private set _reconnectTimer(timer: ReturnType<typeof setTimeout> | null) {
-        if (timer === null) {
-            this._clearReconnectTimer();
-            return;
-        }
-        if (this._lifecycleState.kind === 'stopped') {
-            clearTimeout(timer);
-            return;
-        }
-        this._transitionLifecycle({
-            kind: 'reconnecting',
-            generation: this._connectGenerationCounter,
-            attempt: this._reconnectAttemptCount,
-            timer
-        });
-    }
-
-    private get _reconnectAttempt(): number {
-        return this._lifecycleState.kind === 'reconnecting'
-            ? this._lifecycleState.attempt
-            : this._reconnectAttemptCount;
-    }
-
-    private set _reconnectAttempt(attempt: number) {
-        this._reconnectAttemptCount = attempt;
-        if (this._lifecycleState.kind === 'reconnecting') {
-            this._lifecycleState.attempt = attempt;
-        }
-    }
-
-    private get _connectGeneration(): number {
-        return this._connectGenerationCounter;
-    }
-
-    private set _connectGeneration(generation: number) {
-        this._connectGenerationCounter = generation;
-        if (this._lifecycleState.kind !== 'stopped') {
-            this._lifecycleState.generation = generation;
-        }
-    }
-
-    private get _terminalCloseDetail(): string | null {
-        return this._pendingTerminalCloseDetail;
-    }
-
-    private set _terminalCloseDetail(detail: string | null) {
-        this._pendingTerminalCloseDetail = detail;
-    }
-
-    private get _inFlightPackets(): CloudOutboundUpdatePacket[] {
-        return this._currentInFlightPackets();
-    }
-
-    private set _inFlightPackets(packets: CloudOutboundUpdatePacket[]) {
-        const state = this._outboundQueueState;
-        if (state.kind === 'sending-parted') {
-            state.parted.precedingInFlight = packets.filter(
-                (packet) => packet !== state.parted.packet
-            );
-            return;
-        }
-        if (state.kind === 'transient-hold') {
-            state.inFlight = [...packets];
-            return;
-        }
-        if (state.kind === 'read-only-kept' || state.kind === 'halted') {
-            return;
-        }
-        this._transitionOutboundQueue(
-            packets.length > 0
-                ? { kind: 'sending', inFlight: [...packets] }
-                : { kind: 'idle' }
-        );
-    }
-
-    private get _partedOutbound(): PartedOutboundState | null {
-        return this._outboundQueueState.kind === 'sending-parted'
-            ? this._outboundQueueState.parted
-            : null;
-    }
-
-    private set _partedOutbound(parted: PartedOutboundState | null) {
-        if (parted === null) {
-            this._clearPartedOutbound();
-            return;
-        }
-        if (
-            this._outboundQueueState.kind === 'read-only-kept' ||
-            this._outboundQueueState.kind === 'halted'
-        ) {
-            if (parted.retryTimer !== null) {
-                clearTimeout(parted.retryTimer);
-                parted.retryTimer = null;
-            }
-            return;
-        }
-        if (parted.precedingInFlight === undefined) {
-            const preceding = this._currentInFlightPackets().filter(
-                (packet) => packet !== parted.packet
-            );
-            if (preceding.length > 0) {
-                parted.precedingInFlight = preceding;
-            }
-        }
-        this._transitionOutboundQueue({ kind: 'sending-parted', parted });
-    }
-
-    private get _outboundHalt(): Error | null {
-        return this._outboundQueueState.kind === 'halted'
-            ? this._outboundQueueState.error
-            : null;
-    }
-
-    private set _outboundHalt(error: Error | null) {
-        if (error) {
-            this._transitionOutboundQueue({ kind: 'halted', error });
-        } else if (this._outboundQueueState.kind === 'halted') {
-            this._transitionOutboundQueue({ kind: 'idle' });
-        }
-    }
-
-    private get _transientHold(): {
-        seq: number | null;
-        code: string;
-        timer: ReturnType<typeof setTimeout> | null;
-    } | null {
-        return this._outboundQueueState.kind === 'transient-hold'
-            ? this._outboundQueueState
-            : null;
-    }
-
-    private set _transientHold(
-        hold: {
-            seq: number | null;
-            code: string;
-            timer: ReturnType<typeof setTimeout> | null;
-            retries?: number;
-        } | null
-    ) {
-        if (hold === null) {
-            this._clearTransientHold();
-            return;
-        }
-        if (
-            this._outboundQueueState.kind === 'read-only-kept' ||
-            this._outboundQueueState.kind === 'halted'
-        ) {
-            if (hold.timer !== null) {
-                clearTimeout(hold.timer);
-                hold.timer = null;
-            }
-            return;
-        }
-        const existingInFlight = this._currentInFlightPackets();
-        this._transitionOutboundQueue({
-            kind: 'transient-hold',
-            seq: hold.seq,
-            code: hold.code,
-            retries: hold.retries ?? this._consecutiveTransientFailures,
-            timer: hold.timer,
-            ...(existingInFlight.length > 0
-                ? { inFlight: existingInFlight }
-                : {})
-        });
-    }
-
-    private get _transientRetries(): number {
-        return this._outboundQueueState.kind === 'transient-hold'
-            ? this._outboundQueueState.retries
-            : this._consecutiveTransientFailures;
-    }
-
-    private set _transientRetries(retries: number) {
-        this._consecutiveTransientFailures = retries;
-        if (this._outboundQueueState.kind === 'transient-hold') {
-            this._outboundQueueState.retries = retries;
-        }
-    }
-
-    private get _unsentKeptWhileReadOnly(): boolean {
-        return this._outboundQueueState.kind === 'read-only-kept';
-    }
-
-    private set _unsentKeptWhileReadOnly(kept: boolean) {
-        if (kept) {
-            this._transitionOutboundQueue({ kind: 'read-only-kept' });
-        } else if (this._outboundQueueState.kind === 'read-only-kept') {
-            this._transitionOutboundQueue({ kind: 'idle' });
-        }
-    }
-
     /**
      * True while this window may not send edits: write access was removed,
      * or the session knows this user is a viewer.
      */
     private _isReadOnly(): boolean {
         return (
-            this._unsentKeptWhileReadOnly ||
+            this._outboundQueueState.kind === 'read-only-kept' ||
             this.getCachedAssetRole(this._assetId) === 'viewer' ||
             this._isReadOnlyOption?.() === true
         );
@@ -1562,7 +1017,25 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     get status(): CloudConnectionStatus {
-        return this._status;
+        const lifecycle = this._lifecycleState;
+        if (lifecycle.kind === 'stopped') {
+            return lifecycle.reason === 'destroyed' ? 'disconnected' : 'error';
+        }
+        switch (lifecycle.kind) {
+            case 'disconnected':
+                return 'disconnected';
+            case 'connecting':
+            case 'reconnecting':
+                return 'connecting';
+            case 'authenticating':
+                return 'authenticating';
+            case 'syncing':
+                return 'syncing';
+            case 'live':
+                return 'connected';
+            case 'error':
+                return 'error';
+        }
     }
 
     get assetId(): string {
@@ -1681,15 +1154,18 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     get needsVisibleRebaseline(): boolean {
-        return this._needsVisibleRebaseline;
+        return (
+            this._workerRebaselineState.kind === 'rebaselining-visible' ||
+            this._workerRebaselineState.needsVisibleRebaseline
+        );
     }
 
     isTransportSynced(): boolean {
         return (
-            !this._destroyed &&
-            this._hasSynced &&
-            this._initialServerStateApplied &&
-            this._status === 'connected'
+            !this._isDestroyed() &&
+            this._initialSyncState.kind === 'synced' &&
+            this._initialSyncState.serverStateApplied &&
+            this.status === 'connected'
         );
     }
 
@@ -1699,7 +1175,7 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     clearVisibleRebaselineNeeded(): void {
-        this._needsVisibleRebaseline = false;
+        this._setNeedsVisibleRebaseline(false);
     }
 
     getConnectionHealth(): CloudConnectionHealth {
@@ -1718,7 +1194,7 @@ export class CloudAdapter implements FileSystemAdapter {
     captureIntegritySnapshot(): Record<string, unknown> {
         return {
             documentId: this._documentId,
-            status: this._status,
+            status: this.status,
             wsReadyState: this._ws?.readyState ?? null,
             lastReconnectReason: this._lastReconnectReason,
             lastOutboundSeq: this._seq,
@@ -1756,23 +1232,29 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     get accessRevoked(): boolean {
-        return this._accessRevoked;
+        return (
+            this._lifecycleState.kind === 'stopped' &&
+            this._lifecycleState.reason === 'access-revoked'
+        );
     }
 
     get reconnectForbidden(): boolean {
-        return this._reconnectForbidden;
+        return (
+            this._lifecycleState.kind === 'stopped' &&
+            this._lifecycleState.reason !== 'destroyed'
+        );
     }
 
     getAccessSnapshot(): CloudAdapterAccessSnapshot {
         return {
             documentId: this._documentId,
-            status: this._status,
+            status: this.status,
             statusDetail: this._lastStatusDetail,
             wsReadyState: this._ws?.readyState ?? null,
             lastClose: this._lastClose,
             lastServerError: this._lastServerError,
-            accessRevoked: this._accessRevoked,
-            reconnectForbidden: this._reconnectForbidden,
+            accessRevoked: this.accessRevoked,
+            reconnectForbidden: this.reconnectForbidden,
             roomToken: this._roomTokenForTestProbe(),
             roomUrl: this._directConnection?.roomUrl ?? null,
             role: this.getCachedAssetRole(this._assetId)
@@ -1825,6 +1307,18 @@ export class CloudAdapter implements FileSystemAdapter {
         this._clearAuthenticationTimeout();
         this._clearInitialSyncTimeout();
         this._clearOutboundAckTimeout();
+        this._clearTransientHold();
+        this._clearPartedOutbound();
+        const ws = this._ws;
+        if (ws) {
+            this._ws = null;
+            this._clientId = null;
+            this._requestSocketClose(
+                ws,
+                CLIENT_RECONNECT_CLOSE_CODE,
+                'signed-out'
+            );
+        }
         this._setStatus('error', CLOUD_SIGNED_OUT_MESSAGE);
         this._flushDurableWaiters();
     }
@@ -1846,7 +1340,10 @@ export class CloudAdapter implements FileSystemAdapter {
         if (!ws || ws.readyState === WebSocket.CLOSED) {
             this._setStatus('connecting');
             this._scheduleReconnect();
-        } else if (isWebSocketOpen(ws) && this._hasSynced) {
+        } else if (
+            isWebSocketOpen(ws) &&
+            this._initialSyncState.kind === 'synced'
+        ) {
             this._setStatus('connected');
             this._startLiveness();
             if (this._outboundAckSentAtBySeq.size > 0) {
@@ -1938,11 +1435,9 @@ export class CloudAdapter implements FileSystemAdapter {
         this._connectGenerationCounter += 1;
         if (this._lifecycleState.kind !== 'stopped') {
             this._lifecycleState.generation = this._connectGenerationCounter;
+            this._lifecycleState.abortController?.abort(abortReason);
+            this._lifecycleState.abortController = new AbortController();
         }
-        this._connectAbortController?.abort(abortReason);
-        this._connectAbortController = this._isStopped()
-            ? null
-            : new AbortController();
         return this._connectGenerationCounter;
     }
 
@@ -1975,7 +1470,10 @@ export class CloudAdapter implements FileSystemAdapter {
         this._bridge = bridge;
         this._directConnection = { token, roomUrl };
         await this._restorePersistentOutboxIntoBridge();
-        if (this._isStopped() || generation !== this._connectGeneration) {
+        if (
+            this._isStopped() ||
+            generation !== this._connectGenerationCounter
+        ) {
             return;
         }
         this._registerOutboundHook();
@@ -2010,7 +1508,10 @@ export class CloudAdapter implements FileSystemAdapter {
             await this._bootstrapFromR2(token, roomUrl, generation);
             this._bootstrappedRoomState = true;
         }
-        if (this._isStopped() || generation !== this._connectGeneration) {
+        if (
+            this._isStopped() ||
+            generation !== this._connectGenerationCounter
+        ) {
             return;
         }
         if (this._isBrowserOffline()) {
@@ -2047,8 +1548,8 @@ export class CloudAdapter implements FileSystemAdapter {
             detail: null
         });
         this._bumpConnectGeneration('disconnect');
-        this._glyphRevisionRequestInFlight = false;
-        this._staleAccessPending = false;
+        this._glyphRevisionFeedState.requestInFlight = false;
+        this._setStaleAccessPending(false);
         this._stopLiveness();
         this._clearAuthenticationTimeout();
         this._clearInitialSyncTimeout();
@@ -2072,7 +1573,9 @@ export class CloudAdapter implements FileSystemAdapter {
         this._hydratedLogIds.clear();
         this._lastSyncCollaborationMessages = undefined;
         this._lastAppliedServerUpdate = null;
-        this._glyphRevisionSnapshotPages = [];
+        if (this._glyphRevisionFeedState.kind === 'collecting-snapshot') {
+            this._glyphRevisionFeedState.pages = [];
+        }
         this._seqByTransactionId.clear();
         // They stay in the write-ahead log for the next connect.
         this._unsentRowsAwaitingRoomState = [];
@@ -2199,7 +1702,7 @@ export class CloudAdapter implements FileSystemAdapter {
         if (currentFontJson && typeof newBridge.setFontJson === 'function') {
             newBridge.setFontJson(currentFontJson);
         }
-        if (this._hasSynced) {
+        if (this._initialSyncState.kind === 'synced') {
             this._registerOutboundHook();
         }
         return true;
@@ -2288,7 +1791,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._workerRebaselineState = {
             kind: 'idle',
             syncGeneration: this._workerRebaselineState.syncGeneration + 1,
-            needsVisibleRebaseline: this._needsVisibleRebaseline
+            needsVisibleRebaseline: this.needsVisibleRebaseline
         };
     }
 
@@ -2348,7 +1851,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 noteServerError: (error) => this._noteServerError(error),
                 getCachedAssetRole: (assetId) =>
                     this.getCachedAssetRole(assetId),
-                accessRevoked: this._accessRevoked,
+                accessRevoked: this.accessRevoked,
                 enqueuePendingDurabilityMessages: (messages) =>
                     this._enqueuePendingDurabilityMessages(messages),
                 isInFlight: (clientTransactionId) =>
@@ -2446,7 +1949,7 @@ export class CloudAdapter implements FileSystemAdapter {
         if (
             this._isStopped() ||
             this._isReadOnly() ||
-            !this._hasSynced ||
+            this._initialSyncState.kind !== 'synced' ||
             !this._pendingOutboundPackets.length
         ) {
             return;
@@ -2716,7 +2219,7 @@ export class CloudAdapter implements FileSystemAdapter {
             });
         }
         this._outboundFlushScheduled = false;
-        this._glyphRevisionRequestInFlight = false;
+        this._glyphRevisionFeedState.requestInFlight = false;
         this._fullLoadRequested = false;
         // Held leading parts are not in the document: the cursor goes back
         // to the row before them, so the next sync replays them in order.
@@ -2989,7 +2492,7 @@ export class CloudAdapter implements FileSystemAdapter {
             );
         }
         this._flushDurableWaiters();
-        if (!this._destroyed) {
+        if (!this._isDestroyed()) {
             this._emitPendingSyncCountChange();
         }
     }
@@ -3003,7 +2506,10 @@ export class CloudAdapter implements FileSystemAdapter {
         const generation = this._bumpConnectGeneration('superseded-connect');
         try {
             const { token, roomUrl } = await this._fetchRoomToken();
-            if (this._isStopped() || generation !== this._connectGeneration) {
+            if (
+                this._isStopped() ||
+                generation !== this._connectGenerationCounter
+            ) {
                 return;
             }
             const normalizedWsUrl = normalizeCloudShardWebSocketUrl(
@@ -3039,7 +2545,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 }
                 if (
                     this._isStopped() ||
-                    generation !== this._connectGeneration
+                    generation !== this._connectGenerationCounter
                 ) {
                     return;
                 }
@@ -3051,7 +2557,10 @@ export class CloudAdapter implements FileSystemAdapter {
 
             await this._openWebSocket(token, normalizedWsUrl);
         } catch (err) {
-            if (this._isStopped() || generation !== this._connectGeneration) {
+            if (
+                this._isStopped() ||
+                generation !== this._connectGenerationCounter
+            ) {
                 return;
             }
             if (isTerminalDocumentError(err)) {
@@ -3088,7 +2597,8 @@ export class CloudAdapter implements FileSystemAdapter {
      * checkpointLogId from R2 bootstrap.
      */
     private _sendInitialSyncRequest(ws: WebSocket | null = this._ws): void {
-        if (this._hasSynced || !ws || ws !== this._ws) return;
+        if (this._initialSyncState.kind === 'synced' || !ws || ws !== this._ws)
+            return;
 
         if (!isWebSocketOpen(ws)) {
             return;
@@ -3156,8 +2666,8 @@ export class CloudAdapter implements FileSystemAdapter {
     private _finishInitialSyncAfterPages(
         _serverStateVector?: Uint8Array
     ): void {
-        if (!this._initialServerStateApplied) {
-            this._initialServerStateApplied = true;
+        if (!this._isInitialServerStateApplied()) {
+            this._markInitialServerStateApplied();
         }
         const deferredWorkerReseed =
             (this._initialSyncState.kind === 'awaiting-pages' ||
@@ -3232,12 +2742,12 @@ export class CloudAdapter implements FileSystemAdapter {
     private async _bootstrapFromR2(
         token: string,
         roomUrl: string,
-        generation = this._connectGeneration
+        generation = this._connectGenerationCounter
     ): Promise<void> {
         const isStale = (): boolean =>
-            this._isStopped() || generation !== this._connectGeneration;
+            this._isStopped() || generation !== this._connectGenerationCounter;
         const httpUrl = this._shardHttpUrl(roomUrl);
-        const signal = this._connectAbortController?.signal;
+        const signal = this._connectAbortSignal();
         this._noteTransferActivity('receiving');
         let fetched: Awaited<ReturnType<typeof fetchCloudShardStateBytes>>;
         try {
@@ -3355,7 +2865,7 @@ export class CloudAdapter implements FileSystemAdapter {
             },
             body: bridgeState as unknown as BodyInit,
             signal: abortSignalWithTimeout(
-                this._connectAbortController?.signal,
+                this._connectAbortSignal(),
                 HYDRATE_PACK_FETCH_TIMEOUT_MS
             )
         });
@@ -3613,16 +3123,16 @@ export class CloudAdapter implements FileSystemAdapter {
                     code: Number(event.code || 0),
                     reason: String(event.reason || ''),
                     clean: event.wasClean === true,
-                    synced: this._hasSynced,
+                    synced: this._initialSyncState.kind === 'synced',
                     appliedLogId: this._appliedLogId ?? null
                 });
                 if (
                     event.reason === 'stale-access' ||
                     event.reason === 'missing-access-epoch' ||
                     event.reason === 'server-access-change' ||
-                    this._staleAccessPending
+                    this.isStaleAccessPending
                 ) {
-                    this._reconnectAttempt = 0;
+                    this._reconnectAttemptCount = 0;
                 }
                 this._clearAuthenticationTimeout();
                 this._clearOutboundAckTimeout();
@@ -3656,7 +3166,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 }
                 if (this._isStopped()) {
                     this._ws = null;
-                    if (this._destroyed) {
+                    if (this._isDestroyed()) {
                         this._setStatus('disconnected');
                     }
                     return;
@@ -3722,14 +3232,15 @@ export class CloudAdapter implements FileSystemAdapter {
                         hasMore: meta.hasMore,
                         throughLogId: meta.throughLogId || null,
                         serverStateVector:
-                            this._pendingSyncPageMeta?.serverStateVector ??
-                            new Uint8Array(0)
+                            (this._initialSyncState.kind === 'receiving-page'
+                                ? this._initialSyncState.meta?.serverStateVector
+                                : null) ?? new Uint8Array(0)
                     },
                     tailFrames: [],
                     checkpointLogId: Number.isInteger(frame.logId)
                         ? frame.logId
                         : 0,
-                    serverStateApplied: this._initialServerStateApplied,
+                    serverStateApplied: this._isInitialServerStateApplied(),
                     ...(priorNeedsWorkerReseed
                         ? { needsWorkerReseed: true }
                         : {})
@@ -3755,8 +3266,18 @@ export class CloudAdapter implements FileSystemAdapter {
                 continue;
             }
             if (frame.type === 2) {
-                this._pendingTailFrames = this._pendingTailFrames || [];
-                this._pendingTailFrames.push(frame);
+                if (this._initialSyncState.kind === 'receiving-page') {
+                    this._initialSyncState.tailFrames.push(frame);
+                } else {
+                    this._transitionInitialSync({
+                        kind: 'receiving-page',
+                        timer: this._currentInitialSyncTimer(),
+                        meta: null,
+                        tailFrames: [frame],
+                        checkpointLogId: 0,
+                        serverStateApplied: this._isInitialServerStateApplied()
+                    });
+                }
                 continue;
             }
             if (frame.type === 3) {
@@ -3825,7 +3346,7 @@ export class CloudAdapter implements FileSystemAdapter {
             );
             return;
         }
-        this._initialServerStateApplied = true;
+        this._markInitialServerStateApplied();
         if (appliedBytes > 0 && this._documentId === FONT_CORE_DOCUMENT_ID) {
             // Preserve CT-186: reset fullFontCompilation tracking synchronously
             // on every font-core page, but defer the full Rust worker reseed
@@ -3871,22 +3392,22 @@ export class CloudAdapter implements FileSystemAdapter {
     private _requestGlyphRevisions(): void {
         if (
             this._documentId !== FONT_CORE_DOCUMENT_ID ||
-            this._glyphRevisionRequestInFlight ||
+            this._glyphRevisionFeedState.requestInFlight ||
             !isWebSocketOpen(this._ws)
         ) {
             return;
         }
         const ws = this._ws!;
-        this._glyphRevisionRequestInFlight = true;
+        this._glyphRevisionFeedState.requestInFlight = true;
         try {
             ws.send(
                 JSON.stringify({
                     type: 'glyph-revisions-request',
-                    afterSeq: this._glyphRevisionSeq
+                    afterSeq: this._glyphRevisionFeedState.seq
                 })
             );
         } catch (error) {
-            this._glyphRevisionRequestInFlight = false;
+            this._glyphRevisionFeedState.requestInFlight = false;
             console.warn('CloudAdapter: glyph-revisions request failed', error);
         }
     }
@@ -3991,11 +3512,11 @@ export class CloudAdapter implements FileSystemAdapter {
             }
 
             case 'auth-ok': {
-                this._staleAccessPending = false;
+                this._setStaleAccessPending(false);
                 this._clearAuthenticationTimeout();
                 this._clearInitialSyncTimeout();
                 if (msg.roomSchemaVersion !== YDOC_SCHEMA_VERSION) {
-                    this._terminalCloseDetail =
+                    this._pendingTerminalCloseDetail =
                         CLOUD_COLLAB_SERVICE_UPDATING_MESSAGE;
                     this._setStatus(
                         'error',
@@ -4013,7 +3534,7 @@ export class CloudAdapter implements FileSystemAdapter {
                         Record<string, unknown> | null | undefined) ?? null
                 );
                 if (missingCaps.length) {
-                    this._terminalCloseDetail =
+                    this._pendingTerminalCloseDetail =
                         CLOUD_COLLAB_SERVICE_UPDATING_MESSAGE;
                     this._setStatus(
                         'error',
@@ -4075,7 +3596,7 @@ export class CloudAdapter implements FileSystemAdapter {
                                 roomUrl
                             );
                             if (
-                                this._destroyed ||
+                                this._isDestroyed() ||
                                 this._ws !== authenticatedSocket
                             ) {
                                 return;
@@ -4085,7 +3606,7 @@ export class CloudAdapter implements FileSystemAdapter {
                             this._sendInitialSyncRequest(authenticatedSocket);
                         } catch (err) {
                             if (
-                                this._destroyed ||
+                                this._isDestroyed() ||
                                 this._ws !== authenticatedSocket
                             ) {
                                 return;
@@ -4111,13 +3632,13 @@ export class CloudAdapter implements FileSystemAdapter {
                             if (isSeedAuthExpired) {
                                 // Expired cached token: force a fresh token on
                                 // reconnect instead of failing closed.
-                                this._staleAccessPending = true;
+                                this._setStaleAccessPending(true);
                             }
                             if (terminalSeedFailure) {
                                 console.error(
                                     `CloudAdapter: HTTP seed failed (${seedErr})`
                                 );
-                                this._terminalCloseDetail = seedErr;
+                                this._pendingTerminalCloseDetail = seedErr;
                                 this._setStatus('error', seedErr);
                             } else {
                                 console.warn(
@@ -4133,7 +3654,7 @@ export class CloudAdapter implements FileSystemAdapter {
                         }
                     })();
                 } else {
-                    if (!this._hasSynced) {
+                    if (this._initialSyncState.kind !== 'synced') {
                         this._armInitialSyncTimeout();
                         this._sendInitialSyncRequest(authenticatedSocket);
                     }
@@ -4148,7 +3669,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     const code = String(msg.code ?? '');
                     console.error(`CloudAdapter: auth error: ${detail}`);
                     if (code === 'upgrade-required') {
-                        this._terminalCloseDetail = detail;
+                        this._pendingTerminalCloseDetail = detail;
                         this._setStatus('error', detail);
                         this._requestSocketClose(
                             this._ws,
@@ -4156,7 +3677,7 @@ export class CloudAdapter implements FileSystemAdapter {
                             'upgrade-required'
                         );
                     } else if (code === 'server-upgrade-required') {
-                        this._terminalCloseDetail = detail;
+                        this._pendingTerminalCloseDetail = detail;
                         this._setStatus('error', detail);
                         this._requestSocketClose(
                             this._ws,
@@ -4166,7 +3687,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     } else {
                         // Force a fresh room token on reconnect instead of
                         // reusing the rejected cached token for CREDENTIAL_REUSE_MS.
-                        this._staleAccessPending = true;
+                        this._setStaleAccessPending(true);
                         this._setStatus('error', detail);
                         this._requestSocketClose(
                             this._ws,
@@ -4181,7 +3702,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 const detail = String(
                     msg.message ?? CLOUD_COLLAB_FORMAT_CHANGED_MESSAGE
                 );
-                this._terminalCloseDetail = detail;
+                this._pendingTerminalCloseDetail = detail;
                 this._setStatus('error', detail);
                 this._requestSocketClose(
                     this._ws,
@@ -4234,7 +3755,7 @@ export class CloudAdapter implements FileSystemAdapter {
                         },
                         tailFrames: [],
                         checkpointLogId: 0,
-                        serverStateApplied: this._initialServerStateApplied,
+                        serverStateApplied: this._isInitialServerStateApplied(),
                         ...(priorNeedsWorkerReseed
                             ? { needsWorkerReseed: true }
                             : {})
@@ -4436,7 +3957,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     ((code === 'Forbidden' || detail === 'Forbidden') &&
                         refusedSeq !== null);
                 if (
-                    (this._unsentKeptWhileReadOnly ||
+                    (this._outboundQueueState.kind === 'read-only-kept' ||
                         this._outboundQueueState.kind === 'halted') &&
                     heldTransient
                 ) {
@@ -4468,8 +3989,11 @@ export class CloudAdapter implements FileSystemAdapter {
                         this._transientRefusedSeqs.add(refusedSeq);
                     }
                     this._serverBusyCount += 1;
-                    this._reconnectAttempt = Math.max(
-                        this._reconnectAttempt,
+                    this._reconnectAttemptCount = Math.max(
+                        this._reconnectAttemptCount,
+                        this._lifecycleState.kind === 'reconnecting'
+                            ? this._lifecycleState.attempt
+                            : 0,
                         this._serverBusyCount
                     );
                     this._setStatus('connecting', 'Cloud room is busy');
@@ -4486,7 +4010,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     // expiries are expected during long sessions. Reconnect
                     // with a fresh room token without surfacing a user error
                     // unless the subsequent token fetch actually fails.
-                    this._staleAccessPending = true;
+                    this._setStaleAccessPending(true);
                     this._setStatus('connecting', detail);
                     this._requestSocketClose(
                         this._ws,
@@ -4716,7 +4240,7 @@ export class CloudAdapter implements FileSystemAdapter {
             if (!triggerWorkerReseed()) {
                 return false;
             }
-            this._initialServerStateApplied = true;
+            this._markInitialServerStateApplied();
             return true;
         }
         if (!this._bridge) {
@@ -4728,7 +4252,7 @@ export class CloudAdapter implements FileSystemAdapter {
             if (!triggerWorkerReseed()) {
                 return false;
             }
-            this._initialServerStateApplied = true;
+            this._markInitialServerStateApplied();
             console.log(
                 `CloudAdapter: applied server state (${update.length} bytes)`
             );
@@ -4752,7 +4276,7 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private _scheduleWorkerBridgeSyncAfterServerState(): boolean {
         const syncGeneration = this._workerRebaselineState.syncGeneration + 1;
-        const needsVisibleRebaseline = this._needsVisibleRebaseline;
+        const needsVisibleRebaseline = this.needsVisibleRebaseline;
         if (this._documentId === FONT_CORE_DOCUMENT_ID) {
             // Rebaseline replaces font-core on the editing worker; reset the
             // full-export worker's document tracking so later font-core deltas
@@ -4949,7 +4473,7 @@ export class CloudAdapter implements FileSystemAdapter {
         }
 
         const syncGeneration = this._workerRebaselineState.syncGeneration;
-        const needsVisibleRebaseline = this._needsVisibleRebaseline;
+        const needsVisibleRebaseline = this.needsVisibleRebaseline;
         const syncPromise = this._sendWorkerBridgeSeed(seed).catch((error) => {
             fontCompilation.setWorkerCacheDocumentReady?.(false);
             console.warn(
@@ -4987,8 +4511,8 @@ export class CloudAdapter implements FileSystemAdapter {
         if (
             this._isStopped() ||
             !this._bridge ||
-            !this._hasSynced ||
-            !this._initialServerStateApplied ||
+            this._initialSyncState.kind !== 'synced' ||
+            !this._isInitialServerStateApplied() ||
             !window.fontCompilation?.isInitialized
         ) {
             return;
@@ -5029,8 +4553,8 @@ export class CloudAdapter implements FileSystemAdapter {
         return (
             !this._isStopped() &&
             this._workerRebaselineState.syncGeneration === syncGeneration &&
-            this._hasSynced &&
-            this._initialServerStateApplied
+            this._initialSyncState.kind === 'synced' &&
+            this._isInitialServerStateApplied()
         );
     }
 
@@ -5038,7 +4562,7 @@ export class CloudAdapter implements FileSystemAdapter {
         // Every ack of a later edit lands here. Once connected there is
         // nothing to mark; reporting `connected` again made the session rerun
         // its whole ready barrier (HTTP catch-up of every live glyph) per edit.
-        if (this._status === 'connected' || this._isStopped()) {
+        if (this.status === 'connected' || this._isStopped()) {
             return;
         }
         const syncGeneration = this._workerRebaselineState.syncGeneration;
@@ -5048,7 +4572,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 await this._workerRebaselineState.promise;
             }
             if (!this._canMarkInitialSyncConnected(syncGeneration)) return;
-            if (this._needsVisibleRebaseline && !this._deferVisibleRebaseline) {
+            if (this.needsVisibleRebaseline && !this._deferVisibleRebaseline) {
                 let rebaselinePromise: Promise<void>;
                 if (
                     this._workerRebaselineState.kind === 'rebaselining-visible'
@@ -5086,7 +4610,7 @@ export class CloudAdapter implements FileSystemAdapter {
             }
             if (!this._canMarkInitialSyncConnected(syncGeneration)) return;
             this._canSkipBootstrapOnReconnect = true;
-            this._reconnectAttempt = 0;
+            this._reconnectAttemptCount = 0;
             this._setStatus('connected');
             if (this._documentId === FONT_CORE_DOCUMENT_ID) {
                 void this._refreshCompactStatus();
@@ -5096,21 +4620,21 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private _markVisibleRebaselineNeeded(): void {
         if (
-            this._hasSynced ||
-            this._status === 'connected' ||
-            this._status === 'syncing'
+            this._initialSyncState.kind === 'synced' ||
+            this.status === 'connected' ||
+            this.status === 'syncing'
         ) {
-            this._needsVisibleRebaseline = true;
+            this._setNeedsVisibleRebaseline(true);
         }
     }
 
     private async _runVisibleReconnectRebaseline(): Promise<void> {
-        if (!this._needsVisibleRebaseline) {
+        if (!this.needsVisibleRebaseline) {
             return;
         }
         try {
             await runCloudVisibleReconnectRebaseline();
-            this._needsVisibleRebaseline = false;
+            this._setNeedsVisibleRebaseline(false);
         } catch (error) {
             const detail =
                 error instanceof Error ? error.message : String(error);
@@ -5295,7 +4819,7 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
 
-        if (!this._hasSynced) {
+        if (this._initialSyncState.kind !== 'synced') {
             // Sending before the first sync finished would put this window's
             // rows ahead of what it has not applied yet; the end of the sync
             // flushes the queue.
@@ -5855,14 +5379,14 @@ export class CloudAdapter implements FileSystemAdapter {
         if (
             this._isStopped() ||
             this._pendingTerminalCloseDetail !== null ||
-            this._inboundHaltedUntilReconnect
+            this._initialSyncState.kind === 'halted'
         ) {
             this._pendingInboundUpdates = [];
             return;
         }
         // During the first sync live frames wait: the pages have not reached
         // them yet, and applying one would skip the rows before it.
-        if (!this._hasSynced) {
+        if (this._initialSyncState.kind !== 'synced') {
             return;
         }
         let messages = this._pendingInboundUpdates;
@@ -5956,7 +5480,7 @@ export class CloudAdapter implements FileSystemAdapter {
             if (
                 this._isStopped() ||
                 this._pendingTerminalCloseDetail !== null ||
-                this._inboundHaltedUntilReconnect
+                this._isInboundHalted()
             ) {
                 return;
             }
@@ -5972,7 +5496,7 @@ export class CloudAdapter implements FileSystemAdapter {
     private _noteOwnRowsAcked(msg: Record<string, unknown>): void {
         const lastLogId = msg.lastLogId;
         if (
-            !this._hasSynced ||
+            this._initialSyncState.kind !== 'synced' ||
             typeof lastLogId !== 'number' ||
             !Number.isInteger(lastLogId) ||
             lastLogId <= 0
@@ -5983,7 +5507,7 @@ export class CloudAdapter implements FileSystemAdapter {
             this._flushPendingInboundUpdates();
         }
         if (
-            this._inboundHaltedUntilReconnect ||
+            this._isInboundHalted() ||
             this._isStopped() ||
             this._pendingTerminalCloseDetail !== null ||
             this._heldUntilLoaded.length > 0 ||
@@ -6025,11 +5549,11 @@ export class CloudAdapter implements FileSystemAdapter {
             const data = await fetchCloudRoomToken({
                 websiteBaseUrl: this._websiteBaseUrl,
                 assetId: this._assetId,
-                signal: this._connectAbortController?.signal
+                signal: this._connectAbortSignal()
             });
             return { token: data.token, roomUrl: data.roomUrl };
         } catch (error) {
-            if (!this._destroyed) {
+            if (!this._isDestroyed()) {
                 if (
                     (error instanceof CloudRoomTokenError &&
                         error.status === 401) ||
@@ -6064,7 +5588,7 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
         this._lastStatusDetail = detail;
-        this._status = status;
+        this._applyStatusToLifecycle(status);
         this._onConnectionStatus?.(status, detail);
     }
 
@@ -6234,13 +5758,13 @@ export class CloudAdapter implements FileSystemAdapter {
             const response = await fetch(statusUrl, {
                 headers: { Authorization: `Bearer ${connection.token}` },
                 signal: abortSignalWithTimeout(
-                    this._connectAbortController?.signal,
+                    this._connectAbortSignal(),
                     15_000
                 )
             });
             if (
                 this._isStopped() ||
-                this._status !== 'connected' ||
+                this.status !== 'connected' ||
                 this._directConnection !== connection ||
                 !response.ok
             ) {
@@ -6252,7 +5776,7 @@ export class CloudAdapter implements FileSystemAdapter {
             };
             if (
                 this._isStopped() ||
-                this._status !== 'connected' ||
+                this.status !== 'connected' ||
                 this._directConnection !== connection
             ) {
                 return;
@@ -6353,8 +5877,8 @@ export class CloudAdapter implements FileSystemAdapter {
         code: number | undefined,
         reason: string | undefined
     ): string | null {
-        if (this._terminalCloseDetail) {
-            return this._terminalCloseDetail;
+        if (this._pendingTerminalCloseDetail) {
+            return this._pendingTerminalCloseDetail;
         }
         if (reason === 'asset-deleted') {
             return CLOUD_ASSET_DELETED_MESSAGE;
@@ -6394,9 +5918,9 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._lastClose?.reason === 'stale-access' ||
                     this._lastClose?.reason === 'missing-access-epoch' ||
                     this._lastClose?.reason === 'server-access-change' ||
-                    this._staleAccessPending;
+                    this.isStaleAccessPending;
                 if (forceRefresh) {
-                    this._staleAccessPending = true;
+                    this._setStaleAccessPending(true);
                 }
                 const next = await this._refreshCredentials({
                     force: forceRefresh,
@@ -6414,7 +5938,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     roomUrl = next.roomUrl;
                     this._directConnection = { token, roomUrl };
                     if (!forceRefresh || next.token !== prevToken) {
-                        this._staleAccessPending = false;
+                        this._setStaleAccessPending(false);
                     }
                 }
             } catch (error) {
@@ -6438,11 +5962,11 @@ export class CloudAdapter implements FileSystemAdapter {
                     this.markAccessRevoked(CLOUD_ASSET_DELETED_MESSAGE);
                     return;
                 }
-                if (isRoomTokenExpired(token) || this._staleAccessPending) {
+                if (isRoomTokenExpired(token) || this.isStaleAccessPending) {
                     const msg =
                         error instanceof Error ? error.message : String(error);
                     console.warn(
-                        `CloudAdapter: credential refresh failed with ${this._staleAccessPending ? 'stale' : 'expired'} token (${msg}); scheduling retry`
+                        `CloudAdapter: credential refresh failed with ${this.isStaleAccessPending ? 'stale' : 'expired'} token (${msg}); scheduling retry`
                     );
                     this._lastReconnectReason = 'credential-refresh-failed';
                     this._setStatus('connecting', msg);
@@ -6506,7 +6030,7 @@ export class CloudAdapter implements FileSystemAdapter {
             ) {
                 // Force a fresh room token on the next attempt instead of
                 // reusing the rejected cached token for CREDENTIAL_REUSE_MS.
-                this._staleAccessPending = true;
+                this._setStaleAccessPending(true);
             }
             const msg = error instanceof Error ? error.message : String(error);
             console.warn(

@@ -129,9 +129,8 @@ describe('Cycle 43 sync audit fixes (SY-1..SY-5)', () => {
                 // Ensure A is awake and park B into _dormantGlyphStates.
                 engine._wakeGlyphDoc(idA);
                 engine._parkGlyphDoc(idB);
-                expect(engine._glyphDocs.has(idA)).toBe(true);
-                expect(engine._glyphDocs.has(idB)).toBe(false);
-                expect(engine._dormantGlyphStates.has(idB)).toBe(true);
+                expect(engine.getGlyphShardState(idA)?.kind).toBe('live');
+                expect(engine.getGlyphShardState(idB)?.kind).toBe('dormant');
 
                 const drawingA = engine.getAwakeDrawingYValue('A', 'L-A');
                 expect(drawingA).toBeInstanceOf(Y.Map);
@@ -140,8 +139,7 @@ describe('Cycle 43 sync audit fixes (SY-1..SY-5)', () => {
                 // Dormant B returns undefined and MUST stay dormant.
                 const drawingB = engine.getAwakeDrawingYValue('B', 'L-B');
                 expect(drawingB).toBeUndefined();
-                expect(engine._glyphDocs.has(idB)).toBe(false);
-                expect(engine._dormantGlyphStates.has(idB)).toBe(true);
+                expect(engine.getGlyphShardState(idB)?.kind).toBe('dormant');
             } finally {
                 engine.destroy();
             }
@@ -326,7 +324,7 @@ describe('Cycle 43 sync audit fixes (SY-1..SY-5)', () => {
                 engine.initFromJson(makeMinimalFont());
                 const idB = engine._glyphIdByName.get('B');
                 engine._parkGlyphDoc(idB);
-                expect(engine._dormantGlyphStates.has(idB)).toBe(true);
+                expect(engine.getGlyphShardState(idB)?.kind).toBe('dormant');
 
                 const seedShards = engine.encodeDocumentSetForSeed();
                 expect(seedShards.length).toBeGreaterThanOrEqual(3);
@@ -341,7 +339,7 @@ describe('Cycle 43 sync audit fixes (SY-1..SY-5)', () => {
                 expect(dormantShard).toBeTruthy();
 
                 const cachedCore = engine._encodedDocCache.get(engine.yDoc);
-                const cachedDormant = engine._dormantGlyphStates.get(idB);
+                const cachedDormant = engine.getGlyphShardState(idB).bytes;
                 expect(coreShard.bytes).not.toBe(cachedCore);
                 expect(dormantShard.bytes).not.toBe(cachedDormant);
 
@@ -353,7 +351,7 @@ describe('Cycle 43 sync audit fixes (SY-1..SY-5)', () => {
                 expect(cachedCore[0]).toBe(origCore0);
                 expect(cachedDormant[0]).toBe(origDormant0);
                 // Dormant glyph was never woken by encodeDocumentSetForSeed.
-                expect(engine._glyphDocs.has(idB)).toBe(false);
+                expect(engine.getGlyphShardState(idB)?.kind).toBe('dormant');
             } finally {
                 engine.destroy();
             }

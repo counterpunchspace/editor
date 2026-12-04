@@ -25,10 +25,15 @@ function session() {
         holdStaged: jest.fn(),
         releaseStaged: jest.fn()
     };
-    live._walLoad = Promise.resolve();
+    live._transitionWalLoad({
+        kind: 'loading',
+        promise: Promise.resolve(),
+        attempts: 0,
+        retryTimer: null
+    });
     live._ensureWalLoaded = async () => {};
     const adapter = { noteOutboundWalReady: jest.fn() };
-    live._adapters.set('glyph:a', adapter);
+    live._transportStates.set('glyph:a', { kind: 'socket', adapter: adapter });
     return { live, rows, adapter };
 }
 

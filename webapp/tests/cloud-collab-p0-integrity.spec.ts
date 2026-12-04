@@ -64,11 +64,7 @@ test.describe('Cloud P0 integrity Playwright gates', () => {
 
             const httpTarget = await ownerPage.evaluate(() => {
                 const session = (window as any).cloudPlugin?._liveSession;
-                const live = session?.liveDocumentIds?.() ?? [
-                    ...((session?._adapters?.keys?.() &&
-                        Array.from(session._adapters.keys())) ||
-                        [])
-                ];
+                const live = session?.liveDocumentIds?.() ?? [];
                 const names = ['z', 'q', 'x', 'b', 'n', 'o'];
                 for (const name of names) {
                     const id = (

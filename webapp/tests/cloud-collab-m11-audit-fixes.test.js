@@ -85,16 +85,21 @@ describe('Mega-Round 11 cloud collab audit fixes', () => {
                         written: true
                     }
                 ],
-                sending: true,
-                halted: false,
-                attempts: 0,
-                refreshed: false,
-                retryTimer: null
+                phase: {
+                    kind: 'sending',
+                    attempts: 0,
+                    refreshed: false,
+                    lastRefreshedToken: null
+                }
             };
 
             await session._publishHttpHead('glyph:g1', outbox);
             expect(keepSpy).toHaveBeenCalledTimes(1);
-            expect(outbox.retryTimer).toBeNull();
+            expect(
+                outbox.phase.kind === 'retry-waiting'
+                    ? outbox.phase.timer
+                    : null
+            ).toBeNull();
             session.destroy();
         });
     });
@@ -102,8 +107,8 @@ describe('Mega-Round 11 cloud collab audit fixes', () => {
     describe('#899.2 _handleOutboundAckTimeout guards destroyed and non-connected states', () => {
         test('does not re-arm timer when adapter is destroyed or disconnected', () => {
             const makeAdapter = (overrides) => ({
-                _destroyed: false,
-                _status: 'disconnected',
+                status: overrides._status ?? 'disconnected',
+                _isStopped: () => overrides._destroyed === true,
                 _outboundAckSentAtBySeq: new Map([[1, Date.now() - 60_000]]),
                 _armOutboundAckTimeout: jest.fn(),
                 ...overrides
@@ -337,11 +342,19 @@ describe('Mega-Round 11 cloud collab audit fixes', () => {
             const ok = await recoverPromise;
 
             expect(ok).toBe(false);
-            expect(wal._recoveryTimer).toBeNull();
+            expect(
+                wal.lifecycleState.kind === 'unavailable'
+                    ? wal.lifecycleState.recoveryTimer
+                    : null
+            ).toBeNull();
             expect(listener).not.toHaveBeenCalled();
 
             wal._scheduleRecovery();
-            expect(wal._recoveryTimer).toBeNull();
+            expect(
+                wal.lifecycleState.kind === 'unavailable'
+                    ? wal.lifecycleState.recoveryTimer
+                    : null
+            ).toBeNull();
             expect(await wal.recover()).toBe(false);
         });
     });
@@ -364,14 +377,19 @@ describe('Mega-Round 11 cloud collab audit fixes', () => {
 
             expect(stopLiveness).toHaveBeenCalledTimes(1);
             expect(clearAuth).toHaveBeenCalledTimes(1);
-            expect(clearInit).toHaveBeenCalledTimes(1);
+            expect(adapter.initialSyncState).toEqual({ kind: 'halted' });
+            expect(adapter._currentInitialSyncTimer()).toBeNull();
             expect(clearAck).toHaveBeenCalledTimes(1);
 
             adapter.disconnect();
             adapter._reconnectForbidden = false;
             adapter._accessRevoked = false;
             adapter._scheduleReconnect();
-            expect(adapter._reconnectTimer).toBeNull();
+            expect(
+                adapter.connectionLifecycleState.kind === 'reconnecting'
+                    ? adapter.connectionLifecycleState.timer
+                    : null
+            ).toBeNull();
         });
     });
 

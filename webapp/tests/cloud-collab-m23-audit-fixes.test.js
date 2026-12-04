@@ -162,33 +162,48 @@ describe('Mega-Round 23 Collab audit fixes (#1246.1–.8)', () => {
         });
         const transientSpy = jest.fn();
         const partedSpy = jest.fn();
-        adapter._transientHold = {
-            seq: 1,
-            code: 'tail_full',
-            timer: setTimeout(transientSpy, 500)
-        };
+        adapter._transitionOutboundQueue({
+            kind: 'transient-hold',
+            retries: 0,
+            ...{
+                seq: 1,
+                code: 'tail_full',
+                timer: setTimeout(transientSpy, 500)
+            }
+        });
         const mockWs = {
             readyState: 1,
             send: jest.fn(),
             close: jest.fn()
         };
         adapter._ws = mockWs;
-        adapter._partedOutbound = {
-            ws: mockWs,
-            packet: { update: new Uint8Array([1]) },
-            parts: [{ update: new Uint8Array([1]), index: 0, total: 1 }],
-            baseTransactionId: 'tx-1',
-            next: 0,
-            inFlightSeq: null,
-            tailFullRetries: 0,
-            retryTimer: setTimeout(partedSpy, 500)
-        };
+        adapter._transitionOutboundQueue({
+            kind: 'sending-parted',
+            parted: {
+                ws: mockWs,
+                packet: { update: new Uint8Array([1]) },
+                parts: [{ update: new Uint8Array([1]), index: 0, total: 1 }],
+                baseTransactionId: 'tx-1',
+                next: 0,
+                inFlightSeq: null,
+                tailFullRetries: 0,
+                retryTimer: setTimeout(partedSpy, 500)
+            }
+        });
 
         adapter._failDocument(new Error('protocol error'), 'protocol-error');
 
-        expect(adapter._transientHold).toBeNull();
-        expect(adapter._partedOutbound).toBeNull();
-        expect(adapter._reconnectForbidden).toBe(true);
+        expect(
+            adapter.outboundQueueState.kind === 'transient-hold'
+                ? adapter.outboundQueueState
+                : null
+        ).toBeNull();
+        expect(
+            adapter.outboundQueueState.kind === 'sending-parted'
+                ? adapter.outboundQueueState.parted
+                : null
+        ).toBeNull();
+        expect(adapter.reconnectForbidden).toBe(true);
 
         jest.advanceTimersByTime(1000);
         expect(transientSpy).not.toHaveBeenCalled();
@@ -260,6 +275,7 @@ describe('Mega-Round 23 Collab audit fixes (#1246.1–.8)', () => {
             _liveSession: { hasSyncedLiveDocument: () => false },
             _activeAssetSizeBridge: bridge,
             _glyphCatchUpForceBody: new Set(),
+            _glyphCatchUpStates: new Map(),
             _glyphCatchUpInFlight: new Set(),
             _glyphCatchUpAgain: new Set()
         });

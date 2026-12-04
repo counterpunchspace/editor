@@ -246,8 +246,9 @@ describe('broken records by document id', () => {
         const glyphId = documentId.slice('glyph:'.length);
         engine.markDocumentBroken(documentId, new Error('lost an update'));
         // Destroyed by some other path (not the unload, which keeps it).
-        engine._glyphDocs.get(glyphId).destroy();
-        engine._glyphDocs.delete(glyphId);
+        engine.getGlyphShardState(glyphId).doc.destroy();
+        engine._glyphShards.delete(glyphId);
+        engine._liveGlyphLruOrder.delete(glyphId);
         expect(listed(documentId)).toBe(true);
         expect(() =>
             engine.applySnapshotBytes([

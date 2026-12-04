@@ -101,15 +101,18 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
             1
         );
         adapter._partedHeldFromLogId = 1;
-        adapter._pendingSyncPageMeta = {
-            hasMore: false,
-            throughLogId: 3,
-            serverStateVector: new Uint8Array(0)
-        };
-        adapter._pendingTailFrames = [
-            makeTailFrame(2, part2),
-            makeTailFrame(3, part3)
-        ];
+        adapter._transitionInitialSync({
+            kind: 'receiving-page',
+            timer: null,
+            meta: {
+                hasMore: false,
+                throughLogId: 3,
+                serverStateVector: new Uint8Array(0)
+            },
+            tailFrames: [makeTailFrame(2, part2), makeTailFrame(3, part3)],
+            checkpointLogId: 0,
+            serverStateApplied: false
+        });
 
         adapter._finishFramedSyncPage(3);
 
@@ -195,8 +198,11 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
         expect(plugin.getGlyphCatchUpState('glyph:g1')?.kind).not.toBe(
             'terminal'
         );
-        expect(plugin._glyphCatchUpForceBody.has('g1')).toBe(true);
-        expect(plugin._glyphCatchUpAttempts.get('glyph:g1')).toBe(1);
+        expect(plugin.getGlyphCatchUpState('glyph:g1')).toMatchObject({
+            kind: 'pending-retry',
+            forceBody: true,
+            attempts: 1
+        });
 
         // Exhaust remaining attempts (7 more -> attempt 8 hits MAX_CATCH_UP_RETRIES).
         for (let i = 0; i < 7; i += 1) {
@@ -394,7 +400,10 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
         // While in flight, a newer revision arrives -> sets rerunAfter.
         currentRevision = 'rev-2';
         plugin._enqueueGlyphCatchUp(['g1'], { includeUnloaded: true });
-        expect(plugin._glyphCatchUpAgain.has('glyph:g1')).toBe(true);
+        expect(plugin.getGlyphCatchUpState('glyph:g1')).toMatchObject({
+            kind: 'in-flight',
+            rerunAfter: true
+        });
 
         // First catch-up finishes cleanly (bringing rev-1).
         fetchedRevisions.add('rev-1');
@@ -426,7 +435,7 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
         // Failing document transitions to halted and cancels the timer.
         adapter._failDocument(new Error('bad frame'), 'protocol-error');
         expect(adapter.initialSyncState).toEqual({ kind: 'halted' });
-        expect(adapter._initialSyncTimer).toBeNull();
+        expect(adapter._currentInitialSyncTimer()).toBeNull();
 
         // Normal ws.onclose clears this._ws so the subsequent reconnect never logs superseded-socket.
         const adapter2 = new CloudAdapter({
@@ -490,11 +499,14 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
         });
         // Seed state as if reconnect barrier retry #3 is running and rebaseline fails.
         session._readyOnce = true;
-        session._adapters.set('font-core', {
-            needsVisibleRebaseline: true,
-            isTransportSynced: () => true,
-            disconnect: jest.fn(),
-            clearVisibleRebaselineNeeded: jest.fn()
+        session._transportStates.set('font-core', {
+            kind: 'socket',
+            adapter: {
+                needsVisibleRebaseline: true,
+                isTransportSynced: () => true,
+                disconnect: jest.fn(),
+                clearVisibleRebaselineNeeded: jest.fn()
+            }
         });
         jest.spyOn(session, '_waitForLiveTransportSynced').mockResolvedValue(
             undefined

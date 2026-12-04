@@ -352,7 +352,12 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
             bootstrapMode: 'skip'
         });
         session._wal = fakeWal(records);
-        session._walLoad = Promise.resolve();
+        session._transitionWalLoad({
+            kind: 'loading',
+            promise: Promise.resolve(),
+            attempts: 0,
+            retryTimer: null
+        });
         session._ensureWalLoaded = async () => {};
         session._pumpHttpPublishQueue = jest.fn();
         return { session, bridge };
@@ -368,7 +373,9 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
         expect(bridge.markDocumentBroken).not.toHaveBeenCalled();
         expect(session.walRowsAwaitingState().get(GLYPH)).toBe(1);
         // Sent all the same.
-        expect(session._httpOutboxes.get(GLYPH).packets).toHaveLength(1);
+        expect(
+            session._outboxOfState(session._transportStates.get(GLYPH)).packets
+        ).toHaveLength(1);
 
         Y.applyUpdate(doc, acknowledged);
         session._applyWalRowsAwaitingState(GLYPH, {
@@ -423,8 +430,13 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
         );
         expect(errorSpy).toHaveBeenCalled();
         // Nothing dropped: both rows are still queued to send.
-        expect(session._httpOutboxes.get(GLYPH).packets).toHaveLength(1);
-        expect(session._httpOutboxes.get('glyph:B').packets).toHaveLength(1);
+        expect(
+            session._outboxOfState(session._transportStates.get(GLYPH)).packets
+        ).toHaveLength(1);
+        expect(
+            session._outboxOfState(session._transportStates.get('glyph:B'))
+                .packets
+        ).toHaveLength(1);
         errorSpy.mockRestore();
         session.disconnect();
     });
@@ -477,7 +489,12 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
             bootstrapMode: 'skip'
         });
         session._wal = fakeWal(records);
-        session._walLoad = Promise.resolve();
+        session._transitionWalLoad({
+            kind: 'loading',
+            promise: Promise.resolve(),
+            attempts: 0,
+            retryTimer: null
+        });
         session._ensureWalLoaded = async () => {};
         session._pumpHttpPublishQueue = jest.fn();
         return { session, bridge, fireLoaded: (id) => loaded?.(id) };
@@ -532,7 +549,10 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
             sendForwardedUpdate: jest.fn(),
             disconnect: jest.fn()
         };
-        session._adapters.set(GLYPH, adapter);
+        session._transportStates.set(GLYPH, {
+            kind: 'socket',
+            adapter: adapter
+        });
         const backlog = new Y.Doc();
         backlog.getMap('kerning').set('A V', -40);
         session._queueHttpPacket(
@@ -555,8 +575,8 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
         await new Promise((resolve) => setTimeout(resolve, 0));
         expect(adapter.sendForwardedUpdate).not.toHaveBeenCalled();
         expect(
-            session._httpOutboxes
-                .get(GLYPH)
+            session
+                ._outboxOfState(session._transportStates.get(GLYPH))
                 .packets.map((packet) => packet.clientTransactionId)
         ).toEqual([
             expect.stringContaining('tx-backlog'),
@@ -565,10 +585,13 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
         ]);
 
         // The backlog is out: the socket takes over.
-        session._httpOutboxes.delete(GLYPH);
+        delete session._transportStates.get(GLYPH).pendingOutbox;
         expect(session.routesOutboundOverHttp(GLYPH)).toBe(false);
         local(new Uint8Array([3]), envelope('tx-after'), [], GLYPH);
-        expect(session._httpOutboxes.has(GLYPH)).toBe(false);
+        expect(
+            session._outboxOfState(session._transportStates.get(GLYPH)) !==
+                undefined
+        ).toBe(false);
         session.sendForwardedUpdate(
             new Uint8Array([4]),
             envelope('tx-linked-2'),
@@ -601,7 +624,10 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
                 }
             ])
         };
-        session._adapters.set(GLYPH, adapter);
+        session._transportStates.set(GLYPH, {
+            kind: 'socket',
+            adapter: adapter
+        });
         const backlog = new Y.Doc();
         backlog.getMap('kerning').set('A V', -40);
         session._queueHttpPacket(
@@ -620,8 +646,8 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
         );
         await Promise.all([...session._httpEnqueueInFlight]);
         await new Promise((resolve) => setTimeout(resolve, 0));
-        const ids = session._httpOutboxes
-            .get(GLYPH)
+        const ids = session
+            ._outboxOfState(session._transportStates.get(GLYPH))
             .packets.map((packet) => packet.clientTransactionId);
         expect(ids).toHaveLength(4);
         expect(ids[0]).toContain('tx-backlog');
@@ -668,13 +694,22 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
         session._bindDependentPublishHook();
         // Adapter is currently inside connectWithCredentials (registered in
         // _connectingAdapters, not yet promoted to _adapters).
-        session._connectingAdapters.set(GLYPH, {
-            sendForwardedUpdate: jest.fn()
+        session._transportStates.set(GLYPH, {
+            kind: 'connecting',
+            adapter: {
+                sendForwardedUpdate: jest.fn()
+            },
+            connectPromise: null,
+            attempt: 0,
+            retryTimer: null
         });
         const local = bridge.onLocalUpdate.mock.calls[0][0];
         local(new Uint8Array([7]), envelope('tx-connecting'), [], GLYPH);
         await Promise.all([...session._httpEnqueueInFlight]);
-        expect(session._httpOutboxes.has(GLYPH)).toBe(false);
+        expect(
+            session._outboxOfState(session._transportStates.get(GLYPH)) !==
+                undefined
+        ).toBe(false);
         session.disconnect();
     });
 });

@@ -61,65 +61,85 @@ describe('Mega-Round 5 cloud collab hardening fixes', () => {
         adapter._ws = ws;
         const transientSpy = jest.fn();
         const partedSpy = jest.fn();
-        adapter._transientHold = {
-            seq: 1,
-            code: 'tail_full',
-            timer: setTimeout(transientSpy, 5000)
-        };
-        adapter._partedOutbound = {
-            ws,
-            packet: { update: new Uint8Array([1]) },
-            parts: [{ update: new Uint8Array([1]) }],
-            baseTransactionId: 'tx-1',
-            next: 0,
-            inFlightSeq: null,
-            tailFullRetries: 1,
-            retryTimer: setTimeout(partedSpy, 5000)
-        };
+        adapter._transitionOutboundQueue({
+            kind: 'transient-hold',
+            retries: 0,
+            ...{
+                seq: 1,
+                code: 'tail_full',
+                timer: setTimeout(transientSpy, 5000)
+            }
+        });
+        adapter._transitionOutboundQueue({
+            kind: 'sending-parted',
+            parted: {
+                ws,
+                packet: { update: new Uint8Array([1]) },
+                parts: [{ update: new Uint8Array([1]) }],
+                baseTransactionId: 'tx-1',
+                next: 0,
+                inFlightSeq: null,
+                tailFullRetries: 1,
+                retryTimer: setTimeout(partedSpy, 5000)
+            }
+        });
 
         adapter.keepUnsentEditsWhileReadOnly();
-        expect(adapter._transientHold).toBeNull();
-        expect(adapter._partedOutbound).toBeNull();
+        expect(
+            adapter.outboundQueueState.kind === 'transient-hold'
+                ? adapter.outboundQueueState
+                : null
+        ).toBeNull();
+        expect(
+            adapter.outboundQueueState.kind === 'sending-parted'
+                ? adapter.outboundQueueState.parted
+                : null
+        ).toBeNull();
         jest.advanceTimersByTime(10_000);
         expect(transientSpy).not.toHaveBeenCalled();
         expect(partedSpy).not.toHaveBeenCalled();
 
         // Even if _sendNextOutboundPart is invoked while read-only, nothing sends.
-        adapter._partedOutbound = {
-            ws,
-            packet: { update: new Uint8Array([1]) },
-            parts: [{ update: new Uint8Array([1]) }],
-            baseTransactionId: 'tx-2',
-            next: 0,
-            inFlightSeq: null,
-            tailFullRetries: 0,
-            retryTimer: null
-        };
         adapter._sendNextOutboundPart();
         expect(ws.send).not.toHaveBeenCalled();
 
         // disconnect() also clears both timers.
         const transientSpy2 = jest.fn();
         const partedSpy2 = jest.fn();
-        adapter._transientHold = {
-            seq: 2,
-            code: 'tail_full',
-            timer: setTimeout(transientSpy2, 5000)
-        };
-        adapter._partedOutbound = {
-            ws,
-            packet: { update: new Uint8Array([1]) },
-            parts: [{ update: new Uint8Array([1]) }],
-            baseTransactionId: 'tx-3',
-            next: 0,
-            inFlightSeq: null,
-            tailFullRetries: 1,
-            retryTimer: setTimeout(partedSpy2, 5000)
-        };
+        adapter._transitionOutboundQueue({
+            kind: 'transient-hold',
+            retries: 0,
+            ...{
+                seq: 2,
+                code: 'tail_full',
+                timer: setTimeout(transientSpy2, 5000)
+            }
+        });
+        adapter._transitionOutboundQueue({
+            kind: 'sending-parted',
+            parted: {
+                ws,
+                packet: { update: new Uint8Array([1]) },
+                parts: [{ update: new Uint8Array([1]) }],
+                baseTransactionId: 'tx-3',
+                next: 0,
+                inFlightSeq: null,
+                tailFullRetries: 1,
+                retryTimer: setTimeout(partedSpy2, 5000)
+            }
+        });
         adapter.disconnect();
-        expect(adapter._transientHold).toBeNull();
-        expect(adapter._partedOutbound).toBeNull();
-        expect(adapter._inFlightPackets).toEqual([]);
+        expect(
+            adapter.outboundQueueState.kind === 'transient-hold'
+                ? adapter.outboundQueueState
+                : null
+        ).toBeNull();
+        expect(
+            adapter.outboundQueueState.kind === 'sending-parted'
+                ? adapter.outboundQueueState.parted
+                : null
+        ).toBeNull();
+        expect(adapter._currentInFlightPackets()).toEqual([]);
         jest.advanceTimersByTime(10_000);
         expect(transientSpy2).not.toHaveBeenCalled();
         expect(partedSpy2).not.toHaveBeenCalled();
@@ -134,24 +154,28 @@ describe('Mega-Round 5 cloud collab hardening fixes', () => {
                 roomUrl: 'wss://rooms.example.test',
                 bridge: {}
             });
-            session._httpOutboxes.set('glyph:g1', {
-                packets: [{ clientTransactionId: 'tx-1', written: true }],
-                sending: false,
-                halted: null,
-                attempts: 0,
-                refreshed: false,
-                retryTimer: null
+            session._transportStates.set('glyph:g1', {
+                kind: 'http',
+                outbox: {
+                    packets: [{ clientTransactionId: 'tx-1', written: true }],
+                    phase: {
+                        kind: 'idle',
+                        attempts: 0,
+                        refreshed: false,
+                        lastRefreshedToken: null
+                    }
+                }
             });
             return session;
         };
 
-        for (const flag of [
-            '_signedOut',
-            '_accessRevoked',
-            '_writeAccessLost'
+        for (const nextState of [
+            { kind: 'signed-out', retryAttempts: 0, retryTimer: null },
+            { kind: 'access-revoked', detail: 'Access revoked' },
+            { kind: 'active', writeAccess: 'read-only' }
         ]) {
             const session = makeSession();
-            session[flag] = true;
+            session._transitionSessionLifecycle(nextState);
             await expect(
                 session.flushPendingHttpPublishes()
             ).resolves.toBeUndefined();
@@ -330,7 +354,7 @@ describe('Mega-Round 5 cloud collab hardening fixes', () => {
             forbidden
         );
         expect(runForbidden).toHaveBeenCalledTimes(1);
-        expect(session._accessRevoked).toBe(true);
+        expect(session.accessRevoked).toBe(true);
         session.disconnect();
     });
 
@@ -440,7 +464,9 @@ describe('Mega-Round 5 cloud collab hardening fixes', () => {
         );
         expect(session.transferActivity).toBe('sending');
 
-        const outbox = session._httpOutboxes.get('glyph:g1');
+        const outbox = session._outboxOfState(
+            session._transportStates.get('glyph:g1')
+        );
         session._haltHttpOutbox('glyph:g1', outbox, new Error('refused'));
         expect(session.transferActivity).toBe('idle');
 

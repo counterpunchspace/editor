@@ -291,7 +291,12 @@ describe('CloudLiveSession', () => {
             recordsFor: () => [],
             replayableRecords: () => []
         };
-        session._walLoad = Promise.resolve();
+        session._transitionWalLoad({
+            kind: 'loading',
+            promise: Promise.resolve(),
+            attempts: 0,
+            retryTimer: null
+        });
         const envelope = (id) => ({
             source: 'test',
             messageId: id,
@@ -351,7 +356,12 @@ describe('CloudLiveSession', () => {
             recordsFor: () => [],
             replayableRecords: () => []
         };
-        session._walLoad = Promise.resolve();
+        session._transitionWalLoad({
+            kind: 'loading',
+            promise: Promise.resolve(),
+            attempts: 0,
+            retryTimer: null
+        });
         const envelope = (id) => ({
             source: 'test',
             messageId: id,
@@ -373,7 +383,10 @@ describe('CloudLiveSession', () => {
         // Only the head went out; the later row waits behind the refusal.
         expect(global.fetch).toHaveBeenCalledTimes(1);
         expect(session._wal.acknowledge).not.toHaveBeenCalled();
-        expect(session._httpOutboxes.get('glyph:a').packets).toHaveLength(2);
+        expect(
+            session._outboxOfState(session._transportStates.get('glyph:a'))
+                .packets
+        ).toHaveLength(2);
         expect(markDocumentBroken).toHaveBeenCalledWith(
             'glyph:a',
             expect.objectContaining({
@@ -448,20 +461,6 @@ describe('CloudLiveSession', () => {
         ).toEqual([]);
     });
 
-    test('stickyLiveGlyphDocumentIds keeps only the last glyph room', () => {
-        expect(
-            stickyLiveGlyphDocumentIds([
-                'font-core',
-                'glyph:aaa',
-                'font-deps',
-                'glyph:bbb'
-            ])
-        ).toEqual(['glyph:bbb']);
-        expect(stickyLiveGlyphDocumentIds(['font-core', 'font-deps'])).toEqual(
-            []
-        );
-    });
-
     test('activeEditorGlyphNames falls back to the canvas glyph when outline is inactive', () => {
         expect(activeEditorGlyphNames(null)).toEqual([]);
         expect(
@@ -500,10 +499,10 @@ describe('CloudLiveSession', () => {
             await pending;
             expect(socketsReady).toHaveBeenCalled();
             expect(glyphCalls()).toBe(1);
-            expect([...session._adapters.keys()]).not.toContain('glyph:aaa');
+            expect([...session.liveDocumentIds()]).not.toContain('glyph:aaa');
             await jest.advanceTimersByTimeAsync(800);
             expect(glyphCalls()).toBe(2);
-            expect([...session._adapters.keys()]).toContain('glyph:aaa');
+            expect([...session.liveDocumentIds()]).toContain('glyph:aaa');
         } finally {
             session.disconnect();
             random.mockRestore();
@@ -634,7 +633,7 @@ describe('CloudLiveSession', () => {
             await session.syncLiveDocumentIds([]);
             await jest.advanceTimersByTimeAsync(5000);
             expect(glyphCalls()).toBe(failed);
-            expect([...session._adapters.keys()]).not.toContain('glyph:aaa');
+            expect([...session.liveDocumentIds()]).not.toContain('glyph:aaa');
         } finally {
             session.disconnect();
             random.mockRestore();
@@ -690,9 +689,9 @@ describe('CloudLiveSession', () => {
             testEnvelope(),
             'glyph:aaa'
         );
-        const glyphAdapter = [...session._adapters.values()].find(
-            (adapter) => adapter.documentId === 'glyph:aaa'
-        );
+        const glyphAdapter = [
+            ...[...session._iterLiveAdapters()].map(([, a]) => a)
+        ].find((adapter) => adapter.documentId === 'glyph:aaa');
         expect(glyphAdapter.sendForwardedUpdate).toHaveBeenCalledTimes(1);
         session.disconnect();
     });
@@ -934,7 +933,10 @@ describe('CloudLiveSession', () => {
         });
         try {
             const core = { sendForwardedUpdate: jest.fn() };
-            session._adapters.set('font-core', core);
+            session._transportStates.set('font-core', {
+                kind: 'socket',
+                adapter: core
+            });
             await session.relayForwardedUpdate(
                 new Uint8Array([5]),
                 {
@@ -966,7 +968,7 @@ describe('CloudLiveSession', () => {
             expect(session._wal.transactionIdsFor('font-deps').size).toBe(1);
             expect(session._wal.transactionIdsFor('font-core').size).toBe(0);
         } finally {
-            session._adapters.clear();
+            session._transportStates.clear();
             session.disconnect();
             global.indexedDB = originalIndexedDb;
         }
@@ -1008,7 +1010,9 @@ describe('CloudLiveSession', () => {
         try {
             await session.syncLiveDocumentIds(['glyph:aaa']);
             const sent = [];
-            for (const adapter of session._adapters.values()) {
+            for (const adapter of [...session._iterLiveAdapters()].map(
+                ([, a]) => a
+            )) {
                 adapter.sendForwardedUpdate.mockImplementation(
                     (_update, message) => {
                         sent.push({
@@ -1171,7 +1175,7 @@ describe('CloudLiveSession', () => {
             const session = makeSession();
             try {
                 await session.syncLiveDocumentIds(['glyph:ppp']);
-                const socket = session._adapters.get('glyph:ppp');
+                const socket = session._liveAdapter('glyph:ppp');
                 await session.relayForwardedUpdate(
                     new Uint8Array([7]),
                     unackedEnvelope('sent-over-socket'),
@@ -1211,7 +1215,7 @@ describe('CloudLiveSession', () => {
             const session = makeSession();
             try {
                 await session.syncLiveDocumentIds(['glyph:ppp']);
-                const socket = session._adapters.get('glyph:ppp');
+                const socket = session._liveAdapter('glyph:ppp');
                 await session.relayForwardedUpdate(
                     new Uint8Array([8]),
                     unackedEnvelope('still-unacked'),
@@ -1225,7 +1229,7 @@ describe('CloudLiveSession', () => {
                 await session.syncLiveDocumentIds(['glyph:ppp']);
                 await new Promise((resolve) => setTimeout(resolve, 40));
                 expect(socket.disconnect).not.toHaveBeenCalled();
-                expect(session._adapters.get('glyph:ppp')).toBe(socket);
+                expect(session._liveAdapter('glyph:ppp')).toBe(socket);
                 const posts = global.fetch.mock.calls.filter(
                     (call) => call[1]?.method === 'POST'
                 );
@@ -1662,9 +1666,9 @@ describe('CloudLiveSession', () => {
             bootstrapMode: 'skip'
         });
         await session.syncLiveDocumentIds([]);
-        const deps = [...session._adapters.values()].find(
-            (adapter) => adapter.documentId === 'font-deps'
-        );
+        const deps = [
+            ...[...session._iterLiveAdapters()].map(([, a]) => a)
+        ].find((adapter) => adapter.documentId === 'font-deps');
         expect(deps).toBeDefined();
         deps.pendingSyncCount = 1;
         let done = false;
@@ -2173,7 +2177,7 @@ describe('CloudLiveSession', () => {
             )
         ).toThrow('read-only');
         await session._replayPendingHttpWal();
-        expect(session._httpOutboxes.size).toBe(0);
+        expect([...session._iterHttpOutboxes()].length).toBe(0);
         expect(kept).toEqual([3]);
         session.disconnect();
     });
@@ -2228,7 +2232,10 @@ describe('CloudLiveSession', () => {
                 sendForwardedUpdate: jest.fn(),
                 disconnect: jest.fn()
             };
-            session._adapters.set('font-core', core);
+            session._transportStates.set('font-core', {
+                kind: 'socket',
+                adapter: core
+            });
             await session.keepUnsentEditsAfterWriteAccessLost();
             const queue = jest.spyOn(session, '_queueHttpPacket');
             const envelope = (transactionId) => ({
@@ -2586,8 +2593,8 @@ describe('CloudLiveSession', () => {
         );
         await appendStarted;
         // Force socket close while WAL write is still in flight.
-        session._adapters.get('glyph:aaa').disconnect();
-        session._adapters.delete('glyph:aaa');
+        session._liveAdapter('glyph:aaa').disconnect();
+        session._transportStates.delete('glyph:aaa');
 
         releaseAppend();
         await writePromise.catch(() => {});
@@ -2608,7 +2615,7 @@ describe('CloudLiveSession', () => {
             bootstrapMode: 'skip'
         });
         await session.syncLiveDocumentIds([]);
-        session._adapters.delete('font-deps');
+        session._transportStates.delete('font-deps');
         const waiting = session.waitForLiveRoomsSynced(30_000);
         session.disconnect();
         await expect(waiting).rejects.toThrow('cloud session disconnected');
@@ -2692,13 +2699,18 @@ describe('CloudLiveSession', () => {
             bootstrapMode: 'skip'
         });
         await session.syncLiveDocumentIds([]);
-        session._adapters.delete('font-deps');
+        session._transportStates.delete('font-deps');
         const prevPrefix = glyphConnectControl.prefix;
         glyphConnectControl.prefix = 'font-deps';
         glyphConnectControl.failuresRemaining = 1;
         try {
             await session._connectDocument('font-deps');
-            expect(session._connectRetryTimers.has('font-deps')).toBe(true);
+            expect(
+                session.getGlyphTransportState('font-deps')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('font-deps').retryTimer !==
+                        null
+            ).toBe(true);
         } finally {
             glyphConnectControl.prefix = prevPrefix;
             glyphConnectControl.failuresRemaining = 0;
@@ -2743,9 +2755,11 @@ describe('CloudLiveSession', () => {
             testEnvelope('tx-revoked')
         );
         await new Promise((r) => setTimeout(r, 20));
-        const outbox = session._httpOutboxes.get('glyph:revoked');
-        expect(outbox?.retryTimer).toBeNull();
-        expect(session._accessRevoked).toBe(true);
+        const outbox = session._outboxOfState(
+            session._transportStates.get('glyph:revoked')
+        );
+        expect(outbox?.phase.kind).not.toBe('retry-waiting');
+        expect(session.accessRevoked).toBe(true);
         session.disconnect();
     });
 
@@ -2759,9 +2773,9 @@ describe('CloudLiveSession', () => {
             bootstrapMode: 'skip'
         });
         session._glyphSocketDrainMs = 10_000;
-        session._wal._loaded = true;
+        session._wal._lifecycle.loaded = true;
         await session.syncLiveDocumentIds(['glyph:drain']);
-        const adapter = session._adapters.get('glyph:drain');
+        const adapter = session._liveAdapter('glyph:drain');
         const envelope = testEnvelope();
         await session
             .persistOutgoingUpdate(new Uint8Array([9]), envelope, 'glyph:drain')
@@ -2775,7 +2789,7 @@ describe('CloudLiveSession', () => {
         // Switching away starts draining.
         const syncPromise = session.syncLiveDocumentIds([]);
         await syncPromise;
-        expect(session._adapters.has('glyph:drain')).toBe(true);
+        expect(session.hasLiveDocument('glyph:drain')).toBe(true);
 
         // Simulate CloudAdapter._commitDurableTransactionDrop: WAL acks first,
         // then pendingPackets is pruned on the next microtask.
@@ -2785,7 +2799,7 @@ describe('CloudLiveSession', () => {
         pendingPackets = [];
         await new Promise((r) => setTimeout(r, 25));
 
-        expect(session._adapters.has('glyph:drain')).toBe(false);
+        expect(session.hasLiveDocument('glyph:drain')).toBe(false);
         session.disconnect();
     });
 
@@ -2820,7 +2834,9 @@ describe('CloudLiveSession', () => {
 
         // Reconnect completes ready barrier.
         session._onCoreAdapterStatus('connected');
-        await session._barrierPromise;
+        await (session.readyBarrierState.kind === 'running'
+            ? session.readyBarrierState.promise
+            : null);
         expect(uiStatuses).toEqual([]);
         expect(transportStatuses).toEqual([
             'disconnected',
@@ -2840,9 +2856,9 @@ describe('CloudLiveSession', () => {
             bridge: {},
             bootstrapMode: 'skip'
         });
-        session._wal._loaded = true;
+        session._wal._lifecycle.loaded = true;
         await session.syncLiveDocumentIds(['glyph:relay-race']);
-        const adapter = session._adapters.get('glyph:relay-race');
+        const adapter = session._liveAdapter('glyph:relay-race');
         // Force immediate close on switch (simulating unsynced/reconnecting socket).
         adapter.isTransportSynced = () => false;
 
@@ -2865,7 +2881,7 @@ describe('CloudLiveSession', () => {
 
         // Switch away while WAL append is still in flight.
         await session.syncLiveDocumentIds([]);
-        expect(session._adapters.has('glyph:relay-race')).toBe(false);
+        expect(session.hasLiveDocument('glyph:relay-race')).toBe(false);
         queueHttpSpy.mockClear();
 
         // Release WAL append; _writeOutgoingRow must hand the row to HTTP.
@@ -2921,7 +2937,7 @@ describe('CloudLiveSession', () => {
             bridge: {},
             bootstrapMode: 'skip'
         });
-        session._wal._loaded = true;
+        session._wal._lifecycle.loaded = true;
         const backlogEnv = testEnvelope('tx-backlog');
         const connectingEnv = testEnvelope('tx-connecting');
         session._queueHttpPacket(
@@ -2930,21 +2946,33 @@ describe('CloudLiveSession', () => {
             backlogEnv,
             null
         );
-        session._connectingAdapters.set('glyph:connecting', {
-            unacknowledgedOutboundPackets: () => [
-                {
-                    update: new Uint8Array([2, 3]),
-                    collaborationMessage: connectingEnv,
-                    clientTransactionId: 'tx-connecting'
-                }
-            ]
+        const existingOutbox = session._outboxOfState(
+            session._transportStates.get('glyph:connecting')
+        );
+        session._transportStates.set('glyph:connecting', {
+            kind: 'connecting',
+            adapter: {
+                unacknowledgedOutboundPackets: () => [
+                    {
+                        update: new Uint8Array([2, 3]),
+                        collaborationMessage: connectingEnv,
+                        clientTransactionId: 'tx-connecting'
+                    }
+                ]
+            },
+            connectPromise: null,
+            attempt: 0,
+            retryTimer: null,
+            pendingOutbox: existingOutbox
         });
 
         const handedOver = session._handSocketEditsToHttp('glyph:connecting');
         expect(handedOver).toBe(1);
         expect(
-            session._httpOutboxes
-                .get('glyph:connecting')
+            session
+                ._outboxOfState(
+                    session._transportStates.get('glyph:connecting')
+                )
                 .packets.map((p) => p.collaborationMessage)
         ).toEqual([backlogEnv, connectingEnv]);
         session.disconnect();

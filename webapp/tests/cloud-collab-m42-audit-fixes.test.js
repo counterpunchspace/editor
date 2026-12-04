@@ -144,34 +144,37 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 kind: 'http',
                 outbox: {
                     packets: [],
-                    sending: false,
-                    halted: null,
-                    attempts: 1,
-                    refreshed: false,
-                    retryTimer: timer1
+                    phase: {
+                        kind: 'retry-waiting',
+                        attempts: 1,
+                        refreshed: false,
+                        lastRefreshedToken: null,
+                        timer: timer1
+                    }
                 }
             });
             session._transportStates.set('glyph:g2', {
                 kind: 'http',
                 outbox: {
                     packets: [],
-                    sending: false,
-                    halted: null,
-                    attempts: 1,
-                    refreshed: false,
-                    retryTimer: timer2
+                    phase: {
+                        kind: 'retry-waiting',
+                        attempts: 1,
+                        refreshed: false,
+                        lastRefreshedToken: null,
+                        timer: timer2
+                    }
                 }
             });
 
-            session._httpOutboxes.delete('glyph:g1');
-            session._httpOutboxes.clear();
+            session._clearAllHttpOutboxes();
             jest.advanceTimersByTime(6000);
             expect(retryFn).not.toHaveBeenCalled();
 
-            session._erroredDocuments.set('__ready_barrier__', 'boom');
-            expect(session._erroredDocuments.size).toBe(1);
+            session._setErrorEntry('__ready_barrier__', 'boom');
+            expect(session._allErrorEntries().length).toBe(1);
             session.disconnect();
-            expect(session._erroredDocuments.size).toBe(0);
+            expect(session._allErrorEntries().length).toBe(0);
         });
     });
 
@@ -203,9 +206,12 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
             };
 
             // Pre-populate retry/attempt/forceBody state before terminal error
-            plugin._glyphCatchUpAttempts.set('glyph:g1', 3);
-            plugin._glyphCatchUpForceBody.add('g1');
-            plugin._glyphCatchUpRetryIds.add('g1');
+            plugin._glyphCatchUpStates.set('glyph:g1', {
+                kind: 'pending-retry',
+                attempts: 3,
+                forceBody: true,
+                queuedForRetry: true
+            });
             expect(plugin.isGlyphCatchUpInFlight('A')).toBe(true);
 
             cloudPluginCatchUpMethods._enqueueGlyphCatchUp.call(
@@ -221,11 +227,6 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 kind: 'terminal',
                 error: terminalErr
             });
-            expect(plugin._glyphCatchUpInFlight.has('glyph:g1')).toBe(false);
-            expect(plugin._glyphCatchUpAgain.has('glyph:g1')).toBe(false);
-            expect(plugin._glyphCatchUpAttempts.has('glyph:g1')).toBe(false);
-            expect(plugin._glyphCatchUpForceBody.has('g1')).toBe(false);
-            expect(plugin._glyphCatchUpRetryIds.has('g1')).toBe(false);
             expect(plugin.isGlyphCatchUpInFlight('A')).toBe(false);
         });
     });
@@ -361,25 +362,22 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
     });
 
     describe('#2100.7: CloudLiveSession hot getters iterate _transportStates directly', () => {
-        test('transferActivity and _hasErroredDocuments read _transportStates without ProjectedMap.values()', () => {
+        test('transferActivity and _hasErroredDocuments read _transportStates directly', () => {
             const session = makeSession();
-            const httpValuesSpy = jest.spyOn(session._httpOutboxes, 'values');
-            const adapterValuesSpy = jest.spyOn(session._adapters, 'values');
 
             session._transportStates.set('glyph:g1', {
                 kind: 'http',
                 outbox: {
                     packets: [{ clientTransactionId: 'tx1' }],
-                    sending: false,
-                    halted: null,
-                    attempts: 0,
-                    refreshed: false,
-                    retryTimer: null
+                    phase: {
+                        kind: 'idle',
+                        attempts: 0,
+                        refreshed: false,
+                        lastRefreshedToken: null
+                    }
                 }
             });
             expect(session.transferActivity).toBe('sending');
-            expect(httpValuesSpy).not.toHaveBeenCalled();
-            expect(adapterValuesSpy).not.toHaveBeenCalled();
 
             expect(session._hasErroredDocuments()).toBe(false);
             session._sessionErrors.set('__ready_barrier__', 'err');
@@ -409,7 +407,7 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
             ).mockReturnValue(new Promise(() => {}));
 
             void session._connectDocument('glyph:g1');
-            expect(session._erroredDocuments.get('http:glyph:g1')).toBe(
+            expect(session._getErrorEntry('http:glyph:g1')).toBe(
                 'HTTP outbox halted'
             );
             session.disconnect();
@@ -450,12 +448,17 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 status: 'error',
                 detail: '503 service unavailable'
             });
-            expect(session._reconnectBarrierTimer).not.toBeNull();
+            expect(
+                session.readyBarrierState.kind === 'retry-scheduled' &&
+                    session.readyBarrierState.mode === 'reconnect'
+                    ? session.readyBarrierState.timer
+                    : null
+            ).not.toBeNull();
 
             await jest.advanceTimersByTimeAsync(10_100);
             expect(attempt).toBe(2);
             expect(statuses[statuses.length - 1].status).toBe('connected');
-            expect(session._erroredDocuments.size).toBe(0);
+            expect(session._allErrorEntries().length).toBe(0);
             session.disconnect();
         });
 
@@ -507,7 +510,12 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                     status: 'syncing',
                     detail: 'Visible cloud rebaseline failed'
                 });
-                expect(session._reconnectBarrierTimer).not.toBeNull();
+                expect(
+                    session.readyBarrierState.kind === 'retry-scheduled' &&
+                        session.readyBarrierState.mode === 'reconnect'
+                        ? session.readyBarrierState.timer
+                        : null
+                ).not.toBeNull();
 
                 await jest.advanceTimersByTimeAsync(10_100);
                 expect(rebaselineCalls).toBe(2);
@@ -542,7 +550,7 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 }),
                 roomUrl: 'wss://rooms.example.test/room/asset-3'
             };
-            adapter._staleAccessPending = true;
+            adapter._setStaleAccessPending(true);
             const connectSpy = jest.spyOn(adapter, '_connectWithCredentials');
 
             await adapter._reconnectDirectConnection();
@@ -567,19 +575,25 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
             session._timers.add(retryTimer);
             const outbox = {
                 packets: [{ clientTransactionId: 'tx-1', written: true }],
-                sending: false,
-                halted: null,
-                attempts: 5,
-                refreshed: true,
-                retryTimer
+                phase: {
+                    kind: 'retry-waiting',
+                    attempts: 5,
+                    refreshed: true,
+                    lastRefreshedToken: null,
+                    timer: retryTimer
+                }
             };
             session._transportStates.set('glyph:g1', { kind: 'http', outbox });
 
             window.dispatchEvent(new Event('online'));
 
-            expect(outbox.retryTimer).toBeNull();
-            expect(outbox.attempts).toBe(0);
-            expect(outbox.refreshed).toBe(false);
+            expect(
+                outbox.phase.kind === 'retry-waiting'
+                    ? outbox.phase.timer
+                    : null
+            ).toBeNull();
+            expect(outbox.phase.attempts).toBe(0);
+            expect(outbox.phase.refreshed).toBe(false);
             expect(pumpSpy).toHaveBeenCalledTimes(1);
             session.disconnect();
         });

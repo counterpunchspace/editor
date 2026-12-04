@@ -34,22 +34,38 @@ describe('Mega-Round 6 cloud collab audit fixes', () => {
     test('Item 1: CloudDurableWal._markPersisted preserves recovery timer while _pendingDeletes is non-empty', () => {
         jest.useFakeTimers();
         const wal = new CloudDurableWal();
-        wal._health = 'unavailable';
+        wal._unavailableState();
         wal._pendingDeletes.add('asset-1:font-core:tx-old');
         const recoverySpy = jest.fn();
-        wal._recoveryTimer = setTimeout(recoverySpy, 1000);
-        wal._recoveryAttempts = 2;
+        wal._unavailableState().recoveryTimer = setTimeout(recoverySpy, 1000);
+        wal._unavailableState().recoveryAttempts = 2;
 
         wal._markPersisted(['asset-1:font-core:tx-new']);
 
-        expect(wal._recoveryTimer).not.toBeNull();
-        expect(wal._recoveryAttempts).toBe(2);
+        expect(
+            wal.lifecycleState.kind === 'unavailable'
+                ? wal.lifecycleState.recoveryTimer
+                : null
+        ).not.toBeNull();
+        expect(
+            wal.lifecycleState.kind === 'unavailable'
+                ? wal.lifecycleState.recoveryAttempts
+                : 0
+        ).toBe(2);
         expect(wal.health).toBe('unavailable');
 
         wal._pendingDeletes.clear();
         wal._markPersisted();
-        expect(wal._recoveryTimer).toBeNull();
-        expect(wal._recoveryAttempts).toBe(0);
+        expect(
+            wal.lifecycleState.kind === 'unavailable'
+                ? wal.lifecycleState.recoveryTimer
+                : null
+        ).toBeNull();
+        expect(
+            wal.lifecycleState.kind === 'unavailable'
+                ? wal.lifecycleState.recoveryAttempts
+                : 0
+        ).toBe(0);
         expect(wal.health).toBe('ready');
         wal.close();
     });
@@ -57,13 +73,18 @@ describe('Mega-Round 6 cloud collab audit fixes', () => {
     test('Item 2: CloudDurableWal._resetDb closes open IDB handle and _probe rejects on tx.onabort', async () => {
         const wal = new CloudDurableWal();
         const close = jest.fn();
-        wal._db = { close };
-        wal._openPromise = Promise.resolve(wal._db);
+        wal._dbState = {
+            kind: 'open',
+            generation: wal._dbState.generation,
+            db: { close }
+        };
 
         wal._resetDb();
         expect(close).toHaveBeenCalledTimes(1);
-        expect(wal._db).toBeNull();
-        expect(wal._openPromise).toBeNull();
+        expect(wal.dbState.kind === 'open' ? wal.dbState.db : null).toBeNull();
+        expect(
+            wal.dbState.kind === 'opening' ? wal.dbState.promise : null
+        ).toBeNull();
 
         wal._putRowsWithRetry = jest.fn().mockResolvedValue(undefined);
         const abortError = new Error('tx aborted');
@@ -129,17 +150,28 @@ describe('Mega-Round 6 cloud collab audit fixes', () => {
         };
         let timerInsideReconnect = 'unset';
         adapter._reconnectDirectConnection = jest.fn(() => {
-            timerInsideReconnect = adapter._reconnectTimer;
+            timerInsideReconnect =
+                adapter.connectionLifecycleState.kind === 'reconnecting'
+                    ? adapter.connectionLifecycleState.timer
+                    : null;
             return Promise.resolve();
         });
 
         adapter._scheduleReconnect();
-        expect(adapter._reconnectTimer).not.toBeNull();
+        expect(
+            adapter.connectionLifecycleState.kind === 'reconnecting'
+                ? adapter.connectionLifecycleState.timer
+                : null
+        ).not.toBeNull();
         jest.runOnlyPendingTimers();
 
         expect(adapter._reconnectDirectConnection).toHaveBeenCalledTimes(1);
         expect(timerInsideReconnect).toBeNull();
-        expect(adapter._reconnectTimer).toBeNull();
+        expect(
+            adapter.connectionLifecycleState.kind === 'reconnecting'
+                ? adapter.connectionLifecycleState.timer
+                : null
+        ).toBeNull();
         adapter.disconnect();
     });
 
@@ -249,6 +281,7 @@ describe('Mega-Round 6 cloud collab audit fixes', () => {
                 catchUpDocuments: jest.fn(() => new Promise(() => {}))
             },
             _glyphCatchUpForceBody: new Set(),
+            _glyphCatchUpStates: new Map(),
             _glyphCatchUpInFlight: new Set(),
             _glyphCatchUpAgain: new Set(),
             _editingSubsetGlyphIdsForCatchUp: () => ['g1'],
@@ -368,7 +401,8 @@ describe('Mega-Round 6 cloud collab audit fixes', () => {
         };
         window.windowSync = { broadcastCloudConnectionStatus };
         plugin._activeAssetId = 'asset-1';
-        plugin._connectionStatusByAssetId.set('asset-1', 'connected');
+        plugin._getOrCreateAssetConnectionRecord('asset-1').status =
+            'connected';
         plugin._offlineEditLimit._level = 'offline';
 
         plugin._emitConnectionStatus('asset-1');

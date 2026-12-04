@@ -35,7 +35,11 @@ describe('Cycle 47 compile-pipeline audit fixes', () => {
             fc.trackWorkerDocumentSync(p2.promise);
 
             expect(fc.docSyncChainState.kind).toBe('syncing');
-            expect(fc.pendingWorkerDocumentSyncCount).toBe(2);
+            expect(
+                fc.docSyncChainState.kind === 'syncing'
+                    ? fc.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(2);
 
             // P2 rejects BEFORE P1 resolves.
             const boom = new Error('P2 sync failed');

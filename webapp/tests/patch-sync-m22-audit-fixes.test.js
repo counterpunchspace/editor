@@ -266,12 +266,11 @@ describe('Mega-Round 22 sync, model & funnel fixes', () => {
         // Park glyph 'a' into dormant bytes and drop glyph 'b' so 'b' is missing.
         const parked = engine._parkGlyphDoc(idA);
         expect(parked).toBe(true);
-        expect(engine._glyphDocs.has(idA)).toBe(false);
-        expect(engine._dormantGlyphStates.has(idA)).toBe(true);
+        expect(engine.getGlyphShardState(idA)?.kind).toBe('dormant');
 
         const idB = engine._glyphIdByName.get('b');
-        engine._glyphDocs.delete(idB);
-        engine._dormantGlyphStates.delete(idB);
+        engine._glyphShards.delete(idB);
+        engine._liveGlyphLruOrder.delete(idB);
 
         const fakeItem = {
             id: 'item-1',
@@ -294,7 +293,6 @@ describe('Mega-Round 22 sync, model & funnel fixes', () => {
         const prepared = engine._prepareHistoryReplay(fakeItem, 'undo');
         expect(prepared).toBeNull();
         // Glyph 'a' must remain dormant (never woken during missing check).
-        expect(engine._glyphDocs.has(idA)).toBe(false);
-        expect(engine._dormantGlyphStates.has(idA)).toBe(true);
+        expect(engine.getGlyphShardState(idA)?.kind).toBe('dormant');
     });
 });

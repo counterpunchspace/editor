@@ -258,11 +258,11 @@ describe('Mega-Round 27 collab audit fixes (#1339)', () => {
             .mockResolvedValue(undefined);
 
         plugin._scheduleOpenRetry('asset-old');
-        expect(plugin._openRetryCancel).toBeTruthy();
+        expect(plugin.openAssetState.kind).toBe('retry-scheduled');
 
         // Explicit disconnect (e.g. switching to a local font) cancels retry and listener.
         plugin.disconnectFromRoom();
-        expect(plugin._openRetryCancel).toBeNull();
+        expect(plugin.openAssetState.kind).toBe('idle');
         window.dispatchEvent(new Event('online'));
         jest.advanceTimersByTime(60_000);
         expect(openSpy).not.toHaveBeenCalled();
@@ -278,23 +278,28 @@ describe('Mega-Round 27 collab audit fixes (#1339)', () => {
             bridge: {},
             onTransferActivityChange: (activity) => activities.push(activity)
         });
-        session._httpOutboxes.set('glyph:g1', {
-            packets: [
-                {
-                    clientTransactionId: 'tx-1',
-                    update: new Uint8Array([1]),
-                    collaborationMessage: makeEnvelope('tx-1'),
-                    seq: 1,
-                    partSeqs: null,
-                    walRecord: null,
-                    written: true
+        session._transportStates.set('glyph:g1', {
+            kind: 'http',
+            outbox: {
+                packets: [
+                    {
+                        clientTransactionId: 'tx-1',
+                        update: new Uint8Array([1]),
+                        collaborationMessage: makeEnvelope('tx-1'),
+                        seq: 1,
+                        partSeqs: null,
+                        walRecord: null,
+                        written: true
+                    }
+                ],
+                phase: {
+                    kind: 'retry-waiting',
+                    attempts: 1,
+                    refreshed: false,
+                    lastRefreshedToken: null,
+                    timer: setTimeout(() => {}, 10_000)
                 }
-            ],
-            sending: false,
-            halted: null,
-            attempts: 1,
-            refreshed: false,
-            retryTimer: setTimeout(() => {}, 10_000)
+            }
         });
         session._emitTransferActivity();
         expect(session.transferActivity).toBe('sending');
@@ -302,7 +307,10 @@ describe('Mega-Round 27 collab audit fixes (#1339)', () => {
 
         session.markAccessRevoked('Access revoked');
         expect(session.transferActivity).toBe('idle');
-        expect(session._httpOutboxes.get('glyph:g1').retryTimer).toBeNull();
+        expect(
+            session._outboxOfState(session._transportStates.get('glyph:g1'))
+                ?.phase.kind
+        ).not.toBe('retry-waiting');
         expect(activities).toEqual(['sending', 'idle']);
         session.disconnect();
 
@@ -386,13 +394,16 @@ describe('Mega-Round 27 collab audit fixes (#1339)', () => {
             collaborationMessage: makeEnvelope('tx-8'),
             clientTransactionId: 'tx-8'
         };
-        adapter._inFlightPackets = [packet];
+        adapter._transitionOutboundQueue({
+            kind: 'sending',
+            inFlight: [packet]
+        });
         adapter._pendingOutboundPackets = [packet];
         adapter._seqByTransactionId.set('tx-8', 1);
 
         const dropPromise = adapter._commitDurableTransactionDrop(['tx-8']);
         // Synchronously pruned before IDB await completes:
-        expect(adapter._inFlightPackets).toHaveLength(0);
+        expect(adapter._currentInFlightPackets()).toHaveLength(0);
         expect(adapter._pendingOutboundPackets).toHaveLength(0);
         expect(adapter._seqByTransactionId.has('tx-8')).toBe(false);
 

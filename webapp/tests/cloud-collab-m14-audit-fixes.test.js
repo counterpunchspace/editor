@@ -87,7 +87,7 @@ describe('Mega-Round 14 cloud collab audit fixes (#995.1–#995.8)', () => {
         });
         try {
             const wal = session._wal;
-            wal._loaded = true;
+            wal._lifecycle.loaded = true;
             jest.spyOn(wal, '_putRowsWithRetry').mockRejectedValue(
                 Object.assign(new Error('quota'), {
                     name: 'QuotaExceededError'
@@ -265,6 +265,7 @@ describe('Mega-Round 14 cloud collab audit fixes (#995.1–#995.8)', () => {
                 ['g2', 'r1']
             ]),
             _glyphRevisionSnapshotReady: true,
+            _glyphCatchUpStates: new Map(),
             _glyphCatchUpInFlight: new Set(),
             _glyphCatchUpAgain: new Set(),
             _glyphCatchUpForceBody: new Set(),
@@ -292,32 +293,39 @@ describe('Mega-Round 14 cloud collab audit fixes (#995.1–#995.8)', () => {
         const sleepSpy = jest.spyOn(session, '_sleep');
 
         // Put a waiting outbox with a future retry timer and confirm disconnect wakes flushPendingHttpPublishes immediately.
-        session._httpOutboxes.set('glyph:g1', {
-            packets: [
-                {
-                    clientTransactionId: 'tx-1',
-                    update: new Uint8Array([1]),
-                    collaborationMessage: makeEnvelope('tx-1'),
-                    seq: 1,
-                    partSeqs: null,
-                    walRecord: null,
-                    written: true
+        session._transportStates.set('glyph:g1', {
+            kind: 'http',
+            outbox: {
+                packets: [
+                    {
+                        clientTransactionId: 'tx-1',
+                        update: new Uint8Array([1]),
+                        collaborationMessage: makeEnvelope('tx-1'),
+                        seq: 1,
+                        partSeqs: null,
+                        walRecord: null,
+                        written: true
+                    }
+                ],
+                phase: {
+                    kind: 'idle',
+                    attempts: 1,
+                    refreshed: false,
+                    lastRefreshedToken: null
                 }
-            ],
-            sending: false,
-            halted: null,
-            attempts: 1,
-            refreshed: false,
-            retryTimer: null
+            }
         });
 
         const flushPromise = session.flushPendingHttpPublishes();
         // Also wait on transport sync while core adapter is not synced yet.
         session._desiredDocumentIds = new Set(['font-core']);
-        session._adapters.set('font-core', {
-            status: 'syncing',
-            isTransportSynced: () => false,
-            disconnect: jest.fn()
+        session._transportStates.set('font-core', {
+            kind: 'socket',
+            adapter: {
+                status: 'syncing',
+                isTransportSynced: () => false,
+                disconnect: jest.fn()
+            }
         });
         const syncPromise = session._waitForLiveTransportSynced(30_000);
 
@@ -338,7 +346,7 @@ describe('Mega-Round 14 cloud collab audit fixes (#995.1–#995.8)', () => {
         });
         try {
             const wal = session._wal;
-            wal._loaded = true;
+            wal._lifecycle.loaded = true;
             const getRecordSpy = jest
                 .spyOn(wal, 'getRecord')
                 .mockReturnValue(undefined);

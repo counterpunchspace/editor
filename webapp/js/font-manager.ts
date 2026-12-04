@@ -1171,10 +1171,39 @@ export type WorkerMirrorState =
           documentEpoch: number;
           filterEpoch: number;
           fontCacheEpoch: number;
-          drawingFingerprints: Map<string, string>;
       }
     | { kind: 'quarantined'; reason: string }
     | { kind: 'broken'; errors: Map<string, Error> };
+
+export type SparseHydrationCoverage = {
+    version: number;
+    text: string;
+    glyphs: Set<string>;
+};
+
+export type SparseHydrationState =
+    | { kind: 'idle' }
+    | {
+          kind: 'hydrating';
+          sessionEpoch: number;
+          key: string;
+          promise: Promise<void>;
+          covered: SparseHydrationCoverage | null;
+      }
+    | { kind: 'covered'; covered: SparseHydrationCoverage };
+
+export type ExternalReloadState =
+    | { kind: 'idle'; queueTail: Promise<void> }
+    | {
+          kind: 'queued';
+          pendingPaths: Set<string>;
+          queueTail: Promise<void>;
+      }
+    | {
+          kind: 'reloading';
+          pendingPaths: Set<string>;
+          queueTail: Promise<void>;
+      };
 
 export type CloudPersistFailureState =
     | { kind: 'ok' }
@@ -1306,6 +1335,62 @@ class EmptyNoOpMap<K, V> extends Map<K, V> {
 const EMPTY_FINGERPRINT_MAP = new EmptyNoOpMap<string, string>();
 const EMPTY_BROKEN_DOCUMENT_ERRORS = new EmptyNoOpMap<string, Error>();
 
+function expandComponentReferences(
+    fontModel:
+        | {
+              findGlyph?: (name: string) =>
+                  | {
+                        drawings?: Array<{
+                            shapes?: Array<unknown>;
+                        }>;
+                    }
+                  | null
+                  | undefined;
+          }
+        | null
+        | undefined,
+    included: Set<string>,
+    allowReference: (reference: string) => boolean,
+    onAdd?: (reference: string) => void,
+    initialQueue?: string[]
+): void {
+    const queue = initialQueue ? [...initialQueue] : [...included];
+    for (let index = 0; index < queue.length; index += 1) {
+        const current = queue[index];
+        if (!current) {
+            continue;
+        }
+        const glyph = fontModel?.findGlyph?.(current);
+        const drawings = Array.isArray(glyph?.drawings) ? glyph.drawings : [];
+        for (const drawing of drawings) {
+            const shapes = Array.isArray(drawing?.shapes) ? drawing.shapes : [];
+            for (const shape of shapes) {
+                const shapeRecord = shape as unknown as {
+                    reference?: unknown;
+                    data?: { reference?: unknown };
+                };
+                const reference =
+                    (typeof shapeRecord.reference === 'string' &&
+                        shapeRecord.reference) ||
+                    (typeof shapeRecord.data?.reference === 'string' &&
+                        shapeRecord.data.reference);
+                if (
+                    typeof reference === 'string' &&
+                    allowReference(reference) &&
+                    !included.has(reference)
+                ) {
+                    if (onAdd) {
+                        onAdd(reference);
+                    } else {
+                        included.add(reference);
+                    }
+                    queue.push(reference);
+                }
+            }
+        }
+    }
+}
+
 class FontManager {
     fontDisplay: HTMLElement | null;
     fontIconElement: HTMLElement | null;
@@ -1356,25 +1441,17 @@ class FontManager {
     } | null = null;
     editingSubsetSnapshotGlyphs: string[];
     editingSubsetSnapshotKey: string;
-    coveredSparseHydrationKey: string | null = null;
-    private coveredSparseHydrationState: {
-        version: number;
-        text: string;
-        glyphs: Set<string>;
-    } | null = null;
-    private pendingSparseHydrationForCompile: {
-        key: string;
-        promise: Promise<void>;
-    } | null = null;
+    private _sparseHydrationState: SparseHydrationState = { kind: 'idle' };
     private localSparseHydrator: LocalSparseHydrator | null = null;
     private fontSessionEpoch = 0;
     private _editingCompileRunnerState: EditingCompileRunnerState = {
         kind: 'idle',
         lastSkippedNotReady: false
     };
-    isExternalReloading: boolean = false;
-    private pendingExternalSourcePaths = new Set<string>();
-    private externalSourceChangeQueue: Promise<void> = Promise.resolve();
+    private _externalReloadState: ExternalReloadState = {
+        kind: 'idle',
+        queueTail: Promise.resolve()
+    };
     pendingBabelfontJsonSyncAfterDrag: boolean;
     workerCacheUpdatePromise: Promise<void> | null;
     /**
@@ -1388,7 +1465,7 @@ class FontManager {
     forceFullEditingCacheRefresh: boolean;
     /**
      * Explicit worker Y.Doc mirror health state machine:
-     * - `synced`: mirror is coherent with the bridge and holds live epochs + drawing fingerprints
+     * - `synced`: mirror is coherent with the bridge and holds live epochs
      * - `quarantined`: mirror needs a bridge reseed before incremental updates resume
      * - `broken`: terminal document integrity failure (`ClockGapError` / `BrokenDocumentError`);
      *   never reseeded or marked ready until a new font session resets the state.
@@ -1397,26 +1474,35 @@ class FontManager {
         kind: 'synced',
         documentEpoch: 0,
         filterEpoch: 0,
-        fontCacheEpoch: 0,
-        drawingFingerprints: new Map()
+        fontCacheEpoch: 0
     };
+
+    /** Current explicit sparse-hydration state. */
+    get sparseHydrationState(): SparseHydrationState {
+        return this._sparseHydrationState;
+    }
+
+    /** Current explicit external-reload state. */
+    get externalReloadState(): ExternalReloadState {
+        return this._externalReloadState;
+    }
+
+    get isExternalReloading(): boolean {
+        return this._externalReloadState.kind === 'reloading';
+    }
+
+    private resetSparseHydrationState(): void {
+        this._sparseHydrationState = { kind: 'idle' };
+    }
 
     /** Current worker mirror health state. */
     get workerMirrorState(): WorkerMirrorState {
         return this._workerMirrorState;
     }
 
-    /** @internal Compatibility projection over `workerMirrorState`. */
+    /** @internal Detached empty map kept for legacy test inspection. */
     get workerDrawingFingerprintCache(): Map<string, string> {
-        return this._workerMirrorState.kind === 'synced'
-            ? this._workerMirrorState.drawingFingerprints
-            : EMPTY_FINGERPRINT_MAP;
-    }
-
-    set workerDrawingFingerprintCache(cache: Map<string, string>) {
-        if (this._workerMirrorState.kind === 'synced') {
-            this._workerMirrorState.drawingFingerprints = cache;
-        }
+        return EMPTY_FINGERPRINT_MAP;
     }
 
     /** @internal Compatibility projection over `workerMirrorState`. */
@@ -1472,8 +1558,7 @@ class FontManager {
             kind: 'synced',
             documentEpoch: 0,
             filterEpoch: 0,
-            fontCacheEpoch: 0,
-            drawingFingerprints: new Map()
+            fontCacheEpoch: 0
         };
     }
 
@@ -1570,10 +1655,12 @@ class FontManager {
         this.editingSubsetSnapshotGlyphs = [];
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
-        this.coveredSparseHydrationKey = null;
-        this.coveredSparseHydrationState = null;
+        this.resetSparseHydrationState();
         this.localSparseHydrator = null;
-        this.isExternalReloading = false;
+        this._externalReloadState = {
+            kind: 'idle',
+            queueTail: Promise.resolve()
+        };
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.workerCacheUpdatePromise = null;
         this.forceFullEditingCacheRefresh = false;
@@ -1652,7 +1739,9 @@ class FontManager {
                 (window.cloudPlugin?.getAssetPendingSyncCount?.(assetId) ??
                     -1) === 0 &&
                 window.cloudPlugin?.getAssetConnectionStatus?.(assetId) ===
-                    'connected'
+                    'connected' &&
+                window.cloudPlugin?.getAssetWalHealth?.(assetId) !==
+                    'unavailable'
             ) {
                 this._cloudPersistFailureState = { kind: 'ok' };
             }
@@ -2705,9 +2794,7 @@ class FontManager {
         this.editingSubsetSnapshotGlyphs = [];
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
-        this.coveredSparseHydrationKey = null;
-        this.coveredSparseHydrationState = null;
-        this.pendingSparseHydrationForCompile = null;
+        this.resetSparseHydrationState();
         if (
             this._editingCompileRunnerState.kind === 'running' &&
             this._editingCompileRunnerState.next
@@ -2730,7 +2817,7 @@ class FontManager {
         this.forceFullEditingCacheRefresh = false;
         this.editingCompileContextsByRevision.clear();
         this._validatedFontSerialization = null;
-        fontCompilation.lastStoredFontJson = null;
+        fontCompilation.resetStoreFontJsonState();
         this.resetWorkerMirrorState();
         window.currentFontModel = null;
         (window.fontInterpolation as any)?.resetRequestTracking?.();
@@ -2926,23 +3013,53 @@ class FontManager {
      * one is handled are handled after it.
      */
     handleExternalSourceChanges(changedPaths: string[]): Promise<void> {
+        const pendingPaths =
+            this._externalReloadState.kind !== 'idle'
+                ? this._externalReloadState.pendingPaths
+                : new Set<string>();
         for (const path of changedPaths) {
-            this.pendingExternalSourcePaths.add(path);
+            pendingPaths.add(path);
         }
-        this.externalSourceChangeQueue = this.externalSourceChangeQueue
-            .then(() => this.processExternalSourceChanges())
+        const nextQueue = this._externalReloadState.queueTail
+            .then(() => this.processExternalSourceChanges(pendingPaths))
             .catch((error) => {
                 console.error('External source change failed:', error);
                 alert(
                     `Failed to reload externally changed font: ${error instanceof Error ? error.message : String(error)}`
                 );
+            })
+            .finally(() => {
+                if (
+                    this._externalReloadState.kind === 'queued' &&
+                    this._externalReloadState.queueTail === nextQueue &&
+                    this._externalReloadState.pendingPaths.size === 0
+                ) {
+                    this._externalReloadState = {
+                        kind: 'idle',
+                        queueTail: nextQueue
+                    };
+                }
             });
-        return this.externalSourceChangeQueue;
+        this._externalReloadState =
+            this._externalReloadState.kind === 'reloading'
+                ? {
+                      kind: 'reloading',
+                      pendingPaths,
+                      queueTail: nextQueue
+                  }
+                : {
+                      kind: 'queued',
+                      pendingPaths,
+                      queueTail: nextQueue
+                  };
+        return nextQueue;
     }
 
-    private async processExternalSourceChanges(): Promise<void> {
-        const changedPaths = [...this.pendingExternalSourcePaths];
-        this.pendingExternalSourcePaths.clear();
+    private async processExternalSourceChanges(
+        pendingPaths: Set<string>
+    ): Promise<void> {
+        const changedPaths = [...pendingPaths];
+        pendingPaths.clear();
         const font = this.currentFont;
         if (!font || changedPaths.length === 0) {
             return;
@@ -3257,7 +3374,15 @@ class FontManager {
         const bridge = window.patchSyncEngine;
         const bridgeStateVector = bridge?.encodeBridgeStateVector();
 
-        this.isExternalReloading = true;
+        const previousReloadState = this._externalReloadState;
+        this._externalReloadState = {
+            kind: 'reloading',
+            pendingPaths:
+                previousReloadState.kind === 'reloading'
+                    ? previousReloadState.pendingPaths
+                    : new Set<string>(),
+            queueTail: previousReloadState.queueTail
+        };
         beginLoadingCursor();
 
         try {
@@ -3317,8 +3442,7 @@ class FontManager {
             this.closureCache = null;
             this.editingSubsetSnapshotGlyphs = [];
             this.editingSubsetSnapshotKey = '';
-            this.coveredSparseHydrationKey = null;
-            this.coveredSparseHydrationState = null;
+            this.resetSparseHydrationState();
             this.localSparseHydrator = null;
             this.setEditingCompileContext('external-reload', null);
 
@@ -3362,7 +3486,18 @@ class FontManager {
             this.closureCache = previousClosureCache;
             throw error;
         } finally {
-            this.isExternalReloading = false;
+            const state = this._externalReloadState;
+            this._externalReloadState =
+                state.pendingPaths.size > 0
+                    ? {
+                          kind: 'queued',
+                          pendingPaths: state.pendingPaths,
+                          queueTail: state.queueTail
+                      }
+                    : {
+                          kind: 'idle',
+                          queueTail: state.queueTail
+                      };
             endLoadingCursor();
         }
     }
@@ -4039,40 +4174,9 @@ class FontManager {
                 hydrated.has(name)
             )
         );
-        const queue = [...included];
-        while (queue.length) {
-            const current = queue.pop();
-            if (!current) {
-                continue;
-            }
-            const glyph = fontModel?.findGlyph?.(current);
-            const drawings = Array.isArray(glyph?.drawings)
-                ? glyph.drawings
-                : [];
-            for (const drawing of drawings) {
-                const shapes = Array.isArray(drawing?.shapes)
-                    ? drawing.shapes
-                    : [];
-                for (const shape of shapes) {
-                    const shapeRecord = shape as unknown as {
-                        reference?: unknown;
-                        data?: { reference?: unknown };
-                    };
-                    const reference =
-                        (typeof shapeRecord.reference === 'string' &&
-                            shapeRecord.reference) ||
-                        shapeRecord.data?.reference;
-                    if (
-                        typeof reference === 'string' &&
-                        hydrated.has(reference) &&
-                        !included.has(reference)
-                    ) {
-                        included.add(reference);
-                        queue.push(reference);
-                    }
-                }
-            }
-        }
+        expandComponentReferences(fontModel, included, (reference) =>
+            hydrated.has(reference)
+        );
 
         if (included.size > 0) {
             return [...included];
@@ -4371,21 +4475,27 @@ class FontManager {
         const sortedGlyphNames = [...requestGlyphNames].sort();
         const changeVersion = this.currentFont?.changeVersion ?? 0;
         const coverageKey = `${changeVersion}\0${text}\0${sortedGlyphNames.join(',')}`;
-        if (this.coveredSparseHydrationKey === coverageKey) {
-            return;
-        }
+        const currentHydrationState =
+            this._sparseHydrationState ?? ({ kind: 'idle' } as const);
+        const existingCoverage =
+            currentHydrationState.kind === 'covered'
+                ? currentHydrationState.covered
+                : currentHydrationState.kind === 'hydrating'
+                  ? currentHydrationState.covered
+                  : null;
         if (
-            this.coveredSparseHydrationState &&
-            this.coveredSparseHydrationState.version === changeVersion &&
-            this.coveredSparseHydrationState.text === text &&
-            sortedGlyphNames.every((name) =>
-                this.coveredSparseHydrationState!.glyphs.has(name)
-            )
+            existingCoverage &&
+            existingCoverage.version === changeVersion &&
+            existingCoverage.text === text &&
+            sortedGlyphNames.every((name) => existingCoverage.glyphs.has(name))
         ) {
             return;
         }
-        if (this.pendingSparseHydrationForCompile?.key === coverageKey) {
-            await this.pendingSparseHydrationForCompile.promise;
+        if (
+            currentHydrationState.kind === 'hydrating' &&
+            currentHydrationState.key === coverageKey
+        ) {
+            await currentHydrationState.promise;
             return;
         }
         const request = {
@@ -4398,6 +4508,7 @@ class FontManager {
         };
         const sessionEpoch = this.fontSessionEpoch;
         const fontBefore = this.currentFont;
+        let completedCoverage: SparseHydrationCoverage | null = null;
         const run = (async () => {
             if (typeof this.ensureSparseHydration === 'function') {
                 await this.ensureSparseHydration(request);
@@ -4414,38 +4525,48 @@ class FontManager {
             ) {
                 return;
             }
+            const prior =
+                this._sparseHydrationState.kind === 'covered'
+                    ? this._sparseHydrationState.covered
+                    : this._sparseHydrationState.kind === 'hydrating'
+                      ? this._sparseHydrationState.covered
+                      : null;
             if (
-                this.coveredSparseHydrationState &&
-                this.coveredSparseHydrationState.version === changeVersion &&
-                this.coveredSparseHydrationState.text === text
+                prior &&
+                prior.version === changeVersion &&
+                prior.text === text
             ) {
                 for (const name of sortedGlyphNames) {
-                    this.coveredSparseHydrationState.glyphs.add(name);
+                    prior.glyphs.add(name);
                 }
-                if (
-                    this.coveredSparseHydrationState.glyphs.size ===
-                    sortedGlyphNames.length
-                ) {
-                    this.coveredSparseHydrationKey = coverageKey;
-                }
+                completedCoverage = prior;
             } else {
-                this.coveredSparseHydrationKey = coverageKey;
-                this.coveredSparseHydrationState = {
+                completedCoverage = {
                     version: changeVersion,
                     text,
                     glyphs: new Set(sortedGlyphNames)
                 };
             }
         })();
-        this.pendingSparseHydrationForCompile = {
+        this._sparseHydrationState = {
+            kind: 'hydrating',
+            sessionEpoch,
             key: coverageKey,
-            promise: run
+            promise: run,
+            covered: existingCoverage
         };
         try {
             await run;
         } finally {
-            if (this.pendingSparseHydrationForCompile?.promise === run) {
-                this.pendingSparseHydrationForCompile = null;
+            if (
+                this._sparseHydrationState.kind === 'hydrating' &&
+                this._sparseHydrationState.promise === run
+            ) {
+                const nextCoverage =
+                    completedCoverage ?? this._sparseHydrationState.covered;
+                this._sparseHydrationState = nextCoverage
+                    ? { kind: 'covered', covered: nextCoverage }
+                    : { kind: 'idle' };
             }
         }
     }
@@ -5746,37 +5867,13 @@ class FontManager {
             }
         }
 
-        const componentQueue = subset.filter((name) => name !== notdefName);
-        for (let index = 0; index < componentQueue.length; index += 1) {
-            const glyph = fontModel.findGlyph(componentQueue[index]);
-            const drawings = Array.isArray(glyph?.drawings)
-                ? glyph.drawings
-                : [];
-            for (const drawing of drawings) {
-                const shapes = Array.isArray(drawing?.shapes)
-                    ? drawing.shapes
-                    : [];
-                for (const shape of shapes) {
-                    const shapeRecord = shape as unknown as {
-                        reference?: unknown;
-                        data?: { reference?: unknown };
-                    };
-                    const reference =
-                        (typeof shapeRecord.reference === 'string' &&
-                            shapeRecord.reference) ||
-                        (typeof shapeRecord.data?.reference === 'string' &&
-                            shapeRecord.data.reference);
-                    if (
-                        typeof reference === 'string' &&
-                        reference &&
-                        !seen.has(reference)
-                    ) {
-                        pushGlyph(reference);
-                        componentQueue.push(reference);
-                    }
-                }
-            }
-        }
+        expandComponentReferences(
+            fontModel,
+            seen,
+            (reference) => Boolean(reference),
+            (reference) => pushGlyph(reference),
+            subset.filter((name) => name !== notdefName)
+        );
 
         return subset;
     }
@@ -5876,13 +5973,6 @@ class FontManager {
             this.currentFont.needsRecompile = false;
             return false; // No recompilation needed
         }
-    }
-
-    /**
-     * Save compiled fonts to file system for review
-     */
-    saveFontsToFileSystem() {
-        this.saveEditingFontToFileSystem();
     }
 
     /**
@@ -6262,13 +6352,6 @@ class FontManager {
     }
 
     /**
-     * Get the current editing font bytes
-     */
-    getEditingFont() {
-        return this.editingFont;
-    }
-
-    /**
      * Get the glyph order (array of glyph names) from the source font
      */
     getGlyphOrder() {
@@ -6610,10 +6693,6 @@ class FontManager {
         drawingId: string
     ): string {
         return `${glyphName}::${drawingId}`;
-    }
-
-    private getDrawingWorkerFingerprint(drawingData: Babelfont.Layer): string {
-        return JSON.stringify(this.normalizeDrawingForRust(drawingData));
     }
 
     /** Build a full binary Yjs snapshot from the current in-memory font data for worker refreshes. */
@@ -7240,151 +7319,6 @@ class FontManager {
         fontCompilation?.setWorkerCacheDocumentReady(true);
     }
 
-    async recoverWorkerCacheFromBridgeState(reason: string): Promise<boolean> {
-        return this.recoverWorkerCacheFromAuthoritativeState(reason);
-    }
-
-    private collectDrawingUpdatesForTargetsFromModel(
-        targets: Iterable<WorkerReplayTarget>
-    ): {
-        updates: DrawingCacheUpdate[];
-        removedFingerprintKeys: string[];
-    } | null {
-        const currentFont = this.currentFont;
-        if (!currentFont) {
-            return null;
-        }
-
-        const updates: DrawingCacheUpdate[] = [];
-        const removedFingerprintKeys: string[] = [];
-        const seenTargets = new Set<string>();
-
-        for (const target of targets) {
-            const glyphName = target?.glyphName;
-            const drawingId = target?.layerId;
-            if (!glyphName || !drawingId) {
-                continue;
-            }
-
-            const fingerprintKey = this.getWorkerDrawingFingerprintKey(
-                glyphName,
-                drawingId
-            );
-            if (seenTargets.has(fingerprintKey)) {
-                continue;
-            }
-            seenTargets.add(fingerprintKey);
-
-            const modelGlyph =
-                currentFont.fontModel?.findGlyph?.(glyphName) ??
-                currentFont.fontModel?.glyphs?.find(
-                    (entry: any) => entry?.name === glyphName
-                );
-            const rawModelGlyph = modelGlyph as any;
-            const modelDrawing =
-                rawModelGlyph?.data?.layers?.find(
-                    (entry: any) => entry?.id === drawingId
-                ) ??
-                modelGlyph?.drawings?.find(
-                    (entry: any) => entry?.id === drawingId
-                );
-
-            if (!modelDrawing) {
-                removedFingerprintKeys.push(fingerprintKey);
-                continue;
-            }
-
-            const rawDrawingData =
-                typeof modelDrawing.toJSON === 'function'
-                    ? modelDrawing.toJSON()
-                    : modelDrawing;
-            const serializedDrawing = this.serializeDrawingForStorage(
-                glyphName,
-                drawingId,
-                rawDrawingData
-            );
-            if (!serializedDrawing) {
-                return null;
-            }
-
-            updates.push({
-                glyphName,
-                layerId: drawingId,
-                layerData: serializedDrawing
-            });
-        }
-
-        return {
-            updates,
-            removedFingerprintKeys
-        };
-    }
-
-    private collectDrawingUpdatesForTargetsFromBridge(
-        targets: Iterable<WorkerReplayTarget>
-    ): {
-        updates: DrawingCacheUpdate[];
-        removedFingerprintKeys: string[];
-    } | null {
-        const currentFont = this.currentFont;
-        if (!currentFont || !window.patchSyncEngine?.fontMap) {
-            return null;
-        }
-
-        const updates: DrawingCacheUpdate[] = [];
-        const removedFingerprintKeys: string[] = [];
-        const seenTargets = new Set<string>();
-
-        for (const target of targets) {
-            const glyphName = target?.glyphName;
-            const drawingId = target?.layerId;
-            if (!glyphName || !drawingId) {
-                continue;
-            }
-
-            const fingerprintKey = this.getWorkerDrawingFingerprintKey(
-                glyphName,
-                drawingId
-            );
-            if (seenTargets.has(fingerprintKey)) {
-                continue;
-            }
-            seenTargets.add(fingerprintKey);
-
-            const bridgeDrawing = this.readBridgeDrawingYValue(
-                glyphName,
-                drawingId
-            );
-            if (bridgeDrawing === undefined || bridgeDrawing === null) {
-                removedFingerprintKeys.push(fingerprintKey);
-                continue;
-            }
-
-            const rawDrawingData = fromYDrawing(
-                bridgeDrawing
-            ) as Babelfont.Layer;
-            const serializedDrawing = this.serializeDrawingForStorage(
-                glyphName,
-                drawingId,
-                rawDrawingData
-            );
-            if (!serializedDrawing) {
-                return null;
-            }
-
-            updates.push({
-                glyphName,
-                layerId: drawingId,
-                layerData: serializedDrawing
-            });
-        }
-
-        return {
-            updates,
-            removedFingerprintKeys
-        };
-    }
-
     async forwardWorkerYjsUpdate(
         update: Uint8Array,
         changedGlyphs: string[],
@@ -7445,41 +7379,6 @@ class FontManager {
                 options?.documentId
             );
         }
-        // Authoritative mutation is the Yjs binary already being sent.
-        // Do not walk the bridge with `fromYType` just to fingerprint.
-        let fingerprintUpdates: DrawingCacheUpdate[] = [];
-        const removedFingerprintKeys: string[] = [];
-        if (normalizedDrawingTargets.length) {
-            fingerprintUpdates =
-                this.collectChangedDrawingUpdatesFromTargets(
-                    normalizedDrawingTargets
-                ) || [];
-            const fingerprintedKeys = new Set(
-                fingerprintUpdates.map((update) =>
-                    this.getWorkerDrawingFingerprintKey(
-                        update.glyphName,
-                        update.layerId
-                    )
-                )
-            );
-            for (const target of normalizedDrawingTargets) {
-                const fingerprintKey = this.getWorkerDrawingFingerprintKey(
-                    target.glyphName,
-                    target.layerId
-                );
-                if (!fingerprintedKeys.has(fingerprintKey)) {
-                    removedFingerprintKeys.push(fingerprintKey);
-                }
-            }
-        } else {
-            fingerprintUpdates =
-                this.collectChangedDrawingUpdatesFromModel(
-                    normalizedChangedGlyphs,
-                    null,
-                    { skipFingerprintBaseline: true }
-                ) || [];
-        }
-
         const sent = await this.sendWorkerYjsUpdate(
             update,
             normalizedChangedGlyphs,
@@ -7491,51 +7390,17 @@ class FontManager {
         );
 
         if (!sent) {
-            this.workerDrawingFingerprintCache.clear();
             return false;
         }
 
-        for (const fingerprintKey of removedFingerprintKeys) {
-            this.workerDrawingFingerprintCache.delete(fingerprintKey);
-        }
-
-        const missingGlyphNames = normalizedChangedGlyphs.filter(
-            (glyphName) => !this.currentFont?.fontModel?.findGlyph(glyphName)
-        );
-        if (missingGlyphNames.length > 0) {
-            for (const fingerprintKey of Array.from(
-                this.workerDrawingFingerprintCache.keys()
-            )) {
-                if (
-                    missingGlyphNames.some((glyphName) =>
-                        fingerprintKey.startsWith(`${glyphName}::`)
-                    )
-                ) {
-                    this.workerDrawingFingerprintCache.delete(fingerprintKey);
-                }
-            }
-        }
-
         const transmittedDrawingCount =
-            normalizedDrawingTargets.length || fingerprintUpdates.length;
+            normalizedDrawingTargets.length || normalizedChangedGlyphs.length;
         if (transmittedDrawingCount > 0) {
             this._boundaryCrossingStats.submitBatchCalls++;
             this._boundaryCrossingStats.drawingsTransmitted +=
                 transmittedDrawingCount;
-            for (const drawingUpdate of fingerprintUpdates) {
-                const normalizedDrawing = this.normalizeDrawingForRust(
-                    drawingUpdate.layerData
-                );
-                this.workerDrawingFingerprintCache.set(
-                    this.getWorkerDrawingFingerprintKey(
-                        drawingUpdate.glyphName,
-                        drawingUpdate.layerId
-                    ),
-                    JSON.stringify(normalizedDrawing)
-                );
-                this._boundaryCrossingStats.transmittedGlyphs.add(
-                    drawingUpdate.glyphName
-                );
+            for (const glyphName of normalizedChangedGlyphs) {
+                this._boundaryCrossingStats.transmittedGlyphs.add(glyphName);
             }
             for (const target of normalizedDrawingTargets) {
                 this._boundaryCrossingStats.transmittedGlyphs.add(
@@ -7627,8 +7492,7 @@ class FontManager {
             const explicitDrawing = explicitDrawingData.get(fingerprintKey);
             const rawDrawingData =
                 explicitDrawing ??
-                (options?.compileFacing &&
-                typeof (modelDrawing as { toCompileJSON?: () => unknown })
+                (typeof (modelDrawing as { toCompileJSON?: () => unknown })
                     .toCompileJSON === 'function'
                     ? (
                           modelDrawing as {
@@ -7639,31 +7503,13 @@ class FontManager {
                       ? (modelDrawing.toJSON() as Babelfont.Layer)
                       : (modelDrawing as Babelfont.Layer));
 
-            if (options?.compileFacing) {
-                updates.push(
-                    this.prepareCompileFacingDrawingUpdate(
-                        target.glyphName,
-                        target.layerId,
-                        rawDrawingData
-                    )
-                );
-                continue;
-            }
-
-            const serializedDrawing = this.serializeDrawingForStorage(
-                target.glyphName,
-                target.layerId,
-                rawDrawingData
+            updates.push(
+                this.prepareCompileFacingDrawingUpdate(
+                    target.glyphName,
+                    target.layerId,
+                    rawDrawingData
+                )
             );
-            if (!serializedDrawing) {
-                return null;
-            }
-
-            updates.push({
-                glyphName: target.glyphName,
-                layerId: target.layerId,
-                layerData: serializedDrawing
-            });
         }
 
         return updates;
@@ -7756,72 +7602,19 @@ class FontManager {
                 const explicitDrawing = explicitDrawingData.get(fingerprintKey);
                 const rawDrawingData =
                     explicitDrawing ??
-                    (options?.compileFacing &&
-                    typeof modelDrawing.toCompileJSON === 'function'
+                    (typeof modelDrawing.toCompileJSON === 'function'
                         ? modelDrawing.toCompileJSON()
                         : typeof modelDrawing.toJSON === 'function'
                           ? modelDrawing.toJSON()
                           : modelDrawing);
 
-                if (options?.compileFacing) {
-                    updates.push(
-                        this.prepareCompileFacingDrawingUpdate(
-                            glyphName,
-                            drawingId,
-                            rawDrawingData
-                        )
-                    );
-                    continue;
-                }
-
-                const serializedDrawing = this.serializeDrawingForStorage(
-                    glyphName,
-                    drawingId,
-                    rawDrawingData
-                );
-                if (!serializedDrawing) {
-                    return null;
-                }
-
-                // When skipFingerprintBaseline is set (live drag), skip the
-                // expensive fingerprint comparison and always include the update
-                if (!options?.skipFingerprintBaseline) {
-                    const modelFingerprint =
-                        this.getDrawingWorkerFingerprint(serializedDrawing);
-                    const baselineFingerprint =
-                        this.workerDrawingFingerprintCache.get(
-                            fingerprintKey
-                        ) ?? null;
-
-                    if (
-                        !(
-                            preferredDrawingId && glyphName === sourceGlyphName
-                        ) &&
-                        baselineFingerprint === modelFingerprint
-                    ) {
-                        continue;
-                    }
-                }
-
-                // Compile-facing preview payloads must never replace resting
-                // storage — that poisons logical component translates and
-                // double-bakes =+/-= on the next drag.
-                if (
-                    !options?.compileFacing &&
-                    !this.updateStoredDrawingData(
+                updates.push(
+                    this.prepareCompileFacingDrawingUpdate(
                         glyphName,
                         drawingId,
-                        serializedDrawing
+                        rawDrawingData
                     )
-                ) {
-                    return null;
-                }
-
-                updates.push({
-                    glyphName,
-                    layerId: drawingId,
-                    layerData: serializedDrawing
-                });
+                );
             }
         }
 
@@ -7904,7 +7697,6 @@ class FontManager {
         editingFontBytes: number;
         closureCache: FontManager['closureCache'];
         glyphOrderCache: string[] | null;
-        fingerprintCache: Map<string, string>;
     } {
         const fonts = Array.from(this.openedFonts.entries()).map(
             ([id, font]) => ({
@@ -7918,8 +7710,7 @@ class FontManager {
             fonts,
             editingFontBytes: this.editingFont?.byteLength ?? 0,
             closureCache: this.closureCache,
-            glyphOrderCache: this.glyphOrderCache,
-            fingerprintCache: this.workerDrawingFingerprintCache
+            glyphOrderCache: this.glyphOrderCache
         };
     }
 
@@ -7938,20 +7729,9 @@ class FontManager {
     /**
      * Record a full-font crossing (`storeFontJson`). Centralised so the
      * boundary-crossing counters cover every full-font path.
-     *
-     * After a full crossing the worker has received a fresh
-     * `babelfontJson` and the previous incremental fingerprints become
-     * a stale baseline (they refer to a state that may not match what
-     * Rust now has). Clearing the cache forces the next batch to
-     * include every touched drawing — the safe direction — and the
-     * cache is then incrementally rebuilt by subsequent successful
-     * `forwardWorkerYjsUpdate` batches. This keeps the
-     * fingerprint cache as the documented single source of truth (see
-     * COMPILATION_EDIT_POLICY.md §11).
      */
     recordFullFontCrossing(): void {
         this._boundaryCrossingStats.fullFontCrossings++;
-        this.workerDrawingFingerprintCache.clear();
     }
 
     async refreshWorkerCacheForReplayTargets(
@@ -7968,36 +7748,8 @@ class FontManager {
                 return false;
             }
 
-            // Fingerprint bookkeeping only — worker mutation arrives via
-            // forwarded bridge Yjs updates, not whole-drawing encode.
-            const targetDrawingUpdates =
-                this.collectDrawingUpdatesForTargetsFromBridge(
-                    normalizedTargets
-                ) ||
-                this.collectDrawingUpdatesForTargetsFromModel(
-                    normalizedTargets
-                );
-
-            if (targetDrawingUpdates) {
-                for (const fingerprintKey of targetDrawingUpdates.removedFingerprintKeys) {
-                    this.workerDrawingFingerprintCache.delete(fingerprintKey);
-                }
-                for (const update of targetDrawingUpdates.updates) {
-                    const normalized = this.normalizeDrawingForRust(
-                        update.layerData
-                    );
-                    this.workerDrawingFingerprintCache.set(
-                        this.getWorkerDrawingFingerprintKey(
-                            update.glyphName,
-                            update.layerId
-                        ),
-                        JSON.stringify(normalized)
-                    );
-                }
-            }
-
-            // A failed worker sync is an error, not a cache that is
-            // merely not refreshed.
+            // Worker mutation arrives via forwarded bridge Yjs updates; await
+            // that sync here so a failed worker sync is surfaced as an error.
             await fontCompilation.awaitWorkerDocumentSync();
 
             return true;
@@ -8690,47 +8442,6 @@ class FontManager {
             }
         });
     }
-
-    async submitDrawingToWorkerCache(
-        glyphName: string,
-        drawingId: string
-    ): Promise<boolean> {
-        if (!this.currentFont || !fontCompilation?.isInitialized) {
-            return false;
-        }
-
-        const glyph =
-            this.currentFont.fontModel?.findGlyph?.(glyphName) ??
-            this.currentFont.fontModel?.glyphs?.find(
-                (entry: any) => entry?.name === glyphName
-            );
-        const drawing = glyph?.drawings?.find(
-            (entry: any) => entry?.id === drawingId
-        );
-        if (!drawing) {
-            return false;
-        }
-
-        const rawDrawingData =
-            typeof drawing.toJSON === 'function' ? drawing.toJSON() : drawing;
-        const serializedDrawing = this.serializeDrawingForStorage(
-            glyphName,
-            drawingId,
-            rawDrawingData
-        );
-        if (!serializedDrawing) {
-            return false;
-        }
-
-        await fontCompilation.awaitWorkerDocumentSync();
-
-        const normalized = this.normalizeDrawingForRust(serializedDrawing);
-        this.workerDrawingFingerprintCache.set(
-            this.getWorkerDrawingFingerprintKey(glyphName, drawingId),
-            JSON.stringify(normalized)
-        );
-        return true;
-    }
 }
 
 // Create singleton instance when page loads
@@ -9037,15 +8748,11 @@ window.addEventListener('fontLoaded', async (event: Event) => {
 
         fontCompilation.setWorkerCacheDocumentReady(false);
         fontCompilation.setCompileFeatureOverlay('');
-        fontCompilation.lastStoredFontJson = null;
-        fontCompilation.pendingStoreFontJsonPayload = null;
-        fontCompilation.pendingStoreFontJsonPromise = null;
+        fontCompilation.resetStoreFontJsonState();
         fontCompilation.lastEditingSubsetKey = null;
         fullFontCompilation.setWorkerCacheDocumentReady(false);
         fullFontCompilation.setCompileFeatureOverlay('');
-        fullFontCompilation.lastStoredFontJson = null;
-        fullFontCompilation.pendingStoreFontJsonPayload = null;
-        fullFontCompilation.pendingStoreFontJsonPromise = null;
+        fullFontCompilation.resetStoreFontJsonState();
         fullFontCompilation.lastEditingSubsetKey = null;
 
         window.autoCompileManager?.setStartupBlocked?.(true);

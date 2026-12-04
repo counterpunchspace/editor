@@ -425,19 +425,3 @@ export function splitYjsUpdate(
     }
     return encoded;
 }
-
-/**
- * The size the cloud packet limit judges an edit by: the update itself, or
- * when it has to be split, its largest part. An update that cannot be split
- * into parts that fit is judged by its full size.
- */
-export function cloudPacketBytesForLimit(update: Uint8Array): number {
-    if (update.byteLength < MAX_YJS_PACKET_BYTES) {
-        return update.byteLength;
-    }
-    const parts = splitYjsUpdate(update);
-    if (!parts) {
-        return update.byteLength;
-    }
-    return parts.reduce((max, part) => Math.max(max, part.byteLength), 0);
-}

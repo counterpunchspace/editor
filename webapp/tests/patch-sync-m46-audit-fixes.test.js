@@ -90,9 +90,9 @@ describe('Cycle 46 sync audit fixes', () => {
                 engine.initFromJson(fontJson);
 
                 // Find a glyph that was parked into dormant state by INITIAL_LIVE_GLYPH_DOCS (16).
-                const dormantGlyphId = [
-                    ...engine._dormantGlyphStates.keys()
-                ][0];
+                const dormantGlyphId = [...engine._glyphShards.entries()].find(
+                    ([, shard]) => shard.kind === 'dormant'
+                )?.[0];
                 expect(dormantGlyphId).toBeTruthy();
                 const dormantGlyphName = engine.glyphNameForId(dormantGlyphId);
                 expect(dormantGlyphName).toBeTruthy();
@@ -138,9 +138,9 @@ describe('Cycle 46 sync audit fixes', () => {
                 const fontJson = makeFontWithGlyphs(24);
                 engine.initFromJson(fontJson);
 
-                const dormantGlyphId = [
-                    ...engine._dormantGlyphStates.keys()
-                ][0];
+                const dormantGlyphId = [...engine._glyphShards.entries()].find(
+                    ([, shard]) => shard.kind === 'dormant'
+                )?.[0];
                 expect(dormantGlyphId).toBeTruthy();
                 const docId = `glyph:${dormantGlyphId}`;
                 const existingState = engine.encodeDocumentState(docId);

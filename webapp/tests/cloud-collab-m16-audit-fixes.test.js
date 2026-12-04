@@ -382,9 +382,12 @@ describe('Mega-Round 16 cloud-collab audit fixes (#1057)', () => {
                 listGlyphRevisionTokens: () => []
             }
         });
-        session._adapters.set('font-deps', {
-            isTransportSynced: () => false,
-            disconnect: jest.fn()
+        session._transportStates.set('font-deps', {
+            kind: 'socket',
+            adapter: {
+                isTransportSynced: () => false,
+                disconnect: jest.fn()
+            }
         });
         const fetchedUrls = [];
         const updateBase64 = Buffer.from(makeYUpdate()).toString('base64');

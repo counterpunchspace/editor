@@ -723,7 +723,12 @@ describe('CloudPlugin.openAsset', () => {
         }
 
         expect(internal).toHaveBeenCalledTimes(2);
-        expect(plugin._openRetryCancel).toBeNull();
+        expect(
+            plugin.openAssetState.kind === 'retry-scheduled' ||
+                plugin.openAssetState.kind === 'retrying'
+                ? plugin.openAssetState.cancel
+                : null
+        ).toBeNull();
     });
 
     test('does not retry opening after a non-network failure', async () => {
@@ -2146,7 +2151,6 @@ describe('CloudPlugin live glyph socket', () => {
 
         const requested = syncLiveDocumentIds.mock.calls.at(-1)[0];
         expect(requested).toEqual(['glyph:a', 'glyph:c', 'glyph:b']);
-        expect(stickyLiveGlyphDocumentIds(requested)).toEqual(['glyph:b']);
     });
 });
 
@@ -2414,7 +2418,13 @@ describe('CloudPlugin master topology gate', () => {
             fontJson: catalogFontJson(['id-a']),
             residentIds: ['id-a']
         });
-        plugin._overviewHydrateInFlight = Promise.resolve([]);
+        plugin._overviewHydrationState = {
+            kind: 'hydrating',
+            generation: plugin._hydrationGeneration,
+            promise: Promise.resolve([]),
+            queued: [],
+            abortController: new AbortController()
+        };
 
         expect(plugin.getStationTopologyGate().allowed).toBe(false);
     });
@@ -2540,7 +2550,8 @@ describe('CloudPlugin sharing APIs', () => {
         expect(plugin.getCurrentAssetRole()).toBe('owner');
         expect(plugin.canMutateCurrentAsset()).toBe(false);
         plugin._activeAssetId = 'asset-1';
-        plugin._connectionStatusByAssetId.set('asset-1', 'connected');
+        plugin._getOrCreateAssetConnectionRecord('asset-1').status =
+            'connected';
         expect(plugin.canMutateCurrentAsset()).toBe(true);
 
         plugin._liveSession = {
@@ -2628,7 +2639,8 @@ describe('CloudPlugin sharing APIs', () => {
             const broadcastCloudConnectionStatus = jest.fn();
             window.windowSync = { broadcastCloudConnectionStatus };
             plugin._activeAssetId = 'asset-1';
-            plugin._connectionStatusByAssetId.set('asset-1', 'connected');
+            plugin._getOrCreateAssetConnectionRecord('asset-1').status =
+                'connected';
 
             plugin._cacheAssetRole('asset-1', 'editor');
             expect(broadcastCloudConnectionStatus).toHaveBeenLastCalledWith(
@@ -2916,10 +2928,12 @@ describe('CloudPlugin sharing APIs', () => {
         window.fontManager.currentFont.isCloudBacked = () => true;
         plugin._activeAssetId = 'asset-1';
         plugin._cloudAdapter = { status: 'connected' };
-        plugin._connectionStatusByAssetId.set('asset-1', 'connected');
+        plugin._getOrCreateAssetConnectionRecord('asset-1').status =
+            'connected';
         expect(plugin.canMutateCurrentAsset()).toBe(true);
 
-        plugin._connectionDetailByAssetId.set('asset-1', 'tail_full');
+        plugin._getOrCreateAssetConnectionRecord('asset-1').detail =
+            'tail_full';
         expect(plugin.getAssetConnectionDetail('asset-1')).toBe('tail_full');
         expect(plugin.canMutateCurrentAsset()).toBe(false);
         expect(plugin.getLiveAccessSnapshot().canMutate).toBe(false);
@@ -2937,8 +2951,9 @@ describe('CloudPlugin sharing APIs', () => {
             peers: new Set(['peer-1']),
             notifyCloudBootstrapReady
         };
-        plugin._connectionStatusByAssetId.set('asset-1', 'syncing');
-        plugin._pendingSyncCountByAssetId.set('asset-1', 0);
+        plugin._getOrCreateAssetConnectionRecord('asset-1').status = 'syncing';
+        plugin._getOrCreateAssetConnectionRecord('asset-1').pendingSyncCount =
+            0;
         plugin._updateConnectionStatus('asset-1', 'syncing', 'Catching up');
         expect(notifyCloudBootstrapReady).not.toHaveBeenCalled();
 
@@ -2964,7 +2979,8 @@ describe('CloudPlugin sharing APIs', () => {
             isSparseWorkingGlyphName: () => false
         };
         plugin._activeAssetId = 'asset-1';
-        plugin._connectionStatusByAssetId.set('asset-1', 'connected');
+        plugin._getOrCreateAssetConnectionRecord('asset-1').status =
+            'connected';
         plugin._cloudAdapter = { status: 'connected' };
 
         expect(plugin.canMutateCurrentAsset()).toBe(true);
@@ -3595,8 +3611,7 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
                 'gone-resident',
                 'rev-del'
             );
-            expect(plugin._glyphCatchUpAttempts.size).toBe(0);
-            expect(plugin._glyphCatchUpForceBody.size).toBe(0);
+            expect(plugin._glyphCatchUpStates.size).toBe(0);
         } finally {
             window.glyphCanvas = originalCanvas;
         }
@@ -3643,7 +3658,11 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
         const transient = new Error('Live glyph catch-up failed (503)');
         const catchUpDocuments = jest.fn(async () => {
             // A collaborator wrote glyph c again while the batch ran.
-            plugin._glyphCatchUpAgain.add('glyph:id-c');
+            plugin._glyphCatchUpStates.set('glyph:id-c', {
+                kind: 'rerun-queued',
+                attempts: 0,
+                forceBody: false
+            });
             throw gap;
         });
         // The real session attaches each target's outcome to the error.
@@ -3716,8 +3735,11 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
             const retried = retry.mock.calls.flatMap(([ids]) => ids);
             expect(retried).toEqual(expect.arrayContaining(['id-d', 'id-c']));
             expect(retried).not.toContain('id-a');
-            expect(plugin._glyphCatchUpAgain.size).toBe(0);
-            expect(plugin._glyphCatchUpInFlight.size).toBe(0);
+            expect(
+                [...plugin._glyphCatchUpStates.values()].filter(
+                    (s) => s.kind === 'in-flight' || s.kind === 'rerun-queued'
+                )
+            ).toEqual([]);
         } finally {
             window.glyphCanvas = originalCanvas;
             outcomeSpy.mockRestore();
@@ -3727,8 +3749,18 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
 
     test('a resident-closure unload keeps glyphs whose catch-up is in flight', () => {
         const plugin = new CloudPlugin();
-        plugin._glyphCatchUpInFlight.add('glyph:id-x');
-        plugin._glyphCatchUpInFlight.add('font-deps');
+        plugin._glyphCatchUpStates.set('glyph:id-x', {
+            kind: 'in-flight',
+            rerunAfter: false,
+            attempts: 0,
+            forceBody: false
+        });
+        plugin._glyphCatchUpStates.set('font-deps', {
+            kind: 'in-flight',
+            rerunAfter: false,
+            attempts: 0,
+            forceBody: false
+        });
         expect(plugin._glyphIdsWithCatchUpInFlight()).toEqual(['id-x']);
     });
 
@@ -5186,8 +5218,17 @@ describe('CloudPlugin Phase B hardening', () => {
         plugin._liveSession = { id: 'live' };
         plugin._enqueueGlyphCatchUp = jest.fn();
 
-        plugin._glyphCatchUpInFlight.add('glyph:id-inflight');
-        plugin._glyphCatchUpAgain.add('glyph:id-again');
+        plugin._glyphCatchUpStates.set('glyph:id-inflight', {
+            kind: 'in-flight',
+            rerunAfter: false,
+            attempts: 0,
+            forceBody: false
+        });
+        plugin._glyphCatchUpStates.set('glyph:id-again', {
+            kind: 'rerun-queued',
+            attempts: 0,
+            forceBody: false
+        });
         plugin._scheduleGlyphCatchUpRetry(['id-retry']);
 
         expect(noteGlyphCatchUpPending).toHaveBeenCalledWith(
@@ -5415,7 +5456,9 @@ describe('CloudPlugin Phase B hardening', () => {
             plugin._activeAssetId = 'asset-B';
             window.fontManager.currentFont.path = 'cloud://asset-B';
             resolveDurability({ durable: true, pendingCount: 0 });
-            await plugin._catalogGlyphCountDrain;
+            await (plugin.catalogSyncState.kind === 'draining'
+                ? plugin.catalogSyncState.promise
+                : null);
             expect(fetchMock).not.toHaveBeenCalled();
         } finally {
             global.fetch = originalFetch;
@@ -5676,7 +5719,7 @@ describe('CloudPlugin Phase B hardening', () => {
             // First scheduled retry fires after 1000ms.
             jest.advanceTimersByTime(1000);
             expect(openSpy).toHaveBeenCalledTimes(1);
-            expect(plugin._openRetryInFlight).toBe(true);
+            expect(plugin.openAssetState.kind === 'retrying').toBe(true);
 
             // Browser fires online while retry is in flight: must be ignored.
             window.dispatchEvent(new Event('online'));
@@ -5686,7 +5729,7 @@ describe('CloudPlugin Phase B hardening', () => {
             deferreds[0].reject(new TypeError('Failed to fetch'));
             await Promise.resolve();
             await Promise.resolve();
-            expect(plugin._openRetryInFlight).toBe(false);
+            expect(plugin.openAssetState.kind === 'retrying').toBe(false);
 
             jest.advanceTimersByTime(2000);
             expect(openSpy).toHaveBeenCalledTimes(2);

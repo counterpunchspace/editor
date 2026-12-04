@@ -119,18 +119,21 @@ test('stale-access reconnect within CREDENTIAL_REUSE_MS forces refresh and revok
             };
         }
     });
-    live._adapters.set('font-core', adapter);
+    live._transportStates.set('font-core', {
+        kind: 'socket',
+        adapter: adapter
+    });
     adapter._directConnection = {
         token: live._token,
         roomUrl: live._roomUrl
     };
     adapter._lastClose = { code: 1006, reason: '' };
     adapter._lastServerError = { message: 'Access epoch is stale' };
-    adapter._staleAccessPending = true;
+    adapter._setStaleAccessPending(true);
 
     await adapter._reconnectDirectConnection();
 
     expect(refresh).toHaveBeenCalledTimes(2);
-    expect(adapter._accessRevoked).toBe(true);
-    expect(adapter._reconnectForbidden).toBe(true);
+    expect(adapter.accessRevoked).toBe(true);
+    expect(adapter.reconnectForbidden).toBe(true);
 });

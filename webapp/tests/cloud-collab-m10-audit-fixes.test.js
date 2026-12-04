@@ -11,7 +11,7 @@ const {
     waitForRetry
 } = require('../js/cloud-adapter-support.ts');
 const {
-    fetchCloudShardStateResponse
+    fetchCloudShardStateBytes
 } = require('../js/cloud-adapter-bootstrap.ts');
 const {
     cloudAdapterShardIoMethods
@@ -98,14 +98,14 @@ describe('Mega-Round 10 cloud collab audit fixes', () => {
             await expect(promise).rejects.toThrow('user-cancelled');
         });
 
-        test('fetchCloudShardStateResponse aborts during backoff sleep', async () => {
+        test('fetchCloudShardStateBytes aborts during backoff sleep', async () => {
             const controller = new AbortController();
             global.fetch = jest.fn(async () => ({
                 ok: false,
                 status: 503,
                 text: async () => JSON.stringify({ code: 'state_unavailable' })
             }));
-            const promise = fetchCloudShardStateResponse({
+            const promise = fetchCloudShardStateBytes({
                 url: 'https://rooms.example/room/a/shards/font-core/state',
                 token: 'tok',
                 documentId: 'font-core',
@@ -326,7 +326,7 @@ describe('Mega-Round 10 cloud collab audit fixes', () => {
         });
     });
 
-    describe('#852.2 CloudLiveSession resets outbox.refreshed across transient retries', () => {
+    describe('#852.2 CloudLiveSession resets outbox.phase.refreshed across transient retries', () => {
         test('refreshes credentials again if token expires after a transient 503 retry', async () => {
             jest.useFakeTimers();
             let tokenSeq = 0;
@@ -406,20 +406,28 @@ describe('Mega-Round 10 cloud collab audit fixes', () => {
                 // Call 1: 401 -> refreshes token (#1)
                 await session._publishHttpHead('glyph:g1', outbox);
                 expect(refreshCredentials).toHaveBeenCalledTimes(1);
-                expect(outbox.refreshed).toBe(true);
+                expect(outbox.phase.refreshed).toBe(true);
 
-                // Call 2: 503 transient -> resets outbox.refreshed to false and schedules timer
+                // Call 2: 503 transient -> resets outbox.phase.refreshed to false and schedules timer
                 await session._publishHttpHead('glyph:g1', outbox);
-                expect(outbox.refreshed).toBe(false);
-                if (outbox.retryTimer) {
-                    clearTimeout(outbox.retryTimer);
+                expect(outbox.phase.refreshed).toBe(false);
+                if (
+                    outbox.phase.kind === 'retry-waiting'
+                        ? outbox.phase.timer
+                        : null
+                ) {
+                    clearTimeout(
+                        outbox.phase.kind === 'retry-waiting'
+                            ? outbox.phase.timer
+                            : null
+                    );
                     outbox.retryTimer = null;
                 }
 
                 // Call 3: 401 again -> refreshes token (#2) instead of looping forever
                 await session._publishHttpHead('glyph:g1', outbox);
                 expect(refreshCredentials).toHaveBeenCalledTimes(2);
-                expect(outbox.refreshed).toBe(true);
+                expect(outbox.phase.refreshed).toBe(true);
 
                 // Call 4: succeeds
                 await session._publishHttpHead('glyph:g1', outbox);

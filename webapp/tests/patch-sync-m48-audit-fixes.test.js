@@ -573,22 +573,26 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                     queue: []
                 });
 
-                ws._pendingOutboundPackets = [
-                    { update: new Uint8Array([1]), documentId: 'font-core' }
-                ];
-                ws._outboundFlushScheduled = true;
+                ws._outboundFlush = {
+                    kind: 'scheduled',
+                    queue: [
+                        { update: new Uint8Array([1]), documentId: 'font-core' }
+                    ]
+                };
                 expect(ws.outboundFlushState.kind).toBe('scheduled');
                 expect(ws.outboundFlushState.queue).toHaveLength(1);
 
-                ws._pendingYjsMessages = [
-                    {
-                        type: 'yjs-update',
-                        updates: [],
-                        windowId: 'other',
-                        sessionId: 's1'
-                    }
-                ];
-                ws._inboundFlushScheduled = true;
+                ws._inboundFlush = {
+                    kind: 'scheduled',
+                    queue: [
+                        {
+                            type: 'yjs-update',
+                            updates: [],
+                            windowId: 'other',
+                            sessionId: 's1'
+                        }
+                    ]
+                };
                 expect(ws.inboundFlushState.kind).toBe('scheduled');
                 expect(ws.inboundFlushState.queue).toHaveLength(1);
             } finally {

@@ -15,7 +15,7 @@ describe('Mega-Round 11 compile-pipeline hardening regressions', () => {
             const fc = new FontCompilation({ connectInterpolation: false });
             fc.isInitialized = true;
             fc.worker = { postMessage: jest.fn() };
-            fc.workerCacheDocumentReady = true;
+            fc.setWorkerCacheDocumentReady(true);
 
             const events = [];
             const origReady = fc.awaitWorkerDocumentReadyForCompile.bind(fc);

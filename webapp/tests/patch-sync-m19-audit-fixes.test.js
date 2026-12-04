@@ -254,7 +254,11 @@ describe('Mega-Round 19 sync, font-model & live-drag fixes (#1135)', () => {
 
         // Unmodeled dormant glyph catch-up: must materialize back into _fontJson & emit afterSync even if Y.Doc bytes match.
         engine._evictIdleLiveGlyphDocs(0);
-        expect(engine._dormantGlyphStates.size).toBeGreaterThan(0);
+        expect(
+            [...engine._glyphShards.values()].filter(
+                (s) => s.kind === 'dormant'
+            ).length
+        ).toBeGreaterThan(0);
         engine._fontJson.glyphs = engine._fontJson.glyphs.filter(
             (g) => g.name !== 'a'
         );
@@ -282,21 +286,19 @@ describe('Mega-Round 19 sync, font-model & live-drag fixes (#1135)', () => {
 
         // Compact all live glyph docs into _dormantGlyphStates.
         engine._evictIdleLiveGlyphDocs(0);
-        expect(engine._glyphDocs.has(glyphAId)).toBe(false);
-        expect(engine._dormantGlyphStates.has(glyphAId)).toBe(true);
+        expect(engine.getGlyphShardState(glyphAId)?.kind).toBe('dormant');
 
         // Both calls must succeed without waking the dormant glyph doc.
         expect(engine.hasLoadedDocumentState(glyphADocId)).toBe(true);
         const dormantSv = engine.encodeDocumentStateVector(glyphADocId);
         expect(Array.from(dormantSv)).toEqual(Array.from(expectedSv));
-        expect(engine._glyphDocs.has(glyphAId)).toBe(false);
-        expect(engine._dormantGlyphStates.has(glyphAId)).toBe(true);
+        expect(engine.getGlyphShardState(glyphAId)?.kind).toBe('dormant');
 
         // Sanity: matches Y.encodeStateVectorFromUpdate directly.
         expect(Array.from(dormantSv)).toEqual(
             Array.from(
                 Y.encodeStateVectorFromUpdate(
-                    engine._dormantGlyphStates.get(glyphAId)
+                    engine.getGlyphShardState(glyphAId).bytes
                 )
             )
         );

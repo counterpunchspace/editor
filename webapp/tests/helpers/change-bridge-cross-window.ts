@@ -554,7 +554,12 @@ export async function waitForEditingCompile(
                     return true;
                 }
 
-                return !!fm.editingFont && !autoCompileStatus?.isCompiling;
+                return (
+                    !!fm.editingFont &&
+                    !autoCompileStatus?.isCompiling &&
+                    !autoCompileStatus?.loopRunning &&
+                    fm.editingCompileRunnerState?.kind !== 'running'
+                );
             },
             undefined,
             { timeout: 5000 }

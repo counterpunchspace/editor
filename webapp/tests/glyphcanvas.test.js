@@ -5500,7 +5500,14 @@ describe('GlyphCanvas property panel metrics edits', () => {
             side: 'right',
             editable: true
         };
-        canvas.outlineEditor._keyboardPreviewCommitInFlight = commitInFlight;
+        canvas.outlineEditor._keyboardPreviewCommitState = {
+            kind: 'committing',
+            commit: {},
+            guard: null,
+            sidebearingActive: false,
+            refreshAfterCommit: false,
+            inFlight: commitInFlight
+        };
 
         try {
             const keydownPromise = canvas.outlineEditor.onKeyDown({
@@ -5522,7 +5529,11 @@ describe('GlyphCanvas property panel metrics edits', () => {
 
             expect(queueKeyboardPreviewMovementSpy).toHaveBeenCalledTimes(1);
         } finally {
-            canvas.outlineEditor._keyboardPreviewCommitInFlight = null;
+            canvas.outlineEditor._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: null,
+                sidebearingActive: false
+            };
             canvas.outlineEditor.selectedSidebearingHandle = null;
             queueKeyboardPreviewMovementSpy.mockRestore();
         }
@@ -5539,8 +5550,12 @@ describe('GlyphCanvas property panel metrics edits', () => {
         canvas.outlineEditor.selectedPoints = [
             { contourIndex: 0, nodeIndex: 0 }
         ];
-        canvas.outlineEditor._pendingKeyboardPreviewCommit = {
-            preMoveDesc: 'Point'
+        canvas.outlineEditor._keyboardPreviewCommitState = {
+            kind: 'pending',
+            commit: { preMoveDesc: 'Point' },
+            guard: null,
+            sidebearingActive: false,
+            refreshAfterCommit: false
         };
 
         try {
@@ -5554,11 +5569,18 @@ describe('GlyphCanvas property panel metrics edits', () => {
             });
 
             expect(flushSpy).not.toHaveBeenCalled();
-            expect(canvas.outlineEditor._pendingKeyboardPreviewCommit).toEqual({
-                preMoveDesc: 'Point'
-            });
+            expect(canvas.outlineEditor.keyboardPreviewCommitState).toEqual(
+                expect.objectContaining({
+                    kind: 'pending',
+                    commit: { preMoveDesc: 'Point' }
+                })
+            );
         } finally {
-            canvas.outlineEditor._pendingKeyboardPreviewCommit = null;
+            canvas.outlineEditor._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: null,
+                sidebearingActive: false
+            };
             canvas.outlineEditor.selectedPoints = [];
             flushSpy.mockRestore();
         }
@@ -5609,7 +5631,11 @@ describe('GlyphCanvas property panel metrics edits', () => {
         } finally {
             resolvePreview();
             canvas.outlineEditor.selectedPoints = [];
-            canvas.outlineEditor._pendingKeyboardPreviewCommit = null;
+            canvas.outlineEditor._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: null,
+                sidebearingActive: false
+            };
             canvas.outlineEditor.keyboardPreviewEditFunnel.reset();
             moveSpy.mockRestore();
             stageSpy.mockRestore();
@@ -7281,7 +7307,7 @@ describe('GlyphCanvas sidebearing handle movement', () => {
             true
         );
         canvas.outlineEditor.isDraggingSidebearing = false;
-        canvas.outlineEditor._keyboardSidebearingPreviewActive = true;
+        canvas.outlineEditor._keyboardPreviewCommitState.sidebearingActive = true;
         expect(canvas.outlineEditor.isLiveSidebearingInteractionActive()).toBe(
             true
         );
@@ -7306,7 +7332,7 @@ describe('GlyphCanvas sidebearing handle movement', () => {
             .mockReturnValue(true);
 
         try {
-            canvas.outlineEditor._keyboardSidebearingPreviewActive = true;
+            canvas.outlineEditor._keyboardPreviewCommitState.sidebearingActive = true;
             canvas.outlineEditor.scheduleSidebearingOwnedRepaint();
             canvas.outlineEditor.scheduleSidebearingOwnedRepaint();
             expect(pendingFrames).toHaveLength(1);

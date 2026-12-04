@@ -89,12 +89,20 @@ describe('Mega-Round 18 cloud-collab audit fixes', () => {
             ];
             adapter._noteTransferActivity('sending');
             expect(activities).toEqual(['sending']);
-            expect(adapter._transferIdleTimer).not.toBeNull();
+            expect(
+                adapter.transferActivityState.kind === 'active'
+                    ? adapter.transferActivityState.timer
+                    : null
+            ).not.toBeNull();
 
             // Advance past the 450ms hold window: timer fires once and MUST NOT
             // re-arm a 0ms spin loop while the packet remains queued.
             jest.advanceTimersByTime(500);
-            expect(adapter._transferIdleTimer).toBeNull();
+            expect(
+                adapter.transferActivityState.kind === 'active'
+                    ? adapter.transferActivityState.timer
+                    : null
+            ).toBeNull();
             expect(adapter.transferActivity).toBe('sending');
 
             // Clearing the queue via keepUnsentEditsWhileReadOnly transitions to idle.
@@ -350,7 +358,7 @@ describe('Mega-Round 18 cloud-collab audit fixes', () => {
             expect(probeSpy).toHaveBeenCalledTimes(1);
 
             // When already unavailable, append tries once instead of 3x retries.
-            wal._health = 'unavailable';
+            wal._unavailableState();
             const putSpy = jest
                 .spyOn(wal, '_putRows')
                 .mockRejectedValue(new Error('idb locked'));

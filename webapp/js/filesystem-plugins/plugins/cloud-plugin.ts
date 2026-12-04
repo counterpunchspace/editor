@@ -62,7 +62,6 @@ import { cloudPluginSharingMethods } from './cloud-plugin-sharing';
 import { cloudPluginMeasureMethods } from './cloud-plugin-measure';
 import {
     cloudPluginCatchUpMethods,
-    createGlyphCatchUpProjections,
     type CloudPluginCatchUpHost,
     type GlyphCatchUpState
 } from './cloud-plugin-catch-up';
@@ -223,6 +222,7 @@ export type CloudAssetConnectionRecord = {
     detail?: string;
     pendingSyncCount: number;
     transferActivity: CloudTransferActivity;
+    walHealth?: 'ready' | 'unavailable' | null;
     trace: CloudAssetConnectionTraceEntry[];
     everConnected: boolean;
     lastAlertedError?: string;
@@ -292,6 +292,7 @@ export type OverviewHydrationState =
           generation: number;
           promise: Promise<string[]>;
           queued: OverviewHydrationRequest[];
+          abortController: AbortController;
       };
 
 export type GlyphOrphanSyncState = {
@@ -360,44 +361,12 @@ export class CloudPlugin extends FilesystemPlugin {
     get openAssetState(): OpenAssetState {
         return this._openAssetState;
     }
-
-    /** Thin read-only projections over `_openAssetState` for tests and diagnostics. */
-    private get _pendingOpenAsset(): {
-        assetId: string;
-        promise: Promise<void>;
-    } | null {
-        const state = this._openAssetState;
-        if (
-            (state.kind === 'opening' || state.kind === 'retrying') &&
-            state.promise
-        ) {
-            return { assetId: state.assetId, promise: state.promise };
-        }
-        return null;
-    }
-
-    private get _openRetryCancel(): (() => void) | null {
-        const state = this._openAssetState;
-        return state.kind === 'retry-scheduled' || state.kind === 'retrying'
-            ? state.cancel
-            : null;
-    }
-
-    private get _openRetryAssetId(): string | null {
-        const state = this._openAssetState;
-        return state.kind === 'retry-scheduled' || state.kind === 'retrying'
-            ? state.assetId
-            : null;
-    }
-
-    private get _openRetryInFlight(): boolean {
-        return this._openAssetState.kind === 'retrying';
-    }
     private _relayedAssetId: string | null = null;
     private _relayedConnectionStatus: CloudConnectionStatus = 'disconnected';
     private _relayedConnectionDetail: string | undefined;
     private _relayedPendingSyncCount = 0;
     private _relayedTransferActivity: CloudTransferActivity = 'idle';
+    private _relayedWalHealth: 'ready' | 'unavailable' | null = null;
     /** Main's own verdict; null until main has relayed one. */
     private _relayedCanMutate: boolean | null = null;
     /** Pauses editing after a long disconnect; see offline-edit-limit.ts. */
@@ -426,7 +395,6 @@ export class CloudPlugin extends FilesystemPlugin {
         queuedTarget: null,
         orphanState: null
     };
-    private _hydrationAbortController: AbortController | null = null;
 
     /** Read-only view of the server-side catalog/glyph-count/orphan sync lifecycle. */
     get catalogSyncState(): CatalogSyncState {
@@ -445,33 +413,6 @@ export class CloudPlugin extends FilesystemPlugin {
             prev.controller.abort(abortReason ?? 'transition');
         }
         this._catalogSyncState = next;
-    }
-
-    /** Thin compatibility projections over `_catalogSyncState` for tests/probes. */
-    private get _catalogSyncEpoch(): number {
-        return this._catalogSyncState.epoch;
-    }
-
-    private get _catalogGlyphCountTarget(): { assetId: string } | null {
-        return this._catalogSyncState.queuedTarget;
-    }
-
-    private set _catalogGlyphCountTarget(target: { assetId: string } | null) {
-        this._catalogSyncState.queuedTarget = target;
-    }
-
-    private get _catalogGlyphCountDrain(): Promise<void> | null {
-        return this._catalogSyncState.kind === 'draining'
-            ? this._catalogSyncState.promise
-            : null;
-    }
-
-    private get _glyphOrphanState(): GlyphOrphanSyncState | null {
-        return this._catalogSyncState.orphanState;
-    }
-
-    private set _glyphOrphanState(state: GlyphOrphanSyncState | null) {
-        this._catalogSyncState.orphanState = state;
     }
     private _catalogListener: CommittedChangeListener | null = null;
     private _glyphCatchUpListener: CommittedChangeListener | null = null;
@@ -499,47 +440,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         this._residentClosureState = next;
     }
-
-    private get _residentClosureTimer(): number | null {
-        return this._residentClosureState.kind === 'scheduled'
-            ? this._residentClosureState.timer
-            : null;
-    }
-
-    private get _residentClosureAttempt(): number {
-        const state = this._residentClosureState;
-        switch (state.kind) {
-            case 'idle':
-                return 0;
-            case 'scheduled':
-            case 'running':
-                return state.attempt;
-            case 'exhausted-offline':
-                return state.attempts;
-        }
-    }
-
-    private set _residentClosureAttempt(attempt: number) {
-        if (attempt <= 0) {
-            if (this._residentClosureState.kind === 'exhausted-offline') {
-                this._transitionResidentClosure({ kind: 'idle' });
-            } else if (
-                this._residentClosureState.kind === 'scheduled' ||
-                this._residentClosureState.kind === 'running'
-            ) {
-                this._residentClosureState.attempt = 0;
-            }
-            return;
-        }
-        if (
-            this._residentClosureState.kind === 'scheduled' ||
-            this._residentClosureState.kind === 'running'
-        ) {
-            this._residentClosureState.attempt = attempt;
-        } else if (this._residentClosureState.kind === 'exhausted-offline') {
-            this._residentClosureState.attempts = attempt;
-        }
-    }
     private _writeClosureHydrations = new Set<string>();
     /** Last write-closure hydration attempt per glyph, so canMutate does not refetch in a loop. */
     private _writeClosureAttemptAt = new Map<string, number>();
@@ -548,19 +448,30 @@ export class CloudPlugin extends FilesystemPlugin {
     private _seenGlyphRevisions = new Map<string, string>();
     private _glyphRevisionSnapshotReady = false;
     private readonly _glyphCatchUpStates = new Map<string, GlyphCatchUpState>();
-    private readonly _glyphCatchUpProjections = createGlyphCatchUpProjections(
-        this._glyphCatchUpStates
-    );
-    private _glyphCatchUpInFlight = this._glyphCatchUpProjections.inFlight;
-    private _glyphCatchUpAgain = this._glyphCatchUpProjections.again;
-    private _glyphCatchUpAttempts = this._glyphCatchUpProjections.attempts;
     private _glyphCatchUpRetryTimer: number | null = null;
-    private _glyphCatchUpRetryIds = this._glyphCatchUpProjections.retryIds;
-    private _glyphCatchUpForceBody = this._glyphCatchUpProjections.forceBody;
 
     /** Read-only view of a glyph document's catch-up lifecycle state. */
     getGlyphCatchUpState(documentId: string): GlyphCatchUpState | undefined {
         return this._glyphCatchUpStates.get(documentId);
+    }
+
+    /** Force the next HTTP catch-up for `glyphId` to download the full body. */
+    markGlyphCatchUpForceBody(glyphId: string): void {
+        const docId = glyphDocumentId(glyphId);
+        const existing = this._glyphCatchUpStates.get(docId);
+        if (existing?.kind === 'terminal') {
+            return;
+        }
+        if (existing) {
+            existing.forceBody = true;
+            return;
+        }
+        this._glyphCatchUpStates.set(docId, {
+            kind: 'pending-retry',
+            attempts: 0,
+            forceBody: true,
+            queuedForRetry: false
+        });
     }
 
     /** Glyph ids (not document ids) whose catch-up is in flight or pending retry. */
@@ -617,26 +528,6 @@ export class CloudPlugin extends FilesystemPlugin {
     get overviewHydrationState(): OverviewHydrationState {
         return this._overviewHydrationState;
     }
-
-    /** Thin compatibility projection over `_overviewHydrationState` for tests. */
-    private get _overviewHydrateInFlight(): Promise<string[]> | null {
-        return this._overviewHydrationState.kind === 'hydrating'
-            ? this._overviewHydrationState.promise
-            : null;
-    }
-
-    private set _overviewHydrateInFlight(promise: Promise<string[]> | null) {
-        if (promise === null) {
-            this._overviewHydrationState = { kind: 'idle' };
-            return;
-        }
-        this._overviewHydrationState = {
-            kind: 'hydrating',
-            generation: this._hydrationGeneration,
-            promise,
-            queued: []
-        };
-    }
     private _cloudSessionBootstrapEmail = 'local-dev@counterpunch.test';
     private readonly _assetConnectionState = new Map<
         string,
@@ -662,61 +553,6 @@ export class CloudPlugin extends FilesystemPlugin {
 
     private _clearAssetConnectionState(assetId: string): void {
         this._assetConnectionState.delete(assetId);
-    }
-
-    /** Thin compatibility projections over `_assetConnectionState` for unit tests. */
-    private get _connectionStatusByAssetId(): {
-        get: (assetId: string) => CloudConnectionStatus | undefined;
-        set: (assetId: string, status: CloudConnectionStatus) => void;
-        delete: (assetId: string) => boolean;
-        has: (assetId: string) => boolean;
-    } {
-        return {
-            get: (assetId) => this._assetConnectionState.get(assetId)?.status,
-            set: (assetId, status) => {
-                this._getOrCreateAssetConnectionRecord(assetId).status = status;
-            },
-            delete: (assetId) => this._assetConnectionState.delete(assetId),
-            has: (assetId) => this._assetConnectionState.has(assetId)
-        };
-    }
-
-    private get _connectionDetailByAssetId(): {
-        get: (assetId: string) => string | undefined;
-        set: (assetId: string, detail: string) => void;
-        delete: (assetId: string) => boolean;
-    } {
-        return {
-            get: (assetId) => this._assetConnectionState.get(assetId)?.detail,
-            set: (assetId, detail) => {
-                this._getOrCreateAssetConnectionRecord(assetId).detail = detail;
-            },
-            delete: (assetId) => {
-                const record = this._assetConnectionState.get(assetId);
-                if (!record || record.detail === undefined) {
-                    return false;
-                }
-                delete record.detail;
-                return true;
-            }
-        };
-    }
-
-    private get _pendingSyncCountByAssetId(): {
-        get: (assetId: string) => number | undefined;
-        set: (assetId: string, count: number) => void;
-        has: (assetId: string) => boolean;
-    } {
-        return {
-            get: (assetId) =>
-                this._assetConnectionState.get(assetId)?.pendingSyncCount,
-            set: (assetId, count) => {
-                this._getOrCreateAssetConnectionRecord(
-                    assetId
-                ).pendingSyncCount = count;
-            },
-            has: (assetId) => this._assetConnectionState.has(assetId)
-        };
     }
 
     private _assetEstimatedBytesByAssetId = new Map<string, number>();
@@ -1197,6 +1033,28 @@ export class CloudPlugin extends FilesystemPlugin {
         }
 
         return this._assetConnectionState.get(assetId)?.pendingSyncCount ?? 0;
+    }
+
+    getAssetWalHealth(assetId: string): 'ready' | 'unavailable' | null {
+        if (
+            window.windowRole?.isLinkedWindow() &&
+            assetId === this._relayedAssetId
+        ) {
+            return this._relayedWalHealth;
+        }
+        if (this._activeAssetId === assetId && this._liveSession) {
+            const health = this._liveSession.walHealth;
+            return health === 'ready' || health === 'unavailable'
+                ? health
+                : null;
+        }
+        if (this._activeAssetId === assetId && this._cloudAdapter) {
+            const health = this._cloudAdapter.walHealth;
+            return health === 'ready' || health === 'unavailable'
+                ? health
+                : null;
+        }
+        return this._assetConnectionState.get(assetId)?.walHealth ?? null;
     }
 
     getAssetTransferActivity(assetId: string): CloudTransferActivity {
@@ -1825,12 +1683,18 @@ export class CloudPlugin extends FilesystemPlugin {
 
     private _updatePendingSyncCount(assetId: string, count: number): void {
         const normalized = Math.max(0, count);
+        const walHealth = this.getAssetWalHealth(assetId);
         const existing = this._assetConnectionState.get(assetId);
-        if (existing && existing.pendingSyncCount === normalized) {
+        if (
+            existing &&
+            existing.pendingSyncCount === normalized &&
+            existing.walHealth === walHealth
+        ) {
             return;
         }
-        this._getOrCreateAssetConnectionRecord(assetId).pendingSyncCount =
-            normalized;
+        const record = this._getOrCreateAssetConnectionRecord(assetId);
+        record.pendingSyncCount = normalized;
+        record.walHealth = walHealth;
         this._emitConnectionStatus(assetId);
     }
 
@@ -1842,6 +1706,7 @@ export class CloudPlugin extends FilesystemPlugin {
         const detail = this.getAssetConnectionDetail(assetId);
         const pendingSyncCount = this.getAssetPendingSyncCount(assetId);
         const transferActivity = this.getAssetTransferActivity(assetId);
+        const walHealth = this.getAssetWalHealth(assetId);
 
         if (window.windowRole?.isMainWindow()) {
             window.windowSync?.broadcastCloudConnectionStatus?.(
@@ -1859,7 +1724,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     status,
                     detail,
                     pendingSyncCount,
-                    transferActivity
+                    transferActivity,
+                    walHealth
                 }
             })
         );
@@ -2247,6 +2113,7 @@ export class CloudPlugin extends FilesystemPlugin {
         detail?: string;
         pendingSyncCount?: number;
         transferActivity?: CloudTransferActivity;
+        walHealth?: 'ready' | 'unavailable' | null;
         canMutate?: boolean;
         notice?: CloudAssetNotice;
         offlineLevel?: OfflineLevel;
@@ -2267,7 +2134,8 @@ export class CloudPlugin extends FilesystemPlugin {
             ...(assetId
                 ? {
                       pendingSyncCount: this.getAssetPendingSyncCount(assetId),
-                      transferActivity: this.getAssetTransferActivity(assetId)
+                      transferActivity: this.getAssetTransferActivity(assetId),
+                      walHealth: this.getAssetWalHealth(assetId)
                   }
                 : {}),
             ...(assetId && assetId === this._activeAssetId
@@ -2288,6 +2156,7 @@ export class CloudPlugin extends FilesystemPlugin {
         detail?: string;
         pendingSyncCount?: number;
         transferActivity?: CloudTransferActivity;
+        walHealth?: 'ready' | 'unavailable' | null;
         canMutate?: boolean;
         notice?: CloudAssetNotice;
         offlineLevel?: OfflineLevel;
@@ -2302,6 +2171,7 @@ export class CloudPlugin extends FilesystemPlugin {
         detail?: string;
         pendingSyncCount?: number;
         transferActivity?: CloudTransferActivity;
+        walHealth?: 'ready' | 'unavailable' | null;
         canMutate?: boolean;
         notice?: CloudAssetNotice;
         offlineLevel?: OfflineLevel;
@@ -2349,6 +2219,12 @@ export class CloudPlugin extends FilesystemPlugin {
             state.transferActivity === 'receiving'
                 ? state.transferActivity
                 : 'idle';
+        if (state.walHealth !== undefined) {
+            this._relayedWalHealth =
+                state.walHealth === 'ready' || state.walHealth === 'unavailable'
+                    ? state.walHealth
+                    : null;
+        }
 
         if (state.assetId) {
             const record = this._getOrCreateAssetConnectionRecord(
@@ -2362,6 +2238,9 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             record.pendingSyncCount = this._relayedPendingSyncCount;
             record.transferActivity = this._relayedTransferActivity;
+            if (state.walHealth !== undefined) {
+                record.walHealth = this._relayedWalHealth;
+            }
         }
 
         if (
@@ -2428,7 +2307,9 @@ export class CloudPlugin extends FilesystemPlugin {
                     detail: {
                         documentId,
                         reason: error.message,
-                        storageFull: false
+                        storageFull:
+                            error instanceof CloudWalPersistError &&
+                            error.quotaExceeded
                     }
                 })
             );
@@ -2911,7 +2792,14 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!bridge?.hasSparseWorkingSet?.()) {
             return;
         }
-        const attempt = attemptOverride ?? this._residentClosureAttempt;
+        const attempt =
+            attemptOverride ??
+            (this._residentClosureState.kind === 'scheduled' ||
+            this._residentClosureState.kind === 'running'
+                ? this._residentClosureState.attempt
+                : this._residentClosureState.kind === 'exhausted-offline'
+                  ? this._residentClosureState.attempts
+                  : 0);
         const delay = Math.min(2000, 250 * 2 ** attempt);
         let scheduled: Extract<ResidentClosureState, { kind: 'scheduled' }>;
         const timer = window.setTimeout(() => {
@@ -3115,6 +3003,7 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             return [...new Set(loaded)];
         })();
+        const abortController = new AbortController();
         const hydratingState: Extract<
             OverviewHydrationState,
             { kind: 'hydrating' }
@@ -3122,7 +3011,8 @@ export class CloudPlugin extends FilesystemPlugin {
             kind: 'hydrating',
             generation,
             promise: hydrate,
-            queued
+            queued,
+            abortController
         };
         this._overviewHydrationState = hydratingState;
         window.dispatchEvent(
@@ -4511,8 +4401,8 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!this._isAssetStillActiveForCatalogSync(assetId)) {
             return;
         }
-        const syncEpoch = this._catalogSyncEpoch;
-        let state = this._glyphOrphanState;
+        const syncEpoch = this._catalogSyncState.epoch;
+        let state = this._catalogSyncState.orphanState;
         if (!state || state.assetId !== assetId) {
             state = {
                 assetId,
@@ -4520,7 +4410,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 reconciled: false,
                 forbidden: false
             };
-            this._glyphOrphanState = state;
+            this._catalogSyncState.orphanState = state;
         }
         if (state.forbidden) {
             return;
@@ -4560,7 +4450,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 retryDelayMs: this._glyphOrphanRetryDelayMs,
                 logLabel: 'Glyph orphan sync',
                 shouldContinue: () =>
-                    this._catalogSyncEpoch === syncEpoch &&
+                    this._catalogSyncState.epoch === syncEpoch &&
                     this._isAssetStillActiveForCatalogSync(assetId),
                 onResponse: (resp) => {
                     if (resp.status === 401) {
@@ -4583,8 +4473,8 @@ export class CloudPlugin extends FilesystemPlugin {
         );
         if (
             ok &&
-            this._catalogSyncEpoch === syncEpoch &&
-            this._glyphOrphanState === state
+            this._catalogSyncState.epoch === syncEpoch &&
+            this._catalogSyncState.orphanState === state
         ) {
             if (body.live) {
                 state.reconciled = true;
@@ -4640,23 +4530,20 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _getHydrationAbortSignal(): AbortSignal {
-        if (
-            !this._hydrationAbortController ||
-            this._hydrationAbortController.signal.aborted
-        ) {
-            this._hydrationAbortController = new AbortController();
+        if (this._overviewHydrationState.kind === 'hydrating') {
+            return this._overviewHydrationState.abortController.signal;
         }
-        return this._hydrationAbortController.signal;
+        return new AbortController().signal;
     }
 
     private async _drainCatalogGlyphCount(): Promise<void> {
-        while (this._catalogGlyphCountTarget) {
-            const { assetId } = this._catalogGlyphCountTarget;
-            const syncEpoch = this._catalogSyncEpoch;
+        while (this._catalogSyncState.queuedTarget) {
+            const { assetId } = this._catalogSyncState.queuedTarget;
+            const syncEpoch = this._catalogSyncState.epoch;
             const syncSignal = this._getCatalogSyncAbortSignal();
-            this._catalogGlyphCountTarget = null;
+            this._catalogSyncState.queuedTarget = null;
             let stillActive =
-                this._catalogSyncEpoch === syncEpoch &&
+                this._catalogSyncState.epoch === syncEpoch &&
                 this._isAssetStillActiveForCatalogSync(assetId) &&
                 this.getCachedAssetRole(assetId) !== 'viewer' &&
                 this._liveSession?.readOnly !== true;
@@ -4664,7 +4551,7 @@ export class CloudPlugin extends FilesystemPlugin {
             for (let wait = 0; stillActive && wait < 120; wait += 1) {
                 const durability = await this.waitForCloudGlyphDurability();
                 stillActive =
-                    this._catalogSyncEpoch === syncEpoch &&
+                    this._catalogSyncState.epoch === syncEpoch &&
                     this._isAssetStillActiveForCatalogSync(assetId) &&
                     this.getCachedAssetRole(assetId) !== 'viewer' &&
                     this._liveSession?.readOnly !== true;
@@ -4682,7 +4569,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     break;
                 }
                 stillActive =
-                    this._catalogSyncEpoch === syncEpoch &&
+                    this._catalogSyncState.epoch === syncEpoch &&
                     this._isAssetStillActiveForCatalogSync(assetId) &&
                     this.getCachedAssetRole(assetId) !== 'viewer' &&
                     this._liveSession?.readOnly !== true;
@@ -4694,8 +4581,8 @@ export class CloudPlugin extends FilesystemPlugin {
             let transportFailures = 0;
             for (let attempt = 0; attempt < 8; attempt += 1) {
                 if (
-                    this._catalogGlyphCountTarget ||
-                    this._catalogSyncEpoch !== syncEpoch ||
+                    this._catalogSyncState.queuedTarget ||
+                    this._catalogSyncState.epoch !== syncEpoch ||
                     !this._isAssetStillActiveForCatalogSync(assetId)
                 ) {
                     break;
@@ -4913,9 +4800,8 @@ export class CloudPlugin extends FilesystemPlugin {
             };
         }
         this._hydrationGeneration += 1;
-        this._hydrationAbortController?.abort('disconnect');
-        this._hydrationAbortController = null;
         if (this._overviewHydrationState.kind === 'hydrating') {
+            this._overviewHydrationState.abortController.abort('disconnect');
             this._overviewHydrationState.queued.length = 0;
         }
         this._overviewHydrationState = { kind: 'idle' };
@@ -5361,7 +5247,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 ...(bridge.layoutMovedFromRoomIds?.() ?? [])
             ])
         ];
-        const syncEpoch = this._catalogSyncEpoch;
+        const syncEpoch = this._catalogSyncState.epoch;
         await this._postAssetJsonWithRetry(
             assetId,
             '/layout-rooms',
@@ -5371,7 +5257,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 retryDelayMs: this._layoutRoomsRetryDelayMs,
                 logLabel: 'Layout room report',
                 shouldContinue: () =>
-                    this._catalogSyncEpoch === syncEpoch &&
+                    this._catalogSyncState.epoch === syncEpoch &&
                     this._isAssetStillActiveForCatalogSync(assetId)
             }
         );

@@ -89,8 +89,8 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
 
     test('Item 2: CloudAdapter._restorePersistentOutboxIntoBridge skips held staged burst rows', async () => {
         const wal = new CloudDurableWal();
-        wal._health = 'ready';
-        wal._loaded = true;
+        wal._transitionLifecycle({ kind: 'ready', loaded: wal.isLoaded });
+        wal._lifecycle.loaded = true;
         const envelope = {
             transactionId: 'tx-held-1',
             timestamp: Date.now(),
@@ -158,12 +158,16 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
             token: 'tok',
             roomUrl: 'wss://rooms.test/room/asset-1'
         };
-        adapter._status = 'connected';
+        adapter._applyStatusToLifecycle('connected');
 
         const pending = adapter._refreshCompactStatus();
         // Adapter goes offline / disconnects while GET /status is in flight.
-        adapter._status = 'disconnected';
-        adapter._destroyed = true;
+        adapter._applyStatusToLifecycle('disconnected');
+        adapter._transitionLifecycle({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
 
         resolveFetch({
             ok: true,
@@ -230,8 +234,12 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
         const plugin = new CloudPlugin();
         plugin._activeAssetId = 'asset-1';
         plugin._updateConnectionStatus = jest.fn();
-        plugin._glyphCatchUpAttempts.set('glyph:g1', 7);
-        plugin._glyphCatchUpForceBody.add('g1');
+        plugin._glyphCatchUpStates.set('glyph:g1', {
+            kind: 'pending-retry',
+            attempts: 7,
+            forceBody: true,
+            queuedForRetry: false
+        });
 
         const bridge = {
             hasResidentGlyphDocument: () => true,
@@ -250,8 +258,7 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
         );
 
         expect(retryIds).toEqual([]);
-        expect(plugin._glyphCatchUpAttempts.has('glyph:g1')).toBe(false);
-        expect(plugin._glyphCatchUpForceBody.has('g1')).toBe(false);
+        expect(plugin.getGlyphCatchUpState('glyph:g1')).toBeUndefined();
     });
 
     test('Item 6: catchUpCloudDocument throws 401 and terminal CloudRefusalError on /state fallback after 409', async () => {

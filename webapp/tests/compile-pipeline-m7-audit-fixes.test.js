@@ -176,12 +176,12 @@ describe('Mega-Round 7 compile-pipeline hardening regressions', () => {
                     { fuseWithNextCompile: true, dispatchGlyphChanged: false }
                 );
 
-                expect(
-                    fontManager.pendingFusedPreviewOverlay.layerUpdates
-                ).toHaveLength(1);
-                expect(
-                    fontManager.pendingFusedPreviewOverlay.kerningUpdates
-                ).toEqual([
+                const stagedOverlay =
+                    fontManager.fusedPreviewOverlayState.kind === 'staged'
+                        ? fontManager.fusedPreviewOverlayState.overlay
+                        : null;
+                expect(stagedOverlay.layerUpdates).toHaveLength(1);
+                expect(stagedOverlay.kerningUpdates).toEqual([
                     {
                         masterId: 'm1',
                         isRtl: false,
@@ -190,16 +190,14 @@ describe('Mega-Round 7 compile-pipeline hardening regressions', () => {
                         value: -50
                     }
                 ]);
-                expect(
-                    fontManager.pendingFusedPreviewOverlay.nonGlyphChangeHints
-                ).toContain('kerning');
+                expect(stagedOverlay.nonGlyphChangeHints).toContain('kerning');
             } finally {
                 currentFontSpy.mockRestore();
                 fontCompilation.worker = originalWorker;
                 fontManager.collectChangedDrawingUpdatesFromTargets =
                     originalCollect;
                 fontManager.normalizeDrawingForRust = originalNormalize;
-                fontManager.pendingFusedPreviewOverlay = originalPending;
+                fontManager.clearPendingFusedPreviewOverlay();
             }
         });
     });

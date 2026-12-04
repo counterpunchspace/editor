@@ -62,8 +62,11 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
             assetId: 'asset-1',
             documentId: FONT_CORE_DOCUMENT_ID
         });
-        coreAdapter._hasSynced = true;
-        coreAdapter._initialServerStateApplied = true;
+        coreAdapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        coreAdapter._markInitialServerStateApplied();
         coreAdapter._initialSyncDurable = true;
         coreAdapter._refreshCompactStatus = jest.fn();
         await coreAdapter._maybeMarkInitialSyncConnected();
@@ -73,8 +76,11 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
             assetId: 'asset-1',
             documentId: 'glyph:g1'
         });
-        glyphAdapter._hasSynced = true;
-        glyphAdapter._initialServerStateApplied = true;
+        glyphAdapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        glyphAdapter._markInitialServerStateApplied();
         glyphAdapter._initialSyncDurable = true;
         glyphAdapter._refreshCompactStatus = jest.fn();
         await glyphAdapter._maybeMarkInitialSyncConnected();
@@ -185,9 +191,17 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
             bridge
         });
         try {
-            session._walLoad = Promise.resolve();
-            session._wal._loaded = true;
-            session._wal._health = 'ready';
+            session._transitionWalLoad({
+                kind: 'loading',
+                promise: Promise.resolve(),
+                attempts: 0,
+                retryTimer: null
+            });
+            session._wal._lifecycle.loaded = true;
+            session._wal._transitionLifecycle({
+                kind: 'ready',
+                loaded: session._wal.isLoaded
+            });
             for (let i = 0; i < 4; i += 1) {
                 const rec = {
                     assetId: 'asset-1',
@@ -228,9 +242,17 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
                 statuses.push({ status, detail })
         });
         try {
-            session._walLoad = Promise.resolve();
-            session._wal._loaded = true;
-            session._wal._health = 'ready';
+            session._transitionWalLoad({
+                kind: 'loading',
+                promise: Promise.resolve(),
+                attempts: 0,
+                retryTimer: null
+            });
+            session._wal._lifecycle.loaded = true;
+            session._wal._transitionLifecycle({
+                kind: 'ready',
+                loaded: session._wal.isLoaded
+            });
             session._wal.append = jest.fn(() =>
                 Promise.reject(new Error('unexpected wal invariant failure'))
             );
@@ -242,8 +264,11 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
                 )
             ).rejects.toThrow('unexpected wal invariant failure');
 
-            const outbox = session._httpOutboxes.get('glyph:g1');
-            expect(outbox?.halted).toBeInstanceOf(Error);
+            const outbox = session._outboxOfState(
+                session._transportStates.get('glyph:g1')
+            );
+            expect(outbox?.phase.kind).toBe('halted');
+            expect(outbox?.phase.error).toBeInstanceOf(Error);
             expect(bridge.markDocumentBroken).toHaveBeenCalledWith(
                 'glyph:g1',
                 expect.any(Error)
@@ -271,8 +296,14 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
                 assetId: 'asset-1',
                 documentId: FONT_CORE_DOCUMENT_ID
             });
-            session._adapters.set(FONT_CORE_DOCUMENT_ID, adapter);
-            session._wal._health = 'ready';
+            session._transportStates.set(FONT_CORE_DOCUMENT_ID, {
+                kind: 'socket',
+                adapter: adapter
+            });
+            session._wal._transitionLifecycle({
+                kind: 'ready',
+                loaded: session._wal.isLoaded
+            });
             const snapshotSpy = jest.spyOn(session, 'getAccessSnapshot');
 
             const plugin = new CloudPlugin();
@@ -326,12 +357,15 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
             collaborationMessage: makeEnvelope('tx-drop-1')
         };
         adapter._seqByTransactionId.set('tx-drop-1', 7);
-        adapter._inFlightPackets = [packet];
+        adapter._transitionOutboundQueue({
+            kind: 'sending',
+            inFlight: [packet]
+        });
         adapter._pendingOutboundPackets = [packet];
 
         await adapter._commitDurableTransactionDrop(['tx-drop-1']);
         expect(adapter._seqByTransactionId.has('tx-drop-1')).toBe(false);
-        expect(adapter._inFlightPackets).toEqual([]);
+        expect(adapter._currentInFlightPackets()).toEqual([]);
         expect(adapter._pendingOutboundPackets).toEqual([]);
         adapter.disconnect();
     });
@@ -413,14 +447,14 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
                 clientTransactionId: 'tx-del-1'
             });
             wal._pendingDeletes.add(key);
-            wal._health = 'unavailable';
+            wal._unavailableState();
             const onChange = jest.fn();
             wal.onChange(onChange);
 
             lastChannel.onmessage({ data: { dropped: [key] } });
 
             expect(wal._pendingDeletes.has(key)).toBe(false);
-            expect(wal.health).toBe('ready');
+            expect(wal.health).toBe('unavailable');
             expect(onChange).toHaveBeenCalledTimes(1);
         } finally {
             wal.close();

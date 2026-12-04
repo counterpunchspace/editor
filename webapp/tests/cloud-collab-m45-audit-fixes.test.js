@@ -72,7 +72,10 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
         adapter._bridge = {
             markDocumentBroken: jest.fn()
         };
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
 
         adapter._handleMessage(
             JSON.stringify({
@@ -104,7 +107,7 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
         );
     });
 
-    test('CO-2: markSignedOut / markAccessRevoked stop liveness & abort connect; resumeAfterSignIn restores open synced socket or reconnects unsynced socket', () => {
+    test('CO-2 / FG-1: markSignedOut / markAccessRevoked stop liveness, abort connect, and close socket; resumeAfterSignIn reconnects cleanly', () => {
         jest.useFakeTimers();
         const statuses = [];
         const adapter = new CloudAdapter({
@@ -116,10 +119,13 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
         });
         const ws = makeFakeWs(WebSocket.OPEN);
         adapter._ws = ws;
-        adapter._hasSynced = true;
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
         adapter._lastInboundMessageAt = Date.now() - 120_000;
-        adapter._connectAbortController = new AbortController();
-        const abortSignal = adapter._connectAbortController.signal;
+        adapter._bumpConnectGeneration('test');
+        const abortSignal = adapter._connectAbortSignal();
         adapter._startLiveness();
         expect(adapter._livenessTimer).not.toBeNull();
 
@@ -127,29 +133,22 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
         expect(adapter._livenessTimer).toBeNull();
         expect(abortSignal.aborted).toBe(true);
         expect(adapter.connectionLifecycleState.kind).toBe('stopped');
+        expect(adapter._ws).toBeNull();
+        expect(ws.close).toHaveBeenCalledWith(4000, 'signed-out');
 
         // Advancing timers must not fire liveness pings or overwrite error status.
         jest.advanceTimersByTime(120_000);
         expect(ws.send).not.toHaveBeenCalled();
         expect(adapter.status).toBe('error');
 
-        // Sign back in while ws is still OPEN and synced -> restores live connected state.
+        // Sign back in -> reconnects cleanly from `_appliedLogId`.
         adapter.resumeAfterSignIn();
-        expect(adapter.connectionLifecycleState.kind).toBe('live');
-        expect(adapter.status).toBe('connected');
-        expect(adapter._livenessTimer).not.toBeNull();
-
-        // Now test unsynced open socket: resumeAfterSignIn tears down and schedules reconnect.
-        adapter.markSignedOut();
-        adapter._hasSynced = false;
-        adapter.resumeAfterSignIn();
-        expect(ws.close).toHaveBeenCalledWith(4000, 'resume-after-sign-in');
         expect(adapter.connectionLifecycleState.kind).toBe('reconnecting');
 
-        // markAccessRevoked also stops liveness and aborts connect controller.
+        // markAccessRevoked also stops liveness, closes ws, and aborts connect controller.
         adapter._ws = makeFakeWs(WebSocket.OPEN);
-        adapter._connectAbortController = new AbortController();
-        const revokeSignal = adapter._connectAbortController.signal;
+        adapter._bumpConnectGeneration('test-revoke');
+        const revokeSignal = adapter._connectAbortSignal();
         adapter._startLiveness();
         adapter.markAccessRevoked('Revoked');
         expect(adapter._livenessTimer).toBeNull();
@@ -232,9 +231,17 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
 
         // _enqueueGlyphCatchUp keeps expectedRevision and passes forceBody: true.
-        const states = new Map();
-        const projections = createGlyphCatchUpProjections(states);
-        projections.forceBody.add('g1');
+        const states = new Map([
+            [
+                'glyph:g1',
+                {
+                    kind: 'pending-retry',
+                    attempts: 0,
+                    forceBody: true,
+                    queuedForRetry: false
+                }
+            ]
+        ]);
         const catchUpDocuments = jest.fn(async () => []);
         const host = {
             _liveSession: {
@@ -246,11 +253,6 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
             _seenGlyphRevisions: new Map(),
             _glyphRevisionSnapshotReady: true,
             _glyphCatchUpStates: states,
-            _glyphCatchUpInFlight: projections.inFlight,
-            _glyphCatchUpAgain: projections.again,
-            _glyphCatchUpForceBody: projections.forceBody,
-            _glyphCatchUpAttempts: projections.attempts,
-            _glyphCatchUpRetryIds: projections.retryIds,
             _glyphCatchUpRetryTimer: null,
             _scheduleResidentClosureHydration: jest.fn(),
             _scheduleGlyphCatchUpRetry: jest.fn(),
@@ -285,12 +287,17 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
     });
 
     test('FG-4(2): _markCatchUpTerminal and _scheduleCatchUpRetryState atomically update _glyphCatchUpStates', () => {
-        const states = new Map();
-        const projections = createGlyphCatchUpProjections(states);
-        projections.inFlight.add('glyph:g1');
-        projections.again.add('glyph:g1');
-        projections.forceBody.add('g1');
-        projections.attempts.set('glyph:g1', 2);
+        const states = new Map([
+            [
+                'glyph:g1',
+                {
+                    kind: 'in-flight',
+                    rerunAfter: true,
+                    attempts: 2,
+                    forceBody: true
+                }
+            ]
+        ]);
 
         const bridge = {
             noteGlyphCatchUpInFlight: jest.fn(),
@@ -300,11 +307,6 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
         const host = {
             _activeAssetId: 'asset-fg4',
             _glyphCatchUpStates: states,
-            _glyphCatchUpInFlight: projections.inFlight,
-            _glyphCatchUpAgain: projections.again,
-            _glyphCatchUpForceBody: projections.forceBody,
-            _glyphCatchUpAttempts: projections.attempts,
-            _glyphCatchUpRetryIds: projections.retryIds,
             _updateConnectionStatus: jest.fn()
         };
 
@@ -321,8 +323,6 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
             forceBody: true,
             queuedForRetry: false
         });
-        expect(projections.inFlight.has('glyph:g1')).toBe(false);
-        expect(projections.again.has('glyph:g1')).toBe(false);
 
         const err = new Error('broken');
         const retryIds = ['g1'];
@@ -338,8 +338,6 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
             error: err
         });
         expect(retryIds).toEqual([]);
-        expect(projections.forceBody.has('g1')).toBe(false);
-        expect(projections.attempts.has('glyph:g1')).toBe(false);
         expect(bridge.markDocumentBroken).toHaveBeenCalledWith('glyph:g1', err);
     });
 
@@ -462,13 +460,19 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
             timer
         });
         expect(outbox.phase.kind).toBe('retry-waiting');
-        expect(outbox.retryTimer).toBe(timer);
+        expect(
+            outbox.phase.kind === 'retry-waiting' ? outbox.phase.timer : null
+        ).toBe(timer);
 
         const haltErr = new Error('packet refused');
         session._haltHttpOutbox('glyph:g1', outbox, haltErr);
         expect(outbox.phase.kind).toBe('halted');
-        expect(outbox.halted).toBe(haltErr);
-        expect(outbox.retryTimer).toBeNull();
+        expect(outbox.phase.kind === 'halted' ? outbox.phase.error : null).toBe(
+            haltErr
+        );
+        expect(
+            outbox.phase.kind === 'retry-waiting' ? outbox.phase.timer : null
+        ).toBeNull();
 
         jest.advanceTimersByTime(10_000);
         expect(fired).not.toHaveBeenCalled();

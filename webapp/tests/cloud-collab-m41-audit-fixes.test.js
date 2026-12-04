@@ -245,7 +245,7 @@ describe('Mega-Round 41 collab audit fixes', () => {
                 message: 'Token expired'
             })
         );
-        expect(adapter._staleAccessPending).toBe(true);
+        expect(adapter.isStaleAccessPending).toBe(true);
         adapter.disconnect();
 
         // R2 bootstrap 401 inside _reconnectDirectConnection also sets _staleAccessPending.
@@ -274,7 +274,7 @@ describe('Mega-Round 41 collab audit fixes', () => {
             })
         );
         await adapter2._reconnectDirectConnection();
-        expect(adapter2._staleAccessPending).toBe(true);
+        expect(adapter2.isStaleAccessPending).toBe(true);
         expect(refreshCalls[0]).toEqual({ force: false });
         adapter2.disconnect();
     });
@@ -307,8 +307,8 @@ describe('Mega-Round 41 collab audit fixes', () => {
             })
         );
         await new Promise((resolve) => setTimeout(resolve, 10));
-        expect(adapter._staleAccessPending).toBe(true);
-        expect(adapter._terminalCloseDetail).toBeNull();
+        expect(adapter.isStaleAccessPending).toBe(true);
+        expect(adapter._pendingTerminalCloseDetail).toBeNull();
         expect(ws.close).toHaveBeenCalledWith(4000, 'http-seed-failed');
         adapter.disconnect();
     });
@@ -498,6 +498,14 @@ describe('Mega-Round 41 collab audit fixes', () => {
 
     test('#1930.4: _disconnectCurrent aborts hydration signal and _postAssetJsonWithRetry passes syncSignal to fetch', async () => {
         const plugin = new CloudPlugin();
+        const abortController = new AbortController();
+        plugin._overviewHydrationState = {
+            kind: 'hydrating',
+            generation: plugin._hydrationGeneration,
+            promise: new Promise(() => {}),
+            queued: [],
+            abortController
+        };
         const hydrationSignal = plugin._getHydrationAbortSignal();
         expect(hydrationSignal.aborted).toBe(false);
         plugin._disconnectCurrent();

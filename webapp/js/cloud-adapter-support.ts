@@ -154,28 +154,6 @@ export function assertAndAssembleContiguousTailFrames(
 }
 
 /**
- * Check a page of journal rows before any of it applies: rows follow one
- * another from `afterLogId + 1` (when known), each row frame is whole, a
- * transaction split into chunks has every chunk in the page, and the page
- * does not end before its last row. Throws `CloudProtocolError`; nothing in
- * the page may apply after a hole.
- */
-export function assertContiguousTailFrames(
-    documentId: string,
-    frames: Array<{ type: number; logId: number; payload?: Uint8Array }>,
-    afterLogId: number | null,
-    throughLogId: number
-): void {
-    walkContiguousTailFrames(
-        documentId,
-        frames,
-        afterLogId,
-        throughLogId,
-        false
-    );
-}
-
-/**
  * The room refused one of this window’s transactions (`clock_gap` or another
  * permanent refusal). The document’s queue stops at `seq`; its rows stay in
  * the write-ahead log.
@@ -1720,7 +1698,7 @@ export async function catchUpCloudDocument(options: {
     const applyCertifiedCheckpoint = async (
         stateResponse?: Response,
         checkpointOptions?: { throwOnNon404?: boolean }
-    ): Promise<boolean> => {
+    ): Promise<'applied' | 'not-found' | 'stale'> => {
         const stateUrl = normalizeCloudShardHttpUrl(
             options.roomUrl,
             options.websiteBaseUrl,
@@ -1757,7 +1735,7 @@ export async function catchUpCloudDocument(options: {
                     throw roomError;
                 }
             }
-            return false;
+            return response.status === 404 ? 'not-found' : 'stale';
         }
         const through = checkpointLogIdFromHeaders(response.headers);
         const bytes = new Uint8Array(await response.arrayBuffer());
@@ -1774,7 +1752,7 @@ export async function catchUpCloudDocument(options: {
                 setAfterLogId(through);
             }
         }
-        return ok;
+        return ok ? 'applied' : 'stale';
     };
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -1807,13 +1785,19 @@ export async function catchUpCloudDocument(options: {
                 // the room's checkpoint is still 0, causing a `ClockGapError`.
                 // Download the folded `/state` directly (1 GET), falling back
                 // to `/live` only when `/state` returns 404 (brand-new glyph).
-                if (
-                    await applyCertifiedCheckpoint(undefined, {
-                        throwOnNon404: true
-                    })
-                ) {
+                const checkpointOutcome = await applyCertifiedCheckpoint(
+                    undefined,
+                    { throwOnNon404: true }
+                );
+                if (checkpointOutcome === 'applied') {
                     refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
                     return true;
+                }
+                if (checkpointOutcome === 'stale') {
+                    lastError = new Error(
+                        `Live glyph catch-up revision mismatch for ${options.documentId}`
+                    );
+                    continue;
                 }
             }
             const response = await fetch(liveUrl.toString(), {
@@ -1846,7 +1830,7 @@ export async function catchUpCloudDocument(options: {
                     // that state actually applies (inside
                     // `applyCertifiedCheckpoint`). Advancing the cursor before
                     // `/state` succeeds would skip missed rows on retry.
-                    if (await applyCertifiedCheckpoint()) {
+                    if ((await applyCertifiedCheckpoint()) === 'applied') {
                         refreshEditorAfterGlyphDocumentCatchUp(
                             options.documentId
                         );
@@ -1884,7 +1868,7 @@ export async function catchUpCloudDocument(options: {
                 continue;
             }
             if (response.headers.get('X-Catch-Up') === 'state') {
-                if (await applyCertifiedCheckpoint(response)) {
+                if ((await applyCertifiedCheckpoint(response)) === 'applied') {
                     refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
                     return true;
                 }

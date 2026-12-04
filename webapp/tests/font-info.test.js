@@ -225,11 +225,17 @@ describe('FontInfo feature code compilation scheduling', () => {
         });
 
         fontInfoManager.featuresEditor = context.editor;
-        fontInfoManager.selectedItem = { type: 'feature', key: 0 };
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'clean',
+            item: { type: 'feature', key: 0 },
+            featureTag: null
+        });
 
         fontInfoManager.onFeatureCodeChanged();
 
-        expect(fontInfoManager.featureCodeDirty).toBe(true);
+        expect(fontInfoManager.featureCodeEditState.kind).toBe(
+            'dirty-debouncing'
+        );
         expect(context.compileEditingFont).not.toHaveBeenCalled();
 
         jest.advanceTimersByTime(4999);
@@ -248,7 +254,7 @@ describe('FontInfo feature code compilation scheduling', () => {
         expect(context.checkAndSchedule).toHaveBeenCalledTimes(1);
         expect(context.beginTransaction).not.toHaveBeenCalled();
         expect(context.compileEditingFont).not.toHaveBeenCalled();
-        expect(fontInfoManager.featureCodeDirty).toBe(false);
+        expect(fontInfoManager.featureCodeEditState.kind).toBe('clean');
     });
 
     test('blur commits feature code locally without serializing when the bridge is unavailable', async () => {
@@ -258,7 +264,11 @@ describe('FontInfo feature code compilation scheduling', () => {
         });
 
         fontInfoManager.featuresEditor = context.editor;
-        fontInfoManager.selectedItem = { type: 'feature', key: 0 };
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'clean',
+            item: { type: 'feature', key: 0 },
+            featureTag: null
+        });
 
         fontInfoManager.onFeatureCodeChanged();
         jest.advanceTimersByTime(2000);
@@ -288,7 +298,11 @@ describe('FontInfo feature code compilation scheduling', () => {
         const context = createFeatureEditContext('sub f l by fl;');
 
         fontInfoManager.featuresEditor = context.editor;
-        fontInfoManager.selectedItem = { type: 'feature', key: 0 };
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'clean',
+            item: { type: 'feature', key: 0 },
+            featureTag: null
+        });
 
         fontInfoManager.commitFeatureCodeChanges();
 
@@ -336,7 +350,11 @@ describe('FontInfo feature code compilation scheduling', () => {
         document.body.innerHTML =
             '<input type="checkbox" id="feature-automatic-checkbox" checked />';
         fontInfoManager.featuresEditor = context.editor;
-        fontInfoManager.selectedItem = { type: 'feature', key: 0 };
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'clean',
+            item: { type: 'feature', key: 0 },
+            featureTag: null
+        });
 
         fontInfoManager.commitFeatureCodeChanges();
 
@@ -380,9 +398,12 @@ describe('FontInfo feature code compilation scheduling', () => {
             ['zero', context.codeData]
         ];
         fontInfoManager.featuresEditor = context.editor;
-        fontInfoManager.selectedItem = { type: 'feature', key: 0 };
-        fontInfoManager.selectedFeatureTag = 'zero';
-        fontInfoManager.featureCodeDirty = true;
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'dirty-debouncing',
+            item: { type: 'feature', key: 0 },
+            featureTag: 'zero',
+            timer: null
+        });
         fontInfoManager.refreshVisibleFeatureContent = jest.fn();
 
         fontInfoManager.commitFeatureCodeChanges();
@@ -392,7 +413,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             code: 'sub slash by fraction;',
             automatic: true
         });
-        expect(fontInfoManager.featureCodeDirty).toBe(false);
+        expect(fontInfoManager.featureCodeEditState.kind).toBe('clean');
     });
 
     test('fontModelSync refreshes a reordered feature list without discarding a focused draft', () => {
@@ -419,9 +440,12 @@ describe('FontInfo feature code compilation scheduling', () => {
                 setUseWrapMode: jest.fn()
             }
         };
-        fontInfoManager.selectedItem = { type: 'feature', key: 0 };
-        fontInfoManager.selectedFeatureTag = 'salt';
-        fontInfoManager.featureCodeDirty = true;
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'dirty-debouncing',
+            item: { type: 'feature', key: 0 },
+            featureTag: 'salt',
+            timer: null
+        });
 
         const onFontModelSync = () => fontInfoManager.onFontModelSynced();
         window.addEventListener('fontModelSync', onFontModelSync);
@@ -436,13 +460,17 @@ describe('FontInfo feature code compilation scheduling', () => {
                 (element) => element.textContent
             )
         ).toEqual(['dlig', 'salt']);
-        expect(fontInfoManager.selectedItem).toEqual({
+        expect(fontInfoManager.featureCodeEditState.item).toEqual({
             type: 'feature',
             key: 1
         });
         expect(setValue).not.toHaveBeenCalled();
-        expect(fontInfoManager.featureCodeDirty).toBe(true);
-        expect(fontInfoManager.pendingModelSyncRefresh).toBe(true);
+        expect(fontInfoManager.featureCodeEditState.kind).toBe(
+            'dirty-debouncing'
+        );
+        expect(fontInfoManager.hasPendingModelSyncRefresh('features')).toBe(
+            true
+        );
     });
 
     test('replaces a removed feature with its neighbor and clears the editor when none remain', () => {
@@ -475,17 +503,20 @@ describe('FontInfo feature code compilation scheduling', () => {
                 hasGPOS: false
             }))
         };
-        fontInfoManager.selectedItem = { type: 'feature', key: 1 };
-        fontInfoManager.selectedFeatureTag = 'ccmp';
-        fontInfoManager.featureCodeDirty = true;
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'dirty-debouncing',
+            item: { type: 'feature', key: 1 },
+            featureTag: 'ccmp',
+            timer: null
+        });
 
         window.currentFontModel.features.features = [
             ['liga', { code: 'sub f i by fi;', automatic: false }]
         ];
         fontInfoManager.loadFeaturesList();
 
-        expect(fontInfoManager.selectedFeatureTag).toBe('liga');
-        expect(fontInfoManager.selectedItem).toEqual({
+        expect(fontInfoManager.featureCodeEditState.featureTag).toBe('liga');
+        expect(fontInfoManager.featureCodeEditState.item).toEqual({
             type: 'feature',
             key: 0
         });
@@ -500,8 +531,9 @@ describe('FontInfo feature code compilation scheduling', () => {
         window.currentFontModel.features.features = [];
         fontInfoManager.loadFeaturesList();
 
-        expect(fontInfoManager.selectedItem).toBeNull();
-        expect(fontInfoManager.selectedFeatureTag).toBeNull();
+        expect(fontInfoManager.featureCodeEditState).toEqual({
+            kind: 'unselected'
+        });
         expect(setValue).toHaveBeenCalledWith('', -1);
         expect(document.getElementById('feature-code-editor')).not.toBeNull();
         expect(
@@ -526,14 +558,18 @@ describe('FontInfo feature code compilation scheduling', () => {
             }
         };
         fontInfoManager.loadClassesList();
-        fontInfoManager.selectedItem = { type: 'class', key: 'vowels' };
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'clean',
+            item: { type: 'class', key: 'vowels' },
+            featureTag: null
+        });
 
         window.currentFontModel.features.classes = {
             consonants: { code: '[b c d];', automatic: false }
         };
         fontInfoManager.loadClassesList();
 
-        expect(fontInfoManager.selectedItem).toEqual({
+        expect(fontInfoManager.featureCodeEditState.item).toEqual({
             type: 'class',
             key: 'consonants'
         });
@@ -563,7 +599,11 @@ describe('FontInfo feature code compilation scheduling', () => {
         document.body.innerHTML =
             '<input type="checkbox" id="feature-automatic-checkbox" checked />';
         fontInfoManager.loadAllLists = jest.fn();
-        fontInfoManager.selectedItem = { type: 'feature', key: 0 };
+        fontInfoManager.transitionFeatureCodeEdit({
+            kind: 'clean',
+            item: { type: 'feature', key: 0 },
+            featureTag: null
+        });
 
         fontInfoManager.onAutomaticCheckboxChanged();
 
@@ -2164,14 +2204,14 @@ describe('FontInfo feature code compilation scheduling', () => {
             top: 0,
             height: 20
         });
-        fontInfoManager.onStationDragStart(
+        fontInfoManager.stationDragController.onDragStart(
             {
                 currentTarget: stationItems[1],
                 dataTransfer: {}
             },
             1
         );
-        fontInfoManager.onStationDragOver(
+        fontInfoManager.stationDragController.onDragOver(
             {
                 preventDefault: jest.fn(),
                 currentTarget: stationItems[0],
@@ -2183,7 +2223,7 @@ describe('FontInfo feature code compilation scheduling', () => {
         expect(
             stationItems[0].classList.contains('feature-drop-target-before')
         ).toBe(true);
-        fontInfoManager.onStationDrop(
+        fontInfoManager.stationDragController.onDrop(
             {
                 preventDefault: jest.fn()
             },
@@ -2468,14 +2508,14 @@ describe('FontInfo feature code compilation scheduling', () => {
             height: 20
         });
 
-        fontInfoManager.onStationDragStart(
+        fontInfoManager.stationDragController.onDragStart(
             {
                 currentTarget: stationItems[1],
                 dataTransfer: {}
             },
             1
         );
-        fontInfoManager.onStationDragOver(
+        fontInfoManager.stationDragController.onDragOver(
             {
                 preventDefault: jest.fn(),
                 currentTarget: stationItems[0],
@@ -2484,7 +2524,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             },
             0
         );
-        fontInfoManager.onStationDrop(
+        fontInfoManager.stationDragController.onDrop(
             {
                 preventDefault: jest.fn()
             },
@@ -2570,7 +2610,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             height: 20
         });
 
-        fontInfoManager.onStationDragStart(
+        fontInfoManager.stationDragController.onDragStart(
             {
                 currentTarget: stationItems[1],
                 dataTransfer: {
@@ -2580,7 +2620,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             },
             1
         );
-        fontInfoManager.onStationDragOver(
+        fontInfoManager.stationDragController.onDragOver(
             {
                 preventDefault: jest.fn(),
                 currentTarget: stationItems[0],
@@ -2589,7 +2629,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             },
             0
         );
-        fontInfoManager.onStationDragEnd();
+        fontInfoManager.stationDragController.onDragEnd();
 
         expect(applySyntheticChangeSet).toHaveBeenCalledWith(
             'Reorder stations',
@@ -2745,14 +2785,14 @@ describe('FontInfo feature code compilation scheduling', () => {
             top: 0,
             height: 20
         });
-        fontInfoManager.onInstanceDragStart(
+        fontInfoManager.instanceDragController.onDragStart(
             {
                 currentTarget: instanceItems[1],
                 dataTransfer: {}
             },
             1
         );
-        fontInfoManager.onInstanceDragOver(
+        fontInfoManager.instanceDragController.onDragOver(
             {
                 preventDefault: jest.fn(),
                 currentTarget: instanceItems[0],
@@ -2764,7 +2804,7 @@ describe('FontInfo feature code compilation scheduling', () => {
         expect(
             instanceItems[0].classList.contains('feature-drop-target-before')
         ).toBe(true);
-        fontInfoManager.onInstanceDrop(
+        fontInfoManager.instanceDragController.onDrop(
             {
                 preventDefault: jest.fn()
             },
@@ -2973,7 +3013,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             height: 20
         });
 
-        fontInfoManager.onInstanceDragStart(
+        fontInfoManager.instanceDragController.onDragStart(
             {
                 currentTarget: instanceItems[1],
                 dataTransfer: {
@@ -2983,7 +3023,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             },
             1
         );
-        fontInfoManager.onInstanceDragOver(
+        fontInfoManager.instanceDragController.onDragOver(
             {
                 preventDefault: jest.fn(),
                 currentTarget: instanceItems[0],
@@ -2992,7 +3032,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             },
             0
         );
-        fontInfoManager.onInstanceDragEnd();
+        fontInfoManager.instanceDragController.onDragEnd();
 
         expect(applySyntheticChangeSet).toHaveBeenCalledWith(
             'Reorder instances',
@@ -3278,14 +3318,14 @@ describe('FontInfo feature code compilation scheduling', () => {
             top: 0,
             height: 20
         });
-        fontInfoManager.onAxisDragStart(
+        fontInfoManager.axisDragController.onDragStart(
             {
                 currentTarget: axisItems[1],
                 dataTransfer: {}
             },
             1
         );
-        fontInfoManager.onAxisDragOver(
+        fontInfoManager.axisDragController.onDragOver(
             {
                 preventDefault: jest.fn(),
                 currentTarget: axisItems[0],
@@ -3297,7 +3337,7 @@ describe('FontInfo feature code compilation scheduling', () => {
         expect(
             axisItems[0].classList.contains('feature-drop-target-before')
         ).toBe(true);
-        fontInfoManager.onAxisDrop(
+        fontInfoManager.axisDragController.onDrop(
             {
                 preventDefault: jest.fn()
             },
@@ -3390,7 +3430,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             height: 20
         });
 
-        fontInfoManager.onAxisDragStart(
+        fontInfoManager.axisDragController.onDragStart(
             {
                 currentTarget: axisItems[1],
                 dataTransfer: {
@@ -3400,7 +3440,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             },
             1
         );
-        fontInfoManager.onAxisDragOver(
+        fontInfoManager.axisDragController.onDragOver(
             {
                 preventDefault: jest.fn(),
                 currentTarget: axisItems[0],
@@ -3409,7 +3449,7 @@ describe('FontInfo feature code compilation scheduling', () => {
             },
             0
         );
-        fontInfoManager.onAxisDragEnd();
+        fontInfoManager.axisDragController.onDragEnd();
 
         expect(applySyntheticChangeSet).toHaveBeenCalledWith(
             'Reorder axes',
@@ -4787,7 +4827,10 @@ describe('FontInfo features: add, delete and rename', () => {
             { type: 'class', key: 'class:caps', label: 'caps' },
             expect.anything()
         );
-        expect(manager.selectedItem).toEqual({ type: 'class', key: 'caps' });
+        expect(manager.featureCodeEditState.item).toEqual({
+            type: 'class',
+            key: 'caps'
+        });
         expect(sectionButton('remove', 'class').disabled).toBe(false);
         expect(sectionButton('remove', 'prefix').disabled).toBe(true);
     });
@@ -4876,8 +4919,11 @@ describe('FontInfo features: add, delete and rename', () => {
             'liga',
             'calt'
         ]);
-        expect(manager.selectedItem).toEqual({ type: 'feature', key: 1 });
-        expect(manager.selectedFeatureTag).toBe('calt');
+        expect(manager.featureCodeEditState.item).toEqual({
+            type: 'feature',
+            key: 1
+        });
+        expect(manager.featureCodeEditState.featureTag).toBe('calt');
         // Recorded under the feature now selected, so undo here reaches it.
         expect(bridge.beginTransaction).toHaveBeenCalledWith(
             'Delete feature',
@@ -4968,7 +5014,10 @@ describe('FontInfo features: add, delete and rename', () => {
             ['kern', { code: '', automatic: false }],
             ['calt', { code: 'b' }]
         ]);
-        expect(manager.selectedItem).toEqual({ type: 'feature', key: 1 });
+        expect(manager.featureCodeEditState.item).toEqual({
+            type: 'feature',
+            key: 1
+        });
         expect(document.querySelector('.feature-tag-dialog')).toBeNull();
     });
 
@@ -4994,7 +5043,7 @@ describe('FontInfo features: add, delete and rename', () => {
             { type: 'feature', key: 'feature:dlig:1', label: 'dlig' },
             expect.anything()
         );
-        expect(manager.selectedFeatureTag).toBe('dlig');
+        expect(manager.featureCodeEditState.featureTag).toBe('dlig');
     });
 
     test('flags invalid and unregistered tags but not duplicate ones', () => {

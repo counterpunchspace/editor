@@ -2181,3 +2181,271 @@ describe('Cycle 48 overview tile binary digest mode (FG-5)', () => {
         }
     });
 });
+
+describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / FG-5)', () => {
+    const withWindowState = async (overrides, fn) => {
+        if (!global.window) {
+            global.window = {};
+        }
+        const keys = [
+            'cloudPlugin',
+            'fontManager',
+            'fontCompilation',
+            'autoCompileManager',
+            'glyphCanvas',
+            'patchSyncEngine',
+            'windowSync',
+            'remoteCascadePreview',
+            'currentFontModel'
+        ];
+        const prev = Object.fromEntries(keys.map((k) => [k, global.window[k]]));
+        for (const k of keys) {
+            if (k in overrides) {
+                global.window[k] = overrides[k];
+            } else {
+                delete global.window[k];
+            }
+        }
+        try {
+            const fakePage = { evaluate: (evalFn, arg) => evalFn(arg) };
+            return await fn(fakePage);
+        } finally {
+            for (const k of keys) {
+                if (prev[k] === undefined) {
+                    delete global.window[k];
+                } else {
+                    global.window[k] = prev[k];
+                }
+            }
+        }
+    };
+
+    it('reports all 9 M49 explicit state machines via _transportStates (without _adapters shim) and passes when settled', async () => {
+        const cleanResult = await withWindowState(
+            {
+                cloudPlugin: {
+                    _liveSession: {
+                        sessionLifecycleState: {
+                            kind: 'active',
+                            writeAccess: 'writable'
+                        },
+                        _transportStates: new Map([
+                            [
+                                'font-core',
+                                {
+                                    kind: 'socket',
+                                    adapter: {
+                                        connectionLifecycleState: {
+                                            kind: 'live'
+                                        },
+                                        outboundQueueState: { kind: 'idle' },
+                                        initialSyncState: { kind: 'synced' },
+                                        transferActivityState: { kind: 'idle' },
+                                        workerRebaselineState: {
+                                            kind: 'idle',
+                                            syncGeneration: 1,
+                                            needsVisibleRebaseline: false
+                                        },
+                                        glyphRevisionFeedState: {
+                                            kind: 'live',
+                                            requestInFlight: false
+                                        }
+                                    }
+                                }
+                            ]
+                        ])
+                    }
+                },
+                fontManager: {
+                    workerMirrorState: { kind: 'synced' },
+                    cloudPersistFailureState: { kind: 'ok' },
+                    cloudBadgeDelayState: { kind: 'idle' },
+                    fusedPreviewOverlayState: { kind: 'empty' },
+                    editingCompileRunnerState: {
+                        kind: 'idle',
+                        lastSkippedNotReady: false
+                    }
+                },
+                autoCompileManager: {
+                    getStatus: () => ({
+                        isCompiling: false,
+                        loopRunning: false,
+                        isCurrentRequestFailureLatched: false
+                    })
+                },
+                glyphCanvas: {
+                    outlineEditor: {
+                        keyboardPreviewCommitState: {
+                            kind: 'idle',
+                            guard: null,
+                            sidebearingActive: false
+                        },
+                        _sidebearingPreviewGate: { state: { kind: 'idle' } },
+                        _anchorPreviewGate: { state: { kind: 'idle' } },
+                        _outlinePreviewGate: { state: { kind: 'idle' } }
+                    }
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(cleanResult.stateMachineIssues).toEqual([]);
+
+        const dirtyResult = await withWindowState(
+            {
+                cloudPlugin: {
+                    _liveSession: {
+                        sessionLifecycleState: {
+                            kind: 'active',
+                            writeAccess: 'writable'
+                        },
+                        _transportStates: new Map([
+                            [
+                                'font-core',
+                                {
+                                    kind: 'socket',
+                                    adapter: {
+                                        connectionLifecycleState: {
+                                            kind: 'live'
+                                        },
+                                        outboundQueueState: { kind: 'idle' },
+                                        initialSyncState: { kind: 'synced' },
+                                        transferActivityState: {
+                                            kind: 'active'
+                                        },
+                                        workerRebaselineState: {
+                                            kind: 'idle',
+                                            syncGeneration: 2,
+                                            needsVisibleRebaseline: true
+                                        },
+                                        glyphRevisionFeedState: {
+                                            kind: 'live',
+                                            requestInFlight: false
+                                        }
+                                    }
+                                }
+                            ],
+                            [
+                                'glyph:g1',
+                                {
+                                    kind: 'socket',
+                                    adapter: {
+                                        connectionLifecycleState: {
+                                            kind: 'live'
+                                        },
+                                        outboundQueueState: { kind: 'idle' },
+                                        initialSyncState: { kind: 'synced' },
+                                        workerRebaselineState: {
+                                            kind: 'seeding-worker'
+                                        }
+                                    }
+                                }
+                            ]
+                        ])
+                    }
+                },
+                fontManager: {
+                    workerMirrorState: { kind: 'quarantined', reason: 'test' },
+                    cloudPersistFailureState: { kind: 'failed' },
+                    cloudBadgeDelayState: { kind: 'armed' },
+                    fusedPreviewOverlayState: { kind: 'staged' },
+                    editingCompileRunnerState: {
+                        kind: 'running',
+                        lastSkippedNotReady: true
+                    }
+                },
+                autoCompileManager: {
+                    getStatus: () => ({
+                        isCompiling: false,
+                        loopRunning: false,
+                        isCurrentRequestFailureLatched: true
+                    })
+                },
+                glyphCanvas: {
+                    outlineEditor: {
+                        keyboardPreviewCommitState: {
+                            kind: 'idle',
+                            guard: { glyphName: 'a' },
+                            sidebearingActive: false
+                        },
+                        _sidebearingPreviewGate: { state: { kind: 'pending' } },
+                        _anchorPreviewGate: { state: { kind: 'idle' } },
+                        _outlinePreviewGate: { state: { kind: 'pending' } }
+                    }
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(dirtyResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'adapter[font-core].transferActivity=active',
+                'adapter[font-core].workerRebaseline=needs-visible-rebaseline',
+                'adapter[glyph:g1].workerRebaseline=seeding-worker',
+                'fontManager.workerMirror=quarantined',
+                'fontManager.cloudPersistFailure=failed',
+                'fontManager.cloudBadgeDelay=armed',
+                'fontManager.fusedPreviewOverlay=staged',
+                'fontManager.editingCompileRunner=running',
+                'fontManager.editingCompileRunner.lastSkippedNotReady=true',
+                'autoCompile.failureLatched=true',
+                'outlineEditor.keyboardPreviewCommit=idle(dirty)',
+                'outlineEditor.sidebearingPreviewGate=pending',
+                'outlineEditor.outlinePreviewGate=pending'
+            ])
+        );
+    });
+
+    it('treats scheduled autoCompileManager (loopRunning) and running editingCompileRunnerState as not compileReady (FG-5)', async () => {
+        const makeState = (status, runnerKind) => ({
+            currentFontModel: { findGlyph: () => null },
+            fontManager: {
+                currentFont: { needsRecompile: true },
+                editingFont: new Uint8Array([1, 2, 3]),
+                editingCompileRunnerState: { kind: runnerKind }
+            },
+            autoCompileManager: {
+                getStatus: () => status
+            }
+        });
+
+        const scheduled = await withWindowState(
+            makeState({ isCompiling: false, loopRunning: true }, 'idle'),
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyComposites: true,
+                    checkComposites: []
+                })
+        );
+        expect(scheduled.composites?.compileReady).toBe(false);
+
+        const runnerBusy = await withWindowState(
+            makeState({ isCompiling: false, loopRunning: false }, 'running'),
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyComposites: true,
+                    checkComposites: []
+                })
+        );
+        expect(runnerBusy.composites?.compileReady).toBe(false);
+
+        const ready = await withWindowState(
+            makeState({ isCompiling: false, loopRunning: false }, 'idle'),
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyComposites: true,
+                    checkComposites: []
+                })
+        );
+        expect(ready.composites?.compileReady).toBe(true);
+    });
+});

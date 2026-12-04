@@ -7,7 +7,6 @@ import { CloudAdapter } from '../js/cloud-adapter';
 import { CloudLiveSession } from '../js/cloud-live-session';
 import {
     assertAndAssembleContiguousTailFrames,
-    assertContiguousTailFrames,
     CloudProtocolError
 } from '../js/cloud-adapter-support';
 import {
@@ -135,7 +134,12 @@ describe('Mega-Round 31 collab/storage audit fixes (#1443.1 - #1443.8)', () => {
                         /Degraded/.test(s.detail ?? '')
                 )
             ).toBe(false);
-            expect(session._degradedBarrierTimer).toBeNull();
+            expect(
+                session.readyBarrierState.kind === 'retry-scheduled' &&
+                    session.readyBarrierState.mode === 'degraded'
+                    ? session.readyBarrierState.timer
+                    : null
+            ).toBeNull();
             session.disconnect();
         });
 
@@ -169,7 +173,12 @@ describe('Mega-Round 31 collab/storage audit fixes (#1443.1 - #1443.8)', () => {
 
             await expect(barrierPromise).resolves.toBeUndefined();
             expect(statuses.some((s) => s.status === 'connected')).toBe(false);
-            expect(session._degradedBarrierTimer).toBeNull();
+            expect(
+                session.readyBarrierState.kind === 'retry-scheduled' &&
+                    session.readyBarrierState.mode === 'degraded'
+                    ? session.readyBarrierState.timer
+                    : null
+            ).toBeNull();
             session.disconnect();
         });
     });
@@ -223,11 +232,11 @@ describe('Mega-Round 31 collab/storage audit fixes (#1443.1 - #1443.8)', () => {
                 created[0].resolve();
                 await p1;
 
-                expect(session._adapters.get('font-core')).toBe(
+                expect(session._liveAdapter('font-core')).toBe(
                     created[1].adapter
                 );
                 expect(created[0].adapter).not.toBe(
-                    session._adapters.get('font-core')
+                    session._liveAdapter('font-core')
                 );
             } finally {
                 session.disconnect();
@@ -403,7 +412,7 @@ describe('Mega-Round 31 collab/storage audit fixes (#1443.1 - #1443.8)', () => {
         });
     });
 
-    describe('#1443.7: deduplicated assertContiguousTailFrames preserves CT-91/CT-115/CT-130 semantics', () => {
+    describe('#1443.7: deduplicated assertAndAssembleContiguousTailFrames preserves CT-91/CT-115/CT-130 semantics', () => {
         test('accepts contiguous chunked frames and rejects gaps, missing chunks, and optional payloads', () => {
             const p0 = makeTailPayload(0, 2, 'tx1', new Uint8Array([1, 2]));
             const p1 = makeTailPayload(1, 2, 'tx1', new Uint8Array([3, 4]));
@@ -412,26 +421,13 @@ describe('Mega-Round 31 collab/storage audit fixes (#1443.1 - #1443.8)', () => {
                 { type: 2, logId: 2, payload: p1 }
             ];
             expect(() =>
-                assertContiguousTailFrames('font-core', frames, 0, 2)
+                assertAndAssembleContiguousTailFrames('font-core', frames, 0, 2)
             ).not.toThrow();
             expect(
                 assertAndAssembleContiguousTailFrames('font-core', frames, 0, 2)
             ).toEqual([new Uint8Array([1, 2, 3, 4])]);
 
-            // Optional payload still accepted by assertContiguousTailFrames.
-            expect(() =>
-                assertContiguousTailFrames(
-                    'font-core',
-                    [{ type: 2, logId: 1 }],
-                    0,
-                    1
-                )
-            ).not.toThrow();
-
-            // Missing chunk throws CloudProtocolError in both.
-            expect(() =>
-                assertContiguousTailFrames('font-core', [frames[0]], 0, 1)
-            ).toThrow(CloudProtocolError);
+            // Missing chunk throws CloudProtocolError.
             expect(() =>
                 assertAndAssembleContiguousTailFrames(
                     'font-core',
@@ -467,7 +463,9 @@ describe('Mega-Round 31 collab/storage audit fixes (#1443.1 - #1443.8)', () => {
                 .mockImplementation(() => {});
             try {
                 expect(() => adapter._requestGlyphRevisions()).not.toThrow();
-                expect(adapter._glyphRevisionRequestInFlight).toBe(false);
+                expect(adapter._glyphRevisionFeedState.requestInFlight).toBe(
+                    false
+                );
             } finally {
                 warnSpy.mockRestore();
                 adapter._ws = null;

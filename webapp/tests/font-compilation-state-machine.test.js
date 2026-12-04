@@ -135,7 +135,7 @@ describe('FontCompilation WorkerDocCacheState state machine', () => {
         expect(fc.workerDocCacheState.kind).toBe('poisoned');
         expect(fc.workerDocCacheState.inFlight).toBe(0);
         expect(fc.hasWorkerCacheDocument()).toBe(false);
-        expect(fc.workerCacheDocumentReady).toBe(false);
+        expect(fc.hasWorkerCacheDocument()).toBe(false);
         expect(fc.hasSeededWorkerDocuments()).toBe(false);
     });
 

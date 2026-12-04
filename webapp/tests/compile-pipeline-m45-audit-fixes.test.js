@@ -140,19 +140,21 @@ describe('Cycle 45 Compile Audit Fixes (CM-3, CM-4, CM-5)', () => {
             readerA
         );
         expect(compiler.hasQueuedWorkerDocumentReplace('glyph:a')).toBe(true);
-        expect(compiler.pendingWorkerDocumentReplaces.size).toBe(1);
-        expect(compiler.pendingWorkerDocumentReaders.get('glyph:a')).toBe(
-            readerA
-        );
+        expect(compiler._queuedWorkerDocumentReplaces.size).toBe(1);
+        expect(
+            compiler._queuedWorkerDocumentReplaces.get('glyph:a')?.reader
+        ).toBe(readerA);
 
         // Overwriting without a reader drops the old reader atomically.
         compiler.enqueueWorkerDocumentReplace(
             'glyph:a',
             new Uint8Array([4, 5, 6])
         );
-        expect(compiler.pendingWorkerDocumentReaders.has('glyph:a')).toBe(
-            false
-        );
+        expect(
+            Boolean(
+                compiler._queuedWorkerDocumentReplaces.get('glyph:a')?.reader
+            )
+        ).toBe(false);
 
         // Dropping removes both bytes and reader atomically.
         compiler.enqueueWorkerDocumentReplace(
@@ -162,13 +164,19 @@ describe('Cycle 45 Compile Audit Fixes (CM-3, CM-4, CM-5)', () => {
         );
         compiler.dropQueuedWorkerDocumentReplace('glyph:b');
         expect(compiler.hasQueuedWorkerDocumentReplace('glyph:b')).toBe(false);
-        expect(compiler.pendingWorkerDocumentReaders.has('glyph:b')).toBe(
-            false
-        );
+        expect(
+            Boolean(
+                compiler._queuedWorkerDocumentReplaces.get('glyph:b')?.reader
+            )
+        ).toBe(false);
 
         compiler.clearQueuedWorkerDocumentReplaces();
-        expect(compiler.pendingWorkerDocumentReplaces.size).toBe(0);
-        expect(compiler.pendingWorkerDocumentReaders.size).toBe(0);
+        expect(compiler._queuedWorkerDocumentReplaces.size).toBe(0);
+        expect(
+            Array.from(compiler._queuedWorkerDocumentReplaces.values()).filter(
+                (e) => Boolean(e.reader)
+            ).length
+        ).toBe(0);
     });
 
     test('CM-5: unloadWorkerDocuments poisons workerDocCacheState synchronously on rejection via shared serialized helper', async () => {
@@ -207,7 +215,7 @@ describe('Cycle 45 Compile Audit Fixes (CM-3, CM-4, CM-5)', () => {
 
         await expect(unloadPromise).rejects.toThrow('simulated unload failure');
         expect(compiler.workerDocCacheState.kind).toBe('poisoned');
-        expect(compiler.workerCacheDocumentReady).toBe(false);
+        expect(compiler.hasWorkerCacheDocument()).toBe(false);
     });
 
     test('CM-4: fontc-worker WorkerDispatchState preserves idle sync fast path and FIFO async queueing', async () => {

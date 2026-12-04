@@ -85,7 +85,12 @@ function makeSession(options = {}) {
         recordsFor: () => [],
         replayableRecords: () => []
     };
-    session._walLoad = Promise.resolve();
+    session._transitionWalLoad({
+        kind: 'loading',
+        promise: Promise.resolve(),
+        attempts: 0,
+        retryTimer: null
+    });
     // Retries run at once in tests.
     session._scheduleTimer = (callback) => {
         const timer = setTimeout(callback, 0);

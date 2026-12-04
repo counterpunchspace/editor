@@ -64,9 +64,18 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
                 isTransportSynced: () => true,
                 unacknowledgedOutboundPackets: () => []
             };
-            session._adapters.set('font-core', fakeAdapter);
-            session._adapters.set('font-deps', fakeAdapter);
-            session._adapters.set('glyph:g1', fakeAdapter);
+            session._transportStates.set('font-core', {
+                kind: 'socket',
+                adapter: fakeAdapter
+            });
+            session._transportStates.set('font-deps', {
+                kind: 'socket',
+                adapter: fakeAdapter
+            });
+            session._transportStates.set('glyph:g1', {
+                kind: 'socket',
+                adapter: fakeAdapter
+            });
             session._desiredDocumentIds = new Set([
                 'font-core',
                 'font-deps',
@@ -75,20 +84,27 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
             session._readyOnce = true;
             session._reportedConnected = true;
             session._connectDocument = jest.fn(async (docId) => {
-                session._adapters.set(docId, {
-                    ...fakeAdapter,
-                    disconnect: jest.fn()
+                session._transportStates.set(docId, {
+                    kind: 'socket',
+                    adapter: {
+                        ...fakeAdapter,
+                        disconnect: jest.fn()
+                    }
                 });
             });
 
             // Report write-access-lost kept edits error.
             session._reportKeptEdits(2);
-            expect(session._erroredDocuments.has('write-access')).toBe(true);
+            expect(session._getErrorEntry('write-access') !== undefined).toBe(
+                true
+            );
             expect(statuses[statuses.length - 1].status).toBe('error');
 
             // Navigate to a different glyph: must NOT clear write-access error.
             await session.syncLiveDocumentIds(['glyph:g2']);
-            expect(session._erroredDocuments.has('write-access')).toBe(true);
+            expect(session._getErrorEntry('write-access') !== undefined).toBe(
+                true
+            );
             expect(statuses[statuses.length - 1].status).toBe('error');
         } finally {
             session.disconnect();
@@ -181,7 +197,7 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
         ownedAdapter._partedOutboundProgress.set('t1', 1);
         ownedAdapter._hydratedLogIds.set('font-core', 5);
         ownedAdapter._lastAppliedServerUpdate = new Uint8Array([1, 2]);
-        ownedAdapter._glyphRevisionSnapshotPages = [
+        ownedAdapter._glyphRevisionFeedState.pages = [
             { glyphId: 'g1', revision: 'r1' }
         ];
         ownedAdapter._seqByTransactionId.set('t1', 1);
@@ -192,7 +208,7 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
         expect(ownedAdapter._partedOutboundProgress.size).toBe(0);
         expect(ownedAdapter._hydratedLogIds.size).toBe(0);
         expect(ownedAdapter._lastAppliedServerUpdate).toBeNull();
-        expect(ownedAdapter._glyphRevisionSnapshotPages).toEqual([]);
+        expect(ownedAdapter.glyphRevisionFeedState.pages).toEqual([]);
         expect(ownedAdapter._seqByTransactionId.size).toBe(0);
 
         const sharedWal = new CloudDurableWal();
@@ -239,7 +255,7 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
                 token: makeFakeJwt(),
                 roomUrl: 'wss://rooms.example.test/room/asset-sig'
             };
-            adapter._status = 'connected';
+            adapter._applyStatusToLifecycle('connected');
             await adapter._refreshCompactStatus();
             adapter.disconnect();
 
@@ -303,7 +319,7 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
             bridge
         });
         try {
-            session._wal._loaded = true;
+            session._wal._lifecycle.loaded = true;
             let unacked = [{ clientTransactionId: 'tx1' }];
             let synced = true;
             const adapter = {
@@ -311,7 +327,10 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
                 isTransportSynced: () => synced,
                 unacknowledgedOutboundPackets: () => unacked
             };
-            session._adapters.set('glyph:g1', adapter);
+            session._transportStates.set('glyph:g1', {
+                kind: 'socket',
+                adapter: adapter
+            });
             session._desiredDocumentIds.delete('glyph:g1');
 
             // Case A: WAL already has 0 pending rows, unacked clears on next tick.
@@ -323,7 +342,7 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
             unacked = [];
             jest.advanceTimersByTime(10);
             expect(adapter.disconnect).toHaveBeenCalledTimes(1);
-            expect(session._adapters.has('glyph:g1')).toBe(false);
+            expect(session.hasLiveDocument('glyph:g1')).toBe(false);
 
             // Case B: Transport drops mid-drain -> settles immediately instead of waiting 10s.
             unacked = [{ clientTransactionId: 'tx2' }];
@@ -332,14 +351,17 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
                 isTransportSynced: () => synced,
                 unacknowledgedOutboundPackets: () => unacked
             };
-            session._adapters.set('glyph:g2', adapter2);
+            session._transportStates.set('glyph:g2', {
+                kind: 'socket',
+                adapter: adapter2
+            });
             expect(
                 session._drainGlyphSocketBeforeClose('glyph:g2', adapter2)
             ).toBe(true);
             synced = false;
             jest.advanceTimersByTime(10);
             expect(adapter2.disconnect).toHaveBeenCalledTimes(1);
-            expect(session._adapters.has('glyph:g2')).toBe(false);
+            expect(session.hasLiveDocument('glyph:g2')).toBe(false);
         } finally {
             session.disconnect();
         }

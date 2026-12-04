@@ -156,7 +156,7 @@ describe('M32 .2: _applyGlyphSnapshot rolls back ghost glyph doc on validation f
             engine._applyGlyphSnapshot('BadCat', invalidGlyph)
         ).toThrow(/no category/);
 
-        expect(engine._glyphDocs.has('g-bad-cat')).toBe(false);
+        expect(engine.getGlyphShardState('g-bad-cat')?.kind).not.toBe('live');
         expect(engine._glyphIdByName.has('BadCat')).toBe(false);
         expect(engine._glyphNameById.has('g-bad-cat')).toBe(false);
         expect(engine._docUpdateUnsubById.has('glyph:g-bad-cat')).toBe(false);
@@ -178,7 +178,7 @@ describe('M32 .2: _applyGlyphSnapshot rolls back ghost glyph doc on validation f
             engine._applyGlyphSnapshot('BadLayer', invalidGlyph)
         ).toThrow(/has no id/);
 
-        expect(engine._glyphDocs.has('g-bad-layer')).toBe(false);
+        expect(engine.getGlyphShardState('g-bad-layer')?.kind).not.toBe('live');
         expect(engine._glyphIdByName.has('BadLayer')).toBe(false);
         expect(engine._glyphNameById.has('g-bad-layer')).toBe(false);
         expect(engine._docUpdateUnsubById.has('glyph:g-bad-layer')).toBe(false);

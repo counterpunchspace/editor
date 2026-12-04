@@ -574,10 +574,9 @@ describe('Font.removeStationsByIds with a former free drawing', () => {
                 .toJSON()
                 .layers.find((layer) => layer.id === 'master-2');
         const yDrawingB = () =>
-            engine._glyphDocs
-                .values()
-                .next()
-                .value.getMap('glyph')
+            [...engine._glyphShards.values()]
+                .find((shard) => shard.kind === 'live')
+                .doc.getMap('glyph')
                 .get('layers')
                 .get('master-2');
         try {

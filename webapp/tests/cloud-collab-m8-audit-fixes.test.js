@@ -39,12 +39,12 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
         };
         adapter._ws = ws1;
         adapter._requestGlyphRevisions();
-        expect(adapter._glyphRevisionRequestInFlight).toBe(true);
+        expect(adapter._glyphRevisionFeedState.requestInFlight).toBe(true);
         expect(sent).toHaveLength(1);
 
         // Simulate browser offline (nulls _ws before close, bypassing ws.onclose).
         adapter._handleBrowserOffline();
-        expect(adapter._glyphRevisionRequestInFlight).toBe(false);
+        expect(adapter._glyphRevisionFeedState.requestInFlight).toBe(false);
 
         // Reconnect socket and request again — must send!
         const ws2 = {
@@ -54,7 +54,7 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
         };
         adapter._ws = ws2;
         adapter._requestGlyphRevisions();
-        expect(adapter._glyphRevisionRequestInFlight).toBe(true);
+        expect(adapter._glyphRevisionFeedState.requestInFlight).toBe(true);
         expect(sent).toHaveLength(2);
 
         // Simulate timeout reconnect (also nulls _ws before close).
@@ -65,7 +65,7 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
             clearInitialSync: true,
             clearOutboundAck: true
         });
-        expect(adapter._glyphRevisionRequestInFlight).toBe(false);
+        expect(adapter._glyphRevisionFeedState.requestInFlight).toBe(false);
         adapter.disconnect();
     });
 
@@ -102,6 +102,7 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
                 },
                 _seenGlyphRevisions: new Map([['g1', 'rev-1']]),
                 _glyphRevisionSnapshotReady: true,
+                _glyphCatchUpStates: new Map(),
                 _glyphCatchUpInFlight: new Set(),
                 _glyphCatchUpAgain: new Set(),
                 _glyphCatchUpAttempts: new Map(),
@@ -150,15 +151,15 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
                 message: 'Access epoch is stale'
             })
         );
-        expect(adapter._staleAccessPending).toBe(true);
+        expect(adapter.isStaleAccessPending).toBe(true);
         expect(adapter._lastServerError?.message).toBe('Access epoch is stale');
 
         // First reconnect consumes _staleAccessPending with force: true.
         await adapter._reconnectDirectConnection();
-        expect(adapter._refreshCredentials).toHaveBeenLastCalledWith({
-            force: true
-        });
-        expect(adapter._staleAccessPending).toBe(false);
+        expect(adapter._refreshCredentials).toHaveBeenLastCalledWith(
+            expect.objectContaining({ force: true })
+        );
+        expect(adapter.isStaleAccessPending).toBe(false);
 
         // Subsequent unrelated close does NOT force refresh or zero backoff.
         adapter._lastClose = { code: 1006, reason: 'network-drop' };
@@ -218,9 +219,17 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
             bridge
         });
         session._wal._putRowsWithRetry = jest.fn(async () => undefined);
-        session._wal._loaded = true;
-        session._wal._health = 'ready';
-        session._walLoad = Promise.resolve();
+        session._wal._lifecycle.loaded = true;
+        session._wal._transitionLifecycle({
+            kind: 'ready',
+            loaded: session._wal.isLoaded
+        });
+        session._transitionWalLoad({
+            kind: 'loading',
+            promise: Promise.resolve(),
+            attempts: 0,
+            retryTimer: null
+        });
 
         const record = {
             assetId: 'asset-1',
@@ -276,6 +285,7 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
                 _activeAssetId: 'asset-1',
                 _activeAssetSizeBridge: bridge,
                 _liveSession: null,
+                _glyphCatchUpStates: new Map(),
                 _glyphCatchUpInFlight: new Set(),
                 _glyphCatchUpAgain: new Set(['glyph:g1']),
                 _glyphCatchUpAttempts: new Map([['glyph:g1', 2]]),
@@ -295,7 +305,7 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
             retryIds
         );
 
-        expect(host._glyphCatchUpAgain.has('glyph:g1')).toBe(false);
+        expect(host._glyphCatchUpStates.get('glyph:g1')?.kind).toBe('terminal');
         expect(bridge.markDocumentBroken).toHaveBeenCalledTimes(1);
         expect(pendingNotes).toContainEqual({
             docId: 'glyph:g1',

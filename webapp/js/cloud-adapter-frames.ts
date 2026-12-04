@@ -254,24 +254,6 @@ export function createTailChunkAssembler(options?: {
     };
 }
 
-export function assembleTailTransactionsFromFrames(
-    frames: Array<{ type: number; logId: number; payload: Uint8Array }>
-): Uint8Array[] {
-    const assembler = createTailChunkAssembler({ assemble: true });
-    const updates: Uint8Array[] = [];
-    for (const frame of frames) {
-        if (frame.type !== 2) {
-            continue;
-        }
-        const update = assembler.push(frame);
-        if (update) {
-            updates.push(update);
-        }
-    }
-    assembler.assertComplete();
-    return updates;
-}
-
 export function decodeLiveUpdatePayload(payload: Uint8Array): {
     type: 'update';
     clientId: string;
@@ -392,12 +374,6 @@ function encodeLiveUpdateBuffer(
     view.setUint32(extraLenOff, extraBytes.length, false);
     out.set(extraBytes, extraLenOff + 4);
     return { out, payloadLen };
-}
-
-export function encodeLiveUpdatePayload(
-    fields: LiveUpdatePayloadFields
-): Uint8Array {
-    return encodeLiveUpdateBuffer(fields, 0).out;
 }
 
 /**

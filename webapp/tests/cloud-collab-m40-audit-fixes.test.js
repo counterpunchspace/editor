@@ -130,21 +130,25 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
                 token: validToken,
                 roomUrl: 'wss://rooms.example.test/room/asset-stale'
             };
-            adapter._staleAccessPending = true;
+            adapter._setStaleAccessPending(true);
             adapter._connectWithCredentials = jest
                 .fn()
                 .mockResolvedValue(undefined);
 
             // First reconnect: refreshCredentials throws transient error with unexpired token.
             await adapter._reconnectDirectConnection();
-            expect(refreshCalls[0]).toEqual({ force: true });
-            expect(adapter._staleAccessPending).toBe(true);
+            expect(refreshCalls[0]).toEqual(
+                expect.objectContaining({ force: true })
+            );
+            expect(adapter.isStaleAccessPending).toBe(true);
 
             // Even if _lastClose was overwritten by an unrelated close reason, force stays true.
             adapter._lastClose = { code: 1006, reason: 'network-drop' };
             await adapter._reconnectDirectConnection();
-            expect(refreshCalls[1]).toEqual({ force: true });
-            expect(adapter._staleAccessPending).toBe(false);
+            expect(refreshCalls[1]).toEqual(
+                expect.objectContaining({ force: true })
+            );
+            expect(adapter.isStaleAccessPending).toBe(false);
             expect(adapter._directConnection.token).toBe(refreshedToken);
 
             adapter.disconnect();
@@ -454,7 +458,7 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
                 onReadOnly,
                 onWriteAccessLost
             });
-            session._wal._loaded = true;
+            session._wal._lifecycle.loaded = true;
             const walRecord = {
                 assetId: 'asset-downgrade',
                 documentId: 'glyph:g1',
@@ -480,13 +484,17 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
                         walRecord
                     }
                 ],
-                sending: true,
-                attempts: 0,
-                refreshed: false,
-                retryTimer: null,
-                halted: null
+                phase: {
+                    kind: 'sending',
+                    attempts: 0,
+                    refreshed: false,
+                    lastRefreshedToken: null
+                }
             };
-            session._httpOutboxes.set('glyph:g1', outbox);
+            session._transportStates.set('glyph:g1', {
+                kind: 'http',
+                outbox: outbox
+            });
 
             const originalFetch = global.fetch;
             global.fetch = jest.fn().mockResolvedValue({
@@ -500,7 +508,7 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
 
                 expect(onReadOnly).toHaveBeenCalled();
                 expect(onWriteAccessLost).toHaveBeenCalledWith(1);
-                expect(session._httpOutboxes.size).toBe(0);
+                expect([...session._iterHttpOutboxes()].length).toBe(0);
                 expect(session.readOnly).toBe(true);
             } finally {
                 global.fetch = originalFetch;
@@ -524,17 +532,30 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
             expect(plugin.isGlyphCatchUpInFlight('a')).toBe(false);
             expect(plugin.isGlyphCatchUpInFlight('')).toBe(false);
 
-            plugin._glyphCatchUpInFlight.add('glyph:gid-a');
+            plugin._glyphCatchUpStates.set('glyph:gid-a', {
+                kind: 'in-flight',
+                rerunAfter: false,
+                attempts: 0,
+                forceBody: false
+            });
             expect(plugin.isGlyphCatchUpInFlight('a')).toBe(true);
             expect(plugin.isGlyphCatchUpInFlight('b')).toBe(false);
             expect(plugin.isGlyphCatchUpInFlight('unknown')).toBe(false);
 
-            plugin._glyphCatchUpInFlight.clear();
-            plugin._glyphCatchUpAgain.add('glyph:gid-a');
+            plugin._glyphCatchUpStates.set('glyph:gid-a', {
+                kind: 'rerun-queued',
+                attempts: 0,
+                forceBody: false
+            });
             expect(plugin.isGlyphCatchUpInFlight('a')).toBe(true);
 
-            plugin._glyphCatchUpAgain.clear();
-            plugin._glyphCatchUpRetryIds.add('gid-b');
+            plugin._glyphCatchUpStates.delete('glyph:gid-a');
+            plugin._glyphCatchUpStates.set('glyph:gid-b', {
+                kind: 'pending-retry',
+                attempts: 1,
+                forceBody: false,
+                queuedForRetry: true
+            });
             expect(plugin.isGlyphCatchUpInFlight('b')).toBe(true);
             expect(plugin.isGlyphCatchUpInFlight('a')).toBe(false);
 

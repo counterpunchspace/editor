@@ -140,7 +140,9 @@ describe('Mega-Round 17 sync, model & Y.Doc fixes (#1094)', () => {
         );
 
         expect(applied).toBe(false);
-        expect(engine._glyphDocs.has(phantomGlyphId)).toBe(false);
+        expect(engine.getGlyphShardState(phantomGlyphId)?.kind).not.toBe(
+            'live'
+        );
         expect(engine._glyphIdByName.get('A')).toBe(originalAId);
         expect(engine._glyphNameById.has(phantomGlyphId)).toBe(false);
 
@@ -236,7 +238,7 @@ describe('Mega-Round 17 sync, model & Y.Doc fixes (#1094)', () => {
         const doc = new Y.Doc();
         doc.getMap('glyph').set('name', 'NewName');
         const id1 = 'gid-1';
-        engine._glyphDocs.set(id1, doc);
+        engine._setLiveGlyphShard(id1, doc);
         engine._glyphNameById.set(id1, id1); // fallback id-only mapping
 
         engine._fontJson.format_specific = {
@@ -265,7 +267,7 @@ describe('Mega-Round 17 sync, model & Y.Doc fixes (#1094)', () => {
         // 2. Honors catalog tombstones (PM-75).
         const tombDoc = new Y.Doc();
         tombDoc.getMap('glyph').set('name', 'DeletedGlyph');
-        engine._glyphDocs.set('gid-tomb', tombDoc);
+        engine._setLiveGlyphShard('gid-tomb', tombDoc);
         engine._glyphNameById.set('gid-tomb', 'gid-tomb');
         engine._aliasSingleResidentGlyphNameFromCatalog('gid-tomb');
         expect(engine._glyphNameById.get('gid-tomb')).toBe('gid-tomb');
@@ -275,7 +277,7 @@ describe('Mega-Round 17 sync, model & Y.Doc fixes (#1094)', () => {
         const originalAId = engine._glyphIdByName.get('A');
         const stealDoc = new Y.Doc();
         stealDoc.getMap('glyph').set('name', 'A');
-        engine._glyphDocs.set('gid-steal', stealDoc);
+        engine._setLiveGlyphShard('gid-steal', stealDoc);
         engine._glyphNameById.set('gid-steal', 'gid-steal');
         engine._aliasSingleResidentGlyphNameFromCatalog('gid-steal');
         expect(engine._glyphIdByName.get('A')).toBe(originalAId);

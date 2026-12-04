@@ -234,7 +234,11 @@ describe('socket refusals', () => {
                 code: 'digest_mismatch'
             })
         );
-        expect(adapter._outboundHalt).toBeTruthy();
+        expect(
+            adapter.outboundQueueState.kind === 'halted'
+                ? adapter.outboundQueueState.error
+                : null
+        ).toBeTruthy();
         expect(reconnect).not.toHaveBeenCalled();
         adapter.disconnect();
     });
@@ -269,7 +273,12 @@ describe('HTTP outbox', () => {
             recordsFor: () => [],
             replayableRecords: () => []
         };
-        session._walLoad = Promise.resolve();
+        session._transitionWalLoad({
+            kind: 'loading',
+            promise: Promise.resolve(),
+            attempts: 0,
+            retryTimer: null
+        });
         return { session, markDocumentBroken };
     }
 
@@ -290,9 +299,15 @@ describe('HTTP outbox', () => {
             envelope('tx-1')
         );
         await Promise.all([...session._httpPublishInFlight]);
-        const outbox = session._httpOutboxes.get('glyph:a');
-        expect(outbox.halted).toBeNull();
-        expect(outbox.retryTimer).not.toBeNull();
+        const outbox = session._outboxOfState(
+            session._transportStates.get('glyph:a')
+        );
+        expect(
+            outbox.phase.kind === 'halted' ? outbox.phase.error : null
+        ).toBeNull();
+        expect(
+            outbox.phase.kind === 'retry-waiting' ? outbox.phase.timer : null
+        ).not.toBeNull();
         expect(outbox.packets).toHaveLength(1);
         expect(markDocumentBroken).not.toHaveBeenCalled();
         expect(seqs).toHaveLength(1);
@@ -309,7 +324,11 @@ describe('HTTP outbox', () => {
         });
         // Treat the refresh failure as a sign-out, as the website reports it.
         session._fetchFreshCredentials = async () => {
-            session._signedOut = true;
+            session._transitionSessionLifecycle({
+                kind: 'signed-out',
+                retryAttempts: 0,
+                retryTimer: null
+            });
             throw signedOut;
         };
         global.fetch = jest.fn(async () => answer(401, null));
@@ -319,8 +338,12 @@ describe('HTTP outbox', () => {
             envelope('tx-1')
         );
         await Promise.all([...session._httpPublishInFlight]);
-        const outbox = session._httpOutboxes.get('glyph:a');
-        expect(outbox.halted).toBeNull();
+        const outbox = session._outboxOfState(
+            session._transportStates.get('glyph:a')
+        );
+        expect(
+            outbox.phase.kind === 'halted' ? outbox.phase.error : null
+        ).toBeNull();
         expect(outbox.packets).toHaveLength(1);
         expect(markDocumentBroken).not.toHaveBeenCalled();
         // While signed out nothing more is sent.

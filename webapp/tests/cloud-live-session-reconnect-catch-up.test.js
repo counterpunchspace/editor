@@ -24,10 +24,22 @@ test('reconnect catch-up loads only layout rooms whose socket is not synced', as
         bootstrapMode: 'skip'
     });
     const adapter = (synced) => ({ isTransportSynced: () => synced });
-    session._adapters.set('features', adapter(true));
-    session._adapters.set('kerning:0', adapter(true));
-    session._adapters.set('kerning:1', adapter(false));
-    session._adapters.set('kerning:9', adapter(true));
+    session._transportStates.set('features', {
+        kind: 'socket',
+        adapter: adapter(true)
+    });
+    session._transportStates.set('kerning:0', {
+        kind: 'socket',
+        adapter: adapter(true)
+    });
+    session._transportStates.set('kerning:1', {
+        kind: 'socket',
+        adapter: adapter(false)
+    });
+    session._transportStates.set('kerning:9', {
+        kind: 'socket',
+        adapter: adapter(true)
+    });
     const loaded = [];
     session._catchUpDocumentsOverHttp = jest.fn(async (ids) => {
         loaded.push(...ids);

@@ -326,13 +326,6 @@ function collectMainJsDomain(): MemoryDomain {
             method: 'est.',
             inSum: true
         });
-        rows.push({
-            id: 'drawing-fingerprints',
-            label: 'Worker drawing fingerprints',
-            bytes: estimateRowBytes(fontSnapshot.fingerprintCache),
-            method: 'est.',
-            inSum: true
-        });
     }
 
     if (bridgeSnapshot) {

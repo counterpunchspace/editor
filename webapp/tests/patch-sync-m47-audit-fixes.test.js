@@ -342,8 +342,11 @@ describe('Cycle 47 sync audit fixes', () => {
         test('FontInfoManager featureCodeEditState clears debounce timer on unselected transition', () => {
             jest.useFakeTimers();
             try {
-                fontInfoManager.selectedItem = { type: 'feature', key: 0 };
-                fontInfoManager.selectedFeatureTag = 'liga';
+                fontInfoManager.transitionFeatureCodeEdit({
+                    kind: 'clean',
+                    item: { type: 'feature', key: 0 },
+                    featureTag: 'liga'
+                });
                 expect(fontInfoManager.featureCodeEditState).toEqual({
                     kind: 'clean',
                     item: { type: 'feature', key: 0 },
@@ -359,7 +362,9 @@ describe('Cycle 47 sync audit fixes', () => {
                 ).not.toBeNull();
 
                 // Clearing selection transitions to `unselected` and cancels timer.
-                fontInfoManager.selectedItem = null;
+                fontInfoManager.transitionFeatureCodeEdit({
+                    kind: 'unselected'
+                });
                 expect(fontInfoManager.featureCodeEditState).toEqual({
                     kind: 'unselected'
                 });
@@ -467,15 +472,17 @@ describe('Cycle 47 sync audit fixes', () => {
                 expect(ws.livePreviewSenderState.committed).toBe(true);
 
                 const fakeEditor = {
-                    _pendingKeyboardPreviewCommit: {},
-                    _previewEditGuard: {},
+                    _keyboardPreviewCommitState: {
+                        kind: 'pending',
+                        commit: {},
+                        guard: {},
+                        sidebearingActive: false,
+                        refreshAfterCommit: false
+                    },
                     _metricsKeyEditedSide: null,
                     _metricsKeyInteractionSide: null,
-                    _keyboardPreviewCommitInFlight: null,
-                    _keyboardSidebearingPreviewActive: false,
                     _pendingSidebearingBboxCenterAnchorScreen: null,
-                    activeSidebearingDragLayout: null,
-                    _refreshAfterPreviewCommit: false
+                    activeSidebearingDragLayout: null
                 };
                 OutlineEditor.prototype.finishKeyboardPreviewCommit.call(
                     fakeEditor
@@ -539,15 +546,17 @@ describe('Cycle 47 sync audit fixes', () => {
                     },
                     finishKeyboardPreviewCommit:
                         OutlineEditor.prototype.finishKeyboardPreviewCommit,
-                    _pendingKeyboardPreviewCommit: {},
-                    _previewEditGuard: {},
+                    _keyboardPreviewCommitState: {
+                        kind: 'pending',
+                        commit: {},
+                        guard: {},
+                        sidebearingActive: false,
+                        refreshAfterCommit: false
+                    },
                     _metricsKeyEditedSide: null,
                     _metricsKeyInteractionSide: null,
-                    _keyboardPreviewCommitInFlight: null,
-                    _keyboardSidebearingPreviewActive: false,
                     _pendingSidebearingBboxCenterAnchorScreen: null,
-                    activeSidebearingDragLayout: null,
-                    _refreshAfterPreviewCommit: false
+                    activeSidebearingDragLayout: null
                 };
                 OutlineEditor.prototype.abandonPendingKeyboardPreviewCommit.call(
                     fakeEditor

@@ -111,7 +111,6 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
                     guard: null,
                     sidebearingActive: false
                 });
-                expect(editor._keyboardPreviewCommitInFlight).toBeNull();
                 expect(editor.reportPreviewEditLost).toHaveBeenCalledWith(
                     expect.objectContaining({
                         glyphName: 'A',
@@ -168,7 +167,6 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
                     guard: null,
                     sidebearingActive: false
                 });
-                expect(editor._keyboardPreviewCommitInFlight).toBeNull();
                 expect(endLivePreview).toHaveBeenCalledWith({
                     discardPending: true
                 });
@@ -204,12 +202,12 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
             const engine = new PatchSyncEngine('win-sy2-init');
             try {
                 engine.initFromJson(makeFontJson(names));
-                expect(engine._glyphDocs.size).toBeLessThanOrEqual(
+                expect(engine._liveGlyphLruOrder.size).toBeLessThanOrEqual(
                     PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
                 );
-                expect(engine._dormantGlyphStates.size).toBeGreaterThanOrEqual(
-                    40
-                );
+                expect(
+                    engine._glyphShards.size - engine._liveGlyphLruOrder.size
+                ).toBeGreaterThanOrEqual(40);
 
                 const wakeSpy = jest.spyOn(engine, '_wakeGlyphDoc');
                 // Flush the microtask queued by `_noteDocumentLoaded`.
@@ -217,7 +215,7 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
                 await Promise.resolve();
 
                 expect(wakeSpy).not.toHaveBeenCalled();
-                expect(engine._glyphDocs.size).toBeLessThanOrEqual(
+                expect(engine._liveGlyphLruOrder.size).toBeLessThanOrEqual(
                     PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
                 );
                 wakeSpy.mockRestore();
@@ -240,7 +238,7 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
 
                 target.applySnapshotBytes(shards);
                 target.materializeSnapshotFont();
-                expect(target._glyphDocs.size).toBeLessThanOrEqual(
+                expect(target._liveGlyphLruOrder.size).toBeLessThanOrEqual(
                     PatchSyncEngine.MAX_LIVE_GLYPH_DOCS
                 );
 
@@ -249,7 +247,7 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
                 await Promise.resolve();
 
                 expect(wakeSpy).not.toHaveBeenCalled();
-                expect(target._glyphDocs.size).toBeLessThanOrEqual(
+                expect(target._liveGlyphLruOrder.size).toBeLessThanOrEqual(
                     PatchSyncEngine.MAX_LIVE_GLYPH_DOCS
                 );
                 wakeSpy.mockRestore();
@@ -268,7 +266,9 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
             const engine = new PatchSyncEngine('win-sy2-replay');
             try {
                 engine.initFromJson(makeFontJson(names));
-                const [dormantGlyphId] = [...engine._dormantGlyphStates.keys()];
+                const dormantGlyphId = [...engine._glyphShards.entries()].find(
+                    ([, shard]) => shard.kind === 'dormant'
+                )?.[0];
                 expect(dormantGlyphId).toBeTruthy();
 
                 const baselines = new Set();
@@ -284,8 +284,8 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
                 expect(added).toBe(true);
                 expect(baselines.has(`glyph:${dormantGlyphId}`)).toBe(true);
                 expect(wakeSpy).not.toHaveBeenCalled();
-                expect(engine._dormantGlyphStates.has(dormantGlyphId)).toBe(
-                    true
+                expect(engine.getGlyphShardState(dormantGlyphId)?.kind).toBe(
+                    'dormant'
                 );
                 wakeSpy.mockRestore();
             } finally {

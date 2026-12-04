@@ -49,9 +49,22 @@ function createSeededCompilation() {
     };
     fc.worker = worker;
     fc.isInitialized = true;
-    fc.workerDocumentsSeeded = true;
+    fc._workerDocCacheState = {
+        kind: fc.workerDocCacheState.kind === 'ready' ? 'ready' : 'mutating',
+        epoch: fc.workerDocCacheState.epoch,
+        replaceEpoch: fc.workerDocCacheState.replaceEpoch,
+        seeded: true,
+        inFlight: 0,
+        queuedMirrors: 0,
+        loadedIds: fc.workerDocCacheState.loadedIds ?? new Set()
+    };
     fc.setWorkerCacheDocumentReady(true);
-    fc.workerLoadedDocumentIds = new Set(['font-core', 'glyph:a']);
+    if (fc._workerDocCacheState.loadedIds) {
+        fc._workerDocCacheState = {
+            ...fc._workerDocCacheState,
+            loadedIds: new Set(['font-core', 'glyph:a'])
+        };
+    }
     return { fc, posted };
 }
 
@@ -142,14 +155,22 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
             });
             fc.trackWorkerDocumentSync(stalePromise);
             expect(fc.docSyncChainState.kind).toBe('syncing');
-            expect(fc.pendingWorkerDocumentSyncCount).toBe(1);
+            expect(
+                fc.docSyncChainState.kind === 'syncing'
+                    ? fc.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(1);
 
             rejectStale(new Error('epoch-0 failure'));
             await expect(fc.awaitWorkerDocumentSync()).rejects.toThrow(
                 'epoch-0 failure'
             );
             expect(fc.docSyncChainState.kind).toBe('failed');
-            expect(fc.pendingWorkerDocumentSyncCount).toBe(0);
+            expect(
+                fc.docSyncChainState.kind === 'syncing'
+                    ? fc.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(0);
 
             // Resetting worker tracking advances epoch and returns sync chain to idle.
             fc.resetWorkerDocumentTracking();
@@ -163,7 +184,11 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
                 resolveEpoch1 = resolve;
             });
             fc.trackWorkerDocumentSync(epoch1Promise);
-            expect(fc.pendingWorkerDocumentSyncCount).toBe(1);
+            expect(
+                fc.docSyncChainState.kind === 'syncing'
+                    ? fc.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(1);
 
             fc.resetWorkerDocumentTracking();
             expect(fc.docSyncChainState).toEqual({ kind: 'idle', epoch: 2 });
@@ -173,18 +198,30 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
                 resolveEpoch2 = resolve;
             });
             fc.trackWorkerDocumentSync(epoch2Promise);
-            expect(fc.pendingWorkerDocumentSyncCount).toBe(1);
+            expect(
+                fc.docSyncChainState.kind === 'syncing'
+                    ? fc.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(1);
 
             resolveEpoch1();
             await Promise.resolve();
             await Promise.resolve();
             // Epoch 2 still has 1 pending sync.
-            expect(fc.pendingWorkerDocumentSyncCount).toBe(1);
+            expect(
+                fc.docSyncChainState.kind === 'syncing'
+                    ? fc.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(1);
             expect(fc.docSyncChainState.kind).toBe('syncing');
 
             resolveEpoch2();
             await fc.awaitWorkerDocumentSync();
-            expect(fc.pendingWorkerDocumentSyncCount).toBe(0);
+            expect(
+                fc.docSyncChainState.kind === 'syncing'
+                    ? fc.docSyncChainState.pendingCount
+                    : 0
+            ).toBe(0);
             expect(fc.docSyncChainState).toEqual({ kind: 'idle', epoch: 2 });
         });
     });
@@ -382,26 +419,17 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
         });
     });
 
-    describe('CM-5: defensive workerLoadedDocumentIds copy + resetStoreFontJsonState', () => {
-        test('mutating workerLoadedDocumentIds getter result does not corrupt internal loadedIds', () => {
-            const { fc } = createSeededCompilation();
-            const snapshot = fc.workerLoadedDocumentIds;
-            expect(snapshot.has('glyph:a')).toBe(true);
-            snapshot.add('glyph:injected');
-            snapshot.delete('glyph:a');
-
-            expect(fc.workerHoldsDocument('glyph:a')).toBe(true);
-            expect(fc.workerHoldsDocument('glyph:injected')).toBe(false);
-        });
-
+    describe('CM-5: resetStoreFontJsonState', () => {
         test('resetStoreFontJsonState resets storing/stored states to idle', () => {
             const fc = new FontCompilation({ connectInterpolation: false });
-            fc.lastStoredFontJson = '{"glyphs":[]}';
+            fc._storeFontJsonState = {
+                kind: 'stored',
+                fingerprint: 'fp:12:abc'
+            };
             expect(fc.storeFontJsonState.kind).toBe('stored');
 
             fc.resetStoreFontJsonState();
             expect(fc.storeFontJsonState).toEqual({ kind: 'idle' });
-            expect(fc.lastStoredFontJson).toBeNull();
         });
     });
 });

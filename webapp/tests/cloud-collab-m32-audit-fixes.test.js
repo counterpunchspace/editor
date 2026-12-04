@@ -10,7 +10,6 @@ import {
 import { CloudAdapter } from '../js/cloud-adapter';
 import {
     assertAndAssembleContiguousTailFrames,
-    assertContiguousTailFrames,
     catchUpCloudDocument,
     CloudProtocolError,
     CloudRefusalError,
@@ -19,7 +18,7 @@ import {
     resetGlyphLogCursors
 } from '../js/cloud-adapter-support';
 import {
-    assembleTailTransactionsFromFrames,
+    createTailChunkAssembler,
     CollabFrameError
 } from '../js/cloud-adapter-frames';
 import {
@@ -374,7 +373,10 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
     describe('#1464.6: _flushPendingOutboundUpdates avoids ACK timer churn and stale timer on send failure', () => {
         test('arms ACK timer only once per batch and leaves no timer armed if ws.send throws', () => {
             const adapter = new CloudAdapter({ assetId: 'asset-1' });
-            adapter._hasSynced = true;
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
             adapter._bridge = {};
             adapter._clientId = 'c1';
             adapter._wal = {
@@ -449,7 +451,15 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
 
             const terminalFrame = encodeFrame(3, 5);
             let calls = 0;
-            globalThis.fetch = jest.fn(async () => {
+            globalThis.fetch = jest.fn(async (url) => {
+                if (String(url).includes('/state')) {
+                    return {
+                        ok: false,
+                        status: 404,
+                        headers: new Headers(),
+                        text: async () => ''
+                    };
+                }
                 calls += 1;
                 if (calls === 1) {
                     // Simulate glyph unloaded while first fetch was in flight.
@@ -553,7 +563,17 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
                 { type: 2, logId: 2, payload: p1 }
             ];
 
-            expect(assembleTailTransactionsFromFrames(validFrames)).toEqual([
+            const assemble = (frames) => {
+                const a = createTailChunkAssembler({ assemble: true });
+                const out = [];
+                for (const f of frames) {
+                    const u = a.push(f);
+                    if (u) out.push(u);
+                }
+                a.assertComplete();
+                return out;
+            };
+            expect(assemble(validFrames)).toEqual([
                 new Uint8Array([10, 20, 30, 40])
             ]);
             expect(
@@ -564,9 +584,6 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
                     2
                 )
             ).toEqual([new Uint8Array([10, 20, 30, 40])]);
-            expect(() =>
-                assertContiguousTailFrames('glyph:g1', validFrames, 0, 2)
-            ).not.toThrow();
 
             const mismatchFrames = [
                 { type: 2, logId: 1, payload: p0 },
@@ -576,9 +593,7 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
                     payload: makeTailPayload(1, 3, 'tx1', new Uint8Array([30]))
                 }
             ];
-            expect(() =>
-                assembleTailTransactionsFromFrames(mismatchFrames)
-            ).toThrow(CollabFrameError);
+            expect(() => assemble(mismatchFrames)).toThrow(CollabFrameError);
             expect(() =>
                 assertAndAssembleContiguousTailFrames(
                     'glyph:g1',
@@ -589,11 +604,14 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
             ).toThrow(CloudProtocolError);
 
             const incompleteFrames = [{ type: 2, logId: 1, payload: p0 }];
+            expect(() => assemble(incompleteFrames)).toThrow(CollabFrameError);
             expect(() =>
-                assembleTailTransactionsFromFrames(incompleteFrames)
-            ).toThrow(CollabFrameError);
-            expect(() =>
-                assertContiguousTailFrames('glyph:g1', incompleteFrames, 0, 1)
+                assertAndAssembleContiguousTailFrames(
+                    'glyph:g1',
+                    incompleteFrames,
+                    0,
+                    1
+                )
             ).toThrow(CloudProtocolError);
         });
     });

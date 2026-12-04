@@ -123,7 +123,7 @@ function makeSession(overrides = {}) {
         bootstrapMode: 'skip',
         ...overrides
     });
-    session._wal._loaded = true;
+    session._wal._lifecycle.loaded = true;
     session._wal._load = Promise.resolve();
     session._wal.append = jest.fn(async (record) => {
         const key = `${record.assetId}:${record.documentId}:${record.clientTransactionId}`;
@@ -175,10 +175,20 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
 
             const httpState = session.getGlyphTransportState('glyph:g1');
             expect(httpState?.kind).toBe('http');
-            expect(session._httpOutboxes.has('glyph:g1')).toBe(true);
-            expect(session._adapters.has('glyph:g1')).toBe(false);
-            expect(session._connectingAdapters.has('glyph:g1')).toBe(false);
-            expect(session._glyphSocketDrains.has('glyph:g1')).toBe(false);
+            expect(
+                session._outboxOfState(
+                    session._transportStates.get('glyph:g1')
+                ) !== undefined
+            ).toBe(true);
+            expect(session.hasLiveDocument('glyph:g1')).toBe(false);
+            expect(
+                session.getGlyphTransportState('glyph:g1')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('glyph:g1').adapter !== null
+            ).toBe(false);
+            expect(
+                session.getGlyphTransportState('glyph:g1')?.kind === 'draining'
+            ).toBe(false);
 
             // 2. http -> connecting: selecting glyph:g1 transitions to `connecting`
             //    while carrying `pendingOutbox`.
@@ -200,13 +210,16 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             expect(connectingState?.adapter).toBeTruthy();
             expect(connectingState?.connectPromise).toBeInstanceOf(Promise);
             expect(connectingState?.pendingOutbox).toBe(httpState.outbox);
-            expect(session._connectingAdapters.get('glyph:g1')).toBe(
-                connectingState.adapter
-            );
-            expect(session._adapters.has('glyph:g1')).toBe(false);
-            expect(session._httpOutboxes.get('glyph:g1')).toBe(
-                httpState.outbox
-            );
+            expect(
+                session.getGlyphTransportState('glyph:g1')?.kind ===
+                    'connecting'
+                    ? session.getGlyphTransportState('glyph:g1').adapter
+                    : undefined
+            ).toBe(connectingState.adapter);
+            expect(session.hasLiveDocument('glyph:g1')).toBe(false);
+            expect(
+                session._outboxOfState(session._transportStates.get('glyph:g1'))
+            ).toBe(httpState.outbox);
 
             // Finish HTTP publish while still connecting so pendingOutbox empties.
             releasePublish(true);
@@ -214,7 +227,11 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             expect(
                 session.getGlyphTransportState('glyph:g1')?.pendingOutbox
             ).toBeUndefined();
-            expect(session._httpOutboxes.has('glyph:g1')).toBe(false);
+            expect(
+                session._outboxOfState(
+                    session._transportStates.get('glyph:g1')
+                ) !== undefined
+            ).toBe(false);
 
             // 3. connecting -> socket: resolving connect promotes to `socket`.
             releaseConnect();
@@ -223,9 +240,15 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             const socketState = session.getGlyphTransportState('glyph:g1');
             expect(socketState?.kind).toBe('socket');
             expect(socketState?.pendingOutbox).toBeUndefined();
-            expect(session._adapters.get('glyph:g1')).toBe(socketState.adapter);
-            expect(session._connectingAdapters.has('glyph:g1')).toBe(false);
-            expect(session._glyphSocketDrains.has('glyph:g1')).toBe(false);
+            expect(session._liveAdapter('glyph:g1')).toBe(socketState.adapter);
+            expect(
+                session.getGlyphTransportState('glyph:g1')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('glyph:g1').adapter !== null
+            ).toBe(false);
+            expect(
+                session.getGlyphTransportState('glyph:g1')?.kind === 'draining'
+            ).toBe(false);
 
             // 4. socket -> draining: switching away with an unacked socket edit
             //    enters `draining`.
@@ -244,10 +267,12 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             expect(drainingState?.kind).toBe('draining');
             expect(drainingState?.adapter).toBe(socketState.adapter);
             expect(drainingState?.timer).not.toBeNull();
-            expect(session._glyphSocketDrains.get('glyph:g1')).toBe(
-                drainingState
-            );
-            expect(session._adapters.get('glyph:g1')).toBe(socketState.adapter);
+            expect(
+                session.getGlyphTransportState('glyph:g1')?.kind === 'draining'
+                    ? session.getGlyphTransportState('glyph:g1')
+                    : undefined
+            ).toBe(drainingState);
+            expect(session._liveAdapter('glyph:g1')).toBe(socketState.adapter);
 
             // 5. draining -> http: drain times out and hands unacked WAL row to HTTP.
             let holdHandoffPublish;
@@ -262,16 +287,18 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             const handoffHttpState = session.getGlyphTransportState('glyph:g1');
             expect(handoffHttpState?.kind).toBe('http');
             expect(handoffHttpState?.outbox.packets).toHaveLength(1);
-            expect(session._adapters.has('glyph:g1')).toBe(false);
-            expect(session._glyphSocketDrains.has('glyph:g1')).toBe(false);
-            expect(session._httpOutboxes.get('glyph:g1')).toBe(
-                handoffHttpState.outbox
-            );
+            expect(session.hasLiveDocument('glyph:g1')).toBe(false);
+            expect(
+                session.getGlyphTransportState('glyph:g1')?.kind === 'draining'
+            ).toBe(false);
+            expect(
+                session._outboxOfState(session._transportStates.get('glyph:g1'))
+            ).toBe(handoffHttpState.outbox);
 
             holdHandoffPublish(true);
             await session.flushPendingHttpPublishes();
             expect(session.getGlyphTransportState('glyph:g1')).toBeUndefined();
-            expect(session._httpOutboxes.size).toBe(0);
+            expect([...session._iterHttpOutboxes()].length).toBe(0);
         } finally {
             session.disconnect();
         }
@@ -308,7 +335,11 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             await new Promise((r) => setTimeout(r, 10));
 
             expect(publishCloudDocumentUpdate).not.toHaveBeenCalled();
-            expect(session._httpOutboxes.has('glyph:no-backlog')).toBe(false);
+            expect(
+                session._outboxOfState(
+                    session._transportStates.get('glyph:no-backlog')
+                ) !== undefined
+            ).toBe(false);
             expect(
                 session.getGlyphTransportState('glyph:no-backlog')
                     ?.pendingOutbox
@@ -383,7 +414,11 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
                 session.getGlyphTransportState('glyph:with-backlog');
             expect(retiredState?.kind).toBe('socket');
             expect(retiredState?.pendingOutbox).toBeUndefined();
-            expect(session._httpOutboxes.has('glyph:with-backlog')).toBe(false);
+            expect(
+                session._outboxOfState(
+                    session._transportStates.get('glyph:with-backlog')
+                ) !== undefined
+            ).toBe(false);
             expect(session.routesOutboundOverHttp('glyph:with-backlog')).toBe(
                 false
             );
@@ -397,7 +432,7 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
         const { session } = makeSession();
         try {
             await session.syncLiveDocumentIds(['glyph:d1']);
-            const adapter = session._adapters.get('glyph:d1');
+            const adapter = session._liveAdapter('glyph:d1');
             await session.persistOutgoingUpdate(
                 new Uint8Array([1, 2]),
                 makeEnvelope('tx-d1'),
@@ -440,7 +475,11 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             expect(session.getGlyphTransportState('glyph:d1')?.kind).toBe(
                 'socket'
             );
-            expect(session._glyphSocketDrains.size).toBe(0);
+            expect(
+                [...session._transportStates.values()].filter(
+                    (s) => s.kind === 'draining'
+                ).length
+            ).toBe(0);
 
             // Clear glyph:d1's unacked edit so switching to glyph:retry-me
             // closes glyph:d1 immediately instead of re-entering draining.
@@ -458,17 +497,23 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             expect(retrying?.adapter).toBeNull();
             expect(retrying?.attempt).toBe(1);
             expect(retryTimer).not.toBeNull();
-            expect(session._connectRetryTimers.has('glyph:retry-me')).toBe(
-                true
-            );
+            expect(
+                session.getGlyphTransportState('glyph:retry-me')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('glyph:retry-me')
+                        .retryTimer !== null
+            ).toBe(true);
             expect(session._timers.has(retryTimer)).toBe(true);
 
             // Dropping glyph:retry-me clears `retryTimer` and exits `connecting`.
             await session.syncLiveDocumentIds([]);
             expect(retrying.retryTimer).toBeNull();
-            expect(session._connectRetryTimers.has('glyph:retry-me')).toBe(
-                false
-            );
+            expect(
+                session.getGlyphTransportState('glyph:retry-me')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('glyph:retry-me')
+                        .retryTimer !== null
+            ).toBe(false);
             expect(
                 session.getGlyphTransportState('glyph:retry-me')
             ).toBeUndefined();
@@ -493,22 +538,30 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             const errored = session.getGlyphTransportState('glyph:bad');
             expect(errored?.kind).toBe('errored');
             expect(errored?.detail).toContain('corrupt shard');
-            expect(session._erroredDocuments.has('glyph:bad')).toBe(true);
-            expect(session._adapters.has('glyph:bad')).toBe(false);
-            expect(session._connectingAdapters.has('glyph:bad')).toBe(false);
+            expect(session._getErrorEntry('glyph:bad') !== undefined).toBe(
+                true
+            );
+            expect(session.hasLiveDocument('glyph:bad')).toBe(false);
+            expect(
+                session.getGlyphTransportState('glyph:bad')?.kind ===
+                    'connecting' &&
+                    session.getGlyphTransportState('glyph:bad').adapter !== null
+            ).toBe(false);
 
             // Projection iteration matches `_transportStates` exactly.
-            expect([...session._adapters.keys()].sort()).toEqual([
+            expect([...session.liveDocumentIds()].sort()).toEqual([
                 'font-core',
                 'font-deps'
             ]);
-            expect(session._adapters.size).toBe(2);
-            expect(session._httpOutboxes.size).toBe(0);
+            expect(session.liveDocumentIds().length).toBe(2);
+            expect([...session._iterHttpOutboxes()].length).toBe(0);
 
             // Dropping the errored glyph clears its state and error projection.
             await session.syncLiveDocumentIds([]);
             expect(session.getGlyphTransportState('glyph:bad')).toBeUndefined();
-            expect(session._erroredDocuments.has('glyph:bad')).toBe(false);
+            expect(session._getErrorEntry('glyph:bad') !== undefined).toBe(
+                false
+            );
         } finally {
             session.disconnect();
         }
@@ -538,7 +591,11 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             onReadOnly
         });
         try {
-            session._signedOut = true;
+            session._transitionSessionLifecycle({
+                kind: 'signed-out',
+                retryAttempts: 0,
+                retryTimer: null
+            });
             expect(session.sessionLifecycleState.kind).toBe('signed-out');
 
             const p1 = session.resumeAfterSignIn();

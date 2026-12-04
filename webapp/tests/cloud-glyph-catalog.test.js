@@ -3576,7 +3576,7 @@ describe('section 2 catalog packets and freshness', () => {
         bridge.syncFontDepsFromFontJson(fontJson);
         const glyphId = fontJson.glyphs[0].id;
         const order = [];
-        const glyphDoc = bridge._glyphDocs.get(glyphId);
+        const glyphDoc = bridge.getDocumentInstance(`glyph:${glyphId}`);
         glyphDoc.on('update', () => {
             if (order[order.length - 1] !== 'glyph') {
                 order.push('glyph');
@@ -3622,8 +3622,11 @@ describe('section 2 catalog packets and freshness', () => {
         const bridge = new PatchSyncEngine('keep-without-body');
         bridge.initFromJson(fontJson);
         const glyphId = bridge._fontJson.glyphs[0].id;
-        bridge._glyphDocs.get(glyphId)?.destroy();
-        bridge._glyphDocs.delete(glyphId);
+        const shard = bridge._glyphShards.get(glyphId);
+        if (shard?.kind === 'live') {
+            shard.doc.destroy();
+        }
+        bridge._glyphShards.delete(glyphId);
         bridge._syncAllGlyphsFromYDoc();
         expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
             'A',

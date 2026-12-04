@@ -92,7 +92,7 @@ describe('Mega-Round 39 Collab / Network / Storage / WAL / Live-Session fixes (#
             token: 'tok',
             roomUrl: 'wss://rooms.example.com/room/asset-online'
         };
-        adapter._reconnectAttempt = 12;
+        adapter._reconnectAttemptCount = 12;
 
         const reconnectSpy = jest
             .spyOn(adapter, '_reconnectDirectConnection')
@@ -100,7 +100,7 @@ describe('Mega-Round 39 Collab / Network / Storage / WAL / Live-Session fixes (#
 
         try {
             adapter._handleBrowserOnline();
-            expect(adapter._reconnectAttempt).toBe(0);
+            expect(adapter._reconnectAttemptCount).toBe(0);
             expect(reconnectSpy).toHaveBeenCalledTimes(1);
         } finally {
             adapter.disconnect();

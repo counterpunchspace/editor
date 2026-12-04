@@ -202,19 +202,21 @@ describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes'
         const existingState = engine.encodeDocumentState(docId);
 
         // Park the glyph as dormant.
-        engine._dormantGlyphStates.set(glyphId, existingState);
-        const oldDoc = engine._glyphDocs.get(glyphId);
-        engine._glyphDocs.delete(glyphId);
+        const oldDoc = engine.getGlyphShardState(glyphId)?.doc;
+        engine._glyphShards.set(glyphId, {
+            kind: 'dormant',
+            bytes: existingState,
+            checkpointSha256: null
+        });
+        engine._liveGlyphLruOrder.delete(glyphId);
         oldDoc?.destroy();
 
-        expect(engine._glyphDocs.has(glyphId)).toBe(false);
-        expect(engine._dormantGlyphStates.has(glyphId)).toBe(true);
+        expect(engine.getGlyphShardState(glyphId)?.kind).toBe('dormant');
 
         const isNoop = engine._isRemoteUpdateNoopOnAnyDoc(existingState, docId);
         expect(isNoop).toBe(true);
         // Must remain dormant (not woken by `_docForId`).
-        expect(engine._glyphDocs.has(glyphId)).toBe(false);
-        expect(engine._dormantGlyphStates.has(glyphId)).toBe(true);
+        expect(engine.getGlyphShardState(glyphId)?.kind).toBe('dormant');
 
         engine.destroy();
     });

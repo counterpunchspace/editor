@@ -1580,72 +1580,6 @@ export class OutlineEditor {
             this._keyboardPreviewCommitState.refreshAfterCommit = true;
         }
     }
-    /** @internal Projection over `_keyboardPreviewCommitState` for legacy tests. */
-    private get _pendingKeyboardPreviewCommit(): PendingKeyboardPreviewCommit | null {
-        return this._keyboardPreviewCommitState.kind === 'idle'
-            ? null
-            : this._keyboardPreviewCommitState.commit;
-    }
-    private set _pendingKeyboardPreviewCommit(
-        commit: PendingKeyboardPreviewCommit | null
-    ) {
-        const state = this._keyboardPreviewCommitState;
-        if (commit === null) {
-            this._keyboardPreviewCommitState = {
-                kind: 'idle',
-                guard: state.guard,
-                sidebearingActive: state.sidebearingActive
-            };
-        } else if (state.kind === 'idle') {
-            this._keyboardPreviewCommitState = {
-                kind: 'pending',
-                commit,
-                guard: state.guard,
-                sidebearingActive: state.sidebearingActive,
-                refreshAfterCommit: false
-            };
-        } else {
-            state.commit = commit;
-        }
-    }
-    /** @internal Projection over `_keyboardPreviewCommitState` for legacy tests. */
-    private get _keyboardPreviewCommitInFlight(): Promise<void> | null {
-        return this._keyboardPreviewInFlightPromise();
-    }
-    private set _keyboardPreviewCommitInFlight(inFlight: Promise<void> | null) {
-        const state = this._keyboardPreviewCommitState;
-        if (inFlight) {
-            this._keyboardPreviewCommitState = {
-                kind: 'committing',
-                commit: state.kind === 'idle' ? {} : state.commit,
-                guard: state.guard,
-                sidebearingActive: state.sidebearingActive,
-                refreshAfterCommit:
-                    state.kind === 'idle' ? false : state.refreshAfterCommit,
-                inFlight
-            };
-        } else if (state.kind === 'committing' || state.kind === 'writing') {
-            this._keyboardPreviewCommitState = {
-                kind: 'idle',
-                guard: state.guard,
-                sidebearingActive: state.sidebearingActive
-            };
-        }
-    }
-    /** @internal Projection over `_keyboardPreviewCommitState` for legacy tests. */
-    private get _previewEditGuard(): PreviewEditGuard | null {
-        return this._keyboardPreviewCommitState.guard;
-    }
-    private set _previewEditGuard(guard: PreviewEditGuard | null) {
-        this._keyboardPreviewCommitState.guard = guard;
-    }
-    /** @internal Projection over `_keyboardPreviewCommitState` for legacy tests. */
-    private get _keyboardSidebearingPreviewActive(): boolean {
-        return this._keyboardPreviewCommitState.sidebearingActive;
-    }
-    private set _keyboardSidebearingPreviewActive(active: boolean) {
-        this._keyboardPreviewCommitState.sidebearingActive = active;
-    }
     private _glyphModelRebuildSubscription: {
         engine: GlyphModelRebuildSource;
         unsubscribe: Array<() => void>;
@@ -4770,7 +4704,7 @@ export class OutlineEditor {
 
                 return null;
             },
-            isActive: () => this._pendingKeyboardPreviewCommit !== null,
+            isActive: () => this._keyboardPreviewCommitState.kind !== 'idle',
             run: async () => {
                 if (previewKind === 'anchor') {
                     return this.runKeyboardAnchorPreview();
@@ -5057,16 +4991,8 @@ export class OutlineEditor {
         discardPending?: boolean;
     }): void {
         const shouldRefresh =
-            this._keyboardPreviewCommitState !== undefined
-                ? this._keyboardPreviewCommitState.kind !== 'idle' &&
-                  this._keyboardPreviewCommitState.refreshAfterCommit
-                : Boolean(
-                      (
-                          this as unknown as {
-                              _refreshAfterPreviewCommit?: boolean;
-                          }
-                      )._refreshAfterPreviewCommit
-                  );
+            this._keyboardPreviewCommitState.kind !== 'idle' &&
+            this._keyboardPreviewCommitState.refreshAfterCommit;
         this._keyboardPreviewCommitState = {
             kind: 'idle',
             guard: null,
@@ -5119,11 +5045,11 @@ export class OutlineEditor {
         const glyphName = this.getCurrentGlyphModel()?.name;
         const editorDrawing = this.getCurrentDrawingDataFromStack();
         if (!drawingId || typeof glyphName !== 'string' || !editorDrawing) {
-            this._previewEditGuard = null;
+            this._keyboardPreviewCommitState.guard = null;
             return;
         }
         const modelDrawing = this.previewEditModelDrawing();
-        this._previewEditGuard = {
+        this._keyboardPreviewCommitState.guard = {
             glyphName,
             drawingId,
             modelDrawing,
@@ -5139,7 +5065,7 @@ export class OutlineEditor {
         // keystroke so its stale pre-edit snapshot cannot overwrite
         // this.drawingData when its async interpolation call resolves.
         this._drawingDataFetchGeneration++;
-        const guard = this._previewEditGuard;
+        const guard = this._keyboardPreviewCommitState.guard;
         if (!guard || !this.isPreviewEditTargetCurrent(guard)) {
             return;
         }
@@ -5193,7 +5119,7 @@ export class OutlineEditor {
      * and shown, never dropped silently.
      */
     private verifyPreviewEditCommitted(reason: string): void {
-        const guard = this._previewEditGuard;
+        const guard = this._keyboardPreviewCommitState.guard;
         if (
             !guard ||
             guard.editorExpected === null ||
@@ -5334,7 +5260,7 @@ export class OutlineEditor {
         const rebuilt = new Set(event.glyphs);
         const parsed = this.parseGlyphStack();
         const edited = [
-            this._previewEditGuard?.glyphName,
+            this._keyboardPreviewCommitState.guard?.glyphName,
             this.getCurrentGlyphModel()?.name,
             parsed[0]?.glyphName,
             this.glyphCanvas.getCurrentGlyphName()
@@ -6291,7 +6217,7 @@ export class OutlineEditor {
         if (!options?.preservePendingBboxAnchor) {
             this._pendingSidebearingBboxCenterAnchorScreen = null;
         }
-        this._keyboardSidebearingPreviewActive = false;
+        this._keyboardPreviewCommitState.sidebearingActive = false;
         this._sidebearingPointerBaselineReady = false;
         this._lastLiveSidebearingPreviewTargets = [];
         this._lastLiveSidebearingRecomposeTargets = [];
@@ -6313,7 +6239,8 @@ export class OutlineEditor {
      */
     isLiveSidebearingInteractionActive(): boolean {
         return (
-            this.isDraggingSidebearing || this._keyboardSidebearingPreviewActive
+            this.isDraggingSidebearing ||
+            this._keyboardPreviewCommitState.sidebearingActive
         );
     }
 
@@ -20169,7 +20096,7 @@ export class OutlineEditor {
         }
 
         const deferKeyboardSidebearingAdvanceSync =
-            this._keyboardSidebearingPreviewActive &&
+            this._keyboardPreviewCommitState.sidebearingActive &&
             Boolean(window.fontCompilation?.isInitialized);
 
         if (!deferKeyboardSidebearingAdvanceSync) {
@@ -21558,13 +21485,13 @@ export class OutlineEditor {
                         dx !== 0 &&
                         dy === 0
                     ) {
-                        this._keyboardSidebearingPreviewActive = true;
+                        this._keyboardPreviewCommitState.sidebearingActive = true;
                         sidebearingMoved =
                             this.moveSelectedSidebearing(dx, {
                                 render: false
                             }) || sidebearingMoved;
                         if (!sidebearingMoved) {
-                            this._keyboardSidebearingPreviewActive = false;
+                            this._keyboardPreviewCommitState.sidebearingActive = false;
                         }
                     }
 

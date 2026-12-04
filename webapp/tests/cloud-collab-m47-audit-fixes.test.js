@@ -87,7 +87,11 @@ describe('Cycle 47 cloud-collab audit fixes', () => {
 
         jest.spyOn(wal, '_ensureDb').mockImplementation(async () => {
             closed = false;
-            wal._db = fakeDb;
+            wal._dbState = {
+                kind: 'open',
+                generation: wal._dbState.generation,
+                db: fakeDb
+            };
             return fakeDb;
         });
 
@@ -181,7 +185,7 @@ describe('Cycle 47 cloud-collab audit fixes', () => {
                 roomUrl:
                     'wss://rooms.example.com/room/asset-co2/shards/font-core'
             };
-            adapter._staleAccessPending = true;
+            adapter._setStaleAccessPending(true);
             jest.spyOn(adapter, '_connectWithCredentials').mockResolvedValue(
                 undefined
             );
@@ -212,7 +216,7 @@ describe('Cycle 47 cloud-collab audit fixes', () => {
 
         try {
             let calls = 0;
-            session._walLoad = null;
+            session._transitionWalLoad({ kind: 'idle' });
             expect(session.walLoadState).toEqual({ kind: 'idle' });
 
             session._wal.load = jest.fn(async () => {
@@ -306,7 +310,7 @@ describe('Cycle 47 cloud-collab audit fixes', () => {
         ];
         global.fetch = jest.fn(async () => responses.shift());
 
-        plugin._catalogGlyphCountTarget = { assetId: 'asset-fg3' };
+        plugin._catalogSyncState.queuedTarget = { assetId: 'asset-fg3' };
         const drainPromise = plugin._drainCatalogGlyphCount();
         await jest.advanceTimersByTimeAsync(2_000);
         await drainPromise;
@@ -318,7 +322,7 @@ describe('Cycle 47 cloud-collab audit fixes', () => {
             status: 403,
             json: async () => ({ error: 'forbidden' })
         }));
-        plugin._catalogGlyphCountTarget = { assetId: 'asset-fg3' };
+        plugin._catalogSyncState.queuedTarget = { assetId: 'asset-fg3' };
         await plugin._drainCatalogGlyphCount();
         expect(global.fetch).toHaveBeenCalledTimes(1);
     });
@@ -498,7 +502,12 @@ describe('Cycle 47 cloud-collab audit fixes', () => {
             bootstrapMode: 'skip',
             refreshCredentials
         });
-        session._walLoad = Promise.resolve();
+        session._transitionWalLoad({
+            kind: 'loading',
+            promise: Promise.resolve(),
+            attempts: 0,
+            retryTimer: null
+        });
 
         try {
             const connectPromise = session._connectDocument('font-core');
@@ -533,7 +542,12 @@ describe('Cycle 47 cloud-collab audit fixes', () => {
             refreshCredentials,
             onReadOnly
         });
-        session._walLoad = Promise.resolve();
+        session._transitionWalLoad({
+            kind: 'loading',
+            promise: Promise.resolve(),
+            attempts: 0,
+            retryTimer: null
+        });
 
         try {
             const refreshed =

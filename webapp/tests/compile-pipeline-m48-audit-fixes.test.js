@@ -221,7 +221,9 @@ describe('Cycle 48 compile-pipeline audit fixes', () => {
             });
             await storePromise;
             expect(fc.workerDocCacheState.kind).toBe('ready');
-            expect(fc.workerLoadedDocumentIds.size).toBe(0);
+            expect((fc.workerDocCacheState.loadedIds ?? new Set()).size).toBe(
+                0
+            );
         });
     });
 

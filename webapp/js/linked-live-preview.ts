@@ -168,43 +168,6 @@ export class LinkedLivePreviewReceiver {
         return this.state;
     }
 
-    /** @internal Compatibility projection for tests inspecting or staging a queued frame. */
-    private get queued(): QueuedPreview | null {
-        return this.state.kind === 'active' ? this.state.queued : null;
-    }
-
-    private set queued(value: QueuedPreview | null) {
-        if (this.state.kind === 'destroyed') {
-            return;
-        }
-        if (value === null) {
-            if (this.state.kind === 'active') {
-                this.state.queued = null;
-                this.transitionToIdleIfEmpty();
-            }
-            return;
-        }
-        if (this.state.kind === 'idle') {
-            this.state = {
-                kind: 'active',
-                applied: null,
-                staleTimer: null,
-                drainToken: null,
-                queued: value
-            };
-        } else if (this.state.kind === 'idle-draining') {
-            this.state = {
-                kind: 'active',
-                applied: null,
-                staleTimer: null,
-                drainToken: this.state.drainToken,
-                queued: value
-            };
-        } else {
-            this.state.queued = value;
-        }
-    }
-
     get isPreviewing(): boolean {
         return this.state.kind === 'active' && this.state.applied !== null;
     }

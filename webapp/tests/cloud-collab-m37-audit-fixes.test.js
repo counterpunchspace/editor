@@ -206,9 +206,12 @@ describe('Mega-Round 37 collab audit fixes (#1709.1–.8)', () => {
             });
             try {
                 // Mark deps adapter synced so only glyph catch-up runs.
-                session._adapters.set('font-deps', {
-                    isTransportSynced: () => true,
-                    disconnect: () => {}
+                session._transportStates.set('font-deps', {
+                    kind: 'socket',
+                    adapter: {
+                        isTransportSynced: () => true,
+                        disconnect: () => {}
+                    }
                 });
                 const catchUpSpy = jest
                     .spyOn(session, 'catchUpDocuments')

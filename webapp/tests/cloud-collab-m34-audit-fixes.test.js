@@ -315,7 +315,10 @@ describe('Mega-Round 34 cloud-collab audit fixes (#1507)', () => {
             mockAdapter
         );
         expect(started).toBe(true);
-        const drain = session._glyphSocketDrains.get('glyph:g1');
+        const drain =
+            session.getGlyphTransportState('glyph:g1')?.kind === 'draining'
+                ? session.getGlyphTransportState('glyph:g1')
+                : undefined;
         expect(drain.pendingCheckTimer).toBeNull();
 
         // Firing wal.onChange 5 times schedules only one coalesced check timer.

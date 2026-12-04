@@ -1711,6 +1711,8 @@ export type GlyphShardState =
           checkpointSha256: string | null;
           /** Last-known `__sync.revision` cached at park time (`undefined` = unknown). */
           syncRevision?: string | null;
+          /** Last-known `glyph.name` cached at park time (`undefined` = unknown). */
+          storedName?: string | null;
       };
 
 export type HistoryReplayDependentRollback = {
@@ -1768,178 +1770,20 @@ export class PatchSyncEngine {
     getGlyphShardState(glyphId: string): GlyphShardState | undefined {
         return this._glyphShards.get(glyphId);
     }
-    /** @internal Compatibility Map-like projection of live glyph Y.Docs for tests. */
-    private readonly _glyphDocsView: Map<string, Y.Doc> = (() => {
-        const shards = this._glyphShards;
-        const lru = this._liveGlyphLruOrder;
-        const view = {
-            get size(): number {
-                return lru.size;
-            },
-            has(glyphId: string): boolean {
-                return shards.get(glyphId)?.kind === 'live';
-            },
-            get(glyphId: string): Y.Doc | undefined {
-                const entry = shards.get(glyphId);
-                return entry?.kind === 'live' ? entry.doc : undefined;
-            },
-            set(glyphId: string, doc: Y.Doc) {
-                const existing = shards.get(glyphId);
-                shards.set(glyphId, {
-                    kind: 'live',
-                    doc,
-                    checkpointSha256: existing?.checkpointSha256 ?? null
-                });
-                lru.delete(glyphId);
-                lru.add(glyphId);
-                return view;
-            },
-            delete(glyphId: string): boolean {
-                if (shards.get(glyphId)?.kind !== 'live') {
-                    return false;
-                }
-                lru.delete(glyphId);
-                return shards.delete(glyphId);
-            },
-            clear(): void {
-                for (const glyphId of [...lru]) {
-                    if (shards.get(glyphId)?.kind === 'live') {
-                        shards.delete(glyphId);
-                    }
-                }
-                lru.clear();
-            },
-            *keys(): IterableIterator<string> {
-                yield* lru;
-            },
-            *values(): IterableIterator<Y.Doc> {
-                for (const glyphId of lru) {
-                    const entry = shards.get(glyphId);
-                    if (entry?.kind === 'live') {
-                        yield entry.doc;
-                    }
-                }
-            },
-            *entries(): IterableIterator<[string, Y.Doc]> {
-                for (const glyphId of lru) {
-                    const entry = shards.get(glyphId);
-                    if (entry?.kind === 'live') {
-                        yield [glyphId, entry.doc];
-                    }
-                }
-            },
-            [Symbol.iterator](): IterableIterator<[string, Y.Doc]> {
-                return view.entries();
-            },
-            forEach(
-                callback: (
-                    value: Y.Doc,
-                    key: string,
-                    map: Map<string, Y.Doc>
-                ) => void,
-                thisArg?: unknown
-            ): void {
-                for (const [k, v] of view.entries()) {
-                    callback.call(
-                        thisArg,
-                        v,
-                        k,
-                        view as unknown as Map<string, Y.Doc>
-                    );
-                }
-            }
-        };
-        return view as unknown as Map<string, Y.Doc>;
-    })();
-    /** @internal Compatibility Map-like projection of dormant glyph bytes for tests. */
-    private readonly _dormantGlyphStatesView: Map<string, Uint8Array> = (() => {
-        const shards = this._glyphShards;
-        const lru = this._liveGlyphLruOrder;
-        const view = {
-            get size(): number {
-                return shards.size - lru.size;
-            },
-            has(glyphId: string): boolean {
-                return shards.get(glyphId)?.kind === 'dormant';
-            },
-            get(glyphId: string): Uint8Array | undefined {
-                const entry = shards.get(glyphId);
-                return entry?.kind === 'dormant' ? entry.bytes : undefined;
-            },
-            set(glyphId: string, bytes: Uint8Array) {
-                const existing = shards.get(glyphId);
-                lru.delete(glyphId);
-                shards.set(glyphId, {
-                    kind: 'dormant',
-                    bytes,
-                    checkpointSha256: existing?.checkpointSha256 ?? null
-                });
-                return view;
-            },
-            delete(glyphId: string): boolean {
-                if (shards.get(glyphId)?.kind !== 'dormant') {
-                    return false;
-                }
-                return shards.delete(glyphId);
-            },
-            clear(): void {
-                for (const [glyphId, entry] of [...shards]) {
-                    if (entry.kind === 'dormant') {
-                        shards.delete(glyphId);
-                    }
-                }
-            },
-            *keys(): IterableIterator<string> {
-                for (const [glyphId, entry] of shards) {
-                    if (entry.kind === 'dormant') {
-                        yield glyphId;
-                    }
-                }
-            },
-            *values(): IterableIterator<Uint8Array> {
-                for (const entry of shards.values()) {
-                    if (entry.kind === 'dormant') {
-                        yield entry.bytes;
-                    }
-                }
-            },
-            *entries(): IterableIterator<[string, Uint8Array]> {
-                for (const [glyphId, entry] of shards) {
-                    if (entry.kind === 'dormant') {
-                        yield [glyphId, entry.bytes];
-                    }
-                }
-            },
-            [Symbol.iterator](): IterableIterator<[string, Uint8Array]> {
-                return view.entries();
-            },
-            forEach(
-                callback: (
-                    value: Uint8Array,
-                    key: string,
-                    map: Map<string, Uint8Array>
-                ) => void,
-                thisArg?: unknown
-            ): void {
-                for (const [k, v] of view.entries()) {
-                    callback.call(
-                        thisArg,
-                        v,
-                        k,
-                        view as unknown as Map<string, Uint8Array>
-                    );
-                }
-            }
-        };
-        return view as unknown as Map<string, Uint8Array>;
-    })();
-    /** @internal Compatibility projection over `_glyphShards` (live entries). */
-    private get _glyphDocs(): Map<string, Y.Doc> {
-        return this._glyphDocsView;
+
+    private _liveGlyphDoc(glyphId: string): Y.Doc | undefined {
+        const entry = this._glyphShards.get(glyphId);
+        return entry?.kind === 'live' ? entry.doc : undefined;
     }
-    /** @internal Compatibility projection over `_glyphShards` (dormant entries). */
-    private get _dormantGlyphStates(): Map<string, Uint8Array> {
-        return this._dormantGlyphStatesView;
+
+    private _setLiveGlyphShard(glyphId: string, doc: Y.Doc): void {
+        const existing = this._glyphShards.get(glyphId);
+        this._glyphShards.set(glyphId, {
+            kind: 'live',
+            doc,
+            checkpointSha256: existing?.checkpointSha256 ?? null
+        });
+        this._touchLiveGlyphDoc(glyphId);
     }
     /**
      * Stable residency token per loaded document id. Allocated on load/creation
@@ -4431,11 +4275,16 @@ export class PatchSyncEngine {
             .get(GLYPH_SYNC_REVISION_KEY);
         const syncRevision =
             typeof rawRevision === 'string' && rawRevision ? rawRevision : null;
+        const glyphMap = doc.getMap('glyph');
+        const rawName = glyphMap.size > 0 ? glyphMap.get('name') : null;
+        const storedName =
+            typeof rawName === 'string' && rawName ? rawName : null;
         this._glyphShards.set(glyphId, {
             kind: 'dormant',
             bytes,
             checkpointSha256: checkpoint,
-            syncRevision
+            syncRevision,
+            storedName
         });
         this._liveGlyphLruOrder.delete(glyphId);
         this._lastEncodedShardBytes.set(documentId, bytes.byteLength);
@@ -4488,6 +4337,31 @@ export class PatchSyncEngine {
         const raw = doc
             ?.getMap(GLYPH_SYNC_MAP_KEY)
             .get(GLYPH_SYNC_REVISION_KEY);
+        return typeof raw === 'string' && raw ? raw : null;
+    }
+
+    /**
+     * Read a resident glyph shard's `glyph.name` without waking dormant shards
+     * whose stored name was cached at park time.
+     */
+    private _readGlyphStoredName(glyphId: string): string | null {
+        const entry = this._glyphShards.get(glyphId);
+        if (!entry) {
+            return null;
+        }
+        if (entry.kind === 'live') {
+            const glyphMap = entry.doc.getMap('glyph');
+            const raw = glyphMap.size > 0 ? glyphMap.get('name') : null;
+            return typeof raw === 'string' && raw ? raw : null;
+        }
+        if (entry.storedName !== undefined) {
+            return entry.storedName;
+        }
+        const glyphMap = this._wakeGlyphDoc(glyphId)?.getMap('glyph');
+        const raw =
+            glyphMap instanceof Y.Map && glyphMap.size > 0
+                ? glyphMap.get('name')
+                : null;
         return typeof raw === 'string' && raw ? raw : null;
     }
 
@@ -4605,7 +4479,7 @@ export class PatchSyncEngine {
             return;
         }
         const glyphId = documentId.slice('glyph:'.length);
-        const glyphMap = this._glyphDocs.get(glyphId)?.getMap('glyph');
+        const glyphMap = this._liveGlyphDoc(glyphId)?.getMap('glyph');
         if (!(glyphMap instanceof Y.Map) || glyphMap.size === 0) {
             return;
         }
@@ -4632,7 +4506,7 @@ export class PatchSyncEngine {
         if (!doc) {
             this._assertDocumentIdWritable(glyphDocumentId(glyphId));
             doc = new Y.Doc({ gc: true });
-            this._glyphDocs.set(glyphId, doc);
+            this._setLiveGlyphShard(glyphId, doc);
             this._allocateResidencyToken(glyphDocumentId(glyphId));
             this._bindDocUpdates(doc, glyphDocumentId(glyphId));
             this._noteDocumentLoaded(glyphDocumentId(glyphId));
@@ -4784,21 +4658,14 @@ export class PatchSyncEngine {
 
         let largestGlyphBytes = 0;
         let largestGlyphName: string | null = null;
-        for (const [glyphId, doc] of this._glyphDocs) {
+        for (const [glyphId, shard] of this._glyphShards) {
             if (!this._glyphNameById.has(glyphId)) {
                 continue;
             }
-            const byteLength = encodedLength(glyphDocumentId(glyphId), doc);
-            if (byteLength > largestGlyphBytes) {
-                largestGlyphBytes = byteLength;
-                largestGlyphName = this._glyphNameById.get(glyphId) ?? null;
-            }
-        }
-        for (const [glyphId, bytes] of this._dormantGlyphStates) {
-            if (!this._glyphNameById.has(glyphId)) {
-                continue;
-            }
-            const byteLength = bytes.byteLength;
+            const byteLength =
+                shard.kind === 'live'
+                    ? encodedLength(glyphDocumentId(glyphId), shard.doc)
+                    : shard.bytes.byteLength;
             if (byteLength > largestGlyphBytes) {
                 largestGlyphBytes = byteLength;
                 largestGlyphName = this._glyphNameById.get(glyphId) ?? null;
@@ -5125,11 +4992,11 @@ export class PatchSyncEngine {
 
     encodeDocumentState(documentId: string = FONT_CORE_DOCUMENT_ID): YjsUpdate {
         if (documentId.startsWith('glyph:')) {
-            const dormant = this._dormantGlyphStates.get(
+            const shard = this._glyphShards.get(
                 documentId.slice('glyph:'.length)
             );
-            if (dormant) {
-                return dormant.slice();
+            if (shard?.kind === 'dormant') {
+                return shard.bytes.slice();
             }
         }
         const doc = this._docForId(documentId);
@@ -5175,11 +5042,11 @@ export class PatchSyncEngine {
         documentId: string = FONT_CORE_DOCUMENT_ID
     ): YjsUpdate {
         if (documentId.startsWith('glyph:')) {
-            const dormant = this._dormantGlyphStates.get(
+            const shard = this._glyphShards.get(
                 documentId.slice('glyph:'.length)
             );
-            if (dormant) {
-                return Y.encodeStateVectorFromUpdate(dormant);
+            if (shard?.kind === 'dormant') {
+                return Y.encodeStateVectorFromUpdate(shard.bytes);
             }
         }
         const doc = this._docForId(documentId);
@@ -5663,7 +5530,7 @@ export class PatchSyncEngine {
             this._recordAppliedGlyphRevisionsFromMessages(
                 documentId,
                 _collaborationMessages,
-                this._glyphDocs.get(glyphIdBefore!)
+                this._liveGlyphDoc(glyphIdBefore!)
             );
         }
         // Rely on `_applyDocumentCheckpoint`'s `afterTransaction` observer
@@ -5955,12 +5822,7 @@ export class PatchSyncEngine {
         if (!glyphId || !this._hasHeldGlyphDoc(glyphId)) {
             return false;
         }
-        const glyphMap = this._wakeGlyphDoc(glyphId)?.getMap('glyph');
-        if (!(glyphMap instanceof Y.Map) || glyphMap.size === 0) {
-            return true;
-        }
-        const storedName = glyphMap.get('name');
-        return typeof storedName !== 'string' || !storedName;
+        return this._readGlyphStoredName(glyphId) === null;
     }
 
     /** A glyph shard whose catalog entry is a tombstone (the glyph was deleted). */
@@ -6046,10 +5908,8 @@ export class PatchSyncEngine {
         // A delete empties the glyph's map. Its catalog tombstone can still
         // be on its way, and the name its index entry keeps may already
         // belong to a glyph added again under it.
-        const storedName = this._wakeGlyphDoc(glyphId)
-            ?.getMap('glyph')
-            .get('name');
-        if (typeof storedName !== 'string' || !storedName) {
+        const storedName = this._readGlyphStoredName(glyphId);
+        if (!storedName) {
             return;
         }
         this._aliasSingleResidentGlyphNameFromCatalog(glyphId);
@@ -6735,22 +6595,17 @@ export class PatchSyncEngine {
                 )
             });
         }
-        for (const [glyphId, doc] of this._glyphDocs) {
+        for (const [glyphId, shard] of this._glyphShards) {
             if (excludeGlyphIds?.has(glyphId)) {
                 continue;
             }
             shards.push({
                 documentId: glyphDocumentId(glyphId),
-                bytes: maybeCopy(this._encodeDocCached(doc))
-            });
-        }
-        for (const [glyphId, bytes] of this._dormantGlyphStates) {
-            if (excludeGlyphIds?.has(glyphId)) {
-                continue;
-            }
-            shards.push({
-                documentId: glyphDocumentId(glyphId),
-                bytes: maybeCopy(bytes)
+                bytes: maybeCopy(
+                    shard.kind === 'live'
+                        ? this._encodeDocCached(shard.doc)
+                        : shard.bytes
+                )
             });
         }
         for (const shard of shards) {
@@ -6782,7 +6637,7 @@ export class PatchSyncEngine {
                     : shard.documentId === FONT_DEPS_DOCUMENT_ID
                       ? this.depsDoc
                       : shard.documentId.startsWith('glyph:')
-                        ? (this._glyphDocs.get(
+                        ? (this._liveGlyphDoc(
                               shard.documentId.slice('glyph:'.length)
                           ) ?? null)
                         : null);
@@ -7235,7 +7090,7 @@ export class PatchSyncEngine {
         if (!doc) {
             this._assertDocumentIdWritable(glyphDocumentId(glyphId));
             doc = new Y.Doc({ gc: true });
-            this._glyphDocs.set(glyphId, doc);
+            this._setLiveGlyphShard(glyphId, doc);
             this._allocateResidencyToken(glyphDocumentId(glyphId));
             this._bindDocUpdates(doc, glyphDocumentId(glyphId));
             this._noteDocumentLoaded(glyphDocumentId(glyphId));
@@ -7247,7 +7102,10 @@ export class PatchSyncEngine {
         preferLiveYDocCatalog = false
     ): void {
         const previousDormantNames = new Map<string, string>();
-        for (const glyphId of this._dormantGlyphStates.keys()) {
+        for (const [glyphId, shard] of this._glyphShards) {
+            if (shard.kind !== 'dormant') {
+                continue;
+            }
             const existing = this._glyphNameById.get(glyphId);
             if (existing) {
                 previousDormantNames.set(glyphId, existing);
@@ -7292,14 +7150,15 @@ export class PatchSyncEngine {
             this._glyphIdByName.set(name, glyphId);
             this._glyphNameById.set(glyphId, name);
         }
-        for (const [glyphId, doc] of this._glyphDocs) {
+        for (const [glyphId, shard] of this._glyphShards) {
             if (
+                shard.kind !== 'live' ||
                 isCatalogTombstone(catalog, glyphId) ||
                 this._pendingDestroyedGlyphIds.has(glyphId)
             ) {
                 continue;
             }
-            const glyphMap = doc.getMap('glyph');
+            const glyphMap = shard.doc.getMap('glyph');
             const nameValue = glyphMap.get('name');
             const name =
                 typeof nameValue === 'string' && nameValue
@@ -7478,7 +7337,7 @@ export class PatchSyncEngine {
         if (!this._fontJson || !glyphId || !this._hasHeldGlyphDoc(glyphId)) {
             return;
         }
-        const liveDoc = this._glyphDocs.get(glyphId);
+        const liveDoc = this._liveGlyphDoc(glyphId);
         if (liveDoc && liveDoc.getMap('glyph').size === 0) {
             return;
         }
@@ -7530,7 +7389,7 @@ export class PatchSyncEngine {
             if (!this._hasHeldGlyphDoc(entry.glyphId)) {
                 continue;
             }
-            const liveDoc = this._glyphDocs.get(entry.glyphId);
+            const liveDoc = this._liveGlyphDoc(entry.glyphId);
             if (liveDoc && liveDoc.getMap('glyph').size === 0) {
                 // A deleted shard has an empty glyph map; never alias it back
                 // to a stale catalog name before the tombstone arrives.
@@ -7688,14 +7547,14 @@ export class PatchSyncEngine {
 
     /**
      * Read a drawing Y.Map only when its glyph shard is already awake in
-     * `_glyphDocs`, so preflight checks never wake dormant glyph shards.
+     * `_glyphShards`, so preflight checks never wake dormant glyph shards.
      */
     getAwakeDrawingYValue(glyphName: string, drawingId: string): unknown {
         const glyphId = this._glyphIdByName.get(glyphName);
         if (!glyphId) {
             return undefined;
         }
-        const doc = this._glyphDocs.get(glyphId);
+        const doc = this._liveGlyphDoc(glyphId);
         if (!doc) {
             return undefined;
         }
@@ -7837,16 +7696,24 @@ export class PatchSyncEngine {
             if (this._glyphIdByName.has(glyphName)) {
                 continue;
             }
-            if (!liveIdByName) {
+            if (!liveIdByName || !dormantIdByName) {
                 liveIdByName = new Map<string, string>();
-                for (const [glyphId, doc] of this._glyphDocs) {
-                    const nameValue = doc.getMap('glyph').get('name');
-                    if (
-                        typeof nameValue === 'string' &&
-                        nameValue &&
-                        !liveIdByName.has(nameValue)
-                    ) {
-                        liveIdByName.set(nameValue, glyphId);
+                dormantIdByName = new Map<string, string>();
+                for (const [glyphId, shard] of this._glyphShards) {
+                    if (shard.kind === 'live') {
+                        const nameValue = shard.doc.getMap('glyph').get('name');
+                        if (
+                            typeof nameValue === 'string' &&
+                            nameValue &&
+                            !liveIdByName.has(nameValue)
+                        ) {
+                            liveIdByName.set(nameValue, glyphId);
+                        }
+                    } else {
+                        const dormantName = this._glyphNameById.get(glyphId);
+                        if (dormantName && !dormantIdByName.has(dormantName)) {
+                            dormantIdByName.set(dormantName, glyphId);
+                        }
                     }
                 }
             }
@@ -7856,15 +7723,6 @@ export class PatchSyncEngine {
                 this._glyphNameById.set(liveGlyphId, glyphName);
                 displaced.delete(liveGlyphId);
                 continue;
-            }
-            if (!dormantIdByName) {
-                dormantIdByName = new Map<string, string>();
-                for (const glyphId of this._dormantGlyphStates.keys()) {
-                    const dormantName = this._glyphNameById.get(glyphId);
-                    if (dormantName && !dormantIdByName.has(dormantName)) {
-                        dormantIdByName.set(dormantName, glyphId);
-                    }
-                }
             }
             const dormantGlyphId = dormantIdByName.get(glyphName);
             if (dormantGlyphId !== undefined) {
@@ -8653,24 +8511,29 @@ export class PatchSyncEngine {
         };
         countDoc(this.yDoc);
         countDoc(this.depsDoc);
-        for (const doc of this._glyphDocs.values()) {
-            countDoc(doc);
-        }
         for (const doc of this._layoutDocs.values()) {
             countDoc(doc);
         }
         let dormantGlyphBytes = 0;
-        for (const bytes of this._dormantGlyphStates.values()) {
-            dormantGlyphBytes += bytes.byteLength;
+        let liveGlyphCount = 0;
+        let dormantGlyphCount = 0;
+        for (const shard of this._glyphShards.values()) {
+            if (shard.kind === 'live') {
+                countDoc(shard.doc);
+                liveGlyphCount += 1;
+            } else {
+                dormantGlyphBytes += shard.bytes.byteLength;
+                dormantGlyphCount += 1;
+            }
         }
 
         return {
             fontJson: this._fontJson,
             yDocStore: this.yDoc.store,
             decodedStructs,
-            dormantGlyphCount: this._dormantGlyphStates.size,
+            dormantGlyphCount,
             dormantGlyphBytes,
-            liveGlyphCount: this._glyphDocs.size,
+            liveGlyphCount,
             changeLog: this._changeLog,
             collaborationLog: this._collaborationLog
         };
@@ -8733,7 +8596,7 @@ export class PatchSyncEngine {
         this._noteWholeStateDelivered(FONT_DEPS_DOCUMENT_ID);
         this._stateLoadedDocumentIds.add(FONT_CORE_DOCUMENT_ID);
         this._stateLoadedDocumentIds.add(FONT_DEPS_DOCUMENT_ID);
-        for (const glyphId of this._glyphDocs.keys()) {
+        for (const glyphId of this._liveGlyphLruOrder) {
             this._noteWholeStateDelivered(glyphDocumentId(glyphId));
         }
         // Park excess initial glyph Y.Docs into compact encoded bytes so large
@@ -13402,13 +13265,9 @@ export class PatchSyncEngine {
         if (documentId.startsWith('glyph:')) {
             const glyphId = documentId.slice('glyph:'.length);
             const indexedName = this._glyphNameById.get(glyphId);
-            const storedName = indexedName
-                ? indexedName
-                : this._wakeGlyphDoc(glyphId)?.getMap('glyph').get('name');
-            const name =
-                indexedName ||
-                (typeof storedName === 'string' ? storedName : '') ||
-                glyphId;
+            const storedName =
+                indexedName || this._readGlyphStoredName(glyphId);
+            const name = storedName || glyphId;
             glyphs = [{ name, glyphId }];
         } else if (documentId === FONT_CORE_DOCUMENT_ID) {
             const coreGlyphs = this.fontMap.get('glyphs');
@@ -13664,19 +13523,13 @@ export class PatchSyncEngine {
         if (documentId) {
             if (documentId.startsWith('glyph:')) {
                 const glyphId = documentId.slice('glyph:'.length);
-                const liveDoc = this._glyphDocs.get(glyphId);
-                if (liveDoc) {
-                    return this._isRemoteUpdateNoop(
-                        update,
-                        liveDoc,
-                        decodedUpdate
-                    );
+                const shard = this._glyphShards.get(glyphId);
+                if (!shard) {
+                    return false;
                 }
-                const bytes = this._dormantGlyphStates.get(glyphId);
-                if (bytes) {
-                    return isDormantGlyphNoop(glyphId, bytes);
-                }
-                return false;
+                return shard.kind === 'live'
+                    ? this._isRemoteUpdateNoop(update, shard.doc, decodedUpdate)
+                    : isDormantGlyphNoop(glyphId, shard.bytes);
             }
             const targetDoc = this._docForId(documentId);
             if (targetDoc) {
@@ -13692,8 +13545,7 @@ export class PatchSyncEngine {
             this.yDoc,
             this.depsDoc,
             ...this._layoutDocs.values(),
-            ...(this._getRetiredLayoutDocs()?.values() ?? []),
-            ...this._glyphDocs.values()
+            ...(this._getRetiredLayoutDocs()?.values() ?? [])
         ];
         if (
             docs.some((doc) =>
@@ -13702,11 +13554,12 @@ export class PatchSyncEngine {
         ) {
             return true;
         }
-        if (this._dormantGlyphStates.size === 0) {
-            return false;
-        }
-        for (const [glyphId, bytes] of this._dormantGlyphStates) {
-            if (isDormantGlyphNoop(glyphId, bytes)) {
+        for (const [glyphId, shard] of this._glyphShards) {
+            const noop =
+                shard.kind === 'live'
+                    ? this._isRemoteUpdateNoop(update, shard.doc, decodedUpdate)
+                    : isDormantGlyphNoop(glyphId, shard.bytes);
+            if (noop) {
                 return true;
             }
         }
@@ -14104,10 +13957,11 @@ export class PatchSyncEngine {
                 ) {
                     continue;
                 }
-                const liveDoc = this._glyphDocs.get(glyphId);
+                const shard = this._glyphShards.get(glyphId);
                 if (
-                    (liveDoc && liveDoc.getMap('glyph').size > 0) ||
-                    this._dormantGlyphStates.has(glyphId)
+                    shard &&
+                    (shard.kind === 'dormant' ||
+                        shard.doc.getMap('glyph').size > 0)
                 ) {
                     missingLiveNames.add(name);
                 }
@@ -14331,7 +14185,8 @@ export class PatchSyncEngine {
                     String(existingByName.id) === String(glyphId))
                     ? existingByName
                     : undefined);
-            const liveDoc = glyphId ? this._glyphDocs.get(glyphId) : undefined;
+            const shard = glyphId ? this._glyphShards.get(glyphId) : undefined;
+            const liveDoc = shard?.kind === 'live' ? shard.doc : undefined;
             const liveLayers = liveDoc?.getMap('glyph')?.get('layers');
             const existingIsStubForLiveDoc =
                 !!liveDoc &&
@@ -14345,9 +14200,7 @@ export class PatchSyncEngine {
                 !existingIsStubForLiveDoc &&
                 !dropGlyphIds.has(glyphId) &&
                 !isCatalogTombstone(catalog, glyphId) &&
-                ((preserveDormantExisting &&
-                    !liveDoc &&
-                    this._dormantGlyphStates.has(glyphId)) ||
+                ((preserveDormantExisting && shard?.kind === 'dormant') ||
                     (preserveLiveExisting &&
                         !!liveDoc &&
                         String(existingGlyph.id ?? '') === String(glyphId)))
@@ -15852,7 +15705,7 @@ export class PatchSyncEngine {
             }
             for (const glyphId of pendingWrites.keys()) {
                 assertDocumentWritable(
-                    this._glyphDocs.get(glyphId)!,
+                    this._liveGlyphDoc(glyphId)!,
                     glyphDocumentId(glyphId),
                     this._brokenScope
                 );
@@ -15862,7 +15715,7 @@ export class PatchSyncEngine {
             // revision feed, and fetch them. One packet per glyph document.
             this._withGlyphRevisionCatchUp([...pendingWrites.keys()], () => {
                 for (const [glyphId, writes] of pendingWrites) {
-                    const doc = this._glyphDocs.get(glyphId)!;
+                    const doc = this._liveGlyphDoc(glyphId)!;
                     this._transactOrMarkBroken(
                         doc,
                         glyphDocumentId(glyphId),

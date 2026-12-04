@@ -196,7 +196,16 @@ describe('Mega-Round 29 compile-pipeline regressions', () => {
             postMessage: jest.fn((msg) => posted.push(msg))
         };
         fc.isInitialized = true;
-        fc.workerDocumentsSeeded = true;
+        fc._workerDocCacheState = {
+            kind:
+                fc.workerDocCacheState.kind === 'ready' ? 'ready' : 'mutating',
+            epoch: fc.workerDocCacheState.epoch,
+            replaceEpoch: fc.workerDocCacheState.replaceEpoch,
+            seeded: true,
+            inFlight: 0,
+            queuedMirrors: 0,
+            loadedIds: fc.workerDocCacheState.loadedIds ?? new Set()
+        };
         fc.setWorkerCacheDocumentReady(true);
 
         // Start a replaceYdocDocuments in flight.

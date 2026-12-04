@@ -160,8 +160,9 @@ describe('a drawing edit to a glyph whose document is not loaded', () => {
         const font = makeFont();
         engine.initFromJson(font);
         const glyphId = engine._glyphIdByName.get('A');
-        engine._glyphDocs.get(glyphId).destroy();
-        engine._glyphDocs.delete(glyphId);
+        engine.getGlyphShardState(glyphId).doc.destroy();
+        engine._glyphShards.delete(glyphId);
+        engine._liveGlyphLruOrder.delete(glyphId);
         const packets = capturePackets(engine);
         const committed = [];
         engine.onCommittedChange((entries) => committed.push(entries));
@@ -561,8 +562,9 @@ describe('history replay problems', () => {
             );
             engine.endTransaction();
             const glyphId = engine._glyphIdByName.get('A');
-            engine._glyphDocs.get(glyphId).destroy();
-            engine._glyphDocs.delete(glyphId);
+            engine.getGlyphShardState(glyphId).doc.destroy();
+            engine._glyphShards.delete(glyphId);
+            engine._liveGlyphLruOrder.delete(glyphId);
 
             expect(engine.undo()).toBeNull();
 

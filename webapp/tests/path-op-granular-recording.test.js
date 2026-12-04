@@ -364,7 +364,9 @@ describe('Integration: set-start-point and reverse-direction byte budgets', () =
         const font = new Font(fontJson);
         const path = font.glyphs[0].drawings[0].paths[0];
 
-        const glyphDoc = [...bridge._glyphDocs.values()][0];
+        const glyphDoc = [...bridge._glyphShards.values()].find(
+            (shard) => shard.kind === 'live'
+        )?.doc;
         const beforeSV = Y.encodeStateVector(glyphDoc || bridge.yDoc);
 
         path._setStartNode(5);

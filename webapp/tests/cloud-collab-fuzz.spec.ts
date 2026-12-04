@@ -1884,7 +1884,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+))$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|outlineEditor\.keyboardPreviewCommit=committing)$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -3365,21 +3365,36 @@ test.describe('cloud collaboration fuzz', () => {
                                                 dependsOn: r.dependsOn ?? null
                                             }));
                                             const outboxes = Array.from(
-                                                (s?._httpOutboxes?.entries?.() ??
-                                                    []) as any[]
-                                            ).map(([doc, box]: any) => ({
-                                                doc,
-                                                len: box.packets.length,
-                                                sending: box.sending,
-                                                halted: box.halted,
-                                                written0:
-                                                    box.packets[0]?.written ??
-                                                    null,
-                                                tx0:
-                                                    box.packets[0]
-                                                        ?.clientTransactionId ??
-                                                    null
-                                            }));
+                                                (s?._transportStates?.entries?.() ??
+                                                    []) as Array<[string, any]>
+                                            )
+                                                .map(([doc, st]) => {
+                                                    const box =
+                                                        st?.kind === 'http'
+                                                            ? st.outbox
+                                                            : st?.pendingOutbox;
+                                                    return box
+                                                        ? [doc, box]
+                                                        : null;
+                                                })
+                                                .filter(Boolean)
+                                                .map(([doc, box]: any) => ({
+                                                    doc,
+                                                    len: box.packets.length,
+                                                    sending:
+                                                        box.phase?.kind ===
+                                                        'sending',
+                                                    halted:
+                                                        box.phase?.kind ===
+                                                        'halted',
+                                                    written0:
+                                                        box.packets[0]
+                                                            ?.written ?? null,
+                                                    tx0:
+                                                        box.packets[0]
+                                                            ?.clientTransactionId ??
+                                                        null
+                                                }));
                                             return {
                                                 heldSize:
                                                     wal?._heldStaged?.size ??
@@ -4681,16 +4696,26 @@ test.describe('cloud collaboration fuzz', () => {
                             () => {
                                 const w = window as any;
                                 const session = w.cloudPlugin?._liveSession;
-                                const adapters: Map<string, any> | undefined =
-                                    session?._adapters;
-                                if (!adapters) return false;
-                                const core = adapters.get('font-core');
+                                const states: Map<string, any> | undefined =
+                                    session?._transportStates;
+                                if (!states) return false;
+                                const getAdapter = (st: any) =>
+                                    st &&
+                                    (st.kind === 'socket' ||
+                                        st.kind === 'draining' ||
+                                        st.kind === 'connecting')
+                                        ? st.adapter
+                                        : null;
+                                const core = getAdapter(
+                                    states.get('font-core')
+                                );
                                 const hadOpenCore =
                                     core?._ws?.readyState === WebSocket.OPEN;
                                 w.__fuzzMidLoopPrevCoreWs = hadOpenCore
                                     ? core._ws
                                     : null;
-                                for (const [docId, adapter] of adapters) {
+                                for (const [docId, st] of states) {
+                                    const adapter = getAdapter(st);
                                     if (
                                         (docId === 'font-core' ||
                                             docId.startsWith('glyph:')) &&
@@ -4714,17 +4739,27 @@ test.describe('cloud collaboration fuzz', () => {
                                             const w = window as any;
                                             const session =
                                                 w.cloudPlugin?._liveSession;
-                                            const core =
-                                                session?._adapters?.get?.(
+                                            const coreSt =
+                                                session?.getGlyphTransportState?.(
                                                     'font-core'
                                                 );
+                                            const core =
+                                                coreSt &&
+                                                (coreSt.kind === 'socket' ||
+                                                    coreSt.kind ===
+                                                        'draining' ||
+                                                    coreSt.kind ===
+                                                        'connecting')
+                                                    ? coreSt.adapter
+                                                    : null;
                                             const reconnected =
                                                 !!core?._ws &&
                                                 core._ws !==
                                                     w.__fuzzMidLoopPrevCoreWs &&
                                                 core._ws.readyState ===
                                                     WebSocket.OPEN &&
-                                                core._hasSynced === true;
+                                                core.initialSyncState?.kind ===
+                                                    'synced';
                                             if (!reconnected) return false;
                                             const unsettled =
                                                 (await session?.settleLiveDocuments?.()) ??
@@ -6128,11 +6163,18 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 const closedSockets = await ownerSecondPage.evaluate(() => {
                     const session = (window as any).cloudPlugin?._liveSession;
-                    const adapters: Map<string, any> | undefined =
-                        session?._adapters;
+                    const states: Map<string, any> | undefined =
+                        session?._transportStates;
                     let closed = 0;
-                    if (adapters) {
-                        for (const [docId, adapter] of adapters) {
+                    if (states) {
+                        for (const [docId, st] of states) {
+                            const adapter =
+                                st &&
+                                (st.kind === 'socket' ||
+                                    st.kind === 'draining' ||
+                                    st.kind === 'connecting')
+                                    ? st.adapter
+                                    : null;
                             if (
                                 (docId === 'font-core' ||
                                     docId.startsWith('glyph:')) &&
@@ -6293,8 +6335,21 @@ test.describe('cloud collaboration fuzz', () => {
                     const triggered = await ownerSecondPage.evaluate(() => {
                         const session = (window as any).cloudPlugin
                             ?._liveSession;
-                        const adapters: Map<string, any> | undefined =
-                            session?._adapters;
+                        const states: Map<string, any> | undefined =
+                            session?._transportStates;
+                        const adapters = new Map<string, any>();
+                        if (states) {
+                            for (const [docId, st] of states) {
+                                if (
+                                    (st?.kind === 'socket' ||
+                                        st?.kind === 'draining' ||
+                                        st?.kind === 'connecting') &&
+                                    st.adapter
+                                ) {
+                                    adapters.set(docId, st.adapter);
+                                }
+                            }
+                        }
                         let rebaselined = 0;
                         let nonCoreRebaselined = 0;
                         let staleClosed = 0;
@@ -6498,11 +6553,18 @@ test.describe('cloud collaboration fuzz', () => {
                             .poll(
                                 () =>
                                     ownerSecondPage.evaluate((docId) => {
-                                        const adapter = (
+                                        const st = (
                                             window as any
-                                        ).cloudPlugin?._liveSession?._adapters?.get?.(
+                                        ).cloudPlugin?._liveSession?.getGlyphTransportState?.(
                                             docId
                                         );
+                                        const adapter =
+                                            st &&
+                                            (st.kind === 'socket' ||
+                                                st.kind === 'draining' ||
+                                                st.kind === 'connecting')
+                                                ? st.adapter
+                                                : null;
                                         return (
                                             adapter?.connectionLifecycleState
                                                 ?.kind ?? null
@@ -6583,8 +6645,21 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 const injected = await ownerSecondPage.evaluate(() => {
                     const session = (window as any).cloudPlugin?._liveSession;
-                    const adapters: Map<string, any> | undefined =
-                        session?._adapters;
+                    const states: Map<string, any> | undefined =
+                        session?._transportStates;
+                    const adapters = new Map<string, any>();
+                    if (states) {
+                        for (const [docId, st] of states) {
+                            if (
+                                (st?.kind === 'socket' ||
+                                    st?.kind === 'draining' ||
+                                    st?.kind === 'connecting') &&
+                                st.adapter
+                            ) {
+                                adapters.set(docId, st.adapter);
+                            }
+                        }
+                    }
                     let tailFull = 0;
                     let serverBusy = 0;
                     if (adapters) {
@@ -6723,11 +6798,18 @@ test.describe('cloud collaboration fuzz', () => {
                                 w.patchSyncEngine?.glyphDocumentIdForName?.(
                                     name
                                 );
-                            const adapter = docId
-                                ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                            const st = docId
+                                ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
                                       docId
                                   )
                                 : null;
+                            const adapter =
+                                st &&
+                                (st.kind === 'socket' ||
+                                    st.kind === 'draining' ||
+                                    st.kind === 'connecting')
+                                    ? st.adapter
+                                    : null;
                             return (
                                 adapter?.connectionLifecycleState?.kind ===
                                     'live' &&
@@ -6787,11 +6869,18 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                             const docId =
                                 bridge?.glyphDocumentIdForName?.(name);
-                            const adapter = docId
-                                ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                            const st = docId
+                                ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
                                       docId
                                   )
                                 : null;
+                            const adapter =
+                                st &&
+                                (st.kind === 'socket' ||
+                                    st.kind === 'draining' ||
+                                    st.kind === 'connecting')
+                                    ? st.adapter
+                                    : null;
                             const payloadChunk = 'x'.repeat(2048);
                             const keyCount = 600;
                             const contourCount = 40;
@@ -6977,11 +7066,18 @@ test.describe('cloud collaboration fuzz', () => {
                                     w.patchSyncEngine?.glyphDocumentIdForName?.(
                                         name
                                     );
-                                const adapter = docId
-                                    ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                const st = docId
+                                    ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
                                           docId
                                       )
                                     : null;
+                                const adapter =
+                                    st &&
+                                    (st.kind === 'socket' ||
+                                        st.kind === 'draining' ||
+                                        st.kind === 'connecting')
+                                        ? st.adapter
+                                        : null;
                                 return (adapter?._partedInbound?.size ?? 0) > 0;
                             },
                             partedGlyph,
@@ -7030,11 +7126,18 @@ test.describe('cloud collaboration fuzz', () => {
                                     w.patchSyncEngine?.glyphDocumentIdForName?.(
                                         name
                                     );
-                                const adapter = docId
-                                    ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                const st = docId
+                                    ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
                                           docId
                                       )
                                     : null;
+                                const adapter =
+                                    st &&
+                                    (st.kind === 'socket' ||
+                                        st.kind === 'draining' ||
+                                        st.kind === 'connecting')
+                                        ? st.adapter
+                                        : null;
                                 return {
                                     broken: (
                                         w.__collabBrokenDocuments?.() ?? []
@@ -7093,7 +7196,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         });
                                     };
                                 }
-                                plugin?._glyphCatchUpForceBody?.add?.(glyphId);
+                                plugin?.markGlyphCatchUpForceBody?.(glyphId);
                                 plugin?._enqueueGlyphCatchUp?.([glyphId], {
                                     includeUnloaded: true
                                 });
@@ -7103,8 +7206,10 @@ test.describe('cloud collaboration fuzz', () => {
                                     (docId) => {
                                         const plugin = (window as any)
                                             .cloudPlugin;
-                                        return !plugin?._glyphCatchUpInFlight?.has?.(
-                                            docId
+                                        return (
+                                            plugin?.getGlyphCatchUpState?.(
+                                                docId
+                                            )?.kind !== 'in-flight'
                                         );
                                     },
                                     wsPartedDocId,
@@ -7135,11 +7240,18 @@ test.describe('cloud collaboration fuzz', () => {
                                 w.patchSyncEngine?.glyphDocumentIdForName?.(
                                     name
                                 );
-                            const adapter = docId
-                                ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                            const st = docId
+                                ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
                                       docId
                                   )
                                 : null;
+                            const adapter =
+                                st &&
+                                (st.kind === 'socket' ||
+                                    st.kind === 'draining' ||
+                                    st.kind === 'connecting')
+                                    ? st.adapter
+                                    : null;
                             adapter?._ws?.close?.(
                                 4000,
                                 'fuzz-parted-sync-page-reconnect'
@@ -7152,11 +7264,18 @@ test.describe('cloud collaboration fuzz', () => {
                                     w.patchSyncEngine?.glyphDocumentIdForName?.(
                                         name
                                     );
-                                const adapter = docId
-                                    ? w.cloudPlugin?._liveSession?._adapters?.get?.(
+                                const st = docId
+                                    ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
                                           docId
                                       )
                                     : null;
+                                const adapter =
+                                    st &&
+                                    (st.kind === 'socket' ||
+                                        st.kind === 'draining' ||
+                                        st.kind === 'connecting')
+                                        ? st.adapter
+                                        : null;
                                 return (
                                     adapter?.connectionLifecycleState?.kind ===
                                         'live' &&
@@ -7254,7 +7373,14 @@ test.describe('cloud collaboration fuzz', () => {
                         (docId) => {
                             const session = (window as any).cloudPlugin
                                 ?._liveSession;
-                            return !session?._adapters?.has?.(docId);
+                            const st = session?.getGlyphTransportState?.(docId);
+                            return !(
+                                st &&
+                                (st.kind === 'socket' ||
+                                    st.kind === 'draining' ||
+                                    st.kind === 'connecting') &&
+                                st.adapter
+                            );
                         },
                         partedDocId,
                         { timeout: 30000 }
@@ -7492,7 +7618,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     });
                                 };
                             }
-                            plugin?._glyphCatchUpForceBody?.add?.(glyphId);
+                            plugin?.markGlyphCatchUpForceBody?.(glyphId);
                             plugin?._enqueueGlyphCatchUp?.([glyphId], {
                                 includeUnloaded: true
                             });
@@ -7512,15 +7638,16 @@ test.describe('cloud collaboration fuzz', () => {
                             .waitForFunction(
                                 (docId) => {
                                     const plugin = (window as any).cloudPlugin;
-                                    return !plugin?._glyphCatchUpInFlight?.has?.(
-                                        docId
+                                    return (
+                                        plugin?.getGlyphCatchUpState?.(docId)
+                                            ?.kind !== 'in-flight'
                                     );
                                 },
                                 partedDocId,
                                 { timeout: 10000 }
                             )
                             .catch(() => {});
-                        // FG-1: arm `_glyphCatchUpForceBody` before releasing
+                        // FG-1: arm forceBody before releasing
                         // part 2/N so I's post-release catch-up runs with
                         // `forceBody: true` and hits our injected transient
                         // 503 on `GET /live`, proving it retries instead of
@@ -7528,9 +7655,7 @@ test.describe('cloud collaboration fuzz', () => {
                         await inviteePage.evaluate((glyphId) => {
                             (
                                 window as any
-                            ).cloudPlugin?._glyphCatchUpForceBody?.add?.(
-                                glyphId
-                            );
+                            ).cloudPlugin?.markGlyphCatchUpForceBody?.(glyphId);
                         }, partedGlyphId);
                         releasePart2?.();
                         await waitForCloudLiveIdle(windows[2].page, 120000);
@@ -8416,9 +8541,23 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 const o2PendingRebase = await o2Page.evaluate(() => {
                     const session = (window as any).cloudPlugin?._liveSession;
+                    let httpOutboxCount = 0;
+                    const states: Map<string, any> | undefined =
+                        session?._transportStates;
+                    if (states) {
+                        for (const st of states.values()) {
+                            const ob =
+                                st?.kind === 'http'
+                                    ? st.outbox
+                                    : st?.pendingOutbox;
+                            if (ob) {
+                                httpOutboxCount += 1;
+                            }
+                        }
+                    }
                     return {
                         pendingSyncCount: session?.pendingSyncCount ?? 0,
-                        httpOutboxCount: session?._httpOutboxes?.size ?? 0
+                        httpOutboxCount
                     };
                 });
                 expect(
@@ -8468,12 +8607,16 @@ test.describe('cloud collaboration fuzz', () => {
                     await o2Page
                         .waitForFunction(
                             () => {
-                                const outboxes: Map<string, any> | undefined = (
+                                const states: Map<string, any> | undefined = (
                                     window as any
-                                ).cloudPlugin?._liveSession?._httpOutboxes;
-                                if (!outboxes) return false;
-                                for (const ob of outboxes.values()) {
-                                    if (ob?.retryTimer !== null) {
+                                ).cloudPlugin?._liveSession?._transportStates;
+                                if (!states) return false;
+                                for (const st of states.values()) {
+                                    const ob =
+                                        st?.kind === 'http'
+                                            ? st.outbox
+                                            : st?.pendingOutbox;
+                                    if (ob?.phase?.kind === 'retry-waiting') {
                                         return true;
                                     }
                                 }
@@ -8508,10 +8651,17 @@ test.describe('cloud collaboration fuzz', () => {
                     }> = [];
                     for (const name of candidates) {
                         const docId = bridge?.glyphDocumentIdForName?.(name);
+                        const st = session?.getGlyphTransportState?.(docId);
+                        const hasAdapter =
+                            !!st &&
+                            (st.kind === 'socket' ||
+                                st.kind === 'draining' ||
+                                st.kind === 'connecting') &&
+                            !!st.adapter;
                         if (
                             typeof docId === 'string' &&
                             docId.startsWith('glyph:') &&
-                            !session?._adapters?.has?.(docId)
+                            !hasAdapter
                         ) {
                             selected.push({
                                 docId,
@@ -9562,16 +9712,164 @@ test.describe('cloud collaboration fuzz', () => {
                     return {
                         health: wal?.health ?? null,
                         unpersisted: wal?._unpersisted?.size ?? -1,
-                        pendingDeletes: wal?._pendingDeletes?.size ?? -1
+                        pendingDeletes: wal?._pendingDeletes?.size ?? -1,
+                        persistFailureKind:
+                            (window as any).fontManager
+                                ?.cloudPersistFailureState?.kind ?? null
                     };
                 });
                 expect(
                     walRecovered,
-                    'WAL IDB fault (FG-5): O2 WAL recovered cleanly to ready with zero unpersisted/pendingDeletes'
+                    'WAL IDB fault (FG-5/FG-2): O2 WAL recovered cleanly to ready with zero unpersisted/pendingDeletes and ok persistFailureState'
                 ).toEqual({
                     health: 'ready',
                     unpersisted: 0,
-                    pendingDeletes: 0
+                    pendingDeletes: 0,
+                    persistFailureKind: 'ok'
+                });
+                // FG-4: also exercise IDB delete failure during `acknowledge()`
+                // (`_pendingDeletes -> unavailable -> recover() -> ready`) and
+                // verify `fontManager.cloudPersistFailureState` stays `'ok'`.
+                record(
+                    'WAL IDB delete fault (FG-4): O2 fails IDBObjectStore.delete during acknowledge() → _pendingDeletes → recover()'
+                );
+                let deleteFaultPatched = false;
+                try {
+                    deleteFaultPatched = await o2Page.evaluate(() => {
+                        const wal = (window as any).cloudPlugin?._liveSession
+                            ?._wal;
+                        if (
+                            !wal ||
+                            typeof IDBObjectStore === 'undefined' ||
+                            typeof IDBObjectStore.prototype.delete !==
+                                'function'
+                        ) {
+                            return false;
+                        }
+                        const origDelete = IDBObjectStore.prototype.delete;
+                        (window as any).__fuzzOrigIdbDelete = origDelete;
+                        const probe = {
+                            remainingFailures: 2,
+                            deleteErrors: 0,
+                            sawPendingDelete: false,
+                            sawUnavailable: false
+                        };
+                        (window as any).__fuzzWalDeleteProbe = probe;
+                        (window as any).__fuzzWalDeleteUnsub =
+                            typeof wal.onChange === 'function'
+                                ? wal.onChange(() => {
+                                      if (wal.health === 'unavailable') {
+                                          probe.sawUnavailable = true;
+                                      }
+                                      if (
+                                          (wal._pendingDeletes?.size ?? 0) > 0
+                                      ) {
+                                          probe.sawPendingDelete = true;
+                                      }
+                                  })
+                                : null;
+                        IDBObjectStore.prototype.delete = function (
+                            this: IDBObjectStore,
+                            ...args: [IDBValidKey | IDBKeyRange]
+                        ) {
+                            if (
+                                this.name === 'pending-transactions' &&
+                                probe.remainingFailures > 0
+                            ) {
+                                probe.remainingFailures -= 1;
+                                probe.deleteErrors += 1;
+                                const err = new Error(
+                                    'fuzz simulated IDB delete failure'
+                                );
+                                err.name = 'InvalidStateError';
+                                throw err;
+                            }
+                            return origDelete.apply(this, args);
+                        };
+                        return true;
+                    });
+                    expect(
+                        deleteFaultPatched,
+                        'WAL IDB delete fault (FG-4): patched IDBObjectStore.prototype.delete on O2'
+                    ).toBe(true);
+                    await applyFuzzEdit(
+                        o2Page,
+                        { kind: 'width', glyph: 'a', master: 'M1', dw: -2 },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    const probe = (window as any)
+                                        .__fuzzWalDeleteProbe;
+                                    return {
+                                        deleteErrors: probe?.deleteErrors ?? 0,
+                                        sawPendingDelete:
+                                            Boolean(probe?.sawPendingDelete) ||
+                                            (wal?._pendingDeletes?.size ?? 0) >
+                                                0,
+                                        sawUnavailable:
+                                            Boolean(probe?.sawUnavailable) ||
+                                            wal?.health === 'unavailable'
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'WAL IDB delete fault (FG-4): O2 recorded _pendingDeletes and entered unavailable on IDB delete failure'
+                            }
+                        )
+                        .toEqual({
+                            deleteErrors: 2,
+                            sawPendingDelete: true,
+                            sawUnavailable: true
+                        });
+                } finally {
+                    await o2Page
+                        .evaluate(async () => {
+                            const origDelete = (window as any)
+                                .__fuzzOrigIdbDelete;
+                            if (typeof origDelete === 'function') {
+                                IDBObjectStore.prototype.delete = origDelete;
+                            }
+                            delete (window as any).__fuzzOrigIdbDelete;
+                            const unsub = (window as any).__fuzzWalDeleteUnsub;
+                            if (typeof unsub === 'function') {
+                                unsub();
+                            }
+                            delete (window as any).__fuzzWalDeleteUnsub;
+                            delete (window as any).__fuzzWalDeleteProbe;
+                            const wal = (window as any).cloudPlugin
+                                ?._liveSession?._wal;
+                            if (wal && typeof wal.recover === 'function') {
+                                await wal.recover().catch(() => false);
+                            }
+                        })
+                        .catch(() => {});
+                }
+                const walAfterDeleteRecover = await o2Page.evaluate(() => {
+                    const wal = (window as any).cloudPlugin?._liveSession?._wal;
+                    return {
+                        health: wal?.health ?? null,
+                        unpersisted: wal?._unpersisted?.size ?? -1,
+                        pendingDeletes: wal?._pendingDeletes?.size ?? -1,
+                        persistFailureKind:
+                            (window as any).fontManager
+                                ?.cloudPersistFailureState?.kind ?? null
+                    };
+                });
+                expect(
+                    walAfterDeleteRecover,
+                    'WAL IDB delete fault (FG-4/FG-2): O2 WAL recovered _pendingDeletes cleanly to ready with ok persistFailureState'
+                ).toEqual({
+                    health: 'ready',
+                    unpersisted: 0,
+                    pendingDeletes: 0,
+                    persistFailureKind: 'ok'
                 });
                 snapshot = await checkAll('after WAL IDB fault recovery', {
                     convergeTimeout: 120000
@@ -9699,6 +9997,44 @@ test.describe('cloud collaboration fuzz', () => {
                     live401Left === 0 && token401Left === 0,
                     'sign-out recovery (FG-5): both 401 faults fired'
                 ).toBe(true);
+                // FG-4 / FG-1: while O2 is signed-out, (a) M applies a
+                // `font-core` kerning edit + an edit on O2's open live-WS glyph
+                // `a` (M2), and (b) O2 commits a local edit on its open live-WS
+                // glyph `a` (M1). Both peer inbound frames and O2's local
+                // live-WS edit must survive `resumeAfterSignIn()` and converge.
+                const signOutKernStation = FUZZ_STATIONS[0].id;
+                const signOutKernPair = pick(FUZZ_KERN_PAIRS);
+                const signOutKernValue =
+                    (snapshot.kerning[signOutKernStation]?.[signOutKernPair] ??
+                        0) === 42
+                        ? -42
+                        : 42;
+                const aM1WidthBeforeSignOut = Number(
+                    (snapshot.glyphs['a'] as any)?.M1?.width ?? 0
+                );
+                const aM2WidthBeforeSignOut = Number(
+                    (snapshot.glyphs['a'] as any)?.M2?.width ?? 0
+                );
+                record(
+                    `sign-out recovery (FG-4/FG-1): while O2 is signed-out, M sets ${signOutKernPair}/${signOutKernStation}=${signOutKernValue} + a/M2 +6, and O2 edits local live-WS a/M1 +5`
+                );
+                await applyFuzzEdit(mainPage, {
+                    kind: 'kern',
+                    master: signOutKernStation,
+                    pair: signOutKernPair,
+                    value: signOutKernValue
+                });
+                await applyFuzzEdit(mainPage, {
+                    kind: 'width',
+                    glyph: 'a',
+                    master: 'M2',
+                    dw: 6
+                });
+                await applyFuzzEdit(
+                    o2Page,
+                    { kind: 'width', glyph: 'a', master: 'M1', dw: 5 },
+                    { skipOpen: true, awaitCloud: false }
+                );
                 // FG-4: inject a 1-shot 503 on `/room-token` when invoking
                 // `resumeAfterSignIn()` to verify O2 stays `signed-out` (does
                 // not assume `writable` with the stale pre-signout token) and
@@ -9736,10 +10072,12 @@ test.describe('cloud collaboration fuzz', () => {
                         const session = (window as any).cloudPlugin
                             ?._liveSession;
                         await session?.resumeAfterSignIn?.();
+                        const lc = session?.sessionLifecycleState;
                         return {
-                            lifecycleKind:
-                                session?.sessionLifecycleState?.kind ?? null,
-                            retryArmed: session?._signInResumeRetryTimer != null
+                            lifecycleKind: lc?.kind ?? null,
+                            retryArmed:
+                                lc?.kind === 'signed-out' &&
+                                lc.retryTimer != null
                         };
                     });
                     expect(
@@ -9762,6 +10100,27 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after sign-out/sign-in recovery', {
                     convergeTimeout: 120000
                 });
+                expect(
+                    snapshot.kerning[signOutKernStation]?.[signOutKernPair],
+                    'sign-out recovery (FG-4/FG-1): M font-core kerning edit during O2 sign-out survived and converged'
+                ).toBe(signOutKernValue);
+                expect(
+                    (snapshot.glyphs['a'] as any)?.M2?.width,
+                    'sign-out recovery (FG-4/FG-1): M glyph:a/M2 edit during O2 sign-out survived and converged'
+                ).toBe(aM2WidthBeforeSignOut + 6);
+                expect(
+                    (snapshot.glyphs['a'] as any)?.M1?.width,
+                    'sign-out recovery (FG-4/FG-1): O2 local live-WS glyph:a/M1 edit during sign-out flushed and converged'
+                ).toBe(aM1WidthBeforeSignOut + 5);
+                const o2PendingAfterSignIn = await o2Page.evaluate(
+                    () =>
+                        (window as any).cloudPlugin?._liveSession
+                            ?.pendingSyncCount ?? -1
+                );
+                expect(
+                    o2PendingAfterSignIn,
+                    'sign-out recovery (FG-4/FG-1): O2 WAL backlog drained to zero after sign-in'
+                ).toBe(0);
                 step++;
             }
 
@@ -9797,7 +10156,15 @@ test.describe('cloud collaboration fuzz', () => {
                     const injected = await o2Page.evaluate(() => {
                         const w = window as any;
                         const session = w.cloudPlugin?._liveSession;
-                        const core = session?._adapters?.get?.('font-core');
+                        const coreSt =
+                            session?.getGlyphTransportState?.('font-core');
+                        const core =
+                            coreSt &&
+                            (coreSt.kind === 'socket' ||
+                                coreSt.kind === 'draining' ||
+                                coreSt.kind === 'connecting')
+                                ? coreSt.adapter
+                                : null;
                         if (
                             !core?._ws ||
                             core._ws.readyState !== WebSocket.OPEN
@@ -9819,12 +10186,12 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         return {
                             ok: true,
-                            stalePending: core._staleAccessPending === true
+                            stalePending: core.isStaleAccessPending === true
                         };
                     });
                     expect(
                         injected,
-                        'mid-session Room token expired (FG-4): injected WS error frame set _staleAccessPending'
+                        'mid-session Room token expired (FG-4): injected WS error frame set isStaleAccessPending'
                     ).toEqual({ ok: true, stalePending: true });
                     await applyFuzzEdit(
                         o2Page,
@@ -9837,16 +10204,26 @@ test.describe('cloud collaboration fuzz', () => {
                                 o2Page.evaluate(() => {
                                     const w = window as any;
                                     const session = w.cloudPlugin?._liveSession;
+                                    const coreSt =
+                                        session?.getGlyphTransportState?.(
+                                            'font-core'
+                                        );
                                     const core =
-                                        session?._adapters?.get?.('font-core');
+                                        coreSt &&
+                                        (coreSt.kind === 'socket' ||
+                                            coreSt.kind === 'draining' ||
+                                            coreSt.kind === 'connecting')
+                                            ? coreSt.adapter
+                                            : null;
                                     return (
                                         !!core?._ws &&
                                         core._ws !==
                                             w.__fuzzTokenExpiryPrevWs &&
                                         core._ws.readyState ===
                                             WebSocket.OPEN &&
-                                        core._hasSynced === true &&
-                                        core._staleAccessPending === false &&
+                                        core.initialSyncState?.kind ===
+                                            'synced' &&
+                                        core.isStaleAccessPending === false &&
                                         !!session?._token &&
                                         session._token !==
                                             w.__fuzzTokenExpiryPrevToken
@@ -9917,11 +10294,18 @@ test.describe('cloud collaboration fuzz', () => {
                         inviteeRoomCutHandler
                     );
                     await inviteePage.evaluate(() => {
-                        const adapters: Map<string, any> | undefined = (
+                        const states: Map<string, any> | undefined = (
                             window as any
-                        ).cloudPlugin?._liveSession?._adapters;
-                        if (!adapters) return;
-                        for (const adapter of adapters.values()) {
+                        ).cloudPlugin?._liveSession?._transportStates;
+                        if (!states) return;
+                        for (const st of states.values()) {
+                            const adapter =
+                                st &&
+                                (st.kind === 'socket' ||
+                                    st.kind === 'draining' ||
+                                    st.kind === 'connecting')
+                                    ? st.adapter
+                                    : null;
                             if (adapter?._ws?.readyState === WebSocket.OPEN) {
                                 adapter._ws.close(4000, 'fuzz-l2-reload-cut');
                             }

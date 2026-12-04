@@ -38,8 +38,8 @@ describe('Mega-Round 22 cloud collab audit fixes (#1219)', () => {
             bridge: {}
         });
         const wal = session._wal;
-        wal._loaded = true;
-        wal._health = 'ready';
+        wal._lifecycle.loaded = true;
+        wal._transitionLifecycle({ kind: 'ready', loaded: wal.isLoaded });
         let seenHeldDuringOnChange = null;
         let seenReplayableCountDuringOnChange = null;
 
@@ -73,8 +73,8 @@ describe('Mega-Round 22 cloud collab audit fixes (#1219)', () => {
             bridge: {}
         });
         const wal2 = session2._wal;
-        wal2._loaded = true;
-        wal2._health = 'ready';
+        wal2._lifecycle.loaded = true;
+        wal2._transitionLifecycle({ kind: 'ready', loaded: wal2.isLoaded });
         wal2.append = jest.fn(async () => {
             throw new TypeError('unexpected failure');
         });

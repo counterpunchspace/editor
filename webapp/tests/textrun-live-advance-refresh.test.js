@@ -1459,7 +1459,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
 
     test('undo keyed point drag refreshes the worker incrementally without storeFontJson', async () => {
         const originalIsInitialized = fontCompilation.isInitialized;
-        const originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        const originalStoreFontJsonState = fontCompilation._storeFontJsonState;
         const sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
             .mockResolvedValue(undefined);
@@ -1481,7 +1481,10 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         fontCompilation.isInitialized = true;
-        fontCompilation.lastStoredFontJson = 'cached-json';
+        fontCompilation._storeFontJsonState = {
+            kind: 'stored',
+            fingerprint: 'cached-json'
+        };
 
         originalWindow.glyphCanvas = {
             viewportManager: {
@@ -1551,14 +1554,14 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
             ).toBe(false);
         } finally {
             fontCompilation.isInitialized = originalIsInitialized;
-            fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+            fontCompilation._storeFontJsonState = originalStoreFontJsonState;
             sendMessageSpy.mockRestore();
         }
     });
 
     test('undo anchor drag rebuilds downstream composites and schedules an editing-font refresh', async () => {
         const originalIsInitialized = fontCompilation.isInitialized;
-        const originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        const originalStoreFontJsonState = fontCompilation._storeFontJsonState;
         const sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
             .mockResolvedValue(undefined);
@@ -1608,7 +1611,10 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         fontCompilation.isInitialized = true;
-        fontCompilation.lastStoredFontJson = 'cached-json';
+        fontCompilation._storeFontJsonState = {
+            kind: 'stored',
+            fingerprint: 'cached-json'
+        };
 
         originalWindow.glyphCanvas = {
             viewportManager: {
@@ -1700,7 +1706,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
             ).toHaveBeenCalledWith(true, 'a');
         } finally {
             fontCompilation.isInitialized = originalIsInitialized;
-            fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+            fontCompilation._storeFontJsonState = originalStoreFontJsonState;
             sendMessageSpy.mockRestore();
         }
     });
@@ -1713,7 +1719,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
 
     test('undo anchor-inclusive selection scaling refreshes recomposed glyphs incrementally', async () => {
         const originalIsInitialized = fontCompilation.isInitialized;
-        const originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        const originalStoreFontJsonState = fontCompilation._storeFontJsonState;
         const sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
             .mockResolvedValue(undefined);
@@ -1753,7 +1759,10 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         fontCompilation.isInitialized = true;
-        fontCompilation.lastStoredFontJson = 'cached-json';
+        fontCompilation._storeFontJsonState = {
+            kind: 'stored',
+            fingerprint: 'cached-json'
+        };
 
         originalWindow.glyphCanvas = {
             viewportManager: {
@@ -1842,14 +1851,14 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
             ).toHaveBeenCalledTimes(1);
         } finally {
             fontCompilation.isInitialized = originalIsInitialized;
-            fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+            fontCompilation._storeFontJsonState = originalStoreFontJsonState;
             sendMessageSpy.mockRestore();
         }
     });
 
     test('undo coarse drawing-snapshot Scale selection compiles from the forwarded worker update', async () => {
         const originalIsInitialized = fontCompilation.isInitialized;
-        const originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        const originalStoreFontJsonState = fontCompilation._storeFontJsonState;
         const sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
             .mockResolvedValue(undefined);
@@ -1885,7 +1894,10 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         fontCompilation.isInitialized = true;
-        fontCompilation.lastStoredFontJson = 'cached-json';
+        fontCompilation._storeFontJsonState = {
+            kind: 'stored',
+            fingerprint: 'cached-json'
+        };
 
         originalWindow.glyphCanvas = {
             viewportManager: {
@@ -1959,14 +1971,14 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
             ).toBe(false);
         } finally {
             fontCompilation.isInitialized = originalIsInitialized;
-            fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+            fontCompilation._storeFontJsonState = originalStoreFontJsonState;
             sendMessageSpy.mockRestore();
         }
     });
 
     test('undo waits for the post-sync editing-font compile when forceTrigger is available', async () => {
         const originalIsInitialized = fontCompilation.isInitialized;
-        const originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        const originalStoreFontJsonState = fontCompilation._storeFontJsonState;
         const sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
             .mockResolvedValue(undefined);
@@ -2004,7 +2016,10 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         fontCompilation.isInitialized = true;
-        fontCompilation.lastStoredFontJson = 'cached-json';
+        fontCompilation._storeFontJsonState = {
+            kind: 'stored',
+            fingerprint: 'cached-json'
+        };
 
         originalWindow.glyphCanvas = {
             viewportManager: {
@@ -2085,7 +2100,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
             ).toBe(false);
         } finally {
             fontCompilation.isInitialized = originalIsInitialized;
-            fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+            fontCompilation._storeFontJsonState = originalStoreFontJsonState;
             sendMessageSpy.mockRestore();
         }
     });
@@ -2539,7 +2554,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
 
     test('undo glyph-wide sidebearing key change uses the forwarded update instead of a repair refresh', async () => {
         const originalIsInitialized = fontCompilation.isInitialized;
-        const originalLastStoredFontJson = fontCompilation.lastStoredFontJson;
+        const originalStoreFontJsonState = fontCompilation._storeFontJsonState;
         const sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
             .mockResolvedValue(undefined);
@@ -2630,7 +2645,10 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         fontCompilation.isInitialized = true;
-        fontCompilation.lastStoredFontJson = 'cached-json';
+        fontCompilation._storeFontJsonState = {
+            kind: 'stored',
+            fingerprint: 'cached-json'
+        };
 
         try {
             await runBridgeUndoRedo('undo', 'a', 'a', 'layer-1', null);
@@ -2646,7 +2664,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
             ).toHaveBeenCalledTimes(1);
         } finally {
             fontCompilation.isInitialized = originalIsInitialized;
-            fontCompilation.lastStoredFontJson = originalLastStoredFontJson;
+            fontCompilation._storeFontJsonState = originalStoreFontJsonState;
             sendMessageSpy.mockRestore();
         }
     });

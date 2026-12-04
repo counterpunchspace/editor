@@ -171,9 +171,13 @@ describe('Mega-Round 33 sync / undo / Y.Doc / fuzz-binary fixes', () => {
         // Make glyph B dormant.
         const docB = engine.getDocumentInstance(docIdB);
         const bytesB = Y.encodeStateAsUpdate(docB);
-        engine._dormantGlyphStates.set(glyphIdB, bytesB);
+        engine._glyphShards.set(glyphIdB, {
+            kind: 'dormant',
+            bytes: bytesB,
+            checkpointSha256: null
+        });
+        engine._liveGlyphLruOrder.delete(glyphIdB);
         docB.destroy();
-        engine._glyphDocs.delete(glyphIdB);
 
         // Create a fresh update using font-core's clientID at clock 0 (already
         // covered by font-core, NOT covered by glyph A's doc).

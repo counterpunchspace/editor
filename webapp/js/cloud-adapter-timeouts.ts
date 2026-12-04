@@ -12,24 +12,25 @@ import {
     OUTBOUND_ACK_TIMEOUT_MS,
     type CloudConnectionStatus
 } from './cloud-adapter-support';
+import type {
+    ConnectionLifecycleState,
+    InitialSyncState
+} from './cloud-adapter';
 import { Logger } from './logger';
 
 const console = new Logger('CloudAdapter');
 
 export interface CloudAdapterTimeoutHost {
-    _destroyed: boolean;
-    _isStopped?(): boolean;
-    _status: CloudConnectionStatus;
+    status: CloudConnectionStatus;
+    _lifecycleState: ConnectionLifecycleState;
+    _initialSyncState: InitialSyncState;
+    _isStopped(): boolean;
+    _transitionInitialSync(next: InitialSyncState): void;
     _ws: WebSocket | null;
     _clientId: string | null;
-    _hasSynced: boolean;
-    _initialServerStateApplied: boolean;
     _lastInboundMessageAt: number;
     _lastReconnectReason: string | null;
-    _initialSyncTimer: ReturnType<typeof setTimeout> | null;
     _outboundAckTimer: ReturnType<typeof setTimeout> | null;
-    _authenticationTimer: ReturnType<typeof setTimeout> | null;
-    _authenticationStartedAt: number;
     _outboundAckSentAtBySeq: Map<number, number>;
     _clearReconnectTimer?(): void;
     _stopLiveness(): void;
@@ -58,19 +59,20 @@ export interface CloudAdapterTimeoutHost {
 }
 
 function isAdapterStopped(adapter: CloudAdapterTimeoutHost): boolean {
-    return adapter._destroyed || adapter._isStopped?.() === true;
+    return adapter._isStopped();
 }
 
 function isInitialSyncStillPending(adapter: CloudAdapterTimeoutHost): boolean {
     if (
         isAdapterStopped(adapter) ||
-        adapter._status !== 'syncing' ||
+        adapter.status !== 'syncing' ||
         !isWebSocketOpen(adapter._ws)
     ) {
         return false;
     }
 
-    return !(adapter._hasSynced && adapter._initialServerStateApplied);
+    const sync = adapter._initialSyncState;
+    return !(sync.kind === 'synced' && sync.serverStateApplied);
 }
 
 export function teardownSocketForReconnect(
@@ -137,8 +139,15 @@ export const cloudAdapterTimeoutMethods = {
         delayOverrideMs = INITIAL_SYNC_TIMEOUT_MS
     ): void {
         this._clearInitialSyncTimeout();
-        this._initialSyncTimer = setTimeout(() => {
-            this._initialSyncTimer = null;
+        const timer = setTimeout(() => {
+            const state = this._initialSyncState;
+            if (
+                (state.kind === 'awaiting-pages' ||
+                    state.kind === 'receiving-page') &&
+                state.timer === timer
+            ) {
+                state.timer = null;
+            }
 
             if (!isInitialSyncStillPending(this)) {
                 return;
@@ -158,12 +167,32 @@ export const cloudAdapterTimeoutMethods = {
 
             this._handleInitialSyncTimeout();
         }, delayOverrideMs);
+        const state = this._initialSyncState;
+        if (
+            state.kind === 'awaiting-pages' ||
+            state.kind === 'receiving-page'
+        ) {
+            state.timer = timer;
+        } else if (state.kind === 'idle') {
+            this._transitionInitialSync({
+                kind: 'awaiting-pages',
+                timer,
+                serverStateApplied: false
+            });
+        } else {
+            clearTimeout(timer);
+        }
     },
 
     _clearInitialSyncTimeout(this: CloudAdapterTimeoutHost): void {
-        if (this._initialSyncTimer !== null) {
-            clearTimeout(this._initialSyncTimer);
-            this._initialSyncTimer = null;
+        const state = this._initialSyncState;
+        if (
+            (state.kind === 'awaiting-pages' ||
+                state.kind === 'receiving-page') &&
+            state.timer !== null
+        ) {
+            clearTimeout(state.timer);
+            state.timer = null;
         }
     },
 
@@ -206,9 +235,10 @@ export const cloudAdapterTimeoutMethods = {
             return;
         }
 
-        const detail = !this._hasSynced
-            ? 'Cloud initial sync timed out before server response'
-            : 'Cloud initial sync timed out before applying server state';
+        const detail =
+            this._initialSyncState.kind !== 'synced'
+                ? 'Cloud initial sync timed out before server response'
+                : 'Cloud initial sync timed out before applying server state';
         reconnectAfterTimeout(this, {
             reason: 'sync-timeout',
             detail
@@ -221,7 +251,7 @@ export const cloudAdapterTimeoutMethods = {
     ): void {
         if (
             isAdapterStopped(this) ||
-            (this._status !== 'connected' && this._status !== 'syncing')
+            (this.status !== 'connected' && this.status !== 'syncing')
         ) {
             return;
         }
@@ -267,13 +297,19 @@ export const cloudAdapterTimeoutMethods = {
         delayOverrideMs = AUTHENTICATION_TIMEOUT_MS
     ): void {
         this._clearAuthenticationTimeout();
-        this._authenticationStartedAt = startedAt;
-        this._authenticationTimer = setTimeout(() => {
-            this._authenticationTimer = null;
+        if (this._lifecycleState.kind !== 'authenticating') {
+            return;
+        }
+        const authState = this._lifecycleState;
+        authState.authStartedAt = startedAt;
+        const timer = setTimeout(() => {
+            if (authState.authTimer === timer) {
+                authState.authTimer = null;
+            }
             if (
                 isAdapterStopped(this) ||
                 this._ws !== ws ||
-                this._status !== 'authenticating'
+                this.status !== 'authenticating'
             ) {
                 return;
             }
@@ -297,13 +333,17 @@ export const cloudAdapterTimeoutMethods = {
                 ws
             });
         }, delayOverrideMs);
+        authState.authTimer = timer;
     },
 
     _clearAuthenticationTimeout(this: CloudAdapterTimeoutHost): void {
-        if (this._authenticationTimer !== null) {
-            clearTimeout(this._authenticationTimer);
-            this._authenticationTimer = null;
+        if (this._lifecycleState.kind !== 'authenticating') {
+            return;
         }
-        this._authenticationStartedAt = 0;
+        if (this._lifecycleState.authTimer !== null) {
+            clearTimeout(this._lifecycleState.authTimer);
+            this._lifecycleState.authTimer = null;
+        }
+        this._lifecycleState.authStartedAt = 0;
     }
 };
