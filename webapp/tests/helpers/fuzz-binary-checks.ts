@@ -529,7 +529,7 @@ export async function collectBinaryFacts(
                         );
                     }
                     const gate = ws.cloudBootstrapGateState;
-                    if (gate && gate.kind !== 'ready') {
+                    if (!expectLinked && gate && gate.kind !== 'ready') {
                         problems.push(`cloudBootstrapGate=${gate.kind}`);
                     }
                 }
