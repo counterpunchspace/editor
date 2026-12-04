@@ -19,15 +19,14 @@ interface CloudAdapterFsHost {
 
 export const cloudAdapterFsMethods = {
     async scanDirectory(
-        this: object,
+        this: CloudAdapterFsHost,
         _path: string
     ): Promise<Record<string, FileInfo>> {
-        const host = this as CloudAdapterFsHost;
         try {
             const resp = await fetch(
                 // presence=1: this listing shows who is connected. Other
                 // listings leave it off so they do not wake every font’s room.
-                `${host._websiteBaseUrl}/api/cloud/assets?presence=1`,
+                `${this._websiteBaseUrl}/api/cloud/assets?presence=1`,
                 {
                     credentials: 'include',
                     headers: getCloudRequestHeaders(),
@@ -47,10 +46,10 @@ export const cloudAdapterFsMethods = {
                 }>;
             };
             const items: Record<string, FileInfo> = {};
-            host._assetRoles.clear();
+            this._assetRoles.clear();
             for (const asset of data.assets ?? []) {
                 if (asset.role) {
-                    host._assetRoles.set(asset.id, asset.role);
+                    this._assetRoles.set(asset.id, asset.role);
                 }
                 const displayName = asset.name.endsWith('.babelfont')
                     ? asset.name
@@ -87,11 +86,10 @@ export const cloudAdapterFsMethods = {
     },
 
     async deleteItem(
-        this: object,
+        this: CloudAdapterFsHost,
         path: string,
         isDir: boolean
     ): Promise<void> {
-        const host = this as CloudAdapterFsHost;
         if (isDir) {
             throw new Error('Cloud folders are not supported');
         }
@@ -102,11 +100,11 @@ export const cloudAdapterFsMethods = {
         }
 
         await deleteCloudAssetUntilComplete({
-            websiteBaseUrl: host._websiteBaseUrl,
+            websiteBaseUrl: this._websiteBaseUrl,
             assetId
         });
-        if (host._assetId === assetId) {
-            host.disconnect();
+        if (this._assetId === assetId) {
+            this.disconnect();
         }
     },
 

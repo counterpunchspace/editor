@@ -53,7 +53,6 @@ import {
 } from '../../cloud-adapter-support';
 import {
     cloudPluginOpenMethods,
-    type CloudPluginOpenHost,
     type OpenAssetState
 } from './cloud-plugin-open';
 import { cloudPluginSaveAsMethods } from './cloud-plugin-save-as';
@@ -62,7 +61,6 @@ import { cloudPluginSharingMethods } from './cloud-plugin-sharing';
 import { cloudPluginMeasureMethods } from './cloud-plugin-measure';
 import {
     cloudPluginCatchUpMethods,
-    type CloudPluginCatchUpHost,
     type GlyphCatchUpState
 } from './cloud-plugin-catch-up';
 import { isTransferCancelled } from '../cancellable-shard-transfer';
@@ -353,8 +351,13 @@ export class CloudPlugin extends FilesystemPlugin {
         depsGlyphs: Set<string>;
     } | null = null;
     private _activeAssetId: string | null = null;
-    private _openGeneration = 0;
     private _openAssetState: OpenAssetState = { kind: 'idle', generation: 0 };
+    private get _openGeneration(): number {
+        return this._openAssetState.generation;
+    }
+    private set _openGeneration(generation: number) {
+        this._openAssetState.generation = generation;
+    }
     private _cancelPendingBootstrap: (() => void) | null = null;
 
     /** Read-only view of the cloud asset open / offline-retry lifecycle. */
@@ -1536,19 +1539,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }
     }
 
-    async persistCloudMutationIntent(
-        documentIds: string[],
-        intentBytes?: Uint8Array | null
-    ): Promise<boolean> {
-        if (!this._liveSession) {
-            return false;
-        }
-        return this._liveSession.persistMutationIntents(
-            documentIds,
-            intentBytes
-        );
-    }
-
     async replayPendingOfflinePublishes(): Promise<void> {
         await this._liveSession?.replayPendingOfflinePublishes();
     }
@@ -1913,7 +1903,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 onCommittedChange?: (cb: CommittedChangeListener) => void;
             }
         ).onCommittedChange?.(this._catalogListener);
-        this._glyphCatchUpListener = this._syncGlyphCatchUpFromCommittedChange;
+        this._glyphCatchUpListener = (entries, context) =>
+            this._syncGlyphCatchUpFromCommittedChange(entries, context);
         (
             bridge as PatchSyncEngine & {
                 onCommittedChange?: (cb: CommittedChangeListener) => void;
@@ -3177,6 +3168,10 @@ export class CloudPlugin extends FilesystemPlugin {
         const deletedDuringHydrate = new Set<string>();
         const resolveHydrateGlyphRevision =
             createMicrotaskRevisionLookup(bridge);
+        const glyphRecordCache = new Map<
+            string,
+            Record<string, unknown> | null
+        >();
         bridge.beginDeferredAfterSync?.();
         try {
             const result = await hydrateSparseGlyphsToFixedPoint({
@@ -3185,10 +3180,16 @@ export class CloudPlugin extends FilesystemPlugin {
                     getGlyphRecord:
                         typeof bridge.getDocumentInstance === 'function'
                             ? (glyphId) => {
+                                  if (glyphRecordCache.has(glyphId)) {
+                                      return (
+                                          glyphRecordCache.get(glyphId) ?? null
+                                      );
+                                  }
                                   const glyphDoc = bridge.getDocumentInstance?.(
                                       glyphDocumentId(glyphId)
                                   );
                                   if (!glyphDoc) {
+                                      glyphRecordCache.set(glyphId, null);
                                       return null;
                                   }
                                   const glyphJson = fromYType(
@@ -3197,6 +3198,7 @@ export class CloudPlugin extends FilesystemPlugin {
                                   if (typeof glyphJson.id !== 'string') {
                                       glyphJson.id = glyphId;
                                   }
+                                  glyphRecordCache.set(glyphId, glyphJson);
                                   return glyphJson;
                               }
                             : undefined,
@@ -3205,6 +3207,9 @@ export class CloudPlugin extends FilesystemPlugin {
                             (documentId) => documentId.slice('glyph:'.length)
                         ),
                     applyGlyphUpdate: (documentId, bytes) => {
+                        glyphRecordCache.delete(
+                            documentId.slice('glyph:'.length)
+                        );
                         // Deleted while this hydrate ran (its catalog entry
                         // became a tombstone or its resident shard was emptied):
                         // its document is not made again from what the room still holds.
@@ -4047,86 +4052,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }
     }
 
-    private _asCatchUpHost(): CloudPluginCatchUpHost {
-        return this as unknown as CloudPluginCatchUpHost;
-    }
-
-    private _syncGlyphCatchUpFromCommittedChange: CommittedChangeListener = (
-        entries,
-        context
-    ) =>
-        cloudPluginCatchUpMethods._syncGlyphCatchUpFromCommittedChange.call(
-            this._asCatchUpHost(),
-            entries,
-            context
-        );
-
-    private _catchUpFromCoreRevisionMap(extraUnloadedIds?: string[]): void {
-        cloudPluginCatchUpMethods._catchUpFromCoreRevisionMap.call(
-            this._asCatchUpHost(),
-            extraUnloadedIds
-        );
-    }
-
-    private _catchUpMissingCatalogGlyphs(): void {
-        cloudPluginCatchUpMethods._catchUpMissingCatalogGlyphs.call(
-            this._asCatchUpHost()
-        );
-    }
-
-    private _editingSubsetGlyphIdsForCatchUp(
-        bridge: PatchSyncEngine
-    ): string[] {
-        return cloudPluginCatchUpMethods._editingSubsetGlyphIdsForCatchUp.call(
-            this._asCatchUpHost(),
-            bridge
-        );
-    }
-
-    private _staleGlyphIdsForCatchUp(
-        bridge: PatchSyncEngine,
-        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
-    ): string[] {
-        return cloudPluginCatchUpMethods._staleGlyphIdsForCatchUp.call(
-            this._asCatchUpHost(),
-            bridge,
-            prefetchedTokens
-        );
-    }
-
-    private _glyphIdEligibleForCatchUp(
-        bridge: PatchSyncEngine,
-        glyphId: string,
-        subsetIds: ReadonlySet<string> | string[]
-    ): boolean {
-        return cloudPluginCatchUpMethods._glyphIdEligibleForCatchUp.call(
-            this._asCatchUpHost(),
-            bridge,
-            glyphId,
-            subsetIds
-        );
-    }
-
-    private _enqueueGlyphCatchUp(
-        glyphIds?: string[],
-        options?: { includeUnloaded?: boolean },
-        prefetchedTokenByGlyphId?: ReadonlyMap<string, string>
-    ): void {
-        cloudPluginCatchUpMethods._enqueueGlyphCatchUp.call(
-            this._asCatchUpHost(),
-            glyphIds,
-            options,
-            prefetchedTokenByGlyphId
-        );
-    }
-
-    private _scheduleGlyphCatchUpRetry(glyphIds: string[]): void {
-        cloudPluginCatchUpMethods._scheduleGlyphCatchUpRetry.call(
-            this._asCatchUpHost(),
-            glyphIds
-        );
-    }
-
     private _refreshAssetLimitsAfterCatalogChange(): void {
         const assetId = this.getCurrentAssetIdForSharing();
         if (!assetId) {
@@ -4188,88 +4113,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }
 
         return rawPath.replace(/^\/+/, '') || this.activeAssetId;
-    }
-
-    private _resolveShareAssetId(assetId?: string): string {
-        return cloudPluginSharingMethods._resolveShareAssetId.call(
-            this,
-            assetId
-        );
-    }
-
-    async getShareState(assetId?: string): Promise<CloudShareState> {
-        return cloudPluginSharingMethods.getShareState.call(this, assetId);
-    }
-
-    async inviteUser(
-        email: string,
-        role: 'editor' | 'viewer',
-        assetId?: string
-    ): Promise<{
-        invitation: CloudAssetInvitation;
-        inviteUrl?: string;
-    }> {
-        return cloudPluginSharingMethods.inviteUser.call(
-            this,
-            email,
-            role,
-            assetId
-        );
-    }
-
-    async createOwnershipTransfer(
-        email: string,
-        previousOwnerRole: 'editor' | 'viewer' | 'remove',
-        assetId?: string
-    ): Promise<{
-        ownershipTransfer: CloudOwnershipTransfer;
-        transferUrl?: string;
-    }> {
-        return cloudPluginSharingMethods.createOwnershipTransfer.call(
-            this,
-            email,
-            previousOwnerRole,
-            assetId
-        );
-    }
-
-    async cancelOwnershipTransfer(assetId?: string): Promise<void> {
-        return cloudPluginSharingMethods.cancelOwnershipTransfer.call(
-            this,
-            assetId
-        );
-    }
-
-    async revokeInvitation(
-        invitationId: string,
-        assetId?: string
-    ): Promise<void> {
-        return cloudPluginSharingMethods.revokeInvitation.call(
-            this,
-            invitationId,
-            assetId
-        );
-    }
-
-    async updateMemberRole(
-        userId: string,
-        role: 'editor' | 'viewer',
-        assetId?: string
-    ): Promise<void> {
-        return cloudPluginSharingMethods.updateMemberRole.call(
-            this,
-            userId,
-            role,
-            assetId
-        );
-    }
-
-    async removeMember(userId: string, assetId?: string): Promise<void> {
-        return cloudPluginSharingMethods.removeMember.call(
-            this,
-            userId,
-            assetId
-        );
     }
 
     syncCatalogGlyphCount(): void {
@@ -4652,77 +4495,6 @@ export class CloudPlugin extends FilesystemPlugin {
      *  6. Bootstrap the real bridge from the synced Yjs state after
      *     `fontModelReady`, then rebind the adapter to it.
      */
-    async openAsset(assetId: string): Promise<void> {
-        return cloudPluginOpenMethods.openAsset.call(
-            this as unknown as CloudPluginOpenHost,
-            assetId
-        );
-    }
-
-    async saveAs(name: string): Promise<string> {
-        return cloudPluginSaveAsMethods.saveAs.call(this, name);
-    }
-
-    async connectToRoom(assetId: string): Promise<void> {
-        return cloudPluginLiveMethods.connectToRoom.call(this, assetId);
-    }
-
-    async connectToRoomWithToken(
-        assetId: string,
-        token: string,
-        roomUrl: string
-    ): Promise<void> {
-        return cloudPluginLiveMethods.connectToRoomWithToken.call(
-            this,
-            assetId,
-            token,
-            roomUrl
-        );
-    }
-
-    disconnectFromRoom(): void {
-        cloudPluginLiveMethods.disconnectFromRoom.call(this);
-    }
-
-    async measureCloudSeedBatch(
-        assetName: string,
-        concurrency: number,
-        options?: { transport?: 'auto' | 'pack' | 'per-shard' }
-    ): Promise<{
-        assetId: string;
-        seedMs: number;
-        shardCount: number;
-        byteLength: number;
-        documentIds: string[];
-        glyphCount: number;
-    }> {
-        return cloudPluginMeasureMethods.measureCloudSeedBatch.call(
-            this,
-            assetName,
-            concurrency,
-            options
-        );
-    }
-
-    async measureCloudHydrateBatch(
-        assetId: string,
-        documentIds: string[],
-        concurrency: number,
-        options?: { transport?: 'auto' | 'pack' | 'per-shard' }
-    ): Promise<{
-        hydrateMs: number;
-        loaded: number;
-        byteLength: number;
-    }> {
-        return cloudPluginMeasureMethods.measureCloudHydrateBatch.call(
-            this,
-            assetId,
-            documentIds,
-            concurrency,
-            options
-        );
-    }
-
     private _disconnectCurrent(options?: {
         preserveOpeningState?: boolean;
     }): void {
@@ -4734,9 +4506,7 @@ export class CloudPlugin extends FilesystemPlugin {
             (this._openAssetState.kind === 'retry-scheduled' ||
                 this._openAssetState.kind === 'retrying')
         ) {
-            cloudPluginOpenMethods._cancelOpenRetry.call(
-                this as unknown as CloudPluginOpenHost
-            );
+            this._cancelOpenRetry();
         }
         this._lastPreparedSeed = null;
         this._assetLimitsEpoch += 1;
@@ -4785,19 +4555,14 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         this._readOnlyEngine = null;
         this._offlineEditLimit.reset();
-        this._openGeneration += 1;
-        if (preserveOpeningState) {
-            if (
-                this._openAssetState.kind === 'opening' ||
-                this._openAssetState.kind === 'retrying'
-            ) {
-                this._openAssetState.generation = this._openGeneration;
-            }
-        } else if (this._openAssetState.kind === 'opening') {
+        const nextGeneration = this._openAssetState.generation + 1;
+        if (!preserveOpeningState && this._openAssetState.kind === 'opening') {
             this._openAssetState = {
                 kind: 'idle',
-                generation: this._openGeneration
+                generation: nextGeneration
             };
+        } else {
+            this._openAssetState.generation = nextGeneration;
         }
         this._hydrationGeneration += 1;
         if (this._overviewHydrationState.kind === 'hydrating') {
@@ -5620,12 +5385,89 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 }
 
-Object.assign(CloudPlugin.prototype, {
-    _openAssetInternal: cloudPluginOpenMethods._openAssetInternal,
-    _scheduleOpenRetry: cloudPluginOpenMethods._scheduleOpenRetry,
-    _cancelOpenRetry: cloudPluginOpenMethods._cancelOpenRetry,
-    _authFailureIsUnreachableBackend:
-        cloudPluginOpenMethods._authFailureIsUnreachableBackend,
-    _finalizeCurrentFontAsSavedCloudAsset:
-        cloudPluginOpenMethods._finalizeCurrentFontAsSavedCloudAsset
-});
+export interface CloudPlugin {
+    openAsset(assetId: string): Promise<void>;
+    saveAs(name: string): Promise<string>;
+    connectToRoom(assetId: string): Promise<void>;
+    connectToRoomWithToken(
+        assetId: string,
+        token: string,
+        roomUrl: string
+    ): Promise<void>;
+    disconnectFromRoom(): void;
+    measureCloudSeedBatch(
+        assetName: string,
+        concurrency: number,
+        options?: { transport?: 'auto' | 'pack' | 'per-shard' }
+    ): Promise<{
+        assetId: string;
+        seedMs: number;
+        shardCount: number;
+        byteLength: number;
+        documentIds: string[];
+        glyphCount: number;
+    }>;
+    measureCloudHydrateBatch(
+        assetId: string,
+        documentIds: string[],
+        concurrency: number,
+        options?: { transport?: 'auto' | 'pack' | 'per-shard' }
+    ): Promise<{
+        hydrateMs: number;
+        loaded: number;
+        byteLength: number;
+    }>;
+    getShareState(assetId?: string): Promise<CloudShareState>;
+    inviteUser(
+        email: string,
+        role: 'editor' | 'viewer',
+        assetId?: string
+    ): Promise<{ invitation: CloudAssetInvitation; inviteUrl?: string }>;
+    createOwnershipTransfer(
+        email: string,
+        previousOwnerRole: 'editor' | 'viewer' | 'remove',
+        assetId?: string
+    ): Promise<{
+        ownershipTransfer: CloudOwnershipTransfer;
+        transferUrl?: string;
+    }>;
+    cancelOwnershipTransfer(assetId?: string): Promise<void>;
+    revokeInvitation(invitationId: string, assetId?: string): Promise<void>;
+    updateMemberRole(
+        userId: string,
+        role: 'editor' | 'viewer',
+        assetId?: string
+    ): Promise<void>;
+    removeMember(userId: string, assetId?: string): Promise<void>;
+    _resolveShareAssetId(assetId?: string): string;
+    _cancelOpenRetry(): void;
+    _syncGlyphCatchUpFromCommittedChange: CommittedChangeListener;
+    _catchUpFromCoreRevisionMap(extraUnloadedIds?: string[]): void;
+    _catchUpMissingCatalogGlyphs(): void;
+    _editingSubsetGlyphIdsForCatchUp(bridge: PatchSyncEngine): string[];
+    _staleGlyphIdsForCatchUp(
+        bridge: PatchSyncEngine,
+        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
+    ): string[];
+    _glyphIdEligibleForCatchUp(
+        bridge: PatchSyncEngine,
+        glyphId: string,
+        subsetIds: ReadonlySet<string> | string[]
+    ): boolean;
+    _enqueueGlyphCatchUp(
+        glyphIds?: string[],
+        options?: { includeUnloaded?: boolean },
+        prefetchedTokenByGlyphId?: ReadonlyMap<string, string>
+    ): void;
+    _scheduleGlyphCatchUpRetry(glyphIds: string[]): void;
+}
+
+Object.assign(
+    CloudPlugin.prototype,
+    cloudPluginCatchUpMethods,
+    cloudPluginSharingMethods,
+    cloudPluginOpenMethods,
+    cloudPluginSaveAsMethods,
+    cloudPluginLiveMethods,
+    cloudPluginMeasureMethods
+);

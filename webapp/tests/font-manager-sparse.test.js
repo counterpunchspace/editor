@@ -270,4 +270,60 @@ describe('FontManager sparse hydration', () => {
 
         expect(plugin.ensureSparseHydration).toHaveBeenCalledTimes(1);
     });
+
+    test('FG-1: invalidateSparseHydrationCoverage clears cached coverage and non-resident sparse glyphs bypass early return', async () => {
+        const resident = new Set(['a', 'p', 'q']);
+        const plugin = {
+            activeAssetId: 'asset-1',
+            ensureSparseHydration: jest.fn(async (req) => {
+                for (const name of req.glyphNames || []) {
+                    resident.add(name);
+                }
+                return [...resident];
+            })
+        };
+        const previousBridge = window.patchSyncEngine;
+        window.cloudPlugin = plugin;
+        window.patchSyncEngine = {
+            hasSparseWorkingSet: () => true,
+            isSparseWorkingGlyphName: (name) => resident.has(name)
+        };
+        const host = {
+            currentFont: { changeVersion: 9 },
+            _sparseHydrationState: { kind: 'idle' },
+            resetSparseHydrationState: fontManager.resetSparseHydrationState,
+            invalidateSparseHydrationCoverage:
+                fontManager.invalidateSparseHydrationCoverage,
+            isHydrationSparse() {
+                return true;
+            },
+            resolveEditingTextForCompile() {
+                return 'apq';
+            },
+            getLiveVisibleGlyphNames() {
+                return ['a', 'p', 'q'];
+            }
+        };
+
+        try {
+            await fontManager.ensureSparseHydrationForCompile.call(host);
+            expect(plugin.ensureSparseHydration).toHaveBeenCalledTimes(1);
+
+            // Second call with all glyphs still resident hits coverage cache.
+            await fontManager.ensureSparseHydrationForCompile.call(host);
+            expect(plugin.ensureSparseHydration).toHaveBeenCalledTimes(1);
+
+            // Unloading a glyph in patchSyncEngine must bypass stale coverage.
+            resident.delete('p');
+            await fontManager.ensureSparseHydrationForCompile.call(host);
+            expect(plugin.ensureSparseHydration).toHaveBeenCalledTimes(2);
+
+            // Explicit invalidation also forces re-hydration on next compile.
+            host.invalidateSparseHydrationCoverage();
+            await fontManager.ensureSparseHydrationForCompile.call(host);
+            expect(plugin.ensureSparseHydration).toHaveBeenCalledTimes(3);
+        } finally {
+            window.patchSyncEngine = previousBridge;
+        }
+    });
 });

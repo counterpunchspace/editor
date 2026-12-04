@@ -69,7 +69,6 @@ describe('Mega-Round 3 sync & model audit fixes', () => {
                 501 + i
             );
             engine.endTransaction();
-            engine.advanceBroadcastLogCursor(engine.getChangeLog().length);
         }
         expect(engine.getChangeLog()).toHaveLength(2000);
         const beforeItems = buildHistoryStackItems(engine.getChangeLog(), {
@@ -81,8 +80,8 @@ describe('Mega-Round 3 sync & model audit fixes', () => {
             'Width 1999'
         );
 
-        // Appending one more entry triggers _trimChangeLogIfNeeded (2001 -> 2000).
-        // Without cache invalidation, length stays 2000 and the new entry is invisible.
+        // Appending one more entry triggers _trimChangeLogIfNeeded (2001 -> 2000)
+        // in local/non-cloud sessions without any separate broadcast cursor.
         engine.beginTransaction('Width 2000', null, {
             compileChangeSource: 'test-sync',
             compileEditType: null
@@ -94,7 +93,6 @@ describe('Mega-Round 3 sync & model audit fixes', () => {
             2501
         );
         engine.endTransaction();
-        engine.advanceBroadcastLogCursor(engine.getChangeLog().length);
 
         expect(engine.getChangeLog()).toHaveLength(2000);
         const afterItems = buildHistoryStackItems(engine.getChangeLog(), {

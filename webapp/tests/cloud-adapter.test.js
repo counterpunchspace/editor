@@ -2012,11 +2012,10 @@ describe('CloudAdapter outbound updates', () => {
         adapter.disconnect();
     });
 
-    it('advances the broadcast cursor when an incremental update is durably acked', async () => {
+    it('clears pending durability state when an incremental update is durably acked', async () => {
         ensureTestWebSocketOpen();
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         const localUpdate = new Uint8Array([1, 2, 3, 4]);
-        const advanceBroadcastLogCursor = jest.fn();
         const collaborationMessage = makeLiveCollabMessage({
             transactionId: 4,
             transactionLabel: 'Drag',
@@ -2026,7 +2025,6 @@ describe('CloudAdapter outbound updates', () => {
         adapter._bridge = {
             onLocalUpdate: jest.fn(),
             offLocalUpdate: jest.fn(),
-            advanceBroadcastLogCursor,
             getFullState: jest.fn()
         };
         adapter._ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
@@ -2055,7 +2053,6 @@ describe('CloudAdapter outbound updates', () => {
         );
         await flushCloudIo(adapter);
 
-        expect(advanceBroadcastLogCursor).toHaveBeenCalledWith(1);
         expect(adapter._pendingDurabilityMessages).toEqual([]);
         expect(adapter.pendingSyncCount).toBe(0);
         adapter.disconnect();

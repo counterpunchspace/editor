@@ -1495,8 +1495,6 @@ export class OutlineEditor {
         glyphName: string;
         layerId: string;
     }> = [];
-    /** Monotonic preview generation; stale funnel stages must not compile. */
-    private _liveSidebearingPreviewGeneration: number = 0;
     /** rAF handle for paint-only frames owned by a returning preview compile. */
     private _sidebearingPaintFrame: number | null = null;
     private readonly _sidebearingPreviewGate = new CascadePreviewGate<void>();
@@ -1546,7 +1544,6 @@ export class OutlineEditor {
         glyphName: string;
         layerId: string;
     }> = [];
-    private _liveAnchorPreviewGeneration: number = 0;
     private _anchorAffectedGlyphNames: Set<string> = new Set();
     private livePreviewEditFunnel = new LiveDragEditFunnel();
     private get liveDragEditFunnel(): LiveDragEditFunnel {
@@ -5963,7 +5960,6 @@ export class OutlineEditor {
             ...this._lastLiveAnchorRecomposeTargets,
             ...closure.recomposeTargets
         ]);
-        this._liveAnchorPreviewGeneration++;
         return closure.allTargets.length > 0;
     }
 
@@ -6224,8 +6220,6 @@ export class OutlineEditor {
         this._lastLiveSidebearingWidthGlyphNames = new Set();
         this._pendingSidebearingCommitSync = null;
         this._lastLiveAnchorPreviewTargets = [];
-        this._liveSidebearingPreviewGeneration = 0;
-        this._liveAnchorPreviewGeneration = 0;
         if (this._sidebearingPaintFrame !== null) {
             cancelAnimationFrame(this._sidebearingPaintFrame);
             this._sidebearingPaintFrame = null;
@@ -16163,76 +16157,8 @@ export class OutlineEditor {
     }
 
     private findClosestPathSegmentHit(): PathSegmentHit | null {
-        const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        if (!currentDrawingData?.shapes) {
-            return null;
-        }
-
         const { glyphX, glyphY } = this.transformMouseToComponentSpace();
-        const hitRadius =
-            10 / Math.max(this.glyphCanvas.viewportManager?.scale ?? 1, 0.001);
-        let bestHit: PathSegmentHit | null = null;
-        let bestDistance = Infinity;
-        let pathIndex = 0;
-
-        currentDrawingData.shapes.forEach(
-            (shape: Babelfont.Shape, shapeIndex: number) => {
-                const contour = getEditableContour(shape);
-                if (!contour || contour.nodes.length < 2) {
-                    return;
-                }
-
-                const descriptors = Drawing.getPathSegmentDescriptors({
-                    nodes: contour.nodes,
-                    closed: contour.closed
-                });
-
-                descriptors.forEach((descriptor) => {
-                    let projection: PathSegmentHit['projection'] | null = null;
-
-                    if (descriptor.type === 'line') {
-                        projection = projectPointOntoLine(
-                            { x: glyphX, y: glyphY },
-                            descriptor.points[0],
-                            descriptor.points[1]
-                        );
-                    } else {
-                        const projected = new Bezier(descriptor.points).project(
-                            {
-                                x: glyphX,
-                                y: glyphY
-                            }
-                        );
-                        projection = {
-                            x: projected.x,
-                            y: projected.y,
-                            t: clampUnitInterval(projected.t ?? 0),
-                            distance: projected.d ?? Infinity
-                        };
-                    }
-
-                    if (!projection || projection.distance > hitRadius) {
-                        return;
-                    }
-
-                    if (projection.distance >= bestDistance) {
-                        return;
-                    }
-
-                    bestDistance = projection.distance;
-                    bestHit = {
-                        shapeIndex,
-                        pathIndex,
-                        descriptor,
-                        projection
-                    };
-                });
-
-                pathIndex += 1;
-            }
-        );
-
-        return bestHit;
+        return this.findClosestPathSegmentHitAt({ x: glyphX, y: glyphY });
     }
 
     private isNodeInSelection(
@@ -20086,9 +20012,6 @@ export class OutlineEditor {
             this._lastLiveSidebearingRecomposeTargets =
                 closure.recomposeTargets;
             this._lastLiveSidebearingWidthGlyphNames = widthGlyphNames;
-            if (this.isDraggingSidebearing) {
-                this._liveSidebearingPreviewGeneration++;
-            }
         }
 
         if (!this.isDraggingSidebearing) {

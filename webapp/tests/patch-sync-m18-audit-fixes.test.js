@@ -145,14 +145,13 @@ describe('Mega-Round 18 sync & model audit fixes', () => {
         engine.destroy();
     });
 
-    test('#1114.2: _trimChangeLogIfNeeded clamps broadcast/local cursors to >= 0', () => {
+    test('#1114.2: _trimChangeLogIfNeeded clamps local cursor to >= 0', () => {
         const fontJson = makeFontJson();
         const engine = new PatchSyncEngine();
         engine.initFromJson(fontJson);
 
-        // Populate enough entries to exceed MAX_CHANGE_LOG_ENTRIES without draining broadcast cursor.
+        // Populate enough entries to exceed MAX_CHANGE_LOG_ENTRIES without draining local cursor.
         const total = 5050;
-        engine._lastBroadcastLogIndex = 0;
         engine._lastLocalUpdateLogIndex = 0;
         for (let i = 0; i < total; i += 1) {
             engine._changeLog.push({
@@ -167,13 +166,12 @@ describe('Mega-Round 18 sync & model audit fixes', () => {
         }
         engine._trimChangeLogIfNeeded();
 
-        expect(engine._lastBroadcastLogIndex).toBe(0);
         expect(engine._lastLocalUpdateLogIndex).toBe(0);
 
-        // getNewChangeLogEntries() must return ALL remaining entries, not a negative slice tail.
+        // _getNewChangeLogEntriesForLocalUpdate() must return ALL remaining entries, not a negative slice tail.
         const remainingLen = engine._changeLog.length;
-        const broadcastEntries = engine.getNewChangeLogEntries();
-        expect(broadcastEntries.length).toBe(remainingLen);
+        const localEntries = engine._getNewChangeLogEntriesForLocalUpdate();
+        expect(localEntries.length).toBe(remainingLen);
 
         engine.destroy();
     });

@@ -6261,7 +6261,7 @@ describe('FontManager open sessions and fontReady', () => {
         jest.useRealTimers();
     });
 
-    test('a second open in the same window releases on its own canvas signal', async () => {
+    test('a second open in the same window releases on its own canvas signal and cancels the superseded open', async () => {
         openTwiceWithCanvasSignalDuringSecondLoad();
         await jest.advanceTimersByTimeAsync(1000);
 
@@ -6269,17 +6269,17 @@ describe('FontManager open sessions and fontReady', () => {
         expect(readySessionIds).toEqual([sessionIds[1]]);
 
         await jest.advanceTimersByTimeAsync(10000);
-        expect(readySessionIds).toEqual([sessionIds[1], sessionIds[0]]);
+        expect(readySessionIds).toEqual([sessionIds[1]]);
     });
 
-    test('opens in a page without animation frames still dispatch fontReady once each', async () => {
+    test('opens in a page without animation frames still dispatch fontReady for the active session', async () => {
         global.requestAnimationFrame = jest.fn();
 
         openTwiceWithCanvasSignalDuringSecondLoad();
         await jest.advanceTimersByTimeAsync(20000);
 
         expect(sessionIds).toHaveLength(2);
-        expect([...readySessionIds].sort()).toEqual([...sessionIds].sort());
+        expect(readySessionIds).toEqual([sessionIds[1]]);
     });
 });
 
@@ -6704,15 +6704,14 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
         const sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
             .mockResolvedValue({ success: true });
-        jest.spyOn(
-            fontCompilation,
-            'compileEditingFromJsonCached'
-        ).mockResolvedValue({
-            result: new Uint8Array([0, 1, 0, 0]),
-            filename: 'editing-font.ttf',
-            time_taken: 2,
-            fontRevisionKey: '43'
-        });
+        const compileSpy = jest
+            .spyOn(fontCompilation, 'compileEditingFromJsonCached')
+            .mockResolvedValue({
+                result: new Uint8Array([0, 1, 0, 0]),
+                filename: 'editing-font.ttf',
+                time_taken: 2,
+                fontRevisionKey: '43'
+            });
 
         fontManager.recordEditingCompileRequestContext('43', {
             changeSource: 'change-bridge-local',
@@ -6723,11 +6722,22 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
         try {
             await fontManager.compileEditingFont('a', [], ['a']);
 
-            expect(sendPreviewSpy).toHaveBeenCalledTimes(1);
-            expect(sendMessageSpy).toHaveBeenCalledWith({
+            expect(sendPreviewSpy).not.toHaveBeenCalled();
+            expect(sendMessageSpy).not.toHaveBeenCalledWith({
                 type: 'clearPreviewDrawingOverlay'
             });
+            expect(compileSpy).toHaveBeenCalledWith(
+                '43',
+                expect.arrayContaining(['a']),
+                expect.objectContaining({
+                    compileFilterOverlay: expect.objectContaining({
+                        changedGlyphs: ['a'],
+                        nonGlyphChangeHints: ['compile-filter']
+                    })
+                })
+            );
         } finally {
+            compileSpy.mockRestore();
             fontCompilation.isInitialized = prevInit;
         }
     });
@@ -6897,6 +6907,116 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
         } finally {
             internalSpy.mockRestore();
             fontManager.workerCacheUpdatePromise = null;
+        }
+    });
+
+    test('CM-4: FontOpenSessionState tracks active startup session and cancelActiveOpenSession resets to idle', () => {
+        const {
+            getFontOpenSessionState,
+            cancelActiveOpenSession,
+            setStartupEditingCompileGateForTests
+        } = require('../js/font-manager');
+
+        cancelActiveOpenSession();
+        expect(getFontOpenSessionState()).toEqual({ kind: 'idle' });
+
+        setStartupEditingCompileGateForTests({
+            active: true,
+            compileCount: 1,
+            compiledSubsetKey: '1\0A'
+        });
+        expect(getFontOpenSessionState()).toMatchObject({
+            kind: 'loading',
+            editingCompileCount: 1,
+            compiledSubsetKey: '1\0A'
+        });
+
+        cancelActiveOpenSession();
+        expect(getFontOpenSessionState()).toEqual({ kind: 'idle' });
+    });
+
+    test('CM-6: compileEditingFont fuses compile-filter drawing updates into compileEditingFromJsonCached without separate overlay round-trips', async () => {
+        const compileFilterHost = require('../js/compile-filter-host');
+        const prepareSpy = jest
+            .spyOn(compileFilterHost, 'prepareCompileFilters')
+            .mockResolvedValueOnce({
+                drawingUpdates: [
+                    {
+                        glyphName: 'A',
+                        layerId: 'layer-1',
+                        layerData: { width: 550, shapes: [] }
+                    }
+                ],
+                features: 'pos A A -20;'
+            });
+        const prevInit = fontCompilation.isInitialized;
+        fontCompilation.isInitialized = true;
+        const saveSpy = jest
+            .spyOn(fontManager, 'saveEditingFontToFileSystem')
+            .mockImplementation(() => undefined);
+        const sendOverlaySpy = jest
+            .spyOn(fontManager, 'sendWorkerPreviewDrawingOverlay')
+            .mockResolvedValue(true);
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({ success: true });
+        const compileSpy = jest
+            .spyOn(fontCompilation, 'compileEditingFromJsonCached')
+            .mockResolvedValueOnce({
+                result: new Uint8Array([0, 1, 0, 0]),
+                filename: 'editing-font.ttf',
+                time_taken: 1,
+                fontRevisionKey: '1'
+            });
+        const json = fontManager.generateEmptyFontJson();
+        const fontData = JSON.parse(json);
+        const opened = {
+            babelfontJson: json,
+            babelfontData: fontData,
+            fontModel: Font.fromData(fontData),
+            name: 'Untitled',
+            path: 'test.babelfont',
+            changeVersion: 1,
+            compileRequestVersion: 1,
+            hasUnsavedChanges: false,
+            isCloudBacked: () => false,
+            syncJsonFromModel: () => {},
+            serializedFontData: () => fontData,
+            serializationEpoch: 1
+        };
+        fontManager.openedFonts = new Map([['cm6-font', opened]]);
+        fontManager.currentFontId = 'cm6-font';
+        fontManager.recordEditingCompileRequestContext('1', {
+            changeSource: 'change-bridge-local',
+            editType: null,
+            dataFreshnessMode: 'authoritative-worker-yjs'
+        });
+
+        try {
+            await fontManager.compileEditingFont(' ', [], ['A']);
+            expect(sendOverlaySpy).not.toHaveBeenCalled();
+            expect(sendMessageSpy).not.toHaveBeenCalledWith(
+                expect.objectContaining({ type: 'clearPreviewDrawingOverlay' })
+            );
+            expect(compileSpy).toHaveBeenCalledWith(
+                '1',
+                expect.any(Array),
+                expect.objectContaining({
+                    usePreviewDrawingOverlay: false,
+                    compileFilterOverlay: expect.objectContaining({
+                        changedGlyphs: ['A'],
+                        nonGlyphChangeHints: ['compile-filter'],
+                        invalidateLayoutClosure: true
+                    })
+                })
+            );
+        } finally {
+            prepareSpy.mockRestore();
+            saveSpy.mockRestore();
+            sendOverlaySpy.mockRestore();
+            sendMessageSpy.mockRestore();
+            compileSpy.mockRestore();
+            fontCompilation.isInitialized = prevInit;
         }
     });
 });

@@ -2052,8 +2052,6 @@ export class PatchSyncEngine {
     private _afterSyncDeferDepth = 0;
     private _afterSyncSkipped = false;
 
-    /** Index into _changeLog marking the last entry broadcast to peers */
-    private _lastBroadcastLogIndex = 0;
     /** Index into _changeLog marking the last entry emitted to local-update listeners */
     private _lastLocalUpdateLogIndex = 0;
     private _glyphRevisionClock = 0;
@@ -13213,7 +13211,6 @@ export class PatchSyncEngine {
                         snapshotsBefore
                     )
                 );
-                this._lastBroadcastLogIndex = this._changeLog.length;
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
             }
             if (remoteCollaborationMessages?.length) {
@@ -15097,7 +15094,6 @@ export class PatchSyncEngine {
         this._changeLog = entries.map((entry) =>
             normalizeChangeLogEntry(entry)
         );
-        this._lastBroadcastLogIndex = this._changeLog.length;
         this._lastLocalUpdateLogIndex = this._changeLog.length;
         invalidateHistoryStateCache(this._changeLog);
         this._historyGlyphNames = null;
@@ -15243,27 +15239,6 @@ export class PatchSyncEngine {
         this._notifyCollaborationLogListeners();
     }
 
-    /**
-     * Get change log entries added since the last call.
-     * Used by WindowSync to piggyback entries on yjs-update messages.
-     */
-    getNewChangeLogEntries(): ChangeLogEntry[] {
-        const entries = this._changeLog.slice(this._lastBroadcastLogIndex);
-        this._lastBroadcastLogIndex = this._changeLog.length;
-        return entries;
-    }
-
-    advanceBroadcastLogCursor(entryCount: number): void {
-        if (!Number.isFinite(entryCount) || entryCount <= 0) {
-            return;
-        }
-
-        this._lastBroadcastLogIndex = Math.min(
-            this._changeLog.length,
-            this._lastBroadcastLogIndex + Math.floor(entryCount)
-        );
-    }
-
     private _getNewChangeLogEntriesForLocalUpdate(): ChangeLogEntry[] {
         const entries = this._changeLog.slice(this._lastLocalUpdateLogIndex);
         this._lastLocalUpdateLogIndex = this._changeLog.length;
@@ -15278,7 +15253,6 @@ export class PatchSyncEngine {
         this._collaboratorDrawingSetTouches = [];
         this._droppedCollaboratorTouchMaxSeq = null;
         this._collaborationLog = [];
-        this._lastBroadcastLogIndex = 0;
         this._lastLocalUpdateLogIndex = 0;
         this._glyphRevisionClock = 0;
         this._resetGlyphRevisionTracking();
@@ -15646,7 +15620,8 @@ export class PatchSyncEngine {
      * drawings written; one the documents already match is skipped.
      */
     writeLivePreviewDrawings(
-        targets: Array<{ glyphName: string; layerId: string }>
+        targets: Array<{ glyphName: string; layerId: string }>,
+        options?: { knownDiffering?: boolean }
     ): Array<{ glyphName: string; layerId: string }> {
         this._assertLocalWriteAllowed('edit');
         const fontModel = (window as Unsafe).fontManager?.currentFont
@@ -15654,6 +15629,7 @@ export class PatchSyncEngine {
         if (!fontModel || !this._fontJson) {
             return [];
         }
+        const knownDiffering = options?.knownDiffering === true;
         // Suspend LRU glyph-doc eviction for the batch so waking >64 target
         // glyphs cannot destroy earlier woken docs before their writes land.
         return this._withGlyphEvictionSuspended(() => {
@@ -15690,8 +15666,9 @@ export class PatchSyncEngine {
                         : modelDrawing
                 ) as Record<string, unknown>;
                 if (
+                    !knownDiffering &&
                     drawingFingerprint(record) ===
-                    drawingFingerprint(fromYDrawing(drawingMap))
+                        drawingFingerprint(fromYDrawing(drawingMap))
                 ) {
                     continue;
                 }
@@ -15784,32 +15761,49 @@ export class PatchSyncEngine {
         });
     }
 
-    /** True when the model shows this drawing other than its document. */
+    /**
+     * True when the model shows this drawing other than its document.
+     * Inspects dormant shards via a short-lived temporary Y.Doc so checking
+     * unchanged composites never wakes or promotes them in the live LRU pool.
+     */
     livePreviewDrawingDiffers(target: {
         glyphName: string;
         layerId: string;
     }): boolean {
         const fontModel = (window as Unsafe).fontManager?.currentFont
             ?.fontModel;
-        const glyphId = this._glyphIdByName.get(target.glyphName);
-        const doc = glyphId ? this._wakeGlyphDoc(glyphId) : undefined;
-        const drawingMap = (
-            doc?.getMap('glyph').get('layers') as Y.Map<unknown> | undefined
-        )?.get(target.layerId);
         const modelDrawing = fontModel
             ?.findGlyph?.(target.glyphName)
             ?.findDrawingById?.(target.layerId);
-        if (!(drawingMap instanceof Y.Map) || !modelDrawing) {
+        const glyphId = this._glyphIdByName.get(target.glyphName);
+        const shard = glyphId ? this._glyphShards.get(glyphId) : undefined;
+        if (!shard || !modelDrawing) {
             return false;
         }
         const record =
             typeof modelDrawing.toJSON === 'function'
                 ? modelDrawing.toJSON()
                 : modelDrawing;
-        return (
-            drawingFingerprint(record) !==
-            drawingFingerprint(fromYDrawing(drawingMap))
-        );
+        const differsFromDoc = (doc: Y.Doc): boolean => {
+            const drawingMap = (
+                doc.getMap('glyph').get('layers') as Y.Map<unknown> | undefined
+            )?.get(target.layerId);
+            return (
+                drawingMap instanceof Y.Map &&
+                drawingFingerprint(record) !==
+                    drawingFingerprint(fromYDrawing(drawingMap))
+            );
+        };
+        if (shard.kind === 'live') {
+            return differsFromDoc(shard.doc);
+        }
+        const tempDoc = new Y.Doc();
+        try {
+            Y.applyUpdate(tempDoc, shard.bytes);
+            return differsFromDoc(tempDoc);
+        } finally {
+            tempDoc.destroy();
+        }
     }
 
     revertLivePreviewDrawings(
@@ -15914,7 +15908,6 @@ export class PatchSyncEngine {
         this._droppedCollaboratorTouchMaxSeq = null;
         this._historyGlyphNames = null;
         this._lastLocalUpdateLogIndex = 0;
-        this._lastBroadcastLogIndex = 0;
         this._notifyChangeLogListeners();
     }
 
@@ -18355,9 +18348,6 @@ export class PatchSyncEngine {
             }
             if (this._lastLocalUpdateLogIndex > index) {
                 this._lastLocalUpdateLogIndex -= 1;
-            }
-            if (this._lastBroadcastLogIndex > index) {
-                this._lastBroadcastLogIndex -= 1;
             }
             for (const touch of this._collaboratorTouches) {
                 if (touch.seq > index) {
@@ -20805,12 +20795,10 @@ export class PatchSyncEngine {
         if (this._changeLog.length <= MAX_CHANGE_LOG_ENTRIES) {
             return;
         }
-        // Only trim entries already emitted and broadcast so pending packet
-        // cursors stay intact, and never split a logical historyItemId group.
-        const maxTrimmable = Math.min(
-            this._lastLocalUpdateLogIndex,
-            this._lastBroadcastLogIndex
-        );
+        // Only trim entries already emitted to local-update listeners so
+        // pending packet cursors stay intact, and never split a logical
+        // historyItemId group.
+        const maxTrimmable = this._lastLocalUpdateLogIndex;
         const targetTrim = this._changeLog.length - MAX_CHANGE_LOG_ENTRIES;
         let cut = Math.min(targetTrim, maxTrimmable);
         if (cut <= 0) {
@@ -20838,10 +20826,6 @@ export class PatchSyncEngine {
         this._lastLocalUpdateLogIndex = Math.max(
             0,
             this._lastLocalUpdateLogIndex - cut
-        );
-        this._lastBroadcastLogIndex = Math.max(
-            0,
-            this._lastBroadcastLogIndex - cut
         );
         this._historyGlyphNames = null;
         if (this._collaboratorTouches.length) {

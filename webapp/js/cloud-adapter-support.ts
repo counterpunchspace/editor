@@ -1755,6 +1755,7 @@ export async function catchUpCloudDocument(options: {
         return ok ? 'applied' : 'stale';
     };
 
+    let stateNotFound = false;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         if (options.signal?.aborted) {
             throw options.signal.reason ?? new Error('aborted');
@@ -1778,7 +1779,7 @@ export async function catchUpCloudDocument(options: {
             return true;
         }
         try {
-            if (!resident) {
+            if (!resident && !stateNotFound) {
                 // An unloaded document holds neither the room's R2 seed
                 // snapshot (`checkpointLogId === 0`) nor any later checkpoint.
                 // Requesting `/live?afterLogId=0` returns only tail rows when
@@ -1793,7 +1794,9 @@ export async function catchUpCloudDocument(options: {
                     refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
                     return true;
                 }
-                if (checkpointOutcome === 'stale') {
+                if (checkpointOutcome === 'not-found') {
+                    stateNotFound = true;
+                } else {
                     lastError = new Error(
                         `Live glyph catch-up revision mismatch for ${options.documentId}`
                     );
@@ -2134,6 +2137,16 @@ const MAX_HTTP_PART_PROGRESS_ENTRIES = 200;
 /** Delays before sending a part again while the room’s tail is full. */
 export const HTTP_PART_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 
+export function retryDelayWithRetryAfterMs(
+    baseMs: number,
+    error: unknown
+): number {
+    return Math.max(
+        baseMs,
+        error instanceof CloudRoomHttpError ? (error.retryAfterMs ?? 0) : 0
+    );
+}
+
 export function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
         if (signal?.aborted) {
@@ -2290,13 +2303,13 @@ export async function publishCloudDocumentUpdate(
             if (attempt >= HTTP_PART_RETRY_DELAYS_MS.length) {
                 throw error;
             }
-            const retryDelayMs = Math.max(
-                HTTP_PART_RETRY_DELAYS_MS[attempt],
-                error instanceof CloudRoomHttpError
-                    ? (error.retryAfterMs ?? 0)
-                    : 0
+            await waitForRetry(
+                retryDelayWithRetryAfterMs(
+                    HTTP_PART_RETRY_DELAYS_MS[attempt],
+                    error
+                ),
+                options.signal
             );
-            await waitForRetry(retryDelayMs, options.signal);
             attempt += 1;
             continue;
         }

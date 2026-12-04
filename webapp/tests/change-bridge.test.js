@@ -8,6 +8,14 @@
  */
 
 const Y = require('yjs');
+
+const testLogCursors = new WeakMap();
+function getTestNewChangeLogEntries(bridge) {
+    const log = bridge.getChangeLog();
+    const prev = testLogCursors.get(bridge) ?? 0;
+    testLogCursors.set(bridge, log.length);
+    return log.slice(prev);
+}
 const {
     PatchSyncEngine: ChangeBridge,
     DrawingInvariantError
@@ -3872,7 +3880,7 @@ describe('Transactions', () => {
 
         receiverBridge.applyRemoteUpdate(
             update,
-            bridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(bridge)
         );
         expect(receiverFontJson.glyphs[0].layers[0].shapes[0].nodes[0].x).toBe(
             125
@@ -3896,7 +3904,7 @@ describe('Transactions', () => {
         );
         receiverBridge.applyRemoteUpdate(
             update,
-            bridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(bridge)
         );
         expect(receiverFontJson.glyphs[0].layers[0].shapes).toHaveLength(
             extraThinShapeCount
@@ -3942,7 +3950,7 @@ describe('Transactions', () => {
         );
         receiverBridge.applyRemoteUpdate(
             update,
-            bridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(bridge)
         );
 
         drawing.shapes[0].nodes[0].x = 225;
@@ -3959,7 +3967,7 @@ describe('Transactions', () => {
         );
         receiverBridge.applyRemoteUpdate(
             update,
-            bridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(bridge)
         );
 
         const paths = bridge
@@ -10581,7 +10589,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(receiverFontJson.glyphs[0].layers).toHaveLength(3);
@@ -11475,7 +11483,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(syncSpy).not.toHaveBeenCalled();
@@ -11519,7 +11527,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(syncSpy).not.toHaveBeenCalled();
@@ -11575,7 +11583,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(syncSpy).not.toHaveBeenCalled();
@@ -11641,7 +11649,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(syncSpy).not.toHaveBeenCalled();
@@ -11670,7 +11678,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(syncSpy).not.toHaveBeenCalled();
@@ -11733,7 +11741,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(
@@ -11780,7 +11788,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(
@@ -12266,7 +12274,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         // A drawing's keyed guide maps are never deleted (a map created
@@ -12332,7 +12340,7 @@ describe('syncGlyphFromJson', () => {
 
         receiverBridge.applyRemoteUpdate(
             lastUpdate,
-            senderBridge.getNewChangeLogEntries()
+            getTestNewChangeLogEntries(senderBridge)
         );
 
         expect(
@@ -12383,7 +12391,7 @@ describe('syncGlyphFromJson', () => {
             null
         );
 
-        const remoteEntries = senderBridge.getNewChangeLogEntries();
+        const remoteEntries = getTestNewChangeLogEntries(senderBridge);
         const changeEntries = remoteEntries.filter(
             (entry) => entry.historyAction === 'change'
         );
@@ -12459,7 +12467,7 @@ describe('syncGlyphFromJson', () => {
             null
         );
 
-        const remoteEntries = senderBridge.getNewChangeLogEntries();
+        const remoteEntries = getTestNewChangeLogEntries(senderBridge);
         const changeEntries = remoteEntries.filter(
             (entry) => entry.historyAction === 'change'
         );
@@ -12551,9 +12559,9 @@ describe('syncGlyphFromJson', () => {
 
         const anchorId = senderBridge.readStoredDrawing('A', 'layer-1')
             .anchors[0].id;
-        const changeEntries = senderBridge
-            .getNewChangeLogEntries()
-            .filter((entry) => entry.historyAction === 'change');
+        const changeEntries = getTestNewChangeLogEntries(senderBridge).filter(
+            (entry) => entry.historyAction === 'change'
+        );
 
         expect(changeEntries.map((entry) => entry.path)).toEqual([
             `glyphs.A:layers.layer-1:anchors.${anchorId}.x`,
@@ -12599,9 +12607,9 @@ describe('syncGlyphFromJson', () => {
         );
 
         const anchorId = bridge.readStoredDrawing('A', 'layer-1').anchors[0].id;
-        const changeEntries = bridge
-            .getNewChangeLogEntries()
-            .filter((entry) => entry.historyAction === 'change');
+        const changeEntries = getTestNewChangeLogEntries(bridge).filter(
+            (entry) => entry.historyAction === 'change'
+        );
 
         expect(changeEntries.map((entry) => entry.path)).toEqual([
             'glyphs.A:layers.layer-1:width',

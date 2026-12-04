@@ -723,5 +723,34 @@ describe('CloudAdapter explicit state machines', () => {
                 window.fontCompilation = prevComp;
             }
         });
+
+        test('FG-2: failed visible reconnect rebaseline preserves needsVisibleRebaseline: true', async () => {
+            const adapter = new CloudAdapter({
+                assetId: 'asset-fg2',
+                documentId: 'font-core'
+            });
+            adapter._ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
+            adapter._transitionInitialSync({
+                kind: 'synced',
+                serverStateApplied: true
+            });
+            adapter._applyStatusToLifecycle('syncing');
+            adapter._markVisibleRebaselineNeeded();
+            expect(adapter.needsVisibleRebaseline).toBe(true);
+
+            jest.spyOn(
+                adapter,
+                '_runVisibleReconnectRebaseline'
+            ).mockRejectedValueOnce(new Error('visible refresh boom'));
+
+            await expect(
+                adapter._maybeMarkInitialSyncConnected()
+            ).rejects.toThrow('visible refresh boom');
+
+            expect(adapter.workerRebaselineState.kind).toBe('idle');
+            expect(adapter.needsVisibleRebaseline).toBe(true);
+            expect(adapter.status).not.toBe('connected');
+            adapter.disconnect();
+        });
     });
 });

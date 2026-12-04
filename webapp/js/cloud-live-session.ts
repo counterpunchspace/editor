@@ -73,6 +73,7 @@ import {
     isTransientRoomHttpAnswer,
     OUTBOUND_ACK_TIMEOUT_MS,
     rememberLoadedDocumentLogCursor,
+    retryDelayWithRetryAfterMs,
     roomTokenExpiresAt,
     type CloudAssetRole
 } from './cloud-adapter-support';
@@ -2567,25 +2568,6 @@ export class CloudLiveSession {
         }
     }
 
-    async persistMutationIntents(
-        documentIds: string[],
-        _intentBytes?: Uint8Array | null
-    ): Promise<boolean> {
-        if (!documentIds.length) {
-            return false;
-        }
-        try {
-            await this._wal.verifyWritable();
-            return true;
-        } catch (error) {
-            console.warn(
-                'CloudLiveSession: mutation intent WAL probe failed:',
-                error
-            );
-            return false;
-        }
-    }
-
     async waitForGlyphAndDepsDurability(): Promise<{
         durable: boolean;
         reason?: string;
@@ -3665,11 +3647,9 @@ export class CloudLiveSession {
                     (error as Error)?.message || error
                 );
             }
-            const delay = Math.max(
+            const delay = retryDelayWithRetryAfterMs(
                 Math.min(60_000, 250 * 2 ** Math.min(outbox.phase.attempts, 8)),
-                error instanceof CloudRoomHttpError
-                    ? (error.retryAfterMs ?? 0)
-                    : 0
+                error
             );
             recordCollabTrace('http-publish-retry', [], {
                 document: documentId,
@@ -5058,17 +5038,6 @@ export class CloudLiveSession {
         if (options.final && result.gap && result.waiting.length) {
             apply(result.waiting[0]);
         }
-    }
-
-    /**
-     * Load the room layout 2 rooms over HTTP. A room joined mid-session (a
-     * peer upgraded the font) syncs its socket from the session's checkpoint
-     * position, which is font-core's, so it needs its own catch-up.
-     */
-    async catchUpLayoutRooms(): Promise<void> {
-        await this._catchUpDocumentsOverHttp(
-            this._options.bridge.layoutDocumentIds?.() ?? []
-        );
     }
 
     /**

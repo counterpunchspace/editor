@@ -2196,7 +2196,8 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
             'patchSyncEngine',
             'windowSync',
             'remoteCascadePreview',
-            'currentFontModel'
+            'currentFontModel',
+            'fontInfoManager'
         ];
         const prev = Object.fromEntries(keys.map((k) => [k, global.window[k]]));
         for (const k of keys) {
@@ -2447,5 +2448,176 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
                 })
         );
         expect(ready.composites?.compileReady).toBe(true);
+    });
+
+    it('verifies +6 explicit state machines in readStateMachineIssuesNow (FG-4)', async () => {
+        const cleanResult = await withWindowState(
+            {
+                windowSync: {
+                    _livePreviewReceiver: { lifecycleState: { kind: 'idle' } }
+                },
+                cloudPlugin: {
+                    activeAssetId: 'asset-1',
+                    catalogSyncState: {
+                        kind: 'idle',
+                        queuedTarget: null,
+                        orphanState: {
+                            assetId: 'asset-1',
+                            known: new Set(),
+                            reconciled: true,
+                            forbidden: false
+                        }
+                    }
+                },
+                fontManager: {
+                    sparseHydrationState: {
+                        kind: 'covered',
+                        covered: { version: 1, text: 'a', glyphs: new Set() }
+                    },
+                    externalReloadState: { kind: 'idle' }
+                },
+                fontInfoManager: {
+                    featureCodeEditState: { kind: 'clean' },
+                    tabRefreshScheduleState: { kind: 'idle' }
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(cleanResult.stateMachineIssues).toEqual([]);
+
+        const dirtyResult = await withWindowState(
+            {
+                windowSync: {
+                    _livePreviewReceiver: {
+                        lifecycleState: { kind: 'active' }
+                    }
+                },
+                cloudPlugin: {
+                    activeAssetId: 'asset-1',
+                    catalogSyncState: {
+                        kind: 'idle',
+                        queuedTarget: null,
+                        orphanState: {
+                            assetId: 'asset-other',
+                            known: new Set(),
+                            reconciled: false,
+                            forbidden: false
+                        }
+                    }
+                },
+                fontManager: {
+                    sparseHydrationState: { kind: 'hydrating' },
+                    externalReloadState: { kind: 'reloading' }
+                },
+                fontInfoManager: {
+                    featureCodeEditState: { kind: 'dirty-debouncing' },
+                    tabRefreshScheduleState: { kind: 'scheduled' }
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(dirtyResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'windowSync.livePreviewReceiver=active',
+                'cloudPlugin.catalogSync.orphan=asset-mismatch',
+                'fontManager.sparseHydration=hydrating',
+                'fontManager.externalReload=reloading',
+                'fontInfoManager.featureCodeEdit=dirty-debouncing',
+                'fontInfoManager.tabRefreshSchedule=scheduled'
+            ])
+        );
+
+        const unreconciledResult = await withWindowState(
+            {
+                cloudPlugin: {
+                    activeAssetId: 'asset-1',
+                    catalogSyncState: {
+                        kind: 'idle',
+                        queuedTarget: null,
+                        orphanState: {
+                            assetId: 'asset-1',
+                            known: new Set(),
+                            reconciled: false,
+                            forbidden: false
+                        }
+                    }
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(unreconciledResult.stateMachineIssues).toEqual([
+            'cloudPlugin.catalogSync.orphan=unreconciled'
+        ]);
+    });
+
+    it('awaits editingFontCompiled in-page for awaitEditingOutlinesMatch (FG-5)', async () => {
+        const listeners = new Map();
+        const bytesOld = new Uint8Array([1]);
+        const bytesNew = new Uint8Array([2]);
+        const hb = {
+            createBlob: (bytes) => ({
+                val: bytes[0],
+                destroy() {}
+            }),
+            createFace: (blob) => ({
+                val: blob.val,
+                destroy() {}
+            }),
+            createFont: (face) => ({
+                setVariations() {},
+                glyphToPath: () => (face.val === 2 ? 'M0,0L10,0Z' : 'M0,0Z'),
+                destroy() {}
+            }),
+            createBuffer: () => ({
+                addText() {},
+                guessSegmentProperties() {},
+                json: () => [{ g: 1, ax: 500 }],
+                destroy() {}
+            }),
+            shape() {}
+        };
+        const expectedJson = JSON.stringify([
+            { path: 'M0,0L10,0Z', advance: 500 }
+        ]);
+        const fakeWindow = {
+            glyphCanvas: { textRunEditor: { hb } },
+            fontManager: { editingFont: bytesOld },
+            addEventListener(type, fn) {
+                listeners.set(type, fn);
+            },
+            removeEventListener(type, fn) {
+                if (listeners.get(type) === fn) {
+                    listeners.delete(type);
+                }
+            }
+        };
+        const result = await withWindowState(fakeWindow, async (page) => {
+            const pending = collectBinaryFacts(page, {
+                skipBinary: true,
+                skipFreshCompile: true,
+                skipSeedHash: true,
+                readOutlines: { text: 'a', location: { wght: 400 } },
+                awaitEditingOutlinesMatch: { expectedJson, timeoutMs: 2000 }
+            });
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            fakeWindow.fontManager.editingFont = bytesNew;
+            listeners.get('editingFontCompiled')?.();
+            return pending;
+        });
+        expect(JSON.stringify(result.compiledOutlines?.editing)).toBe(
+            expectedJson
+        );
     });
 });

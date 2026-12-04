@@ -6793,89 +6793,32 @@ class FontInfoManager {
             return;
         }
 
-        const bridge = window.patchSyncEngine as
-            | {
-                  beginTransaction: (
-                      label: string,
-                      historyTarget?: unknown,
-                      historyMetadata?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }
-                  ) => void;
-                  endTransaction: () => void;
-                  applySyntheticChangeSet: (
-                      label: string,
-                      operations: Array<{
-                          op: 'set' | 'remove';
-                          path: (string | number)[];
-                          oldValue: unknown;
-                          newValue: unknown;
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }>,
-                      options?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                          ignoreRecordingSuppression?: boolean;
-                      }
-                  ) => void;
-                  runWithoutRecording?: <T>(fn: () => T) => T;
-              }
-            | undefined;
-
-        const label = 'Edit font name';
-        if (bridge) {
-            bridge.beginTransaction(label, null, {
-                compileChangeSource: 'font-info',
-                compileEditType: null
-            });
-            try {
-                if (bridge.runWithoutRecording) {
-                    bridge.runWithoutRecording(() =>
-                        this.applyLocalNameFieldValue(key, normalizedNextValue)
+        const isRemove = Object.keys(normalizedNextValue).length === 0;
+        this.commitFontPathChange({
+            label: 'Edit font name',
+            path: ['names', key],
+            remove: isRemove,
+            oldValue:
+                isRemove || Object.keys(previousValue).length > 0
+                    ? { ...previousValue }
+                    : undefined,
+            newValue: isRemove ? undefined : { ...normalizedNextValue },
+            applyLocal: () =>
+                this.applyLocalNameFieldValue(key, normalizedNextValue),
+            markDirtyKey: 'font-info-name',
+            stampOperations: true,
+            omitCallOptions: true,
+            refresh: () => {
+                if (
+                    this.hasPendingModelSyncRefresh('names') &&
+                    this.currentTab === 'names'
+                ) {
+                    requestAnimationFrame(() =>
+                        this.refreshVisibleNamesContent()
                     );
-                } else {
-                    this.applyLocalNameFieldValue(key, normalizedNextValue);
                 }
-
-                bridge.applySyntheticChangeSet(label, [
-                    Object.keys(normalizedNextValue).length === 0
-                        ? {
-                              op: 'remove',
-                              path: ['names', key],
-                              compileChangeSource: 'font-info',
-                              compileEditType: null,
-                              oldValue: { ...previousValue },
-                              newValue: undefined
-                          }
-                        : {
-                              op: 'set',
-                              path: ['names', key],
-                              compileChangeSource: 'font-info',
-                              compileEditType: null,
-                              oldValue:
-                                  Object.keys(previousValue).length > 0
-                                      ? { ...previousValue }
-                                      : undefined,
-                              newValue: { ...normalizedNextValue }
-                          }
-                ]);
-            } finally {
-                bridge.endTransaction();
             }
-        } else {
-            this.applyLocalNameFieldValue(key, normalizedNextValue);
-            const currentFont = window.fontManager?.currentFont;
-            currentFont?.markDirty?.('font-info-name');
-        }
-
-        if (
-            this.hasPendingModelSyncRefresh('names') &&
-            this.currentTab === 'names'
-        ) {
-            requestAnimationFrame(() => this.refreshVisibleNamesContent());
-        }
+        });
     }
 
     /**
@@ -6906,82 +6849,27 @@ class FontInfoManager {
         remove?: boolean;
         markDirtyKey: string;
         refresh?: () => void;
+        stampOperations?: boolean;
+        omitCallOptions?: boolean;
     }) {
-        const bridge = window.patchSyncEngine as
-            | {
-                  beginTransaction: (
-                      label: string,
-                      historyTarget?: unknown,
-                      historyMetadata?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }
-                  ) => void;
-                  endTransaction: () => void;
-                  applySyntheticChangeSet: (
-                      label: string,
-                      operations: Array<{
-                          op: 'set' | 'remove';
-                          path: (string | number)[];
-                          oldValue: unknown;
-                          newValue: unknown;
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }>,
-                      options?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                          ignoreRecordingSuppression?: boolean;
-                      }
-                  ) => void;
-                  runWithoutRecording?: <T>(fn: () => T) => T;
-              }
-            | undefined;
-
-        if (bridge) {
-            bridge.beginTransaction(options.label, null, {
-                compileChangeSource: 'font-info',
-                compileEditType: null
-            });
-            try {
-                if (bridge.runWithoutRecording) {
-                    bridge.runWithoutRecording(() => options.applyLocal());
-                } else {
-                    options.applyLocal();
+        this.commitMultipleFontPathChanges({
+            label: options.label,
+            changes: [
+                {
+                    op: options.remove ? 'remove' : 'set',
+                    path: options.path,
+                    oldValue: options.oldValue,
+                    newValue: options.remove ? undefined : options.newValue
                 }
-
-                bridge.applySyntheticChangeSet(
-                    options.label,
-                    [
-                        options.remove
-                            ? {
-                                  op: 'remove',
-                                  path: options.path,
-                                  oldValue: options.oldValue,
-                                  newValue: undefined
-                              }
-                            : {
-                                  op: 'set',
-                                  path: options.path,
-                                  oldValue: options.oldValue,
-                                  newValue: options.newValue
-                              }
-                    ],
-                    {
-                        compileChangeSource: 'font-info',
-                        compileEditType: null
-                    }
-                );
-            } finally {
-                bridge.endTransaction();
-            }
-        } else {
-            options.applyLocal();
-            const currentFont = window.fontManager?.currentFont;
-            currentFont?.markDirty?.(options.markDirtyKey);
-        }
-
-        options.refresh?.();
+            ],
+            applyLocal: options.applyLocal,
+            markDirtyKey: options.markDirtyKey,
+            refresh: options.refresh,
+            compileChangeSource: 'font-info',
+            compileEditType: null,
+            stampOperations: options.stampOperations,
+            omitCallOptions: options.omitCallOptions
+        });
     }
 
     private commitMultipleFontPathChanges(options: {
@@ -6995,6 +6883,10 @@ class FontInfoManager {
         applyLocal: () => void;
         markDirtyKey: string;
         refresh?: () => void;
+        compileChangeSource?: string | null;
+        compileEditType?: string | null;
+        stampOperations?: boolean;
+        omitCallOptions?: boolean;
     }) {
         const bridge = window.patchSyncEngine as
             | {
@@ -7027,6 +6919,20 @@ class FontInfoManager {
               }
             | undefined;
 
+        const isStation = options.label.includes('station');
+        const compileChangeSource =
+            options.compileChangeSource !== undefined
+                ? options.compileChangeSource
+                : isStation
+                  ? 'station-topology'
+                  : 'font-info';
+        const compileEditType =
+            options.compileEditType !== undefined
+                ? options.compileEditType
+                : isStation
+                  ? 'station-topology'
+                  : null;
+
         if (bridge) {
             bridge.beginTransaction(options.label, null, {
                 compileChangeSource: 'font-info',
@@ -7039,23 +6945,31 @@ class FontInfoManager {
                     options.applyLocal();
                 }
 
-                bridge.applySyntheticChangeSet(
-                    options.label,
-                    options.changes.map((c) => ({
-                        op: c.op ?? 'set',
-                        path: c.path,
-                        oldValue: c.oldValue,
-                        newValue: c.newValue
-                    })),
-                    {
-                        compileChangeSource: options.label.includes('station')
-                            ? 'station-topology'
-                            : 'font-info',
-                        compileEditType: options.label.includes('station')
-                            ? 'station-topology'
-                            : null
-                    }
+                const operations = options.changes.map((c) =>
+                    options.stampOperations
+                        ? {
+                              op: c.op ?? ('set' as const),
+                              path: c.path,
+                              compileChangeSource,
+                              compileEditType,
+                              oldValue: c.oldValue,
+                              newValue: c.newValue
+                          }
+                        : {
+                              op: c.op ?? ('set' as const),
+                              path: c.path,
+                              oldValue: c.oldValue,
+                              newValue: c.newValue
+                          }
                 );
+                if (options.omitCallOptions) {
+                    bridge.applySyntheticChangeSet(options.label, operations);
+                } else {
+                    bridge.applySyntheticChangeSet(options.label, operations, {
+                        compileChangeSource,
+                        compileEditType
+                    });
+                }
             } finally {
                 bridge.endTransaction();
             }
@@ -9114,38 +9028,6 @@ class FontInfoManager {
             return;
         }
 
-        const bridge = window.patchSyncEngine as
-            | {
-                  beginTransaction: (
-                      label: string,
-                      historyTarget?: unknown,
-                      historyMetadata?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }
-                  ) => void;
-                  endTransaction: () => void;
-                  applySyntheticChangeSet: (
-                      label: string,
-                      operations: Array<{
-                          op: 'set' | 'remove';
-                          path: (string | number)[];
-                          oldValue: unknown;
-                          newValue: unknown;
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }>,
-                      options?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                          ignoreRecordingSuppression?: boolean;
-                      }
-                  ) => void;
-                  runWithoutRecording?: <T>(fn: () => T) => T;
-              }
-            | undefined;
-
-        const label = 'Edit font property';
         const normalizedOldValue =
             key === 'version'
                 ? cloneVersionValue(previousValue as [number, number])
@@ -9159,57 +9041,25 @@ class FontInfoManager {
                   ? new Date(nextValue)
                   : nextValue;
 
-        if (bridge) {
-            bridge.beginTransaction(label, null, {
-                compileChangeSource: 'font-info',
-                compileEditType: null
-            });
-            try {
-                if (bridge.runWithoutRecording) {
-                    bridge.runWithoutRecording(() =>
-                        this.applyLocalRootFontFieldValue(key, nextValue)
+        this.commitFontPathChange({
+            label: 'Edit font property',
+            path: [key],
+            remove: nextValue === undefined,
+            oldValue: normalizedOldValue,
+            newValue: normalizedNextValue,
+            applyLocal: () => this.applyLocalRootFontFieldValue(key, nextValue),
+            markDirtyKey: 'font-info-root',
+            refresh: () => {
+                if (
+                    this.hasPendingModelSyncRefresh('general') &&
+                    this.currentTab === 'general'
+                ) {
+                    requestAnimationFrame(() =>
+                        this.refreshVisibleGeneralContent()
                     );
-                } else {
-                    this.applyLocalRootFontFieldValue(key, nextValue);
                 }
-
-                bridge.applySyntheticChangeSet(
-                    label,
-                    [
-                        nextValue === undefined
-                            ? {
-                                  op: 'remove',
-                                  path: [key],
-                                  oldValue: normalizedOldValue,
-                                  newValue: undefined
-                              }
-                            : {
-                                  op: 'set',
-                                  path: [key],
-                                  oldValue: normalizedOldValue,
-                                  newValue: normalizedNextValue
-                              }
-                    ],
-                    {
-                        compileChangeSource: 'font-info',
-                        compileEditType: null
-                    }
-                );
-            } finally {
-                bridge.endTransaction();
             }
-        } else {
-            this.applyLocalRootFontFieldValue(key, nextValue);
-            const currentFont = window.fontManager?.currentFont;
-            currentFont?.markDirty?.('font-info-root');
-        }
-
-        if (
-            this.hasPendingModelSyncRefresh('general') &&
-            this.currentTab === 'general'
-        ) {
-            requestAnimationFrame(() => this.refreshVisibleGeneralContent());
-        }
+        });
     }
 
     private applyLocalCustomOTValue(key: CustomOTFieldKey, nextValue: unknown) {
@@ -9261,98 +9111,26 @@ class FontInfoManager {
             return;
         }
 
-        const bridge = window.patchSyncEngine as
-            | {
-                  beginTransaction: (
-                      label: string,
-                      historyTarget?: unknown,
-                      historyMetadata?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }
-                  ) => void;
-                  endTransaction: () => void;
-                  applySyntheticChangeSet: (
-                      label: string,
-                      operations: Array<{
-                          op: 'set' | 'remove';
-                          path: (string | number)[];
-                          oldValue: unknown;
-                          newValue: unknown;
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }>,
-                      options?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                          ignoreRecordingSuppression?: boolean;
-                      }
-                  ) => void;
-                  runWithoutRecording?: <T>(fn: () => T) => T;
-              }
-            | undefined;
-
-        const label = 'Edit custom OpenType value';
-        const normalizedOldValue = cloneCustomOTFieldValue(previousValue);
-        const normalizedNextValue = cloneCustomOTFieldValue(nextValue);
-
-        if (bridge) {
-            bridge.beginTransaction(label, null, {
-                compileChangeSource: 'font-info',
-                compileEditType: null
-            });
-            try {
-                if (bridge.runWithoutRecording) {
-                    bridge.runWithoutRecording(() =>
-                        this.applyLocalCustomOTValue(key, nextValue)
+        this.commitFontPathChange({
+            label: 'Edit custom OpenType value',
+            path: ['custom_ot_values', key],
+            remove: nextValue === undefined,
+            oldValue: cloneCustomOTFieldValue(previousValue),
+            newValue: cloneCustomOTFieldValue(nextValue),
+            applyLocal: () => this.applyLocalCustomOTValue(key, nextValue),
+            markDirtyKey: 'font-info-custom-ot',
+            stampOperations: true,
+            refresh: () => {
+                if (
+                    this.hasPendingModelSyncRefresh('custom_ot_values') &&
+                    this.currentTab === 'custom_ot_values'
+                ) {
+                    requestAnimationFrame(() =>
+                        this.refreshVisibleCustomOTValuesContent()
                     );
-                } else {
-                    this.applyLocalCustomOTValue(key, nextValue);
                 }
-
-                bridge.applySyntheticChangeSet(
-                    label,
-                    [
-                        nextValue === undefined
-                            ? {
-                                  op: 'remove',
-                                  path: ['custom_ot_values', key],
-                                  compileChangeSource: 'font-info',
-                                  compileEditType: null,
-                                  oldValue: normalizedOldValue,
-                                  newValue: undefined
-                              }
-                            : {
-                                  op: 'set',
-                                  path: ['custom_ot_values', key],
-                                  compileChangeSource: 'font-info',
-                                  compileEditType: null,
-                                  oldValue: normalizedOldValue,
-                                  newValue: normalizedNextValue
-                              }
-                    ],
-                    {
-                        compileChangeSource: 'font-info',
-                        compileEditType: null
-                    }
-                );
-            } finally {
-                bridge.endTransaction();
             }
-        } else {
-            this.applyLocalCustomOTValue(key, nextValue);
-            const currentFont = window.fontManager?.currentFont;
-            currentFont?.markDirty?.('font-info-custom-ot');
-        }
-
-        if (
-            this.hasPendingModelSyncRefresh('custom_ot_values') &&
-            this.currentTab === 'custom_ot_values'
-        ) {
-            requestAnimationFrame(() =>
-                this.refreshVisibleCustomOTValuesContent()
-            );
-        }
+        });
     }
 
     private refreshVisibleFeatureContent() {

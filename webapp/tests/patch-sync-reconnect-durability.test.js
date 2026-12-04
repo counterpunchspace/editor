@@ -254,7 +254,6 @@ describe('taking back a failed undo', () => {
         engine._changeLog = [];
         engine._appendChangeLogEntries([before, undoEntry, after]);
         engine._lastLocalUpdateLogIndex = 3;
-        engine._lastBroadcastLogIndex = 2;
         const notified = jest.fn();
         engine.onChangeLogUpdate(notified);
         notified.mockClear(); // it hears the current log on subscribing
@@ -273,7 +272,6 @@ describe('taking back a failed undo', () => {
             'c-2'
         ]);
         expect(engine._lastLocalUpdateLogIndex).toBe(2);
-        expect(engine._lastBroadcastLogIndex).toBe(1);
         expect(notified).toHaveBeenCalledTimes(1);
         expect(notified.mock.calls[0][0]).toHaveLength(2);
         engine.destroy();

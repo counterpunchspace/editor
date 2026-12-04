@@ -250,7 +250,7 @@ describe('CloudDurableWal', () => {
             'browser’s storage for the site is full'
         );
         expect(wal.health).toBe('unavailable');
-        await wal.verifyWritable();
+        expect(await wal.recover()).toBe(true);
         expect(wal.health).toBe('ready');
         expect(idb.records.size).toBe(1);
         wal.close();

@@ -42,6 +42,7 @@ import {
     isTransientRoomHttpAnswer,
     parseRoomHttpErrorResponse,
     readRoomErrorBodyWithRaw,
+    retryDelayWithRetryAfterMs,
     TRANSIENT_ROOM_HTTP_CODES,
     shardIoConcurrency,
     shardIoTotals,
@@ -902,13 +903,10 @@ export const cloudAdapterShardIoMethods = {
                 if (!retryable) {
                     throw error;
                 }
-                const delayMs = Math.max(
-                    800 * 2 ** attempt,
-                    error instanceof CloudRoomHttpError
-                        ? (error.retryAfterMs ?? 0)
-                        : 0
+                await waitForRetry(
+                    retryDelayWithRetryAfterMs(800 * 2 ** attempt, error),
+                    options?.signal
                 );
-                await waitForRetry(delayMs, options?.signal);
             }
         }
         throw lastError instanceof Error
@@ -989,30 +987,11 @@ export const cloudAdapterShardIoMethods = {
                     candidate.status !== 401 &&
                     candidate.status !== 403
                 ) {
-                    const roomError = await parseRoomHttpErrorResponse(
-                        candidate,
-                        {
-                            documentId: shard.documentId,
-                            message: (status, errorBody) =>
-                                `shard seed failed (${shard.documentId}): ${status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}`
-                        }
-                    );
-                    if (
-                        roomError instanceof CloudRoomHttpError &&
-                        isTransientRoomHttpAnswer(roomError) &&
-                        attempt < 2
-                    ) {
-                        lastError = roomError;
-                        await waitForRetry(
-                            Math.max(
-                                100 * (attempt + 1),
-                                roomError.retryAfterMs ?? 0
-                            ),
-                            options?.signal
-                        );
-                        continue;
-                    }
-                    throw roomError;
+                    throw await parseRoomHttpErrorResponse(candidate, {
+                        documentId: shard.documentId,
+                        message: (status, errorBody) =>
+                            `shard seed failed (${shard.documentId}): ${status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}`
+                    });
                 }
                 response = candidate;
                 break;
@@ -1020,16 +999,17 @@ export const cloudAdapterShardIoMethods = {
                 lastError = error;
                 throwIfAborted(options?.signal);
                 if (
-                    error instanceof CloudRoomHttpError &&
-                    (!isTransientRoomHttpAnswer(error) || attempt >= 2)
+                    error instanceof CloudRefusalError ||
+                    (error instanceof CloudRoomHttpError &&
+                        (!isTransientRoomHttpAnswer(error) || attempt >= 2))
                 ) {
                     throw error;
                 }
-                if (error instanceof CloudRefusalError) {
-                    throw error;
-                }
                 if (attempt < 2) {
-                    await waitForRetry(100 * (attempt + 1), options?.signal);
+                    await waitForRetry(
+                        retryDelayWithRetryAfterMs(100 * (attempt + 1), error),
+                        options?.signal
+                    );
                 }
             }
         }
@@ -1043,14 +1023,9 @@ export const cloudAdapterShardIoMethods = {
             );
         }
         if (response.status === 409) {
-            const conflictBody = await response.text().catch(() => '');
-            let code = '';
-            try {
-                code = String(JSON.parse(conflictBody)?.code || '');
-            } catch {
-                /* not JSON */
-            }
-            if (code === 'seed_digest_conflict') {
+            const { body: conflictJson, rawText: conflictBody } =
+                await readRoomErrorBodyWithRaw(response);
+            if (conflictJson?.code === 'seed_digest_conflict') {
                 throw new Error(
                     `shard seed digest conflict (${shard.documentId})`
                 );
@@ -1248,13 +1223,10 @@ export const cloudAdapterShardIoMethods = {
                 if (!retryable) {
                     throw error;
                 }
-                const delayMs = Math.max(
-                    100 * 2 ** attempt,
-                    error instanceof CloudRoomHttpError
-                        ? (error.retryAfterMs ?? 0)
-                        : 0
+                await waitForRetry(
+                    retryDelayWithRetryAfterMs(100 * 2 ** attempt, error),
+                    options?.signal
                 );
-                await waitForRetry(delayMs, options?.signal);
             }
         }
         throw lastError instanceof Error

@@ -428,12 +428,22 @@ export type CollectBinaryFactsOptions = {
         mode?: 'digest' | 'state' | 'describe';
     };
     /**
-     * When provided, also check all 12 explicit state machines inside the same
+     * When provided, also check all explicit state machines inside the same
      * Playwright evaluate (FG-4), eliminating a separate 5-window IPC pass.
      */
     checkStateMachines?: { expectLinked: boolean };
     /** Only evaluate and return `stateMachineIssues` (used by transient-reconnect poll). */
     onlyStateMachines?: { expectLinked: boolean };
+    /**
+     * When set on `skipBinary && skipFreshCompile`, wait in-page on
+     * `editingFontCompiled` (with a 25ms fallback check) until the shaped
+     * editing outlines match `expectedJson` or `timeoutMs` elapses (FG-5),
+     * eliminating Node-side `expect.poll` CDP round-trips.
+     */
+    awaitEditingOutlinesMatch?: {
+        expectedJson: string;
+        timeoutMs: number;
+    };
 };
 
 /**
@@ -494,7 +504,8 @@ export async function collectBinaryFacts(
             awaitCompileReady,
             readTiles,
             checkStateMachines,
-            onlyStateMachines
+            onlyStateMachines,
+            awaitEditingOutlinesMatch
         }) => {
             const w = window as any;
             const readStateMachineIssuesNow = (
@@ -725,6 +736,16 @@ export async function collectBinaryFacts(
                             `windowSync.livePreviewSender=${livePreviewSender.kind}`
                         );
                     }
+                    const livePreviewReceiver =
+                        ws._livePreviewReceiver?.lifecycleState;
+                    if (
+                        livePreviewReceiver &&
+                        livePreviewReceiver.kind !== 'idle'
+                    ) {
+                        problems.push(
+                            `windowSync.livePreviewReceiver=${livePreviewReceiver.kind}`
+                        );
+                    }
                     const pendingTakeBacks: number =
                         ws._pendingHistoryTakeBacks?.length ?? 0;
                     if (pendingTakeBacks > 0) {
@@ -816,6 +837,30 @@ export async function collectBinaryFacts(
                         problems.push(
                             `cloudPlugin.catalogSync=${catalogSync.kind}${catalogSync.queuedTarget ? '(queued)' : ''}`
                         );
+                    }
+                    const orphanState = catalogSync?.orphanState;
+                    if (orphanState) {
+                        if (
+                            w.cloudPlugin.activeAssetId &&
+                            orphanState.assetId &&
+                            orphanState.assetId !== w.cloudPlugin.activeAssetId
+                        ) {
+                            problems.push(
+                                'cloudPlugin.catalogSync.orphan=asset-mismatch'
+                            );
+                        } else if (orphanState.inFlight) {
+                            problems.push(
+                                'cloudPlugin.catalogSync.orphan=in-flight'
+                            );
+                        } else if (
+                            catalogSync.kind === 'idle' &&
+                            !orphanState.forbidden &&
+                            orphanState.reconciled === false
+                        ) {
+                            problems.push(
+                                'cloudPlugin.catalogSync.orphan=unreconciled'
+                            );
+                        }
                     }
                     const residentClosure =
                         w.cloudPlugin.residentClosureState ??
@@ -1112,6 +1157,23 @@ export async function collectBinaryFacts(
                             );
                         }
                     }
+                    const sparseHydration =
+                        fm.sparseHydrationState ?? fm._sparseHydrationState;
+                    if (
+                        sparseHydration &&
+                        sparseHydration.kind === 'hydrating'
+                    ) {
+                        problems.push(
+                            `fontManager.sparseHydration=${sparseHydration.kind}`
+                        );
+                    }
+                    const externalReload =
+                        fm.externalReloadState ?? fm._externalReloadState;
+                    if (externalReload && externalReload.kind !== 'idle') {
+                        problems.push(
+                            `fontManager.externalReload=${externalReload.kind}`
+                        );
+                    }
                 }
                 const autoCompile = w.autoCompileManager?.getStatus?.() || null;
                 if (autoCompile?.isCurrentRequestFailureLatched === true) {
@@ -1146,6 +1208,26 @@ export async function collectBinaryFacts(
                                 `outlineEditor.${gateName}=${gate.state.kind}`
                             );
                         }
+                    }
+                }
+                const fim = w.fontInfoManager;
+                if (fim) {
+                    const featureCodeEdit =
+                        fim.featureCodeEditState ?? fim._featureCodeEdit;
+                    if (
+                        featureCodeEdit &&
+                        featureCodeEdit.kind === 'dirty-debouncing'
+                    ) {
+                        problems.push(
+                            `fontInfoManager.featureCodeEdit=${featureCodeEdit.kind}`
+                        );
+                    }
+                    const tabRefresh =
+                        fim.tabRefreshScheduleState ?? fim.tabRefreshSchedule;
+                    if (tabRefresh && tabRefresh.kind !== 'idle') {
+                        problems.push(
+                            `fontInfoManager.tabRefreshSchedule=${tabRefresh.kind}`
+                        );
                     }
                 }
                 return problems;
@@ -2230,9 +2312,75 @@ export async function collectBinaryFacts(
                             : {})
                     };
                 }
+                const resolveEditingOutlines = async (
+                    initialBytes: Uint8Array | null,
+                    outlinesSpec: {
+                        text: string;
+                        location: Record<string, number>;
+                    }
+                ): Promise<Array<{ path: string; advance: number }> | null> => {
+                    let latestBytes: Uint8Array | null = initialBytes;
+                    let latestOutlines = latestBytes
+                        ? shapeEditingBytesCached(latestBytes, outlinesSpec)
+                        : null;
+                    if (!awaitEditingOutlinesMatch) {
+                        return latestOutlines;
+                    }
+                    const { expectedJson, timeoutMs } =
+                        awaitEditingOutlinesMatch;
+                    if (
+                        latestOutlines &&
+                        JSON.stringify(latestOutlines) === expectedJson
+                    ) {
+                        return latestOutlines;
+                    }
+                    await new Promise<void>((resolve) => {
+                        let settled = false;
+                        const finish = () => {
+                            if (settled) return;
+                            settled = true;
+                            window.removeEventListener(
+                                'editingFontCompiled',
+                                check
+                            );
+                            clearInterval(pollTimer);
+                            clearTimeout(timeoutTimer);
+                            resolve();
+                        };
+                        const check = () => {
+                            const currentBytes: Uint8Array | null =
+                                w.fontManager?.editingFont ?? null;
+                            if (!currentBytes || currentBytes === latestBytes) {
+                                return;
+                            }
+                            latestBytes = currentBytes;
+                            latestOutlines = shapeEditingBytesCached(
+                                latestBytes,
+                                outlinesSpec
+                            );
+                            if (
+                                JSON.stringify(latestOutlines) === expectedJson
+                            ) {
+                                finish();
+                            }
+                        };
+                        window.addEventListener('editingFontCompiled', check);
+                        const pollTimer = setInterval(check, 25);
+                        const timeoutTimer = setTimeout(
+                            finish,
+                            Math.max(50, timeoutMs)
+                        );
+                        check();
+                    });
+                    return latestOutlines;
+                };
                 const editingBytes: Uint8Array | null =
                     w.fontManager?.editingFont ?? null;
-                if (!hb || !editingBytes || !readOutlines) {
+                if (
+                    !hb ||
+                    !readOutlines ||
+                    (!editingBytes && !awaitEditingOutlinesMatch)
+                ) {
                     w.__fuzzLastShapedEditingFont = null;
                     const tiles = await tilesPromise;
                     return {
@@ -2259,6 +2407,7 @@ export async function collectBinaryFacts(
                 }
                 if (
                     skipIfEditingFontUnchanged &&
+                    !awaitEditingOutlinesMatch &&
                     w.__fuzzLastShapedEditingFont === editingBytes
                 ) {
                     const tiles = await tilesPromise;
@@ -2285,11 +2434,35 @@ export async function collectBinaryFacts(
                 }
                 try {
                     if (skipFreshCompile && skipSeedHash) {
-                        const editingOutlines = shapeEditingBytesCached(
+                        const editingOutlines = await resolveEditingOutlines(
                             editingBytes,
                             readOutlines
                         );
                         const tiles = await tilesPromise;
+                        if (!editingOutlines) {
+                            w.__fuzzLastShapedEditingFont = null;
+                            return {
+                                ...empty,
+                                error: 'not compiled',
+                                compiledOutlines: {
+                                    editing: null,
+                                    fresh: null,
+                                    freshHash: null,
+                                    seedHash: null,
+                                    error: 'not compiled'
+                                },
+                                ...(composites ? { composites } : {}),
+                                ...(tiles ? { tiles } : {}),
+                                ...(checkStateMachines
+                                    ? {
+                                          stateMachineIssues:
+                                              readStateMachineIssuesNow(
+                                                  checkStateMachines
+                                              )
+                                      }
+                                    : {})
+                            };
+                        }
                         return {
                             ...empty,
                             compiledOutlines: {
@@ -2311,19 +2484,43 @@ export async function collectBinaryFacts(
                         };
                     }
                     if (skipFreshCompile) {
+                        const editingOutlines = await resolveEditingOutlines(
+                            editingBytes,
+                            readOutlines
+                        );
                         const documents =
                             w.fontManager.buildWorkerSeedDocumentSet({
                                 copyBytes: false
                             });
                         const seedHashPromise = hashDocumentSet(documents);
-                        const editingOutlines = shapeEditingBytesCached(
-                            editingBytes,
-                            readOutlines
-                        );
                         const [seedHash, tiles] = await Promise.all([
                             seedHashPromise,
                             tilesPromise
                         ]);
+                        if (!editingOutlines) {
+                            w.__fuzzLastShapedEditingFont = null;
+                            return {
+                                ...empty,
+                                error: 'not compiled',
+                                compiledOutlines: {
+                                    editing: null,
+                                    fresh: null,
+                                    freshHash: null,
+                                    seedHash,
+                                    error: 'not compiled'
+                                },
+                                ...(composites ? { composites } : {}),
+                                ...(tiles ? { tiles } : {}),
+                                ...(checkStateMachines
+                                    ? {
+                                          stateMachineIssues:
+                                              readStateMachineIssuesNow(
+                                                  checkStateMachines
+                                              )
+                                      }
+                                    : {})
+                            };
+                        }
                         return {
                             ...empty,
                             compiledOutlines: {
@@ -2331,6 +2528,31 @@ export async function collectBinaryFacts(
                                 fresh: null,
                                 freshHash: null,
                                 seedHash
+                            },
+                            ...(composites ? { composites } : {}),
+                            ...(tiles ? { tiles } : {}),
+                            ...(checkStateMachines
+                                ? {
+                                      stateMachineIssues:
+                                          readStateMachineIssuesNow(
+                                              checkStateMachines
+                                          )
+                                  }
+                                : {})
+                        };
+                    }
+                    if (!editingBytes) {
+                        w.__fuzzLastShapedEditingFont = null;
+                        const tiles = await tilesPromise;
+                        return {
+                            ...empty,
+                            error: 'not compiled',
+                            compiledOutlines: {
+                                editing: null,
+                                fresh: null,
+                                freshHash: null,
+                                seedHash: null,
+                                error: 'not compiled'
                             },
                             ...(composites ? { composites } : {}),
                             ...(tiles ? { tiles } : {}),
@@ -4571,7 +4793,9 @@ export async function collectBinaryFacts(
             awaitCompileReady: options?.awaitCompileReady === true,
             readTiles: options?.readTiles ?? null,
             checkStateMachines: options?.checkStateMachines ?? null,
-            onlyStateMachines: options?.onlyStateMachines ?? null
+            onlyStateMachines: options?.onlyStateMachines ?? null,
+            awaitEditingOutlinesMatch:
+                options?.awaitEditingOutlinesMatch ?? null
         }
     ) as Promise<RawFacts>;
 }

@@ -2296,7 +2296,11 @@ export function createRemoteCascadePreviewHost(
                 glyphNames,
                 stillPending
             );
-            return stale.length ? bridge.writeLivePreviewDrawings(stale) : [];
+            return stale.length
+                ? bridge.writeLivePreviewDrawings(stale, {
+                      knownDiffering: true
+                  })
+                : [];
         },
         listAutomaticLigatureGlyphNames: () => {
             const fontModel = window.currentFontModel;
@@ -2434,51 +2438,6 @@ function syncImmediateUndoOutlineDrawingFromModel(
         gc.render?.();
     }
     return true;
-}
-
-export function waitForEditingFontCompileRevision(
-    targetRevision: number,
-    timeoutMs: number = 4000
-): Promise<void> {
-    if (!Number.isFinite(targetRevision)) {
-        return Promise.resolve();
-    }
-
-    return new Promise((resolve) => {
-        let settled = false;
-        let timeoutId: number | null = null;
-
-        const cleanup = () => {
-            if (timeoutId !== null) {
-                window.clearTimeout(timeoutId);
-            }
-            window.removeEventListener('editingFontCompiled', handler);
-        };
-
-        const finish = () => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            cleanup();
-            resolve();
-        };
-
-        const handler = (event: Event) => {
-            const detail = (event as CustomEvent).detail;
-            const revision = Number(detail?.fontRevisionKey);
-            if (!Number.isFinite(revision) || revision < targetRevision) {
-                return;
-            }
-            finish();
-        };
-
-        timeoutId = window.setTimeout(() => {
-            finish();
-        }, timeoutMs);
-
-        window.addEventListener('editingFontCompiled', handler);
-    });
 }
 
 /**
@@ -3911,6 +3870,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         if (!documentIds.length) {
             return;
         }
+        (window as any).fontManager?.invalidateSparseHydrationCoverage?.();
         void (
             fontCompilation as typeof fontCompilation & {
                 unloadWorkerDocuments?: (ids: string[]) => Promise<void>;

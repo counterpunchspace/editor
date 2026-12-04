@@ -2581,7 +2581,11 @@ export class FontCompilation {
     async sendMessage(
         data: any,
         transfer?: Transferable[],
-        options?: { skipSyncTracking?: boolean }
+        options?: {
+            skipSyncTracking?: boolean;
+            timeoutMs?: number;
+            timeoutMessage?: string;
+        }
     ): Promise<any> {
         if (!this.worker) {
             throw new Error('Worker not initialized');
@@ -2711,8 +2715,16 @@ export class FontCompilation {
         });
 
         const id = requestId;
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
+        const clearRequestTimeout = () => {
+            if (timeoutId !== null) {
+                clearTimeout(timeoutId);
+                timeoutId = null;
+            }
+        };
 
         const wrappedResolve = (value: any) => {
+            clearRequestTimeout();
             const isCurrentEpoch =
                 mutationEpoch === this._workerDocCacheState.epoch &&
                 mutationReplaceEpoch === this._workerDocCacheState.replaceEpoch;
@@ -2752,6 +2764,7 @@ export class FontCompilation {
         };
 
         const wrappedReject = (reason?: any) => {
+            clearRequestTimeout();
             const isCurrentEpoch =
                 mutationEpoch === this._workerDocCacheState.epoch &&
                 mutationReplaceEpoch === this._workerDocCacheState.replaceEpoch;
@@ -2784,6 +2797,20 @@ export class FontCompilation {
             spanId,
             traceContext
         });
+
+        if (typeof options?.timeoutMs === 'number' && options.timeoutMs > 0) {
+            timeoutId = setTimeout(() => {
+                if (this.pendingCompilations.delete(id)) {
+                    timelineSpanEnd(spanId);
+                    wrappedReject(
+                        new Error(
+                            options.timeoutMessage ||
+                                `${messageType} timeout after ${Math.round(options.timeoutMs! / 1000)} seconds`
+                        )
+                    );
+                }
+            }, options.timeoutMs);
+        }
 
         if (messageType === 'storeFontJson' && storeFontJsonFingerprint) {
             this._storeFontJsonState = {
@@ -3307,6 +3334,17 @@ export class FontCompilation {
                     value: number | null;
                 }>;
             };
+            compileFilterOverlay?: {
+                layerUpdates: Array<{
+                    glyphName: string;
+                    layerId: string;
+                    layerData: unknown;
+                }>;
+                changedGlyphs: string[];
+                nonGlyphChangeHints?: string[];
+                layerTargets?: Array<{ glyphName: string; layerId: string }>;
+                invalidateLayoutClosure?: boolean;
+            };
         }
     ): Promise<{
         result: Uint8Array;
@@ -3366,7 +3404,12 @@ export class FontCompilation {
                 _dragActive: requestMeta?.dragActive === true,
                 _compileSource: requestMeta?.compileSource,
                 _usePreviewDrawingOverlay:
-                    requestMeta?.usePreviewDrawingOverlay === true
+                    requestMeta?.usePreviewDrawingOverlay === true,
+                ...(requestMeta?.compileFilterOverlay
+                    ? {
+                          compileFilterOverlay: requestMeta.compileFilterOverlay
+                      }
+                    : undefined)
             };
             const compileResult =
                 requestMeta?.previewOverlay && this.worker
@@ -3492,137 +3535,78 @@ async function requestWorkerFontOpen<T>(
     // JS-side worker document readiness and queued shard replaces up front (CW-30).
     fontCompilation.resetWorkerDocumentTracking();
 
-    const openPromise = new Promise<T>((resolve, reject) => {
-        const id = fontCompilation.compilationId++;
-        let settled = false;
-        const useDirectListeners =
-            !worker.onmessage && typeof worker.addEventListener === 'function';
+    const transferList: Transferable[] = [];
+    const seenBuffers = new Set<Transferable>();
+    const adoptBytes = (
+        value: Uint8Array | string | undefined
+    ): Uint8Array | string | undefined =>
+        value instanceof Uint8Array
+            ? adoptUniqueTransferableBytes(value, seenBuffers, transferList)
+            : value;
+    const adoptEntryMap = (
+        entries?: Record<string, Uint8Array>
+    ): Record<string, Uint8Array> | undefined =>
+        entries
+            ? Object.fromEntries(
+                  Object.entries(entries).map(([key, value]) => [
+                      key,
+                      adoptBytes(value) as Uint8Array
+                  ])
+              )
+            : entries;
 
-        const cleanup = () => {
-            clearTimeout(timeout);
-            fontCompilation.pendingCompilations.delete(id);
-            if (useDirectListeners) {
-                worker.removeEventListener('message', handleMessage);
-                worker.removeEventListener('error', handleError);
-            }
+    const useDirectListeners =
+        !worker.onmessage && typeof worker.addEventListener === 'function';
+    let onDirectMessage: ((e: MessageEvent) => void) | null = null;
+    let onDirectError: ((e: ErrorEvent) => void) | null = null;
+    let directErrorPromise: Promise<never> | null = null;
+    if (useDirectListeners) {
+        onDirectMessage = (e: MessageEvent) => {
+            fontCompilation.handleWorkerMessage(e);
         };
-
-        const resolveOnce = (value: T) => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            cleanup();
-            resolve(value);
-        };
-
-        const rejectOnce = (error: unknown) => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            cleanup();
-            reject(error instanceof Error ? error : new Error(String(error)));
-        };
-
-        const handleResponseData = (data: Record<string, unknown>) => {
-            if (data.error || data.type === 'error') {
-                rejectOnce(
-                    new Error(String(data.error || `${timeoutLabel} failed`))
+        worker.addEventListener('message', onDirectMessage);
+        directErrorPromise = new Promise<never>((_resolve, reject) => {
+            onDirectError = (e: ErrorEvent) => {
+                reject(
+                    new Error(
+                        `${timeoutLabel} worker error: ${e.message || 'unknown error'}`
+                    )
                 );
-                return;
-            }
-            try {
-                resolveOnce(parseResponse(data));
-            } catch (error) {
-                rejectOnce(error);
-            }
-        };
-
-        const handleMessage = (e: MessageEvent) => {
-            if (
-                e.data?.id !== id ||
-                (e.data.type !== messageType && e.data.type !== 'error')
-            ) {
-                return;
-            }
-            handleResponseData(e.data as Record<string, unknown>);
-        };
-
-        const handleError = (e: ErrorEvent) => {
-            rejectOnce(
-                new Error(
-                    `${timeoutLabel} worker error: ${e.message || 'unknown error'}`
-                )
-            );
-        };
-
-        const timeout = setTimeout(() => {
-            rejectOnce(
-                new Error(
-                    `${timeoutLabel} timeout after ${Math.round(timeoutMs / 1000)} seconds`
-                )
-            );
-        }, timeoutMs);
-
-        fontCompilation.pendingCompilations.set(id, {
-            resolve: (data: Record<string, unknown>) =>
-                handleResponseData(data),
-            reject: (reason?: unknown) => rejectOnce(reason),
-            filename,
-            messageType
+            };
+            worker.addEventListener('error', onDirectError);
         });
+    }
 
-        if (useDirectListeners) {
-            worker.addEventListener('message', handleMessage);
-            worker.addEventListener('error', handleError);
+    const sendPromise = fontCompilation.sendMessage(
+        {
+            type: messageType,
+            filename,
+            contents: adoptBytes(contents),
+            packageEntries: adoptEntryMap(packageEntries),
+            projectEntries: adoptEntryMap(projectEntries)
+        },
+        transferList,
+        {
+            timeoutMs,
+            timeoutMessage: `${timeoutLabel} timeout after ${Math.round(timeoutMs / 1000)} seconds`
         }
-
-        try {
-            const transferList: Transferable[] = [];
-            const seenBuffers = new Set<Transferable>();
-            const adoptBytes = (
-                value: Uint8Array | string | undefined
-            ): Uint8Array | string | undefined => {
-                if (!(value instanceof Uint8Array)) {
-                    return value;
-                }
-                return adoptUniqueTransferableBytes(
-                    value,
-                    seenBuffers,
-                    transferList
-                );
-            };
-            const adoptEntryMap = (
-                entries?: Record<string, Uint8Array>
-            ): Record<string, Uint8Array> | undefined => {
-                if (!entries) {
-                    return entries;
-                }
-                const next: Record<string, Uint8Array> = {};
-                for (const [key, value] of Object.entries(entries)) {
-                    next[key] = adoptBytes(value) as Uint8Array;
-                }
-                return next;
-            };
-            const message = {
-                type: messageType,
-                id,
-                filename,
-                contents: adoptBytes(contents),
-                packageEntries: adoptEntryMap(packageEntries),
-                projectEntries: adoptEntryMap(projectEntries)
-            };
-            if (transferList.length > 0) {
-                worker.postMessage(message, transferList);
-            } else {
-                worker.postMessage(message);
+    );
+    const openPromise = (
+        directErrorPromise
+            ? Promise.race([sendPromise, directErrorPromise])
+            : sendPromise
+    )
+        .then((data) => parseResponse(data as Record<string, unknown>))
+        .finally(() => {
+            if (onDirectMessage) {
+                worker.removeEventListener('message', onDirectMessage);
             }
-        } catch (error) {
-            rejectOnce(error);
-        }
-    });
-
+            if (onDirectError) {
+                worker.removeEventListener('error', onDirectError);
+            }
+        });
+    // Suppress unhandled rejection on the losing branch of Promise.race.
+    sendPromise.catch(() => undefined);
     fontCompilation.trackWorkerDocumentSync(openPromise);
     return await openPromise;
 }

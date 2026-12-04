@@ -29,22 +29,24 @@ interface CloudPluginLiveHost {
 }
 
 export const cloudPluginLiveMethods = {
-    async connectToRoom(this: object, assetId: string): Promise<void> {
-        const host = this as CloudPluginLiveHost;
+    async connectToRoom(
+        this: CloudPluginLiveHost,
+        assetId: string
+    ): Promise<void> {
         const bridge = window.patchSyncEngine;
-        host._disconnectCurrent();
-        host._activeAssetId = assetId;
+        this._disconnectCurrent();
+        this._activeAssetId = assetId;
         // Reconnecting the open font: it stays read-only through the token
         // fetch when this user was a viewer (the fetched role decides next).
         if (bridge) {
-            host._readOnlyEngine = bridge;
-            host._syncEngineReadOnly();
+            this._readOnlyEngine = bridge;
+            this._syncEngineReadOnly();
         }
-        void host._fetchAssetLimits(assetId);
+        void this._fetchAssetLimits(assetId);
 
         if (!bridge) {
             console.error('No patchSyncEngine available — load a font first');
-            host._updateConnectionStatus(
+            this._updateConnectionStatus(
                 assetId,
                 'error',
                 'Cloud bridge not ready'
@@ -52,15 +54,15 @@ export const cloudPluginLiveMethods = {
             return;
         }
 
-        const { token, roomUrl } = await host._fetchRoomToken(assetId);
+        const { token, roomUrl } = await this._fetchRoomToken(assetId);
         if (
-            host._activeAssetId !== assetId ||
+            this._activeAssetId !== assetId ||
             window.patchSyncEngine !== bridge
         ) {
             return;
         }
         console.log(`Connecting to room: ${assetId}`);
-        await host._attachLiveSession({
+        await this._attachLiveSession({
             assetId,
             token,
             roomUrl,
@@ -74,24 +76,23 @@ export const cloudPluginLiveMethods = {
      * bypassing the website auth endpoint.
      */
     async connectToRoomWithToken(
-        this: object,
+        this: CloudPluginLiveHost,
         assetId: string,
         token: string,
         roomUrl: string
     ): Promise<void> {
-        const host = this as CloudPluginLiveHost;
         const hostname =
             typeof location !== 'undefined' ? location.hostname : '';
         if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
             throw new Error('Direct room-token connections are disabled');
         }
         const bridge = window.patchSyncEngine;
-        host._disconnectCurrent();
-        host._activeAssetId = assetId;
+        this._disconnectCurrent();
+        this._activeAssetId = assetId;
 
         if (!bridge) {
             console.error('No patchSyncEngine available — load a font first');
-            host._updateConnectionStatus(
+            this._updateConnectionStatus(
                 assetId,
                 'error',
                 'Cloud bridge not ready'
@@ -100,7 +101,7 @@ export const cloudPluginLiveMethods = {
         }
 
         console.log(`Connecting directly to room: ${assetId}`);
-        await host._attachLiveSession({
+        await this._attachLiveSession({
             assetId,
             token,
             roomUrl,
@@ -109,7 +110,7 @@ export const cloudPluginLiveMethods = {
         });
     },
 
-    disconnectFromRoom(this: object): void {
-        (this as CloudPluginLiveHost)._disconnectCurrent();
+    disconnectFromRoom(this: CloudPluginLiveHost): void {
+        this._disconnectCurrent();
     }
 };

@@ -25,21 +25,6 @@ export function adopt_preview_layout_closure_from_last(): boolean;
  */
 export function apply_preview_layer_overlay(layer_updates_json: string, update_metadata_json: string): string;
 
-/**
- * Apply an incremental Yjs binary update (v1 encoding) to the Rust Y.Doc and
- * update the CANONICAL_JSON_CACHE.
- *
- * `update_metadata_json` is a JSON payload produced by the JS side that can
- * contain `changedGlyphs` plus `nonGlyphChangeHints` for top-level edits.
- * When non-empty the function performs a targeted update — only those glyphs
- * are re-serialised from the Y.Doc and replaced in CANONICAL_JSON_CACHE,
- * making drag-step updates cheap even for large fonts.
- * When empty or "[]" the function falls back to a full JSON rebuild from the
- * Y.Doc.
- *
- * Returns a JSON string `{ "changedGlyphs": ["a", …], "changedLayerIds": [] }`
- * that the JS side can use to drive subset-cache replay.
- */
 export function apply_yjs_update(update: Uint8Array, update_metadata_json: string): string;
 
 /**
@@ -561,18 +546,18 @@ export interface InitOutput {
     readonly unload_ydoc_documents: (a: number, b: number) => [number, number, number];
     readonly validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
     readonly version: () => [number, number];
-    readonly add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
-    readonly add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
-    readonly refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
-    readonly reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
-    readonly remove_masters_yjs: (a: number, b: number) => [number, number, number];
     readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
     readonly get_font_features: (a: number, b: number) => [number, number, number, number];
     readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
     readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
     readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
     readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
+    readonly add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
+    readonly add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
+    readonly refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+    readonly reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
+    readonly remove_masters_yjs: (a: number, b: number) => [number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

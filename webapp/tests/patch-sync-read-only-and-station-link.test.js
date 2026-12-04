@@ -222,8 +222,12 @@ describe('a read-only font refuses local writes in the engine', () => {
         sender.onLocalUpdate((next) => {
             update = next;
         });
+        const beforeLen = sender.getChangeLog().length;
         setWidth(sender, 600, 655);
-        receiver.applyRemoteUpdate(update, sender.getNewChangeLogEntries());
+        receiver.applyRemoteUpdate(
+            update,
+            sender.getChangeLog().slice(beforeLen)
+        );
         expect(receiver.getYValue(WIDTH_PATH)).toBe(655);
     });
 

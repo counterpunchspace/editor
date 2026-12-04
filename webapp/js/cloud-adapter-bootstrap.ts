@@ -1,8 +1,8 @@
 import {
     abortSignalWithTimeout,
-    CloudRoomHttpError,
     HYDRATE_PACK_FETCH_TIMEOUT_MS,
     parseRoomHttpErrorResponse,
+    retryDelayWithRetryAfterMs,
     shouldRetryHydrateTransport,
     waitForRetry
 } from './cloud-adapter-support';
@@ -231,13 +231,10 @@ async function fetchCloudShardStateWithRetry<T>(
             ) {
                 throw error;
             }
-            const delayMs = Math.max(
-                100 * 2 ** attempt,
-                error instanceof CloudRoomHttpError
-                    ? (error.retryAfterMs ?? 0)
-                    : 0
+            await waitForRetry(
+                retryDelayWithRetryAfterMs(100 * 2 ** attempt, error),
+                options.signal
             );
-            await waitForRetry(delayMs, options.signal);
         }
     }
 }

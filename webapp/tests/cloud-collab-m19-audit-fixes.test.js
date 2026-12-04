@@ -255,14 +255,12 @@ describe('Mega-Round 19 cloud collab audit fixes', () => {
         });
         adapter._outboundPendingTransactionIds.set(1, ['tx-1']);
         adapter._outboundAckSentAtBySeq.set(1, Date.now());
-        adapter._outboundBroadcastEntryCounts.set(1, 3);
         adapter._outboundAckSentAtBySeq.set(2, Date.now());
 
         adapter.keepUnsentEditsWhileReadOnly();
 
         expect(adapter._outboundPendingTransactionIds.size).toBe(0);
         expect(adapter._outboundAckSentAtBySeq.size).toBe(0);
-        expect(adapter._outboundBroadcastEntryCounts.size).toBe(0);
         adapter.disconnect();
     });
 

@@ -75,19 +75,6 @@ export function apply_preview_layer_overlay(layer_updates_json, update_metadata_
 }
 
 /**
- * Apply an incremental Yjs binary update (v1 encoding) to the Rust Y.Doc and
- * update the CANONICAL_JSON_CACHE.
- *
- * `update_metadata_json` is a JSON payload produced by the JS side that can
- * contain `changedGlyphs` plus `nonGlyphChangeHints` for top-level edits.
- * When non-empty the function performs a targeted update — only those glyphs
- * are re-serialised from the Y.Doc and replaced in CANONICAL_JSON_CACHE,
- * making drag-step updates cheap even for large fonts.
- * When empty or "[]" the function falls back to a full JSON rebuild from the
- * Y.Doc.
- *
- * Returns a JSON string `{ "changedGlyphs": ["a", …], "changedLayerIds": [] }`
- * that the JS side can use to drive subset-cache replay.
  * @param {Uint8Array} update
  * @param {string} update_metadata_json
  * @returns {string}

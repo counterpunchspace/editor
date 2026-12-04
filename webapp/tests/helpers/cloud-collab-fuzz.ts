@@ -3589,6 +3589,10 @@ export async function readCompiledOutlines(
             awaitCleanMs?: number;
         };
         checkStateMachines?: { expectLinked: boolean };
+        awaitEditingOutlinesMatch?: {
+            expectedJson: string;
+            timeoutMs: number;
+        };
     }
 ): Promise<{
     editing: Array<{ path: string; advance: number }> | null;
@@ -3620,7 +3624,8 @@ export async function readCompiledOutlines(
                 ? FUZZ_COMPOSITES.concat(['adieresis.ss01'])
                 : undefined,
         readTiles: options?.readTiles,
-        checkStateMachines: options?.checkStateMachines
+        checkStateMachines: options?.checkStateMachines,
+        awaitEditingOutlinesMatch: options?.awaitEditingOutlinesMatch
     });
     const compiled = raw.compiledOutlines ?? {
         editing: null,

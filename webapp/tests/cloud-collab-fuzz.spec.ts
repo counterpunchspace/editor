@@ -1446,17 +1446,37 @@ test.describe('cloud collaboration fuzz', () => {
                                             outlinePolls++;
                                             // Keep seedHash (~1ms) so we reuse
                                             // `compiled.fresh` while M's model
-                                            // stays unchanged, and re-run full
-                                            // fresh compile if M's seed moved.
+                                            // stays unchanged, and wait in-page
+                                            // on `editingFontCompiled` (FG-5) so
+                                            // M's editing compile resolves on the
+                                            // exact frame without CDP poll jitter.
+                                            const expectedFreshJson =
+                                                !compiled.error &&
+                                                compiled.fresh
+                                                    ? JSON.stringify(
+                                                          compiled.fresh
+                                                      )
+                                                    : null;
                                             const polled = await withinTime(
                                                 readCompiledOutlines(
                                                     window.page,
                                                     {
                                                         skipFreshCompile: true,
                                                         skipIfEditingFontUnchanged:
+                                                            !expectedFreshJson &&
                                                             !compiled.error &&
                                                             compiled.editing !==
-                                                                null
+                                                                null,
+                                                        ...(expectedFreshJson
+                                                            ? {
+                                                                  awaitEditingOutlinesMatch:
+                                                                      {
+                                                                          expectedJson:
+                                                                              expectedFreshJson,
+                                                                          timeoutMs: 2000
+                                                                      }
+                                                              }
+                                                            : {})
                                                     }
                                                 ),
                                                 180000,
@@ -1670,57 +1690,39 @@ test.describe('cloud collaboration fuzz', () => {
                             return;
                         }
                         const prevSeedHash = entry.compiled.seedHash ?? null;
-                        await expect
-                            .poll(
-                                async () => {
-                                    entry.outlinePolls++;
-                                    const polled = await withinTime(
-                                        readCompiledOutlines(
-                                            entry.window.page,
-                                            {
-                                                skipFreshCompile: true,
-                                                skipSeedHash: true,
-                                                skipIfEditingFontUnchanged:
-                                                    !entry.compiled.error &&
-                                                    entry.compiled.editing !==
-                                                        null
-                                            }
-                                        ),
-                                        180000,
-                                        `${entry.window.name}: reading its editing font`
-                                    );
-                                    if (polled.unchanged) {
-                                        return false;
-                                    }
-                                    entry.compiled = polled;
-                                    entry.run = JSON.stringify(
-                                        entry.compiled.editing
-                                    );
-                                    return (
-                                        !entry.compiled.error &&
-                                        entry.run === referenceRun
-                                    );
-                                },
-                                {
-                                    timeout: 60000,
-                                    intervals: [25, 50, 75, 100, 150],
-                                    message: `${label}: compiled outlines in ${entry.window.name} are stale`
+                        // FG-5: wait in-page on `editingFontCompiled` so
+                        // lagging peers resolve on the exact frame without
+                        // Node-side `expect.poll` CDP round-trips.
+                        entry.outlinePolls++;
+                        const awaited = await withinTime(
+                            readCompiledOutlines(entry.window.page, {
+                                skipFreshCompile: true,
+                                skipSeedHash: true,
+                                awaitEditingOutlinesMatch: {
+                                    expectedJson: referenceRun,
+                                    timeoutMs: 60000
                                 }
-                            )
-                            .toBe(true)
-                            .catch(async (error) => {
-                                const previews =
-                                    await readPendingCascadePreviews(
-                                        entry.window.page
-                                    );
-                                const why = `${await diagnoseStaleCompile(entry.window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
-                                record(
-                                    `${label}: ${entry.window.name} stale compile: ${why}`
-                                );
-                                throw new Error(
-                                    `${error instanceof Error ? error.message : String(error)}\n${why}\n${entry.compiled.error ?? ''}\nediting ${entry.run}\nref     ${referenceRun}`
-                                );
-                            });
+                            }),
+                            180000,
+                            `${entry.window.name}: awaiting its editing font`
+                        );
+                        entry.compiled = awaited;
+                        entry.run = JSON.stringify(entry.compiled.editing);
+                        if (
+                            entry.compiled.error ||
+                            entry.run !== referenceRun
+                        ) {
+                            const previews = await readPendingCascadePreviews(
+                                entry.window.page
+                            );
+                            const why = `${await diagnoseStaleCompile(entry.window.page)}; cascade previews: ${previews.join(', ') || 'none'}`;
+                            record(
+                                `${label}: ${entry.window.name} stale compile: ${why}`
+                            );
+                            throw new Error(
+                                `${label}: compiled outlines in ${entry.window.name} are stale\n${why}\n${entry.compiled.error ?? ''}\nediting ${entry.run}\nref     ${referenceRun}`
+                            );
+                        }
                         // Reuse the seedHash already computed on the converged
                         // model (saving a Playwright IPC + buildWorkerSeedDocumentSet
                         // + SHA-256), or compute it once if the initial read
@@ -1884,7 +1886,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|outlineEditor\.keyboardPreviewCommit=committing)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing)$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -3511,29 +3513,41 @@ test.describe('cloud collaboration fuzz', () => {
                 let windowSnapshots: Array<
                     Awaited<ReturnType<typeof prepOneWindow>>
                 >;
-                if (linkedOpenMainName) {
+                if (linkedOpenMainName && openTargetWindow) {
+                    const childIndex = windows.indexOf(openTargetWindow);
                     const deferredIndex = windows.findIndex(
                         (w) => w.name === linkedOpenMainName
                     );
-                    if (deferredIndex >= 0) {
-                        const firstWaveWindows = windows.filter(
-                            (_, idx) => idx !== deferredIndex
-                        );
-                        const firstWaveSnaps = await Promise.all(
-                            firstWaveWindows.map(prepOneWindow)
-                        );
-                        const deferredSnap = await prepOneWindow(
-                            windows[deferredIndex]
-                        );
-                        windowSnapshots = [];
-                        let waveIdx = 0;
+                    if (childIndex >= 0 && deferredIndex >= 0) {
+                        // FG-6: per-pair chain `openTarget -> mainOf(openTarget)`
+                        // runs concurrently with the 3 independent windows so
+                        // `M`/`I` never waits behind unrelated window settles.
+                        const results = new Array<
+                            Awaited<ReturnType<typeof prepOneWindow>>
+                        >(windows.length);
+                        const tasks: Array<Promise<void>> = [
+                            prepOneWindow(windows[childIndex]).then(
+                                async (childSnap) => {
+                                    results[childIndex] = childSnap;
+                                    results[deferredIndex] =
+                                        await prepOneWindow(
+                                            windows[deferredIndex]
+                                        );
+                                }
+                            )
+                        ];
                         for (let idx = 0; idx < windows.length; idx += 1) {
-                            windowSnapshots.push(
-                                idx === deferredIndex
-                                    ? deferredSnap
-                                    : firstWaveSnaps[waveIdx++]
+                            if (idx === childIndex || idx === deferredIndex) {
+                                continue;
+                            }
+                            tasks.push(
+                                prepOneWindow(windows[idx]).then((snap) => {
+                                    results[idx] = snap;
+                                })
                             );
                         }
+                        await Promise.all(tasks);
+                        windowSnapshots = results;
                     } else {
                         windowSnapshots = await Promise.all(
                             windows.map(prepOneWindow)
@@ -9530,6 +9544,94 @@ test.describe('cloud collaboration fuzz', () => {
                         sparseLiveDocCounts.lruSize,
                         'sparse eviction (SY-5): O2 _liveGlyphLruOrder <= MAX_LIVE_GLYPH_DOCS (64) after sparse eviction'
                     ).toBeLessThanOrEqual(64);
+                    // FG-1: verify that an editing compile after sparse
+                    // eviction at unchanged `changeVersion` cleanly re-hydrates
+                    // the evicted glyph instead of hitting a stale
+                    // `FontManager._sparseHydrationState` coverage cache.
+                    const fg1Rehydrate = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const fm = w.fontManager;
+                        const bridge = w.patchSyncEngine;
+                        const targetName = 'reh-ar';
+                        const targetDocId =
+                            bridge?.glyphDocumentIdForName?.(targetName) ??
+                            null;
+                        if (
+                            !fm?.currentFont ||
+                            !bridge ||
+                            !targetDocId ||
+                            typeof fm.ensureSparseHydrationForEditingCompile !==
+                                'function'
+                        ) {
+                            return { skipped: true as const };
+                        }
+                        const targetGlyphId = targetDocId.slice(
+                            'glyph:'.length
+                        );
+                        // Prime coverage cache at current changeVersion.
+                        await fm.ensureSparseHydrationForEditingCompile('', [
+                            targetName
+                        ]);
+                        const versionBefore = fm.currentFont.changeVersion;
+                        const residentBefore =
+                            bridge.hasResidentGlyphDocument?.(targetDocId) ===
+                            true;
+                        // Evict only `reh-ar` without mutating the font so
+                        // `currentFont.changeVersion` stays unchanged.
+                        const keepIds = (
+                            bridge.listLiveGlyphDocumentIds?.() ?? []
+                        )
+                            .map((id: string) => id.slice('glyph:'.length))
+                            .filter((id: string) => id !== targetGlyphId);
+                        const workingBefore =
+                            bridge._sparseWorkingGlyphIds?.has?.(
+                                targetGlyphId
+                            ) === true;
+                        if (workingBefore) {
+                            bridge._sparseWorkingGlyphIds.delete(targetGlyphId);
+                        }
+                        const unloaded =
+                            bridge.unloadCleanGlyphDocuments?.(keepIds) ?? [];
+                        const residentAfterUnload =
+                            bridge.hasResidentGlyphDocument?.(targetDocId) ===
+                            true;
+                        const versionAfterUnload = fm.currentFont.changeVersion;
+                        await fm.ensureSparseHydrationForEditingCompile('', [
+                            targetName
+                        ]);
+                        const residentAfterCompileHydrate =
+                            bridge.hasResidentGlyphDocument?.(targetDocId) ===
+                            true;
+                        return {
+                            skipped: false as const,
+                            residentBefore,
+                            unloadedTarget: unloaded.includes(targetGlyphId),
+                            residentAfterUnload,
+                            versionUnchanged:
+                                versionAfterUnload === versionBefore,
+                            residentAfterCompileHydrate
+                        };
+                    });
+                    expect(
+                        fg1Rehydrate.skipped,
+                        'sparse eviction (FG-1): O2 ran unchanged-changeVersion eviction re-hydration check'
+                    ).toBe(false);
+                    if (!fg1Rehydrate.skipped) {
+                        expect(
+                            fg1Rehydrate.residentBefore,
+                            'sparse eviction (FG-1): reh-ar was resident before eviction'
+                        ).toBe(true);
+                        expect(
+                            fg1Rehydrate.unloadedTarget &&
+                                !fg1Rehydrate.residentAfterUnload &&
+                                fg1Rehydrate.versionUnchanged,
+                            'sparse eviction (FG-1): reh-ar unloaded cleanly at unchanged changeVersion'
+                        ).toBe(true);
+                        expect(
+                            fg1Rehydrate.residentAfterCompileHydrate,
+                            'sparse eviction (FG-1): ensureSparseHydrationForEditingCompile re-hydrated evicted reh-ar at unchanged changeVersion'
+                        ).toBe(true);
+                    }
                 } finally {
                     record('sparse eviction: O2 restores full residency');
                     await o2Page
@@ -10152,6 +10254,224 @@ test.describe('cloud collaboration fuzz', () => {
                     o2PendingAfterSignIn,
                     'sign-out recovery (FG-4/FG-1): O2 WAL backlog drained to zero after sign-in'
                 ).toBe(0);
+                step++;
+            }
+
+            // ── Phase 3g-role-demotion (FG-4): editor → viewer demotion with queued WAL edit ─
+            {
+                const o2Page = windows[2].page;
+                record(
+                    'role demotion (FG-4): O2 queues HTTP edit → 403 + /room-token returns viewer role → read-only-kept WAL preserved → editor credentials restored'
+                );
+                await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                const demotionWidthBefore = Number(
+                    (snapshot.glyphs['beh-ar'] as any)?.M1?.width ?? 0
+                );
+                let live403Left = 1;
+                let viewerTokenIntercepted = false;
+                const isBenignDemotionRouteError = (err: unknown) => {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        msg
+                    );
+                };
+                const toViewerRoleToken = (token: string): string => {
+                    const parts = token.split('.');
+                    if (parts.length !== 3) {
+                        const header = Buffer.from(
+                            JSON.stringify({ alg: 'HS256', typ: 'JWT' })
+                        ).toString('base64url');
+                        const payload = Buffer.from(
+                            JSON.stringify({
+                                role: 'viewer',
+                                exp: Math.floor(Date.now() / 1000) + 900
+                            })
+                        ).toString('base64url');
+                        return `${header}.${payload}.fuzzsig`;
+                    }
+                    const payloadJson = JSON.parse(
+                        Buffer.from(parts[1], 'base64url').toString('utf8')
+                    );
+                    payloadJson.role = 'viewer';
+                    const nextPayload = Buffer.from(
+                        JSON.stringify(payloadJson)
+                    ).toString('base64url');
+                    return `${parts[0]}.${nextPayload}.${parts[2]}`;
+                };
+                const o2Live403Handler = async (route: any) => {
+                    try {
+                        if (
+                            route.request().method() === 'POST' &&
+                            live403Left > 0
+                        ) {
+                            live403Left -= 1;
+                            await route.fulfill({
+                                status: 403,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    error: 'fuzz simulated 403 role demotion on HTTP /live'
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignDemotionRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                const o2ViewerTokenHandler = async (route: any) => {
+                    try {
+                        if (route.request().method() === 'OPTIONS') {
+                            await route.fallback();
+                            return;
+                        }
+                        const response = await route.fetch();
+                        const body = await response.json().catch(() => null);
+                        if (body && typeof body.token === 'string') {
+                            viewerTokenIntercepted = true;
+                            await route.fulfill({
+                                status: response.status(),
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    ...body,
+                                    token: toViewerRoleToken(body.token)
+                                })
+                            });
+                            return;
+                        }
+                        await route.fulfill({ response });
+                    } catch (err) {
+                        if (!isBenignDemotionRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                await o2Page.route('**/live*', o2Live403Handler);
+                await o2Page.route(
+                    '**/api/cloud/assets/*/room-token*',
+                    o2ViewerTokenHandler
+                );
+                try {
+                    const committed = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.('beh-ar')
+                            ?.findDrawingById?.('M1');
+                        if (!bridge || !drawing) {
+                            return false;
+                        }
+                        bridge.beginTransaction(
+                            'Fuzz role-demotion queued HTTP edit',
+                            null,
+                            {
+                                compileChangeSource: 'keyboard-sidebearing',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            drawing.width = (drawing.width ?? 500) + 4;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        return true;
+                    });
+                    expect(
+                        committed,
+                        'role demotion (FG-4): committed non-active beh-ar width edit on O2'
+                    ).toBe(true);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    const lc = session?.sessionLifecycleState;
+                                    const coreAdapter = session?.coreAdapter;
+                                    const wal = session?._wal;
+                                    return {
+                                        lifecycleKind: lc?.kind ?? null,
+                                        writeAccess:
+                                            lc?.kind === 'active'
+                                                ? lc.writeAccess
+                                                : null,
+                                        coreOutboundKind:
+                                            coreAdapter?.outboundQueueState
+                                                ?.kind ?? null,
+                                        walUnpersisted:
+                                            wal?._unpersisted?.size ?? -1,
+                                        walActiveDbOps: wal?._activeDbOps ?? -1
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'role demotion (FG-4): O2 entered read-only with read-only-kept outbound queue and persisted WAL'
+                            }
+                        )
+                        .toEqual({
+                            lifecycleKind: 'active',
+                            writeAccess: 'read-only',
+                            coreOutboundKind: 'read-only-kept',
+                            walUnpersisted: 0,
+                            walActiveDbOps: 0
+                        });
+                    const demotedWalPending = await o2Page.evaluate(
+                        () =>
+                            (window as any).cloudPlugin?._liveSession?._wal
+                                ?.pendingCount ?? 0
+                    );
+                    expect(
+                        demotedWalPending,
+                        'role demotion (FG-4): O2 preserved unsent edit in IndexedDB WAL while read-only'
+                    ).toBeGreaterThan(0);
+                    await expect(
+                        applyFuzzEdit(
+                            o2Page,
+                            { kind: 'width', glyph: 'a', master: 'M1', dw: 2 },
+                            { skipOpen: true, awaitCloud: false }
+                        ),
+                        'role demotion (FG-4): O2 refuses new local edits while demoted to viewer'
+                    ).rejects.toThrow(/read-only/i);
+                } finally {
+                    await o2Page
+                        .unroute('**/live*', o2Live403Handler)
+                        .catch(() => {});
+                    await o2Page
+                        .unroute(
+                            '**/api/cloud/assets/*/room-token*',
+                            o2ViewerTokenHandler
+                        )
+                        .catch(() => {});
+                }
+                expect(
+                    live403Left === 0 && viewerTokenIntercepted,
+                    'role demotion (FG-4): both HTTP 403 and /room-token viewer-role intercepts fired'
+                ).toBe(true);
+                // Restore editor credentials by reopening O2 on a clean session
+                // (replaying the preserved WAL row from IndexedDB to the room).
+                await o2Page.close();
+                const restoredO2 = await openCloudWindow(
+                    ownerSecondContext,
+                    editorHref
+                );
+                await openEditor(restoredO2.page);
+                windows[2].page = restoredO2.page;
+                windows[2].errors = restoredO2.errors;
+                trafficNames.set(restoredO2.page, 'O2');
+                await loadCatalogGlyphs(restoredO2.page);
+                snapshot = await checkAll(
+                    'after O2 role-demotion WAL recovery',
+                    { convergeTimeout: 180000 }
+                );
+                expect(
+                    (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                    'role demotion (FG-4): O2 pre-demotion WAL edit replayed and converged across all 5 windows'
+                ).toBe(demotionWidthBefore + 4);
                 step++;
             }
 

@@ -1135,12 +1135,6 @@ export class CloudDurableWal {
         await this._deleteKeysWithRetry([probe.key]);
     }
 
-    async verifyWritable(): Promise<void> {
-        if (!(await this.recover())) {
-            throw new Error('Cloud write-ahead storage is unavailable');
-        }
-    }
-
     private async _deleteKeys(keys: string[]): Promise<void> {
         this._activeDbOps += 1;
         try {

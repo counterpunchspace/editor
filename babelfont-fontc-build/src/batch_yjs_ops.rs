@@ -2271,19 +2271,21 @@ impl<'doc> GlyphWriteStore<'doc> {
     }
 }
 
-#[wasm_bindgen]
-pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsValue> {
-    let font = get_or_rebuild_font_cache()?;
-    let targets = collect_reinterpolation_targets(&font, master_id)
-        .map_err(|error| JsValue::from_str(&error))?;
-    if targets.is_empty() {
-        return encode_empty_batch(Vec::new());
-    }
-
+fn reinterpolate_targets_yjs(
+    font: &babelfont::Font,
+    targets: Vec<ReinterpolationTarget>,
+    context: &'static str,
+) -> Result<
+    (
+        Option<(Doc, EditRecorder)>,
+        Option<Vec<ClonedGlyphDoc>>,
+        BatchMetadata,
+    ),
+    JsValue,
+> {
     // Every drawing is rebuilt before anything is written: one that cannot
-    // be rebuilt refuses the whole station edit, so it is never applied to
-    // only some drawings.
-    let mut interpolation_stub = interpolation_stub_font(&font, None)?;
+    // be rebuilt refuses the whole edit, so it is never applied partially.
+    let mut interpolation_stub = interpolation_stub_font(font, None)?;
     let regenerated = regenerate_reinterpolation_targets(targets, |target| {
         let glyph = font
             .glyphs
@@ -2306,7 +2308,7 @@ pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsVal
         )
         .map_err(|error| error.as_string().unwrap_or_else(|| format!("{:?}", error)))
     })
-    .map_err(|error| JsValue::from_str(&format!("reinterpolate_master_layers_yjs: {}", error)))?;
+    .map_err(|error| JsValue::from_str(&format!("{}: {}", context, error)))?;
 
     let sharded = glyph_shards_active();
     let core_clone = if sharded {
@@ -2321,11 +2323,7 @@ pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsVal
                 .iter()
                 .map(|(target, _)| target.glyph_name.clone())
                 .collect();
-            GlyphWriteStore::sharded(
-                clone_named_glyph_docs(&names)?,
-                "reinterpolate_master_layers_yjs",
-                "write",
-            )
+            GlyphWriteStore::sharded(clone_named_glyph_docs(&names)?, context, "write")
         }
     };
 
@@ -2351,6 +2349,19 @@ pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsVal
 
     let shard_clones = store.into_shard_clones();
     let metadata = recorder.into_metadata(None, None, None);
+    Ok((core_clone, shard_clones, metadata))
+}
+
+#[wasm_bindgen]
+pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsValue> {
+    let font = get_or_rebuild_font_cache()?;
+    let targets = collect_reinterpolation_targets(&font, master_id)
+        .map_err(|error| JsValue::from_str(&error))?;
+    if targets.is_empty() {
+        return encode_empty_batch(Vec::new());
+    }
+    let (core_clone, shard_clones, metadata) =
+        reinterpolate_targets_yjs(&font, targets, "reinterpolate_master_layers_yjs")?;
     match (core_clone, shard_clones) {
         (None, Some(clones)) => encode_result_packets(encode_glyph_edits(&clones)?, &metadata),
         (Some((_, edits)), None) => encode_batch_outcome(&edits, None, &metadata),
@@ -2368,61 +2379,11 @@ fn build_reinterpolate_layer_batch(
     let font = get_or_rebuild_font_cache()?;
     let target = require_reinterpolation_target(&font, glyph_name, layer_id)
         .map_err(|error| JsValue::from_str(&error))?;
-
-    let mut interpolation_stub = interpolation_stub_font(&font, None)?;
-    let glyph = font
-        .glyphs
-        .get_by_index(target.glyph_index)
-        .ok_or_else(|| {
-            JsValue::from_str(&format!(
-                "Missing glyph index {} for {}",
-                target.glyph_index, target.glyph_name
-            ))
-        })?;
-    let regenerated_value = build_reinterpolated_layer_with_stub(
-        &mut interpolation_stub,
-        glyph,
-        &target.glyph_name,
-        &target.layer,
-        &target.layer_id,
-        target.layer.master.clone(),
-        target.layer.location.clone(),
-        Some(&target.layer_id),
-    )?;
-
-    let sharded = glyph_shards_active();
-    let core_clone = if sharded {
-        None
-    } else {
-        Some(clone_current_ydoc()?)
-    };
-    let mut store = match &core_clone {
-        Some((doc, _)) => GlyphWriteStore::core_from_doc(doc)?,
-        None => {
-            let names = HashSet::from([target.glyph_name.clone()]);
-            GlyphWriteStore::sharded(
-                clone_named_glyph_docs(&names)?,
-                "reinterpolate_layer_yjs",
-                "write",
-            )
-        }
-    };
-
-    let old_value = store
-        .read_layer(&target.glyph_name, &target.layer_id)?
-        .ok_or_else(|| {
-            JsValue::from_str(&format!(
-                "Missing raw Y.Doc layer {}::{} during reinterpolation",
-                target.glyph_name, target.layer_id
-            ))
-        })?;
-    let new_value = merge_reinterpolated_layer(&old_value, regenerated_value);
-    store.upsert_layer(&target.glyph_name, &target.layer_id, &new_value)?;
-
+    let (core_clone, shard_clones, metadata) =
+        reinterpolate_targets_yjs(&font, vec![target], "reinterpolate_layer_yjs")?;
     // A rebuilt drawing equal to the stored one writes nothing: that is
     // a real no-op, answered with an empty update for this glyph's own
     // document, never a refusal.
-    let shard_clones = store.into_shard_clones();
     let (document_id, update) = match (core_clone, shard_clones) {
         (None, Some(clones)) => {
             let clone = &clones[0];
@@ -2431,18 +2392,7 @@ fn build_reinterpolate_layer_batch(
         (Some((_, edits)), None) => (FONT_CORE_DOCUMENT_ID.to_string(), edits.packet()?),
         _ => unreachable!(),
     };
-    let mut recorder = BatchChangeRecorder::default();
-    recorder.record(
-        target.glyph_name,
-        target.layer_id,
-        Some(old_value),
-        Some(new_value),
-    );
-    Ok((
-        document_id,
-        update,
-        recorder.into_metadata(None, None, None),
-    ))
+    Ok((document_id, update, metadata))
 }
 
 #[wasm_bindgen]

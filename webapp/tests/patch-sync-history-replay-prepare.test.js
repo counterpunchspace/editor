@@ -208,14 +208,19 @@ describe('undo that fails part way', () => {
     });
 
     test('linked windows still get the next entry after the taken-back one', () => {
+        const committed = [];
+        engine.onCommittedChange((entries) => {
+            committed.push(...entries);
+        });
         editCoreAndGlyph();
-        engine.getNewChangeLogEntries();
+        committed.length = 0;
         const replayEntry = engine._applyHistoryReplayEntry.bind(engine);
         jest.spyOn(engine, '_applyHistoryReplayEntry').mockImplementation(
             (entry, direction, renames) => {
                 if (direction === 'undo' && entry.path.includes('width')) {
                     // WindowSync took the undo entry with font-core's update.
-                    const broadcast = engine.getNewChangeLogEntries();
+                    const broadcast =
+                        engine._getNewChangeLogEntriesForLocalUpdate();
                     expect(broadcast.map((e) => e.historyAction)).toEqual([
                         'undo'
                     ]);
@@ -226,9 +231,9 @@ describe('undo that fails part way', () => {
         );
         expect(() => engine.undo()).toThrow('glyph write failed');
         engine._applyHistoryReplayEntry.mockRestore();
+        committed.length = 0;
 
         engine.recordChange(['names'], 'familyName', 'Changed', 'Next');
-        const next = engine.getNewChangeLogEntries();
-        expect(next.map((entry) => entry.newValue)).toContain('Next');
+        expect(committed.map((entry) => entry.newValue)).toContain('Next');
     });
 });

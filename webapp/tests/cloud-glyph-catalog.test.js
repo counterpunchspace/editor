@@ -467,14 +467,10 @@ describe('live font-deps updates', () => {
         plugin._activeAssetId = 'live-deps-asset';
         plugin._liveSession = {
             walHealth: 'unavailable',
-            getAccessSnapshot: () => ({}),
-            persistMutationIntents: async () => false
+            getAccessSnapshot: () => ({})
         };
         window.cloudPlugin = plugin;
 
-        expect(await plugin.persistCloudMutationIntent(['font-core'])).toBe(
-            false
-        );
         expect(plugin.canMutateCurrentAsset()).toBe(false);
         expect(() =>
             bridge.syncGlyphFromJson(

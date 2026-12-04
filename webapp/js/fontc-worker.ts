@@ -1293,6 +1293,7 @@ function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
         withProcess(messageTraceContext, 'worker', messageSpanId)
     );
 
+    let stagedCompileFilterOverlayInTurn = false;
     try {
         const kerningOverlay = Array.isArray(data.kerningOverlay)
             ? data.kerningOverlay
@@ -1326,6 +1327,18 @@ function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
                     invalidateLayoutClosure: false
                 });
             }
+        } else if (
+            compilePayload.compileFilterOverlay &&
+            Array.isArray(compilePayload.compileFilterOverlay.layerUpdates) &&
+            compilePayload.compileFilterOverlay.layerUpdates.length > 0
+        ) {
+            // Fused compile-filter drawing overlay: stage synchronously before
+            // the authoritative compile and clear in `finally` inside the same
+            // worker turn so a live drag starting concurrently cannot be wiped.
+            stagePreviewDrawingOverlayInWorker(
+                compilePayload.compileFilterOverlay
+            );
+            stagedCompileFilterOverlayInTurn = true;
         }
 
         timelineMark(
@@ -1555,6 +1568,14 @@ function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
         );
         postWorkerError(data.id, error);
     } finally {
+        if (stagedCompileFilterOverlayInTurn) {
+            resetPreviewOverlaySentinels();
+            try {
+                clear_preview_layer_overlay();
+            } catch {
+                // Best-effort cleanup of single-turn compile-filter overlay.
+            }
+        }
         timelineSpanEnd(compileEditingSpanId);
     }
 }

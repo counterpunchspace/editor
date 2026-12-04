@@ -155,18 +155,108 @@ const console = new Logger('FontManager');
 /** A live stage older than this is not posted to linked windows. */
 const LINKED_PREVIEW_STAGE_MAX_AGE_MS = 1000;
 
-let startupOpenSessionActive = false;
-let startupOpenSessionEditingCompileCount = 0;
-let startupCompiledSubsetKey = '';
+export type FontOpenSessionState =
+    | { kind: 'idle' }
+    | {
+          kind: 'loading';
+          openSessionId: string;
+          path: string;
+          openedAt: number;
+          editingCompileCount: number;
+          compiledSubsetKey: string;
+          canvasReady: boolean;
+          modelLoaded: boolean;
+          interactivityReleased: boolean;
+      }
+    | {
+          kind: 'finalizing';
+          openSessionId: string;
+          path: string;
+          openedAt: number;
+          editingCompileCount: number;
+          compiledSubsetKey: string;
+          interactivityReleased: boolean;
+      };
+
+type InternalFontOpenSessionState =
+    | { kind: 'idle' }
+    | (Exclude<FontOpenSessionState, { kind: 'idle' }> & {
+          spanId: string | null;
+          canvasListener: ((event: Event) => void) | null;
+          timeoutId: number | null;
+      });
+
+let fontOpenSessionState: InternalFontOpenSessionState = { kind: 'idle' };
+
+/** Read-only snapshot of the active `fontLoaded` startup session (for tests). */
+export function getFontOpenSessionState(): Readonly<FontOpenSessionState> {
+    if (fontOpenSessionState.kind === 'idle') {
+        return Object.freeze({ kind: 'idle' as const });
+    }
+    const {
+        spanId: _spanId,
+        canvasListener: _canvasListener,
+        timeoutId: _timeoutId,
+        ...snapshot
+    } = fontOpenSessionState;
+    return Object.freeze(snapshot);
+}
+
+function clearActiveOpenSessionResources(
+    session: Exclude<InternalFontOpenSessionState, { kind: 'idle' }>
+): void {
+    if (session.canvasListener) {
+        window.removeEventListener(
+            'canvasInitialReady',
+            session.canvasListener
+        );
+        session.canvasListener = null;
+    }
+    if (session.timeoutId !== null) {
+        clearTimeout(session.timeoutId);
+        session.timeoutId = null;
+    }
+}
+
+export function cancelActiveOpenSession(): void {
+    if (fontOpenSessionState.kind === 'idle') {
+        return;
+    }
+    const prior = fontOpenSessionState;
+    fontOpenSessionState = { kind: 'idle' };
+    clearActiveOpenSessionResources(prior);
+    if (!prior.interactivityReleased) {
+        window.autoCompileManager?.setStartupBlocked?.(false);
+        endStartupInteractionLock();
+    }
+    if (prior.spanId) {
+        timelineSpanEnd(prior.spanId);
+    }
+}
 
 export function setStartupEditingCompileGateForTests(options: {
     active: boolean;
     compileCount?: number;
     compiledSubsetKey?: string;
 }): void {
-    startupOpenSessionActive = options.active;
-    startupOpenSessionEditingCompileCount = options.compileCount ?? 0;
-    startupCompiledSubsetKey = options.compiledSubsetKey ?? '';
+    cancelActiveOpenSession();
+    if (!options.active) {
+        return;
+    }
+    fontOpenSessionState = {
+        kind: 'loading',
+        openSessionId: 'test-session',
+        path: '',
+        openedAt: 0,
+        editingCompileCount: options.compileCount ?? 0,
+        compiledSubsetKey: options.compiledSubsetKey ?? '',
+        canvasReady: false,
+        modelLoaded: false,
+        interactivityReleased: true,
+        spanId: null,
+        canvasListener: null,
+        timeoutId: null
+    };
 }
 
 /** A Glyphs file format version Counterpunch can save in. */
@@ -1493,6 +1583,11 @@ class FontManager {
 
     private resetSparseHydrationState(): void {
         this._sparseHydrationState = { kind: 'idle' };
+    }
+
+    /** Invalidate cached sparse-hydration coverage after glyphs are unloaded. */
+    invalidateSparseHydrationCoverage(): void {
+        this.resetSparseHydrationState();
     }
 
     /** Current worker mirror health state. */
@@ -4483,11 +4578,26 @@ class FontManager {
                 : currentHydrationState.kind === 'hydrating'
                   ? currentHydrationState.covered
                   : null;
+        const sparseBridge = window.patchSyncEngine as
+            | {
+                  hasSparseWorkingSet?: () => boolean;
+                  isSparseWorkingGlyphName?: (name: string) => boolean;
+              }
+            | undefined;
+        const allCoveredGlyphsResident =
+            !sparseBridge?.hasSparseWorkingSet?.() ||
+            typeof sparseBridge.isSparseWorkingGlyphName !== 'function' ||
+            sortedGlyphNames.every((name) =>
+                sparseBridge.isSparseWorkingGlyphName!(name)
+            );
         if (
             existingCoverage &&
             existingCoverage.version === changeVersion &&
             existingCoverage.text === text &&
-            sortedGlyphNames.every((name) => existingCoverage.glyphs.has(name))
+            sortedGlyphNames.every((name) =>
+                existingCoverage.glyphs.has(name)
+            ) &&
+            allCoveredGlyphsResident
         ) {
             return;
         }
@@ -5139,7 +5249,7 @@ class FontManager {
             canUseIncrementalDirtyDrawingPatch &&
             isMouseDragSource;
         const canSkipCanonicalJsonSyncForStartupCompile =
-            startupOpenSessionActive &&
+            fontOpenSessionState.kind !== 'idle' &&
             (fontCompilation.hasWorkerCacheDocument() ||
                 fontCompilation.hasPendingWorkerDocumentSync());
         // Typing changes the shaped subset, not the font: the worker compiles
@@ -5290,11 +5400,11 @@ class FontManager {
             this.updateEditingSubsetSnapshot(glyphsToInclude);
             this.notifyActiveEditorGlyphRoom();
 
-            if (startupOpenSessionActive) {
+            if (fontOpenSessionState.kind !== 'idle') {
                 const incomingSubsetKey = `${this.currentFont.compileRequestVersion}\0${this.createSubsetKey(glyphsToInclude)}`;
                 if (
-                    startupOpenSessionEditingCompileCount >= 1 &&
-                    incomingSubsetKey === startupCompiledSubsetKey
+                    fontOpenSessionState.editingCompileCount >= 1 &&
+                    incomingSubsetKey === fontOpenSessionState.compiledSubsetKey
                 ) {
                     console.log(
                         '[FontManager] Skipping extra editing compile during font.openSession'
@@ -5307,8 +5417,8 @@ class FontManager {
                     window.glyphCanvas?.releaseDeferredPaintAfterFailedCompile?.();
                     return this.editingFont;
                 }
-                startupOpenSessionEditingCompileCount += 1;
-                startupCompiledSubsetKey = incomingSubsetKey;
+                fontOpenSessionState.editingCompileCount += 1;
+                fontOpenSessionState.compiledSubsetKey = incomingSubsetKey;
                 consumedStartupCompileSlot = true;
             }
 
@@ -5434,8 +5544,18 @@ class FontManager {
 
                 const hasFilterDrawingUpdates =
                     compileFilters.drawingUpdates.length > 0;
-                const stagedCompileFilterOverlay =
-                    hasFilterDrawingUpdates && !fusedPreviewOverlay;
+                let compileFilterOverlay:
+                    | {
+                          layerUpdates: FusedPreviewLayerUpdate[];
+                          changedGlyphs: string[];
+                          nonGlyphChangeHints: string[];
+                          layerTargets: Array<{
+                              glyphName: string;
+                              layerId: string;
+                          }>;
+                          invalidateLayoutClosure: boolean;
+                      }
+                    | undefined;
                 if (hasFilterDrawingUpdates && fusedPreviewOverlay) {
                     // Merge compile-filter drawing updates underneath the live
                     // drag overlay so Rust's single PREVIEW_OVERLAY slot holds
@@ -5454,54 +5574,50 @@ class FontManager {
                         filterBase,
                         fusedPreviewOverlay
                     );
-                } else if (stagedCompileFilterOverlay) {
-                    await this.sendWorkerPreviewDrawingOverlay(
-                        compileFilters.drawingUpdates as FusedPreviewLayerUpdate[],
-                        compileFilters.drawingUpdates.map(
-                            (update) => update.glyphName
-                        ),
-                        true,
-                        ['compile-filter']
-                    );
+                } else if (hasFilterDrawingUpdates) {
+                    // Fuse compile-filter drawing updates directly into the
+                    // single compileEditingCached worker turn so staging +
+                    // cleanup run synchronously without extra round-trips or
+                    // clobbering a concurrent live drag preview.
+                    const layerUpdates =
+                        compileFilters.drawingUpdates as FusedPreviewLayerUpdate[];
+                    compileFilterOverlay = {
+                        layerUpdates,
+                        changedGlyphs: layerUpdates.map((u) => u.glyphName),
+                        nonGlyphChangeHints: ['compile-filter'],
+                        layerTargets: layerUpdates.map((u) => ({
+                            glyphName: u.glyphName,
+                            layerId: u.layerId
+                        })),
+                        invalidateLayoutClosure: true
+                    };
                 }
 
-                try {
-                    result = await fontCompilation.compileEditingFromJsonCached(
-                        requestedRevisionKey,
-                        subsetForCompile ?? [],
-                        {
-                            dragActive: dragActiveAtRequest,
-                            compileSource: incrementalChangeSource || undefined,
-                            selectedFeatures: resolvedFeatures,
-                            optionOverrides,
-                            usePatchedWorkerCache:
-                                dataFreshnessModeAtRequest ===
-                                    'authoritative-worker-yjs' ||
-                                (isIncrementalEditingCompile &&
-                                    wasJsonStale &&
-                                    !forceFullWorkerCompile),
-                            usePreviewDrawingOverlay:
-                                dataFreshnessModeAtRequest ===
-                                'live-drag-worker-preview',
-                            ...(fusedPreviewOverlay
-                                ? { previewOverlay: fusedPreviewOverlay }
-                                : undefined)
-                        }
-                    );
-                } finally {
-                    // Only clear PREVIEW_OVERLAY when this compile staged
-                    // compile-filter drawing updates, so unrelated compiles
-                    // never clobber an active drag preview.
-                    if (stagedCompileFilterOverlay) {
-                        await this.enqueueWorkerPreviewSend(async () => {
-                            await fontCompilation
-                                .sendMessage({
-                                    type: 'clearPreviewDrawingOverlay'
-                                })
-                                .catch(() => undefined);
-                        });
+                result = await fontCompilation.compileEditingFromJsonCached(
+                    requestedRevisionKey,
+                    subsetForCompile ?? [],
+                    {
+                        dragActive: dragActiveAtRequest,
+                        compileSource: incrementalChangeSource || undefined,
+                        selectedFeatures: resolvedFeatures,
+                        optionOverrides,
+                        usePatchedWorkerCache:
+                            dataFreshnessModeAtRequest ===
+                                'authoritative-worker-yjs' ||
+                            (isIncrementalEditingCompile &&
+                                wasJsonStale &&
+                                !forceFullWorkerCompile),
+                        usePreviewDrawingOverlay:
+                            dataFreshnessModeAtRequest ===
+                            'live-drag-worker-preview',
+                        ...(fusedPreviewOverlay
+                            ? { previewOverlay: fusedPreviewOverlay }
+                            : undefined),
+                        ...(compileFilterOverlay
+                            ? { compileFilterOverlay }
+                            : undefined)
                     }
-                }
+                );
 
                 timelineMark(
                     'font.compileEditing.closureToCompileBridge.compileResultReceived'
@@ -5662,9 +5778,10 @@ class FontManager {
             );
             if (
                 consumedStartupCompileSlot &&
-                startupOpenSessionEditingCompileCount > 0
+                fontOpenSessionState.kind !== 'idle' &&
+                fontOpenSessionState.editingCompileCount > 0
             ) {
-                startupOpenSessionEditingCompileCount -= 1;
+                fontOpenSessionState.editingCompileCount -= 1;
             }
             const errorMsg = (error as Error)?.message || String(error);
             if (
@@ -6227,6 +6344,16 @@ class FontManager {
                         );
                     }
                 }
+                if (
+                    (path.includes('.shapes[') || path.includes('[shapes][')) &&
+                    !('nodes' in val) &&
+                    !('reference' in val)
+                ) {
+                    console.error(
+                        `[FontManager] Malformed shape at ${path}: keys=[${Object.keys(val).join(',')}]`
+                    );
+                }
+
                 // Recurse into all object values
                 for (const key of Object.keys(val)) {
                     fixValue(val[key], `${path}.${key}`);
@@ -6235,89 +6362,6 @@ class FontManager {
 
             if (data && typeof data === 'object') {
                 fixValue(data);
-                assertBabelfontDrawingWidths(
-                    data,
-                    'validateBabelfontDataForRust'
-                );
-
-                // Post-fix scan: detect shapes that still don't match
-                // Rust's untagged enum (Path or Component)
-                const scanShapes = (val: any, path: string = ''): void => {
-                    if (!val || typeof val !== 'object') return;
-                    if (Array.isArray(val)) {
-                        for (let i = 0; i < val.length; i++) {
-                            scanShapes(val[i], `${path}[${i}]`);
-                        }
-                        return;
-                    }
-                    // If this object is inside a "shapes" array and looks like a shape
-                    if (
-                        path.includes('.shapes[') ||
-                        path.includes('[shapes][')
-                    ) {
-                        const hasNodes = 'nodes' in val;
-                        const hasClosed = 'closed' in val;
-                        const hasReference = 'reference' in val;
-                        const hasTransform = 'transform' in val;
-                        const isPath =
-                            hasNodes && Array.isArray(val.nodes) && hasClosed;
-                        const isComponent = hasReference;
-                        if (!isPath && !isComponent) {
-                            console.error(
-                                `[FontManager] Malformed shape at ${path}: keys=[${Object.keys(val).join(',')}], ` +
-                                    `nodes=${hasNodes ? typeof val.nodes : 'missing'}, ` +
-                                    `closed=${hasClosed}, reference=${hasReference}, transform=${hasTransform}`
-                            );
-                        }
-                    }
-                    for (const key of Object.keys(val)) {
-                        scanShapes(val[key], `${path}.${key}`);
-                    }
-                };
-                // Scan glyphs[].layers[].shapes[] for malformed shapes
-                if (Array.isArray(data.glyphs)) {
-                    for (let gi = 0; gi < data.glyphs.length; gi++) {
-                        const glyph = data.glyphs[gi];
-                        if (glyph?.layers && Array.isArray(glyph.layers)) {
-                            for (let li = 0; li < glyph.layers.length; li++) {
-                                const drawing = glyph.layers[li];
-                                if (
-                                    drawing?.shapes &&
-                                    Array.isArray(drawing.shapes)
-                                ) {
-                                    for (
-                                        let si = 0;
-                                        si < drawing.shapes.length;
-                                        si++
-                                    ) {
-                                        const shape = drawing.shapes[si];
-                                        const hasNodes =
-                                            shape && 'nodes' in shape;
-                                        const hasClosed =
-                                            shape && 'closed' in shape;
-                                        const hasReference =
-                                            shape && 'reference' in shape;
-                                        const hasTransform =
-                                            shape && 'transform' in shape;
-                                        const isPath =
-                                            hasNodes &&
-                                            Array.isArray(shape.nodes) &&
-                                            hasClosed;
-                                        const isComponent = hasReference;
-                                        if (!isPath && !isComponent) {
-                                            console.error(
-                                                `[FontManager] Malformed shape: glyph=${glyph.name}, drawing=${drawing.id}, shape[${si}]: ` +
-                                                    `keys=[${Object.keys(shape).join(',')}], ` +
-                                                    `nodes=${hasNodes ? typeof shape.nodes + (Array.isArray(shape.nodes) ? '(array)' : '') : 'missing'}, ` +
-                                                    `closed=${hasClosed}, reference=${hasReference}, transform=${hasTransform}`
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
 
             if (forceValidation) {
@@ -8507,6 +8551,154 @@ function emitOpenLifecycle(
     );
 }
 
+function getActiveOpenSession(
+    openSessionId: string
+): Exclude<InternalFontOpenSessionState, { kind: 'idle' }> | null {
+    return fontOpenSessionState.kind !== 'idle' &&
+        fontOpenSessionState.openSessionId === openSessionId
+        ? fontOpenSessionState
+        : null;
+}
+
+function isActiveOpenSession(openSessionId: string): boolean {
+    return getActiveOpenSession(openSessionId) !== null;
+}
+
+function waitForInitialOverviewRender(openSessionId: string): Promise<void> {
+    if (
+        !(window as Window & { glyphOverviewInstance?: unknown })
+            .glyphOverviewInstance
+    ) {
+        return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+        const onOverviewRendered = (event: Event) => {
+            const detail = (event as CustomEvent<{ openSessionId?: string }>)
+                .detail;
+            if (detail?.openSessionId !== openSessionId) {
+                return;
+            }
+            window.removeEventListener(
+                'overviewInitialRenderComplete',
+                onOverviewRendered
+            );
+            resolve();
+        };
+        window.addEventListener(
+            'overviewInitialRenderComplete',
+            onOverviewRendered
+        );
+    });
+}
+
+function releaseStartupInteractivity(
+    openSessionId: string,
+    reason: string
+): void {
+    if (
+        !isActiveOpenSession(openSessionId) ||
+        fontOpenSessionState.kind === 'idle' ||
+        fontOpenSessionState.interactivityReleased
+    ) {
+        return;
+    }
+    fontOpenSessionState.interactivityReleased = true;
+    window.autoCompileManager?.setStartupBlocked?.(false);
+    emitOpenLifecycle(openSessionId, 'startupInteractivityReleased', {
+        reason
+    });
+    endStartupInteractionLock();
+    window.dispatchEvent(
+        new CustomEvent('fontInteractiveReady', {
+            detail: {
+                path: fontOpenSessionState.path,
+                openSessionId,
+                openedAt: fontOpenSessionState.openedAt
+            }
+        })
+    );
+}
+
+async function releaseStartupGates(
+    openSessionId: string,
+    reason: string,
+    dispatchReady: boolean = true
+): Promise<void> {
+    if (
+        !isActiveOpenSession(openSessionId) ||
+        fontOpenSessionState.kind === 'idle'
+    ) {
+        return;
+    }
+    const session = fontOpenSessionState;
+    fontOpenSessionState = { kind: 'idle' };
+    clearActiveOpenSessionResources(session);
+
+    if (!session.interactivityReleased) {
+        window.autoCompileManager?.setStartupBlocked?.(false);
+        endStartupInteractionLock();
+    }
+
+    emitOpenLifecycle(openSessionId, 'startupReleased', { reason });
+
+    if (dispatchReady) {
+        const overviewRender = waitForInitialOverviewRender(openSessionId);
+        window.dispatchEvent(
+            new CustomEvent('fontReady', {
+                detail: {
+                    path: session.path,
+                    openSessionId: session.openSessionId,
+                    openedAt: session.openedAt
+                }
+            })
+        );
+        emitOpenLifecycle(openSessionId, 'fontReadyDispatched');
+        await overviewRender;
+    }
+    endLoadingCursor();
+    if (session.spanId) {
+        timelineSpanEnd(session.spanId);
+    }
+}
+
+async function finalizeStartupReadiness(openSessionId: string): Promise<void> {
+    if (
+        fontOpenSessionState.kind !== 'loading' ||
+        fontOpenSessionState.openSessionId !== openSessionId ||
+        !fontOpenSessionState.canvasReady ||
+        !fontOpenSessionState.modelLoaded
+    ) {
+        return;
+    }
+    fontOpenSessionState = {
+        kind: 'finalizing',
+        openSessionId: fontOpenSessionState.openSessionId,
+        path: fontOpenSessionState.path,
+        openedAt: fontOpenSessionState.openedAt,
+        editingCompileCount: fontOpenSessionState.editingCompileCount,
+        compiledSubsetKey: fontOpenSessionState.compiledSubsetKey,
+        interactivityReleased: fontOpenSessionState.interactivityReleased,
+        spanId: fontOpenSessionState.spanId,
+        canvasListener: fontOpenSessionState.canvasListener,
+        timeoutId: fontOpenSessionState.timeoutId
+    };
+
+    try {
+        if (window.glyphCanvas) {
+            await ensureStartupStateReady(window.glyphCanvas);
+        }
+        emitOpenLifecycle(openSessionId, 'startupStateReady');
+        await releaseStartupGates(openSessionId, 'canvas+state-ready');
+    } catch (error) {
+        console.warn(
+            '[FontManager]',
+            'Startup state restore failed before fontReady; continuing:',
+            error
+        );
+        await releaseStartupGates(openSessionId, 'canvas+state-error');
+    }
+}
+
 // Listen for font loaded events from file browser
 window.addEventListener('fontLoaded', async (event: Event) => {
     const incomingDetail = (event as CustomEvent).detail;
@@ -8525,181 +8717,14 @@ window.addEventListener('fontLoaded', async (event: Event) => {
         return;
     }
 
+    cancelActiveOpenSession();
+
     const openSessionSpanId = timelineSpanStart('font.openSession');
-
-    let fullCompileDeferredTimer: number | null = null;
-    let canvasReadyListener: ((event: Event) => void) | null = null;
-    let startupReleased = false;
-    let startupInteractivityReleased = false;
-    let startupFinalizeStarted = false;
-    let canvasReady = false;
-    let fontModelLoaded = false;
-    let fontReadyDispatched = false;
-    let activeOpenSessionDetail: {
-        path: string;
-        openSessionId: string;
-        openedAt: number;
-    } | null = null;
-
-    const dispatchFontReadyIfNeeded = (openSessionId: string) => {
-        if (fontReadyDispatched || !activeOpenSessionDetail) {
-            return;
-        }
-
-        if (activeOpenSessionDetail.openSessionId !== openSessionId) {
-            return;
-        }
-
-        window.dispatchEvent(
-            new CustomEvent('fontReady', {
-                detail: {
-                    path: activeOpenSessionDetail.path,
-                    openSessionId: activeOpenSessionDetail.openSessionId,
-                    openedAt: activeOpenSessionDetail.openedAt
-                }
-            })
-        );
-
-        fontReadyDispatched = true;
-        emitOpenLifecycle(openSessionId, 'fontReadyDispatched');
-    };
-
-    const waitForInitialOverviewRender = (openSessionId: string) => {
-        if (
-            !activeOpenSessionDetail ||
-            activeOpenSessionDetail.openSessionId !== openSessionId ||
-            !(window as Window & { glyphOverviewInstance?: unknown })
-                .glyphOverviewInstance
-        ) {
-            return Promise.resolve();
-        }
-        return new Promise<void>((resolve) => {
-            const onOverviewRendered = (event: Event) => {
-                const detail = (
-                    event as CustomEvent<{ openSessionId?: string }>
-                ).detail;
-                if (detail?.openSessionId !== openSessionId) {
-                    return;
-                }
-                window.removeEventListener(
-                    'overviewInitialRenderComplete',
-                    onOverviewRendered
-                );
-                resolve();
-            };
-            window.addEventListener(
-                'overviewInitialRenderComplete',
-                onOverviewRendered
-            );
-        });
-    };
-
-    const releaseStartupInteractivity = (
-        openSessionId: string,
-        reason: string
-    ) => {
-        if (startupInteractivityReleased) {
-            return;
-        }
-
-        startupInteractivityReleased = true;
-
-        window.autoCompileManager?.setStartupBlocked?.(false);
-
-        emitOpenLifecycle(openSessionId, 'startupInteractivityReleased', {
-            reason
-        });
-
-        endStartupInteractionLock();
-
-        window.dispatchEvent(
-            new CustomEvent('fontInteractiveReady', {
-                detail: {
-                    path: activeOpenSessionDetail?.path ?? null,
-                    openSessionId,
-                    openedAt: activeOpenSessionDetail?.openedAt ?? null
-                }
-            })
-        );
-    };
-
-    const finalizeStartupReadiness = async (openSessionId: string) => {
-        if (startupFinalizeStarted || !canvasReady || !fontModelLoaded) {
-            return;
-        }
-
-        startupFinalizeStarted = true;
-
-        try {
-            if (window.glyphCanvas) {
-                await ensureStartupStateReady(window.glyphCanvas);
-            }
-
-            emitOpenLifecycle(openSessionId, 'startupStateReady');
-            await releaseStartupGates(openSessionId, 'canvas+state-ready');
-        } catch (error) {
-            console.warn(
-                '[FontManager]',
-                'Startup state restore failed before fontReady; continuing:',
-                error
-            );
-            await releaseStartupGates(openSessionId, 'canvas+state-error');
-        }
-    };
-
-    const releaseStartupGates = async (
-        openSessionId: string,
-        reason: string
-    ) => {
-        if (startupReleased) {
-            return;
-        }
-
-        startupReleased = true;
-
-        startupOpenSessionActive = false;
-        startupOpenSessionEditingCompileCount = 0;
-        startupCompiledSubsetKey = '';
-
-        if (canvasReadyListener) {
-            window.removeEventListener(
-                'canvasInitialReady',
-                canvasReadyListener
-            );
-            canvasReadyListener = null;
-        }
-
-        if (fullCompileDeferredTimer !== null) {
-            clearTimeout(fullCompileDeferredTimer);
-            fullCompileDeferredTimer = null;
-        }
-
-        if (!startupInteractivityReleased) {
-            window.autoCompileManager?.setStartupBlocked?.(false);
-        }
-
-        emitOpenLifecycle(openSessionId, 'startupReleased', {
-            reason
-        });
-
-        if (!startupInteractivityReleased) {
-            endStartupInteractionLock();
-            startupInteractivityReleased = true;
-        }
-
-        const overviewRender = waitForInitialOverviewRender(openSessionId);
-        dispatchFontReadyIfNeeded(openSessionId);
-        await overviewRender;
-        endLoadingCursor();
-        timelineSpanEnd(openSessionSpanId);
-    };
+    const detail = (event as CustomEvent).detail;
+    const openSessionId = createOpenSessionId();
+    const openedAt = performance.now();
 
     try {
-        // Get the babelfont JSON from the event
-        const detail = (event as CustomEvent).detail;
-        const openSessionId = createOpenSessionId();
-        const openedAt = performance.now();
-
         // Each open must re-run URL/state restore; otherwise a concurrent setFont
         // can keep stomping axes to the font default after the first session.
         resetStartupStateReady();
@@ -8711,26 +8736,10 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             clearEditCursorForReplacedFont();
         }
 
-        activeOpenSessionDetail = {
-            path: detail.path,
-            openSessionId,
-            openedAt
-        };
-
-        startupOpenSessionActive = true;
-        startupOpenSessionEditingCompileCount = 0;
-        startupCompiledSubsetKey = '';
-        beginStartupInteractionLock();
-
-        emitOpenLifecycle(openSessionId, 'fontLoaded', {
-            path: detail.path,
-            sourcePluginId: detail.sourcePlugin?.id || null
-        });
-
         // Listen before loading: a compile still landing from an earlier open
         // in this window can shape and signal this session while its font
         // loads, and the canvas sends that signal once per session.
-        canvasReadyListener = (canvasEvent: Event) => {
+        const canvasListener = (canvasEvent: Event) => {
             const canvasDetail = (canvasEvent as CustomEvent).detail;
             if (
                 canvasDetail?.openSessionId &&
@@ -8738,13 +8747,38 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             ) {
                 return;
             }
-
-            canvasReady = true;
+            if (
+                fontOpenSessionState.kind !== 'loading' ||
+                fontOpenSessionState.openSessionId !== openSessionId
+            ) {
+                return;
+            }
+            fontOpenSessionState.canvasReady = true;
             emitOpenLifecycle(openSessionId, 'canvasInitialReady');
             void finalizeStartupReadiness(openSessionId);
         };
 
-        window.addEventListener('canvasInitialReady', canvasReadyListener);
+        fontOpenSessionState = {
+            kind: 'loading',
+            openSessionId,
+            path: detail.path,
+            openedAt,
+            editingCompileCount: 0,
+            compiledSubsetKey: '',
+            canvasReady: false,
+            modelLoaded: false,
+            interactivityReleased: false,
+            spanId: openSessionSpanId,
+            canvasListener,
+            timeoutId: null
+        };
+        beginStartupInteractionLock();
+        window.addEventListener('canvasInitialReady', canvasListener);
+
+        emitOpenLifecycle(openSessionId, 'fontLoaded', {
+            path: detail.path,
+            sourcePluginId: detail.sourcePlugin?.id || null
+        });
 
         fontCompilation.setWorkerCacheDocumentReady(false);
         fontCompilation.setCompileFeatureOverlay('');
@@ -8778,29 +8812,25 @@ window.addEventListener('fontLoaded', async (event: Event) => {
                 detail.fileHandle,
                 detail.directoryHandle
             );
-        } else if (localSparse) {
-            await fontManager!.loadFontSparse(
-                localSparse.bootstrap,
-                localSparse.initialGlyphs,
-                detail.path,
-                detail.sourcePlugin,
-                detail.fileHandle,
-                detail.directoryHandle
-            );
-            const sourceSnapshot = (
-                detail as { sourceSnapshot?: SourceSnapshot }
-            ).sourceSnapshot;
-            if (sourceSnapshot && fontManager!.currentFont) {
-                applySourceSnapshot(fontManager!.currentFont, sourceSnapshot);
-            }
         } else {
-            await fontManager!.loadFont(
-                detail.babelfontJson,
-                detail.path,
-                detail.sourcePlugin,
-                detail.fileHandle,
-                detail.directoryHandle
-            );
+            if (localSparse) {
+                await fontManager!.loadFontSparse(
+                    localSparse.bootstrap,
+                    localSparse.initialGlyphs,
+                    detail.path,
+                    detail.sourcePlugin,
+                    detail.fileHandle,
+                    detail.directoryHandle
+                );
+            } else {
+                await fontManager!.loadFont(
+                    detail.babelfontJson,
+                    detail.path,
+                    detail.sourcePlugin,
+                    detail.fileHandle,
+                    detail.directoryHandle
+                );
+            }
             const sourceSnapshot = (
                 detail as { sourceSnapshot?: SourceSnapshot }
             ).sourceSnapshot;
@@ -8809,17 +8839,29 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             }
         }
 
+        if (!isActiveOpenSession(openSessionId)) {
+            return;
+        }
+
         emitOpenLifecycle(openSessionId, 'loadFontComplete', {
             openedAt
         });
 
         releaseStartupInteractivity(openSessionId, 'font-model-ready');
 
-        fontModelLoaded = true;
-        void finalizeStartupReadiness(openSessionId);
+        if (
+            fontOpenSessionState.kind === 'loading' &&
+            fontOpenSessionState.openSessionId === openSessionId
+        ) {
+            fontOpenSessionState.modelLoaded = true;
+            void finalizeStartupReadiness(openSessionId);
+        }
 
         // Update display
         await fontManager!.onOpened();
+        if (!isActiveOpenSession(openSessionId)) {
+            return;
+        }
 
         emitOpenLifecycle(openSessionId, 'onOpenedComplete');
 
@@ -8844,32 +8886,52 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             );
         });
 
-        fullCompileDeferredTimer = window.setTimeout(() => {
-            emitOpenLifecycle(openSessionId, 'startup-ready-timeout-waiting', {
-                canvasReady,
-                startupFinalizeStarted
-            });
-
-            // The deadline releases without waiting for the restore: parts
-            // of it wait for animation frames, which a background tab or
-            // hidden pane never runs, so waiting here held `fontReady` back
-            // for good.
-            if (window.glyphCanvas && !startupFinalizeStarted) {
-                void ensureStartupStateReady(window.glyphCanvas).catch(
-                    (error) => {
-                        console.warn(
-                            '[FontManager]',
-                            'Startup state restore failed after the startup deadline:',
-                            error
-                        );
+        const activeSessionForTimer = getActiveOpenSession(openSessionId);
+        if (activeSessionForTimer) {
+            activeSessionForTimer.timeoutId = window.setTimeout(() => {
+                const currentSession = getActiveOpenSession(openSessionId);
+                if (!currentSession) {
+                    return;
+                }
+                const startupFinalizeStarted =
+                    currentSession.kind === 'finalizing';
+                const canvasReady =
+                    currentSession.kind === 'loading'
+                        ? currentSession.canvasReady
+                        : true;
+                emitOpenLifecycle(
+                    openSessionId,
+                    'startup-ready-timeout-waiting',
+                    {
+                        canvasReady,
+                        startupFinalizeStarted
                     }
                 );
-            }
 
-            void releaseStartupGates(openSessionId, 'startup-ready-timeout');
-        }, 8000);
+                // The deadline releases without waiting for the restore: parts
+                // of it wait for animation frames, which a background tab or
+                // hidden pane never runs, so waiting here held `fontReady` back
+                // for good.
+                if (window.glyphCanvas && !startupFinalizeStarted) {
+                    void ensureStartupStateReady(window.glyphCanvas).catch(
+                        (error) => {
+                            console.warn(
+                                '[FontManager]',
+                                'Startup state restore failed after the startup deadline:',
+                                error
+                            );
+                        }
+                    );
+                }
+
+                void releaseStartupGates(
+                    openSessionId,
+                    'startup-ready-timeout'
+                );
+            }, 8000);
+        }
     } catch (error) {
-        void releaseStartupGates('open-unknown', 'error');
+        void releaseStartupGates(openSessionId, 'error', false);
         timelineMark('font.openSession.error');
 
         console.error('[FontManager]', 'Failed to initialize font manager:');

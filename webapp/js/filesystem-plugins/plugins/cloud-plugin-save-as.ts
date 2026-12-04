@@ -62,35 +62,34 @@ interface CloudPluginSaveAsHost {
 }
 
 export const cloudPluginSaveAsMethods = {
-    async saveAs(this: object, name: string): Promise<string> {
-        const host = this as CloudPluginSaveAsHost;
-        const user = await host._ensureCloudUser({
+    async saveAs(this: CloudPluginSaveAsHost, name: string): Promise<string> {
+        const user = await this._ensureCloudUser({
             allowSignInPrompt: true
         });
         if (!user) {
             throw new Error('Authentication required');
         }
 
-        await host.prepareToSeed();
-        const preEncoded = host._consumePreparedSeed?.() ?? null;
+        await this.prepareToSeed();
+        const preEncoded = this._consumePreparedSeed?.() ?? null;
         let seed = await captureCloudSaveSeedState(undefined, preEncoded);
-        const sizePolicy = await host._ensureCloudSizePolicy();
+        const sizePolicy = await this._ensureCloudSizePolicy();
         if (sizePolicy && seed.byteLength > sizePolicy.maxCloudAssetBytes) {
             throw new Error(
                 `Cloud save blocked: font is ${formatCloudByteCount(seed.byteLength)} but the current cloud tier only supports up to ${formatCloudByteCount(sizePolicy.maxCloudAssetBytes)}.`
             );
         }
-        host._warnBeforeNearLimitCloudSave(seed);
+        this._warnBeforeNearLimitCloudSave(seed);
 
         const asset = await createPendingCloudAsset({
-            websiteBaseUrl: host._websiteBaseUrl,
+            websiteBaseUrl: this._websiteBaseUrl,
             name,
             estimatedSeedBytes: seed.byteLength,
             estimatedGlyphCount: seed.glyphCount
         });
         const assetId = asset.id;
         // The account now owns one more font.
-        host._eligibility = null;
+        this._eligibility = null;
 
         let token: string;
         let roomUrl: string;
@@ -98,12 +97,12 @@ export const cloudPluginSaveAsMethods = {
         let seededCheckpointLogId: number | null = null;
         let seedReceipts: CloudSeededShardAttestation[] = [];
         try {
-            ({ token, roomUrl } = await host._fetchRoomToken(assetId));
-            host._disconnectCurrent();
+            ({ token, roomUrl } = await this._fetchRoomToken(assetId));
+            this._disconnectCurrent();
             seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);
             seeder = new CloudAdapter({
                 assetId,
-                websiteBaseUrl: host._websiteBaseUrl
+                websiteBaseUrl: this._websiteBaseUrl
             });
             const seeded = await seedDocumentSetWithProgress({
                 seeder,
@@ -126,7 +125,7 @@ export const cloudPluginSaveAsMethods = {
                 seedReceipts = seeded.attestations;
             }
         } catch (error) {
-            await host._abortPendingAsset(assetId).catch((abortError) => {
+            await this._abortPendingAsset(assetId).catch((abortError) => {
                 console.warn(
                     '[CloudPlugin]',
                     'Failed to abort pending cloud asset after seed failure:',
@@ -157,13 +156,13 @@ export const cloudPluginSaveAsMethods = {
                 { reuseNonJwt: true }
             )
                 ? { token, roomUrl }
-                : await host._fetchRoomToken(assetId);
+                : await this._fetchRoomToken(assetId);
             const attachStartedAt = performance.now();
             // Set active asset before attaching so status, read-only, offline
             // limit, and catch-up callbacks during attach/finalize match it.
             // The catch block below calls _disconnectCurrent() on failure.
-            host._activeAssetId = assetId;
-            await host._attachLiveSession({
+            this._activeAssetId = assetId;
+            await this._attachLiveSession({
                 assetId,
                 token: attachCredentials.token,
                 roomUrl: attachCredentials.roomUrl,
@@ -178,15 +177,15 @@ export const cloudPluginSaveAsMethods = {
             });
             attachMs = performance.now() - attachStartedAt;
             const finalizeStartedAt = performance.now();
-            await host._finalizePendingAsset(assetId, {
+            await this._finalizePendingAsset(assetId, {
                 shards: seed.shards,
                 receipts: seedReceipts,
                 glyphCount: seed.glyphCount
             });
             finalizeMs = performance.now() - finalizeStartedAt;
         } catch (error) {
-            host._disconnectCurrent();
-            await host._abortPendingAsset(assetId).catch((abortError) => {
+            this._disconnectCurrent();
+            await this._abortPendingAsset(assetId).catch((abortError) => {
                 console.warn(
                     '[CloudPlugin]',
                     'Failed to abort pending cloud asset:',
@@ -196,9 +195,9 @@ export const cloudPluginSaveAsMethods = {
             throw error;
         }
 
-        host._cacheAssetRole(assetId, asset.role);
-        void host._fetchAssetLimits(assetId);
-        host._finalizeCurrentFontAsSavedCloudAsset(assetId);
+        this._cacheAssetRole(assetId, asset.role);
+        void this._fetchAssetLimits(assetId);
+        this._finalizeCurrentFontAsSavedCloudAsset(assetId);
         console.log('[CloudPlugin] saveAs phases', {
             captureEncodeMs: seed.captureEncodeMs,
             attachMs,

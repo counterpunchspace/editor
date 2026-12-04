@@ -45,9 +45,11 @@ async function requestShareApi<T = Record<string, unknown>>(
 }
 
 export const cloudPluginSharingMethods = {
-    _resolveShareAssetId(this: object, assetId?: string): string {
-        const host = this as CloudPluginSharingHost;
-        const resolvedAssetId = assetId || host.getCurrentAssetIdForSharing();
+    _resolveShareAssetId(
+        this: CloudPluginSharingHost,
+        assetId?: string
+    ): string {
+        const resolvedAssetId = assetId || this.getCurrentAssetIdForSharing();
         if (!resolvedAssetId) {
             throw new Error('No cloud asset is currently open');
         }
@@ -55,22 +57,21 @@ export const cloudPluginSharingMethods = {
     },
 
     async getShareState(
-        this: object,
+        this: CloudPluginSharingHost,
         assetId?: string
     ): Promise<CloudShareState> {
-        const host = this as CloudPluginSharingHost;
         const { assetId: resolvedAssetId, data: shareState } =
-            await requestShareApi<CloudShareState>(host, '/members', {
+            await requestShareApi<CloudShareState>(this, '/members', {
                 assetId,
                 defaultError: 'Failed to load sharing settings',
                 rawErrorPrefix: 'Failed to load sharing settings'
             });
-        host._cacheAssetRole(resolvedAssetId, shareState.asset.role);
+        this._cacheAssetRole(resolvedAssetId, shareState.asset.role);
         return shareState;
     },
 
     async inviteUser(
-        this: object,
+        this: CloudPluginSharingHost,
         email: string,
         role: 'editor' | 'viewer',
         assetId?: string
@@ -78,11 +79,10 @@ export const cloudPluginSharingMethods = {
         invitation: CloudAssetInvitation;
         inviteUrl?: string;
     }> {
-        const host = this as CloudPluginSharingHost;
         const { data } = await requestShareApi<{
             invitation?: CloudAssetInvitation;
             inviteUrl?: string;
-        }>(host, '/invitations', {
+        }>(this, '/invitations', {
             assetId,
             method: 'POST',
             body: { email, role },
@@ -100,7 +100,7 @@ export const cloudPluginSharingMethods = {
     },
 
     async createOwnershipTransfer(
-        this: object,
+        this: CloudPluginSharingHost,
         email: string,
         previousOwnerRole: 'editor' | 'viewer' | 'remove',
         assetId?: string
@@ -108,11 +108,10 @@ export const cloudPluginSharingMethods = {
         ownershipTransfer: CloudOwnershipTransfer;
         transferUrl?: string;
     }> {
-        const host = this as CloudPluginSharingHost;
         const { data } = await requestShareApi<{
             ownershipTransfer?: CloudOwnershipTransfer;
             transferUrl?: string;
-        }>(host, '/ownership-transfer', {
+        }>(this, '/ownership-transfer', {
             assetId,
             method: 'POST',
             body: { email, previousOwnerRole },
@@ -132,11 +131,10 @@ export const cloudPluginSharingMethods = {
     },
 
     async cancelOwnershipTransfer(
-        this: object,
+        this: CloudPluginSharingHost,
         assetId?: string
     ): Promise<void> {
-        const host = this as CloudPluginSharingHost;
-        await requestShareApi(host, '/ownership-transfer', {
+        await requestShareApi(this, '/ownership-transfer', {
             assetId,
             method: 'DELETE',
             body: {},
@@ -145,13 +143,12 @@ export const cloudPluginSharingMethods = {
     },
 
     async revokeInvitation(
-        this: object,
+        this: CloudPluginSharingHost,
         invitationId: string,
         assetId?: string
     ): Promise<void> {
-        const host = this as CloudPluginSharingHost;
         await requestShareApi(
-            host,
+            this,
             `/invitations/${encodeURIComponent(invitationId)}`,
             {
                 assetId,
@@ -162,13 +159,12 @@ export const cloudPluginSharingMethods = {
     },
 
     async updateMemberRole(
-        this: object,
+        this: CloudPluginSharingHost,
         userId: string,
         role: 'editor' | 'viewer',
         assetId?: string
     ): Promise<void> {
-        const host = this as CloudPluginSharingHost;
-        await requestShareApi(host, `/members/${encodeURIComponent(userId)}`, {
+        await requestShareApi(this, `/members/${encodeURIComponent(userId)}`, {
             assetId,
             method: 'PATCH',
             body: { role },
@@ -177,14 +173,13 @@ export const cloudPluginSharingMethods = {
     },
 
     async removeMember(
-        this: object,
+        this: CloudPluginSharingHost,
         userId: string,
         assetId?: string
     ): Promise<void> {
-        const host = this as CloudPluginSharingHost;
         const { data } = await requestShareApi<{
             accessChange?: { state?: string; warning?: string };
-        }>(host, `/members/${encodeURIComponent(userId)}`, {
+        }>(this, `/members/${encodeURIComponent(userId)}`, {
             assetId,
             method: 'DELETE',
             body: {},

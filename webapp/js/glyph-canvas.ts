@@ -6712,23 +6712,6 @@ class GlyphCanvas {
         this.outlineEditor.updateEditorTitleBar();
     }
 
-    private getCurrentDrawingModel(): Drawing | null {
-        const fontModel = fontManager.currentFont?.fontModel;
-        if (!fontModel || !this.outlineEditor.selectedDrawingId) {
-            return null;
-        }
-
-        const glyphName = this.getCurrentGlyphName();
-        const glyph = fontModel.resolveGlyphView(glyphName);
-        if (!glyph) {
-            return null;
-        }
-
-        return (
-            glyph.findDrawingById(this.outlineEditor.selectedDrawingId) || null
-        );
-    }
-
     private getCurrentEditingDrawingModel(): Drawing | null {
         const fontModel = fontManager.currentFont?.fontModel;
         if (!fontModel) {
@@ -8085,10 +8068,6 @@ class GlyphCanvas {
 
     private setSidebearingKeyCompileContext(): void {
         fontManager.setEditingCompileContext('keyboard-sidebearing', null);
-    }
-
-    private armSidebearingKeyCompileContext(): void {
-        this.setSidebearingKeyCompileContext();
     }
 
     private async commitPropertyPanelValue(
@@ -10095,6 +10074,93 @@ class GlyphCanvas {
         return renderAutoQaWidget(labels);
     }
 
+    private wirePropertyPanelInput(
+        input: HTMLInputElement,
+        options: {
+            onCommit: (value: string) => Promise<void> | void;
+            skipChangeWhileDragging?: boolean;
+            arrow?: {
+                fieldSelector: string;
+                getFallbackValue: () => number;
+            };
+        }
+    ): void {
+        const { onCommit, skipChangeWhileDragging = true, arrow } = options;
+        const arrowInputController = arrow
+            ? new ArrowAdjustableTextInput({
+                  input,
+                  getValue: () => {
+                      const trimmedValue = input.value.trim();
+                      return isPlainNumericInputValue(trimmedValue)
+                          ? Number(trimmedValue)
+                          : arrow.getFallbackValue();
+                  },
+                  applyValue: async (nextValue) => {
+                      input.dataset.skipNextPropertyCommit = 'true';
+                      await onCommit(String(nextValue));
+                  },
+                  findReplacementInput: () =>
+                      this.propertyPanel?.querySelector(
+                          `.glyph-property-input[data-property-field="${arrow.fieldSelector}"]`
+                      ) as HTMLInputElement | null,
+                  burstScope: () => this.outlineEditor.selectedDrawingId ?? ''
+              })
+            : null;
+
+        input.addEventListener('change', () => {
+            if (
+                skipChangeWhileDragging &&
+                this.outlineEditor.draggingSomething
+            ) {
+                return;
+            }
+            if (input.dataset.skipNextPropertyCommit === 'true') {
+                delete input.dataset.skipNextPropertyCommit;
+                return;
+            }
+            void onCommit(input.value);
+        });
+
+        input.addEventListener('keydown', (event) => {
+            if (this.handlePropertyInputUndoRedo(event)) {
+                return;
+            }
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                this.outlineEditor.restoreFocus();
+                return;
+            }
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                this.restoreCanvasFocusAfterPropertyCommit = true;
+                input.dataset.skipNextPropertyCommit = 'true';
+                void onCommit(input.value);
+                input.blur();
+            }
+        });
+
+        input.addEventListener('blur', () => {
+            setTimeout(() => {
+                if (this.restoreCanvasFocusAfterPropertyCommit) {
+                    this.restoreCanvasFocusAfterPropertyCommit = false;
+                    if (!arrowInputController?.isApplyingStep) {
+                        this.outlineEditor.restoreFocus();
+                    }
+                    return;
+                }
+                const activeElement =
+                    document.activeElement as HTMLElement | null;
+                if (activeElement && this.isTextInputElement(activeElement)) {
+                    return;
+                }
+                if (!arrowInputController?.isApplyingStep) {
+                    this.outlineEditor.restoreFocus();
+                }
+            }, 0);
+        });
+    }
+
     updatePropertyPanel(): void {
         if (!this.propertyPanel) {
             return;
@@ -10155,63 +10221,9 @@ class GlyphCanvas {
                 nameInput.dataset.propertyField = 'anchor-name';
                 nameInput.value = selectedAnchors[0].name || '';
 
-                nameInput.addEventListener('change', () => {
-                    if (this.outlineEditor.draggingSomething) {
-                        return;
-                    }
-
-                    if (nameInput.dataset.skipNextPropertyCommit === 'true') {
-                        delete nameInput.dataset.skipNextPropertyCommit;
-                        return;
-                    }
-
-                    void this.commitAnchorNamePropertyPanelValue(
-                        nameInput.value
-                    );
-                });
-
-                nameInput.addEventListener('keydown', (event) => {
-                    if (this.handlePropertyInputUndoRedo(event)) {
-                        return;
-                    }
-
-                    if (event.key === 'Escape') {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        this.outlineEditor.restoreFocus();
-                        return;
-                    }
-
-                    if (event.key === 'Enter') {
-                        event.preventDefault();
-                        this.restoreCanvasFocusAfterPropertyCommit = true;
-                        nameInput.dataset.skipNextPropertyCommit = 'true';
-                        void this.commitAnchorNamePropertyPanelValue(
-                            nameInput.value
-                        );
-                        nameInput.blur();
-                    }
-                });
-
-                nameInput.addEventListener('blur', () => {
-                    setTimeout(() => {
-                        if (this.restoreCanvasFocusAfterPropertyCommit) {
-                            this.restoreCanvasFocusAfterPropertyCommit = false;
-                            this.outlineEditor.restoreFocus();
-                            return;
-                        }
-
-                        const activeElement =
-                            document.activeElement as HTMLElement | null;
-                        if (
-                            activeElement &&
-                            this.isTextInputElement(activeElement)
-                        ) {
-                            return;
-                        }
-
-                        this.outlineEditor.restoreFocus();
-                    }, 0);
+                this.wirePropertyPanelInput(nameInput, {
+                    onCommit: (value) =>
+                        this.commitAnchorNamePropertyPanelValue(value)
                 });
 
                 nameControl.appendChild(nameInput);
@@ -10247,98 +10259,20 @@ class GlyphCanvas {
                     input.value = String(Number(sharedValue.toFixed(4)));
                 }
 
-                const arrowInputController = new ArrowAdjustableTextInput({
-                    input,
-                    getValue: () => {
-                        const trimmedValue = input.value.trim();
-                        if (isPlainNumericInputValue(trimmedValue)) {
-                            return Number(trimmedValue);
-                        }
-
-                        return (
+                this.wirePropertyPanelInput(input, {
+                    onCommit: (value) =>
+                        this.commitAnchorPositionPropertyPanelValue(
+                            field,
+                            value
+                        ),
+                    arrow: {
+                        fieldSelector: `anchor-${field}`,
+                        getFallbackValue: () =>
                             sharedValue ??
                             (field === 'x'
                                 ? selectedAnchors[0].x
                                 : selectedAnchors[0].y)
-                        );
-                    },
-                    applyValue: async (nextValue) => {
-                        input.dataset.skipNextPropertyCommit = 'true';
-                        await this.commitAnchorPositionPropertyPanelValue(
-                            field,
-                            String(nextValue)
-                        );
-                    },
-                    findReplacementInput: () =>
-                        this.propertyPanel?.querySelector(
-                            `.glyph-property-input[data-property-field="anchor-${field}"]`
-                        ) as HTMLInputElement | null,
-                    burstScope: () => this.outlineEditor.selectedDrawingId ?? ''
-                });
-
-                input.addEventListener('change', () => {
-                    if (this.outlineEditor.draggingSomething) {
-                        return;
                     }
-
-                    if (input.dataset.skipNextPropertyCommit === 'true') {
-                        delete input.dataset.skipNextPropertyCommit;
-                        return;
-                    }
-
-                    void this.commitAnchorPositionPropertyPanelValue(
-                        field,
-                        input.value
-                    );
-                });
-
-                input.addEventListener('keydown', (event) => {
-                    if (this.handlePropertyInputUndoRedo(event)) {
-                        return;
-                    }
-
-                    if (event.key === 'Escape') {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        this.outlineEditor.restoreFocus();
-                        return;
-                    }
-
-                    if (event.key === 'Enter') {
-                        event.preventDefault();
-                        this.restoreCanvasFocusAfterPropertyCommit = true;
-                        input.dataset.skipNextPropertyCommit = 'true';
-                        void this.commitAnchorPositionPropertyPanelValue(
-                            field,
-                            input.value
-                        );
-                        input.blur();
-                    }
-                });
-
-                input.addEventListener('blur', () => {
-                    setTimeout(() => {
-                        if (this.restoreCanvasFocusAfterPropertyCommit) {
-                            this.restoreCanvasFocusAfterPropertyCommit = false;
-                            if (!arrowInputController.isApplyingStep) {
-                                this.outlineEditor.restoreFocus();
-                            }
-                            return;
-                        }
-
-                        const activeElement =
-                            document.activeElement as HTMLElement | null;
-                        if (
-                            activeElement &&
-                            this.isTextInputElement(activeElement)
-                        ) {
-                            return;
-                        }
-
-                        if (!arrowInputController.isApplyingStep) {
-                            this.outlineEditor.restoreFocus();
-                        }
-                    }, 0);
                 });
 
                 wrapper.appendChild(input);
@@ -10397,61 +10331,9 @@ class GlyphCanvas {
             nameInput.dataset.propertyField = 'guide-name';
             nameInput.value = guide.name || '';
 
-            nameInput.addEventListener('change', () => {
-                if (this.outlineEditor.draggingSomething) {
-                    return;
-                }
-
-                if (nameInput.dataset.skipNextPropertyCommit === 'true') {
-                    delete nameInput.dataset.skipNextPropertyCommit;
-                    return;
-                }
-
-                void this.commitGuideNamePropertyPanelValue(nameInput.value);
-            });
-
-            nameInput.addEventListener('keydown', (event) => {
-                if (this.handlePropertyInputUndoRedo(event)) {
-                    return;
-                }
-
-                if (event.key === 'Escape') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    this.outlineEditor.restoreFocus();
-                    return;
-                }
-
-                if (event.key === 'Enter') {
-                    event.preventDefault();
-                    this.restoreCanvasFocusAfterPropertyCommit = true;
-                    nameInput.dataset.skipNextPropertyCommit = 'true';
-                    void this.commitGuideNamePropertyPanelValue(
-                        nameInput.value
-                    );
-                    nameInput.blur();
-                }
-            });
-
-            nameInput.addEventListener('blur', () => {
-                setTimeout(() => {
-                    if (this.restoreCanvasFocusAfterPropertyCommit) {
-                        this.restoreCanvasFocusAfterPropertyCommit = false;
-                        this.outlineEditor.restoreFocus();
-                        return;
-                    }
-
-                    const activeElement =
-                        document.activeElement as HTMLElement | null;
-                    if (
-                        activeElement &&
-                        this.isTextInputElement(activeElement)
-                    ) {
-                        return;
-                    }
-
-                    this.outlineEditor.restoreFocus();
-                }, 0);
+            this.wirePropertyPanelInput(nameInput, {
+                onCommit: (value) =>
+                    this.commitGuideNamePropertyPanelValue(value)
             });
 
             nameControl.appendChild(nameInput);
@@ -10478,95 +10360,19 @@ class GlyphCanvas {
                         : guide.pos[field];
                 input.value = String(Number(fieldValue.toFixed(4)));
 
-                const arrowInputController = new ArrowAdjustableTextInput({
-                    input,
-                    getValue: () => {
-                        const trimmedValue = input.value.trim();
-                        if (isPlainNumericInputValue(trimmedValue)) {
-                            return Number(trimmedValue);
-                        }
-
-                        return field === 'angle'
-                            ? (guide.pos.angle ?? 0)
-                            : guide.pos[field];
-                    },
-                    applyValue: async (nextValue) => {
-                        input.dataset.skipNextPropertyCommit = 'true';
-                        await this.commitGuidePositionPropertyPanelValue(
+                this.wirePropertyPanelInput(input, {
+                    onCommit: (value) =>
+                        this.commitGuidePositionPropertyPanelValue(
                             field,
-                            String(nextValue)
-                        );
-                    },
-                    findReplacementInput: () =>
-                        this.propertyPanel?.querySelector(
-                            `.glyph-property-input[data-property-field="guide-${field}"]`
-                        ) as HTMLInputElement | null,
-                    burstScope: () => this.outlineEditor.selectedDrawingId ?? ''
-                });
-
-                input.addEventListener('change', () => {
-                    if (this.outlineEditor.draggingSomething) {
-                        return;
+                            value
+                        ),
+                    arrow: {
+                        fieldSelector: `guide-${field}`,
+                        getFallbackValue: () =>
+                            field === 'angle'
+                                ? (guide.pos.angle ?? 0)
+                                : guide.pos[field]
                     }
-
-                    if (input.dataset.skipNextPropertyCommit === 'true') {
-                        delete input.dataset.skipNextPropertyCommit;
-                        return;
-                    }
-
-                    void this.commitGuidePositionPropertyPanelValue(
-                        field,
-                        input.value
-                    );
-                });
-
-                input.addEventListener('keydown', (event) => {
-                    if (this.handlePropertyInputUndoRedo(event)) {
-                        return;
-                    }
-
-                    if (event.key === 'Escape') {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        this.outlineEditor.restoreFocus();
-                        return;
-                    }
-
-                    if (event.key === 'Enter') {
-                        event.preventDefault();
-                        this.restoreCanvasFocusAfterPropertyCommit = true;
-                        input.dataset.skipNextPropertyCommit = 'true';
-                        void this.commitGuidePositionPropertyPanelValue(
-                            field,
-                            input.value
-                        );
-                        input.blur();
-                    }
-                });
-
-                input.addEventListener('blur', () => {
-                    setTimeout(() => {
-                        if (this.restoreCanvasFocusAfterPropertyCommit) {
-                            this.restoreCanvasFocusAfterPropertyCommit = false;
-                            if (!arrowInputController.isApplyingStep) {
-                                this.outlineEditor.restoreFocus();
-                            }
-                            return;
-                        }
-
-                        const activeElement =
-                            document.activeElement as HTMLElement | null;
-                        if (
-                            activeElement &&
-                            this.isTextInputElement(activeElement)
-                        ) {
-                            return;
-                        }
-
-                        if (!arrowInputController.isApplyingStep) {
-                            this.outlineEditor.restoreFocus();
-                        }
-                    }, 0);
                 });
 
                 wrapper.appendChild(input);
@@ -10817,103 +10623,24 @@ class GlyphCanvas {
                         'Automatic component translation is derived from anchor alignment';
                 }
 
-                const arrowInputController =
-                    translationLocked && isTranslationField
-                        ? null
-                        : new ArrowAdjustableTextInput({
-                              input,
-                              getValue: () => {
-                                  const trimmedValue = input.value.trim();
-                                  if (isPlainNumericInputValue(trimmedValue)) {
-                                      return Number(trimmedValue);
-                                  }
-
-                                  return (
+                this.wirePropertyPanelInput(input, {
+                    onCommit: (value) =>
+                        this.commitComponentTransformPropertyPanelValue(
+                            field,
+                            value
+                        ),
+                    arrow:
+                        translationLocked && isTranslationField
+                            ? undefined
+                            : {
+                                  fieldSelector: `component-${field}`,
+                                  getFallbackValue: () =>
                                       sharedValue ??
                                       this.getComponentTransformFieldValue(
                                           selectedComponents[0],
                                           field
                                       )
-                                  );
-                              },
-                              applyValue: async (nextValue) => {
-                                  input.dataset.skipNextPropertyCommit = 'true';
-                                  await this.commitComponentTransformPropertyPanelValue(
-                                      field,
-                                      String(nextValue)
-                                  );
-                              },
-                              findReplacementInput: () =>
-                                  this.propertyPanel?.querySelector(
-                                      `.glyph-property-input[data-property-field="component-${field}"]`
-                                  ) as HTMLInputElement | null,
-                              burstScope: () =>
-                                  this.outlineEditor.selectedDrawingId ?? ''
-                          });
-
-                input.addEventListener('change', () => {
-                    if (this.outlineEditor.draggingSomething) {
-                        return;
-                    }
-
-                    if (input.dataset.skipNextPropertyCommit === 'true') {
-                        delete input.dataset.skipNextPropertyCommit;
-                        return;
-                    }
-
-                    void this.commitComponentTransformPropertyPanelValue(
-                        field,
-                        input.value
-                    );
-                });
-
-                input.addEventListener('keydown', (event) => {
-                    if (this.handlePropertyInputUndoRedo(event)) {
-                        return;
-                    }
-
-                    if (event.key === 'Escape') {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        this.outlineEditor.restoreFocus();
-                        return;
-                    }
-
-                    if (event.key === 'Enter') {
-                        event.preventDefault();
-                        this.restoreCanvasFocusAfterPropertyCommit = true;
-                        input.dataset.skipNextPropertyCommit = 'true';
-                        void this.commitComponentTransformPropertyPanelValue(
-                            field,
-                            input.value
-                        );
-                        input.blur();
-                    }
-                });
-
-                input.addEventListener('blur', () => {
-                    setTimeout(() => {
-                        if (this.restoreCanvasFocusAfterPropertyCommit) {
-                            this.restoreCanvasFocusAfterPropertyCommit = false;
-                            if (!arrowInputController?.isApplyingStep) {
-                                this.outlineEditor.restoreFocus();
-                            }
-                            return;
-                        }
-
-                        const activeElement =
-                            document.activeElement as HTMLElement | null;
-                        if (
-                            activeElement &&
-                            this.isTextInputElement(activeElement)
-                        ) {
-                            return;
-                        }
-
-                        if (!arrowInputController?.isApplyingStep) {
-                            this.outlineEditor.restoreFocus();
-                        }
-                    }, 0);
+                              }
                 });
 
                 wrapper.appendChild(input);
@@ -11137,82 +10864,15 @@ class GlyphCanvas {
                 resolution.value ??
                 (side === 'left' ? drawing.lsb : drawing.rsb);
 
-            const arrowInputController = automaticDrawing
-                ? null
-                : new ArrowAdjustableTextInput({
-                      input,
-                      getValue: () => {
-                          const trimmedValue = input.value.trim();
-                          return isPlainNumericInputValue(trimmedValue)
-                              ? Number(trimmedValue)
-                              : getResolvedValue();
-                      },
-                      applyValue: async (nextValue) => {
-                          input.dataset.skipNextPropertyCommit = 'true';
-                          await this.commitPropertyPanelValue(
-                              side,
-                              String(nextValue)
-                          );
-                      },
-                      findReplacementInput: () =>
-                          this.propertyPanel?.querySelector(
-                              `.glyph-property-input[data-property-field="side-${side}"]`
-                          ) as HTMLInputElement | null,
-                      burstScope: () =>
-                          this.outlineEditor.selectedDrawingId ?? ''
-                  });
-
-            input.addEventListener('change', () => {
-                if (input.dataset.skipNextPropertyCommit === 'true') {
-                    delete input.dataset.skipNextPropertyCommit;
-                    return;
-                }
-
-                void this.commitPropertyPanelValue(side, input.value);
-            });
-            input.addEventListener('keydown', (event) => {
-                if (this.handlePropertyInputUndoRedo(event)) {
-                    return;
-                }
-
-                if (event.key === 'Escape') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    this.outlineEditor.restoreFocus();
-                    return;
-                }
-
-                if (event.key === 'Enter') {
-                    event.preventDefault();
-                    this.restoreCanvasFocusAfterPropertyCommit = true;
-                    input.dataset.skipNextPropertyCommit = 'true';
-                    void this.commitPropertyPanelValue(side, input.value);
-                    input.blur();
-                }
-            });
-            input.addEventListener('blur', () => {
-                setTimeout(() => {
-                    if (this.restoreCanvasFocusAfterPropertyCommit) {
-                        this.restoreCanvasFocusAfterPropertyCommit = false;
-                        if (!arrowInputController?.isApplyingStep) {
-                            this.outlineEditor.restoreFocus();
-                        }
-                        return;
-                    }
-
-                    const activeElement =
-                        document.activeElement as HTMLElement | null;
-                    if (
-                        activeElement &&
-                        this.isTextInputElement(activeElement)
-                    ) {
-                        return;
-                    }
-
-                    if (!arrowInputController?.isApplyingStep) {
-                        this.outlineEditor.restoreFocus();
-                    }
-                }, 0);
+            this.wirePropertyPanelInput(input, {
+                onCommit: (value) => this.commitPropertyPanelValue(side, value),
+                skipChangeWhileDragging: false,
+                arrow: automaticDrawing
+                    ? undefined
+                    : {
+                          fieldSelector: `side-${side}`,
+                          getFallbackValue: getResolvedValue
+                      }
             });
 
             const valueLabel = document.createElement('span');
