@@ -971,7 +971,8 @@ export const cloudPluginCatchUpMethods = {
                 ) {
                     bridge.noteGlyphRevisionFetched?.(
                         target.documentId.slice('glyph:'.length),
-                        target.expectedRevision
+                        target.expectedRevision,
+                        { applied: false }
                     );
                     return skip(target, 'deleted');
                 }

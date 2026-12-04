@@ -6176,8 +6176,12 @@ export class PatchSyncEngine {
      * socket delivers it: this window's own writes may name the glyph's
      * revision again.
      */
-    noteGlyphRevisionFetched(glyphId: string, revision?: string): void {
-        if (revision) {
+    noteGlyphRevisionFetched(
+        glyphId: string,
+        revision?: string,
+        options?: { applied?: boolean }
+    ): void {
+        if (revision && options?.applied !== false) {
             this._recordAppliedGlyphRevision(glyphId, revision);
         }
         if (

@@ -489,7 +489,8 @@ describe('Cycle 48 cloud-collab audit fixes', () => {
         expect(catchUpDocuments).not.toHaveBeenCalled();
         expect(noteGlyphRevisionFetched).toHaveBeenCalledWith(
             'g-del',
-            'rev-pre-tombstone'
+            'rev-pre-tombstone',
+            { applied: false }
         );
     });
 });

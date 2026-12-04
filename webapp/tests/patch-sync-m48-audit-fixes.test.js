@@ -332,6 +332,45 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 engine.destroy();
             }
         });
+
+        test('noteGlyphRevisionFetched(..., { applied: false }) clears awaiting-fetch without poisoning _appliedGlyphRevisions before resurrection', () => {
+            const engine = makeEngine(['A']);
+            try {
+                const glyphIdA = engine._glyphIdByName.get('A');
+                const docIdA = `glyph:${glyphIdA}`;
+                engine._glyphRevisionsAwaitingFetch.set(
+                    glyphIdA,
+                    'resurrect:60'
+                );
+                engine._lateGlyphRevisionsAwaitingFetch.set(
+                    glyphIdA,
+                    'resurrect:59'
+                );
+
+                // Skipped as 'deleted' before catalog gen 2 clears tombstone:
+                // must clear awaiting-fetch WITHOUT marking 'resurrect:60' applied.
+                engine.noteGlyphRevisionFetched(glyphIdA, 'resurrect:60', {
+                    applied: false
+                });
+                expect(engine._glyphRevisionsAwaitingFetch.has(glyphIdA)).toBe(
+                    false
+                );
+                expect(
+                    engine._lateGlyphRevisionsAwaitingFetch.has(glyphIdA)
+                ).toBe(false);
+                expect(
+                    engine.glyphHasCatchUpRevision(docIdA, 'resurrect:60')
+                ).toBe(false);
+
+                // Default (`applied: true`) still records in _appliedGlyphRevisions.
+                engine.noteGlyphRevisionFetched(glyphIdA, 'resurrect:60');
+                expect(
+                    engine.glyphHasCatchUpRevision(docIdA, 'resurrect:60')
+                ).toBe(true);
+            } finally {
+                engine.destroy();
+            }
+        });
     });
 
     describe('SY-2: non-waking dormant syncRevision checks', () => {
