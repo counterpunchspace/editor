@@ -1690,10 +1690,9 @@ export class FontCompilation {
             throw new Error('Cannot seed worker document set without shards');
         }
 
+        await this.ensureInitialized();
+
         const seedWork = (async () => {
-            if (!this.isInitialized) {
-                await this.ensureInitialized();
-            }
             const preserveLocalFont =
                 options?.preserveLocalFont ??
                 window.fontManager?.isLocalSparseFont?.() === true;
