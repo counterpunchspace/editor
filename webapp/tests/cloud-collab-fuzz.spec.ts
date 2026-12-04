@@ -472,6 +472,9 @@ test.describe('cloud collaboration fuzz', () => {
             console.log(`[fuzz] ${line}`);
         };
         let failed = false;
+        let preCloseO2Trace: Awaited<
+            ReturnType<typeof readCollabTrace>
+        > | null = null;
 
         try {
             // ── Setup: owner saves the fixture font, invitee joins ───────
@@ -1852,10 +1855,12 @@ test.describe('cloud collaboration fuzz', () => {
                 // round-trips run; polls up to 15s only if every issue is a
                 // transient in-flight reconnect such as 15m 4008 token-expiry
                 // or `transient-hold` / `readyBarrier=running`).
-                const readStateMachineIssues = async (): Promise<string[]> =>
+                const readStateMachineIssues = async (
+                    targetWindows: FuzzWindow[] = windows
+                ): Promise<string[]> =>
                     (
                         await Promise.all(
-                            windows.map(async (win) => {
+                            targetWindows.map(async (win) => {
                                 const isLinked =
                                     win.name === 'L1' || win.name === 'L2';
                                 const res = await collectBinaryFacts(win.page, {
@@ -1886,10 +1891,19 @@ test.describe('cloud collaboration fuzz', () => {
                     : await readStateMachineIssues();
                 if (stateMachineIssues.length > 0) {
                     if (stateMachineIssues.every(isTransientReconnectIssue)) {
+                        const pollWindows = allFusedStateMachines
+                            ? results
+                                  .filter(
+                                      (entry) =>
+                                          (entry.stateMachineIssues?.length ??
+                                              0) > 0
+                                  )
+                                  .map((entry) => entry.window)
+                            : windows;
                         await expect
-                            .poll(() => readStateMachineIssues(), {
+                            .poll(() => readStateMachineIssues(pollWindows), {
                                 timeout: 15000,
-                                intervals: [100, 250, 500],
+                                intervals: [50, 100, 250, 500],
                                 message: `${label}: explicit state machines did not settle cleanly after transient reconnect`
                             })
                             .toEqual([]);
@@ -3683,6 +3697,12 @@ test.describe('cloud collaboration fuzz', () => {
                 }
                 const afterMark = markCloudRoomTraffic(...roomTraffic);
                 const afterReadSig = roomTrafficQuietSignature(roomTraffic);
+                if (lastTokenExpiryAt >= measured.startedAt - 60000) {
+                    record(
+                        `${label}: traffic not checked, a room token expired during or just before the step and its window reconnected`
+                    );
+                    return;
+                }
                 try {
                     expectMinimalRoomTraffic({
                         label,
@@ -7371,6 +7391,9 @@ test.describe('cloud collaboration fuzz', () => {
                         .toBeGreaterThan(0);
                     // The outbox write to IndexedDB finishes on its own.
                     await windows[2].page.waitForTimeout(1500);
+                    preCloseO2Trace = await readCollabTrace(
+                        windows[2].page
+                    ).catch(() => null);
                     record('tab close: O2 closes');
                     await windows[2].page.close();
                 } finally {
@@ -9691,6 +9714,11 @@ test.describe('cloud collaboration fuzz', () => {
                         contentType: 'application/json'
                     })
                     .catch(() => {});
+            }
+            if (preCloseO2Trace?.length) {
+                console.log(
+                    `[fuzz] pre-close trace of O2 (last 30 of ${preCloseO2Trace.length} events):\n  ${formatCollabTrace(preCloseO2Trace.slice(-30), []).join('\n  ')}`
+                );
             }
             fs.writeFileSync(
                 test.info().outputPath('fuzz-steps.txt'),
