@@ -9560,7 +9560,7 @@ test.describe('cloud collaboration fuzz', () => {
                             !fm?.currentFont ||
                             !bridge ||
                             !targetDocId ||
-                            typeof fm.ensureSparseHydrationForEditingCompile !==
+                            typeof fm.ensureSparseHydrationForCompile !==
                                 'function'
                         ) {
                             return { skipped: true as const };
@@ -9569,7 +9569,7 @@ test.describe('cloud collaboration fuzz', () => {
                             'glyph:'.length
                         );
                         // Prime coverage cache at current changeVersion.
-                        await fm.ensureSparseHydrationForEditingCompile('', [
+                        await fm.ensureSparseHydrationForCompile('', [
                             targetName
                         ]);
                         const versionBefore = fm.currentFont.changeVersion;
@@ -9596,7 +9596,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.hasResidentGlyphDocument?.(targetDocId) ===
                             true;
                         const versionAfterUnload = fm.currentFont.changeVersion;
-                        await fm.ensureSparseHydrationForEditingCompile('', [
+                        await fm.ensureSparseHydrationForCompile('', [
                             targetName
                         ]);
                         const residentAfterCompileHydrate =
@@ -9629,7 +9629,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toBe(true);
                         expect(
                             fg1Rehydrate.residentAfterCompileHydrate,
-                            'sparse eviction (FG-1): ensureSparseHydrationForEditingCompile re-hydrated evicted reh-ar at unchanged changeVersion'
+                            'sparse eviction (FG-1): ensureSparseHydrationForCompile re-hydrated evicted reh-ar at unchanged changeVersion'
                         ).toBe(true);
                     }
                 } finally {
