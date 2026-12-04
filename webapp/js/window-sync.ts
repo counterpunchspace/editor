@@ -219,6 +219,12 @@ export type LivePreviewSenderState =
           committed: boolean;
       };
 
+export type SnapshotSendState =
+    { kind: 'idle' } | { kind: 'sending'; tail: Promise<void> };
+
+export type MicrotaskFlushQueueState<T> =
+    { kind: 'idle'; queue: T[] } | { kind: 'scheduled'; queue: T[] };
+
 export type LinkedWindowHydrationRequest = {
     text?: string;
     glyphNames?: string[];
@@ -585,8 +591,30 @@ export class WindowSync {
     private readonly _relayedToCloud = new WeakSet<YjsUpdatePacket>();
     private _fullStateBootstrap: FullStateBootstrapState = { kind: 'idle' };
     private _mainWindowClosingListeners = new Set<() => void>();
-    private _pendingOutboundPackets: YjsUpdatePacket[] = [];
-    private _outboundFlushScheduled = false;
+    private _outboundFlush: MicrotaskFlushQueueState<YjsUpdatePacket> = {
+        kind: 'idle',
+        queue: []
+    };
+    /** @internal Compatibility projection over `_outboundFlush` for legacy tests. */
+    private get _pendingOutboundPackets(): YjsUpdatePacket[] {
+        return this._outboundFlush.queue;
+    }
+    private set _pendingOutboundPackets(packets: YjsUpdatePacket[]) {
+        this._outboundFlush = {
+            kind: this._outboundFlush.kind,
+            queue: packets
+        };
+    }
+    /** @internal Compatibility projection over `_outboundFlush` for legacy tests. */
+    private get _outboundFlushScheduled(): boolean {
+        return this._outboundFlush.kind === 'scheduled';
+    }
+    private set _outboundFlushScheduled(scheduled: boolean) {
+        this._outboundFlush = {
+            kind: scheduled ? 'scheduled' : 'idle',
+            queue: this._outboundFlush.queue
+        };
+    }
     /** Take-backs that wait for the inbound packets queued before them. */
     private _pendingHistoryTakeBacks: HistoryEntryTakeBack[] = [];
     private _livePreviewReceiver: LinkedLivePreviewReceiver | null = null;
@@ -610,16 +638,37 @@ export class WindowSync {
         },
         APP_SETTINGS.LINKED_LIVE_PACE_MS
     );
-    private _pendingYjsMessages: YjsUpdateMsg[] = [];
-    private _inboundFlushScheduled = false;
+    private _inboundFlush: MicrotaskFlushQueueState<YjsUpdateMsg> = {
+        kind: 'idle',
+        queue: []
+    };
+    /** @internal Compatibility projection over `_inboundFlush` for legacy tests. */
+    private get _pendingYjsMessages(): YjsUpdateMsg[] {
+        return this._inboundFlush.queue;
+    }
+    private set _pendingYjsMessages(messages: YjsUpdateMsg[]) {
+        this._inboundFlush = {
+            kind: this._inboundFlush.kind,
+            queue: messages
+        };
+    }
+    /** @internal Compatibility projection over `_inboundFlush` for legacy tests. */
+    private get _inboundFlushScheduled(): boolean {
+        return this._inboundFlush.kind === 'scheduled';
+    }
+    private set _inboundFlushScheduled(scheduled: boolean) {
+        this._inboundFlush = {
+            kind: scheduled ? 'scheduled' : 'idle',
+            queue: this._inboundFlush.queue
+        };
+    }
     private _sessionId: string;
     private _channelName: string;
     private _cloudBootstrapGate: CloudBootstrapGateState = { kind: 'ready' };
     private _residentSnapshotConsumer:
         ((fontData: Record<string, unknown>) => void) | null = null;
     private _pendingResidency: SparseResidencyRelay | null = null;
-    private _snapshotSendChain: Promise<void> = Promise.resolve();
-    private _snapshotIdle = true;
+    private _snapshotSend: SnapshotSendState = { kind: 'idle' };
     private _hydrationServeChain: Promise<void> = Promise.resolve();
     private _missingGlyphHydration: MissingGlyphHydrationState = {
         kind: 'idle'
@@ -836,9 +885,9 @@ export class WindowSync {
         }
         this._pendingHistoryTakeBacks.push(takeBack);
         if (
-            this._inboundFlushScheduled ||
+            this._inboundFlush.kind === 'scheduled' ||
             this._hasBootstrapPromise() ||
-            this._pendingYjsMessages.length
+            this._inboundFlush.queue.length > 0
         ) {
             // Packets that arrived before it apply first; the inbound
             // flush takes it back after them.
@@ -874,6 +923,21 @@ export class WindowSync {
     /** Current missing-glyph sparse hydration retry state. */
     get missingGlyphHydrationState(): MissingGlyphHydrationState {
         return this._missingGlyphHydration;
+    }
+
+    /** Current full-state snapshot send serialization state. */
+    get snapshotSendState(): SnapshotSendState {
+        return this._snapshotSend;
+    }
+
+    /** Current outbound microtask broadcast batch state. */
+    get outboundFlushState(): MicrotaskFlushQueueState<YjsUpdatePacket> {
+        return this._outboundFlush;
+    }
+
+    /** Current inbound microtask apply batch state. */
+    get inboundFlushState(): MicrotaskFlushQueueState<YjsUpdateMsg> {
+        return this._inboundFlush;
     }
 
     private _onOnline = (): void => {
@@ -1117,22 +1181,25 @@ export class WindowSync {
         }
 
         if (
-            (this._pendingYjsMessages.length > 0 ||
+            (this._inboundFlush.queue.length > 0 ||
                 this._pendingResidency ||
                 this._hasLoadedHeldDeltas()) &&
-            !this._inboundFlushScheduled
+            this._inboundFlush.kind === 'idle'
         ) {
-            this._inboundFlushScheduled = true;
+            this._inboundFlush = {
+                kind: 'scheduled',
+                queue: this._inboundFlush.queue
+            };
             queueMicrotask(() => this._flushPendingYjsUpdates());
         } else if (
             this._pendingHistoryTakeBacks.length > 0 &&
-            !this._inboundFlushScheduled
+            this._inboundFlush.kind === 'idle'
         ) {
             // A take-back that arrived during the bootstrap waited for it;
             // with no packets left to apply first, it runs now.
             queueMicrotask(() => {
                 if (
-                    !this._inboundFlushScheduled &&
+                    this._inboundFlush.kind === 'idle' &&
                     !this._hasBootstrapPromise()
                 ) {
                     this._applyHistoryTakeBacks();
@@ -1339,19 +1406,22 @@ export class WindowSync {
      * the sender. The linked worker seeds only after the terminal batch.
      */
     sendFullStateSnapshot(): Promise<void> {
-        const startNow = this._snapshotIdle;
-        this._snapshotIdle = false;
-        const emit = startNow
-            ? this._emitFullStateSnapshot()
-            : this._snapshotSendChain.then(() => this._emitFullStateSnapshot());
+        const prev = this._snapshotSend;
+        const emit =
+            prev.kind === 'idle'
+                ? this._emitFullStateSnapshot()
+                : prev.tail.then(() => this._emitFullStateSnapshot());
         const settled = emit.then(
             () => undefined,
             () => undefined
         );
-        this._snapshotSendChain = settled;
+        this._snapshotSend = { kind: 'sending', tail: settled };
         void settled.then(() => {
-            if (this._snapshotSendChain === settled) {
-                this._snapshotIdle = true;
+            if (
+                this._snapshotSend.kind === 'sending' &&
+                this._snapshotSend.tail === settled
+            ) {
+                this._snapshotSend = { kind: 'idle' };
             }
         });
         return emit;
@@ -2377,7 +2447,7 @@ export class WindowSync {
             pending.reject(destroyed);
         }
         this._inFlightHydrationByKey.clear();
-        this._pendingYjsMessages = [];
+        this._inboundFlush = { kind: 'idle', queue: [] };
         this._pendingResidency = null;
         this._pendingHistoryTakeBacks = [];
         this._heldUntilLoaded.clear();
@@ -2385,7 +2455,6 @@ export class WindowSync {
         this._stoppedDocuments.clear();
         this._peers.clear();
         this._mainWindowClosingListeners.clear();
-        this._inboundFlushScheduled = false;
         if (
             this._fullStateBootstrap.kind === 'requested' ||
             this._fullStateBootstrap.kind === 'receiving' ||
@@ -2547,21 +2616,23 @@ export class WindowSync {
         if (isCollaborationMessageEnvelope(collaborationMessage)) {
             packet.collaborationMessage = collaborationMessage;
         }
-        this._pendingOutboundPackets.push(packet);
-        if (this._outboundFlushScheduled) {
+        this._outboundFlush.queue.push(packet);
+        if (this._outboundFlush.kind === 'scheduled') {
             return;
         }
-        this._outboundFlushScheduled = true;
+        this._outboundFlush = {
+            kind: 'scheduled',
+            queue: this._outboundFlush.queue
+        };
         queueMicrotask(() => this._flushOutboundBroadcast());
     }
 
     private _flushOutboundBroadcast(): void {
-        if (!this._outboundFlushScheduled) {
+        if (this._outboundFlush.kind !== 'scheduled') {
             return;
         }
-        this._outboundFlushScheduled = false;
-        const packets = this._pendingOutboundPackets;
-        this._pendingOutboundPackets = [];
+        const packets = this._outboundFlush.queue;
+        this._outboundFlush = { kind: 'idle', queue: [] };
         if (!packets.length) {
             return;
         }
@@ -2596,27 +2667,33 @@ export class WindowSync {
     }
 
     private _queueYjsUpdate(msg: YjsUpdateMsg): void {
-        this._pendingYjsMessages.push(msg);
+        this._inboundFlush.queue.push(msg);
         if (this._hasBootstrapPromise()) {
             return;
         }
-        if (this._inboundFlushScheduled) {
+        if (this._inboundFlush.kind === 'scheduled') {
             return;
         }
-        this._inboundFlushScheduled = true;
+        this._inboundFlush = {
+            kind: 'scheduled',
+            queue: this._inboundFlush.queue
+        };
         queueMicrotask(() => this._flushPendingYjsUpdates());
     }
 
     private _flushPendingYjsUpdates(): void {
-        if (this._destroyed || !this._inboundFlushScheduled) {
+        if (this._destroyed || this._inboundFlush.kind !== 'scheduled') {
             return;
         }
-        this._inboundFlushScheduled = false;
         if (this._hasBootstrapPromise()) {
+            this._inboundFlush = {
+                kind: 'idle',
+                queue: this._inboundFlush.queue
+            };
             return;
         }
-        const messages = this._pendingYjsMessages;
-        this._pendingYjsMessages = [];
+        const messages = this._inboundFlush.queue;
+        this._inboundFlush = { kind: 'idle', queue: [] };
         if (this._pendingResidency) {
             const residency = this._pendingResidency;
             this._pendingResidency = null;
@@ -2722,10 +2799,16 @@ export class WindowSync {
      */
     drainDeltasHeldUntilLoaded(): void {
         this._pruneMissingGlyphHydrationIfResolved();
-        if (!this._hasLoadedHeldDeltas() || this._inboundFlushScheduled) {
+        if (
+            !this._hasLoadedHeldDeltas() ||
+            this._inboundFlush.kind === 'scheduled'
+        ) {
             return;
         }
-        this._inboundFlushScheduled = true;
+        this._inboundFlush = {
+            kind: 'scheduled',
+            queue: this._inboundFlush.queue
+        };
         queueMicrotask(() => this._flushPendingYjsUpdates());
     }
 
@@ -2886,6 +2969,7 @@ export class WindowSync {
                 })
             );
         }
+        this._applyHistoryTakeBacks();
     }
 
     /** Main hands a linked window's packet to the room relay. */

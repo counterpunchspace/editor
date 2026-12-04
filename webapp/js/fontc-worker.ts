@@ -1721,6 +1721,30 @@ function withWasmInitialized(fn: () => void): Promise<void> | void {
     return initializeWasm().then(fn);
 }
 
+/**
+ * Run `fn` synchronously when WASM is already initialized (`CW-92`/`CW-166`
+ * zero-microtask fast path), or chain behind `initializeWasm()` otherwise,
+ * routing sync throws and async rejections to `onError` and running optional
+ * `onFinally` cleanup on both paths (CM-5).
+ */
+function runWithWasmInitialized(
+    fn: () => void,
+    onError: (error: unknown) => void,
+    onFinally?: () => void
+): Promise<void> | void {
+    try {
+        const maybePromise = withWasmInitialized(fn);
+        if (maybePromise) {
+            const handled = maybePromise.catch(onError);
+            return onFinally ? handled.finally(onFinally) : handled;
+        }
+        onFinally?.();
+    } catch (error: unknown) {
+        onError(error);
+        onFinally?.();
+    }
+}
+
 function handleStoreFontJsonMessage(
     ctx: WorkerMessageContext
 ): Promise<void> | void {
@@ -1736,10 +1760,10 @@ function handleStoreFontJsonMessage(
     }
 
     const storeSpanId = timelineSpanStart('font.worker.storeFontJson');
-    const finishError = (e: any) => {
+    const finishError = (e: unknown) => {
         timelineMark('font.worker.storeFontJson.failed');
         console.error(`[Fontc Worker] Error storing font JSON:`, e);
-        const errorText = e?.message || e?.toString?.() || '';
+        const errorText = normalizeWorkerError(e).message;
         postJsonParseDiagnostics('storeFontJson', babelfontJson, errorText);
         postTypedWorkerError(id, 'storeFontJson', e);
     };
@@ -1780,26 +1804,17 @@ function handleStoreFontJsonMessage(
         timelineMark('font.worker.storeFontJson.success');
     };
 
-    try {
-        timelineMark('font.worker.storeFontJson.started');
-        const maybePromise = withWasmInitialized(run);
-        if (maybePromise) {
-            return maybePromise.catch(finishError).finally(() => {
-                timelineSpanEnd(storeSpanId);
-            });
-        }
+    timelineMark('font.worker.storeFontJson.started');
+    return runWithWasmInitialized(run, finishError, () => {
         timelineSpanEnd(storeSpanId);
-    } catch (e: any) {
-        finishError(e);
-        timelineSpanEnd(storeSpanId);
-    }
+    });
 }
 
 function handleSeedYdocMessage(
     ctx: WorkerMessageContext
 ): Promise<void> | void {
     const { id, state, documents, preserveLocalFont } = ctx.data;
-    const onError = (e: any) => {
+    const onError = (e: unknown) => {
         if (isWasmInitialized()) {
             try {
                 reset_ydoc_set();
@@ -1841,21 +1856,14 @@ function handleSeedYdocMessage(
         }
         self.postMessage({ id, type: 'seedYdoc', success: true });
     };
-    try {
-        const maybePromise = withWasmInitialized(run);
-        if (maybePromise) {
-            return maybePromise.catch(onError);
-        }
-    } catch (e: any) {
-        onError(e);
-    }
+    return runWithWasmInitialized(run, onError);
 }
 
 function handleReplaceYdocDocumentsMessage(
     ctx: WorkerMessageContext
 ): Promise<void> | void {
     const { id, documents, preserveLocalFont } = ctx.data;
-    const onError = (e: any) => {
+    const onError = (e: unknown) => {
         resetWorkerClosureSentinels('bump');
         if (isWasmInitialized()) {
             try {
@@ -1887,6 +1895,11 @@ function handleReplaceYdocDocumentsMessage(
         }
         // Clear JS-side closure sentinels BEFORE mutating Rust state so
         // a mid-way failure never leaves stale priming keys behind.
+        // Glyph-only shard replaces keep `mainClosure` warm so steady-state
+        // outline shard catch-up skips re-priming (enforced by
+        // `fontc-worker-layout-closure.test.js`); if Rust cleared
+        // `LAST_LAYOUT_CLOSURE_CACHE_KEY`, `compileFromLastLayoutClosureWithReprime`
+        // recovers cleanly.
         if (hasNonGlyphShard) {
             resetWorkerClosureSentinels('bump');
         } else {
@@ -1916,14 +1929,7 @@ function handleReplaceYdocDocumentsMessage(
             success: true
         });
     };
-    try {
-        const maybePromise = withWasmInitialized(run);
-        if (maybePromise) {
-            return maybePromise.catch(onError);
-        }
-    } catch (e: any) {
-        onError(e);
-    }
+    return runWithWasmInitialized(run, onError);
 }
 
 function handleUnloadYdocDocumentsMessage(ctx: WorkerMessageContext): void {
@@ -1975,7 +1981,7 @@ function handleApplyYjsUpdateMessage(
         invalidateLayoutClosure,
         documentId
     } = ctx.data;
-    const onError = (e: any) => {
+    const onError = (e: unknown) => {
         // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
         // dropping closure and preview caches; mirror that reset here.
         resetWorkerClosureSentinels('bump');
@@ -2038,14 +2044,7 @@ function handleApplyYjsUpdateMessage(
             skipped: wasSkipped ? parsedResult!.skipped : undefined
         });
     };
-    try {
-        const maybePromise = withWasmInitialized(run);
-        if (maybePromise) {
-            return maybePromise.catch(onError);
-        }
-    } catch (e: any) {
-        onError(e);
-    }
+    return runWithWasmInitialized(run, onError);
 }
 
 function handleApplyPreviewDrawingOverlayMessage(
@@ -2059,7 +2058,7 @@ function handleApplyPreviewDrawingOverlayMessage(
         nonGlyphChangeHints,
         invalidateLayoutClosure
     } = ctx.data;
-    const onError = (e: any) => {
+    const onError = (e: unknown) => {
         console.error('[Fontc Worker] applyPreviewDrawingOverlay error:', e);
         postTypedWorkerError(id, 'applyPreviewDrawingOverlay', e, {
             success: false
@@ -2083,14 +2082,7 @@ function handleApplyPreviewDrawingOverlayMessage(
             skipped
         });
     };
-    try {
-        const maybePromise = withWasmInitialized(run);
-        if (maybePromise) {
-            return maybePromise.catch(onError);
-        }
-    } catch (e: any) {
-        onError(e);
-    }
+    return runWithWasmInitialized(run, onError);
 }
 
 function handleGetMemoryStatsMessage(ctx: WorkerMessageContext): void {

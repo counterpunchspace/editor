@@ -19,6 +19,8 @@ import {
     glyphDocumentId,
     glyphIdFromDocumentId
 } from './filesystem-plugins/cloud-document-set';
+import { ROOM_LAYOUT_VERSION } from './filesystem-plugins/cloud-room-layout';
+import { getCloudRequestHeaders } from './cloud-website-api';
 import { throwIfAborted, yieldToUi } from './yield-to-ui';
 import {
     collaborationMessageKey,
@@ -618,6 +620,161 @@ export function isSignedOutCloudCredentialError(error: unknown): boolean {
     const message = error instanceof Error ? error.message : String(error);
     return /room-token request failed: 401\b/.test(message);
 }
+/** The asset was deleted on the website (HTTP 404 from `/room-token`). */
+export function isDeletedCloudCredentialError(error: unknown): boolean {
+    if (error instanceof CloudRoomTokenError && error.status === 404) {
+        return true;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return (
+        message === CLOUD_ASSET_DELETED_MESSAGE ||
+        message.includes(CLOUD_ASSET_DELETED_MESSAGE) ||
+        /room-token request failed: 404\b/.test(message)
+    );
+}
+export type CloudRoomTokenSubscriptionLapse = {
+    state?: string;
+    message?: string;
+};
+export type CloudRoomTokenResult = {
+    token: string;
+    roomUrl: string;
+    subscriptionLapse?: CloudRoomTokenSubscriptionLapse;
+};
+export class CloudRoomTokenError extends Error {
+    readonly status: number;
+    readonly body: string;
+    readonly code?: string;
+    readonly subscriptionLapse?: CloudRoomTokenSubscriptionLapse;
+    readonly parsedError?: string;
+
+    constructor(
+        message: string,
+        options: {
+            status: number;
+            body: string;
+            code?: string;
+            subscriptionLapse?: CloudRoomTokenSubscriptionLapse;
+            parsedError?: string;
+        }
+    ) {
+        super(message);
+        this.name = 'CloudRoomTokenError';
+        this.status = options.status;
+        this.body = options.body;
+        if (options.code !== undefined) {
+            this.code = options.code;
+        }
+        if (options.subscriptionLapse !== undefined) {
+            this.subscriptionLapse = options.subscriptionLapse;
+        }
+        if (options.parsedError !== undefined) {
+            this.parsedError = options.parsedError;
+        }
+    }
+}
+/**
+ * Request a fresh room token from the website for `assetId`.
+ * Preserves caller `AbortSignal` (with a 15 s default timeout) and parses
+ * structured `subscriptionLapse` payloads on both `200` (grace) and `402`.
+ */
+export async function fetchCloudRoomToken(options: {
+    websiteBaseUrl: string;
+    assetId: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+}): Promise<CloudRoomTokenResult> {
+    const url = `${options.websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(options.assetId)}/room-token`;
+    const resp = await fetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'include',
+        headers: getCloudRequestHeaders({
+            'Content-Type': 'application/json'
+        }),
+        // This editor reads room layout 2 (features, catalog and kerning
+        // rooms); the website refuses older editors for such fonts.
+        body: JSON.stringify({ roomLayout: ROOM_LAYOUT_VERSION }),
+        signal: abortSignalWithTimeout(
+            options.signal,
+            options.timeoutMs ?? 15_000
+        )
+    });
+    let body = '';
+    let data: {
+        token?: string;
+        roomUrl?: string;
+        code?: string;
+        error?: string;
+        subscriptionLapse?: CloudRoomTokenSubscriptionLapse;
+    } = {};
+    if (typeof resp.text === 'function') {
+        body = await resp.text().catch(() => '');
+        if (body) {
+            try {
+                data = JSON.parse(body) as typeof data;
+            } catch {
+                data = {};
+            }
+        }
+    }
+    if (!body && typeof resp.json === 'function') {
+        try {
+            const parsed = await resp.json();
+            if (parsed && typeof parsed === 'object') {
+                data = parsed as typeof data;
+                body = JSON.stringify(parsed);
+            }
+        } catch {
+            data = {};
+        }
+    }
+    if (!resp.ok) {
+        if (
+            resp.status === 402 &&
+            data.code === CLOUD_SUBSCRIPTION_LAPSED_CODE
+        ) {
+            const message =
+                data.subscriptionLapse?.message ||
+                data.error ||
+                CLOUD_SUBSCRIPTION_LAPSED_MESSAGE;
+            throw new CloudRoomTokenError(message, {
+                status: resp.status,
+                body,
+                code: CLOUD_SUBSCRIPTION_LAPSED_CODE,
+                subscriptionLapse: data.subscriptionLapse,
+                parsedError:
+                    typeof data.error === 'string' ? data.error : undefined
+            });
+        }
+        throw new CloudRoomTokenError(
+            `room-token request failed: ${resp.status} ${body}`,
+            {
+                status: resp.status,
+                body,
+                code: typeof data.code === 'string' ? data.code : undefined,
+                subscriptionLapse: data.subscriptionLapse,
+                parsedError:
+                    typeof data.error === 'string' ? data.error : undefined
+            }
+        );
+    }
+    if (!body && !data.token && !data.roomUrl) {
+        throw new Error(
+            'room-token request failed: empty or invalid JSON response'
+        );
+    }
+    if (!data.token || !data.roomUrl) {
+        throw new Error('room-token response missing token or roomUrl');
+    }
+    return {
+        token: data.token,
+        roomUrl: data.roomUrl,
+        ...(data.subscriptionLapse
+            ? { subscriptionLapse: data.subscriptionLapse }
+            : {})
+    };
+}
 export const CLOUD_SIGNED_OUT_MESSAGE =
     'You are signed out. Sign in again to keep editing; unsent edits are kept on this device.';
 export const CLOUD_COLLAB_RELOAD_MESSAGE =
@@ -1008,8 +1165,15 @@ export function collectStaleResidentGlyphIds(
     if (typeof bridge.glyphHasCatchUpRevision !== 'function') {
         return [];
     }
+    const prefetchedTokenMap = options?.prefetchedTokenMap;
     const tokens =
-        options?.prefetchedTokens ?? bridge.listGlyphRevisionTokens?.() ?? [];
+        options?.prefetchedTokens ??
+        (prefetchedTokenMap
+            ? null
+            : (bridge.listGlyphRevisionTokens?.() ?? []));
+    const tokenCount = prefetchedTokenMap
+        ? prefetchedTokenMap.size
+        : (tokens?.length ?? 0);
     const eligibleSubsetIds = options?.eligibleSubsetIds;
     const excludeDocumentIds = options?.excludeDocumentIds;
     const restrictToResident =
@@ -1021,11 +1185,11 @@ export function collectStaleResidentGlyphIds(
             : null;
     if (
         liveDocIds &&
-        liveDocIds.length + (eligibleSubsetIds?.size ?? 0) < tokens.length
+        liveDocIds.length + (eligibleSubsetIds?.size ?? 0) < tokenCount
     ) {
         const revisionByGlyphId =
-            options?.prefetchedTokenMap ??
-            buildGlyphRevisionTokenMap(bridge, tokens);
+            prefetchedTokenMap ??
+            buildGlyphRevisionTokenMap(bridge, tokens ?? undefined);
         const candidateIds = new Set<string>(eligibleSubsetIds);
         for (const documentId of liveDocIds) {
             if (excludeDocumentIds?.has(documentId)) {
@@ -1053,7 +1217,29 @@ export function collectStaleResidentGlyphIds(
         return stale;
     }
     const stale: string[] = [];
-    for (const token of tokens) {
+    if (prefetchedTokenMap) {
+        for (const [glyphId, revision] of prefetchedTokenMap) {
+            if (!glyphId || !revision) {
+                continue;
+            }
+            const documentId = glyphDocumentId(glyphId);
+            if (excludeDocumentIds?.has(documentId)) {
+                continue;
+            }
+            if (
+                restrictToResident &&
+                !eligibleSubsetIds?.has(glyphId) &&
+                bridge.hasResidentGlyphDocument?.(documentId) !== true
+            ) {
+                continue;
+            }
+            if (bridge.glyphHasCatchUpRevision(documentId, revision) !== true) {
+                stale.push(glyphId);
+            }
+        }
+        return stale;
+    }
+    for (const token of tokens ?? []) {
         if (!token?.glyphId || !token.revision) {
             continue;
         }

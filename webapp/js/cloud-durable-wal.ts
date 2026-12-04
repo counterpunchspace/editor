@@ -121,6 +121,22 @@ export type WalLifecycleState =
       }
     | { kind: 'closed'; loaded: boolean };
 
+/**
+ * Explicit IndexedDB handle lifecycle state machine for `CloudDurableWal`.
+ * Replaces loose `_db`, `_openPromise`, and `_openGeneration` fields so a
+ * late `append()`/`acknowledgeMany()` joining an in-flight `load()` open can
+ * promote `allowWhenClosed` and never lose its write across `close()`.
+ */
+export type WalDbState =
+    | { kind: 'closed'; generation: number }
+    | {
+          kind: 'opening';
+          generation: number;
+          promise: Promise<IDBDatabase>;
+          allowWhenClosed: boolean;
+      }
+    | { kind: 'open'; generation: number; db: IDBDatabase };
+
 const WRITE_ATTEMPTS = 3;
 const WRITE_RETRY_DELAY_MS = 100;
 const RECOVERY_BASE_DELAY_MS = 1_000;
@@ -223,8 +239,7 @@ export class CloudDurableWal {
         total: number;
         byDoc: Map<string, number>;
     } | null = null;
-    private _db: IDBDatabase | null = null;
-    private _openPromise: Promise<IDBDatabase> | null = null;
+    private _dbState: WalDbState = { kind: 'closed', generation: 0 };
     private _changeListeners = new Set<() => void>();
     /** Keys of rows held only in memory because IndexedDB refused them. */
     private _unpersisted = new Set<string>();
@@ -245,9 +260,7 @@ export class CloudDurableWal {
      */
     private _ackedKeys = new Set<string>();
     private _recoverPromise: Promise<boolean> | null = null;
-    /** Bumped on `close()`/`_resetDb()` so an in-flight `indexedDB.open` never leaks its handle. */
-    private _openGeneration = 0;
-    /** Active readwrite DB operations; defers post-close `_resetDb()` until all finish. */
+    /** Active IndexedDB operations; defers post-close `_resetDb()` until all finish. */
     private _activeDbOps = 0;
     /**
      * Another tab on the same font loads the same rows. When one tab drops a
@@ -258,6 +271,56 @@ export class CloudDurableWal {
 
     get lifecycleState(): WalLifecycleState {
         return this._lifecycle;
+    }
+
+    get dbState(): WalDbState {
+        return this._dbState;
+    }
+
+    /** Compatibility projections over `_dbState` for existing unit tests. */
+    private get _db(): IDBDatabase | null {
+        return this._dbState.kind === 'open' ? this._dbState.db : null;
+    }
+
+    private set _db(db: IDBDatabase | null) {
+        if (db === null) {
+            this._dbState = {
+                kind: 'closed',
+                generation: this._dbState.generation
+            };
+            return;
+        }
+        this._dbState = {
+            kind: 'open',
+            generation: this._dbState.generation,
+            db
+        };
+    }
+
+    private get _openPromise(): Promise<IDBDatabase> | null {
+        return this._dbState.kind === 'opening' ? this._dbState.promise : null;
+    }
+
+    private set _openPromise(promise: Promise<IDBDatabase> | null) {
+        if (promise === null) {
+            if (this._dbState.kind === 'opening') {
+                this._dbState = {
+                    kind: 'closed',
+                    generation: this._dbState.generation
+                };
+            }
+            return;
+        }
+        this._dbState = {
+            kind: 'opening',
+            generation: this._dbState.generation,
+            promise,
+            allowWhenClosed: false
+        };
+    }
+
+    private get _openGeneration(): number {
+        return this._dbState.generation;
     }
 
     private _transitionLifecycle(next: WalLifecycleState): void {
@@ -690,15 +753,24 @@ export class CloudDurableWal {
         if (this._closed && !options?.allowWhenClosed) {
             throw new Error('Cloud WAL is closed');
         }
-        if (this._db) {
-            return this._db;
+        if (this._dbState.kind === 'open') {
+            return this._dbState.db;
         }
-        if (this._openPromise) {
-            return this._openPromise;
+        if (this._dbState.kind === 'opening') {
+            if (options?.allowWhenClosed === true) {
+                this._dbState.allowWhenClosed = true;
+            }
+            return this._dbState.promise;
         }
-        const openGeneration = this._openGeneration;
-        const allowWhenClosed = options?.allowWhenClosed === true;
-        this._openPromise = new Promise<IDBDatabase>((resolve, reject) => {
+        const openGeneration = this._dbState.generation;
+        const openingState: Extract<WalDbState, { kind: 'opening' }> = {
+            kind: 'opening',
+            generation: openGeneration,
+            promise: null as unknown as Promise<IDBDatabase>,
+            allowWhenClosed: options?.allowWhenClosed === true
+        };
+        this._dbState = openingState;
+        const openPromise = new Promise<IDBDatabase>((resolve, reject) => {
             if (typeof indexedDB === 'undefined') {
                 reject(new Error('IndexedDB is unavailable'));
                 return;
@@ -736,8 +808,9 @@ export class CloudDurableWal {
             request.onsuccess = () => {
                 if (
                     settled ||
-                    openGeneration !== this._openGeneration ||
-                    (this._closed && !allowWhenClosed)
+                    openGeneration !== this._dbState.generation ||
+                    this._dbState !== openingState ||
+                    (this._closed && !openingState.allowWhenClosed)
                 ) {
                     request.result.close();
                     if (!settled) {
@@ -746,30 +819,53 @@ export class CloudDurableWal {
                     return;
                 }
                 settle(() => {
-                    this._db = request.result;
-                    this._db.onclose = () => {
-                        this._db = null;
-                        this._openPromise = null;
+                    const db = request.result;
+                    this._dbState = {
+                        kind: 'open',
+                        generation: openGeneration,
+                        db
+                    };
+                    db.onclose = () => {
+                        if (
+                            this._dbState.kind === 'open' &&
+                            this._dbState.db === db
+                        ) {
+                            this._dbState = {
+                                kind: 'closed',
+                                generation: this._dbState.generation
+                            };
+                        }
                     };
                     // A newer editor in another tab is upgrading the
                     // database; holding it open would block that tab.
-                    this._db.onversionchange = () => {
-                        this._db?.close();
-                        this._db = null;
-                        this._openPromise = null;
+                    db.onversionchange = () => {
+                        db.close();
+                        if (
+                            this._dbState.kind === 'open' &&
+                            this._dbState.db === db
+                        ) {
+                            this._dbState = {
+                                kind: 'closed',
+                                generation: this._dbState.generation
+                            };
+                        }
                     };
-                    resolve(this._db);
+                    resolve(db);
                 });
             };
             request.onerror = () => settle(() => reject(request.error));
             request.onblocked = () =>
                 settle(() => reject(new Error('IndexedDB is blocked')));
         }).finally(() => {
-            if (!this._db) {
-                this._openPromise = null;
+            if (this._dbState === openingState) {
+                this._dbState = {
+                    kind: 'closed',
+                    generation: openGeneration
+                };
             }
         });
-        return this._openPromise;
+        openingState.promise = openPromise;
+        return openPromise;
     }
 
     async load(assetId: string): Promise<CloudWalRecord[]> {
@@ -780,101 +876,100 @@ export class CloudDurableWal {
         if (this._closed) {
             return [];
         }
+        let records: CloudWalRecord[];
+        this._activeDbOps += 1;
         try {
             const db = await this._ensureDb();
             if (this._closed) {
-                this._resetDb();
                 return [];
             }
-            const records = await new Promise<CloudWalRecord[]>(
-                (resolve, reject) => {
-                    const tx = db.transaction(STORE, 'readonly');
-                    const store = tx.objectStore(STORE);
-                    const range =
-                        typeof IDBKeyRange !== 'undefined' &&
-                        typeof IDBKeyRange.bound === 'function'
-                            ? IDBKeyRange.bound(
-                                  `${assetId}:`,
-                                  `${assetId}:\uffff`
-                              )
-                            : undefined;
-                    const request =
-                        range !== undefined
-                            ? store.getAll(range)
-                            : store.getAll();
-                    request.onerror = () => reject(request.error);
-                    request.onsuccess = () => {
-                        const loaded: CloudWalRecord[] = [];
-                        for (const raw of request.result as Array<
-                            CloudWalRecord & { key: string }
-                        >) {
-                            if (raw.assetId !== assetId) {
-                                continue;
-                            }
-                            const normalized = normalizeLoadedRecord(raw);
-                            if (normalized) {
-                                loaded.push(normalized);
-                            }
+            records = await new Promise<CloudWalRecord[]>((resolve, reject) => {
+                const tx = db.transaction(STORE, 'readonly');
+                const store = tx.objectStore(STORE);
+                const range =
+                    typeof IDBKeyRange !== 'undefined' &&
+                    typeof IDBKeyRange.bound === 'function'
+                        ? IDBKeyRange.bound(`${assetId}:`, `${assetId}:\uffff`)
+                        : undefined;
+                const request =
+                    range !== undefined ? store.getAll(range) : store.getAll();
+                request.onerror = () => reject(request.error);
+                request.onsuccess = () => {
+                    const loaded: CloudWalRecord[] = [];
+                    for (const raw of request.result as Array<
+                        CloudWalRecord & { key: string }
+                    >) {
+                        if (raw.assetId !== assetId) {
+                            continue;
                         }
-                        resolve(loaded);
-                    };
-                }
-            );
-            if (this._closed) {
-                this._resetDb();
-                return [];
-            }
-            const existingForAsset = [...this._records.entries()].flatMap(
-                ([key, record]) =>
-                    record.assetId === assetId && !this._ackedKeys.has(key)
-                        ? [[key, record] as const]
-                        : []
-            );
-            this._records.clear();
-            this._invalidatePendingCaches();
-            for (const record of records) {
-                const key = recordKey(record);
-                if (!this._ackedKeys.has(key)) {
-                    this._records.set(key, record);
-                }
-            }
-            for (const [key, record] of existingForAsset) {
-                if (!this._records.has(key) || this._unpersisted.has(key)) {
-                    this._records.set(key, record);
-                }
-            }
-            for (const key of [...this._unpersisted]) {
-                if (!this._records.has(key)) {
-                    this._unpersisted.delete(key);
-                }
-            }
-            this._loaded = true;
-            this._ensurePeerChannel();
-            this._health =
-                this._unpersisted.size > 0 || this._pendingDeletes.size > 0
-                    ? 'unavailable'
-                    : 'ready';
-            return [...this._records.values()];
+                        const normalized = normalizeLoadedRecord(raw);
+                        if (normalized) {
+                            loaded.push(normalized);
+                        }
+                    }
+                    resolve(loaded);
+                };
+            });
         } catch (error) {
             if (!this._closed) {
                 this._health = 'unavailable';
             }
-            this._resetDb();
+            if (this._activeDbOps <= 1) {
+                this._resetDb();
+            }
             throw error;
+        } finally {
+            this._activeDbOps -= 1;
+            if (this._closed && this._activeDbOps === 0) {
+                this._resetDb();
+            }
         }
+        if (this._closed) {
+            return [];
+        }
+        const existingForAsset = [...this._records.entries()].flatMap(
+            ([key, record]) =>
+                record.assetId === assetId && !this._ackedKeys.has(key)
+                    ? [[key, record] as const]
+                    : []
+        );
+        this._records.clear();
+        this._invalidatePendingCaches();
+        for (const record of records) {
+            const key = recordKey(record);
+            if (!this._ackedKeys.has(key)) {
+                this._records.set(key, record);
+            }
+        }
+        for (const [key, record] of existingForAsset) {
+            if (!this._records.has(key) || this._unpersisted.has(key)) {
+                this._records.set(key, record);
+            }
+        }
+        for (const key of [...this._unpersisted]) {
+            if (!this._records.has(key)) {
+                this._unpersisted.delete(key);
+            }
+        }
+        this._loaded = true;
+        this._ensurePeerChannel();
+        this._health =
+            this._unpersisted.size > 0 || this._pendingDeletes.size > 0
+                ? 'unavailable'
+                : 'ready';
+        return [...this._records.values()];
     }
 
     private _resetDb(): void {
-        this._openGeneration += 1;
-        if (this._db) {
+        const nextGeneration = this._dbState.generation + 1;
+        if (this._dbState.kind === 'open') {
             try {
-                this._db.close();
+                this._dbState.db.close();
             } catch {
                 /* already closing */
             }
-            this._db = null;
         }
-        this._openPromise = null;
+        this._dbState = { kind: 'closed', generation: nextGeneration };
     }
 
     private async _putRows(
@@ -1283,12 +1378,7 @@ export class CloudDurableWal {
             loaded: this._lifecycle.loaded
         });
         if (this._activeDbOps === 0) {
-            this._openGeneration += 1;
-            if (this._db) {
-                this._db.close();
-                this._db = null;
-            }
-            this._openPromise = null;
+            this._resetDb();
         }
         this._peerChannel?.close();
         this._peerChannel = null;

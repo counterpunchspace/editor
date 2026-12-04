@@ -61,8 +61,10 @@ import { mapPool } from './filesystem-plugins/cloud-bounded-io';
 import {
     abortSignalWithTimeout,
     canReuseRoomToken,
+    CLOUD_ASSET_DELETED_MESSAGE,
     CloudRefusalError,
     CloudRoomHttpError,
+    isDeletedCloudCredentialError,
     collectStaleResidentGlyphIds,
     createMicrotaskRevisionLookup,
     extractRoleFromRoomToken,
@@ -319,6 +321,21 @@ export type WalLoadState =
           timer: ReturnType<typeof setTimeout>;
       }
     | { kind: 'stopped' };
+
+/**
+ * Explicit lifecycle state machine for shared room-token refreshes in
+ * `CloudLiveSession`. Tracks rejected `staleTokens` while a refresh is in
+ * flight so forced callers never settle with the same stale token.
+ */
+export type CredentialRefreshState =
+    | { kind: 'idle'; fetchedAt: number }
+    | {
+          kind: 'refreshing';
+          promise: Promise<boolean>;
+          tokenAtStart: string;
+          staleTokens: Set<string>;
+          fetchedAt: number;
+      };
 
 /**
  * Exclusive per-document transport ownership state in `CloudLiveSession`.
@@ -2026,7 +2043,17 @@ export class CloudLiveSession {
         }
     }
 
+    private _clearSignInResumeRetryTimer(): void {
+        if (this._signInResumeRetryTimer !== null) {
+            clearTimeout(this._signInResumeRetryTimer);
+            this._timers.delete(this._signInResumeRetryTimer);
+            this._signInResumeRetryTimer = null;
+        }
+    }
+
     private _haltSessionOnAuthStop(): void {
+        this._clearSignInResumeRetryTimer();
+        this._signInResumeRetryAttempts = 0;
         this._clearHttpOutboxRetryTimers();
         this._clearReadyBarrierRetryTimer();
         for (const [documentId, state] of [...this._transportStates]) {
@@ -2043,6 +2070,7 @@ export class CloudLiveSession {
         if (this._sessionLifecycle.kind === 'disconnected') {
             return;
         }
+        this._clearSignInResumeRetryTimer();
         this._sessionLifecycle = { kind: 'access-revoked', detail };
         this._haltSessionOnAuthStop();
         for (const adapter of this._allAdapters()) {
@@ -2058,6 +2086,7 @@ export class CloudLiveSession {
         ) {
             return Promise.resolve();
         }
+        this._clearSignInResumeRetryTimer();
         const wasSignedOut = this._sessionLifecycle.kind === 'signed-out';
         const roleBeforeResume = this._currentTokenRole();
         const needsRefresh =
@@ -2152,22 +2181,44 @@ export class CloudLiveSession {
             return Promise.resolve();
         }
         return (async () => {
+            let refreshed = false;
             try {
-                await this._refreshCredentialsOnce({
+                refreshed = await this._refreshCredentialsOnce({
                     force: true,
                     staleToken
                 });
             } catch {
                 // `_fetchFreshCredentials` already transitioned the session to
-                // `signed-out` or `access-revoked` on 401/403; do not resume.
+                // `signed-out` or `access-revoked` on 401/403/404; do not resume.
+                this._signInResumeRetryAttempts = 0;
                 return;
             }
             if (
                 this._sessionLifecycle.kind === 'disconnected' ||
                 this._sessionLifecycle.kind === 'access-revoked'
             ) {
+                this._signInResumeRetryAttempts = 0;
                 return;
             }
+            if (wasSignedOut && !refreshed) {
+                // Transient refresh failure (e.g. 503 or offline) while signed
+                // out: stay signed-out rather than assuming `writable` with the
+                // stale pre-signout token, and schedule a bounded retry.
+                if (this._signInResumeRetryAttempts < 6) {
+                    const delayMs = cloudReconnectDelayMs(
+                        this._signInResumeRetryAttempts
+                    );
+                    this._signInResumeRetryAttempts += 1;
+                    this._signInResumeRetryTimer = this._scheduleTimer(() => {
+                        this._signInResumeRetryTimer = null;
+                        if (this._sessionLifecycle.kind === 'signed-out') {
+                            void this.resumeAfterSignIn();
+                        }
+                    }, delayMs);
+                }
+                return;
+            }
+            this._signInResumeRetryAttempts = 0;
             finishResume();
         })();
     }
@@ -2559,6 +2610,8 @@ export class CloudLiveSession {
 
     disconnect(): void {
         this._disconnected = true;
+        this._clearSignInResumeRetryTimer();
+        this._signInResumeRetryAttempts = 0;
         this._lifetimeAbort.abort();
         for (const timer of this._timers) {
             clearTimeout(timer);
@@ -3416,10 +3469,28 @@ export class CloudLiveSession {
         await loadPromise;
     }
 
-    /** The room-token request in flight, shared by every socket. */
-    private _credentialRefresh: Promise<boolean> | null = null;
-    /** When the current token was fetched (0: it came with the session). */
-    private _credentialsFetchedAt = 0;
+    /** Explicit lifecycle state for shared room-token refreshes. */
+    private _credentialRefreshState: CredentialRefreshState = {
+        kind: 'idle',
+        fetchedAt: 0
+    };
+    private _signInResumeRetryTimer: ReturnType<typeof setTimeout> | null =
+        null;
+    private _signInResumeRetryAttempts = 0;
+
+    /** Read-only view of the room-token credential refresh lifecycle. */
+    get credentialRefreshState(): CredentialRefreshState {
+        return this._credentialRefreshState;
+    }
+
+    /** Compatibility projections over `_credentialRefreshState` for tests/probes. */
+    private get _credentialsFetchedAt(): number {
+        return this._credentialRefreshState.fetchedAt;
+    }
+
+    private set _credentialsFetchedAt(fetchedAt: number) {
+        this._credentialRefreshState.fetchedAt = fetchedAt;
+    }
 
     /**
      * A fresh room token for the session. Every socket asks when it
@@ -3427,38 +3498,88 @@ export class CloudLiveSession {
      * expires, or the network drops): they share one request, and a token
      * fetched in the last 30 seconds that has not expired is reused, so a
      * reconnect costs one website request instead of one per room. `force`
-     * (the room refused the current token) never reuses it, but still joins
-     * a request in flight.
+     * (the room refused the current token) never reuses it, and if an
+     * in-flight request resolves with the same rejected `staleToken`, one
+     * bounded follow-up fetch runs so callers do not halt on the stale token.
      */
-    private _refreshCredentialsOnce(
+    private async _refreshCredentialsOnce(
         options: { force?: boolean; staleToken?: string } = {}
     ): Promise<boolean> {
         if (this._disconnected || !this._options.refreshCredentials) {
-            return Promise.resolve(false);
+            return false;
         }
-        if (this._credentialRefresh) {
-            return this._credentialRefresh;
+        if (this._credentialRefreshState.kind === 'refreshing') {
+            const inFlight = this._credentialRefreshState;
+            if (options.force && options.staleToken) {
+                inFlight.staleTokens.add(options.staleToken);
+            }
+            const result = await inFlight.promise;
+            if (
+                options.force &&
+                options.staleToken &&
+                result &&
+                this._token === options.staleToken &&
+                !this._disconnected &&
+                !this._signedOut &&
+                !this._accessRevoked
+            ) {
+                return await this._startCredentialRefresh(options.staleToken);
+            }
+            return result;
         }
         if (
             options.staleToken &&
             this._token !== options.staleToken &&
             canReuseRoomToken(this._token)
         ) {
-            return Promise.resolve(true);
+            return true;
         }
         const now = Date.now();
         if (
             !options.force &&
-            this._credentialsFetchedAt > 0 &&
-            now - this._credentialsFetchedAt < CREDENTIAL_REUSE_MS &&
+            this._credentialRefreshState.fetchedAt > 0 &&
+            now - this._credentialRefreshState.fetchedAt <
+                CREDENTIAL_REUSE_MS &&
             roomTokenExpiresAt(this._token) > now + CREDENTIAL_REUSE_MS
         ) {
-            return Promise.resolve(true);
+            return true;
         }
-        this._credentialRefresh = this._fetchFreshCredentials().finally(() => {
-            this._credentialRefresh = null;
+        return await this._startCredentialRefresh(options.staleToken);
+    }
+
+    private _startCredentialRefresh(staleToken?: string): Promise<boolean> {
+        if (this._credentialRefreshState.kind === 'refreshing') {
+            if (staleToken) {
+                this._credentialRefreshState.staleTokens.add(staleToken);
+            }
+            return this._credentialRefreshState.promise;
+        }
+        const priorFetchedAt = this._credentialRefreshState.fetchedAt;
+        const staleTokens = new Set<string>();
+        if (staleToken) {
+            staleTokens.add(staleToken);
+        }
+        const refreshingState: Extract<
+            CredentialRefreshState,
+            { kind: 'refreshing' }
+        > = {
+            kind: 'refreshing',
+            promise: null as unknown as Promise<boolean>,
+            tokenAtStart: this._token,
+            staleTokens,
+            fetchedAt: priorFetchedAt
+        };
+        const run = this._fetchFreshCredentials().finally(() => {
+            if (this._credentialRefreshState === refreshingState) {
+                this._credentialRefreshState = {
+                    kind: 'idle',
+                    fetchedAt: refreshingState.fetchedAt
+                };
+            }
         });
-        return this._credentialRefresh;
+        refreshingState.promise = run;
+        this._credentialRefreshState = refreshingState;
+        return run;
     }
 
     private async _fetchFreshCredentials(): Promise<boolean> {
@@ -3505,6 +3626,10 @@ export class CloudLiveSession {
                 this.markAccessRevoked(
                     subscriptionLapsedCredentialDetail(error) ?? undefined
                 );
+                throw error;
+            }
+            if (isDeletedCloudCredentialError(error)) {
+                this.markAccessRevoked(CLOUD_ASSET_DELETED_MESSAGE);
                 throw error;
             }
             return false;
@@ -5441,9 +5566,10 @@ export class CloudLiveSession {
                         this._options.assetId,
                         documentId
                     );
+                    const usedToken = this._token;
                     const response = await fetch(url, {
                         cache: 'no-store',
-                        headers: { Authorization: `Bearer ${this._token}` },
+                        headers: { Authorization: `Bearer ${usedToken}` },
                         signal: abortSignalWithTimeout(
                             this._abortSignal,
                             Math.min(
@@ -5457,7 +5583,8 @@ export class CloudLiveSession {
                             refreshedForAuth = true;
                             const refreshed =
                                 await this._refreshCredentialsOnce({
-                                    force: true
+                                    force: true,
+                                    staleToken: usedToken
                                 });
                             if (this._disconnected) {
                                 throw new Error('cloud session disconnected');

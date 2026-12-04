@@ -1884,7 +1884,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+))$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|walLoadState=loading|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.snapshotSend=sending|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+))$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -3700,6 +3700,10 @@ test.describe('cloud collaboration fuzz', () => {
                 let namesAfter: Map<string, string>;
                 let layoutIdsAfter: string[];
                 let senderPending = 0;
+                const deferPendingToRoomRead =
+                    reuseConvergedMeta &&
+                    !!lastConvergedMainRoomMeta &&
+                    overlappedPending === null;
                 if (reuseConvergedMeta && lastConvergedMainRoomMeta) {
                     for (const [
                         id,
@@ -3718,10 +3722,7 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     namesAfter = new Map(knownGlyphNamesById);
                     layoutIdsAfter = lastConvergedMainRoomMeta.layoutIds;
-                    senderPending =
-                        overlappedPending !== null
-                            ? overlappedPending
-                            : await readSenderPending();
+                    senderPending = overlappedPending ?? 0;
                 } else {
                     const [metaAfter, pendingCount] = await Promise.all([
                         readMainRoomMeta(),
@@ -3741,7 +3742,11 @@ test.describe('cloud collaboration fuzz', () => {
                 // Wait for the sender's main window to finish draining any
                 // asynchronous follow-up WAL writes (such as font-deps patched
                 // by a CommittedChangeListener) before checking room counters.
-                if (uploaderWindow && senderPending > 0) {
+                if (
+                    uploaderWindow &&
+                    !deferPendingToRoomRead &&
+                    senderPending > 0
+                ) {
                     await waitForCloudLiveIdle(uploaderWindow.page);
                 }
                 const roomDocsAfter = [
@@ -3754,7 +3759,7 @@ test.describe('cloud collaboration fuzz', () => {
                     id.startsWith('glyph:')
                         ? `glyph/${measured.names.get(id.slice(6)) ?? id}`
                         : id;
-                const beforeReadSig = roomTrafficQuietSignature(roomTraffic);
+                let beforeReadSig = roomTrafficQuietSignature(roomTraffic);
                 // FG-6: poll `/status` only for infrastructure rooms, newly
                 // added glyph rooms, and rooms touched by browser traffic since
                 // `measured.mark` (falling back to full `roomDocsAfter` on any
@@ -3788,11 +3793,39 @@ test.describe('cloud collaboration fuzz', () => {
                               ])
                           ];
                 const tFetch = performance.now();
-                const polledRooms = await readRoomCounters(
-                    mainPage,
-                    scopedDocs,
-                    cachedMainRoomSession
-                );
+                let polledRooms: Record<string, RoomCounters>;
+                if (deferPendingToRoomRead) {
+                    // FG-6: when `remainingWaitMs === 0`, overlap the sender
+                    // pending-sync CDP check with Node's `readRoomCounters`
+                    // fetch instead of running them serially. If any pending
+                    // write is detected, drain and re-read counters (FH-47).
+                    const [pendingCount, initialPolled] = await Promise.all([
+                        readSenderPending(),
+                        readRoomCounters(
+                            mainPage,
+                            scopedDocs,
+                            cachedMainRoomSession
+                        )
+                    ]);
+                    senderPending = pendingCount;
+                    if (uploaderWindow && senderPending > 0) {
+                        await waitForCloudLiveIdle(uploaderWindow.page);
+                        beforeReadSig = roomTrafficQuietSignature(roomTraffic);
+                        polledRooms = await readRoomCounters(
+                            mainPage,
+                            scopedDocs,
+                            cachedMainRoomSession
+                        );
+                    } else {
+                        polledRooms = initialPolled;
+                    }
+                } else {
+                    polledRooms = await readRoomCounters(
+                        mainPage,
+                        scopedDocs,
+                        cachedMainRoomSession
+                    );
+                }
                 const afterRooms =
                     scopedDocs === roomDocsAfter
                         ? polledRooms
@@ -7615,8 +7648,31 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toBeGreaterThan(0);
-                    // The outbox write to IndexedDB finishes on its own.
-                    await windows[2].page.waitForTimeout(1500);
+                    // Wait deterministically for the IndexedDB WAL write to
+                    // finish before closing O2 (FG-6: replaces blind 1500ms sleep).
+                    await expect
+                        .poll(
+                            () =>
+                                windows[2].page.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    if (!wal) {
+                                        return false;
+                                    }
+                                    return (
+                                        (wal._unpersisted?.size ?? 0) === 0 &&
+                                        (wal._activeDbOps ?? 0) === 0 &&
+                                        (wal.pendingCount ?? 0) > 0
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 40, 80, 150],
+                                message:
+                                    'tab close: WAL IDB persistence finished before O2 closes'
+                            }
+                        )
+                        .toBe(true);
                     preCloseO2Trace = await readCollabTrace(
                         windows[2].page
                     ).catch(() => null);
@@ -9498,6 +9554,116 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after sign-out/sign-in recovery', {
                     convergeTimeout: 120000
                 });
+                step++;
+            }
+
+            // ── Phase 3g-token-expiry (FG-4 / CT-212): mid-session Room token expired WS frame ─
+            {
+                const o2Page = windows[2].page;
+                record(
+                    'mid-session Room token expired (FG-4): O2 receives synthetic Room token expired WS error frame alongside an edit'
+                );
+                await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                let roomTokenFetches = 0;
+                const isBenignRouteError = (err: unknown) => {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        msg
+                    );
+                };
+                const o2TokenObserver = async (route: any) => {
+                    try {
+                        if (route.request().method() === 'POST') {
+                            roomTokenFetches += 1;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                try {
+                    await o2Page.route('**/room-token*', o2TokenObserver);
+                    const injected = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const session = w.cloudPlugin?._liveSession;
+                        const core = session?._adapters?.get?.('font-core');
+                        if (
+                            !core?._ws ||
+                            core._ws.readyState !== WebSocket.OPEN
+                        ) {
+                            return { ok: false, stalePending: false };
+                        }
+                        w.__fuzzTokenExpiryPrevWs = core._ws;
+                        core._ws.dispatchEvent(
+                            new MessageEvent('message', {
+                                data: JSON.stringify({
+                                    type: 'error',
+                                    message: 'Room token expired'
+                                })
+                            })
+                        );
+                        return {
+                            ok: true,
+                            stalePending: core._staleAccessPending === true
+                        };
+                    });
+                    expect(
+                        injected,
+                        'mid-session Room token expired (FG-4): injected WS error frame set _staleAccessPending'
+                    ).toEqual({ ok: true, stalePending: true });
+                    await applyFuzzEdit(
+                        o2Page,
+                        { kind: 'width', glyph: 'a', master: 'M1', dw: 3 },
+                        { skipOpen: true, awaitCloud: false }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const session = w.cloudPlugin?._liveSession;
+                                    const core =
+                                        session?._adapters?.get?.('font-core');
+                                    return (
+                                        !!core?._ws &&
+                                        core._ws !==
+                                            w.__fuzzTokenExpiryPrevWs &&
+                                        core._ws.readyState ===
+                                            WebSocket.OPEN &&
+                                        core._hasSynced === true &&
+                                        core._staleAccessPending === false
+                                    );
+                                }),
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'mid-session Room token expired (FG-4): O2 font-core reconnected with fresh token'
+                            }
+                        )
+                        .toBe(true);
+                } finally {
+                    await o2Page
+                        .unroute('**/room-token*', o2TokenObserver)
+                        .catch(() => {});
+                    await o2Page
+                        .evaluate(() => {
+                            delete (window as any).__fuzzTokenExpiryPrevWs;
+                        })
+                        .catch(() => {});
+                }
+                expect(
+                    roomTokenFetches,
+                    'mid-session Room token expired (FG-4): forced fresh /room-token fetch (CT-212)'
+                ).toBeGreaterThanOrEqual(1);
+                await waitForCloudLiveIdle(o2Page, 60000);
+                snapshot = await checkAll(
+                    'after mid-session Room token expired',
+                    { convergeTimeout: 120000 }
+                );
                 step++;
             }
 

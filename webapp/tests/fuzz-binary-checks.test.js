@@ -1677,3 +1677,361 @@ describe('SY-6 TrueType composite per-glyph outline digest cache', () => {
         ).toBeNull();
     });
 });
+
+describe('Cycle 48 state machine oracle expansion (SY-6 / FG-3)', () => {
+    const withWindowState = async (overrides, fn) => {
+        const keys = [
+            'fontCompilation',
+            'patchSyncEngine',
+            'windowSync',
+            'cloudPlugin',
+            'getUndoRedoLifecycleState',
+            'getCatchUpRefreshState'
+        ];
+        if (!global.window) {
+            global.window = {};
+        }
+        const prev = Object.fromEntries(keys.map((k) => [k, global.window[k]]));
+        global.window.fontCompilation = {
+            workerDocCacheState: { kind: 'ready' },
+            docSyncChainState: { kind: 'idle', epoch: 1 },
+            ...(overrides.fontCompilation ?? {})
+        };
+        global.window.patchSyncEngine = {
+            transactionState: { kind: 'idle' },
+            retiredLayoutForwardState: { kind: 'idle' },
+            historyReplaySessionState: { kind: 'idle' },
+            _heldGlyphRevisions: new Map(),
+            _glyphRevisionsAwaitingFetch: new Map(),
+            _lateGlyphRevisionsAwaitingFetch: new Map(),
+            hasResidentGlyphDocument: () => true,
+            glyphCatchUpGuardCount: 0,
+            _cloudDeliveryGates: new Map(),
+            _heldStageChains: new Map(),
+            _cloudEmitPersistsInFlight: 0,
+            _glyphEvictionSuspendDepth: 0,
+            _afterSyncDeferDepth: 0,
+            _catalogDeferDepth: 0,
+            _commitDepth: 0,
+            _liveGlyphLruOrder: new Set(['g1', 'g2']),
+            ...(overrides.patchSyncEngine ?? {})
+        };
+        global.window.windowSync = {
+            mainLivenessState: { kind: 'main' },
+            cloudBootstrapGateState: { kind: 'ready' },
+            _pendingHistoryTakeBacks: [],
+            _hydrationRequests: new Map(),
+            snapshotSendState: { kind: 'idle' },
+            ...(overrides.windowSync ?? {})
+        };
+        global.window.cloudPlugin = {
+            _liveSession: {
+                sessionLifecycleState: {
+                    kind: 'active',
+                    writeAccess: 'writable'
+                },
+                readyBarrierState: { kind: 'idle' },
+                walLoadState: { kind: 'loaded' },
+                _sessionErrors: new Map(),
+                _transportStates: new Map(),
+                _desiredDocumentIds: new Set(['font-core']),
+                _adapters: new Map(),
+                _wal: {
+                    health: 'ready',
+                    lifecycleState: { kind: 'ready', loaded: true },
+                    _unpersisted: new Set(),
+                    _pendingDeletes: new Set(),
+                    _heldStaged: new Set(),
+                    pendingCount: 0
+                },
+                ...(overrides.liveSession ?? {})
+            },
+            _glyphCatchUpStates: new Map()
+        };
+        global.window.getUndoRedoLifecycleState =
+            overrides.getUndoRedoLifecycleState;
+        global.window.getCatchUpRefreshState = overrides.getCatchUpRefreshState;
+        try {
+            const fakePage = {
+                evaluate: (evalFn, arg) => evalFn(arg)
+            };
+            const res = await collectBinaryFacts(fakePage, {
+                skipBinary: true,
+                onlyStateMachines: {
+                    expectLinked: overrides.expectLinked === true
+                }
+            });
+            return fn(res.stateMachineIssues ?? []);
+        } finally {
+            for (const k of keys) {
+                global.window[k] = prev[k];
+            }
+        }
+    };
+
+    it('passes when all expanded state machines are quiescent and ignores sparse non-resident awaiting revisions', async () => {
+        await withWindowState(
+            {
+                patchSyncEngine: {
+                    _glyphRevisionsAwaitingFetch: new Map([
+                        ['evicted-1', 'rev-1']
+                    ]),
+                    _lateGlyphRevisionsAwaitingFetch: new Map([
+                        ['evicted-2', 'rev-2']
+                    ]),
+                    hasResidentGlyphDocument: () => false
+                },
+                getUndoRedoLifecycleState: () => ({ kind: 'idle' }),
+                getCatchUpRefreshState: () => ({ kind: 'idle' })
+            },
+            (issues) => {
+                expect(issues).toEqual([]);
+            }
+        );
+    });
+
+    it('flags leaked or terminal state machine conditions across sync, compile, windowSync, and WAL', async () => {
+        const oversizeLru = new Set(
+            Array.from({ length: 65 }, (_, i) => `g${i}`)
+        );
+        await withWindowState(
+            {
+                fontCompilation: {
+                    docSyncChainState: { kind: 'failed', epoch: 1 }
+                },
+                patchSyncEngine: {
+                    transactionState: { kind: 'local' },
+                    retiredLayoutForwardState: { kind: 'holding' },
+                    historyReplaySessionState: { kind: 'replaying' },
+                    _heldGlyphRevisions: new Map([['k1', {}]]),
+                    _glyphRevisionsAwaitingFetch: new Map([
+                        ['res-1', 'rev-1'],
+                        ['sparse-1', 'rev-2']
+                    ]),
+                    _lateGlyphRevisionsAwaitingFetch: new Map([
+                        ['res-2', 'rev-3']
+                    ]),
+                    hasResidentGlyphDocument: (docId) =>
+                        docId === 'glyph:res-1' || docId === 'glyph:res-2',
+                    glyphCatchUpGuardCount: 2,
+                    _cloudDeliveryGates: new Map([['glyph:a', {}]]),
+                    _heldStageChains: new Map([['glyph:a', {}]]),
+                    _cloudEmitPersistsInFlight: 2,
+                    _glyphEvictionSuspendDepth: 1,
+                    _afterSyncDeferDepth: 1,
+                    _catalogDeferDepth: 2,
+                    _commitDepth: 1,
+                    _liveGlyphLruOrder: oversizeLru
+                },
+                windowSync: {
+                    _pendingHistoryTakeBacks: [{ id: 'tb-1' }],
+                    _hydrationRequests: new Map([['req-1', {}]]),
+                    snapshotSendState: { kind: 'sending' }
+                },
+                liveSession: {
+                    walLoadState: { kind: 'retry-scheduled' },
+                    _sessionErrors: new Map([['http:glyph:a', 'err']]),
+                    _wal: {
+                        health: 'ready',
+                        lifecycleState: { kind: 'ready', loaded: false },
+                        _unpersisted: new Set(),
+                        _pendingDeletes: new Set(),
+                        _heldStaged: new Set(),
+                        pendingCount: 0
+                    }
+                },
+                getUndoRedoLifecycleState: () => ({ kind: 'running' }),
+                getCatchUpRefreshState: () => ({ kind: 'coalescing' })
+            },
+            (issues) => {
+                expect(issues).toEqual(
+                    expect.arrayContaining([
+                        'docSyncChainState=failed',
+                        'patchSync.tx=local',
+                        'patchSync.retiredLayoutForward=holding',
+                        'patchSync.historyReplay=replaying',
+                        'patchSync.heldGlyphRevisions=1',
+                        'patchSync.revisionsAwaitingFetch=1(res-1)',
+                        'patchSync.lateRevisionsAwaitingFetch=1(res-2)',
+                        'patchSync.catchUpGuards=2',
+                        'patchSync.cloudDeliveryGates=1',
+                        'patchSync.heldStageChains=1',
+                        'patchSync.cloudEmitPersistsInFlight=2',
+                        'patchSync._glyphEvictionSuspendDepth=1',
+                        'patchSync._afterSyncDeferDepth=1',
+                        'patchSync._catalogDeferDepth=2',
+                        'patchSync._commitDepth=1',
+                        'patchSync.liveGlyphLru=65',
+                        'windowSync.pendingHistoryTakeBacks=1',
+                        'windowSync.hydrationRequests=1',
+                        'windowSync.snapshotSend=sending',
+                        'walLoadState=retry-scheduled',
+                        'sessionErrors=1(http:glyph:a)',
+                        'wal.loaded=false',
+                        'undoRedoLifecycle=running',
+                        'catchUpRefresh=coalescing'
+                    ])
+                );
+            }
+        );
+    });
+});
+
+describe('Cycle 48 overview tile binary digest mode (FG-5)', () => {
+    const encodeBinaryOutlines = (glyphs) => {
+        const encoder = new TextEncoder();
+        const parts = [];
+        let total = 4;
+        for (const g of glyphs) {
+            const nameBytes = encoder.encode(g.name);
+            const cmdBytes = new Uint8Array(g.cmds);
+            const size =
+                2 + nameBytes.length + 21 + 2 + (1 + 4 + cmdBytes.length);
+            parts.push({ nameBytes, width: g.width, cmdBytes, size });
+            total += size;
+        }
+        const buf = new ArrayBuffer(total);
+        const view = new DataView(buf);
+        const out = new Uint8Array(buf);
+        view.setUint32(0, glyphs.length, true);
+        let pos = 4;
+        for (const part of parts) {
+            view.setUint16(pos, part.nameBytes.length, true);
+            pos += 2;
+            out.set(part.nameBytes, pos);
+            pos += part.nameBytes.length;
+            view.setFloat32(pos, part.width, true);
+            pos += 21;
+            view.setUint16(pos, 1, true);
+            pos += 2;
+            out[pos] = 1;
+            pos += 1;
+            view.setUint32(pos, part.cmdBytes.length, true);
+            pos += 4;
+            out.set(part.cmdBytes, pos);
+            pos += part.cmdBytes.length;
+        }
+        return buf;
+    };
+
+    it('uses getGlyphOutlinesBinary in digest mode, reuses atTileBinaryDigests on same location, and keeps JSON in state mode', async () => {
+        if (!global.window) {
+            global.window = {};
+        }
+        const prevFontCompilation = global.window.fontCompilation;
+        const prevOverview = global.window.glyphOverviewInstance;
+        const prevCache = global.window.__fuzzLastFixedOutlinesHash;
+        delete global.window.__fuzzLastFixedOutlinesHash;
+
+        const calls = [];
+        const binaryBuf = encodeBinaryOutlines([
+            { name: 'a', width: 500, cmds: [1, 2, 3, 4] }
+        ]);
+        global.window.fontCompilation = {
+            sendMessage: async (msg) => {
+                calls.push(msg.type);
+                if (msg.type === 'getGlyphOutlinesBinary') {
+                    return {
+                        buffer: binaryBuf.slice(0),
+                        byteOffset: 0,
+                        byteLength: binaryBuf.byteLength
+                    };
+                }
+                if (msg.type === 'getGlyphOutlines') {
+                    return {
+                        outlinesJson: JSON.stringify([
+                            { name: 'a', width: 500, shapes: [] }
+                        ])
+                    };
+                }
+                throw new Error(`unexpected ${msg.type}`);
+            }
+        };
+        global.window.glyphOverviewInstance = {
+            currentLocation: { wght: 550 },
+            tiles: new Map([
+                [
+                    'a',
+                    {
+                        glyphName: 'a',
+                        cachedData: {
+                            __compiledTileGlyph: true,
+                            geometryDigest: 'bin:500:1:00000000'
+                        }
+                    }
+                ]
+            ])
+        };
+        try {
+            const fakePage = { evaluate: (fn, arg) => fn(arg) };
+            // 1. Same location in digest mode: only 1 binary RPC, 0 JSON RPCs.
+            const first = await collectBinaryFacts(fakePage, {
+                onlyTiles: true,
+                readTiles: {
+                    glyphNames: ['a'],
+                    fixedLocation: { wght: 550 },
+                    mode: 'digest'
+                }
+            });
+            expect(calls).toEqual(['getGlyphOutlinesBinary']);
+            expect(first.tiles?.staleNames).toEqual(['a']);
+
+            // Set matching geometryDigest so tile is clean and produces outlinesHash.
+            calls.length = 0;
+            global.window.glyphOverviewInstance.tiles.get(
+                'a'
+            ).cachedData.geometryDigest = undefined;
+            const clean = await collectBinaryFacts(fakePage, {
+                onlyTiles: true,
+                readTiles: {
+                    glyphNames: ['a'],
+                    fixedLocation: { wght: 550 },
+                    mode: 'digest'
+                }
+            });
+            expect(calls).toEqual(['getGlyphOutlinesBinary']);
+            expect(clean.tiles?.staleNames).toEqual([]);
+            expect(typeof clean.tiles?.outlinesHash).toBe('string');
+
+            // 2. onlyFixedOutlines in digest mode also uses binary and matches hash.
+            calls.length = 0;
+            const fixedOnly = await collectBinaryFacts(fakePage, {
+                onlyTiles: true,
+                readTiles: {
+                    glyphNames: ['a'],
+                    fixedLocation: { wght: 550 },
+                    onlyFixedOutlines: true,
+                    mode: 'digest'
+                }
+            });
+            expect(calls).toEqual(['getGlyphOutlinesBinary']);
+            expect(fixedOnly.tiles?.outlinesHash).toBe(
+                clean.tiles?.outlinesHash
+            );
+
+            // 3. state mode still uses JSON getGlyphOutlines for diff reporting.
+            calls.length = 0;
+            const stateMode = await collectBinaryFacts(fakePage, {
+                onlyTiles: true,
+                readTiles: {
+                    glyphNames: ['a'],
+                    fixedLocation: { wght: 550 },
+                    onlyFixedOutlines: true,
+                    mode: 'state'
+                }
+            });
+            expect(calls).toEqual(['getGlyphOutlines']);
+            expect(stateMode.tiles?.state).toEqual([
+                {
+                    name: 'a',
+                    tileStale: false,
+                    outline: JSON.stringify({ shapes: [], width: 500 })
+                }
+            ]);
+        } finally {
+            global.window.fontCompilation = prevFontCompilation;
+            global.window.glyphOverviewInstance = prevOverview;
+            global.window.__fuzzLastFixedOutlinesHash = prevCache;
+        }
+    });
+});

@@ -28440,4 +28440,314 @@ mod tests {
         let remaining: Vec<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(remaining, vec!["a", "b"]);
     }
+
+    #[test]
+    fn m48_cm6_compile_feature_overlay_preserves_overlay_to_full_parity() {
+        use read_fonts::{types::Tag, FontRef};
+
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let make_font_json = |width_a: i64, kern_ab: Option<i64>| -> String {
+            let mut kerning = serde_json::Map::new();
+            if let Some(k) = kern_ab {
+                kerning.insert("A:B".to_string(), serde_json::json!(k));
+            }
+            serde_json::json!({
+                "upm": 1000,
+                "version": [1, 0],
+                "note": "",
+                "date": "2026-01-01T00:00:00.000Z",
+                "names": { "family_name": { "dflt": "OverlayParityTest" } },
+                "axes": [],
+                "instances": [],
+                "masters": [{
+                    "name": { "dflt": "Regular" },
+                    "id": "M0",
+                    "location": {},
+                    "guides": [],
+                    "metrics": {},
+                    "kerning": kerning,
+                    "kerning_rtl": {},
+                    "custom_ot_values": {},
+                    "format_specific": {}
+                }],
+                "glyphs": [
+                    {
+                        "name": "A",
+                        "codepoints": [65],
+                        "category": "Base",
+                        "exported": true,
+                        "layers": [{
+                            "id": "L0",
+                            "width": width_a,
+                            "master": { "type": "DefaultForMaster", "master": "M0" },
+                            "shapes": [{
+                                "nodes": [
+                                    { "x": 50.0, "y": 0.0, "nodetype": "Line" },
+                                    { "x": 350.0, "y": 0.0, "nodetype": "Line" },
+                                    { "x": 350.0, "y": 700.0, "nodetype": "Line" },
+                                    { "x": 50.0, "y": 700.0, "nodetype": "Line" }
+                                ],
+                                "closed": true
+                            }],
+                            "anchors": [],
+                            "guides": []
+                        }]
+                    },
+                    {
+                        "name": "B",
+                        "codepoints": [66],
+                        "category": "Base",
+                        "exported": true,
+                        "layers": [{
+                            "id": "L1",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M0" },
+                            "shapes": [{
+                                "nodes": [
+                                    { "x": 50.0, "y": 0.0, "nodetype": "Line" },
+                                    { "x": 450.0, "y": 0.0, "nodetype": "Line" },
+                                    { "x": 450.0, "y": 700.0, "nodetype": "Line" },
+                                    { "x": 50.0, "y": 700.0, "nodetype": "Line" }
+                                ],
+                                "closed": true
+                            }],
+                            "anchors": [],
+                            "guides": []
+                        }]
+                    }
+                ],
+                "features": { "classes": {}, "prefixes": {}, "features": [] },
+                "first_kern_groups": {},
+                "second_kern_groups": {},
+                "format_specific": {}
+            })
+            .to_string()
+        };
+
+        let opts = CompilationOptions {
+            skip_kerning: false,
+            skip_features: false,
+            skip_metrics: false,
+            skip_outlines: false,
+            dont_use_production_names: true,
+            drop_incompatible_paths: true,
+            produce_varc_table: false,
+            ..CompilationOptions::default()
+        };
+
+        let table_bytes = |ttf: &[u8], tag: &[u8; 4]| -> Vec<u8> {
+            FontRef::new(ttf)
+                .expect("valid TTF")
+                .table_data(Tag::new(tag))
+                .map(|d| d.as_bytes().to_vec())
+                .unwrap_or_default()
+        };
+
+        // 1. Store baseline font and activate a compile-filter feature overlay (`mkmk`).
+        store_font(&make_font_json(500, None)).expect("store baseline");
+        set_compile_feature_overlay("pos A B -40;");
+        prime_layout_closure_cache("m48_cm6_base", r#"["A","B"]"#).expect("prime base");
+        let base_ttf = compile_cached_font_from_last_layout_closure_with_options(opts.clone())
+            .expect("compile base");
+        let base_gpos = table_bytes(&base_ttf, b"GPOS");
+        assert!(
+            !base_gpos.is_empty(),
+            "COMPILE_FEATURE_OVERLAY must emit GPOS in baseline compile"
+        );
+
+        // 2. Live outline/width overlay (`fast_ttf_patch`) with active COMPILE_FEATURE_OVERLAY.
+        let overlay_layer_json = serde_json::json!([{
+            "glyphName": "A",
+            "layerId": "L0",
+            "layerData": {
+                "id": "L0",
+                "width": 620,
+                "master": { "type": "DefaultForMaster", "master": "M0" },
+                "shapes": [{
+                    "nodes": [
+                        { "x": 50.0, "y": 0.0, "nodetype": "Line" },
+                        { "x": 420.0, "y": 0.0, "nodetype": "Line" },
+                        { "x": 420.0, "y": 700.0, "nodetype": "Line" },
+                        { "x": 50.0, "y": 700.0, "nodetype": "Line" }
+                    ],
+                    "closed": true
+                }],
+                "anchors": []
+            }
+        }])
+        .to_string();
+        let overlay_meta = serde_json::json!({
+            "changedGlyphs": ["A"],
+            "layerTargets": [{ "glyphName": "A", "layerId": "L0" }]
+        })
+        .to_string();
+        apply_preview_layer_overlay_internal(&overlay_layer_json, &overlay_meta)
+            .expect("apply outline preview overlay");
+        assert!(adopt_preview_layout_closure_from_last());
+        let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        let (overlay_gen, overlay_layers) =
+            snapshot_active_preview_layer_overrides_with_generation(current_base_epoch)
+                .expect("overlay snapshot");
+        let skip_layers: HashSet<LayerTarget> =
+            overlay_layers.iter().map(|(t, _)| t.clone()).collect();
+        let cache_key = lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY)
+            .clone()
+            .expect("preview key");
+        let (closure_subset, prepared_subset_key) =
+            load_primed_closure_subset(&cache_key, "missing preview closure").unwrap();
+        let outline_preview_ttf = match try_fast_patch_or_build_filtered_overlay(
+            &prepared_subset_key,
+            current_filter_epoch,
+            current_base_epoch,
+            overlay_gen,
+            &opts,
+            &closure_subset,
+            &overlay_layers,
+            &skip_layers,
+            false,
+            false,
+        )
+        .expect("preview compile")
+        {
+            OverlayCompileOutcome::Patched(bytes) => bytes,
+            OverlayCompileOutcome::Filtered(filtered, _) => {
+                compile_filtered_with_feature_debug_context(filtered, &opts, "m48_cm6_outline")
+                    .expect("compile filtered")
+            }
+        };
+
+        // 3. Live kerning overlay (`try_fast_patch_kerning_gpos` + `splice_gpos_into_ttf`)
+        //    with active COMPILE_FEATURE_OVERLAY.
+        clear_preview_overlay_internal();
+        let kern_entries = vec![PreviewKerningOverlayEntry {
+            master_id: "M0".to_string(),
+            is_rtl: false,
+            first_key: "A".to_string(),
+            second_key: "B".to_string(),
+            value: Some(-90),
+        }];
+        let (base_filtered_arc, _) = get_or_populate_filtered_base_font(
+            &prepared_subset_key,
+            current_filter_epoch,
+            current_base_epoch,
+            &opts,
+            &closure_subset,
+        )
+        .expect("filtered base");
+        let (cached_base_ttf, base_glyph_order, _) = lookup_patchable_ttf_base(
+            &prepared_subset_key,
+            current_base_epoch,
+            options_compile_fingerprint(&opts),
+            None,
+        )
+        .expect("warm LAST_COMPILED_TTF_CACHE");
+        let kern_preview_ttf = try_fast_patch_kerning_gpos(
+            &base_filtered_arc,
+            &kern_entries,
+            &opts,
+            &cached_base_ttf,
+            &base_glyph_order,
+        )
+        .expect("try_fast_patch_kerning_gpos must succeed with COMPILE_FEATURE_OVERLAY");
+
+        // 4. Authoritative full compiles with the same edits + COMPILE_FEATURE_OVERLAY.
+        store_font(&make_font_json(620, None)).expect("store outline full");
+        // Update glyph A contour to match overlay.
+        {
+            let mut font_guard = lock_unpoisoned(&FONT_CACHE);
+            *font_guard = None;
+            let mut canonical = lock_unpoisoned(&CANONICAL_JSON_CACHE);
+            if let Some(ref mut v) = *canonical {
+                v["glyphs"][0]["layers"][0]["shapes"][0]["nodes"][1]["x"] = serde_json::json!(420.0);
+                v["glyphs"][0]["layers"][0]["shapes"][0]["nodes"][2]["x"] = serde_json::json!(420.0);
+            }
+            FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+            FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+        }
+        set_compile_feature_overlay("pos A B -40;");
+        prime_layout_closure_cache("m48_cm6_outline_full", r#"["A","B"]"#)
+            .expect("prime outline full");
+        let outline_full_ttf = compile_cached_font_from_last_layout_closure_with_options(opts.clone())
+            .expect("compile outline full");
+
+        assert_eq!(
+            table_bytes(&outline_preview_ttf, b"GPOS"),
+            table_bytes(&outline_full_ttf, b"GPOS"),
+            "outline fast_ttf_patch preview must preserve COMPILE_FEATURE_OVERLAY GPOS byte-identically"
+        );
+        // Compare per-glyph glyf records via loca (fast_ttf_patch emits 4-byte
+        // aligned long loca while full fontc may use 2-byte short loca).
+        {
+            use read_fonts::{
+                tables::glyf::Glyph as TtfGlyph,
+                types::GlyphId,
+                TableProvider,
+            };
+            let prev_font = FontRef::new(&outline_preview_ttf).expect("preview font");
+            let full_font = FontRef::new(&outline_full_ttf).expect("full font");
+            let num_glyphs = full_font.maxp().expect("maxp").num_glyphs();
+            assert_eq!(prev_font.maxp().expect("maxp").num_glyphs(), num_glyphs);
+            let prev_loca = prev_font.loca(None).expect("prev loca");
+            let prev_glyf = prev_font.glyf().expect("prev glyf");
+            let full_loca = full_font.loca(None).expect("full loca");
+            let full_glyf = full_font.glyf().expect("full glyf");
+            let extract_points = |g: Option<TtfGlyph<'_>>| {
+                g.map(|glyph| match glyph {
+                    TtfGlyph::Simple(simple) => {
+                        let mut pts = vec![read_fonts::types::Point::<i32>::default(); simple.num_points()];
+                        let mut flags = vec![read_fonts::tables::glyf::PointFlags::default(); simple.num_points()];
+                        simple.read_points_fast(&mut pts, &mut flags).expect("points");
+                        (
+                            simple.x_min(),
+                            simple.y_min(),
+                            simple.x_max(),
+                            simple.y_max(),
+                            simple.end_pts_of_contours().to_vec(),
+                            pts,
+                            flags,
+                        )
+                    }
+                    TtfGlyph::Composite(_) => panic!("unexpected composite glyph"),
+                })
+            };
+            for gid in 0..num_glyphs {
+                let g = GlyphId::from(gid);
+                let prev_pts = extract_points(prev_loca.get_glyf(g, &prev_glyf).expect("prev"));
+                let full_pts = extract_points(full_loca.get_glyf(g, &full_glyf).expect("full"));
+                assert_eq!(
+                    prev_pts, full_pts,
+                    "gid {gid} glyf points must match full compile 100%"
+                );
+            }
+        }
+        assert_eq!(
+            table_bytes(&outline_preview_ttf, b"hmtx"),
+            table_bytes(&outline_full_ttf, b"hmtx"),
+            "outline fast_ttf_patch preview hmtx must match full compile"
+        );
+
+        store_font(&make_font_json(500, Some(-90))).expect("store kern full");
+        set_compile_feature_overlay("pos A B -40;");
+        prime_layout_closure_cache("m48_cm6_kern_full", r#"["A","B"]"#).expect("prime kern full");
+        let kern_full_ttf = compile_cached_font_from_last_layout_closure_with_options(opts)
+            .expect("compile kern full");
+
+        assert_eq!(
+            table_bytes(&kern_preview_ttf, b"GPOS"),
+            table_bytes(&kern_full_ttf, b"GPOS"),
+            "kerning GPOS splice preview must preserve COMPILE_FEATURE_OVERLAY GPOS byte-identically"
+        );
+        assert_ne!(
+            table_bytes(&kern_preview_ttf, b"GPOS"),
+            base_gpos,
+            "kerning preview GPOS must reflect the transient kerning pair change"
+        );
+
+        set_compile_feature_overlay("");
+        clear_font_cache();
+        reset_ydoc_set();
+    }
 }

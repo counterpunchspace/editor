@@ -509,9 +509,142 @@ export async function collectBinaryFacts(
                 if (cacheState && cacheState.kind !== 'ready') {
                     problems.push(`workerDocCacheState=${cacheState.kind}`);
                 }
+                const docSyncChain = w.fontCompilation?.docSyncChainState;
+                if (docSyncChain && docSyncChain.kind !== 'idle') {
+                    problems.push(`docSyncChainState=${docSyncChain.kind}`);
+                }
                 const autoStatus = w.autoCompileManager?.getStatus?.();
                 if (autoStatus?.isCurrentRequestFailureLatched) {
                     problems.push('CompileRunnerState=failed-latched');
+                }
+                const bridge = w.patchSyncEngine;
+                if (bridge) {
+                    const tx = bridge.transactionState ?? bridge._tx;
+                    if (tx && tx.kind !== 'idle') {
+                        problems.push(`patchSync.tx=${tx.kind}`);
+                    }
+                    const retired = bridge.retiredLayoutForwardState;
+                    if (retired && retired.kind !== 'idle') {
+                        problems.push(
+                            `patchSync.retiredLayoutForward=${retired.kind}`
+                        );
+                    }
+                    const historyReplay = bridge.historyReplaySessionState;
+                    if (historyReplay && historyReplay.kind !== 'idle') {
+                        problems.push(
+                            `patchSync.historyReplay=${historyReplay.kind}`
+                        );
+                    }
+                    const heldRevSize: number =
+                        bridge._heldGlyphRevisions?.size ?? 0;
+                    if (heldRevSize > 0) {
+                        problems.push(
+                            `patchSync.heldGlyphRevisions=${heldRevSize}`
+                        );
+                    }
+                    const isResidentGlyph = (glyphId: string): boolean =>
+                        typeof bridge.hasResidentGlyphDocument === 'function'
+                            ? bridge.hasResidentGlyphDocument(
+                                  `glyph:${glyphId}`
+                              )
+                            : true;
+                    const awaitingMap: Map<string, string> | undefined =
+                        bridge._glyphRevisionsAwaitingFetch;
+                    if (awaitingMap && awaitingMap.size > 0) {
+                        const residentAwaiting = [...awaitingMap.keys()].filter(
+                            isResidentGlyph
+                        );
+                        if (residentAwaiting.length > 0) {
+                            problems.push(
+                                `patchSync.revisionsAwaitingFetch=${residentAwaiting.length}(${residentAwaiting.slice(0, 3).join(',')})`
+                            );
+                        }
+                    }
+                    const lateAwaitingMap: Map<string, string> | undefined =
+                        bridge._lateGlyphRevisionsAwaitingFetch;
+                    if (lateAwaitingMap && lateAwaitingMap.size > 0) {
+                        const residentLate = [...lateAwaitingMap.keys()].filter(
+                            isResidentGlyph
+                        );
+                        if (residentLate.length > 0) {
+                            problems.push(
+                                `patchSync.lateRevisionsAwaitingFetch=${residentLate.length}(${residentLate.slice(0, 3).join(',')})`
+                            );
+                        }
+                    }
+                    if (typeof bridge.glyphCatchUpGuardCount === 'number') {
+                        if (bridge.glyphCatchUpGuardCount > 0) {
+                            problems.push(
+                                `patchSync.catchUpGuards=${bridge.glyphCatchUpGuardCount}`
+                            );
+                        }
+                    } else {
+                        const catchUpsInFlight: number =
+                            bridge._glyphCatchUpsInFlight?.size ?? 0;
+                        if (catchUpsInFlight > 0) {
+                            problems.push(
+                                `patchSync.catchUpsInFlight=${catchUpsInFlight}`
+                            );
+                        }
+                        const catchUpsPending: number =
+                            bridge._glyphCatchUpsPending?.size ?? 0;
+                        if (catchUpsPending > 0) {
+                            problems.push(
+                                `patchSync.catchUpsPending=${catchUpsPending}`
+                            );
+                        }
+                    }
+                    const deliveryGates: number =
+                        bridge._cloudDeliveryGates?.size ?? 0;
+                    if (deliveryGates > 0) {
+                        problems.push(
+                            `patchSync.cloudDeliveryGates=${deliveryGates}`
+                        );
+                    }
+                    const heldStages: number =
+                        bridge._heldStageChains?.size ?? 0;
+                    if (heldStages > 0) {
+                        problems.push(
+                            `patchSync.heldStageChains=${heldStages}`
+                        );
+                    }
+                    const emitPersists: number =
+                        bridge._cloudEmitPersistsInFlight ?? 0;
+                    if (emitPersists > 0) {
+                        problems.push(
+                            `patchSync.cloudEmitPersistsInFlight=${emitPersists}`
+                        );
+                    }
+                    for (const depthField of [
+                        '_glyphEvictionSuspendDepth',
+                        '_afterSyncDeferDepth',
+                        '_catalogDeferDepth',
+                        '_commitDepth'
+                    ] as const) {
+                        const depthVal = bridge[depthField];
+                        if (typeof depthVal === 'number' && depthVal !== 0) {
+                            problems.push(
+                                `patchSync.${depthField}=${depthVal}`
+                            );
+                        }
+                    }
+                    const lruSize: number =
+                        bridge._liveGlyphLruOrder?.size ?? 0;
+                    if (lruSize > 64) {
+                        problems.push(`patchSync.liveGlyphLru=${lruSize}`);
+                    }
+                }
+                if (typeof w.getUndoRedoLifecycleState === 'function') {
+                    const undoRedoLc = w.getUndoRedoLifecycleState();
+                    if (undoRedoLc && undoRedoLc.kind !== 'idle') {
+                        problems.push(`undoRedoLifecycle=${undoRedoLc.kind}`);
+                    }
+                }
+                if (typeof w.getCatchUpRefreshState === 'function') {
+                    const catchUpRefresh = w.getCatchUpRefreshState();
+                    if (catchUpRefresh && catchUpRefresh.kind !== 'idle') {
+                        problems.push(`catchUpRefresh=${catchUpRefresh.kind}`);
+                    }
                 }
                 const ws = w.windowSync;
                 if (ws) {
@@ -574,6 +707,26 @@ export async function collectBinaryFacts(
                             `windowSync.livePreviewSender=${livePreviewSender.kind}`
                         );
                     }
+                    const pendingTakeBacks: number =
+                        ws._pendingHistoryTakeBacks?.length ?? 0;
+                    if (pendingTakeBacks > 0) {
+                        problems.push(
+                            `windowSync.pendingHistoryTakeBacks=${pendingTakeBacks}`
+                        );
+                    }
+                    const hydrationReqs: number =
+                        ws._hydrationRequests?.size ?? 0;
+                    if (hydrationReqs > 0) {
+                        problems.push(
+                            `windowSync.hydrationRequests=${hydrationReqs}`
+                        );
+                    }
+                    const snapshotSend = ws.snapshotSendState;
+                    if (snapshotSend && snapshotSend.kind !== 'idle') {
+                        problems.push(
+                            `windowSync.snapshotSend=${snapshotSend.kind}`
+                        );
+                    }
                 }
                 const cascade = w.remoteCascadePreview?.lifecycleState;
                 if (cascade) {
@@ -628,6 +781,19 @@ export async function collectBinaryFacts(
                     const barrier = session.readyBarrierState;
                     if (barrier && barrier.kind !== 'idle') {
                         problems.push(`readyBarrier=${barrier.kind}`);
+                    }
+                    const walLoad =
+                        session.walLoadState ?? session._walLoadState;
+                    if (walLoad && walLoad.kind !== 'loaded') {
+                        problems.push(`walLoadState=${walLoad.kind}`);
+                    }
+                    const sessionErrors: Map<string, string> | undefined =
+                        session._sessionErrors;
+                    if (sessionErrors && sessionErrors.size > 0) {
+                        const keys = [...sessionErrors.keys()];
+                        problems.push(
+                            `sessionErrors=${sessionErrors.size}(${keys.slice(0, 3).join(',')})`
+                        );
                     }
                     const states: Map<string, any> | undefined =
                         session._transportStates;
@@ -733,6 +899,14 @@ export async function collectBinaryFacts(
                     if (wal) {
                         if (wal.health && wal.health !== 'ready') {
                             problems.push(`wal.health=${wal.health}`);
+                        }
+                        if (
+                            wal.lifecycleState &&
+                            wal.lifecycleState.loaded !== true
+                        ) {
+                            problems.push(
+                                `wal.loaded=${String(wal.lifecycleState.loaded)}`
+                            );
                         }
                         const unpersisted = wal._unpersisted?.size ?? 0;
                         if (unpersisted > 0) {
@@ -1156,14 +1330,47 @@ export async function collectBinaryFacts(
                         description: lines
                     };
                 }
+                const namesKey = names.join('\0');
+                const hashFixedBinaryDigests = async (
+                    digests: Map<string, string>
+                ): Promise<string> => {
+                    const canonical = names
+                        .map((name) => `${name}\0${digests.get(name) ?? ''}`)
+                        .join('\n');
+                    const cachedFixedHash = w.__fuzzLastFixedOutlinesHash as
+                        | {
+                              rawFixed: string;
+                              namesKey: string;
+                              outlinesHash: string;
+                              binary?: boolean;
+                          }
+                        | undefined;
+                    if (
+                        cachedFixedHash &&
+                        cachedFixedHash.binary === true &&
+                        cachedFixedHash.rawFixed === canonical &&
+                        cachedFixedHash.namesKey === namesKey
+                    ) {
+                        return cachedFixedHash.outlinesHash;
+                    }
+                    const encoded = new TextEncoder().encode(canonical);
+                    const outlinesHash = await hashBytes(encoded);
+                    w.__fuzzLastFixedOutlinesHash = {
+                        rawFixed: canonical,
+                        namesKey,
+                        outlinesHash,
+                        binary: true
+                    };
+                    return outlinesHash;
+                };
                 if (onlyFixedOutlines) {
-                    const atFixed = await outlinesAt(fixedLocation);
-                    const atFixedByName = new Map(
-                        atFixed.map(
-                            (outline) => [outline.name, outline] as const
-                        )
-                    );
                     if (mode === 'state') {
+                        const atFixed = await outlinesAt(fixedLocation);
+                        const atFixedByName = new Map(
+                            atFixed.map(
+                                (outline) => [outline.name, outline] as const
+                            )
+                        );
                         return {
                             staleNames: [],
                             outlinesHash: null,
@@ -1174,6 +1381,20 @@ export async function collectBinaryFacts(
                             }))
                         };
                     }
+                    const fixedDigests = await binaryDigestsAt(fixedLocation);
+                    if (fixedDigests.size > 0 || names.length === 0) {
+                        return {
+                            staleNames: [],
+                            outlinesHash:
+                                await hashFixedBinaryDigests(fixedDigests)
+                        };
+                    }
+                    const atFixed = await outlinesAt(fixedLocation);
+                    const atFixedByName = new Map(
+                        atFixed.map(
+                            (outline) => [outline.name, outline] as const
+                        )
+                    );
                     const canonical = JSON.stringify(
                         names.map((name) => ({
                             name,
@@ -1216,29 +1437,40 @@ export async function collectBinaryFacts(
                         const cached = currentTileByName.get(name)?.cachedData;
                         return !!cached && !cached.__compiledTileGlyph;
                     });
-                    const currentNeedsLegacyTileOutlines =
-                        (allowPipelineFixed &&
-                            currentSameLocation &&
-                            !skipFixedOutlines &&
-                            !deferFixedOutlinesUntilClean) ||
-                        currentHasLegacyTiles;
-                    const currentNeedsBinaryTileDigests = names.some(
-                        (name) =>
-                            !!currentTileByName.get(name)?.cachedData
-                                ?.__compiledTileGlyph
-                    );
-                    const currentPipelineFixedOutlines =
+                    const wantPipelinedFixed =
                         allowPipelineFixed &&
                         !skipFixedOutlines &&
-                        !deferFixedOutlinesUntilClean &&
+                        !deferFixedOutlinesUntilClean;
+                    const currentNeedsLegacyTileOutlines =
+                        (mode === 'state' &&
+                            wantPipelinedFixed &&
+                            currentSameLocation) ||
+                        currentHasLegacyTiles;
+                    const currentNeedsBinaryTileDigests =
+                        names.some(
+                            (name) =>
+                                !!currentTileByName.get(name)?.cachedData
+                                    ?.__compiledTileGlyph
+                        ) ||
+                        (mode === 'digest' &&
+                            wantPipelinedFixed &&
+                            currentSameLocation);
+                    const currentPipelineFixedJson =
+                        mode === 'state' &&
+                        wantPipelinedFixed &&
                         !(
                             currentSameLocation &&
                             currentNeedsLegacyTileOutlines
                         );
+                    const currentPipelineFixedBinary =
+                        mode === 'digest' &&
+                        wantPipelinedFixed &&
+                        !currentSameLocation;
                     const [
                         atTileRawOrNull,
                         atTileBinaryDigests,
-                        atFixedRawOrNull
+                        atFixedRawOrNull,
+                        atFixedBinaryDigests
                     ] = await Promise.all([
                         currentNeedsLegacyTileOutlines
                             ? outlinesRawAt(currentTileLocation)
@@ -1246,8 +1478,11 @@ export async function collectBinaryFacts(
                         currentNeedsBinaryTileDigests
                             ? binaryDigestsAt(currentTileLocation)
                             : Promise.resolve(new Map<string, string>()),
-                        currentPipelineFixedOutlines
+                        currentPipelineFixedJson
                             ? outlinesRawAt(fixedLocation)
+                            : Promise.resolve(null),
+                        currentPipelineFixedBinary
+                            ? binaryDigestsAt(fixedLocation)
                             : Promise.resolve(null)
                     ]);
                     const atTile =
@@ -1287,6 +1522,7 @@ export async function collectBinaryFacts(
                         atTileBinaryDigests,
                         atTileRawOrNull,
                         atFixedRawOrNull,
+                        atFixedBinaryDigests,
                         staleNames: stale
                     };
                 };
@@ -1365,6 +1601,8 @@ export async function collectBinaryFacts(
                     sameLocation,
                     atTileRawOrNull,
                     atFixedRawOrNull,
+                    atTileBinaryDigests,
+                    atFixedBinaryDigests,
                     staleNames
                 } = tileSnap;
                 const staleSet = new Set(staleNames);
@@ -1398,8 +1636,8 @@ export async function collectBinaryFacts(
                     return { staleNames, outlinesHash: null };
                 }
                 const canReuseInitialFixed =
-                    atFixedRawOrNull === null &&
-                    initialTileSnap.atFixedRawOrNull !== null &&
+                    atFixedBinaryDigests === null &&
+                    initialTileSnap.atFixedBinaryDigests !== null &&
                     tileSnap.tileLocationKey ===
                         initialTileSnap.tileLocationKey &&
                     initialTileSnap.atTileBinaryDigests.size > 0 &&
@@ -1410,23 +1648,36 @@ export async function collectBinaryFacts(
                             initialTileSnap.atTileBinaryDigests.get(name) ===
                             digest
                     );
+                const fixedBinaryDigests =
+                    atFixedBinaryDigests ??
+                    (sameLocation && atTileBinaryDigests.size > 0
+                        ? atTileBinaryDigests
+                        : canReuseInitialFixed
+                          ? initialTileSnap.atFixedBinaryDigests!
+                          : await binaryDigestsAt(fixedLocation));
+                if (fixedBinaryDigests.size > 0 || names.length === 0) {
+                    return {
+                        staleNames,
+                        outlinesHash:
+                            await hashFixedBinaryDigests(fixedBinaryDigests)
+                    };
+                }
                 const rawFixed =
                     atFixedRawOrNull ??
-                    (canReuseInitialFixed
-                        ? initialTileSnap.atFixedRawOrNull!
-                        : sameLocation && atTileRawOrNull !== null
-                          ? atTileRawOrNull
-                          : await outlinesRawAt(fixedLocation));
-                const namesKey = names.join('\0');
+                    (sameLocation && atTileRawOrNull !== null
+                        ? atTileRawOrNull
+                        : await outlinesRawAt(fixedLocation));
                 const cachedFixedHash = w.__fuzzLastFixedOutlinesHash as
                     | {
                           rawFixed: string;
                           namesKey: string;
                           outlinesHash: string;
+                          binary?: boolean;
                       }
                     | undefined;
                 if (
                     cachedFixedHash &&
+                    cachedFixedHash.binary !== true &&
                     cachedFixedHash.rawFixed === rawFixed &&
                     cachedFixedHash.namesKey === namesKey
                 ) {
@@ -1454,7 +1705,8 @@ export async function collectBinaryFacts(
                 w.__fuzzLastFixedOutlinesHash = {
                     rawFixed,
                     namesKey,
-                    outlinesHash
+                    outlinesHash,
+                    binary: false
                 };
                 return {
                     staleNames,

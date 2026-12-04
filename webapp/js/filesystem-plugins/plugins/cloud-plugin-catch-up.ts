@@ -926,11 +926,11 @@ export const cloudPluginCatchUpMethods = {
         if (!requestedIds.length) {
             return;
         }
-        const tokenByGlyphId =
-            prefetchedTokenByGlyphId ?? buildGlyphRevisionTokenMap(bridge);
         const selected = requestedIds.map((glyphId) => ({
             glyphId,
-            revision: tokenByGlyphId.get(glyphId),
+            revision: prefetchedTokenByGlyphId
+                ? prefetchedTokenByGlyphId.get(glyphId)
+                : lookupGlyphRevisionToken(bridge, glyphId),
             forceBody: this._glyphCatchUpForceBody.has(glyphId)
         }));
         // Why each glyph is fetched or not, for the collaboration trace.

@@ -697,6 +697,319 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
             }
         };
 
+        // --- 9. Live overlay on a glyph with fip001-boolean subtraction paths ---
+        const boolBaseData = cloneBaseData();
+        const boolBaseModel = Font.fromData(boolBaseData);
+        const boolGlyphA = boolBaseModel.findGlyph('a');
+        for (const drawing of boolGlyphA.drawings) {
+            if (drawing.is_background) continue;
+            const w = Math.max(400, Math.round(drawing.width || 500));
+            const outer = {
+                nodes: [
+                    { x: 40, y: 0, nodetype: 'Line' },
+                    { x: w - 40, y: 0, nodetype: 'Line' },
+                    { x: w - 40, y: 500, nodetype: 'Line' },
+                    { x: 40, y: 500, nodetype: 'Line' }
+                ],
+                closed: true,
+                format_specific: {}
+            };
+            const cutter = {
+                nodes: [
+                    { x: 120, y: 120, nodetype: 'Line' },
+                    { x: 240, y: 120, nodetype: 'Line' },
+                    { x: 240, y: 260, nodetype: 'Line' },
+                    { x: 120, y: 260, nodetype: 'Line' }
+                ],
+                closed: true,
+                format_specific: {}
+            };
+            drawing.data.shapes = [outer, cutter];
+            const pathObj = drawing.paths[drawing.paths.length - 1];
+            pathObj.isSubtraction = true;
+        }
+        const boolBaseJson = boolBaseModel.toJSON();
+        const boolBaseState = buildCommittedYDocState(boolBaseJson);
+        const boolEditModel = Font.fromData(
+            JSON.parse(JSON.stringify(boolBaseJson))
+        );
+        const boolMaster = findRegularMaster(boolEditModel);
+        const boolDrawingA = findDrawingForMaster(
+            boolEditModel,
+            'a',
+            boolMaster.id
+        );
+        const boolCutter = boolDrawingA.paths[boolDrawingA.paths.length - 1];
+        expect(boolCutter.isSubtraction).toBe(true);
+        for (const node of boolCutter.nodes) {
+            node.data.x += 40;
+            node.data.y += 30;
+        }
+        const boolTargets = [{ glyphName: 'a', layerId: boolDrawingA.id }];
+        const boolScenario = {
+            name: '9-fip001-boolean-subtraction-drag-wght400',
+            baseState: boolBaseState,
+            commitYjsUpdates: [
+                buildIncrementalLayerCommitUpdate(
+                    boolBaseState,
+                    boolEditModel,
+                    boolTargets
+                )
+            ],
+            subsetGlyphs: ['l', 'a', 'n'],
+            overlayOptions: {
+                skip_kerning: true,
+                skip_features: true,
+                skip_outlines: false,
+                produce_varc_table: false
+            },
+            overlay: {
+                layerUpdates: [
+                    {
+                        glyphName: 'a',
+                        layerId: boolDrawingA.id,
+                        layerData: boolDrawingA.toCompileJSON()
+                    }
+                ],
+                metadata: {
+                    changedGlyphs: ['a'],
+                    layerTargets: boolTargets
+                }
+            },
+            shape: {
+                text: 'lan',
+                direction: 'ltr',
+                variationsList: VARIATION_LOCATIONS
+            }
+        };
+
+        // --- 10. Live overlay on a variation (bracket) drawing ---
+        const varBaseData = cloneBaseData();
+        const varRawGlyphA = varBaseData.glyphs.find((g) => g.name === 'a');
+        const varDefaultRawLayers = (varRawGlyphA.layers || []).filter(
+            (l) => !l.is_background && l.master?.type === 'DefaultForMaster'
+        );
+        expect(varDefaultRawLayers.length).toBeGreaterThan(1);
+        const wghtDesignVals = (varBaseData.masters || [])
+            .map((m) => m.location?.wght)
+            .filter((v) => typeof v === 'number');
+        const bracketMin = Math.round(
+            (Math.min(...wghtDesignVals) + Math.max(...wghtDesignVals)) / 2
+        );
+        const maxWghtMaster = (varBaseData.masters || []).reduce((best, m) =>
+            (m.location?.wght ?? -Infinity) > (best.location?.wght ?? -Infinity)
+                ? m
+                : best
+        );
+        for (const src of varDefaultRawLayers) {
+            const varLayer = JSON.parse(JSON.stringify(src));
+            varLayer.id = `bracket-500-${src.master.master}`;
+            varLayer.master = {
+                type: 'AssociatedWithMaster',
+                master: src.master.master
+            };
+            varLayer.format_specific = {
+                ...(varLayer.format_specific || {}),
+                'com.schriftgestalt.Glyphs.attr': {
+                    axisRules: [{ min: bracketMin }]
+                }
+            };
+            varRawGlyphA.layers.push(varLayer);
+        }
+        const varTargetStationId = maxWghtMaster.id;
+        const varBaseModel = Font.fromData(varBaseData);
+        const varBaseJson = varBaseModel.toJSON();
+        const varBaseState = buildCommittedYDocState(varBaseJson);
+        const varEditModel = Font.fromData(
+            JSON.parse(JSON.stringify(varBaseJson))
+        );
+        const varDrawingA = varEditModel
+            .findGlyph('a')
+            .findDrawingById(`bracket-500-${varTargetStationId}`);
+        expect(varDrawingA).toBeDefined();
+        varDrawingA.paths[0].nodes[0].data.x += 55;
+        varDrawingA.paths[0].nodes[0].data.y -= 35;
+        const varTargets = [{ glyphName: 'a', layerId: varDrawingA.id }];
+        const varBracketScenario = {
+            name: '10-variation-bracket-layer-drag-wght800',
+            baseState: varBaseState,
+            commitYjsUpdates: [
+                buildIncrementalLayerCommitUpdate(
+                    varBaseState,
+                    varEditModel,
+                    varTargets
+                )
+            ],
+            subsetGlyphs: ['l', 'a', 'n'],
+            overlayOptions: {
+                skip_kerning: false,
+                skip_features: false,
+                skip_outlines: false,
+                produce_varc_table: false
+            },
+            overlay: {
+                layerUpdates: [
+                    {
+                        glyphName: 'a',
+                        layerId: varDrawingA.id,
+                        layerData: varDrawingA.toCompileJSON()
+                    }
+                ],
+                metadata: {
+                    changedGlyphs: ['a'],
+                    layerTargets: varTargets
+                }
+            },
+            shape: {
+                text: 'lan',
+                direction: 'ltr',
+                variationsList: VARIATION_LOCATIONS
+            }
+        };
+
+        // --- 11. Component transform drag inside a composite whose base defines GPOS anchors ---
+        const compBaseData = cloneBaseData();
+        const compBaseModel = Font.fromData(compBaseData);
+        const compMaster = findRegularMaster(compBaseModel);
+        const compDrawing = findDrawingForMaster(
+            compBaseModel,
+            'adieresis',
+            compMaster.id
+        );
+        // Disable automatic alignment so component transforms are explicit.
+        for (const comp of compDrawing.components || []) {
+            if (comp.data.format_specific) {
+                comp.data.format_specific[
+                    'com.schriftgestalt.Glyphs.alignment'
+                ] = -1;
+            }
+        }
+        const compBaseJson = compBaseModel.toJSON();
+        const compBaseState = buildCommittedYDocState(compBaseJson);
+        const compEditModel = Font.fromData(
+            JSON.parse(JSON.stringify(compBaseJson))
+        );
+        const compEditDrawing = findDrawingForMaster(
+            compEditModel,
+            'adieresis',
+            compMaster.id
+        );
+        expect(compEditDrawing.components.length).toBeGreaterThan(0);
+        const compToMove = compEditDrawing.components[0];
+        if (Array.isArray(compToMove.data.transform)) {
+            compToMove.data.transform[4] += 40;
+            compToMove.data.transform[5] += 20;
+        } else if (compToMove.data.transform?.translation) {
+            compToMove.data.transform.translation[0] += 40;
+            compToMove.data.transform.translation[1] += 20;
+        } else {
+            compToMove.data.transform = {
+                translation: [40, 20],
+                scale: [1, 1],
+                rotation: 0,
+                skew: [0, 0]
+            };
+        }
+        const compTargets = [
+            { glyphName: 'adieresis', layerId: compEditDrawing.id }
+        ];
+        const compTransformScenario = {
+            name: '11-composite-component-transform-drag-gpos-anchors-wght400',
+            baseState: compBaseState,
+            commitYjsUpdates: [
+                buildIncrementalLayerCommitUpdate(
+                    compBaseState,
+                    compEditModel,
+                    compTargets
+                )
+            ],
+            subsetGlyphs: ['a', 'adieresis', 'dieresiscomb', 'acutecomb'],
+            overlayOptions: {
+                skip_kerning: false,
+                skip_features: false,
+                skip_outlines: false,
+                produce_varc_table: false
+            },
+            overlay: {
+                layerUpdates: [
+                    {
+                        glyphName: 'adieresis',
+                        layerId: compEditDrawing.id,
+                        layerData: compEditDrawing.toCompileJSON()
+                    }
+                ],
+                metadata: {
+                    changedGlyphs: ['adieresis'],
+                    layerTargets: compTargets
+                }
+            },
+            shape: {
+                text: 'ä\u0301',
+                direction: 'ltr',
+                variationsList: VARIATION_LOCATIONS
+            }
+        };
+
+        // --- 12. Deleting the last kerning pair (`value: null`) via live kerning overlay ---
+        const delKernBaseData = cloneBaseData();
+        for (const master of delKernBaseData.masters || []) {
+            master.kerning = {};
+            master.kerning_rtl = {};
+        }
+        delKernBaseData.first_kern_groups = {};
+        delKernBaseData.second_kern_groups = {};
+        if (delKernBaseData.format_specific) {
+            delete delKernBaseData.format_specific[
+                'com.schriftgestalt.Glyphs.kerningRTL'
+            ];
+        }
+        const delKernBaseModel = Font.fromData(delKernBaseData);
+        const delKernMaster = findRegularMaster(delKernBaseModel);
+        setKerningPairValueOnStation(delKernMaster, 'T', 'A', -85, false);
+        const delKernBaseJson = delKernBaseModel.toJSON();
+        const delKernBaseState = buildCommittedYDocState(delKernBaseJson);
+        const delKernCommittedModel = Font.fromData(
+            JSON.parse(JSON.stringify(delKernBaseJson))
+        );
+        const delKernCommittedMaster = findRegularMaster(delKernCommittedModel);
+        setKerningPairValueOnStation(
+            delKernCommittedMaster,
+            'T',
+            'A',
+            null,
+            false
+        );
+        const delKernScenario = {
+            name: '12-delete-last-kerning-pair-gpos-splice-wght400',
+            baseState: delKernBaseState,
+            committedState: buildCommittedYDocState(
+                delKernCommittedModel.toJSON()
+            ),
+            subsetGlyphs: ['T', 'A'],
+            overlayOptions: {
+                skip_kerning: false,
+                skip_features: false,
+                skip_outlines: false,
+                produce_varc_table: false
+            },
+            overlay: {
+                kerningUpdates: [
+                    {
+                        masterId: delKernMaster.id,
+                        isRtl: false,
+                        firstKey: 'T',
+                        secondKey: 'A',
+                        value: null
+                    }
+                ]
+            },
+            shape: {
+                text: 'TATA',
+                direction: 'ltr',
+                variationsList: VARIATION_LOCATIONS
+            }
+        };
+
         const results = runParityScenarios([
             outlineScenario,
             sidebearingScenario,
@@ -705,37 +1018,45 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
             rtlKerningScenario,
             lsbOutlineScenario,
             rsbOutlineScenario,
-            rtlMarkKernScenario
+            rtlMarkKernScenario,
+            boolScenario,
+            varBracketScenario,
+            compTransformScenario,
+            delKernScenario
         ]);
         resultsByName = new Map(results.map((r) => [r.name, r]));
     });
 
     test.each([
-        '1-outline-edit-wght400',
-        '2-sidebearing-cascade-lana-hvar-wght400',
-        '3-anchor-cascade-adieresis-wght400',
-        '4-ltr-group-kerning-TATAVAVA-wght400',
-        '5-rtl-group-kerning-arabic-wght400',
-        '6-outline-leftmost-node-lsb-cascade-lana-wght400',
-        '7-outline-rightmost-node-rsb-cascade-lana-wght400',
-        '8-rtl-kerning-with-marks-and-composites-wght400'
+        ['1-outline-edit-wght400', 400],
+        ['2-sidebearing-cascade-lana-hvar-wght400', 400],
+        ['3-anchor-cascade-adieresis-wght400', 400],
+        ['4-ltr-group-kerning-TATAVAVA-wght400', 400],
+        ['5-rtl-group-kerning-arabic-wght400', 400],
+        ['6-outline-leftmost-node-lsb-cascade-lana-wght400', 400],
+        ['7-outline-rightmost-node-rsb-cascade-lana-wght400', 400],
+        ['8-rtl-kerning-with-marks-and-composites-wght400', 400],
+        ['9-fip001-boolean-subtraction-drag-wght400', 400],
+        ['10-variation-bracket-layer-drag-wght800', 800],
+        ['11-composite-component-transform-drag-gpos-anchors-wght400', 400],
+        ['12-delete-last-kerning-pair-gpos-splice-wght400', 400]
     ])(
         '%s matches authoritative full fontc catch-up compile 100% point-for-point across wght 200/300/400/600/800',
-        (name) => {
+        (name, checkWght) => {
             const result = resultsByName.get(name);
             expect(result).toBeDefined();
             expect(result.overlayByLocation).toHaveLength(
                 VARIATION_LOCATIONS.length
             );
-            // Prove the edit actually changed the shaped output at wght:400 (no vacuous pass).
-            const baseAt400 = result.baselineByLocation.find(
-                (entry) => entry.variations.wght === 400
+            // Prove the edit actually changed the shaped output at the edited station (no vacuous pass).
+            const baseAtEdited = result.baselineByLocation.find(
+                (entry) => entry.variations.wght === checkWght
             );
-            const overlayAt400 = result.overlayByLocation.find(
-                (entry) => entry.variations.wght === 400
+            const overlayAtEdited = result.overlayByLocation.find(
+                (entry) => entry.variations.wght === checkWght
             );
-            expect(overlayAt400.glyphs.length).toBeGreaterThan(0);
-            expect(overlayAt400.glyphs).not.toEqual(baseAt400.glyphs);
+            expect(overlayAtEdited.glyphs.length).toBeGreaterThan(0);
+            expect(overlayAtEdited.glyphs).not.toEqual(baseAtEdited.glyphs);
             // Prove 100% point-identity between live overlay and full fontc
             // catch-up compile at EVERY variation location (default master,
             // interpolated, non-default master, extreme master).

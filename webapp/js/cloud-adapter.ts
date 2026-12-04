@@ -164,6 +164,7 @@ import {
     CloudProtocolError,
     CloudRefusalError,
     CloudRoomHttpError,
+    CloudRoomTokenError,
     abortSignalWithTimeout,
     ackIsDurable,
     assertAndAssembleContiguousTailFrames,
@@ -172,9 +173,11 @@ import {
     base64ToU8,
     cloudReconnectDelayMs,
     CLOUD_RECONNECT_IDLE_AFTER_ATTEMPTS,
+    fetchCloudRoomToken,
     getCloudRequestHeaders,
     getDefaultRoomWorkerUrl,
     importCollaborationMessageHistory,
+    isDeletedCloudCredentialError,
     isSignedOutCloudCredentialError,
     CLOUD_SIGNED_OUT_MESSAGE,
     isForbiddenCloudCredentialError,
@@ -5739,33 +5742,28 @@ export class CloudAdapter implements FileSystemAdapter {
         token: string;
         roomUrl: string;
     }> {
-        const url = `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(this._assetId)}/room-token`;
-        const resp = await fetch(url, {
-            method: 'POST',
-            cache: 'no-store',
-            credentials: 'include',
-            headers: getCloudRequestHeaders({
-                'Content-Type': 'application/json'
-            }),
-            // This editor reads room layout 2 (features, catalog and kerning
-            // rooms); the website refuses older editors for such fonts.
-            body: JSON.stringify({ roomLayout: ROOM_LAYOUT_VERSION }),
-            signal: abortSignalWithTimeout(
-                this._connectAbortController?.signal,
-                15_000
-            )
-        });
-
-        if (!resp.ok) {
-            const body = await resp.text().catch(() => '');
-            const error = new Error(
-                `room-token request failed: ${resp.status} ${body}`
-            );
+        try {
+            const data = await fetchCloudRoomToken({
+                websiteBaseUrl: this._websiteBaseUrl,
+                assetId: this._assetId,
+                signal: this._connectAbortController?.signal
+            });
+            return { token: data.token, roomUrl: data.roomUrl };
+        } catch (error) {
             if (!this._destroyed) {
-                if (resp.status === 401) {
+                if (
+                    (error instanceof CloudRoomTokenError &&
+                        error.status === 401) ||
+                    isSignedOutCloudCredentialError(error)
+                ) {
                     this.markSignedOut();
-                } else if (resp.status === 403) {
+                } else if (
+                    error instanceof CloudRoomTokenError &&
+                    error.status === 403
+                ) {
                     this.markAccessRevoked('Access revoked');
+                } else if (isDeletedCloudCredentialError(error)) {
+                    this.markAccessRevoked(CLOUD_ASSET_DELETED_MESSAGE);
                 }
                 const lapsed = subscriptionLapsedDetail(error);
                 if (lapsed) {
@@ -5774,15 +5772,6 @@ export class CloudAdapter implements FileSystemAdapter {
             }
             throw error;
         }
-
-        const data = await parseRequiredJsonResponse<{
-            token: string;
-            roomUrl: string;
-        }>(resp, 'room-token request failed');
-        if (!data.token || !data.roomUrl) {
-            throw new Error('room-token response missing token or roomUrl');
-        }
-        return data;
     }
 
     // ── Helpers ───────────────────────────────────────────────────
@@ -6134,10 +6123,13 @@ export class CloudAdapter implements FileSystemAdapter {
                     return;
                 }
                 if (next?.token && next?.roomUrl) {
+                    const prevToken = token;
                     token = next.token;
                     roomUrl = next.roomUrl;
                     this._directConnection = { token, roomUrl };
-                    this._staleAccessPending = false;
+                    if (!forceRefresh || next.token !== prevToken) {
+                        this._staleAccessPending = false;
+                    }
                 }
             } catch (error) {
                 if (
@@ -6154,6 +6146,10 @@ export class CloudAdapter implements FileSystemAdapter {
                     this.markAccessRevoked(
                         subscriptionLapsedDetail(error) ?? 'Access revoked'
                     );
+                    return;
+                }
+                if (isDeletedCloudCredentialError(error)) {
+                    this.markAccessRevoked(CLOUD_ASSET_DELETED_MESSAGE);
                     return;
                 }
                 if (isRoomTokenExpired(token) || this._staleAccessPending) {

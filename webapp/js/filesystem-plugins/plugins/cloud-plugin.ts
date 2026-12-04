@@ -44,11 +44,13 @@ import {
     abortSignalWithTimeout,
     buildGlyphRevisionTokenMap,
     CLOUD_SUBSCRIPTION_LAPSED_CODE,
-    CLOUD_SUBSCRIPTION_LAPSED_MESSAGE,
+    CloudRoomTokenError,
     createMicrotaskRevisionLookup,
+    fetchCloudRoomToken,
     rememberLoadedDocumentLogCursor,
     rememberLoadedDocumentLogCursors,
-    waitForRetry
+    waitForRetry,
+    type CloudRoomTokenResult
 } from '../../cloud-adapter-support';
 import {
     cloudPluginOpenMethods,
@@ -293,6 +295,36 @@ export type OverviewHydrationState =
           queued: OverviewHydrationRequest[];
       };
 
+export type GlyphOrphanSyncState = {
+    assetId: string;
+    known: Set<string>;
+    reconciled: boolean;
+    forbidden: boolean;
+};
+
+/**
+ * Explicit lifecycle state for server-side catalog/glyph-count/orphan sync.
+ * Consolidates epoch, abort controller, drain promise, queued target, and
+ * orphan state so disconnect atomically aborts waits and bumps epoch.
+ */
+export type CatalogSyncState =
+    | {
+          kind: 'idle';
+          epoch: number;
+          controller: AbortController | null;
+          queuedTarget: { assetId: string } | null;
+          orphanState: GlyphOrphanSyncState | null;
+      }
+    | {
+          kind: 'draining';
+          epoch: number;
+          assetId: string;
+          controller: AbortController;
+          promise: Promise<void>;
+          queuedTarget: { assetId: string } | null;
+          orphanState: GlyphOrphanSyncState | null;
+      };
+
 export class CloudPlugin extends FilesystemPlugin {
     private _cloudAdapter: CloudAdapter | null = null;
     private _liveSession: CloudLiveSession | null = null;
@@ -388,17 +420,60 @@ export class CloudPlugin extends FilesystemPlugin {
     private _assetLimits: CloudAssetLimits | null = null;
     private _assetLimitsEpoch = 0;
     private _assetLimitsRefreshTimer: number | null = null;
-    private _catalogSyncEpoch = 0;
-    private _catalogSyncAbortController: AbortController | null = null;
+    private _catalogSyncState: CatalogSyncState = {
+        kind: 'idle',
+        epoch: 0,
+        controller: null,
+        queuedTarget: null,
+        orphanState: null
+    };
     private _hydrationAbortController: AbortController | null = null;
-    private _catalogGlyphCountTarget: { assetId: string } | null = null;
-    private _catalogGlyphCountDrain: Promise<void> | null = null;
-    private _glyphOrphanState: {
-        assetId: string;
-        known: Set<string>;
-        reconciled: boolean;
-        forbidden: boolean;
-    } | null = null;
+
+    /** Read-only view of the server-side catalog/glyph-count/orphan sync lifecycle. */
+    get catalogSyncState(): CatalogSyncState {
+        return this._catalogSyncState;
+    }
+
+    private _transitionCatalogSync(
+        next: CatalogSyncState,
+        abortReason?: string
+    ): void {
+        const prev = this._catalogSyncState;
+        if (prev === next) {
+            return;
+        }
+        if (prev.controller && prev.controller !== next.controller) {
+            prev.controller.abort(abortReason ?? 'transition');
+        }
+        this._catalogSyncState = next;
+    }
+
+    /** Thin compatibility projections over `_catalogSyncState` for tests/probes. */
+    private get _catalogSyncEpoch(): number {
+        return this._catalogSyncState.epoch;
+    }
+
+    private get _catalogGlyphCountTarget(): { assetId: string } | null {
+        return this._catalogSyncState.queuedTarget;
+    }
+
+    private set _catalogGlyphCountTarget(target: { assetId: string } | null) {
+        this._catalogSyncState.queuedTarget = target;
+    }
+
+    private get _catalogGlyphCountDrain(): Promise<void> | null {
+        return this._catalogSyncState.kind === 'draining'
+            ? this._catalogSyncState.promise
+            : null;
+    }
+
+    private get _glyphOrphanState(): GlyphOrphanSyncState | null {
+        return this._catalogSyncState.orphanState;
+    }
+
+    private set _glyphOrphanState(state: GlyphOrphanSyncState | null) {
+        this._catalogSyncState.orphanState = state;
+    }
     private _catalogListener: CommittedChangeListener | null = null;
     private _glyphCatchUpListener: CommittedChangeListener | null = null;
     private _residentClosureListener: CommittedChangeListener | null = null;
@@ -4371,20 +4446,42 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _postCatalogGlyphCount(assetId: string): void {
-        this._catalogGlyphCountTarget = { assetId };
-        if (this._catalogGlyphCountDrain) {
+        if (this._catalogSyncState.kind === 'draining') {
+            this._catalogSyncState.queuedTarget = { assetId };
             return;
         }
-        this._catalogGlyphCountDrain = this._drainCatalogGlyphCount().finally(
-            () => {
-                this._catalogGlyphCountDrain = null;
-                if (this._catalogGlyphCountTarget) {
-                    this._postCatalogGlyphCount(
-                        this._catalogGlyphCountTarget.assetId
-                    );
-                }
+        const controller =
+            this._catalogSyncState.controller &&
+            !this._catalogSyncState.controller.signal.aborted
+                ? this._catalogSyncState.controller
+                : new AbortController();
+        const drainingState: Extract<CatalogSyncState, { kind: 'draining' }> = {
+            kind: 'draining',
+            epoch: this._catalogSyncState.epoch,
+            assetId,
+            controller,
+            promise: null as unknown as Promise<void>,
+            queuedTarget: { assetId },
+            orphanState: this._catalogSyncState.orphanState
+        };
+        this._transitionCatalogSync(drainingState);
+        const promise = this._drainCatalogGlyphCount().finally(() => {
+            if (this._catalogSyncState !== drainingState) {
+                return;
             }
-        );
+            const nextTarget = drainingState.queuedTarget;
+            this._transitionCatalogSync({
+                kind: 'idle',
+                epoch: drainingState.epoch,
+                controller: drainingState.controller,
+                queuedTarget: nextTarget,
+                orphanState: drainingState.orphanState
+            });
+            if (nextTarget) {
+                this._postCatalogGlyphCount(nextTarget.assetId);
+            }
+        });
+        drainingState.promise = promise;
     }
 
     /**
@@ -4544,12 +4641,12 @@ export class CloudPlugin extends FilesystemPlugin {
 
     private _getCatalogSyncAbortSignal(): AbortSignal {
         if (
-            !this._catalogSyncAbortController ||
-            this._catalogSyncAbortController.signal.aborted
+            !this._catalogSyncState.controller ||
+            this._catalogSyncState.controller.signal.aborted
         ) {
-            this._catalogSyncAbortController = new AbortController();
+            this._catalogSyncState.controller = new AbortController();
         }
-        return this._catalogSyncAbortController.signal;
+        return this._catalogSyncState.controller.signal;
     }
 
     private _getHydrationAbortSignal(): AbortSignal {
@@ -4773,11 +4870,16 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         this._lastPreparedSeed = null;
         this._assetLimitsEpoch += 1;
-        this._catalogSyncEpoch += 1;
-        this._catalogSyncAbortController?.abort('disconnect');
-        this._catalogSyncAbortController = null;
-        this._catalogGlyphCountTarget = null;
-        this._glyphOrphanState = null;
+        this._transitionCatalogSync(
+            {
+                kind: 'idle',
+                epoch: this._catalogSyncState.epoch + 1,
+                controller: null,
+                queuedTarget: null,
+                orphanState: null
+            },
+            'disconnect'
+        );
         this._assetLimits = null;
         this._stopTrackingActiveAssetSize();
         this._stopEditingSubsetSync();
@@ -5492,59 +5594,31 @@ export class CloudPlugin extends FilesystemPlugin {
         token: string;
         roomUrl: string;
     }> {
-        const url = `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(assetId)}/room-token`;
-        const resp = await fetch(url, {
-            method: 'POST',
-            cache: 'no-store',
-            credentials: 'include',
-            headers: getCloudRequestHeaders({
-                'Content-Type': 'application/json'
-            }),
-            // This editor reads room layout 2 (features, catalog and kerning
-            // rooms); the website refuses older editors for such fonts.
-            body: JSON.stringify({ roomLayout: ROOM_LAYOUT_VERSION }),
-            signal: abortSignalWithTimeout(undefined, 15_000)
-        });
-        const body = await resp.text().catch(() => '');
-        let data: {
-            token?: string;
-            roomUrl?: string;
-            code?: string;
-            error?: string;
-            subscriptionLapse?: { state?: string; message?: string };
-        } = {};
+        let data: CloudRoomTokenResult;
         try {
-            data = body ? JSON.parse(body) : {};
-        } catch {
-            data = {};
-        }
-        if (
-            resp.status === 402 &&
-            data.code === CLOUD_SUBSCRIPTION_LAPSED_CODE
-        ) {
-            const message =
-                data.subscriptionLapse?.message ||
-                data.error ||
-                CLOUD_SUBSCRIPTION_LAPSED_MESSAGE;
-            this.setAssetNotice(assetId, {
-                kind: SUBSCRIPTION_LAPSE_NOTICE,
-                tone: 'error',
-                title: message
+            data = await fetchCloudRoomToken({
+                websiteBaseUrl: this._websiteBaseUrl,
+                assetId
             });
-            const error = new Error(message) as Error & { code?: string };
-            error.code = CLOUD_SUBSCRIPTION_LAPSED_CODE;
+        } catch (error) {
+            if (
+                error instanceof CloudRoomTokenError &&
+                error.status === 402 &&
+                error.code === CLOUD_SUBSCRIPTION_LAPSED_CODE
+            ) {
+                this.setAssetNotice(assetId, {
+                    kind: SUBSCRIPTION_LAPSE_NOTICE,
+                    tone: 'error',
+                    title: error.message
+                });
+                throw error;
+            }
+            if (error instanceof CloudRoomTokenError) {
+                throw new Error(
+                    this._normalizeRoomTokenErrorMessage(assetId, error.message)
+                );
+            }
             throw error;
-        }
-        if (!resp.ok) {
-            throw new Error(
-                this._normalizeRoomTokenErrorMessage(
-                    assetId,
-                    `room-token request failed: ${resp.status} ${body}`
-                )
-            );
-        }
-        if (!data.token || !data.roomUrl) {
-            throw new Error('room-token response missing token or roomUrl');
         }
         // A lapsed owner’s fonts keep working for a grace period; say until when.
         if (

@@ -30,7 +30,28 @@ const COMMITTED_DATA_FRESHNESS_MODE: EditingCompileContext['dataFreshnessMode'] 
 /** Edit types that should NOT trigger font recompilation. */
 const NON_COMPILING_EDIT_TYPES = new Set<string>(['guide']);
 
-let deferredTimer: number | null = null;
+export type DeferredFullCompileState =
+    { kind: 'idle' } | { kind: 'armed'; timerId: number; font: unknown };
+
+type InternalDeferredFullCompileState =
+    | { kind: 'idle' }
+    | { kind: 'armed'; timerId: number; fontRef: WeakRef<object> | null };
+
+let deferredState: InternalDeferredFullCompileState = { kind: 'idle' };
+
+/**
+ * Return a read-only snapshot of the deferred full-compile timer state.
+ */
+export function getDeferredFullCompileState(): Readonly<DeferredFullCompileState> {
+    if (deferredState.kind === 'armed') {
+        return Object.freeze({
+            kind: 'armed' as const,
+            timerId: deferredState.timerId,
+            font: deferredState.fontRef?.deref() ?? null
+        });
+    }
+    return Object.freeze({ kind: 'idle' as const });
+}
 
 type CommittedCompilingEditType = EditingCompileContext['editType'];
 
@@ -268,7 +289,7 @@ export async function processCommittedEdit(
         shouldArmDeferredFullCompile(changeSource, editType) &&
         !options?.forceTrigger
     ) {
-        armDeferredFullCompile();
+        armDeferredFullCompile(startedFont);
     }
 }
 
@@ -286,16 +307,39 @@ function shouldPostponeDeferredFullCompile(): boolean {
 }
 
 /**
- * Arm (or re-arm) the deferred full-compile timer.
+ * Arm (or re-arm) the deferred full-compile timer bound to `targetFont`.
  * This is the only deferred editing-compile timer.
  */
-function armDeferredFullCompile(): void {
-    if (deferredTimer !== null) {
-        clearTimeout(deferredTimer);
-    }
+function armDeferredFullCompile(targetFont: unknown): void {
+    cancelDeferredFullCompile();
 
-    deferredTimer = window.setTimeout(() => {
-        deferredTimer = null;
+    const fontRef =
+        targetFont !== null && typeof targetFont === 'object'
+            ? new WeakRef(targetFont)
+            : null;
+    const armedState: Extract<
+        InternalDeferredFullCompileState,
+        { kind: 'armed' }
+    > = {
+        kind: 'armed',
+        timerId: 0,
+        fontRef
+    };
+    deferredState = armedState;
+    armedState.timerId = window.setTimeout(() => {
+        if (deferredState !== armedState) {
+            return;
+        }
+        deferredState = { kind: 'idle' };
+
+        const fm = window.fontManager;
+        const armedFont = fontRef?.deref() ?? null;
+        if (
+            !fm?.currentFont ||
+            (fontRef !== null && fm.currentFont !== armedFont)
+        ) {
+            return;
+        }
 
         // Don't fire while a drag or live kerning burst is in progress —
         // re-arm instead. A trailing full reshape must not clobber an
@@ -305,12 +349,7 @@ function armDeferredFullCompile(): void {
             console.log(
                 '[CompiledEditFunnel] Deferred full compile postponed until interaction settles'
             );
-            armDeferredFullCompile();
-            return;
-        }
-
-        const fm = window.fontManager;
-        if (!fm?.currentFont) {
+            armDeferredFullCompile(armedFont ?? fm.currentFont);
             return;
         }
 
@@ -333,9 +372,9 @@ function armDeferredFullCompile(): void {
  * Cancel the deferred full-compile timer.
  */
 export function cancelDeferredFullCompile(): void {
-    if (deferredTimer !== null) {
-        clearTimeout(deferredTimer);
-        deferredTimer = null;
+    if (deferredState.kind === 'armed') {
+        clearTimeout(deferredState.timerId);
+        deferredState = { kind: 'idle' };
     }
 }
 

@@ -11,10 +11,17 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use yrs::block::{
-    ClientID, ItemContent, BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_PARENT_SUB,
-    HAS_RIGHT_ORIGIN,
+    ClientID, ItemContent, BLOCK_GC_REF_NUMBER, BLOCK_ITEM_ANY_REF_NUMBER,
+    BLOCK_ITEM_BINARY_REF_NUMBER, BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_DOC_REF_NUMBER,
+    BLOCK_ITEM_EMBED_REF_NUMBER, BLOCK_ITEM_FORMAT_REF_NUMBER, BLOCK_ITEM_JSON_REF_NUMBER,
+    BLOCK_ITEM_MOVE_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER, BLOCK_ITEM_TYPE_REF_NUMBER,
+    BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
 };
-use yrs::encoding::read::Read;
+use yrs::encoding::read::{Error as ReadError, Read};
+use yrs::types::{
+    TYPE_REFS_ARRAY, TYPE_REFS_DOC, TYPE_REFS_MAP, TYPE_REFS_TEXT, TYPE_REFS_XML_ELEMENT,
+    TYPE_REFS_XML_FRAGMENT, TYPE_REFS_XML_HOOK, TYPE_REFS_XML_TEXT,
+};
 use yrs::updates::decoder::{Decode, Decoder, DecoderV1};
 use yrs::{DeleteSet, OffsetKind, ReadTxn, StateVector, TransactionMut, Update, ID};
 
@@ -108,6 +115,127 @@ fn decode_error(document_id: &str, error: impl std::fmt::Debug) -> String {
     format!("update for document {document_id} does not decode: {error:?}")
 }
 
+const MAX_SKIP_ANY_DEPTH: usize = 128;
+
+/// Advance `decoder` past a single lib0 `Any` value without allocating `String`,
+/// `Vec`, `HashMap`, or `Arc` payloads.
+fn skip_any<R: Read>(decoder: &mut R, depth: usize) -> Result<(), ReadError> {
+    if depth >= MAX_SKIP_ANY_DEPTH {
+        return Err(ReadError::UnexpectedValue);
+    }
+    match decoder.read_u8()? {
+        // 127: undefined, 126: null, 121: false, 120: true
+        127 | 126 | 121 | 120 => Ok(()),
+        // 125: integer (var i64)
+        125 => {
+            let _: i64 = decoder.read_var()?;
+            Ok(())
+        }
+        // 124: float32
+        124 => {
+            let _ = decoder.read_f32()?;
+            Ok(())
+        }
+        // 123: float64
+        123 => {
+            let _ = decoder.read_f64()?;
+            Ok(())
+        }
+        // 122: bigint (i64)
+        122 => {
+            let _ = decoder.read_i64()?;
+            Ok(())
+        }
+        // 119: string
+        119 => {
+            let _ = decoder.read_string()?;
+            Ok(())
+        }
+        // 118: Map<string, Any>
+        118 => {
+            let len: usize = decoder.read_var()?;
+            for _ in 0..len {
+                let _ = decoder.read_string()?;
+                skip_any(decoder, depth + 1)?;
+            }
+            Ok(())
+        }
+        // 117: Array<Any>
+        117 => {
+            let len: usize = decoder.read_var()?;
+            for _ in 0..len {
+                skip_any(decoder, depth + 1)?;
+            }
+            Ok(())
+        }
+        // 116: binary buffer
+        116 => {
+            let _ = decoder.read_buf()?;
+            Ok(())
+        }
+        _ => Err(ReadError::UnexpectedValue),
+    }
+}
+
+/// Skip an item's wire payload in `DecoderV1` and return its UTF-16 clock
+/// length without allocating `ItemContent` heap structures (CM-4).
+fn skip_item_content_and_len(decoder: &mut DecoderV1<'_>, info: u8) -> Result<u32, ReadError> {
+    match info & 0b1111 {
+        BLOCK_ITEM_DELETED_REF_NUMBER => decoder.read_len(),
+        BLOCK_ITEM_JSON_REF_NUMBER => {
+            let mut remaining = decoder.read_len()? as i32;
+            let mut count = 0u32;
+            while remaining >= 0 {
+                let _ = decoder.read_string()?;
+                count = count.checked_add(1).ok_or(ReadError::UnexpectedValue)?;
+                remaining -= 1;
+            }
+            Ok(count)
+        }
+        BLOCK_ITEM_BINARY_REF_NUMBER => {
+            let _ = decoder.read_buf()?;
+            Ok(1)
+        }
+        BLOCK_ITEM_STRING_REF_NUMBER => {
+            let text = decoder.read_string()?;
+            let utf16_len = text.encode_utf16().count();
+            u32::try_from(utf16_len).map_err(|_| ReadError::UnexpectedValue)
+        }
+        BLOCK_ITEM_EMBED_REF_NUMBER => {
+            let _ = decoder.read_string()?;
+            Ok(1)
+        }
+        BLOCK_ITEM_FORMAT_REF_NUMBER => {
+            let _ = decoder.read_string()?;
+            let _ = decoder.read_string()?;
+            Ok(1)
+        }
+        BLOCK_ITEM_TYPE_REF_NUMBER => {
+            match decoder.read_type_ref()? {
+                TYPE_REFS_ARRAY | TYPE_REFS_MAP | TYPE_REFS_TEXT | TYPE_REFS_XML_FRAGMENT
+                | TYPE_REFS_XML_HOOK | TYPE_REFS_XML_TEXT | TYPE_REFS_DOC => Ok(1),
+                TYPE_REFS_XML_ELEMENT => {
+                    let _ = decoder.read_string()?;
+                    Ok(1)
+                }
+                _ => Err(ReadError::UnexpectedValue),
+            }
+        }
+        BLOCK_ITEM_ANY_REF_NUMBER => {
+            let len = decoder.read_len()?;
+            for _ in 0..len {
+                skip_any(decoder, 0)?;
+            }
+            Ok(len)
+        }
+        BLOCK_ITEM_MOVE_REF_NUMBER | BLOCK_ITEM_DOC_REF_NUMBER => {
+            let content = ItemContent::decode(decoder, info)?;
+            Ok(content.len(OffsetKind::Utf16))
+        }
+        _ => Err(ReadError::UnexpectedValue),
+    }
+}
+
 fn parse_update_structure(
     update: &[u8],
     document_id: &str,
@@ -186,10 +314,8 @@ fn parse_update_structure(
                                 .map_err(|error| decode_error(document_id, error))?;
                         }
                     }
-                    let content = ItemContent::decode(&mut decoder, info)
+                    let content_len = skip_item_content_and_len(&mut decoder, info)
                         .map_err(|error| decode_error(document_id, error))?;
-                    let content_len = u32::try_from(content.len(OffsetKind::Utf16))
-                        .map_err(|_| decode_error(document_id, "clock overflow"))?;
                     clock = clock
                         .checked_add(content_len)
                         .ok_or_else(|| decode_error(document_id, "clock overflow"))?;
@@ -519,5 +645,139 @@ mod tests {
             .expect("broken doc must be refused before locking doc");
         assert!(refused.starts_with(BROKEN_DOCUMENT_ERROR), "{refused}");
         clear_broken_document(doc_id);
+    }
+
+    #[test]
+    fn m48_skip_item_content_and_len_matches_item_content_decode_across_variants() {
+        use std::sync::Arc;
+        use yrs::encoding::write::Write;
+        use yrs::updates::encoder::{Encoder, EncoderV1};
+        use yrs::Any;
+
+        let check_case = |label: &str, info: u8, payload: &[u8]| {
+            let mut dec_expected = DecoderV1::from(payload);
+            let expected_len = ItemContent::decode(&mut dec_expected, info)
+                .unwrap_or_else(|e| panic!("{label}: ItemContent::decode failed: {e:?}"))
+                .len(OffsetKind::Utf16);
+            let expected_tail = dec_expected.read_to_end().expect("expected tail").to_vec();
+
+            let mut dec_actual = DecoderV1::from(payload);
+            let actual_len = skip_item_content_and_len(&mut dec_actual, info)
+                .unwrap_or_else(|e| panic!("{label}: skip_item_content_and_len failed: {e:?}"));
+            let actual_tail = dec_actual.read_to_end().expect("actual tail").to_vec();
+
+            assert_eq!(actual_len, expected_len, "{label}: length mismatch");
+            assert_eq!(actual_tail, expected_tail, "{label}: cursor offset mismatch");
+        };
+
+        // 1. Deleted
+        {
+            let mut enc = EncoderV1::new();
+            enc.write_len(7);
+            enc.write_u8(0xAA);
+            check_case("Deleted", BLOCK_ITEM_DELETED_REF_NUMBER, &enc.to_vec());
+        }
+
+        // 2. JSON (note yrs encodes len - 1, loops while remaining >= 0)
+        {
+            let mut enc = EncoderV1::new();
+            enc.write_len(2);
+            enc.write_string("{\"a\":1}");
+            enc.write_string("{\"b\":2}");
+            enc.write_string("{\"c\":3}");
+            enc.write_u8(0xBB);
+            check_case("JSON", BLOCK_ITEM_JSON_REF_NUMBER, &enc.to_vec());
+        }
+
+        // 3. Binary
+        {
+            let mut enc = EncoderV1::new();
+            enc.write_buf([1u8, 2, 3, 4, 5]);
+            enc.write_u8(0xCC);
+            check_case("Binary", BLOCK_ITEM_BINARY_REF_NUMBER, &enc.to_vec());
+        }
+
+        // 4. String with ASCII, Arabic, and supplementary-plane emoji (UTF-16 surrogate pair)
+        {
+            let mut enc = EncoderV1::new();
+            enc.write_string("A\u{0627}\u{1F600}z");
+            enc.write_u8(0xDD);
+            check_case("String-UTF16", BLOCK_ITEM_STRING_REF_NUMBER, &enc.to_vec());
+        }
+
+        // 5. Embed
+        {
+            let mut enc = EncoderV1::new();
+            enc.write_string("{\"embed\":true}");
+            enc.write_u8(0xEE);
+            check_case("Embed", BLOCK_ITEM_EMBED_REF_NUMBER, &enc.to_vec());
+        }
+
+        // 6. Format
+        {
+            let mut enc = EncoderV1::new();
+            enc.write_string("bold");
+            enc.write_string("true");
+            enc.write_u8(0xEF);
+            check_case("Format", BLOCK_ITEM_FORMAT_REF_NUMBER, &enc.to_vec());
+        }
+
+        // 7. TypeRef variants
+        for (name, type_ref, has_key) in [
+            ("Type-Array", TYPE_REFS_ARRAY, false),
+            ("Type-Map", TYPE_REFS_MAP, false),
+            ("Type-Text", TYPE_REFS_TEXT, false),
+            ("Type-XmlElement", TYPE_REFS_XML_ELEMENT, true),
+            ("Type-XmlFragment", TYPE_REFS_XML_FRAGMENT, false),
+            ("Type-XmlHook", TYPE_REFS_XML_HOOK, false),
+            ("Type-XmlText", TYPE_REFS_XML_TEXT, false),
+            ("Type-Doc", TYPE_REFS_DOC, false),
+        ] {
+            let mut enc = EncoderV1::new();
+            enc.write_type_ref(type_ref);
+            if has_key {
+                enc.write_string("div");
+            }
+            enc.write_u8(0x55);
+            check_case(name, BLOCK_ITEM_TYPE_REF_NUMBER, &enc.to_vec());
+        }
+
+        // 8. Any covering all lib0 Any tags (Undefined, Null, Bool, Int, Float64, BigInt, String, Buffer, Array, Map)
+        {
+            let mut nested_map = HashMap::new();
+            nested_map.insert("x".to_string(), Any::Number(123.5));
+            nested_map.insert("i".to_string(), Any::Number(42.0));
+            nested_map.insert("b".to_string(), Any::Bool(true));
+            nested_map.insert("f".to_string(), Any::Bool(false));
+            nested_map.insert("n".to_string(), Any::Null);
+            nested_map.insert("u".to_string(), Any::Undefined);
+            nested_map.insert("big".to_string(), Any::BigInt(9_007_199_254_740_993));
+            nested_map.insert("s".to_string(), Any::String(Arc::from("curve")));
+            nested_map.insert("buf".to_string(), Any::Buffer(Arc::from([9u8, 8, 7])));
+            nested_map.insert(
+                "arr".to_string(),
+                Any::Array(Arc::from([Any::Number(1.0), Any::String(Arc::from("ok"))])),
+            );
+
+            let items = vec![
+                Any::Undefined,
+                Any::Null,
+                Any::Bool(false),
+                Any::Bool(true),
+                Any::Number(0.0),
+                Any::Number(-3.25),
+                Any::BigInt(-42),
+                Any::String(Arc::from("glyph-node")),
+                Any::Buffer(Arc::from([0xDE, 0xAD])),
+                Any::Map(Arc::new(nested_map)),
+            ];
+            let mut enc = EncoderV1::new();
+            enc.write_len(items.len() as u32);
+            for item in &items {
+                enc.write_any(item);
+            }
+            enc.write_u8(0x77);
+            check_case("Any-all-tags", BLOCK_ITEM_ANY_REF_NUMBER, &enc.to_vec());
+        }
     }
 }

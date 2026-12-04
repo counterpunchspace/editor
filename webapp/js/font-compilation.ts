@@ -354,15 +354,36 @@ function hasHarfBuzzShapingApi(
     );
 }
 
-let lastHarfBuzzRawModule: unknown = null;
-let cachedHarfBuzzProvider: unknown = null;
-let cachedHarfBuzzApiPromise: Promise<HarfBuzzShapingApi> | null = null;
+export type HarfBuzzLoaderState =
+    | { kind: 'idle' }
+    | {
+          kind: 'loading';
+          provider: unknown;
+          promise: Promise<HarfBuzzShapingApi>;
+      }
+    | {
+          kind: 'ready';
+          provider: unknown;
+          api: HarfBuzzShapingApi;
+          rawModule: unknown;
+      };
 
-export function getHarfBuzzRawModule(): unknown {
-    return lastHarfBuzzRawModule;
+let harfBuzzLoaderState: HarfBuzzLoaderState = { kind: 'idle' };
+
+export function getHarfBuzzLoaderState(): Readonly<HarfBuzzLoaderState> {
+    return Object.freeze({ ...harfBuzzLoaderState });
 }
 
-async function createHarfBuzzShapingApi(): Promise<HarfBuzzShapingApi> {
+export function getHarfBuzzRawModule(): unknown {
+    return harfBuzzLoaderState.kind === 'ready'
+        ? harfBuzzLoaderState.rawModule
+        : null;
+}
+
+async function createHarfBuzzShapingApi(): Promise<{
+    api: HarfBuzzShapingApi;
+    rawModule: unknown;
+}> {
     let rawModule: unknown;
     if (typeof window.createHarfBuzz === 'function') {
         rawModule = await window.createHarfBuzz();
@@ -376,7 +397,6 @@ async function createHarfBuzzShapingApi(): Promise<HarfBuzzShapingApi> {
             'HarfBuzz not available. Make sure harfbuzzjs is loaded.'
         );
     }
-    lastHarfBuzzRawModule = rawModule;
 
     let wrappedApi: unknown;
     if (typeof window.hbjs === 'function') {
@@ -391,11 +411,11 @@ async function createHarfBuzzShapingApi(): Promise<HarfBuzzShapingApi> {
     }
 
     if (hasHarfBuzzShapingApi(wrappedApi)) {
-        return wrappedApi;
+        return { api: wrappedApi, rawModule };
     }
 
     if (hasHarfBuzzShapingApi(rawModule)) {
-        return rawModule;
+        return { api: rawModule, rawModule };
     }
 
     throw new Error(
@@ -408,17 +428,41 @@ async function getHarfBuzzShapingApi(): Promise<HarfBuzzShapingApi> {
         typeof window.createHarfBuzz === 'function'
             ? window.createHarfBuzz
             : window.hbInit;
-    if (cachedHarfBuzzApiPromise && cachedHarfBuzzProvider === provider) {
-        return cachedHarfBuzzApiPromise;
+    if (
+        harfBuzzLoaderState.kind === 'ready' &&
+        harfBuzzLoaderState.provider === provider
+    ) {
+        return harfBuzzLoaderState.api;
     }
-    cachedHarfBuzzProvider = provider;
-    cachedHarfBuzzApiPromise = createHarfBuzzShapingApi().catch((error) => {
-        if (cachedHarfBuzzProvider === provider) {
-            cachedHarfBuzzApiPromise = null;
+    if (
+        harfBuzzLoaderState.kind === 'loading' &&
+        harfBuzzLoaderState.provider === provider
+    ) {
+        return harfBuzzLoaderState.promise;
+    }
+    let loadingState!: Extract<HarfBuzzLoaderState, { kind: 'loading' }>;
+    const promise = createHarfBuzzShapingApi().then(
+        ({ api, rawModule }) => {
+            if (harfBuzzLoaderState === loadingState) {
+                harfBuzzLoaderState = {
+                    kind: 'ready',
+                    provider,
+                    api,
+                    rawModule
+                };
+            }
+            return api;
+        },
+        (error) => {
+            if (harfBuzzLoaderState === loadingState) {
+                harfBuzzLoaderState = { kind: 'idle' };
+            }
+            throw error;
         }
-        throw error;
-    });
-    return cachedHarfBuzzApiPromise;
+    );
+    loadingState = { kind: 'loading', provider, promise };
+    harfBuzzLoaderState = loadingState;
+    return promise;
 }
 
 function getDebugFontCacheBudgetBytes(): number {
@@ -1123,45 +1167,28 @@ export class FontCompilation {
             };
             return;
         }
-        if (state.kind === 'poisoned') {
-            if (messageType === 'storeFontJson') {
-                // Bump replaceEpoch to fence any still-in-flight pre-poison
-                // mutation so its resolution cannot clobber this recovery,
-                // matching seedYdoc.
-                this._workerDocCacheState = {
-                    kind: 'mutating',
-                    epoch: state.epoch,
-                    replaceEpoch: state.replaceEpoch + 1,
-                    seeded: false,
-                    inFlight: 1,
-                    queuedMirrors: 0,
-                    loadedIds: new Set()
-                };
-                return;
-            }
-            this._workerDocCacheState = {
-                ...state,
-                inFlight: state.inFlight + 1
-            };
-            return;
-        }
         if (messageType === 'storeFontJson') {
-            const nextInFlight =
-                state.kind === 'seeding' || state.kind === 'mutating'
-                    ? state.inFlight + 1
-                    : 1;
-            const queuedMirrors =
-                state.kind === 'seeding' || state.kind === 'mutating'
-                    ? state.queuedMirrors
-                    : 0;
+            // Full JSON store replaces the worker's font without Y.Doc shards;
+            // unconditionally clear queued shard replaces and bump replaceEpoch
+            // regardless of prior state so any in-flight seedYdoc/replace/update
+            // cannot inject stale shard ids or poison this store (CM-2).
+            this.clearQueuedWorkerDocumentReplaces();
+            this._replaceFlushState = { kind: 'idle' };
             this._workerDocCacheState = {
                 kind: 'mutating',
                 epoch: state.epoch,
-                replaceEpoch: state.replaceEpoch,
+                replaceEpoch: state.replaceEpoch + 1,
                 seeded: false,
-                inFlight: nextInFlight,
-                queuedMirrors,
+                inFlight: 1,
+                queuedMirrors: 0,
                 loadedIds: new Set()
+            };
+            return;
+        }
+        if (state.kind === 'poisoned') {
+            this._workerDocCacheState = {
+                ...state,
+                inFlight: state.inFlight + 1
             };
             return;
         }
