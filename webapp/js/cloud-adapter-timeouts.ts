@@ -264,6 +264,7 @@ export const cloudAdapterTimeoutMethods = {
         this._clearAuthenticationTimeout();
         this._authenticationStartedAt = startedAt;
         this._authenticationTimer = setTimeout(() => {
+            this._authenticationTimer = null;
             if (
                 this._destroyed ||
                 this._ws !== ws ||

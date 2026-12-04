@@ -76,11 +76,9 @@ describe('Mega-Round 34 compile-pipeline audit fixes', () => {
             'postTypedWorkerError(id, config.messageType, e)'
         );
 
-        const sparseStart = workerSrc.indexOf(
-            "if (data.type === 'openFontSparse')"
-        );
+        const sparseStart = workerSrc.indexOf('openFontSparse: (ctx) =>');
         const sparseEnd = workerSrc.indexOf(
-            "if (data.type === 'getGlyphsJsonBatch')",
+            'getGlyphsJsonBatch: (ctx) =>',
             sparseStart
         );
         expect(sparseStart).toBeGreaterThan(-1);
@@ -91,11 +89,24 @@ describe('Mega-Round 34 compile-pipeline audit fixes', () => {
         expect(sparseBlock).toContain('wasmOpen: open_font_file_sparse');
         expect(sparseBlock).toContain("resultField: 'envelopeJson'");
 
-        expect(workerSrc).toContain(
-            "postTypedWorkerError(id, 'getGlyphsJsonBatch', e)"
+        const batchStart = workerSrc.indexOf('getGlyphsJsonBatch: (ctx) =>');
+        const batchEnd = workerSrc.indexOf(
+            'getGlyphOutlines: (ctx) =>',
+            batchStart
+        );
+        expect(batchStart).toBeGreaterThan(-1);
+        expect(batchEnd).toBeGreaterThan(batchStart);
+        expect(workerSrc.slice(batchStart, batchEnd)).toContain(
+            "errorMode: 'typed'"
+        );
+
+        const sourceOpStart = workerSrc.indexOf('sourceWasmOp: (ctx) =>');
+        expect(sourceOpStart).toBeGreaterThan(-1);
+        expect(workerSrc.slice(sourceOpStart, sourceOpStart + 400)).toContain(
+            "errorMode: 'typed'"
         );
         expect(workerSrc).toContain(
-            "postTypedWorkerError(id, 'sourceWasmOp', e)"
+            'postTypedWorkerError(\n                data.id,\n                messageType,\n                error,'
         );
     });
 });

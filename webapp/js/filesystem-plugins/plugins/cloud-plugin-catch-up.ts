@@ -792,7 +792,7 @@ export const cloudPluginCatchUpMethods = {
         if (toCatchUp.length) {
             this._enqueueGlyphCatchUp(
                 toCatchUp,
-                { includeUnloaded: true },
+                { includeUnloaded: bridge.hasSparseWorkingSet?.() !== true },
                 next
             );
         }

@@ -1,10 +1,8 @@
 import {
     abortSignalWithTimeout,
     CloudRoomHttpError,
-    cloudRefusalFromBody,
     HYDRATE_PACK_FETCH_TIMEOUT_MS,
-    parseRetryAfterMs,
-    readRoomErrorBody,
+    parseRoomHttpErrorResponse,
     shouldRetryHydrateTransport,
     waitForRetry
 } from './cloud-adapter-support';
@@ -218,24 +216,11 @@ async function fetchCloudShardStateWithRetry<T>(
             if (response.ok || response.status === 404) {
                 return await handleResponse(response);
             }
-            const body = await readRoomErrorBody(response);
-            const refusal = cloudRefusalFromBody(
-                options.documentId,
-                body,
-                undefined
-            );
-            if (refusal) {
-                throw refusal;
-            }
-            throw new CloudRoomHttpError(
-                `${options.errorPrefix}: ${response.status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}`,
-                {
-                    status: response.status,
-                    code: body?.code,
-                    retryable: body?.retryable,
-                    retryAfterMs: parseRetryAfterMs(response.headers)
-                }
-            );
+            throw await parseRoomHttpErrorResponse(response, {
+                documentId: options.documentId,
+                message: (status, body) =>
+                    `${options.errorPrefix}: ${status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}`
+            });
         } catch (error) {
             if (
                 !shouldRetryHydrateTransport(

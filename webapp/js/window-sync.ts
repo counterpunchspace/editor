@@ -129,6 +129,29 @@ export function linkedWindowChangeLogSlice(
 const LINKED_WINDOW_GLYPH_BATCH = 32;
 const FULL_STATE_TRANSFER_TIMEOUT_MS = 60000;
 const MISSING_GLYPH_HYDRATION_DELAY_MS = 200;
+const MISSING_GLYPH_HYDRATION_RETRY_BASE_MS = 500;
+const MISSING_GLYPH_HYDRATION_RETRY_MAX_MS = 16000;
+
+export type MissingGlyphHydrationState =
+    | { kind: 'idle' }
+    | {
+          kind: 'scheduled';
+          timer: ReturnType<typeof setTimeout>;
+          pendingGlyphIds: Set<string>;
+      }
+    | {
+          kind: 'in-flight';
+          inFlightGlyphIds: Set<string>;
+          pendingGlyphIds: Set<string>;
+          attempt: number;
+      }
+    | {
+          kind: 'retry-waiting';
+          timer: ReturnType<typeof setTimeout>;
+          pendingGlyphIds: Set<string>;
+          attempt: number;
+          delayMs: number;
+      };
 
 export type SparseResidencyRelay = {
     sparse: boolean;
@@ -598,10 +621,17 @@ export class WindowSync {
     private _snapshotSendChain: Promise<void> = Promise.resolve();
     private _snapshotIdle = true;
     private _hydrationServeChain: Promise<void> = Promise.resolve();
-    private _missingGlyphHydrationTimer: ReturnType<typeof setTimeout> | null =
-        null;
-    private _pendingMissingWorkingGlyphIds = new Set<string>();
-    private _missingGlyphHydrationNames = new Set<string>();
+    private _missingGlyphHydration: MissingGlyphHydrationState = {
+        kind: 'idle'
+    };
+    private _glyphCatalogIndexCache: {
+        fontJson: Record<string, unknown>;
+        catalogRef: unknown;
+        glyphsRef: unknown;
+        glyphsLength: number;
+        idByName: Map<string, string>;
+        nameById: Map<string, string>;
+    } | null = null;
     private _hydrationRequests = new Map<
         string,
         {
@@ -695,6 +725,7 @@ export class WindowSync {
                 'history-replay-failed',
                 this._onHistoryReplayFailed
             );
+            window.addEventListener?.('online', this._onOnline);
         }
 
         this._startMainLiveness();
@@ -839,6 +870,15 @@ export class WindowSync {
     get mainLivenessState(): MainLivenessState {
         return this._mainLiveness;
     }
+
+    /** Current missing-glyph sparse hydration retry state. */
+    get missingGlyphHydrationState(): MissingGlyphHydrationState {
+        return this._missingGlyphHydration;
+    }
+
+    private _onOnline = (): void => {
+        this._wakeMissingGlyphHydrationRetry();
+    };
 
     /**
      * True when a linked window has latched read-only because main went away,
@@ -1510,6 +1550,7 @@ export class WindowSync {
         if (!documents.length) {
             return;
         }
+        this._glyphCatalogIndexCache = null;
         const shards = documents.map((document) => ({
             documentId: document.documentId,
             bytes: toUint8Array(document.state)
@@ -1539,6 +1580,259 @@ export class WindowSync {
         this._scheduleMissingWorkingGlyphHydration(residency.workingGlyphIds);
     }
 
+    private _isGlyphStillMissingForHydration(glyphId: string): boolean {
+        if (!glyphId) {
+            return false;
+        }
+        const documentId = glyphDocumentId(glyphId);
+        if (this._bridge.isDeletedGlyphDocument?.(documentId) === true) {
+            return false;
+        }
+        if (typeof this._bridge.hasResidentGlyphDocument === 'function') {
+            return !this._bridge.hasResidentGlyphDocument(documentId);
+        }
+        return !documentIsLoaded(this._bridge, documentId);
+    }
+
+    private _resetMissingGlyphHydration(): void {
+        const current = this._missingGlyphHydration;
+        if (current.kind === 'scheduled' || current.kind === 'retry-waiting') {
+            clearTimeout(current.timer);
+        }
+        this._missingGlyphHydration = { kind: 'idle' };
+    }
+
+    private _pruneMissingGlyphHydrationIfResolved(): void {
+        const current = this._missingGlyphHydration;
+        if (current.kind !== 'scheduled' && current.kind !== 'retry-waiting') {
+            return;
+        }
+        for (const glyphId of [...current.pendingGlyphIds]) {
+            if (!this._isGlyphStillMissingForHydration(glyphId)) {
+                current.pendingGlyphIds.delete(glyphId);
+            }
+        }
+        if (current.pendingGlyphIds.size === 0) {
+            clearTimeout(current.timer);
+            this._missingGlyphHydration = { kind: 'idle' };
+        }
+    }
+
+    private _enqueueMissingGlyphIds(
+        glyphIds: Iterable<string>,
+        options?: { immediate?: boolean }
+    ): void {
+        if (this._destroyed) {
+            return;
+        }
+        const missingIds: string[] = [];
+        for (const glyphId of glyphIds) {
+            if (this._isGlyphStillMissingForHydration(glyphId)) {
+                missingIds.push(glyphId);
+            }
+        }
+        if (!missingIds.length) {
+            return;
+        }
+        const immediate = options?.immediate === true;
+        const current = this._missingGlyphHydration;
+        if (current.kind === 'in-flight') {
+            for (const glyphId of missingIds) {
+                if (!current.inFlightGlyphIds.has(glyphId)) {
+                    current.pendingGlyphIds.add(glyphId);
+                }
+            }
+            return;
+        }
+        const merged = new Set<string>(
+            current.kind === 'scheduled' || current.kind === 'retry-waiting'
+                ? current.pendingGlyphIds
+                : []
+        );
+        let addedNew = false;
+        for (const glyphId of missingIds) {
+            if (!merged.has(glyphId)) {
+                merged.add(glyphId);
+                addedNew = true;
+            }
+        }
+        if (immediate) {
+            if (
+                current.kind === 'scheduled' ||
+                current.kind === 'retry-waiting'
+            ) {
+                clearTimeout(current.timer);
+            }
+            this._flushMissingGlyphHydration(merged, 0);
+            return;
+        }
+        if (current.kind === 'retry-waiting' && !addedNew) {
+            return;
+        }
+        if (current.kind === 'scheduled' || current.kind === 'retry-waiting') {
+            clearTimeout(current.timer);
+        }
+        const timer = setTimeout(() => {
+            if (
+                this._destroyed ||
+                this._missingGlyphHydration.kind !== 'scheduled' ||
+                this._missingGlyphHydration.timer !== timer
+            ) {
+                return;
+            }
+            const nextIds = new Set(
+                this._missingGlyphHydration.pendingGlyphIds
+            );
+            this._missingGlyphHydration = { kind: 'idle' };
+            this._flushMissingGlyphHydration(nextIds, 0);
+        }, MISSING_GLYPH_HYDRATION_DELAY_MS);
+        this._missingGlyphHydration = {
+            kind: 'scheduled',
+            timer,
+            pendingGlyphIds: merged
+        };
+    }
+
+    private _flushMissingGlyphHydration(
+        candidateGlyphIds: Set<string>,
+        attempt: number
+    ): void {
+        if (this._destroyed) {
+            this._resetMissingGlyphHydration();
+            return;
+        }
+        const inFlightGlyphIds = new Set<string>();
+        const requestedNames: string[] = [];
+        const seenNames = new Set<string>();
+        for (const glyphId of candidateGlyphIds) {
+            if (!this._isGlyphStillMissingForHydration(glyphId)) {
+                continue;
+            }
+            const glyphName = this._glyphNameForId(glyphId);
+            if (!glyphName) {
+                continue;
+            }
+            inFlightGlyphIds.add(glyphId);
+            if (!seenNames.has(glyphName)) {
+                seenNames.add(glyphName);
+                requestedNames.push(glyphName);
+            }
+        }
+        if (!requestedNames.length) {
+            this._missingGlyphHydration = { kind: 'idle' };
+            return;
+        }
+        this._missingGlyphHydration = {
+            kind: 'in-flight',
+            inFlightGlyphIds,
+            pendingGlyphIds: new Set(),
+            attempt
+        };
+        void this._ensureSparseHydration({
+            glyphNames: requestedNames,
+            purpose: 'ui'
+        })
+            .then(
+                () => undefined,
+                () => undefined
+            )
+            .finally(() => {
+                if (this._destroyed) {
+                    this._resetMissingGlyphHydration();
+                    return;
+                }
+                const state = this._missingGlyphHydration;
+                if (state.kind !== 'in-flight') {
+                    return;
+                }
+                const retryIds = new Set<string>();
+                for (const glyphId of state.inFlightGlyphIds) {
+                    if (this._isGlyphStillMissingForHydration(glyphId)) {
+                        retryIds.add(glyphId);
+                    }
+                }
+                const newlyQueued = new Set<string>();
+                for (const glyphId of state.pendingGlyphIds) {
+                    if (this._isGlyphStillMissingForHydration(glyphId)) {
+                        newlyQueued.add(glyphId);
+                    }
+                }
+                if (retryIds.size === 0) {
+                    this._missingGlyphHydration = { kind: 'idle' };
+                    if (newlyQueued.size > 0) {
+                        this._flushMissingGlyphHydration(newlyQueued, 0);
+                    }
+                    return;
+                }
+                for (const glyphId of newlyQueued) {
+                    retryIds.add(glyphId);
+                }
+                const nextAttempt = state.attempt + 1;
+                const delayMs = Math.min(
+                    MISSING_GLYPH_HYDRATION_RETRY_BASE_MS *
+                        Math.pow(2, state.attempt),
+                    MISSING_GLYPH_HYDRATION_RETRY_MAX_MS
+                );
+                const timer = setTimeout(() => {
+                    if (
+                        this._destroyed ||
+                        this._missingGlyphHydration.kind !== 'retry-waiting' ||
+                        this._missingGlyphHydration.timer !== timer
+                    ) {
+                        return;
+                    }
+                    const nextIds = new Set(
+                        this._missingGlyphHydration.pendingGlyphIds
+                    );
+                    const retryAttempt = this._missingGlyphHydration.attempt;
+                    this._missingGlyphHydration = { kind: 'idle' };
+                    this._flushMissingGlyphHydration(nextIds, retryAttempt);
+                }, delayMs);
+                this._missingGlyphHydration = {
+                    kind: 'retry-waiting',
+                    timer,
+                    pendingGlyphIds: retryIds,
+                    attempt: nextAttempt,
+                    delayMs
+                };
+            });
+    }
+
+    private _wakeMissingGlyphHydrationRetry(): void {
+        if (this._destroyed) {
+            return;
+        }
+        const wakeIds = new Set<string>();
+        for (const documentId of this._heldUntilLoaded.documentIds()) {
+            if (documentId.startsWith('glyph:')) {
+                const glyphId = documentId.slice('glyph:'.length);
+                if (this._isGlyphStillMissingForHydration(glyphId)) {
+                    wakeIds.add(glyphId);
+                }
+            }
+        }
+        const current = this._missingGlyphHydration;
+        if (current.kind === 'retry-waiting' || current.kind === 'scheduled') {
+            for (const glyphId of current.pendingGlyphIds) {
+                if (this._isGlyphStillMissingForHydration(glyphId)) {
+                    wakeIds.add(glyphId);
+                }
+            }
+            clearTimeout(current.timer);
+            this._missingGlyphHydration = { kind: 'idle' };
+        } else if (current.kind === 'in-flight') {
+            for (const glyphId of wakeIds) {
+                if (!current.inFlightGlyphIds.has(glyphId)) {
+                    current.pendingGlyphIds.add(glyphId);
+                }
+            }
+            return;
+        }
+        if (wakeIds.size > 0) {
+            this._flushMissingGlyphHydration(wakeIds, 0);
+        }
+    }
+
     /**
      * A residency relay can arrive before the glyph bytes, or after an unload.
      * Ask the main window for working glyphs this window still has no shard for.
@@ -1546,69 +1840,14 @@ export class WindowSync {
     private _scheduleMissingWorkingGlyphHydration(
         workingGlyphIds: string[]
     ): void {
-        if (window.windowRole?.isLinkedWindow?.() !== true) {
+        if (
+            this._destroyed ||
+            window.windowRole?.isLinkedWindow?.() !== true ||
+            !workingGlyphIds.length
+        ) {
             return;
         }
-        for (const glyphId of workingGlyphIds) {
-            if (
-                glyphId &&
-                !this._bridge.hasResidentGlyphDocument?.(
-                    glyphDocumentId(glyphId)
-                )
-            ) {
-                this._pendingMissingWorkingGlyphIds.add(glyphId);
-            }
-        }
-        if (!this._pendingMissingWorkingGlyphIds.size) {
-            return;
-        }
-        if (this._missingGlyphHydrationTimer !== null) {
-            clearTimeout(this._missingGlyphHydrationTimer);
-        }
-        this._missingGlyphHydrationTimer = setTimeout(() => {
-            this._missingGlyphHydrationTimer = null;
-            if (this._destroyed) {
-                return;
-            }
-            const candidateIds = [...this._pendingMissingWorkingGlyphIds];
-            this._pendingMissingWorkingGlyphIds.clear();
-            const requested = [
-                ...new Set(
-                    candidateIds
-                        .filter(
-                            (glyphId) =>
-                                !this._bridge.hasResidentGlyphDocument?.(
-                                    glyphDocumentId(glyphId)
-                                )
-                        )
-                        .map((glyphId) => this._glyphNameForId(glyphId))
-                        .filter((name): name is string => !!name)
-                        .filter(
-                            (name) =>
-                                !this._missingGlyphHydrationNames.has(name)
-                        )
-                )
-            ];
-            if (!requested.length) {
-                return;
-            }
-            for (const name of requested) {
-                this._missingGlyphHydrationNames.add(name);
-            }
-            void this._ensureSparseHydration({
-                glyphNames: requested,
-                purpose: 'ui'
-            })
-                .then(
-                    () => undefined,
-                    () => undefined
-                )
-                .finally(() => {
-                    for (const name of requested) {
-                        this._missingGlyphHydrationNames.delete(name);
-                    }
-                });
-        }, MISSING_GLYPH_HYDRATION_DELAY_MS);
+        this._enqueueMissingGlyphIds(workingGlyphIds);
     }
 
     private _ensureSparseHydration(
@@ -1623,63 +1862,47 @@ export class WindowSync {
         );
     }
 
-    private _glyphNameForId(glyphId: string): string | null {
-        const bridgeName = this._bridge.glyphNameForId?.(glyphId);
-        if (bridgeName) {
-            return bridgeName;
-        }
+    private _getGlyphCatalogIndex(): {
+        idByName: Map<string, string>;
+        nameById: Map<string, string>;
+    } {
         const fontJson = this._bridge.getFontJsonSnapshot?.();
         if (!fontJson) {
-            return null;
+            return { idByName: new Map(), nameById: new Map() };
+        }
+        const formatSpecific = fontJson.format_specific as
+            Record<string, unknown> | undefined;
+        const nestedCloud = formatSpecific?.['space.counterpunch.cloud'] as
+            Record<string, unknown> | undefined;
+        const rawCatalog =
+            fontJson.glyphCatalog ?? nestedCloud?.glyphCatalog ?? null;
+        const glyphs = Array.isArray(fontJson.glyphs) ? fontJson.glyphs : null;
+        const glyphsLength = glyphs ? glyphs.length : -1;
+        const cached = this._glyphCatalogIndexCache;
+        if (
+            cached &&
+            cached.fontJson === fontJson &&
+            cached.catalogRef === rawCatalog &&
+            cached.glyphsRef === glyphs &&
+            cached.glyphsLength === glyphsLength
+        ) {
+            return cached;
         }
         const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
+        const idByName = new Map<string, string>();
+        const nameById = new Map<string, string>();
         if (catalog) {
-            const direct = catalog[glyphId];
-            if (direct && direct.deleted !== true && direct.name) {
-                return direct.name;
-            }
             for (const entry of Object.values(catalog)) {
-                if (
-                    entry.glyphId === glyphId &&
-                    entry.deleted !== true &&
-                    entry.name
-                ) {
-                    return entry.name;
+                if (entry.deleted === true) {
+                    continue;
                 }
-            }
-        }
-        const match = listGlyphRecords(fontJson).find(
-            (glyph) => glyph.id === glyphId
-        );
-        return typeof match?.name === 'string' && match.name
-            ? match.name
-            : null;
-    }
-
-    private _glyphIdForName(glyphName: string): string | null {
-        const bridgeDocId = this._bridge.glyphDocumentIdForName?.(glyphName);
-        if (bridgeDocId?.startsWith('glyph:')) {
-            return bridgeDocId.slice('glyph:'.length);
-        }
-        return this._buildGlyphIdByNameMap().get(glyphName) ?? null;
-    }
-
-    private _buildGlyphIdByNameMap(): Map<string, string> {
-        const map = new Map<string, string>();
-        const fontJson = this._bridge.getFontJsonSnapshot?.();
-        if (!fontJson) {
-            return map;
-        }
-        const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
-        if (catalog) {
-            for (const entry of Object.values(catalog)) {
-                if (
-                    entry.name &&
-                    entry.deleted !== true &&
-                    entry.glyphId &&
-                    !map.has(entry.name)
-                ) {
-                    map.set(entry.name, entry.glyphId);
+                if (entry.name && entry.glyphId) {
+                    if (!idByName.has(entry.name)) {
+                        idByName.set(entry.name, entry.glyphId);
+                    }
+                    if (!nameById.has(entry.glyphId)) {
+                        nameById.set(entry.glyphId, entry.name);
+                    }
                 }
             }
         }
@@ -1688,13 +1911,45 @@ export class WindowSync {
                 typeof glyph.name === 'string' &&
                 glyph.name &&
                 typeof glyph.id === 'string' &&
-                glyph.id &&
-                !map.has(glyph.name)
+                glyph.id
             ) {
-                map.set(glyph.name, glyph.id);
+                if (!idByName.has(glyph.name)) {
+                    idByName.set(glyph.name, glyph.id);
+                }
+                if (!nameById.has(glyph.id)) {
+                    nameById.set(glyph.id, glyph.name);
+                }
             }
         }
-        return map;
+        this._glyphCatalogIndexCache = {
+            fontJson,
+            catalogRef: rawCatalog,
+            glyphsRef: glyphs,
+            glyphsLength,
+            idByName,
+            nameById
+        };
+        return this._glyphCatalogIndexCache;
+    }
+
+    private _glyphNameForId(glyphId: string): string | null {
+        const bridgeName = this._bridge.glyphNameForId?.(glyphId);
+        if (bridgeName) {
+            return bridgeName;
+        }
+        return this._getGlyphCatalogIndex().nameById.get(glyphId) ?? null;
+    }
+
+    private _glyphIdForName(glyphName: string): string | null {
+        const bridgeDocId = this._bridge.glyphDocumentIdForName?.(glyphName);
+        if (bridgeDocId?.startsWith('glyph:')) {
+            return bridgeDocId.slice('glyph:'.length);
+        }
+        return this._getGlyphCatalogIndex().idByName.get(glyphName) ?? null;
+    }
+
+    private _buildGlyphIdByNameMap(): Map<string, string> {
+        return this._getGlyphCatalogIndex().idByName;
     }
 
     private _relayResidentGlyphs(glyphNames: string[]): void {
@@ -2106,11 +2361,9 @@ export class WindowSync {
             'history-replay-failed',
             this._onHistoryReplayFailed
         );
-        if (this._missingGlyphHydrationTimer !== null) {
-            clearTimeout(this._missingGlyphHydrationTimer);
-            this._missingGlyphHydrationTimer = null;
-        }
-        this._pendingMissingWorkingGlyphIds.clear();
+        window.removeEventListener?.('online', this._onOnline);
+        this._resetMissingGlyphHydration();
+        this._glyphCatalogIndexCache = null;
         this._releaseMainLivenessTimersAndWatch();
         const destroyed = new Error('WindowSync destroyed');
         for (const [requestId, pending] of this._hydrationRequests) {
@@ -2443,24 +2696,9 @@ export class WindowSync {
         ) {
             return;
         }
-        const glyphName = this._glyphNameForId(
-            documentId.slice('glyph:'.length)
-        );
-        if (!glyphName || this._missingGlyphHydrationNames.has(glyphName)) {
-            return;
-        }
-        this._missingGlyphHydrationNames.add(glyphName);
-        void this._ensureSparseHydration({
-            glyphNames: [glyphName],
-            purpose: 'ui'
-        })
-            .then(
-                () => undefined,
-                () => undefined
-            )
-            .finally(() => {
-                this._missingGlyphHydrationNames.delete(glyphName);
-            });
+        this._enqueueMissingGlyphIds([documentId.slice('glyph:'.length)], {
+            immediate: true
+        });
     }
 
     private _hasLoadedHeldDeltas(): boolean {
@@ -2474,6 +2712,7 @@ export class WindowSync {
      * apply the packets that waited for it, in order.
      */
     drainDeltasHeldUntilLoaded(): void {
+        this._pruneMissingGlyphHydrationIfResolved();
         if (!this._hasLoadedHeldDeltas() || this._inboundFlushScheduled) {
             return;
         }
@@ -2594,6 +2833,9 @@ export class WindowSync {
         // it now (on both main and linked windows). Never re-trigger on
         // `window-sync.catch-up` (which main sends while serving a hydration
         // request) or deleted/missing glyphs loop.
+        if (sawCatalogOrCoreUpdate) {
+            this._glyphCatalogIndexCache = null;
+        }
         if (
             sawCatalogOrCoreUpdate &&
             (window.windowRole?.isLinkedWindow?.() === true ||
@@ -3294,6 +3536,7 @@ export class WindowSync {
             };
             this._setLinkedReadOnly(false);
             this._watchMainLock();
+            this._wakeMissingGlyphHydrationRetry();
             return;
         }
         // prev.kind === 'claiming-main'
@@ -3313,6 +3556,7 @@ export class WindowSync {
         } else {
             this._startMainPings();
         }
+        this._wakeMissingGlyphHydrationRetry();
     }
 
     private _latchMainMissing(): void {

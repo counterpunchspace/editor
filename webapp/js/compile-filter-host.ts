@@ -7,7 +7,7 @@ import {
     DecomposedAffineTransform,
     writePluginSettingValue
 } from './babelfont-model';
-import { fingerprintFontJson } from './font-json-fingerprint';
+import { fingerprintFontJsonParts } from './font-json-fingerprint';
 import { runHostPythonAsync } from './skills/host-python';
 
 const { waitForFontEditorReady } = require('./editor-startup-ready.js');
@@ -386,6 +386,7 @@ export function invalidateCompileFilterCache(): void {
         kind: 'empty',
         epoch: compileFilterCacheState.epoch + 1
     };
+    cachedSubstRules = null;
 }
 
 async function recompileAfterCompileFilterChange(): Promise<void> {
@@ -525,27 +526,48 @@ function componentDepth(
     return best;
 }
 
-function glyphNamesClosedBySubstitutions(
-    features: { features?: Array<[string, { code?: string }]> } | undefined,
-    roots: Set<string>,
-    known: { has(name: string): boolean }
-): Set<string> {
-    const closed = new Set(roots);
-    const rules: Array<{ input: string; outputs: string[] }> = [];
-    const tags = new Set([
-        'ccmp',
-        'isol',
-        'init',
-        'medi',
-        'fina',
-        'locl',
-        'rlig'
-    ]);
+const SUBST_CLOSURE_TAGS = new Set([
+    'ccmp',
+    'isol',
+    'init',
+    'medi',
+    'fina',
+    'locl',
+    'rlig'
+]);
+
+type ParsedSubstRule = { input: string; outputs: string[] };
+let cachedSubstRules: {
+    entries: Array<[string, string]>;
+    rules: ParsedSubstRule[];
+} | null = null;
+
+function parsedSubstRulesForFeatures(
+    features: { features?: Array<[string, { code?: string }]> } | undefined
+): ParsedSubstRule[] {
+    const entries: Array<[string, string]> = [];
     for (const feature of features?.features || []) {
-        if (!Array.isArray(feature) || !tags.has(String(feature[0]))) {
+        if (!Array.isArray(feature)) {
             continue;
         }
-        const code = feature[1]?.code || '';
+        const tag = String(feature[0]);
+        if (!SUBST_CLOSURE_TAGS.has(tag)) {
+            continue;
+        }
+        entries.push([tag, feature[1]?.code || '']);
+    }
+    if (
+        cachedSubstRules &&
+        cachedSubstRules.entries.length === entries.length &&
+        cachedSubstRules.entries.every(
+            ([tag, code], idx) =>
+                tag === entries[idx][0] && code === entries[idx][1]
+        )
+    ) {
+        return cachedSubstRules.rules;
+    }
+    const rules: ParsedSubstRule[] = [];
+    for (const [, code] of entries) {
         for (const line of code.split('\n')) {
             const stripped = line.trim();
             if (!stripped || stripped.startsWith('#')) {
@@ -564,6 +586,17 @@ function glyphNamesClosedBySubstitutions(
             });
         }
     }
+    cachedSubstRules = { entries, rules };
+    return rules;
+}
+
+function glyphNamesClosedBySubstitutions(
+    features: { features?: Array<[string, { code?: string }]> } | undefined,
+    roots: Set<string>,
+    known: { has(name: string): boolean }
+): Set<string> {
+    const closed = new Set(roots);
+    const rules = parsedSubstRulesForFeatures(features);
     let grew = true;
     while (grew) {
         grew = false;
@@ -663,6 +696,8 @@ function shapeMatrix(transform: unknown): number[] | null {
     }
 }
 
+const IDENTITY_Y = (_x: number, y: number): number => y;
+
 function drawingInkBounds(
     drawing: InkGlyph['drawings'] extends Array<infer T> | undefined
         ? T
@@ -670,12 +705,25 @@ function drawingInkBounds(
     glyphName: string,
     glyphs: Map<string, InkGlyph>,
     seen: Set<string>,
-    apply: (x: number, y: number) => number = (_x, y) => y
+    apply: (x: number, y: number) => number = IDENTITY_Y,
+    memo?: Map<string, { yMin: number; yMax: number } | undefined>,
+    cycleFlag?: { sawCycle: boolean }
 ): { yMin: number; yMax: number } | undefined {
     if (seen.has(glyphName)) {
+        if (cycleFlag) {
+            cycleFlag.sawCycle = true;
+        }
         return undefined;
     }
+    const isIdentity = apply === IDENTITY_Y;
+    const stationId = drawing.station?.master;
+    const memoKey =
+        memo && isIdentity ? `${glyphName}\u001f${stationId ?? ''}` : null;
+    if (memoKey !== null && memo!.has(memoKey)) {
+        return memo!.get(memoKey);
+    }
     seen.add(glyphName);
+    const localCycleFlag = { sawCycle: false };
     try {
         let yMin: number | undefined;
         let yMax: number | undefined;
@@ -691,19 +739,23 @@ function drawingInkBounds(
                 yMax = transformed;
             }
         };
-        const stationId = drawing.station?.master;
         for (const shape of drawing.data?.shapes || []) {
             const nodes = shapeNodes(shape);
             if (nodes) {
                 for (const node of nodes) {
-                    if (typeof node?.y === 'number') {
-                        consider(node.x || 0, node.y);
+                    const y = node?.y;
+                    if (typeof y === 'number') {
+                        consider(node.x || 0, y);
                     }
                 }
                 continue;
             }
             const component = shapeComponent(shape);
-            if (!component || seen.has(component.reference)) {
+            if (!component) {
+                continue;
+            }
+            if (seen.has(component.reference)) {
+                localCycleFlag.sawCycle = true;
                 continue;
             }
             const referenced = glyphs.get(component.reference);
@@ -715,20 +767,49 @@ function drawingInkBounds(
                 continue;
             }
             const matrix = shapeMatrix(component.transform);
-            const nestedApply = matrix
-                ? (x: number, y: number) =>
-                      apply(
-                          matrix[0] * x + matrix[2] * y + (matrix[4] || 0),
-                          matrix[1] * x + matrix[3] * y + (matrix[5] || 0)
-                      )
-                : apply;
-            const nested = drawingInkBounds(
-                referencedDrawing,
-                component.reference,
-                glyphs,
-                seen,
-                nestedApply
-            );
+            let nested: { yMin: number; yMax: number } | undefined;
+            if (
+                isIdentity &&
+                matrix &&
+                matrix[1] === 0 &&
+                matrix[3] === 1 &&
+                Number.isFinite(matrix[5] || 0)
+            ) {
+                // Pure Y translation: reuse identity-transform memo entry for the component.
+                const dy = matrix[5] || 0;
+                const rawNested = drawingInkBounds(
+                    referencedDrawing,
+                    component.reference,
+                    glyphs,
+                    seen,
+                    IDENTITY_Y,
+                    memo,
+                    localCycleFlag
+                );
+                if (rawNested) {
+                    nested = {
+                        yMin: rawNested.yMin + dy,
+                        yMax: rawNested.yMax + dy
+                    };
+                }
+            } else {
+                const nestedApply = matrix
+                    ? (x: number, y: number) =>
+                          apply(
+                              matrix[0] * x + matrix[2] * y + (matrix[4] || 0),
+                              matrix[1] * x + matrix[3] * y + (matrix[5] || 0)
+                          )
+                    : apply;
+                nested = drawingInkBounds(
+                    referencedDrawing,
+                    component.reference,
+                    glyphs,
+                    seen,
+                    nestedApply,
+                    memo,
+                    localCycleFlag
+                );
+            }
             if (!nested) {
                 continue;
             }
@@ -739,10 +820,17 @@ function drawingInkBounds(
                 yMax = nested.yMax;
             }
         }
-        if (yMin === undefined || yMax === undefined) {
-            return undefined;
+        const result =
+            yMin === undefined || yMax === undefined
+                ? undefined
+                : { yMin, yMax };
+        if (memoKey !== null && !localCycleFlag.sawCycle) {
+            memo!.set(memoKey, result);
         }
-        return { yMin, yMax };
+        if (localCycleFlag.sawCycle && cycleFlag) {
+            cycleFlag.sawCycle = true;
+        }
+        return result;
     } finally {
         seen.delete(glyphName);
     }
@@ -1236,6 +1324,10 @@ export async function prepareCompileFilters(
 
     const inkGlyphs = glyphs as Map<string, InkGlyph>;
     const inkBoundsSeen = new Set<string>();
+    const inkBoundsMemo = new Map<
+        string,
+        { yMin: number; yMax: number } | undefined
+    >();
     const includedNames = new Set(included.map((glyph) => glyph.name));
     const boundsOnly = (font.glyphs || []).filter(
         (glyph) =>
@@ -1282,7 +1374,9 @@ export async function prepareCompileFilters(
                         : never,
                     glyph.name,
                     inkGlyphs,
-                    inkBoundsSeen
+                    inkBoundsSeen,
+                    IDENTITY_Y,
+                    inkBoundsMemo
                 );
                 return bounds === undefined
                     ? record
@@ -1306,9 +1400,11 @@ export async function prepareCompileFilters(
     const shiftGlyphMap = glyphs as unknown as Map<string, AnchorShiftGlyph>;
     if (!needsDrawingData) {
         const fontJsonStr = JSON.stringify(fontJson);
-        const featureKeyHash = fingerprintFontJson(
-            `${activeIds.join(',')}\u001f${fontJsonStr}`
-        );
+        const featureKeyHash = fingerprintFontJsonParts([
+            activeIds.join(','),
+            '\u001f',
+            fontJsonStr
+        ]);
         if (
             compileFilterCacheState.kind === 'warm' &&
             compileFilterCacheState.featureKeyHash === featureKeyHash

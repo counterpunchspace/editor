@@ -144,17 +144,19 @@ type QueuedPreview = { previewId: string; payload: LivePreviewPayload };
 
 export type LinkedLivePreviewState =
     | { kind: 'idle' }
+    | { kind: 'idle-draining'; drainToken: number }
     | {
           kind: 'active';
           applied: { previewId: string; targets: PreviewTarget[] } | null;
           staleTimer: TimerHandle | null;
-          draining: boolean;
+          drainToken: number | null;
           queued: QueuedPreview | null;
       }
     | { kind: 'destroyed' };
 
 export class LinkedLivePreviewReceiver {
     private state: LinkedLivePreviewState = { kind: 'idle' };
+    private nextDrainToken = 0;
 
     constructor(
         private readonly host: LinkedPreviewHost,
@@ -178,10 +180,7 @@ export class LinkedLivePreviewReceiver {
         if (value === null) {
             if (this.state.kind === 'active') {
                 this.state.queued = null;
-                if (!this.state.applied && !this.state.draining) {
-                    this.clearStaleTimer();
-                    this.state = { kind: 'idle' };
-                }
+                this.transitionToIdleIfEmpty();
             }
             return;
         }
@@ -190,7 +189,15 @@ export class LinkedLivePreviewReceiver {
                 kind: 'active',
                 applied: null,
                 staleTimer: null,
-                draining: false,
+                drainToken: null,
+                queued: value
+            };
+        } else if (this.state.kind === 'idle-draining') {
+            this.state = {
+                kind: 'active',
+                applied: null,
+                staleTimer: null,
+                drainToken: this.state.drainToken,
                 queued: value
             };
         } else {
@@ -212,14 +219,22 @@ export class LinkedLivePreviewReceiver {
                 kind: 'active',
                 applied: null,
                 staleTimer: null,
-                draining: false,
+                drainToken: null,
+                queued: { previewId, payload }
+            };
+        } else if (this.state.kind === 'idle-draining') {
+            this.state = {
+                kind: 'active',
+                applied: null,
+                staleTimer: null,
+                drainToken: this.state.drainToken,
                 queued: { previewId, payload }
             };
         } else {
             this.state.queued = { previewId, payload };
         }
         this.armStaleTimer();
-        if (!this.state.draining) {
+        if (this.state.drainToken === null) {
             void this.drain();
         }
     }
@@ -236,10 +251,7 @@ export class LinkedLivePreviewReceiver {
             this.revert();
             return;
         }
-        if (!this.state.applied && !this.state.queued && !this.state.draining) {
-            this.clearStaleTimer();
-            this.state = { kind: 'idle' };
-        }
+        this.transitionToIdleIfEmpty();
     }
 
     /** The sending window closed: what it previewed goes back. */
@@ -255,10 +267,7 @@ export class LinkedLivePreviewReceiver {
             this.revert();
             return;
         }
-        if (!this.state.applied && !this.state.queued && !this.state.draining) {
-            this.clearStaleTimer();
-            this.state = { kind: 'idle' };
-        }
+        this.transitionToIdleIfEmpty();
     }
 
     /**
@@ -308,10 +317,7 @@ export class LinkedLivePreviewReceiver {
 
         if (!this.state.applied) {
             if (!this.state.queued) {
-                this.clearStaleTimer();
-                if (!this.state.draining) {
-                    this.state = { kind: 'idle' };
-                }
+                this.transitionToIdleIfEmpty();
             }
             return;
         }
@@ -334,10 +340,7 @@ export class LinkedLivePreviewReceiver {
             this.state.queued = null;
         }
         if (!this.state.queued) {
-            this.clearStaleTimer();
-            if (!this.state.draining) {
-                this.state = { kind: 'idle' };
-            }
+            this.transitionToIdleIfEmpty();
         }
     }
 
@@ -346,24 +349,56 @@ export class LinkedLivePreviewReceiver {
         this.state = { kind: 'destroyed' };
     }
 
-    private async drain(): Promise<void> {
-        if (this.state.kind !== 'active') {
+    private transitionToIdleIfEmpty(): void {
+        if (
+            this.state.kind !== 'active' ||
+            this.state.applied ||
+            this.state.queued
+        ) {
             return;
         }
-        this.state.draining = true;
+        const drainToken = this.state.drainToken;
+        this.clearStaleTimer();
+        this.state =
+            drainToken !== null
+                ? { kind: 'idle-draining', drainToken }
+                : { kind: 'idle' };
+    }
+
+    private async drain(): Promise<void> {
+        if (this.state.kind !== 'active' || this.state.drainToken !== null) {
+            return;
+        }
+        const token = ++this.nextDrainToken;
+        this.state.drainToken = token;
         try {
-            while (this.state.kind === 'active' && this.state.queued) {
+            while (
+                this.state.kind === 'active' &&
+                this.state.drainToken === token &&
+                this.state.queued
+            ) {
                 const { previewId, payload } = this.state.queued;
                 this.state.queued = null;
                 await this.apply(previewId, payload);
             }
         } finally {
-            if (this.state.kind === 'active') {
-                this.state.draining = false;
-                if (!this.state.applied && !this.state.queued) {
-                    this.clearStaleTimer();
-                    this.state = { kind: 'idle' };
-                }
+            this.finishDrain(token);
+        }
+    }
+
+    private finishDrain(token: number): void {
+        const current = this.state;
+        if (current.kind === 'idle-draining' && current.drainToken === token) {
+            this.state = { kind: 'idle' };
+            return;
+        }
+        if (current.kind === 'active' && current.drainToken === token) {
+            current.drainToken = null;
+            if (!current.applied && !current.queued) {
+                this.clearStaleTimer();
+                this.state = { kind: 'idle' };
+            } else if (current.queued) {
+                void this.drain();
             }
         }
     }
@@ -469,8 +504,12 @@ export class LinkedLivePreviewReceiver {
             return;
         }
         const active = this.state.applied;
+        const drainToken = this.state.drainToken;
         this.clearStaleTimer();
-        this.state = { kind: 'idle' };
+        this.state =
+            drainToken !== null
+                ? { kind: 'idle-draining', drainToken }
+                : { kind: 'idle' };
         if (!active) {
             return;
         }

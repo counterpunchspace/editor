@@ -699,6 +699,21 @@ export type StoreFontJsonState =
       }
     | { kind: 'stored'; fingerprint: string };
 
+export type WorkerDocSyncChainState =
+    | { kind: 'idle'; epoch: number }
+    | {
+          kind: 'syncing';
+          epoch: number;
+          pendingCount: number;
+          tail: Promise<void>;
+      }
+    | {
+          kind: 'failed';
+          epoch: number;
+          tail: Promise<void>;
+          reason: unknown;
+      };
+
 type WorkerDocumentMutationType =
     | 'storeFontJson'
     | 'seedYdoc'
@@ -724,8 +739,7 @@ export class FontCompilation {
     private _storeFontJsonState: StoreFontJsonState;
     lastEditingSubsetKey: string | null;
     private _workerDocCacheState: WorkerDocCacheState;
-    pendingWorkerDocumentSync: Promise<void>;
-    pendingWorkerDocumentSyncCount: number;
+    private _docSyncChainState: WorkerDocSyncChainState;
     private _queuedWorkerDocumentReplaces: Map<
         string,
         QueuedWorkerDocumentReplace
@@ -745,8 +759,7 @@ export class FontCompilation {
             epoch: 0,
             replaceEpoch: 0
         };
-        this.pendingWorkerDocumentSync = Promise.resolve();
-        this.pendingWorkerDocumentSyncCount = 0;
+        this._docSyncChainState = { kind: 'idle', epoch: 0 };
         this._queuedWorkerDocumentReplaces = new Map();
         this._replaceFlushState = { kind: 'idle' };
         this.compileFeatureOverlay = '';
@@ -980,7 +993,7 @@ export class FontCompilation {
             state.kind === 'ready' ||
             state.kind === 'mutating'
         ) {
-            return state.loadedIds;
+            return new Set(state.loadedIds);
         }
         return new Set();
     }
@@ -1320,6 +1333,30 @@ export class FontCompilation {
         return this._storeFontJsonState;
     }
 
+    /** Explicitly reset `storeFontJson` dedup and in-flight state to idle. */
+    resetStoreFontJsonState(): void {
+        this._storeFontJsonState = { kind: 'idle' };
+    }
+
+    /** Current explicit state of the tracked worker-document sync chain. */
+    get docSyncChainState(): WorkerDocSyncChainState {
+        return this._docSyncChainState;
+    }
+
+    /** Thin projection of the current worker-document sync chain tail promise. */
+    get pendingWorkerDocumentSync(): Promise<void> {
+        return this._docSyncChainState.kind === 'idle'
+            ? Promise.resolve()
+            : this._docSyncChainState.tail;
+    }
+
+    /** Thin projection of the active in-flight worker-document sync count. */
+    get pendingWorkerDocumentSyncCount(): number {
+        return this._docSyncChainState.kind === 'syncing'
+            ? this._docSyncChainState.pendingCount
+            : 0;
+    }
+
     /** Thin projection of any in-flight `storeFontJson` promise. */
     get pendingStoreFontJsonPromise(): Promise<unknown> | null {
         return this._storeFontJsonState.kind === 'storing'
@@ -1521,9 +1558,36 @@ export class FontCompilation {
                 : undefined;
         return this.enqueueSerializedWorkerDocumentMutation(
             async ({ startEpoch, startReplaceEpoch, releaseQueuedMirror }) => {
-                await this.ensureWorkerHoldsDocument(documentId, undefined, {
-                    skipSyncTracking: true
-                });
+                // CM-1: If a catch-up whole-document replace is queued for this
+                // documentId, flush it BEFORE posting applyYjsUpdate so deltas
+                // whose clocks depend on the catch-up checkpoint cannot trigger
+                // a terminal ClockGapError in Rust.
+                if (
+                    documentId &&
+                    this.hasQueuedWorkerDocumentReplace(documentId)
+                ) {
+                    const queued =
+                        this._queuedWorkerDocumentReplaces.get(documentId)!;
+                    this._queuedWorkerDocumentReplaces.delete(documentId);
+                    const current = queued.reader?.();
+                    const replaceBytes = current?.length
+                        ? current
+                        : message.update instanceof Uint8Array
+                          ? Y.mergeUpdates([queued.bytes, message.update])
+                          : queued.bytes;
+                    await this.replaceWorkerDocuments(
+                        [{ documentId, bytes: replaceBytes }],
+                        { skipSyncTracking: true }
+                    );
+                } else {
+                    await this.ensureWorkerHoldsDocument(
+                        documentId,
+                        undefined,
+                        {
+                            skipSyncTracking: true
+                        }
+                    );
+                }
                 if (
                     this._workerDocCacheState.epoch !== startEpoch ||
                     this._workerDocCacheState.replaceEpoch !==
@@ -1622,19 +1686,27 @@ export class FontCompilation {
     }
 
     hasPendingWorkerDocumentSync(): boolean {
-        return this.pendingWorkerDocumentSyncCount > 0;
+        return this._docSyncChainState.kind === 'syncing';
     }
 
     trackWorkerDocumentSync(syncPromise: Promise<unknown>): Promise<unknown> {
         const startEpoch = this._workerDocCacheState.epoch;
         const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
-        this.pendingWorkerDocumentSyncCount += 1;
-        const settledCurrent = this.pendingWorkerDocumentSync.catch(
-            () => undefined
-        );
+        const prevState = this._docSyncChainState;
+        const sameEpochPrev =
+            prevState.epoch === startEpoch && prevState.kind !== 'idle'
+                ? prevState.tail.catch(() => undefined)
+                : Promise.resolve();
+        const nextCount =
+            prevState.epoch === startEpoch && prevState.kind === 'syncing'
+                ? prevState.pendingCount + 1
+                : 1;
+
+        let failureReason: unknown;
         const settledNext = Promise.resolve(syncPromise)
             .then(() => undefined)
             .catch((error) => {
+                failureReason = error;
                 if (
                     this._workerDocCacheState.epoch === startEpoch &&
                     this._workerDocCacheState.replaceEpoch === startReplaceEpoch
@@ -1642,24 +1714,77 @@ export class FontCompilation {
                     this.poisonWorkerDocCache(error);
                 }
                 throw error;
-            })
-            .finally(() => {
-                this.pendingWorkerDocumentSyncCount = Math.max(
-                    0,
-                    this.pendingWorkerDocumentSyncCount - 1
-                );
             });
 
-        this.pendingWorkerDocumentSync = settledCurrent.then(() => settledNext);
+        const nextTail = sameEpochPrev.then(() => settledNext);
         // Callers that await the sync still see a failure; the stored chain
         // itself must not surface as an unhandled rejection while nobody
         // waits on it (the failed sender recovers by reseeding).
-        this.pendingWorkerDocumentSync.catch(() => undefined);
+        nextTail.catch(() => undefined);
+
+        this._docSyncChainState = {
+            kind: 'syncing',
+            epoch: startEpoch,
+            pendingCount: nextCount,
+            tail: nextTail
+        };
+
+        void settledNext.then(
+            () => {
+                const cur = this._docSyncChainState;
+                if (cur.epoch !== startEpoch || cur.kind !== 'syncing') {
+                    return;
+                }
+                const remaining = Math.max(0, cur.pendingCount - 1);
+                if (remaining === 0) {
+                    this._docSyncChainState = {
+                        kind: 'idle',
+                        epoch: startEpoch
+                    };
+                } else {
+                    this._docSyncChainState = {
+                        ...cur,
+                        pendingCount: remaining
+                    };
+                }
+            },
+            () => {
+                const cur = this._docSyncChainState;
+                if (cur.epoch !== startEpoch || cur.kind !== 'syncing') {
+                    return;
+                }
+                const remaining = Math.max(0, cur.pendingCount - 1);
+                if (remaining === 0) {
+                    if (cur.tail === nextTail) {
+                        this._docSyncChainState = {
+                            kind: 'failed',
+                            epoch: startEpoch,
+                            tail: nextTail,
+                            reason: failureReason
+                        };
+                    } else {
+                        this._docSyncChainState = {
+                            kind: 'idle',
+                            epoch: startEpoch
+                        };
+                    }
+                } else {
+                    this._docSyncChainState = {
+                        ...cur,
+                        pendingCount: remaining
+                    };
+                }
+            }
+        );
+
         return syncPromise;
     }
 
     async awaitWorkerDocumentSync(): Promise<void> {
-        await this.pendingWorkerDocumentSync;
+        if (this._docSyncChainState.kind === 'idle') {
+            return;
+        }
+        await this._docSyncChainState.tail;
     }
 
     /**
@@ -2531,11 +2656,13 @@ export class FontCompilation {
 
     /** Clear JS-side tracking of worker documents and any queued shard replaces. */
     resetWorkerDocumentTracking(): void {
+        const nextEpoch = this._workerDocCacheState.epoch + 1;
         this._workerDocCacheState = {
             kind: 'unseeded',
-            epoch: this._workerDocCacheState.epoch + 1,
+            epoch: nextEpoch,
             replaceEpoch: this._workerDocCacheState.replaceEpoch + 1
         };
+        this._docSyncChainState = { kind: 'idle', epoch: nextEpoch };
         this._storeFontJsonState = { kind: 'idle' };
         this.lastEditingSubsetKey = null;
         this.clearQueuedWorkerDocumentReplaces();

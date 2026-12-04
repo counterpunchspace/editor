@@ -3297,9 +3297,6 @@ export async function handleCommittedChangeRefresh(
             });
         } else {
             const isSidebearingCommit = hasSidebearingVisualAnchor(entries);
-            if (window.fontManager) {
-                window.fontManager.pendingCommittedKeyboardDriftCheckAfterDrag = false;
-            }
             ({ editType, changeSource } =
                 localCompileContext ??
                 resolveLocalCommittedCompileContext(entries));

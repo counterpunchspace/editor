@@ -4372,7 +4372,7 @@ describe('FontManager boundary-crossing budget', () => {
             expect(sendMessageSpy).not.toHaveBeenCalled();
             expect(seedWorkerYDocFromStateSpy).not.toHaveBeenCalled();
         } finally {
-            fontManager.workerBrokenDocumentErrors.clear();
+            fontManager.clearWorkerBrokenDocuments();
             window.patchSyncEngine = originalPatchSyncEngine;
         }
     });

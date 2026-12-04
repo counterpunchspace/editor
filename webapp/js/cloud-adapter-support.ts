@@ -435,6 +435,80 @@ export function cloudRefusalFromBody(
 }
 
 /**
+ * Decode a non-OK HTTP room response into a `CloudRefusalError` (for terminal
+ * room refusals) or a `CloudRoomHttpError` carrying `status`, `code`,
+ * `retryable`, `seq`/`refusedSeq`, and `Retry-After`.
+ */
+export async function parseRoomHttpErrorResponse(
+    response: Response,
+    options: {
+        documentId: string;
+        message:
+            | string
+            | ((
+                  status: number,
+                  body: Record<string, unknown> | null,
+                  rawText: string
+              ) => string);
+        seq?: number;
+        body?: Record<string, unknown> | null;
+        rawText?: string;
+        attachStatusToRefusal?: boolean;
+        promoteTerminalRefusal?: boolean;
+    }
+): Promise<CloudRefusalError | CloudRoomHttpError> {
+    let body = options.body;
+    let rawText = options.rawText ?? '';
+    if (body === undefined) {
+        const parsed = await readRoomErrorBodyWithRaw(response);
+        body = parsed.body;
+        rawText = parsed.rawText;
+    }
+    const refusal = cloudRefusalFromBody(options.documentId, body, options.seq);
+    if (refusal) {
+        if (options.attachStatusToRefusal) {
+            (refusal as CloudRefusalError & { status?: number }).status =
+                response.status;
+        }
+        return refusal;
+    }
+    const message =
+        typeof options.message === 'function'
+            ? options.message(response.status, body, rawText)
+            : options.message;
+    const answer = new CloudRoomHttpError(message, {
+        status: response.status,
+        code: body?.code,
+        retryable: body?.retryable,
+        seq: body?.seq ?? options.seq,
+        refusedSeq: body?.refusedSeq,
+        retryAfterMs: parseRetryAfterMs(response.headers)
+    });
+    if (
+        options.promoteTerminalRefusal &&
+        !isTransientRoomHttpAnswer(answer) &&
+        body?.code &&
+        (answer.retryable === false ||
+            response.status === 400 ||
+            response.status === 413 ||
+            response.status === 422)
+    ) {
+        const error = new CloudRefusalError(options.documentId, {
+            code: String(body.code),
+            message:
+                typeof body.message === 'string' ? body.message : undefined,
+            seq: body.seq ?? options.seq,
+            refusedSeq: body.refusedSeq
+        }) as CloudRefusalError & { status?: number };
+        if (options.attachStatusToRefusal) {
+            error.status = response.status;
+        }
+        return error;
+    }
+    return answer;
+}
+
+/**
  * Errors no retry can fix: the document is missing an update, is broken, or
  * holds a drawing that breaks its invariants, or the room refused a row.
  * `DrawingInvariantError` is matched by name; the engine defines it.
@@ -1484,28 +1558,17 @@ export async function catchUpCloudDocument(options: {
                     'Live glyph catch-up',
                     options.documentId
                 );
-                const body = await readRoomErrorBody(response);
-                const refusal = cloudRefusalFromBody(
-                    options.documentId,
-                    body,
-                    undefined
-                );
-                if (refusal) {
-                    throw refusal;
-                }
+                const roomError = await parseRoomHttpErrorResponse(response, {
+                    documentId: options.documentId,
+                    message: (status, body) =>
+                        `Live glyph catch-up failed (${status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`
+                });
                 if (
-                    checkpointOptions?.throwOnNon404 &&
-                    response.status !== 404
+                    roomError instanceof CloudRefusalError ||
+                    (checkpointOptions?.throwOnNon404 &&
+                        response.status !== 404)
                 ) {
-                    throw new CloudRoomHttpError(
-                        `Live glyph catch-up failed (${response.status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`,
-                        {
-                            status: response.status,
-                            code: body?.code,
-                            retryable: body?.retryable,
-                            retryAfterMs: parseRetryAfterMs(response.headers)
-                        }
-                    );
+                    throw roomError;
                 }
             }
             return false;
@@ -1604,54 +1667,34 @@ export async function catchUpCloudDocument(options: {
                         return true;
                     }
                 }
-                const refusal = cloudRefusalFromBody(
-                    options.documentId,
+                const roomError = await parseRoomHttpErrorResponse(response, {
+                    documentId: options.documentId,
                     body,
-                    undefined
-                );
-                if (refusal) {
-                    throw refusal;
+                    message: (status, errorBody) =>
+                        `Live glyph catch-up failed (${status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}) for ${options.documentId}`
+                });
+                if (
+                    roomError instanceof CloudRefusalError ||
+                    !isTransientRoomHttpAnswer(roomError)
+                ) {
+                    throw roomError;
                 }
-                const answer = new CloudRoomHttpError(
-                    `Live glyph catch-up failed (409${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`,
-                    {
-                        status: 409,
-                        code: body?.code,
-                        retryable: body?.retryable,
-                        retryAfterMs: parseRetryAfterMs(response.headers)
-                    }
-                );
-                if (!isTransientRoomHttpAnswer(answer)) {
-                    throw answer;
-                }
-                lastError = answer;
+                lastError = roomError;
                 continue;
             }
             if (!response.ok) {
-                const body = await readRoomErrorBody(response);
-                const refusal = cloudRefusalFromBody(
-                    options.documentId,
-                    body,
-                    undefined
-                );
-                if (refusal) {
-                    // `broken_journal`: the room can't read this glyph's
-                    // journal; asking again gets the same answer.
-                    throw refusal;
+                const roomError = await parseRoomHttpErrorResponse(response, {
+                    documentId: options.documentId,
+                    message: (status, errorBody) =>
+                        `Live glyph catch-up failed (${status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}) for ${options.documentId}`
+                });
+                if (
+                    roomError instanceof CloudRefusalError ||
+                    !isTransientRoomHttpAnswer(roomError)
+                ) {
+                    throw roomError;
                 }
-                const answer = new CloudRoomHttpError(
-                    `Live glyph catch-up failed (${response.status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`,
-                    {
-                        status: response.status,
-                        code: body?.code,
-                        retryable: body?.retryable,
-                        retryAfterMs: parseRetryAfterMs(response.headers)
-                    }
-                );
-                if (!isTransientRoomHttpAnswer(answer)) {
-                    throw answer;
-                }
-                lastError = answer;
+                lastError = roomError;
                 continue;
             }
             if (response.headers.get('X-Catch-Up') === 'state') {
@@ -2136,55 +2179,14 @@ async function publishCloudDocumentPart(
         options.documentId
     );
     if (!response.ok) {
-        const refusal = await readRoomErrorBody(response);
-        const refusalError = cloudRefusalFromBody(
-            options.documentId,
-            refusal,
-            options.seq
-        );
-        if (refusalError) {
-            // The room refused this row for good (a missing earlier row, an
-            // earlier refusal): stop here, never retry like `tail_full`.
-            const error = refusalError as CloudRefusalError & {
-                status?: number;
-            };
-            error.status = response.status;
-            throw error;
-        }
-        const answer = new CloudRoomHttpError(
-            `Live glyph publish failed (${response.status}${typeof refusal?.code === 'string' ? ` ${refusal.code}` : ''}) for ${options.documentId}`,
-            {
-                status: response.status,
-                code: refusal?.code,
-                retryable: refusal?.retryable,
-                seq: refusal?.seq ?? options.seq,
-                refusedSeq: refusal?.refusedSeq,
-                retryAfterMs: parseRetryAfterMs(response.headers)
-            }
-        );
-        if (
-            !isTransientRoomHttpAnswer(answer) &&
-            refusal?.code &&
-            (answer.retryable === false ||
-                response.status === 400 ||
-                response.status === 413 ||
-                response.status === 422)
-        ) {
-            // A code the room says it refuses every time (`retryable:
-            // false`): terminal for this row, like the codes above.
-            const error = new CloudRefusalError(options.documentId, {
-                code: String(refusal.code),
-                message:
-                    typeof refusal.message === 'string'
-                        ? refusal.message
-                        : undefined,
-                seq: refusal.seq ?? options.seq,
-                refusedSeq: refusal.refusedSeq
-            }) as CloudRefusalError & { status?: number };
-            error.status = response.status;
-            throw error;
-        }
-        throw answer;
+        throw await parseRoomHttpErrorResponse(response, {
+            documentId: options.documentId,
+            seq: options.seq,
+            attachStatusToRefusal: true,
+            promoteTerminalRefusal: true,
+            message: (status, body) =>
+                `Live glyph publish failed (${status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`
+        });
     }
     const payload = (await response.json().catch(() => null)) as Record<
         string,

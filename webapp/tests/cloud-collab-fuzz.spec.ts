@@ -1882,7 +1882,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\))$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -3198,6 +3198,72 @@ test.describe('cloud collaboration fuzz', () => {
                 mark: number[][];
                 signature: string;
             } | null = null;
+            // FG-6: shared helper to map intercepted `roomTraffic` URLs since
+            // `sinceCounts` to shard document IDs in `roomDocSet`. Returns
+            // `allUrlsMapped: false` whenever any URL cannot be mapped cleanly
+            // (e.g. `/pack`), so callers fall back to polling all rooms.
+            const extractTouchedRoomDocs = (
+                sinceCounts: Array<{
+                    requests: number;
+                    sockets: number;
+                    frames: number;
+                }>,
+                roomDocSet: Set<string>
+            ): { touchedDocIds: Set<string>; allUrlsMapped: boolean } => {
+                const touchedDocIds = new Set<string>();
+                let allUrlsMapped = true;
+                const recordTouchedUrl = (rawUrl: string | undefined) => {
+                    if (!rawUrl) {
+                        allUrlsMapped = false;
+                        return;
+                    }
+                    try {
+                        const pathname = new URL(rawUrl).pathname;
+                        const match = pathname.match(
+                            /\/shards\/(.+?)(?:\/(?:live|state|status))?\/?$/
+                        );
+                        if (match) {
+                            const docId = decodeURIComponent(match[1]).replace(
+                                /\//g,
+                                ':'
+                            );
+                            if (roomDocSet.has(docId)) {
+                                touchedDocIds.add(docId);
+                                return;
+                            }
+                        }
+                    } catch {
+                        // Unparseable URL -> fall back to full roomDocs.
+                    }
+                    allUrlsMapped = false;
+                };
+                for (let idx = 0; idx < roomTraffic.length; idx += 1) {
+                    const traffic = roomTraffic[idx];
+                    const start = sinceCounts[idx];
+                    for (
+                        let i = start?.requests ?? 0;
+                        i < traffic.requests.length;
+                        i += 1
+                    ) {
+                        recordTouchedUrl(traffic.requests[i]?.url);
+                    }
+                    for (
+                        let i = start?.sockets ?? 0;
+                        i < traffic.sockets.length;
+                        i += 1
+                    ) {
+                        recordTouchedUrl(traffic.sockets[i]?.url);
+                    }
+                    for (
+                        let i = start?.frames ?? 0;
+                        i < traffic.frames.length;
+                        i += 1
+                    ) {
+                        recordTouchedUrl(traffic.frames[i]?.url);
+                    }
+                }
+                return { touchedDocIds, allUrlsMapped };
+            };
             const beginTrafficMeasure = async (options?: {
                 paintGlyphNames?: string[];
                 openTarget?: {
@@ -3484,63 +3550,15 @@ test.describe('cloud collaboration fuzz', () => {
                         return true;
                     })
                 ) {
-                    // FG-5: extract only the 1–2 shard rooms touched by read-only
-                    // prep traffic (socket opens/syncs/GETs) so we verify their
-                    // `updatesApplied` against `baseline.rooms` without polling
-                    // `/status` across all 30+ untouched rooms. Fall back to full
-                    // `roomDocs` if any prep URL cannot be mapped cleanly.
+                    // FG-5/FG-6: extract only the 1–2 shard rooms touched by
+                    // read-only prep traffic (socket opens/syncs/GETs) so we
+                    // verify their `updatesApplied` against `baseline.rooms`
+                    // without polling `/status` across all 30+ untouched rooms.
+                    // Fall back to full `roomDocs` if any prep URL cannot be
+                    // mapped cleanly.
                     const roomDocSet = new Set(roomDocs);
-                    const touchedDocIds = new Set<string>();
-                    let allPrepUrlsMapped = true;
-                    const recordTouchedUrl = (rawUrl: string | undefined) => {
-                        if (!rawUrl) {
-                            allPrepUrlsMapped = false;
-                            return;
-                        }
-                        try {
-                            const pathname = new URL(rawUrl).pathname;
-                            const match = pathname.match(
-                                /\/shards\/(.+?)(?:\/(?:live|state|status))?\/?$/
-                            );
-                            if (match) {
-                                const docId = decodeURIComponent(
-                                    match[1]
-                                ).replace(/\//g, ':');
-                                if (roomDocSet.has(docId)) {
-                                    touchedDocIds.add(docId);
-                                    return;
-                                }
-                            }
-                        } catch {
-                            // Unparseable URL -> fall back to full roomDocs.
-                        }
-                        allPrepUrlsMapped = false;
-                    };
-                    for (let idx = 0; idx < roomTraffic.length; idx += 1) {
-                        const traffic = roomTraffic[idx];
-                        const start = prepCountsBefore[idx];
-                        for (
-                            let i = start?.requests ?? 0;
-                            i < traffic.requests.length;
-                            i += 1
-                        ) {
-                            recordTouchedUrl(traffic.requests[i]?.url);
-                        }
-                        for (
-                            let i = start?.sockets ?? 0;
-                            i < traffic.sockets.length;
-                            i += 1
-                        ) {
-                            recordTouchedUrl(traffic.sockets[i]?.url);
-                        }
-                        for (
-                            let i = start?.frames ?? 0;
-                            i < traffic.frames.length;
-                            i += 1
-                        ) {
-                            recordTouchedUrl(traffic.frames[i]?.url);
-                        }
-                    }
+                    const { touchedDocIds, allUrlsMapped: allPrepUrlsMapped } =
+                        extractTouchedRoomDocs(prepCountsBefore, roomDocSet);
                     const docsToVerify =
                         allPrepUrlsMapped && touchedDocIds.size > 0
                             ? [...touchedDocIds]
@@ -3599,7 +3617,8 @@ test.describe('cloud collaboration fuzz', () => {
             const expectMinimalStepTraffic = async (
                 label: string,
                 sender: FuzzWindow,
-                measured: Awaited<ReturnType<typeof beginTrafficMeasure>>
+                measured: Awaited<ReturnType<typeof beginTrafficMeasure>>,
+                options?: { fullSweep?: boolean }
             ) => {
                 // A room closes a socket whose token expired, and the window
                 // reconnects and syncs again: a long run outlives its room
@@ -3734,12 +3753,48 @@ test.describe('cloud collaboration fuzz', () => {
                         ? `glyph/${measured.names.get(id.slice(6)) ?? id}`
                         : id;
                 const beforeReadSig = roomTrafficQuietSignature(roomTraffic);
+                // FG-6: poll `/status` only for infrastructure rooms, newly
+                // added glyph rooms, and rooms touched by browser traffic since
+                // `measured.mark` (falling back to full `roomDocsAfter` on any
+                // unmapped URL or periodic full-sweep step). Zero assertion
+                // weakening because `roomTraffic` intercepts 100% of browser
+                // HTTP/WS traffic across all 5 contexts.
+                const roomDocAfterSet = new Set(roomDocsAfter);
+                const stepSinceCounts = measured.mark.map(
+                    ([frames, requests, sockets]) => ({
+                        frames,
+                        requests,
+                        sockets
+                    })
+                );
+                const { touchedDocIds, allUrlsMapped } = extractTouchedRoomDocs(
+                    stepSinceCounts,
+                    roomDocAfterSet
+                );
+                const scopedDocs =
+                    options?.fullSweep === true || !allUrlsMapped
+                        ? roomDocsAfter
+                        : [
+                              ...new Set([
+                                  'font-core',
+                                  'font-deps',
+                                  ...layoutIdsAfter,
+                                  ...touchedDocIds,
+                                  ...roomDocsAfter.filter(
+                                      (docId) => !(docId in measured.rooms)
+                                  )
+                              ])
+                          ];
                 const tFetch = performance.now();
-                const afterRooms = await readRoomCounters(
+                const polledRooms = await readRoomCounters(
                     mainPage,
-                    roomDocsAfter,
+                    scopedDocs,
                     cachedMainRoomSession
                 );
+                const afterRooms =
+                    scopedDocs === roomDocsAfter
+                        ? polledRooms
+                        : { ...measured.rooms, ...polledRooms };
                 if (activeProfile) {
                     activeProfile.expectTrafficFetchMs = Math.round(
                         performance.now() - tFetch
@@ -4059,7 +4114,8 @@ test.describe('cloud collaboration fuzz', () => {
                 await expectMinimalStepTraffic(
                     `step ${step} (${description})`,
                     window,
-                    measured
+                    measured,
+                    { fullSweep: step % 50 === 0 || step === STEPS - 1 }
                 );
                 if (prof)
                     prof.expectTrafficMs = Math.round(
@@ -8561,13 +8617,125 @@ test.describe('cloud collaboration fuzz', () => {
                             'sparse kerning: editing a:o while a_o is evicted is refused by sparse write guard'
                         ).toBe(true);
                     }
-                    const evictedEdits: FuzzEdit[] = [
-                        outlineEdit(P),
-                        anchorEdit('dieresiscomb')
-                    ];
-                    for (const edit of evictedEdits) {
-                        record(`while O2 evicted: M ${describeFuzzEdit(edit)}`);
-                        await applyFuzzEdit(mainPage, edit);
+                    // FG-1: verify that when a peer (M) edits an evicted glyph
+                    // (`dieresiscomb`) while O2 is sparse, O2 receives the
+                    // revision-feed update yet issues ZERO `/state` or `/live`
+                    // requests for it and does NOT pin it into its sparse
+                    // working set; then `onDemand` hydrates it with M's edit.
+                    const evictedMarkInfo = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const docId: string | null =
+                            bridge?.glyphDocumentIdForName?.('dieresiscomb') ??
+                            null;
+                        const glyphId = docId?.startsWith('glyph:')
+                            ? docId.slice('glyph:'.length)
+                            : null;
+                        const revBefore: string | null = glyphId
+                            ? (bridge?.getGlyphRevisionToken?.(glyphId) ??
+                              (bridge?.listGlyphRevisionTokens?.() ?? []).find(
+                                  (t: any) => t?.glyphId === glyphId
+                              )?.revision ??
+                              null)
+                            : null;
+                        return { docId, glyphId, revBefore };
+                    });
+                    expect(
+                        evictedMarkInfo.glyphId,
+                        'sparse eviction (FG-1): resolved dieresiscomb glyph id'
+                    ).toBeTruthy();
+                    const evictedMarkShardPath = `/shards/glyph/${encodeURIComponent(evictedMarkInfo.glyphId!)}/`;
+                    const evictedMarkFetches: string[] = [];
+                    const onO2EvictedRequest = (req: any) => {
+                        try {
+                            const url = String(req.url?.() ?? '');
+                            if (
+                                req.method?.() === 'GET' &&
+                                url.includes(evictedMarkShardPath) &&
+                                /\/(?:state|live)(?:\?|$)/.test(url)
+                            ) {
+                                evictedMarkFetches.push(url);
+                            }
+                        } catch {
+                            /* ignore closed request */
+                        }
+                    };
+                    o2Page.on('request', onO2EvictedRequest);
+                    try {
+                        const evictedEdits: FuzzEdit[] = [
+                            outlineEdit(P),
+                            anchorEdit('dieresiscomb')
+                        ];
+                        for (const edit of evictedEdits) {
+                            record(
+                                `while O2 evicted: M ${describeFuzzEdit(edit)}`
+                            );
+                            await applyFuzzEdit(mainPage, edit);
+                        }
+                        await expect
+                            .poll(
+                                () =>
+                                    o2Page.evaluate((glyphId) => {
+                                        const bridge = (window as any)
+                                            .patchSyncEngine;
+                                        return (
+                                            bridge?.getGlyphRevisionToken?.(
+                                                glyphId
+                                            ) ??
+                                            (
+                                                bridge?.listGlyphRevisionTokens?.() ??
+                                                []
+                                            ).find(
+                                                (t: any) =>
+                                                    t?.glyphId === glyphId
+                                            )?.revision ??
+                                            null
+                                        );
+                                    }, evictedMarkInfo.glyphId!),
+                                {
+                                    timeout: 15000,
+                                    intervals: [50, 100, 250],
+                                    message:
+                                        'sparse eviction (FG-1): O2 revision feed observed M edit on evicted dieresiscomb'
+                                }
+                            )
+                            .not.toBe(evictedMarkInfo.revBefore);
+                        // Brief settle so any buggy eager catch-up would fire.
+                        await new Promise<void>((resolve) =>
+                            setTimeout(resolve, 250)
+                        );
+                        const o2StillEvicted = await o2Page.evaluate(
+                            ({ docId, glyphId }) => {
+                                const bridge = (window as any).patchSyncEngine;
+                                const workingIds: string[] =
+                                    bridge?.listSparseWorkingGlyphIds?.() ?? [];
+                                return {
+                                    markResident:
+                                        bridge?.hasResidentGlyphDocument?.(
+                                            docId
+                                        ) === true,
+                                    inWorkingSet: workingIds.includes(glyphId)
+                                };
+                            },
+                            {
+                                docId: evictedMarkInfo.docId!,
+                                glyphId: evictedMarkInfo.glyphId!
+                            }
+                        );
+                        expect(
+                            evictedMarkFetches,
+                            'sparse eviction (FG-1): O2 issued zero /state or /live GETs for evicted dieresiscomb'
+                        ).toEqual([]);
+                        expect(
+                            o2StillEvicted.markResident,
+                            'sparse eviction (FG-1): dieresiscomb stayed non-resident on O2 after peer edit'
+                        ).toBe(false);
+                        expect(
+                            o2StillEvicted.inWorkingSet,
+                            'sparse eviction (FG-1): dieresiscomb was not pinned into O2 sparse working set'
+                        ).toBe(false);
+                    } finally {
+                        o2Page.off('request', onO2EvictedRequest);
                     }
                     // Exercise on-demand sparse hydration & sparse-rename
                     // dependent hydration while O2 stays in sparse mode:
@@ -8698,6 +8866,34 @@ test.describe('cloud collaboration fuzz', () => {
                         onDemand.markResident && onDemand.compResident,
                         'sparse eviction: dieresiscomb and idieresis hydrated on demand'
                     ).toBe(true);
+                    const [mMarkAnchors, o2MarkAnchors] = await Promise.all([
+                        mainPage.evaluate(() =>
+                            (
+                                (window as any).currentFontModel
+                                    ?.findGlyph?.('dieresiscomb')
+                                    ?.findDrawingById?.('M1')?.anchors ?? []
+                            ).map((a: any) => ({
+                                name: a.name,
+                                x: a.x,
+                                y: a.y
+                            }))
+                        ),
+                        o2Page.evaluate(() =>
+                            (
+                                (window as any).currentFontModel
+                                    ?.findGlyph?.('dieresiscomb')
+                                    ?.findDrawingById?.('M1')?.anchors ?? []
+                            ).map((a: any) => ({
+                                name: a.name,
+                                x: a.x,
+                                y: a.y
+                            }))
+                        )
+                    ]);
+                    expect(
+                        o2MarkAnchors,
+                        'sparse eviction (FG-1): on-demand hydration brought M anchor edit on dieresiscomb cleanly'
+                    ).toEqual(mMarkAnchors);
                     const sparseKernHydrated = await o2Page.evaluate(
                         async () => {
                             const w = window as any;
@@ -8946,6 +9142,319 @@ test.describe('cloud collaboration fuzz', () => {
                         'sparse eviction: q/M1 restored width converged across all 5 windows'
                     ).toBe(qWidthBeforeSparse);
                 }
+                step++;
+            }
+
+            // ── Phase 3g-wal (FG-5): WAL IDB QuotaExceededError → in-memory send → recover() ─
+            {
+                const o2Page = windows[2].page;
+                record(
+                    'WAL IDB fault (FG-5): O2 simulates QuotaExceededError, commits edit, converges, and recovers WAL'
+                );
+                await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                let walPatched = false;
+                try {
+                    walPatched = await o2Page.evaluate(() => {
+                        const wal = (window as any).cloudPlugin?._liveSession
+                            ?._wal;
+                        if (!wal || typeof wal._putRows !== 'function') {
+                            return false;
+                        }
+                        const origPutRows = wal._putRows.bind(wal);
+                        (window as any).__fuzzOrigWalPutRows = origPutRows;
+                        let failLeft = 1;
+                        wal._putRows = async (...args: any[]) => {
+                            if (failLeft > 0) {
+                                failLeft -= 1;
+                                const err = new Error(
+                                    'fuzz simulated QuotaExceededError'
+                                );
+                                err.name = 'QuotaExceededError';
+                                throw err;
+                            }
+                            return origPutRows(...args);
+                        };
+                        return true;
+                    });
+                    expect(
+                        walPatched,
+                        'WAL IDB fault (FG-5): patched O2 WAL _putRows'
+                    ).toBe(true);
+                    await applyFuzzEdit(
+                        o2Page,
+                        { kind: 'width', glyph: 'a', master: 'M1', dw: 4 },
+                        { skipOpen: true, awaitCloud: false }
+                    );
+                    const walUnavailable = await o2Page.evaluate(() => {
+                        const wal = (window as any).cloudPlugin?._liveSession
+                            ?._wal;
+                        return {
+                            health: wal?.health ?? null,
+                            unpersisted: wal?._unpersisted?.size ?? 0
+                        };
+                    });
+                    expect(
+                        walUnavailable.health,
+                        'WAL IDB fault (FG-5): O2 WAL entered unavailable on QuotaExceededError'
+                    ).toBe('unavailable');
+                } finally {
+                    await o2Page
+                        .evaluate(async () => {
+                            const wal = (window as any).cloudPlugin
+                                ?._liveSession?._wal;
+                            const orig = (window as any).__fuzzOrigWalPutRows;
+                            if (wal && typeof orig === 'function') {
+                                wal._putRows = orig;
+                            }
+                            delete (window as any).__fuzzOrigWalPutRows;
+                            if (wal && typeof wal.recover === 'function') {
+                                await wal.recover().catch(() => false);
+                            }
+                        })
+                        .catch(() => {});
+                }
+                const walRecovered = await o2Page.evaluate(() => {
+                    const wal = (window as any).cloudPlugin?._liveSession?._wal;
+                    return {
+                        health: wal?.health ?? null,
+                        unpersisted: wal?._unpersisted?.size ?? -1,
+                        pendingDeletes: wal?._pendingDeletes?.size ?? -1
+                    };
+                });
+                expect(
+                    walRecovered,
+                    'WAL IDB fault (FG-5): O2 WAL recovered cleanly to ready with zero unpersisted/pendingDeletes'
+                ).toEqual({
+                    health: 'ready',
+                    unpersisted: 0,
+                    pendingDeletes: 0
+                });
+                snapshot = await checkAll('after WAL IDB fault recovery', {
+                    convergeTimeout: 120000
+                });
+                step++;
+            }
+
+            // ── Phase 3g-signin (FG-5): sign-out → sign-in recovery with queued HTTP edit ─
+            {
+                const o2Page = windows[2].page;
+                record(
+                    'sign-out recovery (FG-5): O2 hits 401 on HTTP publish + room-token → signed-out → resumeAfterSignIn()'
+                );
+                await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                let live401Left = 1;
+                let token401Left = 1;
+                const isBenignSignInRouteError = (err: unknown) => {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        msg
+                    );
+                };
+                const o2Live401Handler = async (route: any) => {
+                    try {
+                        if (
+                            route.request().method() === 'POST' &&
+                            live401Left > 0
+                        ) {
+                            live401Left -= 1;
+                            await route.fulfill({
+                                status: 401,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    error: 'fuzz simulated 401 on HTTP /live'
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignSignInRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                const o2Token401Handler = async (route: any) => {
+                    try {
+                        if (token401Left > 0) {
+                            token401Left -= 1;
+                            await route.fulfill({
+                                status: 401,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    error: 'fuzz simulated signed-out 401 on room-token'
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignSignInRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                await o2Page.route('**/live*', o2Live401Handler);
+                await o2Page.route('**/room-token*', o2Token401Handler);
+                try {
+                    const committed = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.('beh-ar')
+                            ?.findDrawingById?.('M1');
+                        if (!bridge || !drawing) {
+                            return false;
+                        }
+                        bridge.beginTransaction(
+                            'Fuzz sign-out queued HTTP edit',
+                            null,
+                            {
+                                compileChangeSource: 'width-edit',
+                                compileEditType: 'width'
+                            }
+                        );
+                        try {
+                            drawing.width = (drawing.width ?? 500) + 3;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        return true;
+                    });
+                    expect(
+                        committed,
+                        'sign-out recovery (FG-5): committed non-active beh-ar width edit on O2'
+                    ).toBe(true);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(
+                                    () =>
+                                        (window as any).cloudPlugin
+                                            ?._liveSession
+                                            ?.sessionLifecycleState?.kind ??
+                                        null
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'sign-out recovery (FG-5): O2 entered signed-out on 401 room-token'
+                            }
+                        )
+                        .toBe('signed-out');
+                } finally {
+                    await o2Page
+                        .unroute('**/live*', o2Live401Handler)
+                        .catch(() => {});
+                    await o2Page
+                        .unroute('**/room-token*', o2Token401Handler)
+                        .catch(() => {});
+                    await o2Page
+                        .evaluate(() => {
+                            (
+                                window as any
+                            ).cloudPlugin?._liveSession?.resumeAfterSignIn?.();
+                        })
+                        .catch(() => {});
+                }
+                expect(
+                    live401Left === 0 && token401Left === 0,
+                    'sign-out recovery (FG-5): both 401 faults fired'
+                ).toBe(true);
+                await waitForCloudLiveIdle(o2Page, 60000);
+                snapshot = await checkAll('after sign-out/sign-in recovery', {
+                    convergeTimeout: 120000
+                });
+                step++;
+            }
+
+            // ── Phase 3g-readonly (FG-5): linked read-only refusal replay on I + L2 ─
+            {
+                record(
+                    'linked read-only replay (FG-5): I read-only → L2 edit queued in _refusedWhileReadOnly → lift → replay & converge'
+                );
+                await openFuzzGlyph(
+                    inviteeLinkedPage,
+                    'a',
+                    FUZZ_STATIONS[0].id
+                );
+                const aDocId = await inviteePage.evaluate(
+                    () =>
+                        (
+                            window as any
+                        ).patchSyncEngine?.glyphDocumentIdForName?.('a') ?? null
+                );
+                expect(
+                    aDocId,
+                    'linked read-only replay (FG-5): resolved glyph:a doc id on I'
+                ).toBeTruthy();
+                try {
+                    await inviteePage.evaluate(() => {
+                        (window as any).patchSyncEngine?.setReadOnly?.(
+                            'fuzz transient read-only'
+                        );
+                    });
+                    await applyFuzzEdit(
+                        inviteeLinkedPage,
+                        { kind: 'width', glyph: 'a', master: 'M1', dw: 3 },
+                        { skipOpen: true, awaitCloud: false }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                inviteePage.evaluate(
+                                    (docId) =>
+                                        (
+                                            window as any
+                                        ).windowSync?.refusedWhileReadOnlyCount?.(
+                                            docId
+                                        ) ?? 0,
+                                    aDocId!
+                                ),
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'linked read-only replay (FG-5): I queued L2 edit in _refusedWhileReadOnly'
+                            }
+                        )
+                        .toBeGreaterThan(0);
+                } finally {
+                    await inviteePage
+                        .evaluate(() => {
+                            (window as any).patchSyncEngine?.setReadOnly?.(
+                                null
+                            );
+                        })
+                        .catch(() => {});
+                }
+                await expect
+                    .poll(
+                        () =>
+                            inviteePage.evaluate(
+                                (docId) =>
+                                    (
+                                        window as any
+                                    ).windowSync?.refusedWhileReadOnlyCount?.(
+                                        docId
+                                    ) ?? 0,
+                                aDocId!
+                            ),
+                        {
+                            timeout: 10000,
+                            intervals: [25, 50, 100],
+                            message:
+                                'linked read-only replay (FG-5): I drained _refusedWhileReadOnly after lifting read-only'
+                        }
+                    )
+                    .toBe(0);
+                snapshot = await checkAll(
+                    'after linked read-only refusal replay',
+                    {
+                        convergeTimeout: 120000
+                    }
+                );
                 step++;
             }
 

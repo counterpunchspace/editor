@@ -1276,4 +1276,56 @@ describe('state machine oracle: transport draining & HTTP outbox phase (FG-4)', 
             'transport[glyph:legacy].outboxPackets=1'
         ]);
     });
+
+    it('flags non-empty windowSync _heldUntilLoaded, _refusedWhileReadOnly, and _stoppedDocuments (FG-2)', async () => {
+        const prevWindowSync = global.window.windowSync;
+        const prevFontCompilation = global.window.fontCompilation;
+        const prevCloudPlugin = global.window.cloudPlugin;
+        global.window.fontCompilation = {
+            workerDocCacheState: { kind: 'ready' }
+        };
+        global.window.cloudPlugin = null;
+        try {
+            const fakePage = {
+                evaluate: (fn, arg) => fn(arg)
+            };
+            global.window.windowSync = {
+                fullStateBootstrapState: { kind: 'applied' },
+                mainLivenessState: { kind: 'main' },
+                cloudBootstrapGateState: { kind: 'ready' },
+                _heldUntilLoaded: { documentIds: () => [] },
+                _refusedWhileReadOnly: new Map(),
+                _stoppedDocuments: new Set()
+            };
+            const clean = await collectBinaryFacts(fakePage, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            });
+            expect(clean.stateMachineIssues).toEqual([]);
+
+            global.window.windowSync = {
+                fullStateBootstrapState: { kind: 'applied' },
+                mainLivenessState: { kind: 'linked-alive' },
+                cloudBootstrapGateState: { kind: 'ready' },
+                _heldUntilLoaded: {
+                    documentIds: () => ['glyph:g1', 'glyph:g2']
+                },
+                _refusedWhileReadOnly: new Map([['glyph:g3', [{}]]]),
+                _stoppedDocuments: new Set(['glyph:g4'])
+            };
+            const dirty = await collectBinaryFacts(fakePage, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: true }
+            });
+            expect(dirty.stateMachineIssues).toEqual([
+                'windowSync.heldUntilLoaded=2(glyph:g1,glyph:g2)',
+                'windowSync.refusedWhileReadOnly=1(glyph:g3)',
+                'windowSync.stoppedDocuments=1(glyph:g4)'
+            ]);
+        } finally {
+            global.window.windowSync = prevWindowSync;
+            global.window.fontCompilation = prevFontCompilation;
+            global.window.cloudPlugin = prevCloudPlugin;
+        }
+    });
 });

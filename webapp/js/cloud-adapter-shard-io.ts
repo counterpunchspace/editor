@@ -40,8 +40,7 @@ import {
     getCloudRequestHeaders,
     isRetryablePackTransportError,
     isTransientRoomHttpAnswer,
-    parseRetryAfterMs,
-    readRoomErrorBody,
+    parseRoomHttpErrorResponse,
     readRoomErrorBodyWithRaw,
     TRANSIENT_ROOM_HTTP_CODES,
     shardIoConcurrency,
@@ -86,15 +85,11 @@ async function throwPackHttpError(
         status: response.status,
         message
     });
-    const refusal = cloudRefusalFromBody('pack', body, undefined);
-    if (refusal) {
-        throw refusal;
-    }
-    throw new CloudRoomHttpError(message, {
-        status: response.status,
-        code: body?.code,
-        retryable: body?.retryable,
-        retryAfterMs: parseRetryAfterMs(response.headers)
+    throw await parseRoomHttpErrorResponse(response, {
+        documentId: 'pack',
+        message,
+        body,
+        rawText
     });
 }
 
@@ -994,36 +989,30 @@ export const cloudAdapterShardIoMethods = {
                     candidate.status !== 401 &&
                     candidate.status !== 403
                 ) {
-                    const errorBody = await readRoomErrorBody(candidate);
-                    const refusal = cloudRefusalFromBody(
-                        shard.documentId,
-                        errorBody,
-                        undefined
-                    );
-                    if (refusal) {
-                        throw refusal;
-                    }
-                    const answer = new CloudRoomHttpError(
-                        `shard seed failed (${shard.documentId}): ${candidate.status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}`,
+                    const roomError = await parseRoomHttpErrorResponse(
+                        candidate,
                         {
-                            status: candidate.status,
-                            code: errorBody?.code,
-                            retryable: errorBody?.retryable,
-                            retryAfterMs: parseRetryAfterMs(candidate.headers)
+                            documentId: shard.documentId,
+                            message: (status, errorBody) =>
+                                `shard seed failed (${shard.documentId}): ${status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}`
                         }
                     );
-                    if (isTransientRoomHttpAnswer(answer) && attempt < 2) {
-                        lastError = answer;
+                    if (
+                        roomError instanceof CloudRoomHttpError &&
+                        isTransientRoomHttpAnswer(roomError) &&
+                        attempt < 2
+                    ) {
+                        lastError = roomError;
                         await waitForRetry(
                             Math.max(
                                 100 * (attempt + 1),
-                                answer.retryAfterMs ?? 0
+                                roomError.retryAfterMs ?? 0
                             ),
                             options?.signal
                         );
                         continue;
                     }
-                    throw answer;
+                    throw roomError;
                 }
                 response = candidate;
                 break;

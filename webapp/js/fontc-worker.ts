@@ -1082,6 +1082,1453 @@ export function getWorkerDispatchState(): Readonly<WorkerDispatchState> {
     return Object.freeze({ ...workerDispatchState });
 }
 
+type WorkerMessageContext = {
+    data: any;
+    messageType: string;
+    messageTraceContext: TimelineTraceContext;
+    messageSpanId: string;
+};
+
+type WorkerMessageHandler = (ctx: WorkerMessageContext) => Promise<void> | void;
+
+/**
+ * Shared handler wrapper owning timeline spans, `.started`/`.success`/`.failed`
+ * marks, optional `requireInitialized`, and normalized worker error posting.
+ * Stays synchronous (returning `void`) when `body` is synchronous so `CW-92`'s
+ * zero-microtask fast path is preserved.
+ */
+function runWorkerHandler(
+    ctx: WorkerMessageContext,
+    config: {
+        spanName: string;
+        requireInit?: boolean;
+        errorMode: 'worker' | 'typed';
+        errorExtra?: Record<string, unknown>;
+        errorLogLabel?: string;
+        markStarted?: boolean;
+        withTraceOnSpan?: boolean;
+        suppressErrorLog?: (errorText: string) => boolean;
+    },
+    body: (spanId: string) => Promise<void> | void
+): Promise<void> | void {
+    const { data, messageType, messageTraceContext, messageSpanId } = ctx;
+    if (config.requireInit && !requireInitialized(data.id)) {
+        return;
+    }
+
+    const spanId = config.withTraceOnSpan
+        ? timelineSpanStart(
+              config.spanName,
+              undefined,
+              withProcess(messageTraceContext, 'worker', messageSpanId)
+          )
+        : timelineSpanStart(config.spanName);
+    const markMeta = config.withTraceOnSpan
+        ? withProcess(messageTraceContext, 'worker', spanId)
+        : undefined;
+
+    const onSuccess = () => {
+        timelineMark(`${config.spanName}.success`, markMeta);
+    };
+    const onError = (error: unknown) => {
+        timelineMark(`${config.spanName}.failed`, markMeta);
+        if (config.errorLogLabel) {
+            const msg = normalizeWorkerError(error).message;
+            if (!config.suppressErrorLog || !config.suppressErrorLog(msg)) {
+                console.error(`[Fontc Worker] ${config.errorLogLabel}:`, error);
+            }
+        }
+        if (config.errorMode === 'worker') {
+            postWorkerError(data.id, error);
+        } else {
+            postTypedWorkerError(
+                data.id,
+                messageType,
+                error,
+                config.errorExtra
+            );
+        }
+    };
+
+    try {
+        if (config.markStarted) {
+            timelineMark(`${config.spanName}.started`, markMeta);
+        }
+        const maybePromise = body(spanId);
+        if (
+            maybePromise &&
+            typeof (maybePromise as Promise<void>).then === 'function'
+        ) {
+            return (maybePromise as Promise<void>)
+                .then(onSuccess, onError)
+                .finally(() => {
+                    timelineSpanEnd(spanId);
+                });
+        }
+        onSuccess();
+        timelineSpanEnd(spanId);
+    } catch (error: unknown) {
+        onError(error);
+        timelineSpanEnd(spanId);
+    }
+}
+
+async function handleInitMessage(ctx: WorkerMessageContext): Promise<void> {
+    const { messageTraceContext, messageSpanId } = ctx;
+    try {
+        const ver: string = await initializeWasm(
+            withProcess(messageTraceContext, 'worker', messageSpanId)
+        );
+        timelineMark('font.worker.init.success', {
+            ...messageTraceContext,
+            process: 'worker',
+            parentSpanId: messageSpanId
+        });
+        self.postMessage({ type: 'ready', version: ver });
+    } catch (error: unknown) {
+        timelineMark('font.worker.init.failed', {
+            ...messageTraceContext,
+            process: 'worker',
+            parentSpanId: messageSpanId
+        });
+        const normalizedError = normalizeWorkerError(error);
+        self.postMessage({
+            type: 'error',
+            error: normalizedError.message,
+            errorPayload: normalizedError.payload,
+            stack: normalizedError.stack
+        });
+    }
+}
+
+function handleCompileMessage(ctx: WorkerMessageContext): void {
+    const { data, messageTraceContext, messageSpanId } = ctx;
+    if (!requireInitialized(data.id)) {
+        return;
+    }
+
+    const compileSpanId = timelineSpanStart(
+        'font.worker.compile',
+        undefined,
+        withProcess(messageTraceContext, 'worker', messageSpanId)
+    );
+
+    let cleanedJson = '';
+    try {
+        timelineMark(
+            'font.worker.compile.started',
+            withProcess(messageTraceContext, 'worker', compileSpanId)
+        );
+        const startTime = performance.now();
+
+        cleanedJson =
+            typeof data.babelfontJson === 'string'
+                ? data.babelfontJson
+                : JSON.stringify(data.babelfontJson);
+
+        // Explicit export compilation for a Python-produced font. Editor
+        // commits compile from the worker's Yjs-backed cache instead.
+        const wasmCompileBridgeSpanId = timelineSpanStart(
+            'font.worker.compile.invokeWasm'
+        );
+        let ttfBytes: Uint8Array;
+        try {
+            applyCompileFeatureOverlay(data);
+            ttfBytes = compile_babelfont(cleanedJson, data.options || {});
+        } finally {
+            timelineSpanEnd(wasmCompileBridgeSpanId);
+        }
+        const endTime = performance.now();
+
+        console.log(
+            `[Fontc Worker] Compiled in ${(endTime - startTime).toFixed(0)}ms`
+        );
+
+        postCompiledResult(
+            {
+                id: data.id,
+                time_taken: endTime - startTime
+            },
+            ttfBytes
+        );
+        timelineMark(
+            'font.worker.compile.success',
+            withProcess(messageTraceContext, 'worker', compileSpanId)
+        );
+    } catch (error: unknown) {
+        timelineMark(
+            'font.worker.compile.failed',
+            withProcess(messageTraceContext, 'worker', compileSpanId)
+        );
+        console.error('[Fontc Worker] Error:', error);
+        const normalizedError = normalizeWorkerError(error);
+        postJsonParseDiagnostics(
+            'JSON',
+            cleanedJson || data.babelfontJson || '',
+            normalizedError.message
+        );
+        postWorkerError(data.id, error);
+    } finally {
+        timelineSpanEnd(compileSpanId);
+    }
+}
+
+function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
+    const { data, messageTraceContext, messageSpanId } = ctx;
+    if (!requireInitialized(data.id)) {
+        return;
+    }
+
+    const isFusedPreview = data.type === 'previewOverlayAndCompile';
+    const compilePayload = isFusedPreview
+        ? {
+              ...(data.compileRequest || {}),
+              id: data.id,
+              _usePreviewDrawingOverlay: true
+          }
+        : data;
+    const compileEditingSpanId = timelineSpanStart(
+        'font.worker.compileEditingCached',
+        undefined,
+        withProcess(messageTraceContext, 'worker', messageSpanId)
+    );
+
+    try {
+        const kerningOverlay = Array.isArray(data.kerningOverlay)
+            ? data.kerningOverlay
+            : Array.isArray(data.overlayLayers?.kerningUpdates)
+              ? data.overlayLayers.kerningUpdates
+              : null;
+        if (isFusedPreview) {
+            if (kerningOverlay) {
+                stagePreviewKerningOverlayInWorker(kerningOverlay);
+            } else if (workerCacheState.hasStagedPreviewKerningOverlay) {
+                clear_preview_kerning_overlay();
+                workerCacheState.hasStagedPreviewKerningOverlay = false;
+            }
+
+            if (
+                data.overlayLayers &&
+                Array.isArray(data.overlayLayers.layerUpdates) &&
+                data.overlayLayers.layerUpdates.length > 0
+            ) {
+                stagePreviewDrawingOverlayInWorker(data.overlayLayers);
+            } else if (workerCacheState.hasStagedPreviewDrawingOverlay) {
+                // Clear only the drawing overlay lane so a kerning-only
+                // fused preview never inherits stale layer overrides
+                // while preserving PREVIEW_KERNING_OVERLAY. Skip the
+                // WASM round-trip when no drawing overlay is staged.
+                stagePreviewDrawingOverlayInWorker({
+                    layerUpdates: [],
+                    changedGlyphs: [],
+                    nonGlyphChangeHints: [],
+                    layerTargets: [],
+                    invalidateLayoutClosure: false
+                });
+            }
+        }
+
+        timelineMark(
+            'font.worker.compileEditingCached.started',
+            withProcess(messageTraceContext, 'worker', compileEditingSpanId)
+        );
+        const startTime = performance.now();
+        const {
+            id,
+            options,
+            subsetGlyphs,
+            subsetKey,
+            layoutClosureKey,
+            fontRevisionKey,
+            _compileSource
+        } = compilePayload;
+        const _usePreviewDrawingOverlay = Boolean(
+            compilePayload._usePreviewDrawingOverlay ??
+            compilePayload._usePreviewLayerOverlay
+        );
+
+        if (compilePayload.babelfontJson !== '__incremental_drawing__') {
+            throw new Error(
+                'compileEditingCached requires the incremental Yjs worker cache; full babelfont JSON fallback is disabled'
+            );
+        }
+
+        const revisionKey = String(fontRevisionKey ?? 'unknown');
+        const incomingSubsetKey =
+            typeof subsetKey === 'string' ? subsetKey : '';
+        const incomingLayoutClosureKey =
+            typeof layoutClosureKey === 'string'
+                ? layoutClosureKey
+                : incomingSubsetKey;
+        const effectiveSubsetKey = `${workerCacheState.fontCacheEpoch}:${incomingLayoutClosureKey}`;
+        const baseSubsetGlyphs = Array.isArray(subsetGlyphs)
+            ? subsetGlyphs
+            : null;
+
+        applyCompileFeatureOverlay(compilePayload);
+
+        if (_compileSource === 'feature-code') {
+            const validateFeaturesSpanId = timelineSpanStart(
+                'font.worker.compileEditingCached.validateFeatureSource'
+            );
+            try {
+                validate_feature_source_with_full_filter_pipeline(
+                    options || {}
+                );
+                timelineMark(
+                    'font.worker.compileEditingCached.validateFeatureSource.valid',
+                    {
+                        parentSpanId: validateFeaturesSpanId
+                    }
+                );
+            } finally {
+                timelineSpanEnd(validateFeaturesSpanId);
+            }
+        }
+
+        const primeClosureSpanId = timelineSpanStart(
+            'font.worker.compileEditingCached.primeLayoutClosure'
+        );
+        try {
+            const currentClosure = getPrimedClosure(_usePreviewDrawingOverlay);
+            const currentCachedBaseSubsetKey =
+                currentClosure?.baseSubsetKey ?? null;
+            let needsPrimeClosure =
+                currentClosure === null ||
+                currentClosure.baseSubsetKey !== effectiveSubsetKey;
+            const isOutlineIncrementalCompile =
+                String(_compileSource || '').startsWith('mouse-drag') ||
+                String(_compileSource || '').startsWith('keyboard');
+
+            if (
+                needsPrimeClosure &&
+                _usePreviewDrawingOverlay &&
+                isOutlineIncrementalCompile &&
+                workerCacheState.mainClosure !== null &&
+                workerCacheState.mainClosure.baseSubsetKey ===
+                    effectiveSubsetKey &&
+                adopt_preview_layout_closure_from_last()
+            ) {
+                workerCacheState.previewClosure = {
+                    ...workerCacheState.mainClosure
+                };
+                needsPrimeClosure = false;
+                timelineMark(
+                    'font.worker.compileEditingCached.primeLayoutClosure.adoptedAuthoritative'
+                );
+            }
+
+            if (needsPrimeClosure && isOutlineIncrementalCompile) {
+                timelineMark(
+                    'font.worker.compileEditingCached.primeLayoutClosure.outlineSubsetChanged'
+                );
+                console.warn(
+                    '[FontWorker] Subset key changed during outline incremental compile',
+                    {
+                        _compileSource,
+                        previousSubsetKey: currentCachedBaseSubsetKey,
+                        incomingSubsetKey: effectiveSubsetKey,
+                        hasSubsetGlyphs: !!baseSubsetGlyphs?.length
+                    }
+                );
+            }
+
+            if (needsPrimeClosure) {
+                if (!baseSubsetGlyphs) {
+                    throw new Error(
+                        'Missing subsetGlyphs for changed subsetKey.'
+                    );
+                }
+
+                const primedClosureGlyphCount = _usePreviewDrawingOverlay
+                    ? prime_preview_layout_closure_cache(
+                          effectiveSubsetKey,
+                          JSON.stringify(baseSubsetGlyphs)
+                      )
+                    : prime_layout_closure_cache(
+                          effectiveSubsetKey,
+                          JSON.stringify(baseSubsetGlyphs)
+                      );
+                setPrimedClosure(
+                    _usePreviewDrawingOverlay,
+                    effectiveSubsetKey,
+                    primedClosureGlyphCount
+                );
+                timelineMark(
+                    'font.worker.compileEditingCached.primeLayoutClosure.primed'
+                );
+                timelineMark(
+                    'font.worker.compileEditingCached.primeLayoutClosure.phaseA.computed',
+                    { parentSpanId: primeClosureSpanId }
+                );
+            } else {
+                timelineMark(
+                    'font.worker.compileEditingCached.primeLayoutClosure.reused'
+                );
+                timelineMark(
+                    'font.worker.compileEditingCached.primeLayoutClosure.phaseA.cache_hit',
+                    { parentSpanId: primeClosureSpanId }
+                );
+            }
+        } finally {
+            timelineSpanEnd(primeClosureSpanId);
+        }
+
+        const compileCachedSpanId = timelineSpanStart(
+            'font.worker.compileEditingCached.compileCachedFont'
+        );
+        // YJS_ONLY: Reads from CANONICAL_JSON_CACHE (Rust-internal) —
+        // no JSON crosses the JS/Rust boundary.
+        let compiledBytes: Uint8Array;
+        try {
+            compiledBytes = compileFromLastLayoutClosureWithReprime(
+                options || {},
+                effectiveSubsetKey,
+                baseSubsetGlyphs,
+                _usePreviewDrawingOverlay
+                    ? compile_preview_cached_font_from_last_layout_closure
+                    : compile_cached_font_from_last_layout_closure,
+                _usePreviewDrawingOverlay
+                    ? prime_preview_layout_closure_cache
+                    : prime_layout_closure_cache,
+                (closureGlyphCount) => {
+                    timelineMark(
+                        'font.worker.compileEditingCached.compileCachedFont.reprimeMissingClosure',
+                        { parentSpanId: compileCachedSpanId }
+                    );
+                    setPrimedClosure(
+                        _usePreviewDrawingOverlay,
+                        effectiveSubsetKey,
+                        closureGlyphCount
+                    );
+                }
+            );
+            timelineMark(
+                'font.worker.compileEditingCached.compileCachedFont.resultReady',
+                {
+                    parentSpanId: compileCachedSpanId
+                }
+            );
+            timelineMark(
+                'font.worker.compileEditingCached.compileCachedFont.phaseA.compile_done',
+                { parentSpanId: compileCachedSpanId }
+            );
+        } finally {
+            timelineSpanEnd(compileCachedSpanId);
+        }
+        const endTime = performance.now();
+
+        postCompiledResult(
+            {
+                id,
+                time_taken: endTime - startTime,
+                fontRevisionKey: revisionKey,
+                closureGlyphCount:
+                    getPrimedClosure(_usePreviewDrawingOverlay)
+                        ?.closureGlyphCount || 0,
+                compileSource: _compileSource
+            },
+            compiledBytes
+        );
+        timelineMark(
+            'font.worker.compileEditingCached.success',
+            withProcess(messageTraceContext, 'worker', compileEditingSpanId)
+        );
+    } catch (error: unknown) {
+        if (isFusedPreview) {
+            // A failed fused preview already mutated PREVIEW_OVERLAY /
+            // PREVIEW_KERNING_OVERLAY before compilation threw; drop
+            // both so subsequent committed compileEditingCached calls
+            // at the same FONT_CACHE_EPOCH never inherit the failed
+            // overlay.
+            resetPreviewOverlaySentinels();
+            try {
+                // Clears both PREVIEW_OVERLAY and PREVIEW_KERNING_OVERLAY in Rust.
+                clear_preview_layer_overlay();
+            } catch {
+                // Preserve the primary compile error.
+            }
+        }
+        timelineMark(
+            'font.worker.compileEditingCached.failed',
+            withProcess(messageTraceContext, 'worker', compileEditingSpanId)
+        );
+        postWorkerError(data.id, error);
+    } finally {
+        timelineSpanEnd(compileEditingSpanId);
+    }
+}
+
+function handleCompileDebugCachedMessage(ctx: WorkerMessageContext): void {
+    runWorkerHandler(
+        ctx,
+        {
+            spanName: 'font.worker.compileDebugCached',
+            requireInit: true,
+            errorMode: 'worker'
+        },
+        () => {
+            const { data } = ctx;
+            const startTime = performance.now();
+            applyCompileFeatureOverlay(data);
+            const { id, options, subsetGlyphs, filename, memoryBudgetBytes } =
+                data;
+            const baseSubsetGlyphs = Array.isArray(subsetGlyphs)
+                ? subsetGlyphs
+                : null;
+
+            if (!baseSubsetGlyphs) {
+                throw new Error('compileDebugCached requires subsetGlyphs.');
+            }
+
+            applyDebugMemoryBudget(memoryBudgetBytes);
+
+            let closureGlyphCount = prime_debug_layout_closure_cache(
+                JSON.stringify(baseSubsetGlyphs)
+            );
+            const fontHash = compileFromLastLayoutClosureWithReprime(
+                options || {},
+                '',
+                baseSubsetGlyphs,
+                compile_debug_cached_font_from_last_layout_closure,
+                (_subsetKey, subsetGlyphsJson) =>
+                    prime_debug_layout_closure_cache(subsetGlyphsJson),
+                (reprimedCount) => {
+                    closureGlyphCount = reprimedCount;
+                }
+            );
+
+            const compiledBytes = get_debug_cached_font_bytes(fontHash);
+            const endTime = performance.now();
+
+            postCompiledResult(
+                {
+                    id,
+                    filename: filename || 'debug-font.ttf',
+                    time_taken: endTime - startTime,
+                    fontHash,
+                    closureGlyphCount
+                },
+                compiledBytes
+            );
+        }
+    );
+}
+
+const COMPILE_AND_DEBUG_HANDLERS: Record<string, WorkerMessageHandler> = {
+    init: handleInitMessage,
+    compile: handleCompileMessage,
+    compileEditingCached: handleCompileEditingCachedMessage,
+    previewOverlayAndCompile: handleCompileEditingCachedMessage,
+    compileDebugCached: handleCompileDebugCachedMessage,
+    compileCached: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.compileCached',
+                requireInit: true,
+                errorMode: 'worker'
+            },
+            () => {
+                const { data } = ctx;
+                const startTime = performance.now();
+                applyCompileFeatureOverlay(data);
+                const compiledBytes = compile_cached_font(data.options || {});
+                const endTime = performance.now();
+
+                postCompiledResult(
+                    {
+                        id: data.id,
+                        time_taken: endTime - startTime,
+                        filename: data.filename || 'font.ttf'
+                    },
+                    compiledBytes
+                );
+            }
+        ),
+    compileBinaryFont: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.compileBinaryFont',
+                requireInit: true,
+                errorMode: 'worker'
+            },
+            () => {
+                const { data } = ctx;
+                const startTime = performance.now();
+                applyCompileFeatureOverlay(data);
+                applyDebugMemoryBudget(data.memoryBudgetBytes);
+                const fontHash = compile_cached_font_to_debug_hash(
+                    data.options || {}
+                );
+                const endTime = performance.now();
+                postFontHashResult({
+                    id: data.id,
+                    filename: data.filename || 'analysis-font.ttf',
+                    time_taken: endTime - startTime,
+                    fontHash
+                });
+            }
+        ),
+    getDebugCachedFont: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.getDebugCachedFont',
+                requireInit: true,
+                errorMode: 'worker'
+            },
+            () => {
+                const { data } = ctx;
+                const fontHash = String(data.fontHash || '').trim();
+                if (!fontHash) {
+                    throw new Error('fontHash is required.');
+                }
+                const compiledBytes = get_debug_cached_font_bytes(fontHash);
+                postCompiledResult(
+                    {
+                        id: data.id,
+                        filename: 'analysis-font.ttf',
+                        time_taken: 0,
+                        fontHash
+                    },
+                    compiledBytes
+                );
+            }
+        ),
+    inspectDebugCachedFont: (ctx) =>
+        handleDebugFontQuery(
+            ctx.data,
+            'inspectDebugCachedFont',
+            'inspected',
+            inspect_debug_cached_font
+        ),
+    listDebugCachedFontChildren: (ctx) =>
+        handleDebugFontQuery(
+            ctx.data,
+            'listDebugCachedFontChildren',
+            'listed',
+            list_debug_cached_font_children
+        )
+};
+
+function withWasmInitialized(fn: () => void): Promise<void> | void {
+    if (isWasmInitialized()) {
+        fn();
+        return;
+    }
+    return initializeWasm().then(fn);
+}
+
+function handleStoreFontJsonMessage(
+    ctx: WorkerMessageContext
+): Promise<void> | void {
+    const { data } = ctx;
+    const { id, babelfontJson } = data;
+    if (!babelfontJson) {
+        self.postMessage({
+            id,
+            type: 'storeFontJson',
+            error: 'Missing babelfontJson'
+        });
+        return;
+    }
+
+    const storeSpanId = timelineSpanStart('font.worker.storeFontJson');
+    const finishError = (e: any) => {
+        timelineMark('font.worker.storeFontJson.failed');
+        console.error(`[Fontc Worker] Error storing font JSON:`, e);
+        const errorText = e?.message || e?.toString?.() || '';
+        postJsonParseDiagnostics('storeFontJson', babelfontJson, errorText);
+        postTypedWorkerError(id, 'storeFontJson', e);
+    };
+    const run = () => {
+        const incomingFingerprint = fingerprintFontJson(babelfontJson);
+        if (
+            !data.forceStore &&
+            workerCacheState.cachedBabelfontJsonFingerprint ===
+                incomingFingerprint
+        ) {
+            self.postMessage({
+                id,
+                type: 'storeFontJson',
+                success: true,
+                skipped: 'cached',
+                cachedSize: babelfontJson.length,
+                message: `Font already cached: ${babelfontJson.length} bytes`
+            });
+            timelineMark('font.worker.storeFontJson.skippedCached');
+            return;
+        }
+
+        // Clear JS-side closure sentinels BEFORE mutating Rust state so
+        // a mid-way failure never leaves stale priming keys behind.
+        resetWorkerClosureSentinels('bump');
+
+        // Store in cache (both in WASM and compact fingerprint in worker)
+        store_font(babelfontJson);
+        workerCacheState.cachedBabelfontJsonFingerprint = incomingFingerprint;
+
+        self.postMessage({
+            id,
+            type: 'storeFontJson',
+            success: true,
+            cachedSize: babelfontJson.length,
+            message: `Font cached: ${babelfontJson.length} bytes`
+        });
+        timelineMark('font.worker.storeFontJson.success');
+    };
+
+    try {
+        timelineMark('font.worker.storeFontJson.started');
+        const maybePromise = withWasmInitialized(run);
+        if (maybePromise) {
+            return maybePromise.catch(finishError).finally(() => {
+                timelineSpanEnd(storeSpanId);
+            });
+        }
+        timelineSpanEnd(storeSpanId);
+    } catch (e: any) {
+        finishError(e);
+        timelineSpanEnd(storeSpanId);
+    }
+}
+
+function handleSeedYdocMessage(
+    ctx: WorkerMessageContext
+): Promise<void> | void {
+    const { id, state, documents, preserveLocalFont } = ctx.data;
+    const onError = (e: any) => {
+        if (isWasmInitialized()) {
+            try {
+                reset_ydoc_set();
+            } catch {
+                // Preserve the primary seed error.
+            }
+        }
+        console.error('[Fontc Worker] seedYdoc error:', e);
+        postTypedWorkerError(id, 'seedYdoc', e, { success: false });
+    };
+    const run = () => {
+        // Clear JS-side closure sentinels BEFORE mutating Rust state so
+        // a mid-way failure never leaves stale priming keys behind.
+        resetWorkerClosureSentinels('bump');
+        if (Array.isArray(documents) && documents.length) {
+            if (preserveLocalFont === true) {
+                reset_ydoc_set_preserving_font_cache();
+            } else {
+                reset_ydoc_set();
+            }
+            for (const document of documents) {
+                seed_ydoc_document(
+                    document.documentId,
+                    normalizeSeedDocumentBytes(
+                        document.documentId,
+                        document.state
+                    )
+                );
+            }
+            if (preserveLocalFont === true) {
+                merge_ydoc_set_into_font_cache();
+            } else {
+                rebuild_caches_from_ydoc_set();
+            }
+        } else {
+            const raw =
+                state instanceof Uint8Array ? state : new Uint8Array(state);
+            init_ydoc_from_state(ensureCoreUpdateHasGlyphsMap(raw));
+        }
+        self.postMessage({ id, type: 'seedYdoc', success: true });
+    };
+    try {
+        const maybePromise = withWasmInitialized(run);
+        if (maybePromise) {
+            return maybePromise.catch(onError);
+        }
+    } catch (e: any) {
+        onError(e);
+    }
+}
+
+function handleReplaceYdocDocumentsMessage(
+    ctx: WorkerMessageContext
+): Promise<void> | void {
+    const { id, documents, preserveLocalFont } = ctx.data;
+    const onError = (e: any) => {
+        resetWorkerClosureSentinels('bump');
+        if (isWasmInitialized()) {
+            try {
+                reset_ydoc_set();
+            } catch {
+                // Preserve the primary replace error.
+            }
+        }
+        console.error('[Fontc Worker] replaceYdocDocuments error:', e);
+        postTypedWorkerError(id, 'replaceYdocDocuments', e, {
+            success: false
+        });
+    };
+    const run = () => {
+        if (!Array.isArray(documents) || !documents.length) {
+            throw new Error('replaceYdocDocuments requires at least one shard');
+        }
+        const seededGlyphIds: string[] = [];
+        let hasNonGlyphShard = false;
+        for (const document of documents) {
+            if (
+                typeof document.documentId === 'string' &&
+                document.documentId.startsWith('glyph:')
+            ) {
+                seededGlyphIds.push(document.documentId.slice('glyph:'.length));
+            } else {
+                hasNonGlyphShard = true;
+            }
+        }
+        // Clear JS-side closure sentinels BEFORE mutating Rust state so
+        // a mid-way failure never leaves stale priming keys behind.
+        if (hasNonGlyphShard) {
+            resetWorkerClosureSentinels('bump');
+        } else {
+            workerCacheState.cachedBabelfontJsonFingerprint = null;
+            resetPreviewOverlaySentinels();
+        }
+        for (const document of documents) {
+            seed_ydoc_document(
+                document.documentId,
+                normalizeSeedDocumentBytes(document.documentId, document.state)
+            );
+        }
+        if (hasNonGlyphShard) {
+            if (preserveLocalFont === true) {
+                merge_ydoc_set_into_font_cache();
+            } else {
+                rebuild_caches_from_ydoc_set();
+            }
+        } else if (seededGlyphIds.length > 0) {
+            patch_seeded_glyph_shards_into_font_cache(
+                JSON.stringify(seededGlyphIds)
+            );
+        }
+        self.postMessage({
+            id,
+            type: 'replaceYdocDocuments',
+            success: true
+        });
+    };
+    try {
+        const maybePromise = withWasmInitialized(run);
+        if (maybePromise) {
+            return maybePromise.catch(onError);
+        }
+    } catch (e: any) {
+        onError(e);
+    }
+}
+
+function handleUnloadYdocDocumentsMessage(ctx: WorkerMessageContext): void {
+    const { id, documentIds } = ctx.data;
+    try {
+        const ids = Array.isArray(documentIds)
+            ? documentIds.filter(
+                  (docId): docId is string =>
+                      typeof docId === 'string' && docId.startsWith('glyph:')
+              )
+            : [];
+        if (!isWasmInitialized() || !ids.length) {
+            self.postMessage({
+                id,
+                type: 'unloadYdocDocuments',
+                success: true,
+                removedCount: 0
+            });
+            return;
+        }
+        const removedCount = unload_ydoc_documents(JSON.stringify(ids));
+        if (removedCount > 0) {
+            resetWorkerClosureSentinels('bump');
+        }
+        self.postMessage({
+            id,
+            type: 'unloadYdocDocuments',
+            success: true,
+            removedCount
+        });
+    } catch (e: unknown) {
+        console.error('[Fontc Worker] unloadYdocDocuments error:', e);
+        postTypedWorkerError(id, 'unloadYdocDocuments', e, {
+            success: false
+        });
+    }
+}
+
+function handleApplyYjsUpdateMessage(
+    ctx: WorkerMessageContext
+): Promise<void> | void {
+    const {
+        id,
+        update,
+        changedGlyphs,
+        layerTargets: drawingTargets,
+        nonGlyphChangeHints,
+        glyphRenames,
+        invalidateLayoutClosure,
+        documentId
+    } = ctx.data;
+    const onError = (e: any) => {
+        // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
+        // dropping closure and preview caches; mirror that reset here.
+        resetWorkerClosureSentinels('bump');
+        console.error('[Fontc Worker] applyYjsUpdate error:', e);
+        postTypedWorkerError(id, 'applyYjsUpdate', e, {
+            success: false
+        });
+    };
+    const run = () => {
+        const startTime = performance.now();
+        const updateMetadataJson = buildApplyYjsUpdateMetadataJson({
+            changedGlyphs,
+            nonGlyphChangeHints,
+            layerTargets: drawingTargets,
+            glyphRenames,
+            invalidateLayoutClosure,
+            documentId
+        });
+        const resultJson = apply_yjs_update(
+            update instanceof Uint8Array ? update : new Uint8Array(update),
+            updateMetadataJson
+        );
+        const parsedResult = parseRustResultJson<{
+            skipped?: string;
+            changedGlyphs?: unknown;
+            workerCacheStatus?: {
+                layoutClosureCleared?: boolean;
+                [key: string]: unknown;
+            };
+        } | null>(resultJson, 'apply_yjs_update');
+        const wasSkipped = parsedResult?.skipped != null;
+        if (!wasSkipped) {
+            workerCacheState.cachedBabelfontJsonFingerprint = null;
+            resetPreviewOverlaySentinels();
+            const rustClearedClosure =
+                parsedResult?.workerCacheStatus?.layoutClosureCleared === true;
+            if (invalidateLayoutClosure !== false || rustClearedClosure) {
+                workerCacheState.mainClosure = null;
+                workerCacheState.fontCacheEpoch += 1;
+            }
+        }
+        self.postMessage({
+            id,
+            type: 'applyYjsUpdate',
+            success: true,
+            result: resultJson,
+            time_taken: performance.now() - startTime,
+            workerCacheStatus:
+                parsedResult &&
+                typeof parsedResult === 'object' &&
+                parsedResult.workerCacheStatus &&
+                typeof parsedResult.workerCacheStatus === 'object'
+                    ? parsedResult.workerCacheStatus
+                    : undefined,
+            skipped: wasSkipped ? parsedResult!.skipped : undefined
+        });
+    };
+    try {
+        const maybePromise = withWasmInitialized(run);
+        if (maybePromise) {
+            return maybePromise.catch(onError);
+        }
+    } catch (e: any) {
+        onError(e);
+    }
+}
+
+function handleApplyPreviewDrawingOverlayMessage(
+    ctx: WorkerMessageContext
+): Promise<void> | void {
+    const {
+        id,
+        layerUpdates: drawingUpdates,
+        changedGlyphs,
+        layerTargets: drawingTargets,
+        nonGlyphChangeHints,
+        invalidateLayoutClosure
+    } = ctx.data;
+    const onError = (e: any) => {
+        console.error('[Fontc Worker] applyPreviewDrawingOverlay error:', e);
+        postTypedWorkerError(id, 'applyPreviewDrawingOverlay', e, {
+            success: false
+        });
+    };
+    const run = () => {
+        const startTime = performance.now();
+        const { resultJson, skipped } = stagePreviewDrawingOverlayInWorker({
+            layerUpdates: drawingUpdates,
+            changedGlyphs,
+            layerTargets: drawingTargets,
+            nonGlyphChangeHints,
+            invalidateLayoutClosure
+        });
+        self.postMessage({
+            id,
+            type: 'applyPreviewDrawingOverlay',
+            success: true,
+            result: resultJson,
+            time_taken: performance.now() - startTime,
+            skipped
+        });
+    };
+    try {
+        const maybePromise = withWasmInitialized(run);
+        if (maybePromise) {
+            return maybePromise.catch(onError);
+        }
+    } catch (e: any) {
+        onError(e);
+    }
+}
+
+function handleGetMemoryStatsMessage(ctx: WorkerMessageContext): void {
+    const statsSpanId = timelineSpanStart('font.worker.getMemoryStats');
+    const { id } = ctx.data;
+    const perfWithMemory = performance as Performance & {
+        memory?: { usedJSHeapSize?: number };
+    };
+    const workerUsedBytes =
+        typeof perfWithMemory.memory?.usedJSHeapSize === 'number'
+            ? perfWithMemory.memory.usedJSHeapSize
+            : null;
+
+    try {
+        let rust = null;
+        let rustError: string | undefined;
+        if (isWasmInitialized()) {
+            try {
+                rust = JSON.parse(get_cache_memory_stats());
+            } catch (error) {
+                rustError = String(error);
+            }
+        }
+
+        self.postMessage({
+            id,
+            type: 'getMemoryStats',
+            workerUsedBytes,
+            cachedBabelfontJsonChars: 0,
+            rust,
+            error: rustError
+        });
+    } catch (e: any) {
+        console.error('[Fontc Worker] getMemoryStats error:', e);
+        self.postMessage({
+            id,
+            type: 'getMemoryStats',
+            workerUsedBytes,
+            cachedBabelfontJsonChars: 0,
+            rust: null,
+            error: e.toString()
+        });
+    } finally {
+        timelineSpanEnd(statsSpanId);
+    }
+}
+
+const PRE_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
+    ...COMPILE_AND_DEBUG_HANDLERS,
+    storeFontJson: handleStoreFontJsonMessage,
+    seedYdoc: handleSeedYdocMessage,
+    replaceYdocDocuments: handleReplaceYdocDocumentsMessage,
+    unloadYdocDocuments: handleUnloadYdocDocumentsMessage,
+    applyYjsUpdate: handleApplyYjsUpdateMessage,
+    applyPreviewDrawingOverlay: handleApplyPreviewDrawingOverlayMessage,
+    clearPreviewDrawingOverlay: (ctx) => {
+        const { id } = ctx.data;
+        try {
+            if (isWasmInitialized()) {
+                clear_preview_layer_overlay();
+            }
+            resetPreviewOverlaySentinels();
+            self.postMessage({
+                id,
+                type: 'clearPreviewDrawingOverlay',
+                success: true
+            });
+        } catch (e: any) {
+            console.error(
+                '[Fontc Worker] clearPreviewDrawingOverlay error:',
+                e
+            );
+            postTypedWorkerError(id, 'clearPreviewDrawingOverlay', e, {
+                success: false
+            });
+        }
+    },
+    clearCache: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.clearCache',
+                errorMode: 'typed',
+                errorLogLabel: 'Error clearing cache',
+                markStarted: true
+            },
+            () => {
+                if (isWasmInitialized()) {
+                    reset_ydoc_set();
+                }
+                resetWorkerClosureSentinels('zero');
+                self.postMessage({
+                    id: ctx.data.id,
+                    type: 'clearCache',
+                    success: true
+                });
+            }
+        ),
+    getMemoryStats: handleGetMemoryStatsMessage
+};
+
+const AUTO_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
+    interpolate: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.interpolate',
+                errorMode: 'typed',
+                errorExtra: { glyphName: ctx.data.glyphName },
+                errorLogLabel: 'Interpolation error',
+                markStarted: true
+            },
+            () => {
+                const {
+                    id,
+                    glyphName,
+                    location,
+                    extrapolate,
+                    rootLayerIds: rootDrawingIds
+                } = ctx.data;
+                const locationJson = serializeLocationJson(location);
+                const drawingJson = interpolate_glyph(
+                    glyphName,
+                    locationJson,
+                    extrapolate === true,
+                    JSON.stringify(rootDrawingIds || [])
+                );
+                self.postMessage({
+                    id,
+                    type: 'interpolate',
+                    result: drawingJson,
+                    glyphName
+                });
+            }
+        ),
+    reinterpolateDrawingYjs: (ctx) => {
+        const { id, glyphName, layerId: drawingId } = ctx.data;
+        handleRustYjsBatchMessage(
+            'reinterpolateDrawingYjs',
+            id,
+            () =>
+                reinterpolate_layer_yjs(
+                    glyphName,
+                    drawingId
+                ) as RustYjsBatchResult
+        );
+    },
+    reinterpolateStationDrawingsYjs: (ctx) => {
+        const { id, masterId: stationId } = ctx.data;
+        handleRustYjsBatchMessage(
+            'reinterpolateStationDrawingsYjs',
+            id,
+            () =>
+                reinterpolate_master_layers_yjs(stationId) as RustYjsBatchResult
+        );
+    },
+    addStationWithInterpolatedDrawingsYjs: (ctx) => {
+        const { id, master: station, interpolationLocations, axes } = ctx.data;
+        handleRustYjsBatchMessage(
+            'addStationWithInterpolatedDrawingsYjs',
+            id,
+            () => {
+                const payload = JSON.stringify({
+                    master: station,
+                    ...(Array.isArray(axes) && axes.length ? { axes } : {}),
+                    ...(Array.isArray(interpolationLocations) &&
+                    interpolationLocations.length
+                        ? {
+                              interpolationLocations:
+                                  interpolationLocations.map((location) => ({
+                                      glyphName: location.glyphName,
+                                      designLocation: Object.entries(
+                                          (location.designLocation ??
+                                              {}) as Record<string, number>
+                                      )
+                                  }))
+                          }
+                        : {})
+                });
+                return add_master_with_interpolated_layers_yjs(
+                    payload
+                ) as RustYjsBatchResult;
+            }
+        );
+    },
+    addAxisWithStationCopiesYjs: (ctx) => {
+        const { id, plan } = ctx.data;
+        handleRustYjsBatchMessage(
+            'addAxisWithStationCopiesYjs',
+            id,
+            () =>
+                add_axis_with_master_copies_yjs(
+                    JSON.stringify(plan)
+                ) as RustYjsBatchResult
+        );
+    },
+    refineDrawingSnapshotsYjs: (ctx) => {
+        const { id, baseUpdate, overrides, baseUpdates } = ctx.data;
+        handleRustYjsBatchMessage('refineDrawingSnapshotsYjs', id, () => {
+            if (!(baseUpdate instanceof Uint8Array)) {
+                throw new Error(
+                    'refineDrawingSnapshotsYjs needs the base batch’s Yjs update.'
+                );
+            }
+            if (!Array.isArray(overrides)) {
+                throw new Error(
+                    'refineDrawingSnapshotsYjs needs a list of drawing overrides.'
+                );
+            }
+            return refine_layer_snapshots_yjs(
+                baseUpdate,
+                JSON.stringify(overrides),
+                baseUpdates
+            ) as RustYjsBatchResult;
+        });
+    },
+    removeStationsYjs: (ctx) => {
+        const { id, masterIds: stationIds } = ctx.data;
+        handleRustYjsBatchMessage(
+            'removeStationsYjs',
+            id,
+            () =>
+                remove_masters_yjs(
+                    JSON.stringify(stationIds ?? [])
+                ) as RustYjsBatchResult
+        );
+    },
+    openFont: (ctx) =>
+        // FULLJSON_NECESSARY (A1/N1): Rust converts .glyphs/.ufo/etc. to
+        // babelfont JSON and returns it to JS. Do not store_font here:
+        // seedYdoc / init_ydoc_from_state rebuilds worker caches from the
+        // JS Y.Doc snapshot so CRDT identities match.
+        handleOpenFontMessage(ctx.data, {
+            messageType: 'openFont',
+            wasmOpen: open_font_file,
+            resultField: 'babelfontJson',
+            includePayloadDebug: true
+        }),
+    openFontSparse: (ctx) =>
+        handleOpenFontMessage(ctx.data, {
+            messageType: 'openFontSparse',
+            wasmOpen: open_font_file_sparse,
+            resultField: 'envelopeJson'
+        }),
+    getGlyphsJsonBatch: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.getGlyphsJsonBatch',
+                errorMode: 'typed',
+                errorLogLabel: 'Error hydrating glyph batch'
+            },
+            () => {
+                const { id, glyphNames } = ctx.data as {
+                    id: number;
+                    glyphNames: string[];
+                };
+                const glyphsJson = get_glyphs_json_batch(
+                    JSON.stringify(Array.isArray(glyphNames) ? glyphNames : [])
+                );
+                self.postMessage({
+                    id,
+                    type: 'getGlyphsJsonBatch',
+                    glyphsJson
+                });
+            }
+        ),
+    getGlyphOutlines: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.getGlyphOutlines',
+                errorMode: 'typed',
+                errorLogLabel: 'Error getting glyph outlines',
+                markStarted: true,
+                suppressErrorLog: (msg) => msg.includes('No font loaded')
+            },
+            () => {
+                const { id, glyphNames, location, flattenComponents } =
+                    ctx.data;
+                const locationJson = serializeLocationJson(location);
+                const glyphNamesJson = JSON.stringify(glyphNames);
+                const outlinesJson = get_glyphs_outlines(
+                    glyphNamesJson,
+                    locationJson,
+                    flattenComponents
+                );
+                self.postMessage({
+                    id,
+                    type: 'getGlyphOutlines',
+                    outlinesJson
+                });
+            }
+        ),
+    getGlyphOutlinesBinary: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.getGlyphOutlinesBinary',
+                errorMode: 'typed',
+                errorLogLabel: 'Error getting binary glyph outlines',
+                suppressErrorLog: (msg) => msg.includes('No font loaded')
+            },
+            () => {
+                const { id, glyphNames, location } = ctx.data;
+                const locationJson = serializeLocationJson(location);
+                const glyphNamesJson = JSON.stringify(glyphNames);
+                const bytes = get_glyphs_overview_binary(
+                    glyphNamesJson,
+                    locationJson
+                );
+                const buffer = toTransferableArrayBuffer(bytes);
+                self.postMessage(
+                    {
+                        id,
+                        type: 'getGlyphOutlinesBinary',
+                        buffer,
+                        byteOffset: 0,
+                        byteLength: buffer.byteLength
+                    },
+                    { transfer: [buffer] }
+                );
+            }
+        ),
+    dumpDrawingState: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.dumpDrawingState',
+                errorMode: 'typed',
+                errorLogLabel: 'dumpDrawingState error'
+            },
+            () => {
+                const { id, layerTargets: drawingTargets } = ctx.data;
+                const sanitizedDrawingTargets =
+                    sanitizeDumpLayerTargets(drawingTargets);
+                const dumpJson = dump_layer_state_json(
+                    JSON.stringify(sanitizedDrawingTargets)
+                );
+                self.postMessage({
+                    id,
+                    type: 'dumpDrawingState',
+                    dumpJson
+                });
+            }
+        ),
+    dumpWorkerCacheState: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.dumpWorkerCacheState',
+                errorMode: 'typed',
+                errorLogLabel: 'dumpWorkerCacheState error'
+            },
+            () => {
+                self.postMessage({
+                    id: ctx.data.id,
+                    type: 'dumpWorkerCacheState',
+                    dumpJson: dump_worker_cache_state_json()
+                });
+            }
+        ),
+    booleanOpPaths: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.booleanOpPaths',
+                errorMode: 'typed',
+                errorLogLabel: 'booleanOpPaths error'
+            },
+            () => {
+                const { id, op, pathSets: rawPathSets, pathsJson } = ctx.data;
+                const pathSets = Array.isArray(rawPathSets)
+                    ? rawPathSets
+                    : typeof pathsJson === 'string'
+                      ? JSON.parse(pathsJson)
+                      : null;
+                if (!Array.isArray(pathSets)) {
+                    throw new Error(
+                        'Boolean operation expected a path-set list'
+                    );
+                }
+                const results = pathSets.map((paths) =>
+                    JSON.parse(boolean_op_paths(op, JSON.stringify(paths)))
+                );
+                self.postMessage({
+                    id,
+                    type: 'booleanOpPaths',
+                    paths: results
+                });
+            }
+        ),
+    filteredBooleanFingerprints: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.filteredBooleanFingerprints',
+                errorMode: 'typed',
+                errorLogLabel: 'filteredBooleanFingerprints error'
+            },
+            () => {
+                const { id, glyphName } = ctx.data;
+                const fingerprints = filtered_boolean_fingerprints(glyphName);
+                self.postMessage({
+                    id,
+                    type: 'filteredBooleanFingerprints',
+                    fingerprints
+                });
+            }
+        ),
+    sourceWasmOp: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.sourceWasmOp',
+                errorMode: 'typed',
+                errorLogLabel: `sourceWasmOp(${String(ctx.data.op)}) error`
+            },
+            () => {
+                const { id, op, args } = ctx.data as {
+                    id: number;
+                    op: string;
+                    args: string[];
+                };
+                const fn = Object.prototype.hasOwnProperty.call(
+                    SOURCE_WASM_OPS,
+                    op
+                )
+                    ? SOURCE_WASM_OPS[op]
+                    : undefined;
+                if (!fn) {
+                    throw new Error(`Unknown sourceWasmOp: ${op}`);
+                }
+                const result = fn(...(Array.isArray(args) ? args : []));
+                self.postMessage({
+                    id,
+                    type: 'sourceWasmOp',
+                    result
+                });
+            }
+        )
+};
+
 async function handleWorkerMessage(event: MessageEvent): Promise<void> {
     const data = event.data;
     const messageType = data?.type || 'legacy';
@@ -1105,1112 +2552,26 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
         parentSpanId: messageSpanId
     });
 
+    const ctx: WorkerMessageContext = {
+        data,
+        messageType,
+        messageTraceContext,
+        messageSpanId
+    };
+
     try {
-        // Protocol 1: Type-based messages
-        if (data.type === 'init') {
-            try {
-                const ver: string = await initializeWasm(
-                    withProcess(messageTraceContext, 'worker', messageSpanId)
-                );
-                timelineMark('font.worker.init.success', {
-                    ...messageTraceContext,
-                    process: 'worker',
-                    parentSpanId: messageSpanId
-                });
-                self.postMessage({ type: 'ready', version: ver });
-            } catch (error: unknown) {
-                timelineMark('font.worker.init.failed', {
-                    ...messageTraceContext,
-                    process: 'worker',
-                    parentSpanId: messageSpanId
-                });
-                const normalizedError = normalizeWorkerError(error);
-                self.postMessage({
-                    type: 'error',
-                    error: normalizedError.message,
-                    errorPayload: normalizedError.payload,
-                    stack: normalizedError.stack
-                });
-            }
-            return;
-        }
-
-        if (data.type === 'compile') {
-            if (!requireInitialized(data.id)) {
-                return;
-            }
-
-            const compileSpanId = timelineSpanStart(
-                'font.worker.compile',
-                undefined,
-                withProcess(messageTraceContext, 'worker', messageSpanId)
-            );
-
-            let cleanedJson = '';
-            try {
-                timelineMark(
-                    'font.worker.compile.started',
-                    withProcess(messageTraceContext, 'worker', compileSpanId)
-                );
-                const startTime = performance.now();
-
-                cleanedJson =
-                    typeof data.babelfontJson === 'string'
-                        ? data.babelfontJson
-                        : JSON.stringify(data.babelfontJson);
-
-                // Explicit export compilation for a Python-produced font. Editor
-                // commits compile from the worker's Yjs-backed cache instead.
-
-                const wasmCompileBridgeSpanId = timelineSpanStart(
-                    'font.worker.compile.invokeWasm'
-                );
-                let ttfBytes: Uint8Array;
-                try {
-                    applyCompileFeatureOverlay(data);
-                    ttfBytes = compile_babelfont(
-                        cleanedJson,
-                        data.options || {}
-                    );
-                } finally {
-                    timelineSpanEnd(wasmCompileBridgeSpanId);
-                }
-                const endTime = performance.now();
-
-                console.log(
-                    `[Fontc Worker] Compiled in ${(endTime - startTime).toFixed(0)}ms`
-                );
-
-                postCompiledResult(
-                    {
-                        id: data.id,
-                        time_taken: endTime - startTime
-                    },
-                    ttfBytes
-                );
-                timelineMark(
-                    'font.worker.compile.success',
-                    withProcess(messageTraceContext, 'worker', compileSpanId)
-                );
-            } catch (error: unknown) {
-                timelineMark(
-                    'font.worker.compile.failed',
-                    withProcess(messageTraceContext, 'worker', compileSpanId)
-                );
-                console.error('[Fontc Worker] Error:', error);
-                const normalizedError = normalizeWorkerError(error);
-                postJsonParseDiagnostics(
-                    'JSON',
-                    cleanedJson || data.babelfontJson || '',
-                    normalizedError.message
-                );
-                postWorkerError(data.id, error);
-            } finally {
-                timelineSpanEnd(compileSpanId);
-            }
-            return;
-        }
-
+        const messageKey = typeof data?.type === 'string' ? data.type : '';
+        // Protocol 1 + cold-safe handlers (manage their own init or stay cold).
         if (
-            data.type === 'compileEditingCached' ||
-            data.type === 'previewOverlayAndCompile'
+            messageKey &&
+            Object.prototype.hasOwnProperty.call(PRE_INIT_HANDLERS, messageKey)
         ) {
-            if (!requireInitialized(data.id)) {
-                return;
-            }
-
-            const isFusedPreview = data.type === 'previewOverlayAndCompile';
-            const compilePayload = isFusedPreview
-                ? {
-                      ...(data.compileRequest || {}),
-                      id: data.id,
-                      _usePreviewDrawingOverlay: true
-                  }
-                : data;
-            const compileEditingSpanId = timelineSpanStart(
-                'font.worker.compileEditingCached',
-                undefined,
-                withProcess(messageTraceContext, 'worker', messageSpanId)
-            );
-
-            try {
-                const kerningOverlay = Array.isArray(data.kerningOverlay)
-                    ? data.kerningOverlay
-                    : Array.isArray(data.overlayLayers?.kerningUpdates)
-                      ? data.overlayLayers.kerningUpdates
-                      : null;
-                if (isFusedPreview) {
-                    if (kerningOverlay) {
-                        stagePreviewKerningOverlayInWorker(kerningOverlay);
-                    } else if (
-                        workerCacheState.hasStagedPreviewKerningOverlay
-                    ) {
-                        clear_preview_kerning_overlay();
-                        workerCacheState.hasStagedPreviewKerningOverlay = false;
-                    }
-
-                    if (
-                        data.overlayLayers &&
-                        Array.isArray(data.overlayLayers.layerUpdates) &&
-                        data.overlayLayers.layerUpdates.length > 0
-                    ) {
-                        stagePreviewDrawingOverlayInWorker(data.overlayLayers);
-                    } else if (
-                        workerCacheState.hasStagedPreviewDrawingOverlay
-                    ) {
-                        // Clear only the drawing overlay lane so a kerning-only
-                        // fused preview never inherits stale layer overrides
-                        // while preserving PREVIEW_KERNING_OVERLAY. Skip the
-                        // WASM round-trip when no drawing overlay is staged.
-                        stagePreviewDrawingOverlayInWorker({
-                            layerUpdates: [],
-                            changedGlyphs: [],
-                            nonGlyphChangeHints: [],
-                            layerTargets: [],
-                            invalidateLayoutClosure: false
-                        });
-                    }
-                }
-
-                timelineMark(
-                    'font.worker.compileEditingCached.started',
-                    withProcess(
-                        messageTraceContext,
-                        'worker',
-                        compileEditingSpanId
-                    )
-                );
-                const startTime = performance.now();
-                const {
-                    id,
-                    options,
-                    subsetGlyphs,
-                    subsetKey,
-                    layoutClosureKey,
-                    fontRevisionKey,
-                    _dragActive,
-                    _compileSource
-                } = compilePayload;
-                const _usePreviewDrawingOverlay = Boolean(
-                    compilePayload._usePreviewDrawingOverlay ??
-                    compilePayload._usePreviewLayerOverlay
-                );
-
-                if (
-                    compilePayload.babelfontJson !== '__incremental_drawing__'
-                ) {
-                    throw new Error(
-                        'compileEditingCached requires the incremental Yjs worker cache; full babelfont JSON fallback is disabled'
-                    );
-                }
-
-                const revisionKey = String(fontRevisionKey ?? 'unknown');
-                const incomingSubsetKey =
-                    typeof subsetKey === 'string' ? subsetKey : '';
-                const incomingLayoutClosureKey =
-                    typeof layoutClosureKey === 'string'
-                        ? layoutClosureKey
-                        : incomingSubsetKey;
-                const effectiveSubsetKey = `${workerCacheState.fontCacheEpoch}:${incomingLayoutClosureKey}`;
-                const baseSubsetGlyphs = Array.isArray(subsetGlyphs)
-                    ? subsetGlyphs
-                    : null;
-
-                applyCompileFeatureOverlay(compilePayload);
-
-                if (_compileSource === 'feature-code') {
-                    const validateFeaturesSpanId = timelineSpanStart(
-                        'font.worker.compileEditingCached.validateFeatureSource'
-                    );
-                    try {
-                        validate_feature_source_with_full_filter_pipeline(
-                            options || {}
-                        );
-                        timelineMark(
-                            'font.worker.compileEditingCached.validateFeatureSource.valid',
-                            {
-                                parentSpanId: validateFeaturesSpanId
-                            }
-                        );
-                    } finally {
-                        timelineSpanEnd(validateFeaturesSpanId);
-                    }
-                }
-
-                const primeClosureSpanId = timelineSpanStart(
-                    'font.worker.compileEditingCached.primeLayoutClosure'
-                );
-                try {
-                    const currentClosure = getPrimedClosure(
-                        _usePreviewDrawingOverlay
-                    );
-                    const currentCachedBaseSubsetKey =
-                        currentClosure?.baseSubsetKey ?? null;
-                    let needsPrimeClosure =
-                        currentClosure === null ||
-                        currentClosure.baseSubsetKey !== effectiveSubsetKey;
-                    const isOutlineIncrementalCompile =
-                        String(_compileSource || '').startsWith('mouse-drag') ||
-                        String(_compileSource || '').startsWith('keyboard');
-
-                    if (
-                        needsPrimeClosure &&
-                        _usePreviewDrawingOverlay &&
-                        isOutlineIncrementalCompile &&
-                        workerCacheState.mainClosure !== null &&
-                        workerCacheState.mainClosure.baseSubsetKey ===
-                            effectiveSubsetKey &&
-                        adopt_preview_layout_closure_from_last()
-                    ) {
-                        workerCacheState.previewClosure = {
-                            ...workerCacheState.mainClosure
-                        };
-                        needsPrimeClosure = false;
-                        timelineMark(
-                            'font.worker.compileEditingCached.primeLayoutClosure.adoptedAuthoritative'
-                        );
-                    }
-
-                    if (needsPrimeClosure && isOutlineIncrementalCompile) {
-                        timelineMark(
-                            'font.worker.compileEditingCached.primeLayoutClosure.outlineSubsetChanged'
-                        );
-                        console.warn(
-                            '[FontWorker] Subset key changed during outline incremental compile',
-                            {
-                                _compileSource,
-                                previousSubsetKey: currentCachedBaseSubsetKey,
-                                incomingSubsetKey: effectiveSubsetKey,
-                                hasSubsetGlyphs: !!baseSubsetGlyphs?.length
-                            }
-                        );
-                    }
-
-                    if (needsPrimeClosure) {
-                        if (!baseSubsetGlyphs) {
-                            throw new Error(
-                                'Missing subsetGlyphs for changed subsetKey.'
-                            );
-                        }
-
-                        const primedClosureGlyphCount =
-                            _usePreviewDrawingOverlay
-                                ? prime_preview_layout_closure_cache(
-                                      effectiveSubsetKey,
-                                      JSON.stringify(baseSubsetGlyphs)
-                                  )
-                                : prime_layout_closure_cache(
-                                      effectiveSubsetKey,
-                                      JSON.stringify(baseSubsetGlyphs)
-                                  );
-                        setPrimedClosure(
-                            _usePreviewDrawingOverlay,
-                            effectiveSubsetKey,
-                            primedClosureGlyphCount
-                        );
-                        timelineMark(
-                            'font.worker.compileEditingCached.primeLayoutClosure.primed'
-                        );
-                        // Phase A1+A2+A3 benchmark point: layout closure (FEA parse,
-                        // glyph-class expansion, multi-round loop) just ran inside WASM.
-                        // Phase A5 benchmark point: component-deps expansion also ran.
-                        timelineMark(
-                            'font.worker.compileEditingCached.primeLayoutClosure.phaseA.computed',
-                            { parentSpanId: primeClosureSpanId }
-                        );
-                    } else {
-                        timelineMark(
-                            'font.worker.compileEditingCached.primeLayoutClosure.reused'
-                        );
-                        // Phase A1+A2+A3+A5 were served from cache — useful for
-                        // verifying caching effectiveness before/after optimizations.
-                        timelineMark(
-                            'font.worker.compileEditingCached.primeLayoutClosure.phaseA.cache_hit',
-                            { parentSpanId: primeClosureSpanId }
-                        );
-                    }
-                } finally {
-                    timelineSpanEnd(primeClosureSpanId);
-                }
-
-                const compileCachedSpanId = timelineSpanStart(
-                    'font.worker.compileEditingCached.compileCachedFont'
-                );
-                // YJS_ONLY: Reads from CANONICAL_JSON_CACHE (Rust-internal) —
-                // no JSON crosses the JS/Rust boundary.
-                let compiledBytes: Uint8Array;
-                try {
-                    compiledBytes = compileFromLastLayoutClosureWithReprime(
-                        options || {},
-                        effectiveSubsetKey,
-                        baseSubsetGlyphs,
-                        _usePreviewDrawingOverlay
-                            ? compile_preview_cached_font_from_last_layout_closure
-                            : compile_cached_font_from_last_layout_closure,
-                        _usePreviewDrawingOverlay
-                            ? prime_preview_layout_closure_cache
-                            : prime_layout_closure_cache,
-                        (closureGlyphCount) => {
-                            timelineMark(
-                                'font.worker.compileEditingCached.compileCachedFont.reprimeMissingClosure',
-                                { parentSpanId: compileCachedSpanId }
-                            );
-                            setPrimedClosure(
-                                _usePreviewDrawingOverlay,
-                                effectiveSubsetKey,
-                                closureGlyphCount
-                            );
-                        }
-                    );
-                    timelineMark(
-                        'font.worker.compileEditingCached.compileCachedFont.resultReady',
-                        {
-                            parentSpanId: compileCachedSpanId
-                        }
-                    );
-                    // Phase A4 benchmark point: filter-pipeline FEA parses (SubsetLayout +
-                    // GlyphsNumberValue) ran on a cache miss inside WASM.
-                    timelineMark(
-                        'font.worker.compileEditingCached.compileCachedFont.phaseA.compile_done',
-                        { parentSpanId: compileCachedSpanId }
-                    );
-                } finally {
-                    timelineSpanEnd(compileCachedSpanId);
-                }
-                const endTime = performance.now();
-
-                postCompiledResult(
-                    {
-                        id,
-                        time_taken: endTime - startTime,
-                        fontRevisionKey: revisionKey,
-                        closureGlyphCount:
-                            getPrimedClosure(_usePreviewDrawingOverlay)
-                                ?.closureGlyphCount || 0,
-                        compileSource: _compileSource
-                    },
-                    compiledBytes
-                );
-                timelineMark(
-                    'font.worker.compileEditingCached.success',
-                    withProcess(
-                        messageTraceContext,
-                        'worker',
-                        compileEditingSpanId
-                    )
-                );
-            } catch (error: unknown) {
-                if (isFusedPreview) {
-                    // A failed fused preview already mutated PREVIEW_OVERLAY /
-                    // PREVIEW_KERNING_OVERLAY before compilation threw; drop
-                    // both so subsequent committed compileEditingCached calls
-                    // at the same FONT_CACHE_EPOCH never inherit the failed
-                    // overlay.
-                    resetPreviewOverlaySentinels();
-                    try {
-                        // Clears both PREVIEW_OVERLAY and PREVIEW_KERNING_OVERLAY in Rust.
-                        clear_preview_layer_overlay();
-                    } catch {
-                        // Preserve the primary compile error.
-                    }
-                }
-                timelineMark(
-                    'font.worker.compileEditingCached.failed',
-                    withProcess(
-                        messageTraceContext,
-                        'worker',
-                        compileEditingSpanId
-                    )
-                );
-                postWorkerError(data.id, error);
-            } finally {
-                timelineSpanEnd(compileEditingSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'compileDebugCached') {
-            if (!requireInitialized(data.id)) {
-                return;
-            }
-
-            const compileDebugSpanId = timelineSpanStart(
-                'font.worker.compileDebugCached'
-            );
-
-            try {
-                const startTime = performance.now();
-                applyCompileFeatureOverlay(data);
-                const {
-                    id,
-                    options,
-                    subsetGlyphs,
-                    filename,
-                    memoryBudgetBytes
-                } = data;
-                const baseSubsetGlyphs = Array.isArray(subsetGlyphs)
-                    ? subsetGlyphs
-                    : null;
-
-                if (!baseSubsetGlyphs) {
-                    throw new Error(
-                        'compileDebugCached requires subsetGlyphs.'
-                    );
-                }
-
-                applyDebugMemoryBudget(memoryBudgetBytes);
-
-                let closureGlyphCount = prime_debug_layout_closure_cache(
-                    JSON.stringify(baseSubsetGlyphs)
-                );
-                const fontHash = compileFromLastLayoutClosureWithReprime(
-                    options || {},
-                    '',
-                    baseSubsetGlyphs,
-                    compile_debug_cached_font_from_last_layout_closure,
-                    (_subsetKey, subsetGlyphsJson) =>
-                        prime_debug_layout_closure_cache(subsetGlyphsJson),
-                    (reprimedCount) => {
-                        closureGlyphCount = reprimedCount;
-                    }
-                );
-
-                const compiledBytes = get_debug_cached_font_bytes(fontHash);
-                const endTime = performance.now();
-
-                postCompiledResult(
-                    {
-                        id,
-                        filename: filename || 'debug-font.ttf',
-                        time_taken: endTime - startTime,
-                        fontHash,
-                        closureGlyphCount
-                    },
-                    compiledBytes
-                );
-                timelineMark('font.worker.compileDebugCached.success');
-            } catch (error: unknown) {
-                timelineMark('font.worker.compileDebugCached.failed');
-                postWorkerError(data.id, error);
-            } finally {
-                timelineSpanEnd(compileDebugSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'compileCached') {
-            if (!requireInitialized(data.id)) {
-                return;
-            }
-
-            const compileCachedSpanId = timelineSpanStart(
-                'font.worker.compileCached'
-            );
-
-            try {
-                const startTime = performance.now();
-                applyCompileFeatureOverlay(data);
-                const compiledBytes = compile_cached_font(data.options || {});
-                const endTime = performance.now();
-
-                postCompiledResult(
-                    {
-                        id: data.id,
-                        time_taken: endTime - startTime,
-                        filename: data.filename || 'font.ttf'
-                    },
-                    compiledBytes
-                );
-                timelineMark('font.worker.compileCached.success');
-            } catch (error: unknown) {
-                timelineMark('font.worker.compileCached.failed');
-                postWorkerError(data.id, error);
-            } finally {
-                timelineSpanEnd(compileCachedSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'compileBinaryFont') {
-            if (!requireInitialized(data.id)) {
-                return;
-            }
-
-            const compileBinarySpanId = timelineSpanStart(
-                'font.worker.compileBinaryFont'
-            );
-
-            try {
-                const startTime = performance.now();
-                applyCompileFeatureOverlay(data);
-                applyDebugMemoryBudget(data.memoryBudgetBytes);
-                const fontHash = compile_cached_font_to_debug_hash(
-                    data.options || {}
-                );
-                const endTime = performance.now();
-                postFontHashResult({
-                    id: data.id,
-                    filename: data.filename || 'analysis-font.ttf',
-                    time_taken: endTime - startTime,
-                    fontHash
-                });
-                timelineMark('font.worker.compileBinaryFont.success');
-            } catch (error: unknown) {
-                timelineMark('font.worker.compileBinaryFont.failed');
-                postWorkerError(data.id, error);
-            } finally {
-                timelineSpanEnd(compileBinarySpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'getDebugCachedFont') {
-            if (!requireInitialized(data.id)) {
-                return;
-            }
-
-            const getDebugFontSpanId = timelineSpanStart(
-                'font.worker.getDebugCachedFont'
-            );
-
-            try {
-                const fontHash = String(data.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error('fontHash is required.');
-                }
-                const compiledBytes = get_debug_cached_font_bytes(fontHash);
-                postCompiledResult(
-                    {
-                        id: data.id,
-                        filename: 'analysis-font.ttf',
-                        time_taken: 0,
-                        fontHash
-                    },
-                    compiledBytes
-                );
-                timelineMark('font.worker.getDebugCachedFont.success');
-            } catch (error: unknown) {
-                timelineMark('font.worker.getDebugCachedFont.failed');
-                postWorkerError(data.id, error);
-            } finally {
-                timelineSpanEnd(getDebugFontSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'inspectDebugCachedFont') {
-            handleDebugFontQuery(
-                data,
-                'inspectDebugCachedFont',
-                'inspected',
-                inspect_debug_cached_font
-            );
-            return;
-        }
-
-        if (data.type === 'listDebugCachedFontChildren') {
-            handleDebugFontQuery(
-                data,
-                'listDebugCachedFontChildren',
-                'listed',
-                list_debug_cached_font_children
-            );
-            return;
-        }
-
-        // Bootstrap/rebaseline compatibility path. Steady-state editor commits
-        // must use applyYjsUpdate rather than sending a full JSON document.
-        if (data.type === 'storeFontJson') {
-            const { id, babelfontJson } = data;
-
-            if (!babelfontJson) {
-                self.postMessage({
-                    id,
-                    type: 'storeFontJson',
-                    error: 'Missing babelfontJson'
-                });
-                return;
-            }
-
-            const storeSpanId = timelineSpanStart('font.worker.storeFontJson');
-
-            try {
-                timelineMark('font.worker.storeFontJson.started');
-                // Ensure WASM is initialized before calling store_font
-                if (!isWasmInitialized()) {
-                    await initializeWasm();
-                }
-
-                const incomingFingerprint = fingerprintFontJson(babelfontJson);
-                if (
-                    !data.forceStore &&
-                    workerCacheState.cachedBabelfontJsonFingerprint ===
-                        incomingFingerprint
-                ) {
-                    self.postMessage({
-                        id,
-                        type: 'storeFontJson',
-                        success: true,
-                        skipped: 'cached',
-                        cachedSize: babelfontJson.length,
-                        message: `Font already cached: ${babelfontJson.length} bytes`
-                    });
-                    timelineMark('font.worker.storeFontJson.skippedCached');
-                    return;
-                }
-
-                // Clear JS-side closure sentinels BEFORE mutating Rust state so
-                // a mid-way failure never leaves stale priming keys behind.
-                resetWorkerClosureSentinels('bump');
-
-                // Store in cache (both in WASM and compact fingerprint in worker)
-                store_font(babelfontJson);
-                workerCacheState.cachedBabelfontJsonFingerprint =
-                    incomingFingerprint;
-
-                self.postMessage({
-                    id,
-                    type: 'storeFontJson',
-                    success: true,
-                    cachedSize: babelfontJson.length,
-                    message: `Font cached: ${babelfontJson.length} bytes`
-                });
-                timelineMark('font.worker.storeFontJson.success');
-            } catch (e: any) {
-                timelineMark('font.worker.storeFontJson.failed');
-                console.error(`[Fontc Worker] Error storing font JSON:`, e);
-                const errorText = e?.message || e?.toString?.() || '';
-                postJsonParseDiagnostics(
-                    'storeFontJson',
-                    babelfontJson,
-                    errorText
-                );
-
-                postTypedWorkerError(id, 'storeFontJson', e);
-            } finally {
-                timelineSpanEnd(storeSpanId);
-            }
-            return;
-        }
-
-        // ── Yjs-based cache initialisation ──────────────────────────────────
-        // seedYdoc: initialise the Rust Y.Doc from a full binary Yjs state
-        // and rebuild all caches (CANONICAL_JSON_CACHE, FONT_CACHE, etc.)
-        // from the Y.Doc data. Called immediately after openFont (bootstrap).
-        // YJS_ONLY: Binary Yjs state sent once as CRDT baseline (N3).
-        // No JSON crossing — the Yjs binary update is ~20-40% smaller than
-        // the equivalent babelfont JSON and avoids a full JSON roundtrip.
-        // Uses init_ydoc_from_state (not seed_ydoc) so canonical caches are
-        // populated at seed time, making the worker compile-ready without a
-        // separate storeFontJson call.
-        if (data.type === 'seedYdoc') {
-            const { id, state, documents, preserveLocalFont } = data;
-            try {
-                if (!isWasmInitialized()) {
-                    await initializeWasm();
-                }
-                // Clear JS-side closure sentinels BEFORE mutating Rust state so
-                // a mid-way failure never leaves stale priming keys behind.
-                resetWorkerClosureSentinels('bump');
-                if (Array.isArray(documents) && documents.length) {
-                    if (preserveLocalFont === true) {
-                        reset_ydoc_set_preserving_font_cache();
-                    } else {
-                        reset_ydoc_set();
-                    }
-                    for (const document of documents) {
-                        seed_ydoc_document(
-                            document.documentId,
-                            normalizeSeedDocumentBytes(
-                                document.documentId,
-                                document.state
-                            )
-                        );
-                    }
-                    if (preserveLocalFont === true) {
-                        merge_ydoc_set_into_font_cache();
-                    } else {
-                        rebuild_caches_from_ydoc_set();
-                    }
-                } else {
-                    const raw =
-                        state instanceof Uint8Array
-                            ? state
-                            : new Uint8Array(state);
-                    init_ydoc_from_state(ensureCoreUpdateHasGlyphsMap(raw));
-                }
-                self.postMessage({ id, type: 'seedYdoc', success: true });
-            } catch (e: any) {
-                if (isWasmInitialized()) {
-                    try {
-                        reset_ydoc_set();
-                    } catch {
-                        // Preserve the primary seed error.
-                    }
-                }
-                console.error('[Fontc Worker] seedYdoc error:', e);
-                postTypedWorkerError(id, 'seedYdoc', e, { success: false });
-            }
-            return;
-        }
-
-        if (data.type === 'replaceYdocDocuments') {
-            const { id, documents, preserveLocalFont } = data;
-            try {
-                if (!isWasmInitialized()) {
-                    await initializeWasm();
-                }
-                if (!Array.isArray(documents) || !documents.length) {
-                    throw new Error(
-                        'replaceYdocDocuments requires at least one shard'
-                    );
-                }
-                const seededGlyphIds: string[] = [];
-                let hasNonGlyphShard = false;
-                for (const document of documents) {
-                    if (
-                        typeof document.documentId === 'string' &&
-                        document.documentId.startsWith('glyph:')
-                    ) {
-                        seededGlyphIds.push(
-                            document.documentId.slice('glyph:'.length)
-                        );
-                    } else {
-                        hasNonGlyphShard = true;
-                    }
-                }
-                // Clear JS-side closure sentinels BEFORE mutating Rust state so
-                // a mid-way failure never leaves stale priming keys behind.
-                // For glyph-only shard replaces, Rust's
-                // `patch_seeded_glyph_shards_into_font_cache` preserves
-                // `LAYOUT_CLOSURE_CACHE` / `LAST_LAYOUT_CLOSURE_CACHE_KEY` when
-                // membership and components did not change; keep the main
-                // subset sentinel warm and rely on
-                // `compileFromLastLayoutClosureWithReprime` when Rust did clear
-                // it (glyph add/delete/rename or component change).
-                if (hasNonGlyphShard) {
-                    resetWorkerClosureSentinels('bump');
-                } else {
-                    workerCacheState.cachedBabelfontJsonFingerprint = null;
-                    resetPreviewOverlaySentinels();
-                }
-                for (const document of documents) {
-                    seed_ydoc_document(
-                        document.documentId,
-                        normalizeSeedDocumentBytes(
-                            document.documentId,
-                            document.state
-                        )
-                    );
-                }
-                if (hasNonGlyphShard) {
-                    if (preserveLocalFont === true) {
-                        merge_ydoc_set_into_font_cache();
-                    } else {
-                        rebuild_caches_from_ydoc_set();
-                    }
-                } else if (seededGlyphIds.length > 0) {
-                    patch_seeded_glyph_shards_into_font_cache(
-                        JSON.stringify(seededGlyphIds)
-                    );
-                }
-                self.postMessage({
-                    id,
-                    type: 'replaceYdocDocuments',
-                    success: true
-                });
-            } catch (e: any) {
-                resetWorkerClosureSentinels('bump');
-                if (isWasmInitialized()) {
-                    try {
-                        reset_ydoc_set();
-                    } catch {
-                        // Preserve the primary replace error.
-                    }
-                }
-                console.error('[Fontc Worker] replaceYdocDocuments error:', e);
-                postTypedWorkerError(id, 'replaceYdocDocuments', e, {
-                    success: false
-                });
-            }
-            return;
-        }
-
-        if (data.type === 'unloadYdocDocuments') {
-            const { id, documentIds } = data;
-            try {
-                const ids = Array.isArray(documentIds)
-                    ? documentIds.filter(
-                          (docId): docId is string =>
-                              typeof docId === 'string' &&
-                              docId.startsWith('glyph:')
-                      )
-                    : [];
-                if (!isWasmInitialized() || !ids.length) {
-                    self.postMessage({
-                        id,
-                        type: 'unloadYdocDocuments',
-                        success: true,
-                        removedCount: 0
-                    });
-                    return;
-                }
-                const removedCount = unload_ydoc_documents(JSON.stringify(ids));
-                if (removedCount > 0) {
-                    resetWorkerClosureSentinels('bump');
-                }
-                self.postMessage({
-                    id,
-                    type: 'unloadYdocDocuments',
-                    success: true,
-                    removedCount
-                });
-            } catch (e: unknown) {
-                console.error('[Fontc Worker] unloadYdocDocuments error:', e);
-                postTypedWorkerError(id, 'unloadYdocDocuments', e, {
-                    success: false
-                });
-            }
-            return;
-        }
-
-        // applyYjsUpdate: apply an incremental binary Yjs update to the Rust Y.Doc
-        // and update CANONICAL_JSON_CACHE (partial or full rebuild depending on
-        // whether changedGlyphs were supplied).
-        // YJS_ONLY (incremental): Only binary Yjs data crosses the
-        // boundary. When changedGlyphs is empty, Rust falls back to a full
-        // internal Y.Doc→JSON rebuild (FULLJSON_INTERNAL_RUST — candidate for targeted patching).
-        if (data.type === 'applyYjsUpdate') {
-            const {
-                id,
-                update,
-                changedGlyphs,
-                layerTargets: drawingTargets,
-                nonGlyphChangeHints,
-                glyphRenames,
-                invalidateLayoutClosure,
-                documentId
-            } = data;
-            try {
-                if (!isWasmInitialized()) {
-                    await initializeWasm();
-                }
-                const startTime = performance.now();
-                const updateMetadataJson = buildApplyYjsUpdateMetadataJson({
-                    changedGlyphs,
-                    nonGlyphChangeHints,
-                    layerTargets: drawingTargets,
-                    glyphRenames,
-                    invalidateLayoutClosure,
-                    documentId
-                });
-                const resultJson = apply_yjs_update(
-                    update instanceof Uint8Array
-                        ? update
-                        : new Uint8Array(update),
-                    updateMetadataJson
-                );
-                // Parse the result to check whether the update was skipped
-                // (e.g. Y.Doc not yet seeded). Avoid mutating JS-side caches
-                // when Rust did not actually apply the update — keeping the JS
-                // fontCacheEpoch in sync with Rust's FONT_CACHE_EPOCH prevents
-                // the next compile from forcing a layout-closure re-prime with
-                // stale CANONICAL_JSON_CACHE.
-                const parsedResult = parseRustResultJson<{
-                    skipped?: string;
-                    changedGlyphs?: unknown;
-                    workerCacheStatus?: {
-                        layoutClosureCleared?: boolean;
-                        [key: string]: unknown;
-                    };
-                } | null>(resultJson, 'apply_yjs_update');
-                const wasSkipped = parsedResult?.skipped != null;
-                if (!wasSkipped) {
-                    workerCacheState.cachedBabelfontJsonFingerprint = null;
-                    resetPreviewOverlaySentinels();
-                    // Rust clears the primed layout-closure cache for any
-                    // successful no-glyph update because it rebuilds top-level
-                    // feature caches from the Y.Doc, and may also clear it
-                    // internally (e.g. station pruned from subset, cold sparse
-                    // rebuild, or feature refresh). Mirror that invalidation in
-                    // the worker-side subset sentinel so the next compile always
-                    // re-primes closure state instead of reusing a stale key.
-                    const rustClearedClosure =
-                        parsedResult?.workerCacheStatus
-                            ?.layoutClosureCleared === true;
-                    if (
-                        invalidateLayoutClosure !== false ||
-                        rustClearedClosure
-                    ) {
-                        workerCacheState.mainClosure = null;
-                        workerCacheState.fontCacheEpoch += 1;
-                    }
-                }
-                self.postMessage({
-                    id,
-                    type: 'applyYjsUpdate',
-                    success: true,
-                    result: resultJson,
-                    time_taken: performance.now() - startTime,
-                    workerCacheStatus:
-                        parsedResult &&
-                        typeof parsedResult === 'object' &&
-                        parsedResult.workerCacheStatus &&
-                        typeof parsedResult.workerCacheStatus === 'object'
-                            ? parsedResult.workerCacheStatus
-                            : undefined,
-                    skipped: wasSkipped ? parsedResult!.skipped : undefined
-                });
-            } catch (e: any) {
-                // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
-                // dropping closure and preview caches; mirror that reset here.
-                resetWorkerClosureSentinels('bump');
-                console.error('[Fontc Worker] applyYjsUpdate error:', e);
-                postTypedWorkerError(id, 'applyYjsUpdate', e, {
-                    success: false
-                });
-            }
-            return;
-        }
-
-        if (data.type === 'applyPreviewDrawingOverlay') {
-            const {
-                id,
-                layerUpdates: drawingUpdates,
-                changedGlyphs,
-                layerTargets: drawingTargets,
-                nonGlyphChangeHints,
-                invalidateLayoutClosure
-            } = data;
-            try {
-                if (!isWasmInitialized()) {
-                    await initializeWasm();
-                }
-                const startTime = performance.now();
-                const { resultJson, skipped } =
-                    stagePreviewDrawingOverlayInWorker({
-                        layerUpdates: drawingUpdates,
-                        changedGlyphs,
-                        layerTargets: drawingTargets,
-                        nonGlyphChangeHints,
-                        invalidateLayoutClosure
-                    });
-                self.postMessage({
-                    id,
-                    type: 'applyPreviewDrawingOverlay',
-                    success: true,
-                    result: resultJson,
-                    time_taken: performance.now() - startTime,
-                    skipped
-                });
-            } catch (e: any) {
-                console.error(
-                    '[Fontc Worker] applyPreviewDrawingOverlay error:',
-                    e
-                );
-                postTypedWorkerError(id, 'applyPreviewDrawingOverlay', e, {
-                    success: false
-                });
-            }
-            return;
-        }
-
-        if (data.type === 'clearPreviewDrawingOverlay') {
-            const { id } = data;
-            try {
-                if (isWasmInitialized()) {
-                    clear_preview_layer_overlay();
-                }
-                resetPreviewOverlaySentinels();
-                self.postMessage({
-                    id,
-                    type: 'clearPreviewDrawingOverlay',
-                    success: true
-                });
-            } catch (e: any) {
-                console.error(
-                    '[Fontc Worker] clearPreviewDrawingOverlay error:',
-                    e
-                );
-                postTypedWorkerError(id, 'clearPreviewDrawingOverlay', e, {
-                    success: false
-                });
-            }
-            return;
-        }
-
-        // Handle cache clear and memory stats BEFORE Protocol 2 auto-init so
-        // calling either on a cold worker (e.g. fullFontCompilation before
-        // first export) never boots the 20 MB WASM binary needlessly.
-        if (data.type === 'clearCache') {
-            const { id } = data;
-            const clearCacheSpanId = timelineSpanStart(
-                'font.worker.clearCache'
-            );
-            try {
-                timelineMark('font.worker.clearCache.started');
-                if (isWasmInitialized()) {
-                    reset_ydoc_set();
-                }
-                resetWorkerClosureSentinels('zero');
-                self.postMessage({
-                    id,
-                    type: 'clearCache',
-                    success: true
-                });
-                timelineMark('font.worker.clearCache.success');
-            } catch (e: any) {
-                timelineMark('font.worker.clearCache.failed');
-                console.error('[Fontc Worker] Error clearing cache:', e);
-                postTypedWorkerError(id, 'clearCache', e);
-            } finally {
-                timelineSpanEnd(clearCacheSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'getMemoryStats') {
-            const statsSpanId = timelineSpanStart('font.worker.getMemoryStats');
-            const { id } = data;
-            const perfWithMemory = performance as Performance & {
-                memory?: { usedJSHeapSize?: number };
-            };
-            const workerUsedBytes =
-                typeof perfWithMemory.memory?.usedJSHeapSize === 'number'
-                    ? perfWithMemory.memory.usedJSHeapSize
-                    : null;
-
-            try {
-                let rust = null;
-                let rustError: string | undefined;
-                if (isWasmInitialized()) {
-                    try {
-                        rust = JSON.parse(get_cache_memory_stats());
-                    } catch (error) {
-                        rustError = String(error);
-                    }
-                }
-
-                self.postMessage({
-                    id,
-                    type: 'getMemoryStats',
-                    workerUsedBytes,
-                    cachedBabelfontJsonChars: 0,
-                    rust,
-                    error: rustError
-                });
-            } catch (e: any) {
-                console.error('[Fontc Worker] getMemoryStats error:', e);
-                self.postMessage({
-                    id,
-                    type: 'getMemoryStats',
-                    workerUsedBytes,
-                    cachedBabelfontJsonChars: 0,
-                    rust: null,
-                    error: e.toString()
-                });
-            } finally {
-                timelineSpanEnd(statsSpanId);
+            const result = PRE_INIT_HANDLERS[messageKey](ctx);
+            if (
+                result &&
+                typeof (result as Promise<void>).then === 'function'
+            ) {
+                await result;
             }
             return;
         }
@@ -2242,425 +2603,16 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
             }
         }
 
-        // Handle interpolation request (check BEFORE compilation)
-        if (data.type === 'interpolate') {
-            const interpolateSpanId = timelineSpanStart(
-                'font.worker.interpolate'
-            );
-            const {
-                id,
-                glyphName,
-                location,
-                extrapolate,
-                rootLayerIds: rootDrawingIds
-            } = data;
-
-            try {
-                timelineMark('font.worker.interpolate.started');
-                const locationJson = serializeLocationJson(location);
-                const drawingJson = interpolate_glyph(
-                    glyphName,
-                    locationJson,
-                    extrapolate === true,
-                    JSON.stringify(rootDrawingIds || [])
-                );
-
-                self.postMessage({
-                    id,
-                    type: 'interpolate',
-                    result: drawingJson,
-                    glyphName
-                });
-                timelineMark('font.worker.interpolate.success');
-            } catch (e: unknown) {
-                timelineMark('font.worker.interpolate.failed');
-                console.error('[Fontc Worker] Interpolation error:', e);
-                postTypedWorkerError(id, 'interpolate', e, { glyphName });
-            } finally {
-                timelineSpanEnd(interpolateSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'reinterpolateDrawingYjs') {
-            const { id, glyphName, layerId: drawingId } = data;
-            handleRustYjsBatchMessage(
-                'reinterpolateDrawingYjs',
-                id,
-                () =>
-                    reinterpolate_layer_yjs(
-                        glyphName,
-                        drawingId
-                    ) as RustYjsBatchResult
-            );
-            return;
-        }
-
-        if (data.type === 'reinterpolateStationDrawingsYjs') {
-            const { id, masterId: stationId } = data;
-            handleRustYjsBatchMessage(
-                'reinterpolateStationDrawingsYjs',
-                id,
-                () =>
-                    reinterpolate_master_layers_yjs(
-                        stationId
-                    ) as RustYjsBatchResult
-            );
-            return;
-        }
-
-        if (data.type === 'addStationWithInterpolatedDrawingsYjs') {
-            const { id, master: station, interpolationLocations, axes } = data;
-            handleRustYjsBatchMessage(
-                'addStationWithInterpolatedDrawingsYjs',
-                id,
-                () => {
-                    const payload = JSON.stringify({
-                        master: station,
-                        ...(Array.isArray(axes) && axes.length ? { axes } : {}),
-                        ...(Array.isArray(interpolationLocations) &&
-                        interpolationLocations.length
-                            ? {
-                                  interpolationLocations:
-                                      interpolationLocations.map(
-                                          (location) => ({
-                                              glyphName: location.glyphName,
-                                              designLocation: Object.entries(
-                                                  (location.designLocation ??
-                                                      {}) as Record<
-                                                      string,
-                                                      number
-                                                  >
-                                              )
-                                          })
-                                      )
-                              }
-                            : {})
-                    });
-                    return add_master_with_interpolated_layers_yjs(
-                        payload
-                    ) as RustYjsBatchResult;
-                }
-            );
-            return;
-        }
-
-        if (data.type === 'addAxisWithStationCopiesYjs') {
-            const { id, plan } = data;
-            handleRustYjsBatchMessage(
-                'addAxisWithStationCopiesYjs',
-                id,
-                () =>
-                    add_axis_with_master_copies_yjs(
-                        JSON.stringify(plan)
-                    ) as RustYjsBatchResult
-            );
-            return;
-        }
-
-        if (data.type === 'refineDrawingSnapshotsYjs') {
-            const { id, baseUpdate, overrides, baseUpdates } = data;
-            handleRustYjsBatchMessage('refineDrawingSnapshotsYjs', id, () => {
-                if (!(baseUpdate instanceof Uint8Array)) {
-                    throw new Error(
-                        'refineDrawingSnapshotsYjs needs the base batch’s Yjs update.'
-                    );
-                }
-                if (!Array.isArray(overrides)) {
-                    throw new Error(
-                        'refineDrawingSnapshotsYjs needs a list of drawing overrides.'
-                    );
-                }
-                // Per-document base packets are passed as they came: a list
-                // of {documentId, update} or undefined. Rust refuses others.
-                return refine_layer_snapshots_yjs(
-                    baseUpdate,
-                    JSON.stringify(overrides),
-                    baseUpdates
-                ) as RustYjsBatchResult;
-            });
-            return;
-        }
-
-        if (data.type === 'removeStationsYjs') {
-            const { id, masterIds: stationIds } = data;
-            handleRustYjsBatchMessage(
-                'removeStationsYjs',
-                id,
-                () =>
-                    remove_masters_yjs(
-                        JSON.stringify(stationIds ?? [])
-                    ) as RustYjsBatchResult
-            );
-            return;
-        }
-
-        if (data.type === 'openFont') {
-            // FULLJSON_NECESSARY (A1/N1): Rust converts .glyphs/.ufo/etc. to
-            // babelfont JSON and returns it to JS. Do not store_font here:
-            // seedYdoc / init_ydoc_from_state rebuilds worker caches from the
-            // JS Y.Doc snapshot so CRDT identities match.
-            handleOpenFontMessage(data, {
-                messageType: 'openFont',
-                wasmOpen: open_font_file,
-                resultField: 'babelfontJson',
-                includePayloadDebug: true
-            });
-            return;
-        }
-
-        // Handle local sparse open (zero monolithic JSON crossing)
-        if (data.type === 'openFontSparse') {
-            handleOpenFontMessage(data, {
-                messageType: 'openFontSparse',
-                wasmOpen: open_font_file_sparse,
-                resultField: 'envelopeJson'
-            });
-            return;
-        }
-
-        // Handle on-demand batch glyph hydration from FONT_CACHE
-        if (data.type === 'getGlyphsJsonBatch') {
-            const batchSpanId = timelineSpanStart(
-                'font.worker.getGlyphsJsonBatch'
-            );
-            const { id, glyphNames } = data as {
-                id: number;
-                glyphNames: string[];
-            };
-            try {
-                const glyphsJson = get_glyphs_json_batch(
-                    JSON.stringify(Array.isArray(glyphNames) ? glyphNames : [])
-                );
-                self.postMessage({
-                    id,
-                    type: 'getGlyphsJsonBatch',
-                    glyphsJson
-                });
-            } catch (e: unknown) {
-                console.error('[Fontc Worker] Error hydrating glyph batch:', e);
-                postTypedWorkerError(id, 'getGlyphsJsonBatch', e);
-            } finally {
-                timelineSpanEnd(batchSpanId);
-            }
-            return;
-        }
-
-        // Handle get glyph outlines request
-        if (data.type === 'getGlyphOutlines') {
-            const outlinesSpanId = timelineSpanStart(
-                'font.worker.getGlyphOutlines'
-            );
-            const { id, glyphNames, location, flattenComponents } = data;
-
-            try {
-                timelineMark('font.worker.getGlyphOutlines.started');
-                // Outline fetches now rebuild from Rust's canonical JSON/font cache.
-                // Do not gate them on the legacy JS-side cachedBabelfontJson
-                // sentinel: incremental Yjs updates keep the Rust cache hot even
-                // when no full JSON round-trip has happened in this worker.
-
-                const locationJson = serializeLocationJson(location);
-                const glyphNamesJson = JSON.stringify(glyphNames);
-                const outlinesJson = get_glyphs_outlines(
-                    glyphNamesJson,
-                    locationJson,
-                    flattenComponents
-                );
-
-                self.postMessage({
-                    id,
-                    type: 'getGlyphOutlines',
-                    outlinesJson
-                });
-                timelineMark('font.worker.getGlyphOutlines.success');
-            } catch (e: unknown) {
-                timelineMark('font.worker.getGlyphOutlines.failed');
-                const error = normalizeWorkerError(e).message;
-                // Opening a font drops the previous one before the new one is
-                // stored; a request in between is expected, not an error.
-                if (!error.includes('No font loaded')) {
-                    console.error(
-                        `[Fontc Worker] Error getting glyph outlines:`,
-                        e
-                    );
-                }
-                self.postMessage({
-                    id,
-                    type: 'getGlyphOutlines',
-                    error
-                });
-            } finally {
-                timelineSpanEnd(outlinesSpanId);
-            }
-            return;
-        }
-
-        // Handle compact binary overview outlines request (zero-copy Transferable)
-        if (data.type === 'getGlyphOutlinesBinary') {
-            const outlinesSpanId = timelineSpanStart(
-                'font.worker.getGlyphOutlinesBinary'
-            );
-            const { id, glyphNames, location } = data;
-
-            try {
-                const locationJson = serializeLocationJson(location);
-                const glyphNamesJson = JSON.stringify(glyphNames);
-                const bytes = get_glyphs_overview_binary(
-                    glyphNamesJson,
-                    locationJson
-                );
-                const buffer = toTransferableArrayBuffer(bytes);
-                self.postMessage(
-                    {
-                        id,
-                        type: 'getGlyphOutlinesBinary',
-                        buffer,
-                        byteOffset: 0,
-                        byteLength: buffer.byteLength
-                    },
-                    { transfer: [buffer] }
-                );
-            } catch (e: unknown) {
-                const error = normalizeWorkerError(e).message;
-                if (!error.includes('No font loaded')) {
-                    console.error(
-                        `[Fontc Worker] Error getting binary glyph outlines:`,
-                        e
-                    );
-                }
-                self.postMessage({
-                    id,
-                    type: 'getGlyphOutlinesBinary',
-                    error
-                });
-            } finally {
-                timelineSpanEnd(outlinesSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'dumpDrawingState') {
-            const dumpSpanId = timelineSpanStart(
-                'font.worker.dumpDrawingState'
-            );
-            const { id, layerTargets: drawingTargets } = data;
-
-            try {
-                const sanitizedDrawingTargets =
-                    sanitizeDumpLayerTargets(drawingTargets);
-
-                const dumpJson = dump_layer_state_json(
-                    JSON.stringify(sanitizedDrawingTargets)
-                );
-
-                self.postMessage({
-                    id,
-                    type: 'dumpDrawingState',
-                    dumpJson
-                });
-            } catch (e: any) {
-                console.error('[Fontc Worker] dumpDrawingState error:', e);
-                postTypedWorkerError(id, 'dumpDrawingState', e);
-            } finally {
-                timelineSpanEnd(dumpSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'dumpWorkerCacheState') {
-            const dumpSpanId = timelineSpanStart(
-                'font.worker.dumpWorkerCacheState'
-            );
-            const { id } = data;
-
-            try {
-                self.postMessage({
-                    id,
-                    type: 'dumpWorkerCacheState',
-                    dumpJson: dump_worker_cache_state_json()
-                });
-            } catch (e: any) {
-                console.error('[Fontc Worker] dumpWorkerCacheState error:', e);
-                postTypedWorkerError(id, 'dumpWorkerCacheState', e);
-            } finally {
-                timelineSpanEnd(dumpSpanId);
-            }
-            return;
-        }
-
-        if (data.type === 'booleanOpPaths') {
-            const { id, op, pathSets: rawPathSets, pathsJson } = data;
-            try {
-                const pathSets = Array.isArray(rawPathSets)
-                    ? rawPathSets
-                    : typeof pathsJson === 'string'
-                      ? JSON.parse(pathsJson)
-                      : null;
-                if (!Array.isArray(pathSets)) {
-                    throw new Error(
-                        'Boolean operation expected a path-set list'
-                    );
-                }
-                const results = pathSets.map((paths) =>
-                    JSON.parse(boolean_op_paths(op, JSON.stringify(paths)))
-                );
-                self.postMessage({
-                    id,
-                    type: 'booleanOpPaths',
-                    paths: results
-                });
-            } catch (e: any) {
-                console.error('[Fontc Worker] booleanOpPaths error:', e);
-                postTypedWorkerError(id, 'booleanOpPaths', e);
-            }
-            return;
-        }
-
-        if (data.type === 'filteredBooleanFingerprints') {
-            const { id, glyphName } = data;
-            try {
-                const fingerprints = filtered_boolean_fingerprints(glyphName);
-                self.postMessage({
-                    id,
-                    type: 'filteredBooleanFingerprints',
-                    fingerprints
-                });
-            } catch (e: any) {
-                console.error(
-                    '[Fontc Worker] filteredBooleanFingerprints error:',
-                    e
-                );
-                postTypedWorkerError(id, 'filteredBooleanFingerprints', e);
-            }
-            return;
-        }
-
-        if (data.type === 'sourceWasmOp') {
-            const { id, op, args } = data as {
-                id: number;
-                op: string;
-                args: string[];
-            };
-            try {
-                const fn = Object.prototype.hasOwnProperty.call(
-                    SOURCE_WASM_OPS,
-                    op
-                )
-                    ? SOURCE_WASM_OPS[op]
-                    : undefined;
-                if (!fn) {
-                    throw new Error(`Unknown sourceWasmOp: ${op}`);
-                }
-                const result = fn(...(Array.isArray(args) ? args : []));
-                self.postMessage({
-                    id,
-                    type: 'sourceWasmOp',
-                    result
-                });
-            } catch (e: unknown) {
-                console.error(`[Fontc Worker] sourceWasmOp(${op}) error:`, e);
-                postTypedWorkerError(id, 'sourceWasmOp', e);
+        if (
+            messageKey &&
+            Object.prototype.hasOwnProperty.call(AUTO_INIT_HANDLERS, messageKey)
+        ) {
+            const result = AUTO_INIT_HANDLERS[messageKey](ctx);
+            if (
+                result &&
+                typeof (result as Promise<void>).then === 'function'
+            ) {
+                await result;
             }
             return;
         }

@@ -532,6 +532,33 @@ export async function collectBinaryFacts(
                     if (!expectLinked && gate && gate.kind !== 'ready') {
                         problems.push(`cloudBootstrapGate=${gate.kind}`);
                     }
+                    const heldDocIds: string[] =
+                        ws._heldUntilLoaded?.documentIds?.() ?? [];
+                    if (heldDocIds.length > 0) {
+                        problems.push(
+                            `windowSync.heldUntilLoaded=${heldDocIds.length}(${heldDocIds.slice(0, 3).join(',')})`
+                        );
+                    }
+                    const refusedCount: number =
+                        ws._refusedWhileReadOnly?.size ?? 0;
+                    if (refusedCount > 0) {
+                        const refusedDocs = [
+                            ...(ws._refusedWhileReadOnly?.keys?.() ?? [])
+                        ];
+                        problems.push(
+                            `windowSync.refusedWhileReadOnly=${refusedCount}(${refusedDocs.slice(0, 3).join(',')})`
+                        );
+                    }
+                    const stoppedCount: number =
+                        ws._stoppedDocuments?.size ?? 0;
+                    if (stoppedCount > 0) {
+                        const stoppedDocs = [
+                            ...(ws._stoppedDocuments?.values?.() ?? [])
+                        ];
+                        problems.push(
+                            `windowSync.stoppedDocuments=${stoppedCount}(${stoppedDocs.slice(0, 3).join(',')})`
+                        );
+                    }
                 }
                 const session = w.cloudPlugin?._liveSession;
                 if (!expectLinked && session) {
@@ -1799,17 +1826,27 @@ export async function collectBinaryFacts(
                     let freshBytes: Uint8Array;
                     let freshHash: string;
                     let freshOutlines: Array<{ path: string; advance: number }>;
+                    let editingOutlines: Array<{
+                        path: string;
+                        advance: number;
+                    }>;
                     if (seedHit?.bytes instanceof Uint8Array) {
                         freshBytes = seedHit.bytes;
-                        freshHash =
+                        // SY-6: overlap async SubtleCrypto SHA-256 with sync HarfBuzz shaping.
+                        const freshHashPromise =
                             typeof seedHit.hash === 'string'
-                                ? seedHit.hash
-                                : await hashBytes(freshBytes);
+                                ? Promise.resolve(seedHit.hash)
+                                : hashBytes(freshBytes);
                         freshOutlines =
                             seedHit.freshOutlinesKey === freshOutlinesKey &&
                             Array.isArray(seedHit.freshOutlines)
                                 ? seedHit.freshOutlines
                                 : shapeBytes(freshBytes, readOutlines);
+                        editingOutlines = shapeEditingBytesCached(
+                            editingBytes,
+                            readOutlines
+                        );
+                        freshHash = await freshHashPromise;
                         storeFreshEntry({
                             ...seedHit,
                             seedHash,
@@ -1819,12 +1856,21 @@ export async function collectBinaryFacts(
                             freshOutlines
                         });
                     } else {
-                        freshBytes = await compileFreshFromDocuments(
+                        // SY-6: overlap main-thread editing-font shaping with off-thread
+                        // worker compile, then overlap SubtleCrypto SHA-256 with sync
+                        // fresh-font shaping.
+                        const freshCompilePromise = compileFreshFromDocuments(
                             documents,
                             'fuzz-fresh.ttf'
                         );
-                        freshHash = await hashBytes(freshBytes);
+                        editingOutlines = shapeEditingBytesCached(
+                            editingBytes,
+                            readOutlines
+                        );
+                        freshBytes = await freshCompilePromise;
+                        const freshHashPromise = hashBytes(freshBytes);
                         freshOutlines = shapeBytes(freshBytes, readOutlines);
+                        freshHash = await freshHashPromise;
                         storeFreshEntry({
                             seedHash,
                             bytes: freshBytes,
@@ -1833,10 +1879,6 @@ export async function collectBinaryFacts(
                             freshOutlines
                         });
                     }
-                    const editingOutlines = shapeEditingBytesCached(
-                        editingBytes,
-                        readOutlines
-                    );
                     w.__fuzzLastShapedEditingFont = editingBytes;
                     const tiles = await tilesPromise;
                     return {
@@ -1888,6 +1930,7 @@ export async function collectBinaryFacts(
             }
             let bytes: Uint8Array | null = null;
             let binaryHash: string | undefined;
+            let binaryHashPromise: Promise<string | undefined> | null = null;
             let seedHash: string | null = null;
             let compileError: string | null = null;
             let reusedBinaryFromSeedCache: any = null;
@@ -1960,7 +2003,12 @@ export async function collectBinaryFacts(
                     }
                 }
                 if (bytes && !binaryHash) {
-                    binaryHash = await hashBytes(bytes);
+                    // SY-6: kick off SubtleCrypto SHA-256 off-thread without
+                    // blocking HarfBuzz blob/face/outline extraction.
+                    binaryHashPromise = hashBytes(bytes).then((digest) => {
+                        binaryHash = digest;
+                        return digest;
+                    });
                 }
             })();
             const plain = (value: unknown): any => {
@@ -2370,6 +2418,18 @@ export async function collectBinaryFacts(
             };
 
             // ── Binary ───────────────────────────────────────────────────
+            // SY-6: if the editing font is already ready, warm main-thread
+            // HarfBuzz shaping while the off-thread worker compile finishes.
+            if (
+                readOutlines &&
+                isCompileReady() &&
+                w.fontManager?.editingFont instanceof Uint8Array
+            ) {
+                shapeEditingBytesCached(
+                    w.fontManager.editingFont,
+                    readOutlines
+                );
+            }
             await compileBytesPromise;
             if (!bytes) {
                 await compileReadyPromise;
@@ -2429,6 +2489,9 @@ export async function collectBinaryFacts(
                                 outlinesKey;
                             matchedSeedCacheEntry.freshOutlines = freshOutlines;
                         }
+                        if (binaryHashPromise) {
+                            await binaryHashPromise;
+                        }
                         compiledOutlines = {
                             editing: editingOutlines,
                             fresh: freshOutlines,
@@ -2436,6 +2499,9 @@ export async function collectBinaryFacts(
                             seedHash
                         };
                     }
+                }
+                if (binaryHashPromise) {
+                    await binaryHashPromise;
                 }
                 const tiles = await tilesPromise;
                 return {
@@ -3756,6 +3822,9 @@ export async function collectBinaryFacts(
                         const freshOutlines = shapeOutlinesWithFont(
                             fontAt(full(readOutlines.location))
                         );
+                        if (binaryHashPromise) {
+                            await binaryHashPromise;
+                        }
                         compiledOutlines = {
                             editing: editingOutlines,
                             fresh: freshOutlines,
@@ -3763,6 +3832,9 @@ export async function collectBinaryFacts(
                             seedHash
                         };
                     }
+                }
+                if (binaryHashPromise) {
+                    await binaryHashPromise;
                 }
                 const extractedBinary = {
                     glyphNames,

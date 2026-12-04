@@ -1939,23 +1939,19 @@ export class CloudLiveSession {
     }
 
     /** The user signed in again: reconnect what a 401 had stopped. */
-    resumeAfterSignIn(): void {
+    resumeAfterSignIn(): Promise<void> {
         if (
             this._sessionLifecycle.kind === 'disconnected' ||
             this._sessionLifecycle.kind === 'access-revoked'
         ) {
-            return;
+            return Promise.resolve();
         }
         const wasSignedOut = this._sessionLifecycle.kind === 'signed-out';
-        if (wasSignedOut) {
-            this._sessionLifecycle = {
-                kind: 'active',
-                writeAccess:
-                    this._currentTokenRole() === 'viewer'
-                        ? 'read-only'
-                        : 'writable'
-            };
-        }
+        const roleBeforeResume = this._currentTokenRole();
+        const needsRefresh =
+            Boolean(this._options.refreshCredentials) &&
+            (wasSignedOut || this._credentialsFetchedAt === 0);
+        const staleToken = this._token;
         this._credentialsFetchedAt = 0;
         for (const state of this._transportStates.values()) {
             const outbox = this._outboxOfState(state);
@@ -1975,31 +1971,93 @@ export class CloudLiveSession {
                 outbox.phase.lastRefreshedToken = null;
             }
         }
-        for (const adapter of this._allAdapters()) {
-            adapter.resumeAfterSignIn?.();
-        }
-        for (const documentId of this._desiredDocumentIds) {
+        const finishResume = (): void => {
             if (
-                documentId !== FONT_CORE_DOCUMENT_ID &&
-                !this._liveOrConnectingAdapter(documentId)
+                this._sessionLifecycle.kind === 'disconnected' ||
+                this._sessionLifecycle.kind === 'access-revoked' ||
+                (!wasSignedOut && this._sessionLifecycle.kind === 'signed-out')
             ) {
-                void this._connectDocument(documentId, {
-                    loadRoomState: isLayoutDocumentId(documentId)
-                });
+                return;
             }
+            const nextWriteAccess: 'writable' | 'read-only' =
+                this._currentTokenRole() === 'viewer'
+                    ? 'read-only'
+                    : 'writable';
+            if (wasSignedOut) {
+                if (
+                    nextWriteAccess === 'read-only' &&
+                    roleBeforeResume !== 'viewer'
+                ) {
+                    this._sessionLifecycle = {
+                        kind: 'active',
+                        writeAccess: 'writable'
+                    };
+                    void this.keepUnsentEditsAfterWriteAccessLost();
+                } else {
+                    this._sessionLifecycle = {
+                        kind: 'active',
+                        writeAccess: nextWriteAccess
+                    };
+                    if (nextWriteAccess === 'read-only') {
+                        this._options.onReadOnly?.();
+                    }
+                }
+            } else if (
+                this._sessionLifecycle.kind === 'active' &&
+                nextWriteAccess === 'read-only' &&
+                this._sessionLifecycle.writeAccess === 'writable'
+            ) {
+                void this.keepUnsentEditsAfterWriteAccessLost();
+            }
+            for (const adapter of this._allAdapters()) {
+                adapter.resumeAfterSignIn?.();
+            }
+            for (const documentId of this._desiredDocumentIds) {
+                if (
+                    documentId !== FONT_CORE_DOCUMENT_ID &&
+                    !this._liveOrConnectingAdapter(documentId)
+                ) {
+                    void this._connectDocument(documentId, {
+                        loadRoomState: isLayoutDocumentId(documentId)
+                    });
+                }
+            }
+            this._pumpHttpPublishQueue();
+            void this._replayPendingHttpWal({
+                includeLiveAdapters: false
+            }).catch(() => undefined);
+            if (
+                wasSignedOut &&
+                this.coreAdapter?.status === 'connected' &&
+                (!this._readyOnce ||
+                    this._erroredDocuments.has(READY_BARRIER_ERROR_KEY))
+            ) {
+                void this._runSessionReadyBarrier().catch(() => undefined);
+            }
+        };
+        if (!needsRefresh) {
+            finishResume();
+            return Promise.resolve();
         }
-        this._pumpHttpPublishQueue();
-        void this._replayPendingHttpWal({ includeLiveAdapters: false }).catch(
-            () => undefined
-        );
-        if (
-            wasSignedOut &&
-            this.coreAdapter?.status === 'connected' &&
-            (!this._readyOnce ||
-                this._erroredDocuments.has(READY_BARRIER_ERROR_KEY))
-        ) {
-            void this._runSessionReadyBarrier().catch(() => undefined);
-        }
+        return (async () => {
+            try {
+                await this._refreshCredentialsOnce({
+                    force: true,
+                    staleToken
+                });
+            } catch {
+                // `_fetchFreshCredentials` already transitioned the session to
+                // `signed-out` or `access-revoked` on 401/403; do not resume.
+                return;
+            }
+            if (
+                this._sessionLifecycle.kind === 'disconnected' ||
+                this._sessionLifecycle.kind === 'access-revoked'
+            ) {
+                return;
+            }
+            finishResume();
+        })();
     }
 
     captureIntegritySnapshot(): Record<string, unknown> {
@@ -3163,14 +3221,32 @@ export class CloudLiveSession {
                     this._walLoadAttempts += 1;
                     this._walLoadRetryTimer = this._scheduleTimer(() => {
                         this._walLoadRetryTimer = null;
-                        void this._ensureWalLoaded().then(() => {
+                        void this._ensureWalLoaded().then(async () => {
                             if (this._disconnected || !this._wal.isLoaded) {
                                 return;
                             }
                             this._emitPendingSyncCount();
                             if (this._wal.pendingCount > 0) {
-                                for (const adapter of this._adapters.values()) {
-                                    adapter.noteOutboundWalReady?.();
+                                if (this._isReadOnly()) {
+                                    this._reportKeptEdits(
+                                        this._keptEditCount()
+                                    );
+                                    return;
+                                }
+                                for (const adapter of this._allAdapters()) {
+                                    if (
+                                        typeof adapter.restoreLoadedWalOutbox ===
+                                        'function'
+                                    ) {
+                                        await adapter
+                                            .restoreLoadedWalOutbox()
+                                            .catch(() => undefined);
+                                    } else {
+                                        adapter.noteOutboundWalReady?.();
+                                    }
+                                }
+                                if (this._disconnected) {
+                                    return;
                                 }
                                 void this._replayPendingHttpWal({
                                     includeLiveAdapters: false

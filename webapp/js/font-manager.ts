@@ -1192,6 +1192,16 @@ export type CloudBadgeDelayState =
           timer: ReturnType<typeof setTimeout>;
       };
 
+/** Shared zero-allocation empty Map that ignores writes so detached projections stay empty. */
+class EmptyNoOpMap<K, V> extends Map<K, V> {
+    override set(_key: K, _value: V): this {
+        return this;
+    }
+}
+
+const EMPTY_FINGERPRINT_MAP = new EmptyNoOpMap<string, string>();
+const EMPTY_BROKEN_DOCUMENT_ERRORS = new EmptyNoOpMap<string, Error>();
+
 class FontManager {
     fontDisplay: HTMLElement | null;
     fontIconElement: HTMLElement | null;
@@ -1259,9 +1269,7 @@ class FontManager {
     isExternalReloading: boolean = false;
     private pendingExternalSourcePaths = new Set<string>();
     private externalSourceChangeQueue: Promise<void> = Promise.resolve();
-    pendingDebugEditingFontSaveAfterDrag: boolean;
     pendingBabelfontJsonSyncAfterDrag: boolean;
-    pendingCommittedKeyboardDriftCheckAfterDrag: boolean;
     workerCacheUpdatePromise: Promise<void> | null;
     /**
      * Drawings the last live stage sent to the worker, for the live compile
@@ -1297,7 +1305,7 @@ class FontManager {
     get workerDrawingFingerprintCache(): Map<string, string> {
         return this._workerMirrorState.kind === 'synced'
             ? this._workerMirrorState.drawingFingerprints
-            : new Map();
+            : EMPTY_FINGERPRINT_MAP;
     }
 
     set workerDrawingFingerprintCache(cache: Map<string, string>) {
@@ -1344,7 +1352,14 @@ class FontManager {
     get workerBrokenDocumentErrors(): Map<string, Error> {
         return this._workerMirrorState.kind === 'broken'
             ? this._workerMirrorState.errors
-            : new Map();
+            : EMPTY_BROKEN_DOCUMENT_ERRORS;
+    }
+
+    /** Reset a broken worker mirror back to clean synced state (tests/session reset). */
+    clearWorkerBrokenDocuments(): void {
+        if (this._workerMirrorState.kind === 'broken') {
+            this.resetWorkerMirrorState();
+        }
     }
 
     private resetWorkerMirrorState(): void {
@@ -1368,18 +1383,10 @@ class FontManager {
         if (this._workerMirrorState.kind === 'broken') {
             this._workerMirrorState.errors.set(documentId, error);
         } else {
-            const errors = new Map<string, Error>([[documentId, error]]);
-            const nativeClear = errors.clear.bind(errors);
-            errors.clear = () => {
-                nativeClear();
-                if (
-                    this._workerMirrorState.kind === 'broken' &&
-                    this._workerMirrorState.errors === errors
-                ) {
-                    this.resetWorkerMirrorState();
-                }
+            this._workerMirrorState = {
+                kind: 'broken',
+                errors: new Map<string, Error>([[documentId, error]])
             };
-            this._workerMirrorState = { kind: 'broken', errors };
         }
         fontCompilation?.setWorkerCacheDocumentReady(false);
     }
@@ -1477,9 +1484,7 @@ class FontManager {
         this.coveredSparseHydrationState = null;
         this.localSparseHydrator = null;
         this.isExternalReloading = false;
-        this.pendingDebugEditingFontSaveAfterDrag = false;
         this.pendingBabelfontJsonSyncAfterDrag = false;
-        this.pendingCommittedKeyboardDriftCheckAfterDrag = false;
         this.workerCacheUpdatePromise = null;
         this.forceFullEditingCacheRefresh = false;
         this.lastEditingCompileSkippedNotReady = false;
@@ -2624,9 +2629,7 @@ class FontManager {
         this.lastAppliedEditingRevision = -1;
         this.pendingFusedPreviewOverlay = null;
         this._stagedLinkedPreview = null;
-        this.pendingDebugEditingFontSaveAfterDrag = false;
         this.pendingBabelfontJsonSyncAfterDrag = false;
-        this.pendingCommittedKeyboardDriftCheckAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
         this.editingCompileContextsByRevision.clear();
         this._validatedFontSerialization = null;
@@ -5349,11 +5352,8 @@ class FontManager {
                     isOutlineDragActive
                 }
             );
-            if (isOutlineDragActive && !isAuthoritativeCommittedCompile) {
-                this.pendingDebugEditingFontSaveAfterDrag = true;
-            } else {
+            if (!isOutlineDragActive || isAuthoritativeCommittedCompile) {
                 this.saveEditingFontToFileSystem();
-                this.pendingDebugEditingFontSaveAfterDrag = false;
             }
             timelineSpanEnd(debugSaveSpanId);
 

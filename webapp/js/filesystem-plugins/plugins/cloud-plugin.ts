@@ -259,6 +259,22 @@ export class CloudSessionMissingError extends CloudWalPersistError {
     }
 }
 
+export type ResidentClosureState =
+    | { kind: 'idle' }
+    | {
+          kind: 'scheduled';
+          attempt: number;
+          timer: number;
+      }
+    | {
+          kind: 'running';
+          attempt: number;
+      }
+    | {
+          kind: 'exhausted-offline';
+          attempts: number;
+      };
+
 export class CloudPlugin extends FilesystemPlugin {
     private _cloudAdapter: CloudAdapter | null = null;
     private _liveSession: CloudLiveSession | null = null;
@@ -369,8 +385,69 @@ export class CloudPlugin extends FilesystemPlugin {
     private _glyphCatchUpListener: CommittedChangeListener | null = null;
     private _residentClosureListener: CommittedChangeListener | null = null;
     private _catalogClosureListener: (() => void) | null = null;
-    private _residentClosureTimer: number | null = null;
-    private _residentClosureAttempt = 0;
+    private _residentClosureOnlineListener: (() => void) | null = null;
+    private _residentClosureState: ResidentClosureState = { kind: 'idle' };
+
+    /** Read-only view of the sparse resident-closure hydration lifecycle. */
+    get residentClosureState(): ResidentClosureState {
+        return this._residentClosureState;
+    }
+
+    private _transitionResidentClosure(next: ResidentClosureState): void {
+        const prev = this._residentClosureState;
+        if (prev === next) {
+            return;
+        }
+        if (prev.kind === 'scheduled') {
+            const keptTimer =
+                next.kind === 'scheduled' && next.timer === prev.timer;
+            if (!keptTimer) {
+                window.clearTimeout(prev.timer);
+            }
+        }
+        this._residentClosureState = next;
+    }
+
+    private get _residentClosureTimer(): number | null {
+        return this._residentClosureState.kind === 'scheduled'
+            ? this._residentClosureState.timer
+            : null;
+    }
+
+    private get _residentClosureAttempt(): number {
+        const state = this._residentClosureState;
+        switch (state.kind) {
+            case 'idle':
+                return 0;
+            case 'scheduled':
+            case 'running':
+                return state.attempt;
+            case 'exhausted-offline':
+                return state.attempts;
+        }
+    }
+
+    private set _residentClosureAttempt(attempt: number) {
+        if (attempt <= 0) {
+            if (this._residentClosureState.kind === 'exhausted-offline') {
+                this._transitionResidentClosure({ kind: 'idle' });
+            } else if (
+                this._residentClosureState.kind === 'scheduled' ||
+                this._residentClosureState.kind === 'running'
+            ) {
+                this._residentClosureState.attempt = 0;
+            }
+            return;
+        }
+        if (
+            this._residentClosureState.kind === 'scheduled' ||
+            this._residentClosureState.kind === 'running'
+        ) {
+            this._residentClosureState.attempt = attempt;
+        } else if (this._residentClosureState.kind === 'exhausted-offline') {
+            this._residentClosureState.attempts = attempt;
+        }
+    }
     private _writeClosureHydrations = new Set<string>();
     /** Last write-closure hydration attempt per glyph, so canMutate does not refetch in a loop. */
     private _writeClosureAttemptAt = new Map<string, number>();
@@ -1769,11 +1846,14 @@ export class CloudPlugin extends FilesystemPlugin {
             );
             this._catalogClosureListener = null;
         }
-        this._residentClosureAttempt = 0;
-        if (this._residentClosureTimer !== null) {
-            window.clearTimeout(this._residentClosureTimer);
-            this._residentClosureTimer = null;
+        if (this._residentClosureOnlineListener) {
+            window.removeEventListener(
+                'online',
+                this._residentClosureOnlineListener
+            );
+            this._residentClosureOnlineListener = null;
         }
+        this._transitionResidentClosure({ kind: 'idle' });
         this._glyphCatchUpStates.clear();
         (previousBridge ?? window.patchSyncEngine)?.clearGlyphCatchUps?.();
         if (this._glyphCatchUpRetryTimer !== null) {
@@ -1874,8 +1954,7 @@ export class CloudPlugin extends FilesystemPlugin {
             ) {
                 return;
             }
-            this._residentClosureAttempt = 0;
-            this._scheduleResidentClosureHydration();
+            this._scheduleResidentClosureHydration(0);
         };
         (
             bridge as PatchSyncEngine & {
@@ -1968,7 +2047,10 @@ export class CloudPlugin extends FilesystemPlugin {
                     if (changed.length) {
                         this._enqueueGlyphCatchUp(
                             changed,
-                            { includeUnloaded: true },
+                            {
+                                includeUnloaded:
+                                    bridge.hasSparseWorkingSet?.() !== true
+                            },
                             tokenMap
                         );
                     }
@@ -1977,13 +2059,16 @@ export class CloudPlugin extends FilesystemPlugin {
                 this._catchUpFromCoreRevisionMap();
             }) ?? null;
         this._catalogClosureListener = () => {
-            this._residentClosureAttempt = 0;
-            this._scheduleResidentClosureHydration();
+            this._scheduleResidentClosureHydration(0);
         };
         window.addEventListener(
             'cloud-catalog-resident-closure',
             this._catalogClosureListener
         );
+        this._residentClosureOnlineListener = () => {
+            this._resumeResidentClosureIfRecoverable();
+        };
+        window.addEventListener('online', this._residentClosureOnlineListener);
         this._recomputeActiveAssetSize();
         this._catchUpMissingCatalogGlyphs();
     }
@@ -2707,7 +2792,7 @@ export class CloudPlugin extends FilesystemPlugin {
      * composite, a new base, or a new GSUB alternate of those seeds is fetched.
      * Linked windows leave fetching to the main window.
      */
-    private _scheduleResidentClosureHydration(): void {
+    private _scheduleResidentClosureHydration(attemptOverride?: number): void {
         if (window.windowRole?.isLinkedWindow?.()) {
             return;
         }
@@ -2715,14 +2800,32 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!bridge?.hasSparseWorkingSet?.()) {
             return;
         }
-        if (this._residentClosureTimer !== null) {
-            window.clearTimeout(this._residentClosureTimer);
-        }
-        const delay = Math.min(2000, 250 * 2 ** this._residentClosureAttempt);
-        this._residentClosureTimer = window.setTimeout(() => {
-            this._residentClosureTimer = null;
-            void this._hydrateResidentClosure();
+        const attempt = attemptOverride ?? this._residentClosureAttempt;
+        const delay = Math.min(2000, 250 * 2 ** attempt);
+        let scheduled: Extract<ResidentClosureState, { kind: 'scheduled' }>;
+        const timer = window.setTimeout(() => {
+            if (this._residentClosureState !== scheduled) {
+                return;
+            }
+            void this._hydrateResidentClosure(attempt);
         }, delay);
+        scheduled = {
+            kind: 'scheduled',
+            attempt,
+            timer
+        };
+        this._transitionResidentClosure(scheduled);
+    }
+
+    private _resumeResidentClosureIfRecoverable(): void {
+        const state = this._residentClosureState;
+        if (
+            state.kind === 'exhausted-offline' ||
+            (state.kind === 'scheduled' && state.attempt > 0)
+        ) {
+            this._transitionResidentClosure({ kind: 'idle' });
+            this._scheduleResidentClosureHydration(0);
+        }
     }
 
     private _residentWorkingGlyphNames(bridge: PatchSyncEngine): string[] {
@@ -2765,39 +2868,58 @@ export class CloudPlugin extends FilesystemPlugin {
         return [...names];
     }
 
-    private async _hydrateResidentClosure(): Promise<void> {
+    private async _hydrateResidentClosure(attempt = 0): Promise<void> {
         if (window.windowRole?.isLinkedWindow?.()) {
+            this._transitionResidentClosure({ kind: 'idle' });
             return;
         }
         const bridge = window.patchSyncEngine;
         if (!bridge?.hasSparseWorkingSet?.()) {
+            this._transitionResidentClosure({ kind: 'idle' });
             return;
         }
         const glyphNames = this._residentWorkingGlyphNames(bridge);
         if (!glyphNames.length) {
+            this._transitionResidentClosure({ kind: 'idle' });
             return;
         }
+        const running: Extract<ResidentClosureState, { kind: 'running' }> = {
+            kind: 'running',
+            attempt
+        };
+        this._transitionResidentClosure(running);
         try {
             await this.ensureSparseHydration({
                 glyphNames,
                 purpose: 'ui'
             });
-            if (this._activeAssetId && window.patchSyncEngine === bridge) {
-                this._residentClosureAttempt = 0;
+            if (
+                this._activeAssetId &&
+                window.patchSyncEngine === bridge &&
+                this._residentClosureState === running
+            ) {
+                this._transitionResidentClosure({ kind: 'idle' });
             }
         } catch (error) {
-            if (!this._activeAssetId || window.patchSyncEngine !== bridge) {
+            if (
+                !this._activeAssetId ||
+                window.patchSyncEngine !== bridge ||
+                this._residentClosureState !== running
+            ) {
                 return;
             }
             console.warn(
                 'CloudPlugin: resident closure hydration failed',
                 error
             );
-            if (this._residentClosureAttempt >= 40) {
+            if (attempt >= 40) {
+                this._transitionResidentClosure({
+                    kind: 'exhausted-offline',
+                    attempts: attempt
+                });
                 return;
             }
-            this._residentClosureAttempt += 1;
-            this._scheduleResidentClosureHydration();
+            this._scheduleResidentClosureHydration(attempt + 1);
         }
     }
 
@@ -2926,8 +3048,17 @@ export class CloudPlugin extends FilesystemPlugin {
             this.activeAssetId === assetId &&
             window.patchSyncEngine === bridge;
         bridge.refreshOwnedCatalogFromYDoc?.();
+        const shallowCoreJson =
+            typeof bridge.getDocumentInstance === 'function'
+                ? this._shallowFontJsonForGlyphs([])
+                : null;
         const fontJson =
-            this._currentFontJson() || getCloudFontJsonFromBridge(bridge) || {};
+            (shallowCoreJson && catalogFromCoreJson(shallowCoreJson)
+                ? shallowCoreJson
+                : null) ||
+            this._currentFontJson() ||
+            getCloudFontJsonFromBridge(bridge) ||
+            {};
         const owned = catalogFromCoreJson(fontJson);
         if (!owned) {
             return [];
@@ -3400,6 +3531,63 @@ export class CloudPlugin extends FilesystemPlugin {
         }
     }
 
+    private _shallowFontJsonForGlyphs(
+        glyphNames: Iterable<string>
+    ): Record<string, unknown> | null {
+        const currentFont = (
+            window as Window & {
+                fontManager?: {
+                    currentFont?: {
+                        fontModel?: {
+                            resolveGlyphView?: (
+                                name: string
+                            ) => { toJSON?: () => unknown } | undefined;
+                            format_specific?: Record<string, unknown>;
+                            features?: { toJSON?: () => unknown };
+                        };
+                        babelfontData?: Record<string, unknown>;
+                    };
+                };
+            }
+        ).fontManager?.currentFont;
+        const model = currentFont?.fontModel;
+        const base =
+            currentFont?.babelfontData &&
+            typeof currentFont.babelfontData === 'object'
+                ? currentFont.babelfontData
+                : null;
+        if (!model || typeof model.resolveGlyphView !== 'function' || !base) {
+            return null;
+        }
+        const names = [...new Set(glyphNames)].filter(Boolean);
+        const glyphs: Array<Record<string, unknown>> = [];
+        for (const name of names) {
+            const view = model.resolveGlyphView(name);
+            if (!view || typeof view.toJSON !== 'function') {
+                return null;
+            }
+            const raw = view.toJSON();
+            if (!raw || typeof raw !== 'object') {
+                return null;
+            }
+            glyphs.push(raw as Record<string, unknown>);
+        }
+        const formatSpecific =
+            model.format_specific && typeof model.format_specific === 'object'
+                ? model.format_specific
+                : (base.format_specific as Record<string, unknown> | undefined);
+        const features =
+            model.features && typeof model.features.toJSON === 'function'
+                ? model.features.toJSON()
+                : base.features;
+        return {
+            ...base,
+            ...(formatSpecific ? { format_specific: formatSpecific } : {}),
+            ...(features !== undefined ? { features } : {}),
+            glyphs
+        };
+    }
+
     private _currentFontJson(): Record<string, unknown> | null {
         const currentFont = (window as any).fontManager?.currentFont;
         const model = currentFont?.fontModel;
@@ -3671,14 +3859,27 @@ export class CloudPlugin extends FilesystemPlugin {
     ): void {
         let cachedFontJson = initialFontJson;
         while (this._pendingCatalogProjection) {
-            const fontJson = cachedFontJson ?? this._currentFontJson();
-            cachedFontJson = undefined;
-            if (!fontJson) {
-                this._pendingCatalogProjection = null;
-                break;
-            }
             const pending = this._pendingCatalogProjection;
             this._pendingCatalogProjection = null;
+            const canUseShallowFontJson =
+                !cachedFontJson &&
+                !pending.catalogFullRebuild &&
+                pending.deletedGlyphIds.size === 0 &&
+                Object.keys(pending.addedGlyphIds).length === 0 &&
+                (!pending.catalogDirty || pending.catalogGlyphs.size > 0);
+            const fontJson =
+                cachedFontJson ??
+                (canUseShallowFontJson
+                    ? this._shallowFontJsonForGlyphs([
+                          ...pending.catalogGlyphs,
+                          ...pending.depsGlyphs
+                      ])
+                    : null) ??
+                this._currentFontJson();
+            cachedFontJson = undefined;
+            if (!fontJson) {
+                break;
+            }
             this._isSyncingCatalog = true;
             try {
                 if (pending.catalogDirty) {
@@ -4625,6 +4826,9 @@ export class CloudPlugin extends FilesystemPlugin {
                     !window.windowRole?.isLinkedWindow?.()
                 ) {
                     this._offlineEditLimit.noteStatus(status);
+                    if (status === 'connected') {
+                        this._resumeResidentClosureIfRecoverable();
+                    }
                 }
             },
             onPendingSyncCountChange: (count) => {
