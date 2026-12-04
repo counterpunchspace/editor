@@ -969,6 +969,10 @@ export const cloudPluginCatchUpMethods = {
                         bridge.isEmptyGlyphDocument?.(target.documentId) ===
                             true)
                 ) {
+                    bridge.noteGlyphRevisionFetched?.(
+                        target.documentId.slice('glyph:'.length),
+                        target.expectedRevision
+                    );
                     return skip(target, 'deleted');
                 }
                 // The open glyph’s synced socket already receives every

@@ -466,4 +466,30 @@ describe('Cycle 48 cloud-collab audit fixes', () => {
         });
         adapter.disconnect();
     });
+
+    test('deleted+empty glyph skip clears awaited revision pin via noteGlyphRevisionFetched', () => {
+        const noteGlyphRevisionFetched = jest.fn();
+        const catchUpDocuments = jest.fn().mockResolvedValue([]);
+        const plugin = new CloudPlugin();
+        plugin._activeAssetSizeBridge = {
+            isDeletedGlyphDocument: (docId) => docId === 'glyph:g-del',
+            hasResidentGlyphDocument: (docId) => docId === 'glyph:g-del',
+            isEmptyGlyphDocument: (docId) => docId === 'glyph:g-del',
+            noteGlyphRevisionFetched,
+            listGlyphRevisionTokens: () => [
+                { glyphId: 'g-del', revision: 'rev-pre-tombstone' }
+            ]
+        };
+        plugin._liveSession = {
+            hasSyncedLiveDocument: () => false,
+            catchUpDocuments
+        };
+
+        plugin._enqueueGlyphCatchUp(['g-del'], { includeUnloaded: true });
+        expect(catchUpDocuments).not.toHaveBeenCalled();
+        expect(noteGlyphRevisionFetched).toHaveBeenCalledWith(
+            'g-del',
+            'rev-pre-tombstone'
+        );
+    });
 });
