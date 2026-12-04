@@ -9324,8 +9324,8 @@ test.describe('cloud collaboration fuzz', () => {
                             'Fuzz sign-out queued HTTP edit',
                             null,
                             {
-                                compileChangeSource: 'width-edit',
-                                compileEditType: 'width'
+                                compileChangeSource: 'keyboard-sidebearing',
+                                compileEditType: null
                             }
                         );
                         try {
