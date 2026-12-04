@@ -4581,17 +4581,22 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     const before = flatten(snapshot);
                     const offlineOutline = outlineEdit('o');
+                    const offlineAnchor = anchorEdit('o');
                     await ownerSecondContext.setOffline(true);
                     try {
                         await applyFuzzEdit(ownerSecondPage, offlineOutline, {
                             awaitCloud: false
                         });
-                        await applyFuzzEdit(ownerSecondPage, anchorEdit('o'), {
+                        await applyFuzzEdit(ownerSecondPage, offlineAnchor, {
                             awaitCloud: false
                         });
                         await applyFuzzEdit(
                             ownerSecondPage,
-                            { kind: 'undo', glyph: 'o', master: 'M1' },
+                            {
+                                kind: 'undo',
+                                glyph: 'o',
+                                master: offlineAnchor.master
+                            },
                             { awaitCloud: false }
                         );
                     } finally {
