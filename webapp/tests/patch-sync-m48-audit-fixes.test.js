@@ -172,6 +172,68 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 engine.destroy();
             }
         });
+
+        test('newer feed revision already present in glyph Y.Doc clears superseded awaiting-fetch entry unless late revision is pending', () => {
+            const engine = makeEngine(['A']);
+            try {
+                const glyphIdA = engine._glyphIdByName.get('A');
+                const docA = engine._wakeGlyphDoc(glyphIdA);
+
+                // 1. Linked window sees R1 in the revision feed before catch-up arrives.
+                engine.applyGlyphRevisionFeed(
+                    [{ glyphId: glyphIdA, revision: 'collab:1' }],
+                    { initial: false, hold: false }
+                );
+                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)).toBe(
+                    'collab:1'
+                );
+
+                // 2. Relayed catch-up advances the glyph Y.Doc straight to R2.
+                docA.transact(() => {
+                    docA.getMap(GLYPH_SYNC_MAP_KEY).set(
+                        GLYPH_SYNC_REVISION_KEY,
+                        'collab:2'
+                    );
+                }, 'system-remote');
+                engine._recordAppliedGlyphRevision(glyphIdA, 'collab:2');
+                // R1 is still pinned because liveToken is R2 !== R1.
+                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)).toBe(
+                    'collab:1'
+                );
+
+                // 3. When R2 arrives in the revision feed and is already in the doc,
+                //    the superseded R1 entry is cleared.
+                engine.applyGlyphRevisionFeed(
+                    [{ glyphId: glyphIdA, revision: 'collab:2' }],
+                    { initial: false, hold: false }
+                );
+                expect(engine._glyphRevisionsAwaitingFetch.has(glyphIdA)).toBe(
+                    false
+                );
+
+                // 4. If a late older revision is still pending fetch, a newer feed
+                //    revision must NOT clear awaiting-fetch prematurely.
+                engine._lateGlyphRevisionsAwaitingFetch.set(
+                    glyphIdA,
+                    'collab:0'
+                );
+                docA.transact(() => {
+                    docA.getMap(GLYPH_SYNC_MAP_KEY).set(
+                        GLYPH_SYNC_REVISION_KEY,
+                        'collab:3'
+                    );
+                }, 'system-remote');
+                engine.applyGlyphRevisionFeed(
+                    [{ glyphId: glyphIdA, revision: 'collab:3' }],
+                    { initial: false, hold: false }
+                );
+                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)).toBe(
+                    'collab:3'
+                );
+            } finally {
+                engine.destroy();
+            }
+        });
     });
 
     describe('SY-2: non-waking dormant syncRevision checks', () => {

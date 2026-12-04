@@ -6234,21 +6234,21 @@ export class PatchSyncEngine {
                 if (!changed.includes(item.glyphId)) {
                     changed.push(item.glyphId);
                 }
-                if (
-                    !own &&
-                    !initial &&
-                    !(
+                if (!own && !initial) {
+                    if (
                         this._hasHeldGlyphDoc(item.glyphId) &&
                         this.glyphHasCatchUpRevision(
                             glyphDocumentId(item.glyphId),
                             item.revision
                         )
-                    )
-                ) {
-                    this._glyphRevisionsAwaitingFetch.set(
-                        item.glyphId,
-                        item.revision
-                    );
+                    ) {
+                        this._glyphRevisionsAwaitingFetch.delete(item.glyphId);
+                    } else {
+                        this._glyphRevisionsAwaitingFetch.set(
+                            item.glyphId,
+                            item.revision
+                        );
+                    }
                 }
             } else if (
                 !own &&
