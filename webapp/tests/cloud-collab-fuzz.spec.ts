@@ -6227,7 +6227,10 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 const o2Token503Handler = async (route: any) => {
                     try {
-                        if (o2Token503Left > 0) {
+                        if (
+                            route.request().method() !== 'OPTIONS' &&
+                            o2Token503Left > 0
+                        ) {
                             o2Token503Left -= 1;
                             await route.fulfill({
                                 status: 503,
@@ -6295,6 +6298,7 @@ test.describe('cloud collaboration fuzz', () => {
                         let rebaselined = 0;
                         let nonCoreRebaselined = 0;
                         let staleClosed = 0;
+                        let staleClosedDocId: string | null = null;
                         let livenessTriggered = 0;
                         let ackTimeoutTriggered = 0;
                         if (adapters) {
@@ -6342,8 +6346,16 @@ test.describe('cloud collaboration fuzz', () => {
                                     );
                                     nonCoreRebaselined += 1;
                                 } else if (glyphAdapterCount === 1) {
+                                    if (
+                                        adapter._directConnection &&
+                                        session?._token
+                                    ) {
+                                        adapter._directConnection.token =
+                                            session._token;
+                                    }
                                     adapter._ws.close(4008, 'stale-access');
                                     staleClosed += 1;
+                                    staleClosedDocId = docId;
                                 } else if (
                                     glyphAdapterCount === 2 &&
                                     typeof adapter._checkLiveness === 'function'
@@ -6415,8 +6427,16 @@ test.describe('cloud collaboration fuzz', () => {
                                         adapter?._ws?.readyState ===
                                             WebSocket.OPEN
                                     ) {
+                                        if (
+                                            adapter._directConnection &&
+                                            session?._token
+                                        ) {
+                                            adapter._directConnection.token =
+                                                session._token;
+                                        }
                                         adapter._ws.close(4008, 'stale-access');
                                         staleClosed += 1;
+                                        staleClosedDocId = docId;
                                         break;
                                     }
                                 }
@@ -6426,6 +6446,7 @@ test.describe('cloud collaboration fuzz', () => {
                             rebaselined,
                             nonCoreRebaselined,
                             staleClosed,
+                            staleClosedDocId,
                             livenessTriggered,
                             ackTimeoutTriggered
                         };
@@ -6461,6 +6482,40 @@ test.describe('cloud collaboration fuzz', () => {
                         'after WS rebaseline-required & 4008',
                         180000
                     );
+                    // Wait for the 4008-closed adapter's reconnect timer to
+                    // fire `/room-token` (hitting our 1-shot 503) and return to
+                    // `live` BEFORE `finally` unroutes `o2Token503Handler`.
+                    await expect
+                        .poll(() => o2Token503Left, {
+                            timeout: 15000,
+                            intervals: [25, 50, 100, 150],
+                            message:
+                                'WS rebaseline/4008: transient room-token 503 fault fired'
+                        })
+                        .toBe(0);
+                    if (triggered.staleClosedDocId) {
+                        await expect
+                            .poll(
+                                () =>
+                                    ownerSecondPage.evaluate((docId) => {
+                                        const adapter = (
+                                            window as any
+                                        ).cloudPlugin?._liveSession?._adapters?.get?.(
+                                            docId
+                                        );
+                                        return (
+                                            adapter?.connectionLifecycleState
+                                                ?.kind ?? null
+                                        );
+                                    }, triggered.staleClosedDocId),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 150],
+                                    message: `WS rebaseline/4008: ${triggered.staleClosedDocId} returned to live after 4008 + room-token 503`
+                                }
+                            )
+                            .toBe('live');
+                    }
                 } finally {
                     await ownerSecondPage
                         .unroute(
