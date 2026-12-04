@@ -2782,12 +2782,39 @@ test.describe('cloud collaboration fuzz', () => {
                     wght
                 };
             };
-            const fontInfoEdit = (): FuzzEdit => ({
-                kind: 'font-info',
-                master: FUZZ_STATIONS[0].id,
-                field: pick(['designer', 'version', 'vendor'] as const),
-                value: 1 + Math.floor(random() * 999)
-            });
+            const fontInfoEdit = (): FuzzEdit => {
+                const field = pick(['designer', 'version', 'vendor'] as const);
+                let value = 1 + Math.floor(random() * 999);
+                const matchesCurrent = (candidate: number): boolean => {
+                    if (field === 'vendor') {
+                        return (
+                            snapshot?.info?.vendor ===
+                            `FZ${String(candidate % 100).padStart(2, '0')}`
+                        );
+                    }
+                    if (field === 'version') {
+                        const cur = snapshot?.info?.version as
+                            [number, number] | undefined;
+                        return (
+                            Array.isArray(cur) && cur[1] === candidate % 1000
+                        );
+                    }
+                    const curDesigner = (
+                        snapshot?.info?.designer as
+                            { dflt?: string } | undefined
+                    )?.dflt;
+                    return curDesigner === `Fuzz ${candidate}`;
+                };
+                if (matchesCurrent(value)) {
+                    value = (value % 999) + 1;
+                }
+                return {
+                    kind: 'font-info',
+                    master: FUZZ_STATIONS[0].id,
+                    field,
+                    value
+                };
+            };
 
             // Weight of each kind of edit; the first ten keep about half.
             const EDIT_TABLE: Array<{
