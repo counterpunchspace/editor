@@ -2488,10 +2488,14 @@ export class WindowSync {
     }
 
     /** The gesture is over; peers drop what the commit has not replaced. */
-    endLivePreview(): void {
+    endLivePreview(options?: { discardPending?: boolean }): void {
         const sender = this._livePreviewSender;
         const previewId = sender.kind === 'active' ? sender.previewId : null;
-        if (sender.kind === 'active' && !sender.committed) {
+        if (
+            sender.kind === 'active' &&
+            !sender.committed &&
+            !options?.discardPending
+        ) {
             this._livePreviewThrottle.flush();
         } else {
             this._livePreviewThrottle.cancel();

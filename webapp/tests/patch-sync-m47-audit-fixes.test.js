@@ -21,6 +21,7 @@ import {
 import { BrokenDocumentError, ClockGapError } from '../js/yjs-update-integrity';
 import { RecordListDragController, fontInfoManager } from '../js/font-info';
 import { recomposeStaleComposites } from '../js/change-bridge-init';
+import { OutlineEditor } from '../js/glyph-canvas/outline-editor';
 import {
     LAYOUT_MAP_KEY,
     LAYOUT_MOVED_FROM_KEY
@@ -435,6 +436,143 @@ describe('Cycle 47 sync audit fixes', () => {
                 ]);
             } finally {
                 window.fontManager = prevFontManager;
+            }
+        });
+    });
+
+    describe('Seed 50001 regression: keyboard nudge livePreviewSender cleanup', () => {
+        test('finishKeyboardPreviewCommit ends live preview and transitions sender to idle', () => {
+            const engine = new PatchSyncEngine('win-nudge-commit');
+            const ws = new WindowSync(engine, 'test-channel-nudge-commit');
+            const sent = [];
+            ws._send = (msg) => {
+                sent.push(msg);
+                return true;
+            };
+            const prevWindowSync = window.windowSync;
+            window.windowSync = ws;
+            try {
+                engine.initFromJson(makeFontJson());
+                ws.queueLivePreview({
+                    overlay: [],
+                    model: [],
+                    compile: null
+                });
+                expect(ws.livePreviewSenderState.kind).toBe('active');
+                const previewId = ws.livePreviewSenderState.previewId;
+
+                // Simulate commit marking sender committed before finishKeyboardPreviewCommit.
+                ws._dropPendingLivePreview();
+                expect(ws.livePreviewSenderState.kind).toBe('active');
+                expect(ws.livePreviewSenderState.committed).toBe(true);
+
+                const fakeEditor = {
+                    _pendingKeyboardPreviewCommit: {},
+                    _previewEditGuard: {},
+                    _metricsKeyEditedSide: null,
+                    _metricsKeyInteractionSide: null,
+                    _keyboardPreviewCommitInFlight: null,
+                    _keyboardSidebearingPreviewActive: false,
+                    _pendingSidebearingBboxCenterAnchorScreen: null,
+                    activeSidebearingDragLayout: null,
+                    _refreshAfterPreviewCommit: false
+                };
+                OutlineEditor.prototype.finishKeyboardPreviewCommit.call(
+                    fakeEditor
+                );
+
+                expect(ws.livePreviewSenderState).toEqual({ kind: 'idle' });
+                expect(
+                    sent.filter((m) => m.type === 'live-preview-end')
+                ).toEqual([
+                    expect.objectContaining({
+                        type: 'live-preview-end',
+                        previewId
+                    })
+                ]);
+            } finally {
+                window.windowSync = prevWindowSync;
+                ws.destroy();
+                engine.destroy();
+            }
+        });
+
+        test('abandonPendingKeyboardPreviewCommit discards pending throttled frame without flushing before live-preview-end', () => {
+            const engine = new PatchSyncEngine('win-nudge-abort');
+            const ws = new WindowSync(engine, 'test-channel-nudge-abort');
+            const sent = [];
+            ws._send = (msg) => {
+                sent.push(msg);
+                return true;
+            };
+            const prevWindowSync = window.windowSync;
+            window.windowSync = ws;
+            try {
+                engine.initFromJson(makeFontJson());
+                // First tick emits immediately; second tick is queued in throttle.
+                ws.queueLivePreview({
+                    overlay: [],
+                    model: [],
+                    compile: {
+                        changeSource: 'keyboard-anchor',
+                        editType: 'anchor'
+                    }
+                });
+                ws.queueLivePreview({
+                    overlay: [],
+                    model: [],
+                    compile: {
+                        changeSource: 'keyboard-anchor',
+                        editType: 'anchor'
+                    }
+                });
+                const previewCountBeforeAbort = sent.filter(
+                    (m) => m.type === 'live-preview'
+                ).length;
+                expect(previewCountBeforeAbort).toBe(1);
+                expect(ws.livePreviewSenderState.kind).toBe('active');
+                const previewId = ws.livePreviewSenderState.previewId;
+
+                const fakeEditor = {
+                    keyboardPreviewEditFunnel: {
+                        cancelPendingCommit: jest.fn()
+                    },
+                    finishKeyboardPreviewCommit:
+                        OutlineEditor.prototype.finishKeyboardPreviewCommit,
+                    _pendingKeyboardPreviewCommit: {},
+                    _previewEditGuard: {},
+                    _metricsKeyEditedSide: null,
+                    _metricsKeyInteractionSide: null,
+                    _keyboardPreviewCommitInFlight: null,
+                    _keyboardSidebearingPreviewActive: false,
+                    _pendingSidebearingBboxCenterAnchorScreen: null,
+                    activeSidebearingDragLayout: null,
+                    _refreshAfterPreviewCommit: false
+                };
+                OutlineEditor.prototype.abandonPendingKeyboardPreviewCommit.call(
+                    fakeEditor
+                );
+
+                expect(
+                    fakeEditor.keyboardPreviewEditFunnel.cancelPendingCommit
+                ).toHaveBeenCalledTimes(1);
+                expect(ws.livePreviewSenderState).toEqual({ kind: 'idle' });
+                // Trailing throttled preview must NOT have been flushed on abort.
+                expect(
+                    sent.filter((m) => m.type === 'live-preview').length
+                ).toBe(previewCountBeforeAbort);
+                expect(
+                    sent.filter((m) => m.type === 'live-preview-end')
+                ).toEqual([
+                    expect.objectContaining({
+                        type: 'live-preview-end',
+                        previewId
+                    })
+                ]);
+            } finally {
+                window.windowSync = prevWindowSync;
+                ws.destroy();
+                engine.destroy();
             }
         });
     });

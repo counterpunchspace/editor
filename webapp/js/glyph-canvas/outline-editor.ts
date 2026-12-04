@@ -4778,7 +4778,7 @@ export class OutlineEditor {
                 if (wrote) {
                     this.verifyPreviewEditCommitted('debounced-commit');
                 }
-                this.finishKeyboardPreviewCommit();
+                this.finishKeyboardPreviewCommit({ discardPending: !wrote });
             }
         })();
 
@@ -4858,7 +4858,7 @@ export class OutlineEditor {
             if (wrote) {
                 this.verifyPreviewEditCommitted(reason);
             }
-            this.finishKeyboardPreviewCommit();
+            this.finishKeyboardPreviewCommit({ discardPending: !wrote });
         }
         return wrote;
     }
@@ -4923,14 +4923,21 @@ export class OutlineEditor {
     }
 
     /** Clear the keyboard preview state after a commit, written or not. */
-    private finishKeyboardPreviewCommit(): void {
+    private finishKeyboardPreviewCommit(options?: {
+        discardPending?: boolean;
+    }): void {
         this._pendingKeyboardPreviewCommit = null;
         this._previewEditGuard = null;
         this._metricsKeyEditedSide = null;
         this._metricsKeyInteractionSide = null;
         // Preserve the compile-facing overlay across the logical Yjs
         // commit. It is replaced by the next preview generation and
-        // never mutates either Yjs document.
+        // never mutates either Yjs document. Still end the linked-window
+        // live-preview sender so peers receive `live-preview-end` and the
+        // sender state returns to `idle`.
+        window.windowSync?.endLivePreview?.(
+            options?.discardPending ? { discardPending: true } : undefined
+        );
         this._keyboardPreviewCommitInFlight = null;
         this._keyboardSidebearingPreviewActive = false;
         this._pendingSidebearingBboxCenterAnchorScreen = null;
@@ -4950,7 +4957,7 @@ export class OutlineEditor {
     /** Drop a pending edit that cannot be written (already reported). */
     private abandonPendingKeyboardPreviewCommit(): void {
         this.keyboardPreviewEditFunnel.cancelPendingCommit();
-        this.finishKeyboardPreviewCommit();
+        this.finishKeyboardPreviewCommit({ discardPending: true });
     }
 
     private previewEditModelDrawing(): object | null {
