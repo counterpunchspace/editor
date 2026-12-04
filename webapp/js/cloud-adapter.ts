@@ -2119,8 +2119,6 @@ export class CloudAdapter implements FileSystemAdapter {
         );
         this._requeueUnackedOutboxPackets();
 
-        const shownIds = this._shownCollaborationIds();
-
         // The document may not hold the room's state yet (it loads after
         // this): a row that builds on an acknowledged edit of this window
         // waits for it instead of meeting a gap. Rows apply in WAL order;
@@ -2135,7 +2133,7 @@ export class CloudAdapter implements FileSystemAdapter {
             {
                 final: false,
                 stage: 'restore',
-                apply: (row) => this._applyUnsentRowToBridge(row, shownIds)
+                apply: (row) => this._applyUnsentRowToBridge(row)
             }
         );
 
@@ -2160,12 +2158,11 @@ export class CloudAdapter implements FileSystemAdapter {
         if (!this._unsentRowsAwaitingRoomState.length || !this._bridge) {
             return;
         }
-        const shownIds = this._shownCollaborationIds();
         try {
             this._applyUnsentRows([], {
                 final: options.final ?? true,
                 stage: options.stage ?? 'catch-up',
-                apply: (row) => this._applyUnsentRowToBridge(row, shownIds)
+                apply: (row) => this._applyUnsentRowToBridge(row)
             });
         } catch (err) {
             this._failDocument(
@@ -2175,53 +2172,21 @@ export class CloudAdapter implements FileSystemAdapter {
         }
     }
 
-    private _shownCollaborationIds(): Set<string> {
-        const bridge = this._bridge as
-            | (PatchSyncEngine & {
-                  getCollaborationLog?: () => Array<{ id?: string }>;
-              })
-            | null;
-        return new Set(
-            bridge
-                ?.getCollaborationLog?.()
-                ?.map((item) => item.id)
-                .filter((item): item is string => typeof item === 'string') ??
-                []
-        );
-    }
-
-    private _applyUnsentRowToBridge(
-        row: CloudOutboundUpdatePacket,
-        shownIds?: Set<string>
-    ): void {
-        const bridge = this._bridge as
-            | (PatchSyncEngine & {
-                  getCollaborationLog?: () => Array<{ id?: string }>;
-              })
-            | null;
+    private _applyUnsentRowToBridge(row: CloudOutboundUpdatePacket): void {
+        const bridge = this._bridge;
         if (!bridge) {
             return;
         }
-        const id = row.clientTransactionId;
-        const shown =
-            !!id &&
-            (shownIds
-                ? shownIds.has(id)
-                : !!bridge
-                      .getCollaborationLog?.()
-                      ?.some((item) => item.id === id));
+        // Always pass the row's collaboration envelope so `applyRemoteUpdate`
+        // has the semantic metadata it requires for non-noop updates;
+        // `PatchSyncEngine._appendCollaborationLogItems` deduplicates by id.
         bridge.applyRemoteUpdate(
             row.update,
             undefined,
-            row.collaborationMessage && !shown
-                ? [row.collaborationMessage]
-                : [],
+            row.collaborationMessage ? [row.collaborationMessage] : [],
             this._documentId,
             { captureInUndo: false }
         );
-        if (id && shownIds) {
-            shownIds.add(id);
-        }
     }
 
     /**
@@ -2851,12 +2816,11 @@ export class CloudAdapter implements FileSystemAdapter {
         // The room's complete state is in: rows that waited for it apply
         // now, before any live frame. One that still does not fit is a gap.
         if (this._unsentRowsAwaitingRoomState.length) {
-            const shownIds = this._shownCollaborationIds();
             try {
                 this._applyUnsentRows([], {
                     final: true,
                     stage: 'initial-sync',
-                    apply: (row) => this._applyUnsentRowToBridge(row, shownIds)
+                    apply: (row) => this._applyUnsentRowToBridge(row)
                 });
             } catch (err) {
                 this._failDocument(

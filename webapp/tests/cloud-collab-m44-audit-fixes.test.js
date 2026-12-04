@@ -5,12 +5,15 @@ import * as Y from 'yjs';
 import { CloudAdapter } from '../js/cloud-adapter';
 import {
     catchUpCloudDocument,
+    importCollaborationMessageHistory,
     mergeContiguousTailUpdates,
     planOutboundPartsOrThrow,
     publishCloudDocumentUpdate
 } from '../js/cloud-adapter-support';
 import { CloudLiveSession } from '../js/cloud-live-session';
 import { CloudPlugin } from '../js/filesystem-plugins/plugins/cloud-plugin';
+import { PatchSyncEngine } from '../js/patch-sync-engine';
+import { collaborationMessageKey } from '../js/collaboration-message';
 import { OUTBOUND_METADATA_BUDGET_BYTES } from '../js/cloud-envelope-budget';
 import { MAX_YJS_PACKET_BYTES } from '../js/generated/collab-protocol-limits';
 
@@ -529,5 +532,89 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
             window.fontManager = prevFontManager;
             session.disconnect();
         }
+    });
+
+    test('Seed 47003: waiting WAL row whose txId is already in collaborationLog via importCollaborationMessageHistory applies cleanly without MetadataFreeRemoteUpdateError or duplicate log entry', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'M1', name: 'Regular', location: { wght: 400 } }],
+            names: { familyName: { dflt: 'Before' } },
+            glyphOrder: ['a'],
+            glyphs: [
+                {
+                    id: 'id-a',
+                    name: 'a',
+                    codepoints: [97],
+                    layers: [
+                        {
+                            id: 'L1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: []
+                        }
+                    ]
+                }
+            ]
+        };
+
+        // Author window creates a real font-core Yjs update + collaboration envelope.
+        const author = new PatchSyncEngine('author-win');
+        author.initFromJson(JSON.parse(JSON.stringify(fontJson)));
+        const baselineCore = author.encodeDocumentState('font-core');
+        let capturedUpdate = null;
+        let capturedEnvelope = null;
+        author.onLocalUpdate((update, envelope) => {
+            if (!capturedUpdate) {
+                capturedUpdate = update;
+                capturedEnvelope = envelope;
+            }
+        });
+        author.recordChange([], 'upm', 1000, 1200);
+        expect(capturedUpdate).toBeInstanceOf(Uint8Array);
+        expect(capturedEnvelope).toBeTruthy();
+
+        // Reopened window starts from baseline font-core (without author's offline edit).
+        const reopened = new PatchSyncEngine('reopened-win');
+        reopened.applyFullState(baselineCore);
+        expect(reopened.getFontJsonSnapshot().upm).toBe(1000);
+
+        // Sync-response imports _pendingDurabilityMessages (containing the waiting WAL row's envelope)
+        // into reopened._collaborationLog BEFORE _finishInitialSyncAfterPages replays _unsentRowsAwaitingRoomState.
+        importCollaborationMessageHistory(reopened, [], [capturedEnvelope]);
+        const txId = collaborationMessageKey(capturedEnvelope);
+        expect(
+            reopened.getCollaborationLog().filter((item) => item.id === txId)
+        ).toHaveLength(1);
+
+        const adapter = new CloudAdapter({
+            assetId: 'asset-seed-47003',
+            websiteBaseUrl: 'https://example.test',
+            documentId: 'font-core'
+        });
+        adapter._bridge = reopened;
+        adapter._unsentRowsAwaitingRoomState = [
+            {
+                update: capturedUpdate,
+                clientTransactionId: txId,
+                collaborationMessage: capturedEnvelope
+            }
+        ];
+
+        // Must apply cleanly (no MetadataFreeRemoteUpdateError) and keep collaborationLog deduplicated.
+        expect(() =>
+            adapter.applyUnsentRowsAwaitingRoomState({
+                final: true,
+                stage: 'initial-sync'
+            })
+        ).not.toThrow();
+        expect(adapter.connectionLifecycleState.kind).not.toBe('stopped');
+        expect(reopened.getFontJsonSnapshot().upm).toBe(1200);
+        expect(
+            reopened.getCollaborationLog().filter((item) => item.id === txId)
+        ).toHaveLength(1);
+
+        adapter.disconnect();
+        author.destroy();
+        reopened.destroy();
     });
 });

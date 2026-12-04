@@ -4409,12 +4409,6 @@ export class CloudLiveSession {
                 state: record.state
             }))
         });
-        const shownIds = new Set<string>();
-        for (const item of this._options.bridge.getCollaborationLog?.() ?? []) {
-            if (typeof item?.id === 'string') {
-                shownIds.add(item.id);
-            }
-        }
         const restoredDocuments = new Set<string>();
         for (const record of records) {
             if (!record.documentId.startsWith('glyph:')) {
@@ -4448,7 +4442,7 @@ export class CloudLiveSession {
             );
         }
         for (const documentId of restoredDocuments) {
-            this._flushWalRowsAwaitingStateForReplay(documentId, shownIds);
+            this._flushWalRowsAwaitingStateForReplay(documentId);
         }
         this._pumpHttpPublishQueue();
     }
@@ -4683,10 +4677,7 @@ export class CloudLiveSession {
         return true;
     }
 
-    private _flushWalRowsAwaitingStateForReplay(
-        documentId: string,
-        shownIds: Set<string>
-    ): void {
+    private _flushWalRowsAwaitingStateForReplay(documentId: string): void {
         // Caught up from the room moments ago in this barrier: the glyph
         // holds the room's complete state, so a row that still does not fit
         // is a real gap (the gate marks the glyph broken). Otherwise the
@@ -4695,8 +4686,7 @@ export class CloudLiveSession {
         try {
             this._applyWalRowsAwaitingState(documentId, {
                 final,
-                stage: final ? 'replay-after-catch-up' : 'replay',
-                shownIds
+                stage: final ? 'replay-after-catch-up' : 'replay'
             });
         } catch (error) {
             if (!final) {
@@ -4730,7 +4720,7 @@ export class CloudLiveSession {
      */
     private _applyWalRowsAwaitingState(
         documentId: string,
-        options: { final: boolean; stage: string; shownIds?: Set<string> }
+        options: { final: boolean; stage: string }
     ): void {
         const rows = this._walRowsAwaitingState.get(documentId);
         if (!rows?.length) {
@@ -4747,26 +4737,19 @@ export class CloudLiveSession {
         ) {
             return;
         }
-        const shownIds = options.shownIds ?? new Set<string>();
-        if (!options.shownIds) {
-            for (const item of bridge.getCollaborationLog?.() ?? []) {
-                if (typeof item?.id === 'string') {
-                    shownIds.add(item.id);
-                }
-            }
-        }
+        // Always pass the record's collaboration envelope so `applyRemoteUpdate`
+        // has the semantic metadata it requires for non-noop updates;
+        // `PatchSyncEngine._appendCollaborationLogItems` deduplicates by id.
         const apply = (record: CloudWalRecord, update?: Uint8Array): void => {
             bridge.applyRemoteUpdate(
                 update ?? walUpdateBytes(record),
                 undefined,
-                record.collaborationMessage &&
-                    !shownIds.has(record.clientTransactionId)
+                record.collaborationMessage
                     ? [record.collaborationMessage]
                     : [],
                 documentId,
                 { captureInUndo: false }
             );
-            shownIds.add(record.clientTransactionId);
         };
         const result = applyUnsentRowsInOrder(rows, {
             documentId,

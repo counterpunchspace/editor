@@ -483,7 +483,9 @@ describe('Mega-Round 16 cloud-collab audit fixes (#1057)', () => {
         );
         wal.close();
 
-        // CloudAdapter.applyUnsentRowsAwaitingRoomState builds shownIds once per batch.
+        // CloudAdapter.applyUnsentRowsAwaitingRoomState always forwards the
+        // row's collaboration envelope (never stripping metadata when txId is
+        // already in getCollaborationLog; PatchSyncEngine deduplicates by id).
         const adapter = new CloudAdapter({
             assetId: 'asset-1',
             websiteBaseUrl: 'https://editor.example',
@@ -515,9 +517,11 @@ describe('Mega-Round 16 cloud-collab audit fixes (#1057)', () => {
         ];
 
         adapter.applyUnsentRowsAwaitingRoomState({ final: false });
-        expect(getCollaborationLog).toHaveBeenCalledTimes(1);
+        expect(getCollaborationLog).not.toHaveBeenCalled();
         expect(applyRemoteUpdate).toHaveBeenCalledTimes(2);
-        expect(applyRemoteUpdate.mock.calls[0][2]).toEqual([]);
+        expect(applyRemoteUpdate.mock.calls[0][2]).toEqual([
+            { transactionId: 'tx-1', changes: [] }
+        ]);
         expect(applyRemoteUpdate.mock.calls[1][2]).toEqual([
             { transactionId: 'tx-2', changes: [] }
         ]);

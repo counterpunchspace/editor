@@ -4591,11 +4591,31 @@ export function compareBinaryWithModel(
         );
     const advanceTolerance = (location: Location) =>
         isDefault(location) ? 0.5 : 1;
+    // OpenType `hmtx.advanceWidth` is `uint16 >= 0`: when a glyph's default
+    // station has a negative model width, `fontc` clamps `hmtx` to 0 while
+    // `HVAR` stores deltas relative to the unclamped model, shifting every
+    // non-default location by `-defaultWidth` (seed 47001).
+    const defaultClampShiftFor = (
+        stations: Record<string, ModelDrawingFacts>,
+        nonspacing: boolean | undefined
+    ): number => {
+        if (nonspacing) return 0;
+        const defaultDrawing = Object.values(stations).find((d) =>
+            isDefault(d.location)
+        );
+        return defaultDrawing && defaultDrawing.width < 0
+            ? -defaultDrawing.width
+            : 0;
+    };
 
     // Outlines and advances at every station and free drawing.
     for (const glyph of model.glyphs) {
         const gid = gidOfGlyph(glyph.name);
         if (gid === undefined) continue;
+        const defaultClampShift = defaultClampShiftFor(
+            glyph.stations,
+            glyph.nonspacing
+        );
         const parts: string[] = [];
         const check = (label: string, drawing: ModelDrawingFacts) => {
             const row = binary.outlines[locationKey(drawing.location)];
@@ -4604,8 +4624,10 @@ export function compareBinaryWithModel(
             const { contours: actual, sig, hash } = analyzeSvgPath(path);
             parts.push(`${label}:${advance}:${sig}#${hash}`);
             const width = glyph.nonspacing ? 0 : drawing.width;
+            const expectedAdvance = Math.max(0, width + defaultClampShift);
             if (
-                Math.abs(advance - width) > advanceTolerance(drawing.location)
+                Math.abs(advance - expectedAdvance) >
+                advanceTolerance(drawing.location)
             ) {
                 problems.push(
                     `${glyph.name} ${label}: advance ${advance}, model width ${width}`
@@ -4686,6 +4708,10 @@ export function compareBinaryWithModel(
                 continue;
             }
             const stationParts: string[] = [];
+            const variationClampShift = defaultClampShiftFor(
+                active.stations,
+                glyph.nonspacing
+            );
             for (const [stationId, drawing] of Object.entries(
                 active.stations
             )) {
@@ -4693,8 +4719,12 @@ export function compareBinaryWithModel(
                 if (!row) continue;
                 const [path, advance] = row[gid] ?? ['', 0];
                 const width = glyph.nonspacing ? 0 : drawing.width;
+                const expectedAdvance = Math.max(
+                    0,
+                    width + variationClampShift
+                );
                 if (
-                    Math.abs(advance - width) >
+                    Math.abs(advance - expectedAdvance) >
                     advanceTolerance(drawing.location)
                 ) {
                     problems.push(

@@ -1104,3 +1104,38 @@ describe('hashDocumentSetWithCache (SY-6)', () => {
         expect(calls).toHaveLength(0);
     });
 });
+
+describe('negative default-station width OpenType hmtx clamp (seed 47001)', () => {
+    it('accepts hmtx uint16 clamp to 0 and shifted HVAR non-default advances, and still flags wrong advances', () => {
+        const base = rawFacts();
+        base.model.glyphs[0].stations.M1.width = -7;
+        base.model.glyphs[0].stations.M2.width = 391;
+        base.binary.outlines['wght=100'] = [
+            ...base.binary.outlines['wght=100']
+        ];
+        base.binary.outlines['wght=900'] = [
+            ...base.binary.outlines['wght=900']
+        ];
+        base.binary.outlines['wght=100'][1] = ['', 0];
+        base.binary.outlines['wght=900'][1] = ['', 398];
+        expect(
+            compareBinaryWithModel(base, {}).problems.filter((p) =>
+                p.startsWith('a M')
+            )
+        ).toEqual([]);
+
+        // Unshifted M2 advance (391 instead of 398) must still fail.
+        const unshifted = JSON.parse(JSON.stringify(base));
+        unshifted.binary.outlines['wght=900'][1] = ['', 391];
+        expect(compareBinaryWithModel(unshifted, {}).problems).toContain(
+            'a M2: advance 391, model width 391'
+        );
+
+        // Wrong default advance (5 instead of 0) must still fail.
+        const wrongDefault = JSON.parse(JSON.stringify(base));
+        wrongDefault.binary.outlines['wght=100'][1] = ['', 5];
+        expect(compareBinaryWithModel(wrongDefault, {}).problems).toContain(
+            'a M1: advance 5, model width -7'
+        );
+    });
+});
