@@ -6206,6 +6206,11 @@ export class PatchSyncEngine {
             if (own && this._glyphRevisionsAwaitingFetch.has(item.glyphId)) {
                 continue;
             }
+            const documentId = glyphDocumentId(item.glyphId);
+            const skipDeletedFetch =
+                this._isTombstonedGlyphDocument(documentId) &&
+                (!this._hasHeldGlyphDoc(item.glyphId) ||
+                    this.isEmptyGlyphDocument(documentId));
             // The feed names a glyph's revisions oldest first. One released
             // late must not replace a revision that arrived after it. This
             // window's own revisions are not feed arrivals: a collaborator
@@ -6225,10 +6230,16 @@ export class PatchSyncEngine {
                             item.revision
                     ) {
                         if (trackAwaitingFetch) {
-                            this._lateGlyphRevisionsAwaitingFetch.set(
-                                item.glyphId,
-                                item.revision
-                            );
+                            if (skipDeletedFetch) {
+                                this._lateGlyphRevisionsAwaitingFetch.delete(
+                                    item.glyphId
+                                );
+                            } else {
+                                this._lateGlyphRevisionsAwaitingFetch.set(
+                                    item.glyphId,
+                                    item.revision
+                                );
+                            }
                         }
                         if (!changed.includes(item.glyphId)) {
                             changed.push(item.glyphId);
@@ -6245,11 +6256,12 @@ export class PatchSyncEngine {
                 }
                 if (!own && !initial && trackAwaitingFetch) {
                     if (
-                        this._hasHeldGlyphDoc(item.glyphId) &&
-                        this.glyphHasCatchUpRevision(
-                            glyphDocumentId(item.glyphId),
-                            item.revision
-                        )
+                        skipDeletedFetch ||
+                        (this._hasHeldGlyphDoc(item.glyphId) &&
+                            this.glyphHasCatchUpRevision(
+                                documentId,
+                                item.revision
+                            ))
                     ) {
                         this._glyphRevisionsAwaitingFetch.delete(item.glyphId);
                     } else {
@@ -6263,11 +6275,9 @@ export class PatchSyncEngine {
                 !own &&
                 !initial &&
                 trackAwaitingFetch &&
+                !skipDeletedFetch &&
                 this._hasHeldGlyphDoc(item.glyphId) &&
-                !this.glyphHasCatchUpRevision(
-                    glyphDocumentId(item.glyphId),
-                    item.revision
-                )
+                !this.glyphHasCatchUpRevision(documentId, item.revision)
             ) {
                 // Multi-part HTTP publishes emit the same revision per part;
                 // if an earlier catch-up only saw leading parts before the
@@ -7788,6 +7798,8 @@ export class PatchSyncEngine {
         }
         this._retiredGlyphIdByName.set(glyphName, glyphId);
         this._pendingDestroyedGlyphIds.add(glyphId);
+        this._glyphRevisionsAwaitingFetch.delete(glyphId);
+        this._lateGlyphRevisionsAwaitingFetch.delete(glyphId);
     }
 
     private _flushDestroyedGlyphDocs(): void {

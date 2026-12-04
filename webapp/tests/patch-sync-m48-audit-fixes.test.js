@@ -290,6 +290,48 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 engine.destroy();
             }
         });
+
+        test('tombstoned + empty glyph clears awaiting-fetch on revision feed, while tombstoned + non-empty retains it', () => {
+            const engine = makeEngine(['A', 'B']);
+            try {
+                const glyphIdA = engine._glyphIdByName.get('A');
+                const glyphIdB = engine._glyphIdByName.get('B');
+                // Mark both A and B as deleted (tombstoned) in fontJson catalog.
+                engine._fontJson.glyphCatalog = {
+                    [glyphIdA]: { name: 'A', deleted: true },
+                    [glyphIdB]: { name: 'B', deleted: true }
+                };
+
+                // Empty A's glyph map (simulating local deletion on M) via _removeGlyphDoc.
+                engine._glyphRevisionsAwaitingFetch.set(glyphIdA, 'old:1');
+                engine._removeGlyphDoc('A');
+                expect(engine._glyphRevisionsAwaitingFetch.has(glyphIdA)).toBe(
+                    false
+                );
+
+                // Collaborator's offline edit revision arrives for tombstoned + empty A:
+                // catch-up skips it as 'deleted', so awaiting-fetch must stay empty.
+                engine.applyGlyphRevisionFeed(
+                    [{ glyphId: glyphIdA, revision: 'o2-offline:1' }],
+                    { initial: false, hold: false }
+                );
+                expect(engine._glyphRevisionsAwaitingFetch.has(glyphIdA)).toBe(
+                    false
+                );
+
+                // Tombstoned B still holds a non-empty resident shard: catch-up must
+                // still fetch the deletion so the compile worker drops it too.
+                engine.applyGlyphRevisionFeed(
+                    [{ glyphId: glyphIdB, revision: 'collab-del:2' }],
+                    { initial: false, hold: false }
+                );
+                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdB)).toBe(
+                    'collab-del:2'
+                );
+            } finally {
+                engine.destroy();
+            }
+        });
     });
 
     describe('SY-2: non-waking dormant syncRevision checks', () => {
