@@ -542,4 +542,35 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
         expect(transientErr.retryAfterMs).toBe(2000);
         expect(transientErr.message).toBe('err 503 tail_full');
     });
+
+    test('Seed 49003: server error "Room token expired" sets _staleAccessPending, transitions to connecting (not error), and closes with room-token-expired', () => {
+        const statuses = [];
+        const adapter = new CloudAdapter({
+            assetId: 'asset-49003',
+            websiteBaseUrl: 'https://example.test',
+            documentId: 'font-core',
+            onConnectionStatus: (status, detail) =>
+                statuses.push({ status, detail })
+        });
+        const ws = makeFakeWs(WebSocket.OPEN);
+        adapter._ws = ws;
+        adapter._setStatus('connected');
+        expect(adapter.connectionLifecycleState.kind).toBe('live');
+
+        adapter._handleMessage(
+            JSON.stringify({
+                type: 'error',
+                message: 'Room token expired'
+            })
+        );
+
+        expect(adapter._staleAccessPending).toBe(true);
+        expect(adapter.connectionLifecycleState.kind).toBe('connecting');
+        expect(adapter.status).toBe('connecting');
+        expect(statuses).not.toContainEqual(
+            expect.objectContaining({ status: 'error' })
+        );
+        expect(ws.close).toHaveBeenCalledWith(4000, 'room-token-expired');
+        adapter.disconnect();
+    });
 });

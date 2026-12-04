@@ -4267,16 +4267,22 @@ export class CloudAdapter implements FileSystemAdapter {
                         CLIENT_RECONNECT_CLOSE_CODE,
                         'server-busy'
                     );
-                } else if (detail === 'Access epoch is stale') {
-                    // Access-epoch bumps are expected during membership changes.
-                    // Reconnect with a fresh room token without surfacing a user
-                    // error unless the subsequent token fetch actually fails.
+                } else if (
+                    detail === 'Access epoch is stale' ||
+                    detail === 'Room token expired'
+                ) {
+                    // Access-epoch bumps and routine mid-session room-token
+                    // expiries are expected during long sessions. Reconnect
+                    // with a fresh room token without surfacing a user error
+                    // unless the subsequent token fetch actually fails.
                     this._staleAccessPending = true;
                     this._setStatus('connecting', detail);
                     this._requestSocketClose(
                         this._ws,
                         CLIENT_RECONNECT_CLOSE_CODE,
-                        'server-access-change'
+                        detail === 'Room token expired'
+                            ? 'room-token-expired'
+                            : 'server-access-change'
                     );
                 } else if (
                     detail === 'Write access requires owner or editor role'
