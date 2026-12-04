@@ -9148,7 +9148,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ? session._token
                                     : null;
                             const credentialsFetchedAtBefore = Number(
-                                session?._credentialsFetchedAt ?? 0
+                                session?.credentialRefreshState?.fetchedAt ?? 0
                             );
                             const blockersBefore: string[] =
                                 bridge?.listSparseWriteBlockers?.([
@@ -9163,7 +9163,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ? session._token
                                     : null;
                             const credentialsFetchedAtAfter = Number(
-                                session?._credentialsFetchedAt ?? 0
+                                session?.credentialRefreshState?.fetchedAt ?? 0
                             );
                             const blockersAfter: string[] =
                                 bridge?.listSparseWriteBlockers?.([

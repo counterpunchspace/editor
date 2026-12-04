@@ -851,10 +851,22 @@ export async function readFuzzConvergeState(
                 ...(w.remoteCascadePreview?.pendingChecks ?? [])
             ];
             const plugin = w.cloudPlugin;
-            const hasCatchUpInFlight =
-                (plugin?._glyphCatchUpInFlight?.size ?? 0) > 0 ||
-                (plugin?._glyphCatchUpAgain?.size ?? 0) > 0 ||
-                (plugin?._glyphCatchUpRetryIds?.size ?? 0) > 0;
+            let hasCatchUpInFlight = false;
+            const catchUpStates: Map<string, any> | undefined =
+                plugin?._glyphCatchUpStates;
+            if (catchUpStates) {
+                for (const st of catchUpStates.values()) {
+                    if (
+                        st?.kind === 'in-flight' ||
+                        st?.kind === 'rerun-queued' ||
+                        (st?.kind === 'pending-retry' &&
+                            (st.queuedForRetry || st.attempts > 0))
+                    ) {
+                        hasCatchUpInFlight = true;
+                        break;
+                    }
+                }
+            }
             const session = plugin?._liveSession;
             const roomMeta = includeRoomMeta
                 ? {
@@ -961,15 +973,24 @@ export async function readFuzzConvergeState(
             const lastCollab = collabLogArr.length
                 ? collabLogArr[collabLogArr.length - 1]
                 : null;
-            const adapterLogIds = session?._adapters
-                ? [...session._adapters.entries()]
-                      .map(
-                          ([docId, adapter]: [string, any]) =>
-                              `${docId}:${adapter?._appliedLogId ?? -1}`
-                      )
-                      .sort()
-                      .join(',')
-                : '';
+            const adapterLogIdEntries: string[] = [];
+            const transportStates: Map<string, any> | undefined =
+                session?._transportStates;
+            if (transportStates) {
+                for (const [docId, st] of transportStates) {
+                    if (
+                        (st?.kind === 'socket' ||
+                            st?.kind === 'draining' ||
+                            st?.kind === 'connecting') &&
+                        st.adapter
+                    ) {
+                        adapterLogIdEntries.push(
+                            `${docId}:${st.adapter?._appliedLogId ?? -1}`
+                        );
+                    }
+                }
+            }
+            const adapterLogIds = adapterLogIdEntries.sort().join(',');
             const revisionStamp = [
                 digestCache.mut,
                 changeLogArr.length,
@@ -1661,16 +1682,28 @@ export async function runFuzzWindowPrep(
                         ) ?? id
                 );
             const preview = w.remoteCascadePreview;
+            const catchUpWork: string[] = [];
+            const catchUpStates: Map<string, any> | undefined =
+                plugin?._glyphCatchUpStates;
+            if (catchUpStates) {
+                for (const [docId, st] of catchUpStates) {
+                    if (st?.kind === 'in-flight') {
+                        catchUpWork.push(`catch-up ${docId}`);
+                        if (st.rerunAfter) {
+                            catchUpWork.push(`catch-up again ${docId}`);
+                        }
+                    } else if (st?.kind === 'rerun-queued') {
+                        catchUpWork.push(`catch-up again ${docId}`);
+                    } else if (
+                        st?.kind === 'pending-retry' &&
+                        (st.queuedForRetry || st.attempts > 0)
+                    ) {
+                        catchUpWork.push(`catch-up retry ${docId}`);
+                    }
+                }
+            }
             const unsettledWork = [
-                ...[...(plugin?._glyphCatchUpInFlight ?? [])].map(
-                    (id: string) => `catch-up ${id}`
-                ),
-                ...[...(plugin?._glyphCatchUpAgain ?? [])].map(
-                    (id: string) => `catch-up again ${id}`
-                ),
-                ...[...(plugin?._glyphCatchUpRetryIds ?? [])].map(
-                    (id: string) => `catch-up retry ${id}`
-                ),
+                ...catchUpWork,
                 ...(preview?.pendingTargets ?? []).map(
                     (target: { glyphName: string; layerId: string }) =>
                         `preview ${target.glyphName}/${target.layerId}`

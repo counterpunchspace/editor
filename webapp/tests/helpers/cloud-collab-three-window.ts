@@ -38,21 +38,38 @@ export async function dumpCloudGlyphSync(
             const token = tokens.find(
                 (entry: { glyphId: string }) => entry.glyphId === glyphId
             );
-            const adapters = Array.from(
-                plugin?._liveSession?._adapters?.values?.() ?? []
-            ).map((adapter: any) => ({
-                documentId: adapter?._documentId ?? null,
-                clientId: adapter?._clientId ?? null,
-                status: adapter?._status ?? null,
-                hasSynced: adapter?._hasSynced ?? null,
-                seq: adapter?._seq ?? null,
-                queuedOutbound:
-                    adapter?._pendingOutboundPackets?.length ?? null,
-                pendingAcks: adapter?._outboundAckSentAtBySeq?.size ?? null,
-                appliedLogId: adapter?._appliedLogId ?? null,
-                lastInboundAt: adapter?._lastInboundMessageAt ?? null,
-                terminalError: adapter?._terminalCloseDetail ?? null
-            }));
+            const transportStates: Map<string, any> | undefined =
+                plugin?._liveSession?._transportStates;
+            const adapters = Array.from(transportStates?.values?.() ?? [])
+                .map((st: any) =>
+                    (st?.kind === 'socket' ||
+                        st?.kind === 'draining' ||
+                        st?.kind === 'connecting') &&
+                    st.adapter
+                        ? st.adapter
+                        : null
+                )
+                .filter(Boolean)
+                .map((adapter: any) => {
+                    const lc = adapter?.connectionLifecycleState;
+                    return {
+                        documentId: adapter?._documentId ?? null,
+                        clientId: adapter?._clientId ?? null,
+                        status: adapter?.status ?? null,
+                        hasSynced: adapter?.initialSyncState?.kind === 'synced',
+                        seq: adapter?._seq ?? null,
+                        queuedOutbound:
+                            adapter?._pendingOutboundPackets?.length ?? null,
+                        pendingAcks:
+                            adapter?._outboundAckSentAtBySeq?.size ?? null,
+                        appliedLogId: adapter?._appliedLogId ?? null,
+                        lastInboundAt: adapter?._lastInboundMessageAt ?? null,
+                        terminalError:
+                            lc?.kind === 'stopped' || lc?.kind === 'error'
+                                ? (lc.detail ?? lc.reason ?? null)
+                                : null
+                    };
+                });
             return {
                 path: (window as any).fontManager?.currentFont?.path,
                 status: plugin?.connectionStatus ?? null,
@@ -1163,16 +1180,28 @@ export async function settleLiveAndReadWindowCollabWorkAndMeta(
                 }
             }
             const preview = w.remoteCascadePreview;
+            const catchUpWork: string[] = [];
+            const catchUpStates: Map<string, any> | undefined =
+                plugin?._glyphCatchUpStates;
+            if (catchUpStates) {
+                for (const [docId, st] of catchUpStates) {
+                    if (st?.kind === 'in-flight') {
+                        catchUpWork.push(`catch-up ${docId}`);
+                        if (st.rerunAfter) {
+                            catchUpWork.push(`catch-up again ${docId}`);
+                        }
+                    } else if (st?.kind === 'rerun-queued') {
+                        catchUpWork.push(`catch-up again ${docId}`);
+                    } else if (
+                        st?.kind === 'pending-retry' &&
+                        (st.queuedForRetry || st.attempts > 0)
+                    ) {
+                        catchUpWork.push(`catch-up retry ${docId}`);
+                    }
+                }
+            }
             const unsettledWork = [
-                ...[...(plugin?._glyphCatchUpInFlight ?? [])].map(
-                    (id: string) => `catch-up ${id}`
-                ),
-                ...[...(plugin?._glyphCatchUpAgain ?? [])].map(
-                    (id: string) => `catch-up again ${id}`
-                ),
-                ...[...(plugin?._glyphCatchUpRetryIds ?? [])].map(
-                    (id: string) => `catch-up retry ${id}`
-                ),
+                ...catchUpWork,
                 ...(preview?.pendingTargets ?? []).map(
                     (target: { glyphName: string; layerId: string }) =>
                         `preview ${target.glyphName}/${target.layerId}`

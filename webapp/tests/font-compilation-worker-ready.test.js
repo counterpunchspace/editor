@@ -1708,5 +1708,59 @@ describe('FontCompilation worker document readiness', () => {
             await activeUpdate;
             expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
         });
+
+        test('mirrorYjsUpdate arriving right after scheduleReplaceWorkerDocument pops its batch never overtakes replaceYdocDocuments', async () => {
+            const posted = [];
+            fontCompilation.worker = {
+                postMessage: jest.fn((msg) => {
+                    posted.push(msg);
+                    queueMicrotask(() => {
+                        fontCompilation.handleWorkerMessage({
+                            data: {
+                                id: msg.id,
+                                type: msg.type,
+                                success: true
+                            }
+                        });
+                    });
+                })
+            };
+            fontCompilation.isInitialized = true;
+
+            await fontCompilation.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2]) },
+                { documentId: 'glyph:g-ao', bytes: new Uint8Array([3, 4]) }
+            ]);
+            posted.length = 0;
+
+            let mirrorPromise = null;
+            // Simulate a local edit arriving on the exact microtask after
+            // _ensureWorkerDocumentReplaceFlush pops the queued batch (via the
+            // live reader / same-turn callback before replaceWorkerDocuments
+            // yields).
+            fontCompilation.scheduleReplaceWorkerDocument(
+                'glyph:g-ao',
+                new Uint8Array([5, 6]),
+                () => {
+                    queueMicrotask(() => {
+                        mirrorPromise = fontCompilation.mirrorYjsUpdate({
+                            documentId: 'glyph:g-ao',
+                            update: new Uint8Array([7, 8]),
+                            changedGlyphs: ['a_o']
+                        });
+                    });
+                    return new Uint8Array([5, 6, 9]);
+                }
+            );
+
+            await fontCompilation.awaitWorkerDocumentReadyForCompile();
+            expect(mirrorPromise).not.toBeNull();
+            await mirrorPromise;
+
+            expect(posted.map((msg) => msg.type)).toEqual([
+                'replaceYdocDocuments',
+                'applyYjsUpdate'
+            ]);
+        });
     });
 });

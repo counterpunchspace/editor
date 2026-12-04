@@ -174,7 +174,11 @@ export async function openInviteeOnAsset(
                     null,
                 hasEditorSessionCookie:
                     document.cookie.includes('editor_session='),
-                pendingOpenAssetId: plugin?._pendingOpenAsset?.assetId ?? null,
+                pendingOpenAssetId:
+                    plugin?._openAssetState?.kind === 'retry-scheduled' ||
+                    plugin?._openAssetState?.kind === 'retrying'
+                        ? (plugin._openAssetState.assetId ?? null)
+                        : null,
                 urlOpenError: (window as any).__urlFontOpenError ?? null,
                 cloudOpenError: (window as any).__cloudOpenError ?? null,
                 assetId: plugin?.activeAssetId ?? null,

@@ -1690,9 +1690,10 @@ export class FontCompilation {
             throw new Error('Cannot seed worker document set without shards');
         }
 
-        await this.ensureInitialized();
-
         const seedWork = (async () => {
+            if (!this.isInitialized) {
+                await this.ensureInitialized();
+            }
             const preserveLocalFont =
                 options?.preserveLocalFont ??
                 window.fontManager?.isLocalSparseFont?.() === true;
@@ -1743,32 +1744,39 @@ export class FontCompilation {
             }
         }
         const shards = documents;
+        const replaceWork = (async () => {
+            if (!this.isInitialized) {
+                await this.ensureInitialized();
+            }
 
-        await this.ensureInitialized();
-
-        const preserveLocalFont =
-            options?.preserveLocalFont ??
-            window.fontManager?.isLocalSparseFont?.() === true;
-        const result = await this.sendMessage(
-            {
-                type: 'replaceYdocDocuments',
-                ...(preserveLocalFont
-                    ? { preserveLocalFont: true }
-                    : undefined),
-                documents: shards.map((document) => ({
-                    documentId: document.documentId,
-                    state: document.bytes
-                }))
-            },
-            undefined,
-            { skipSyncTracking: options?.skipSyncTracking }
-        );
-        if (result?.error) {
-            this.poisonWorkerDocCache(result.error);
-            throw new Error(
-                `Failed to replace worker Yjs documents: ${result.error}`
+            const preserveLocalFont =
+                options?.preserveLocalFont ??
+                window.fontManager?.isLocalSparseFont?.() === true;
+            const result = await this.sendMessage(
+                {
+                    type: 'replaceYdocDocuments',
+                    ...(preserveLocalFont
+                        ? { preserveLocalFont: true }
+                        : undefined),
+                    documents: shards.map((document) => ({
+                        documentId: document.documentId,
+                        state: document.bytes
+                    }))
+                },
+                undefined,
+                { skipSyncTracking: true }
             );
+            if (result?.error) {
+                this.poisonWorkerDocCache(result.error);
+                throw new Error(
+                    `Failed to replace worker Yjs documents: ${result.error}`
+                );
+            }
+        })();
+        if (!options?.skipSyncTracking) {
+            this.trackWorkerDocumentSync(replaceWork);
         }
+        await replaceWork;
     }
 
     /**
