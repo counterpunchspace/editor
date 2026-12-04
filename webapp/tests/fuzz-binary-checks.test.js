@@ -1416,6 +1416,152 @@ describe('state machine oracle: transport draining & HTTP outbox phase (FG-4)', 
             global.window.remoteCascadePreview = prevCascade;
         }
     });
+
+    it('flags unsettled Cycle 49 FG-3 explicit state machines (credentialRefresh, wal.dbState, catalogSync, residentClosure, initialSync, glyphRevisionFeed, storeFontJson, replaceFlush, workerRuntime, windowSync flushes)', async () => {
+        const prevWindowSync = global.window.windowSync;
+        const prevFontCompilation = global.window.fontCompilation;
+        const prevCloudPlugin = global.window.cloudPlugin;
+        try {
+            const fakePage = {
+                evaluate: (fn, arg) => fn(arg)
+            };
+            global.window.fontCompilation = {
+                workerDocCacheState: { kind: 'ready' },
+                docSyncChainState: { kind: 'idle' },
+                storeFontJsonState: { kind: 'stored', fingerprint: 'abc' },
+                replaceFlushState: { kind: 'idle' },
+                workerRuntimeState: { kind: 'ready' }
+            };
+            global.window.windowSync = {
+                fullStateBootstrapState: { kind: 'applied' },
+                mainLivenessState: { kind: 'main' },
+                cloudBootstrapGateState: { kind: 'ready' },
+                _outboundFlush: { kind: 'idle', queue: [] },
+                _inboundFlush: { kind: 'idle', queue: [] }
+            };
+            global.window.cloudPlugin = {
+                _openAssetState: { kind: 'idle', generation: 1 },
+                overviewHydrationState: { kind: 'idle' },
+                catalogSyncState: { kind: 'idle', queuedTarget: null },
+                residentClosureState: { kind: 'idle' },
+                _liveSession: {
+                    sessionLifecycleState: {
+                        kind: 'active',
+                        writeAccess: 'writable'
+                    },
+                    readyBarrierState: { kind: 'idle' },
+                    credentialRefreshState: { kind: 'idle', fetchedAt: 1 },
+                    walLoadState: { kind: 'loaded' },
+                    _adapters: new Map([
+                        [
+                            'font-core',
+                            {
+                                connectionLifecycleState: { kind: 'live' },
+                                outboundQueueState: { kind: 'idle' },
+                                initialSyncState: { kind: 'synced' },
+                                glyphRevisionFeedState: {
+                                    kind: 'live',
+                                    seq: 5,
+                                    requestInFlight: false
+                                }
+                            }
+                        ],
+                        [
+                            'glyph:g1',
+                            {
+                                connectionLifecycleState: { kind: 'live' },
+                                outboundQueueState: { kind: 'idle' },
+                                initialSyncState: { kind: 'synced' },
+                                // Non-core adapters stay collecting-snapshot; must not be flagged.
+                                glyphRevisionFeedState: {
+                                    kind: 'collecting-snapshot',
+                                    seq: 0,
+                                    requestInFlight: false
+                                }
+                            }
+                        ]
+                    ]),
+                    _wal: {
+                        health: 'ready',
+                        dbState: { kind: 'open', generation: 1 },
+                        lifecycleState: { kind: 'ready', loaded: true },
+                        pendingCount: 0
+                    }
+                }
+            };
+            const clean = await collectBinaryFacts(fakePage, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            });
+            expect(clean.stateMachineIssues).toEqual([]);
+
+            // Dirty every newly added state machine.
+            global.window.fontCompilation.storeFontJsonState = {
+                kind: 'storing'
+            };
+            global.window.fontCompilation.replaceFlushState = {
+                kind: 'flushing'
+            };
+            global.window.fontCompilation.workerRuntimeState = {
+                kind: 'failed'
+            };
+            global.window.windowSync._outboundFlush = {
+                kind: 'scheduled',
+                queue: [{}]
+            };
+            global.window.windowSync._inboundFlush = {
+                kind: 'idle',
+                queue: [{}, {}]
+            };
+            global.window.cloudPlugin.catalogSyncState = {
+                kind: 'draining',
+                queuedTarget: { assetId: 'a1' }
+            };
+            global.window.cloudPlugin.residentClosureState = {
+                kind: 'exhausted-offline',
+                attempts: 4
+            };
+            global.window.cloudPlugin._liveSession.credentialRefreshState = {
+                kind: 'refreshing'
+            };
+            global.window.cloudPlugin._liveSession._adapters.get(
+                'font-core'
+            ).initialSyncState = { kind: 'halted' };
+            global.window.cloudPlugin._liveSession._adapters.get(
+                'font-core'
+            ).glyphRevisionFeedState = {
+                kind: 'live',
+                seq: 5,
+                requestInFlight: true
+            };
+            global.window.cloudPlugin._liveSession._wal.dbState = {
+                kind: 'opening',
+                generation: 2
+            };
+
+            const dirty = await collectBinaryFacts(fakePage, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            });
+            expect(dirty.stateMachineIssues).toEqual([
+                'storeFontJsonState=storing',
+                'replaceFlushState=flushing',
+                'workerRuntimeState=failed',
+                'windowSync.outboundFlush=scheduled(1)',
+                'windowSync.inboundFlush=idle(2)',
+                'cloudPlugin.catalogSync=draining(queued)',
+                'cloudPlugin.residentClosure=exhausted-offline',
+                'credentialRefresh=refreshing',
+                'adapter[font-core].initialSync=halted',
+                'adapter[font-core].glyphRevisionFeed=in-flight',
+                'wal.dbState=opening'
+            ]);
+        } finally {
+            global.window.windowSync = prevWindowSync;
+            global.window.fontCompilation = prevFontCompilation;
+            global.window.cloudPlugin = prevCloudPlugin;
+        }
+    });
 });
 
 describe('SY-6 TrueType composite per-glyph outline digest cache', () => {

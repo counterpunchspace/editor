@@ -645,3 +645,47 @@ test('FG-3: WalLifecycleState stays closed across _ensureDb, load catch, append,
     await expect(wal.load('asset-fg3')).resolves.toEqual([]);
     expect(wal.lifecycleState.kind).toBe('closed');
 });
+
+test('FG-1: zero-IDB-op acknowledgeMany does not flip unavailable WAL to ready, while real IDB delete does (CT-107)', async () => {
+    const idb = createIndexedDbMock();
+    globalThis.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    await wal.load('asset-fg1');
+
+    // Simulate IDB failure during append -> row stays unpersisted, health = unavailable.
+    idb.control.failPuts = 10;
+    const unpersistedRec = {
+        assetId: 'asset-fg1',
+        documentId: 'font-core',
+        clientTransactionId: 'tx-unpersisted',
+        updateBytes: new Uint8Array([9, 8, 7]),
+        createdAt: 100,
+        attempts: 0
+    };
+    await expect(wal.append(unpersistedRec)).rejects.toThrow();
+    expect(wal.health).toBe('unavailable');
+
+    // Acknowledging only the unpersisted row runs zero IDB ops -> must stay unavailable.
+    await wal.acknowledgeMany('asset-fg1', 'font-core', ['tx-unpersisted']);
+    expect(wal.health).toBe('unavailable');
+
+    // Restore IDB, recover, append a real persisted row, then test real IDB delete restores ready (CT-107).
+    idb.control.failPuts = 0;
+    await wal.recover();
+    expect(wal.health).toBe('ready');
+
+    const persistedRec = {
+        assetId: 'asset-fg1',
+        documentId: 'font-core',
+        clientTransactionId: 'tx-persisted',
+        updateBytes: new Uint8Array([4, 5, 6]),
+        createdAt: 200,
+        attempts: 0
+    };
+    await wal.append(persistedRec);
+    wal._health = 'unavailable';
+    await wal.acknowledgeMany('asset-fg1', 'font-core', ['tx-persisted']);
+    expect(wal.health).toBe('ready');
+
+    wal.close();
+});

@@ -41,7 +41,6 @@ import {
     type CloudShardIoOptions
 } from '../../cloud-adapter';
 import {
-    abortSignalWithTimeout,
     buildGlyphRevisionTokenMap,
     CLOUD_SUBSCRIPTION_LAPSED_CODE,
     CloudRoomTokenError,
@@ -119,7 +118,6 @@ import {
     type CollabSubmitRequest
 } from '../cloud-shard-limits';
 import type { CollaborationMessageEnvelope } from '../../collaboration-message';
-import { getCloudRequestHeaders } from '../../cloud-website-api';
 import { deleteCloudAssetUntilComplete } from '../../cloud-delete-asset';
 import {
     OFFLINE_EDIT_LIMIT_MS,
@@ -136,6 +134,7 @@ import {
     pathFromCommittedEntry,
     committedChangeAffectsResidentClosure,
     extractRoleFromRoomToken,
+    fetchCloudWebsite,
     formatCloudDebugTimestamp,
     formatCloudByteCount,
     worstCloudPieceSizeReport,
@@ -3646,13 +3645,9 @@ export class CloudPlugin extends FilesystemPlugin {
             return null;
         }
         try {
-            const resp = await fetch(
-                `${this._websiteBaseUrl}/api/cloud/eligibility`,
-                {
-                    credentials: 'include',
-                    headers: getCloudRequestHeaders(),
-                    signal: abortSignalWithTimeout(undefined, 15_000)
-                }
+            const resp = await fetchCloudWebsite(
+                this._websiteBaseUrl,
+                '/api/cloud/eligibility'
             );
             if (!resp.ok) return null;
             const data = (await resp.json()) as CloudEligibility;
@@ -3747,13 +3742,9 @@ export class CloudPlugin extends FilesystemPlugin {
     ): Promise<CloudAssetLimits | null> {
         const epoch = ++this._assetLimitsEpoch;
         try {
-            const resp = await fetch(
-                `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(assetId)}/limits`,
-                {
-                    credentials: 'include',
-                    headers: getCloudRequestHeaders(),
-                    signal: abortSignalWithTimeout(undefined, 15_000)
-                }
+            const resp = await fetchCloudWebsite(
+                this._websiteBaseUrl,
+                `/api/cloud/assets/${encodeURIComponent(assetId)}/limits`
             );
             if (!resp.ok) {
                 return null;
@@ -4275,11 +4266,10 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!user) {
             return [];
         }
-        const resp = await fetch(`${this._websiteBaseUrl}/api/cloud/assets`, {
-            credentials: 'include',
-            headers: getCloudRequestHeaders(),
-            signal: abortSignalWithTimeout(undefined, 15_000)
-        });
+        const resp = await fetchCloudWebsite(
+            this._websiteBaseUrl,
+            '/api/cloud/assets'
+        );
         if (!resp.ok) {
             throw new Error(`Failed to list cloud assets: ${resp.status}`);
         }
@@ -4712,17 +4702,10 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
                 const glyphCount = this._liveGlyphCount();
                 try {
-                    const resp = await fetch(
-                        `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(assetId)}/glyph-count`,
-                        {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers: getCloudRequestHeaders({
-                                'Content-Type': 'application/json'
-                            }),
-                            body: JSON.stringify({ glyphCount }),
-                            signal: abortSignalWithTimeout(undefined, 15_000)
-                        }
+                    const resp = await fetchCloudWebsite(
+                        this._websiteBaseUrl,
+                        `/api/cloud/assets/${encodeURIComponent(assetId)}/glyph-count`,
+                        { method: 'POST', body: { glyphCount } }
                     );
                     if (!resp.ok) {
                         const data = (await resp.json().catch(() => ({}))) as {
@@ -5329,17 +5312,10 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             }
             try {
-                const resp = await fetch(
-                    `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(assetId)}${pathSuffix}`,
-                    {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers: getCloudRequestHeaders({
-                            'Content-Type': 'application/json'
-                        }),
-                        body: JSON.stringify(body),
-                        signal: abortSignalWithTimeout(syncSignal, 15_000)
-                    }
+                const resp = await fetchCloudWebsite(
+                    this._websiteBaseUrl,
+                    `/api/cloud/assets/${encodeURIComponent(assetId)}${pathSuffix}`,
+                    { method: 'POST', body, signal: syncSignal }
                 );
                 if (options.onResponse) {
                     const decision = options.onResponse(resp);
@@ -5614,9 +5590,20 @@ export class CloudPlugin extends FilesystemPlugin {
                 throw error;
             }
             if (error instanceof CloudRoomTokenError) {
-                throw new Error(
-                    this._normalizeRoomTokenErrorMessage(assetId, error.message)
+                const normalized = this._normalizeRoomTokenErrorMessage(
+                    assetId,
+                    error.message
                 );
+                if (normalized === error.message) {
+                    throw error;
+                }
+                throw new CloudRoomTokenError(normalized, {
+                    status: error.status,
+                    body: error.body,
+                    code: error.code,
+                    subscriptionLapse: error.subscriptionLapse,
+                    parsedError: error.parsedError
+                });
             }
             throw error;
         }
@@ -5661,27 +5648,26 @@ export class CloudPlugin extends FilesystemPlugin {
                 'Cloud seed finalize requires core and deps write receipts'
             );
         }
-        const url = `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(assetId)}/finalize`;
-        const resp = await fetch(url, {
-            method: 'POST',
-            cache: 'no-store',
-            credentials: 'include',
-            headers: getCloudRequestHeaders({
-                'Content-Type': 'application/json'
-            }),
-            body: JSON.stringify({
-                glyphCount:
-                    seed?.glyphCount ??
-                    listGlyphRecords(this._currentFontJson() || {}).length,
-                coreRevision: coreReceipt.checkpointSha256,
-                depsRevision: depsReceipt.checkpointSha256,
-                shardIds: shards.length
-                    ? shards.map((shard) => shard.documentId)
-                    : receipts.map((receipt) => receipt.shardId),
-                receipts
-            }),
-            signal: abortSignalWithTimeout(undefined, 30_000)
-        });
+        const resp = await fetchCloudWebsite(
+            this._websiteBaseUrl,
+            `/api/cloud/assets/${encodeURIComponent(assetId)}/finalize`,
+            {
+                method: 'POST',
+                cache: 'no-store',
+                timeoutMs: 30_000,
+                body: {
+                    glyphCount:
+                        seed?.glyphCount ??
+                        listGlyphRecords(this._currentFontJson() || {}).length,
+                    coreRevision: coreReceipt.checkpointSha256,
+                    depsRevision: depsReceipt.checkpointSha256,
+                    shardIds: shards.length
+                        ? shards.map((shard) => shard.documentId)
+                        : receipts.map((receipt) => receipt.shardId),
+                    receipts
+                }
+            }
+        );
         if (!resp.ok) {
             const failBody = await resp.text().catch(() => '');
             throw new Error(
@@ -5691,17 +5677,15 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private async _abortPendingAsset(assetId: string): Promise<void> {
-        const url = `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(assetId)}/abort`;
-        const resp = await fetch(url, {
-            method: 'POST',
-            cache: 'no-store',
-            credentials: 'include',
-            headers: getCloudRequestHeaders({
-                'Content-Type': 'application/json'
-            }),
-            body: JSON.stringify({ reason: 'bootstrap_failed' }),
-            signal: abortSignalWithTimeout(undefined, 15_000)
-        });
+        const resp = await fetchCloudWebsite(
+            this._websiteBaseUrl,
+            `/api/cloud/assets/${encodeURIComponent(assetId)}/abort`,
+            {
+                method: 'POST',
+                cache: 'no-store',
+                body: { reason: 'bootstrap_failed' }
+            }
+        );
         if (resp.status === 404 || resp.ok) {
             // One attempt. A partial purge finishes via resumeAbandonedCloudPurges.
             return;

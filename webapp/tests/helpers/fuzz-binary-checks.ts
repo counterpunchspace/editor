@@ -513,6 +513,24 @@ export async function collectBinaryFacts(
                 if (docSyncChain && docSyncChain.kind !== 'idle') {
                     problems.push(`docSyncChainState=${docSyncChain.kind}`);
                 }
+                const storeFontJson =
+                    w.fontCompilation?.storeFontJsonState ??
+                    w.fontCompilation?._storeFontJsonState;
+                if (storeFontJson && storeFontJson.kind === 'storing') {
+                    problems.push(`storeFontJsonState=${storeFontJson.kind}`);
+                }
+                const replaceFlush =
+                    w.fontCompilation?.replaceFlushState ??
+                    w.fontCompilation?._replaceFlushState;
+                if (replaceFlush && replaceFlush.kind !== 'idle') {
+                    problems.push(`replaceFlushState=${replaceFlush.kind}`);
+                }
+                const workerRuntime =
+                    w.fontCompilation?.workerRuntimeState ??
+                    w.fontCompilation?._workerRuntimeState;
+                if (workerRuntime && workerRuntime.kind === 'failed') {
+                    problems.push(`workerRuntimeState=${workerRuntime.kind}`);
+                }
                 const autoStatus = w.autoCompileManager?.getStatus?.();
                 if (autoStatus?.isCurrentRequestFailureLatched) {
                     problems.push('CompileRunnerState=failed-latched');
@@ -727,6 +745,28 @@ export async function collectBinaryFacts(
                             `windowSync.snapshotSend=${snapshotSend.kind}`
                         );
                     }
+                    const outboundFlush = ws._outboundFlush;
+                    if (
+                        outboundFlush &&
+                        (outboundFlush.kind !== 'idle' ||
+                            (Array.isArray(outboundFlush.queue) &&
+                                outboundFlush.queue.length > 0))
+                    ) {
+                        problems.push(
+                            `windowSync.outboundFlush=${outboundFlush.kind}(${outboundFlush.queue?.length ?? 0})`
+                        );
+                    }
+                    const inboundFlush = ws._inboundFlush;
+                    if (
+                        inboundFlush &&
+                        (inboundFlush.kind !== 'idle' ||
+                            (Array.isArray(inboundFlush.queue) &&
+                                inboundFlush.queue.length > 0))
+                    ) {
+                        problems.push(
+                            `windowSync.inboundFlush=${inboundFlush.kind}(${inboundFlush.queue?.length ?? 0})`
+                        );
+                    }
                 }
                 const cascade = w.remoteCascadePreview?.lifecycleState;
                 if (cascade) {
@@ -765,6 +805,26 @@ export async function collectBinaryFacts(
                             `cloudPlugin.overviewHydration=${overviewState.kind}`
                         );
                     }
+                    const catalogSync =
+                        w.cloudPlugin.catalogSyncState ??
+                        w.cloudPlugin._catalogSyncState;
+                    if (
+                        catalogSync &&
+                        (catalogSync.kind !== 'idle' ||
+                            catalogSync.queuedTarget !== null)
+                    ) {
+                        problems.push(
+                            `cloudPlugin.catalogSync=${catalogSync.kind}${catalogSync.queuedTarget ? '(queued)' : ''}`
+                        );
+                    }
+                    const residentClosure =
+                        w.cloudPlugin.residentClosureState ??
+                        w.cloudPlugin._residentClosureState;
+                    if (residentClosure && residentClosure.kind !== 'idle') {
+                        problems.push(
+                            `cloudPlugin.residentClosure=${residentClosure.kind}`
+                        );
+                    }
                 }
                 const session = w.cloudPlugin?._liveSession;
                 if (!expectLinked && session) {
@@ -781,6 +841,12 @@ export async function collectBinaryFacts(
                     const barrier = session.readyBarrierState;
                     if (barrier && barrier.kind !== 'idle') {
                         problems.push(`readyBarrier=${barrier.kind}`);
+                    }
+                    const credRefresh =
+                        session.credentialRefreshState ??
+                        session._credentialRefreshState;
+                    if (credRefresh && credRefresh.kind !== 'idle') {
+                        problems.push(`credentialRefresh=${credRefresh.kind}`);
                     }
                     const walLoad =
                         session.walLoadState ?? session._walLoadState;
@@ -875,6 +941,30 @@ export async function collectBinaryFacts(
                                     `adapter[${docId}].outbound=${oq.kind}`
                                 );
                             }
+                            const initSync =
+                                adapter?.initialSyncState ??
+                                adapter?._initialSyncState;
+                            if (initSync && initSync.kind !== 'synced') {
+                                problems.push(
+                                    `adapter[${docId}].initialSync=${initSync.kind}`
+                                );
+                            }
+                            if (docId === 'font-core') {
+                                const revFeed =
+                                    adapter?.glyphRevisionFeedState ??
+                                    adapter?._glyphRevisionFeedState;
+                                if (revFeed) {
+                                    if (revFeed.kind !== 'live') {
+                                        problems.push(
+                                            `adapter[${docId}].glyphRevisionFeed=${revFeed.kind}`
+                                        );
+                                    } else if (revFeed.requestInFlight) {
+                                        problems.push(
+                                            `adapter[${docId}].glyphRevisionFeed=in-flight`
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     const catchUpStates: Map<string, any> | undefined =
@@ -899,6 +989,10 @@ export async function collectBinaryFacts(
                     if (wal) {
                         if (wal.health && wal.health !== 'ready') {
                             problems.push(`wal.health=${wal.health}`);
+                        }
+                        const walDb = wal.dbState ?? wal._dbState;
+                        if (walDb && walDb.kind === 'opening') {
+                            problems.push(`wal.dbState=${walDb.kind}`);
                         }
                         if (
                             wal.lifecycleState &&

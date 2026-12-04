@@ -448,6 +448,7 @@ export type InitialSyncState =
           kind: 'awaiting-pages';
           timer: ReturnType<typeof setTimeout> | null;
           serverStateApplied: boolean;
+          needsWorkerReseed?: boolean;
       }
     | {
           kind: 'receiving-page';
@@ -456,9 +457,40 @@ export type InitialSyncState =
           tailFrames: SyncTailFrame[];
           checkpointLogId: number;
           serverStateApplied: boolean;
+          needsWorkerReseed?: boolean;
       }
     | { kind: 'synced'; serverStateApplied: boolean }
     | { kind: 'halted' };
+
+/** Explicit transfer-activity hold state; leaving `active` cancels its timer. */
+export type TransferActivityState =
+    | { kind: 'idle' }
+    | {
+          kind: 'active';
+          sendingUntil: number;
+          receivingUntil: number;
+          lastNoted: 'sending' | 'receiving';
+          timer: ReturnType<typeof setTimeout> | null;
+      };
+
+/** Explicit post-sync Rust worker reseed & visible reconnect rebaseline state. */
+export type WorkerRebaselineState =
+    | {
+          kind: 'idle';
+          syncGeneration: number;
+          needsVisibleRebaseline: boolean;
+      }
+    | {
+          kind: 'seeding-worker';
+          syncGeneration: number;
+          promise: Promise<void>;
+          needsVisibleRebaseline: boolean;
+      }
+    | {
+          kind: 'rebaselining-visible';
+          syncGeneration: number;
+          promise: Promise<void>;
+      };
 
 export class CloudAdapter implements FileSystemAdapter {
     private _assetId: string;
@@ -469,11 +501,8 @@ export class CloudAdapter implements FileSystemAdapter {
     private _onPendingSyncCountChange: ((count: number) => void) | null;
     private _onTransferActivityChange:
         ((activity: CloudTransferActivity) => void) | null;
-    private _sendingUntil = 0;
-    private _receivingUntil = 0;
-    private _lastNotedTransfer: 'sending' | 'receiving' | null = null;
+    private _transferActivityState: TransferActivityState = { kind: 'idle' };
     private _lastEmittedTransferActivity: CloudTransferActivity = 'idle';
-    private _transferIdleTimer: ReturnType<typeof setTimeout> | null = null;
     private _deferVisibleRebaseline: boolean;
 
     private _bridge: PatchSyncEngine | null = null;
@@ -556,10 +585,11 @@ export class CloudAdapter implements FileSystemAdapter {
     private _inboundFlushScheduled = false;
     private _bootstrappedRoomState = false;
     private _canSkipBootstrapOnReconnect = false;
-    private _needsVisibleRebaseline = false;
-    private _visibleRebaselinePromise: Promise<void> | null = null;
-    private _workerBridgeSyncPromise: Promise<void> | null = null;
-    private _syncGeneration = 0;
+    private _workerRebaselineState: WorkerRebaselineState = {
+        kind: 'idle',
+        syncGeneration: 0,
+        needsVisibleRebaseline: false
+    };
     private _directConnection: { token: string; roomUrl: string } | null = null;
     private _lastAppliedServerUpdate: Uint8Array | null = null;
     private _onWriteAccessLost: (() => void) | null = null;
@@ -645,6 +675,57 @@ export class CloudAdapter implements FileSystemAdapter {
 
     get initialSyncState(): InitialSyncState {
         return this._initialSyncState;
+    }
+
+    get transferActivityState(): TransferActivityState {
+        return this._transferActivityState;
+    }
+
+    get workerRebaselineState(): WorkerRebaselineState {
+        return this._workerRebaselineState;
+    }
+
+    private get _transferIdleTimer(): ReturnType<typeof setTimeout> | null {
+        return this._transferActivityState.kind === 'active'
+            ? this._transferActivityState.timer
+            : null;
+    }
+
+    private get _needsVisibleRebaseline(): boolean {
+        return (
+            this._workerRebaselineState.kind === 'rebaselining-visible' ||
+            this._workerRebaselineState.needsVisibleRebaseline
+        );
+    }
+
+    private set _needsVisibleRebaseline(needed: boolean) {
+        const state = this._workerRebaselineState;
+        if (state.kind === 'rebaselining-visible') {
+            if (!needed) {
+                this._workerRebaselineState = {
+                    kind: 'idle',
+                    syncGeneration: state.syncGeneration,
+                    needsVisibleRebaseline: false
+                };
+            }
+            return;
+        }
+        state.needsVisibleRebaseline = needed;
+    }
+
+    private _transitionTransferActivity(next: TransferActivityState): void {
+        const prev = this._transferActivityState;
+        if (prev === next) {
+            return;
+        }
+        if (prev.kind === 'active' && prev.timer !== null) {
+            const kept = next.kind === 'active' && next.timer === prev.timer;
+            if (!kept) {
+                clearTimeout(prev.timer);
+                prev.timer = null;
+            }
+        }
+        this._transferActivityState = next;
     }
 
     get glyphRevisionFeedState(): GlyphRevisionFeedState {
@@ -984,6 +1065,12 @@ export class CloudAdapter implements FileSystemAdapter {
             }
         }
         this._lifecycleState = next;
+        if (next.kind === 'stopped') {
+            this._transitionTransferActivity({ kind: 'idle' });
+            if (next.reason !== 'destroyed') {
+                this._emitTransferActivity();
+            }
+        }
     }
 
     private get _authenticationTimer(): ReturnType<typeof setTimeout> | null {
@@ -1560,7 +1647,7 @@ export class CloudAdapter implements FileSystemAdapter {
      */
     noteOutboundWalReady(): void {
         if (
-            this._destroyed ||
+            this._isStopped() ||
             this._outboundFlushScheduled ||
             !this._pendingOutboundPackets.length
         ) {
@@ -1705,7 +1792,6 @@ export class CloudAdapter implements FileSystemAdapter {
         this._clearOutboundAckTimeout();
         this._clearTransientHold();
         this._clearPartedOutbound();
-        this._clearTransferIdleTimer();
         const ws = this._ws;
         if (ws) {
             this._ws = null;
@@ -1801,14 +1887,14 @@ export class CloudAdapter implements FileSystemAdapter {
     // ── Public API ───────────────────────────────────────────────
 
     async connect(bridge: PatchSyncEngine): Promise<void> {
-        if (this._destroyed) {
-            console.warn('CloudAdapter: already destroyed');
+        if (this._isStopped()) {
+            console.warn('CloudAdapter: already stopped');
             return;
         }
         this._resetBootstrapStateForReconnect();
         this._canSkipBootstrapOnReconnect = false;
         this._pendingTerminalCloseDetail = null;
-        this._visibleRebaselinePromise = null;
+        this._clearVisibleRebaselineInFlight();
         this._clearInitialSyncTimeout();
         this._bridge = bridge;
         this._directConnection = null;
@@ -1854,7 +1940,7 @@ export class CloudAdapter implements FileSystemAdapter {
             this._lifecycleState.generation = this._connectGenerationCounter;
         }
         this._connectAbortController?.abort(abortReason);
-        this._connectAbortController = this._destroyed
+        this._connectAbortController = this._isStopped()
             ? null
             : new AbortController();
         return this._connectGenerationCounter;
@@ -1872,21 +1958,24 @@ export class CloudAdapter implements FileSystemAdapter {
             | undefined,
         generation: number
     ): Promise<void> {
-        if (this._destroyed || generation !== this._connectGenerationCounter) {
-            if (this._destroyed) {
-                console.warn('CloudAdapter: already destroyed');
+        if (
+            this._isStopped() ||
+            generation !== this._connectGenerationCounter
+        ) {
+            if (this._isStopped()) {
+                console.warn('CloudAdapter: already stopped');
             }
             return;
         }
         this._resetBootstrapStateForReconnect();
         this._canSkipBootstrapOnReconnect = false;
         this._pendingTerminalCloseDetail = null;
-        this._visibleRebaselinePromise = null;
+        this._clearVisibleRebaselineInFlight();
         this._clearInitialSyncTimeout();
         this._bridge = bridge;
         this._directConnection = { token, roomUrl };
         await this._restorePersistentOutboxIntoBridge();
-        if (this._destroyed || generation !== this._connectGeneration) {
+        if (this._isStopped() || generation !== this._connectGeneration) {
             return;
         }
         this._registerOutboundHook();
@@ -1921,7 +2010,7 @@ export class CloudAdapter implements FileSystemAdapter {
             await this._bootstrapFromR2(token, roomUrl, generation);
             this._bootstrappedRoomState = true;
         }
-        if (this._destroyed || generation !== this._connectGeneration) {
+        if (this._isStopped() || generation !== this._connectGeneration) {
             return;
         }
         if (this._isBrowserOffline()) {
@@ -1997,13 +2086,12 @@ export class CloudAdapter implements FileSystemAdapter {
         this._canSkipBootstrapOnReconnect = false;
         this._lastInboundMessageAt = 0;
         this._pendingTerminalCloseDetail = null;
-        this._needsVisibleRebaseline = false;
-        this._visibleRebaselinePromise = null;
-        this._resetWorkerBridgeSyncState();
-        this._clearTransferIdleTimer();
-        this._sendingUntil = 0;
-        this._receivingUntil = 0;
-        this._lastNotedTransfer = null;
+        this._workerRebaselineState = {
+            kind: 'idle',
+            syncGeneration: this._workerRebaselineState.syncGeneration + 1,
+            needsVisibleRebaseline: false
+        };
+        this._transitionTransferActivity({ kind: 'idle' });
         this._lastEmittedTransferActivity = 'idle';
         this._setStatus('disconnected');
         this._walUnsubscribe?.();
@@ -2186,9 +2274,22 @@ export class CloudAdapter implements FileSystemAdapter {
         this._resetWorkerBridgeSyncState();
     }
 
+    private _clearVisibleRebaselineInFlight(): void {
+        if (this._workerRebaselineState.kind === 'rebaselining-visible') {
+            this._workerRebaselineState = {
+                kind: 'idle',
+                syncGeneration: this._workerRebaselineState.syncGeneration,
+                needsVisibleRebaseline: true
+            };
+        }
+    }
+
     private _resetWorkerBridgeSyncState(): void {
-        this._syncGeneration++;
-        this._workerBridgeSyncPromise = null;
+        this._workerRebaselineState = {
+            kind: 'idle',
+            syncGeneration: this._workerRebaselineState.syncGeneration + 1,
+            needsVisibleRebaseline: this._needsVisibleRebaseline
+        };
     }
 
     private _handleBrowserOffline(): void {
@@ -2690,6 +2791,7 @@ export class CloudAdapter implements FileSystemAdapter {
             reason: 'reconnect-forbidden',
             detail: error.message
         });
+        this._bumpConnectGeneration(closeReason);
         this._stopLiveness();
         this._clearAuthenticationTimeout();
         this._clearOutboundAckTimeout();
@@ -2750,17 +2852,21 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _computeTransferActivity(now: number): CloudTransferActivity {
+        const active =
+            this._transferActivityState.kind === 'active'
+                ? this._transferActivityState
+                : null;
         const sending =
             this._pendingOutboundPackets.length > 0 ||
             this._outboundFlushScheduled ||
             this._outboundPendingTransactionIds.size > 0 ||
-            this._sendingUntil > now;
+            (active !== null && active.sendingUntil > now);
         const receiving =
             this._pendingInboundUpdates.length > 0 ||
             this._inboundFlushScheduled ||
-            this._receivingUntil > now;
+            (active !== null && active.receivingUntil > now);
         if (sending && receiving) {
-            return this._lastNotedTransfer ?? 'receiving';
+            return active?.lastNoted ?? 'receiving';
         }
         if (receiving) {
             return 'receiving';
@@ -2773,11 +2879,30 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private _noteTransferActivity(activity: 'sending' | 'receiving'): void {
         const now = Date.now();
-        this._lastNotedTransfer = activity;
-        if (activity === 'sending') {
-            this._sendingUntil = now + TRANSFER_ACTIVITY_HOLD_MS;
+        const prev =
+            this._transferActivityState.kind === 'active'
+                ? this._transferActivityState
+                : null;
+        const sendingUntil =
+            activity === 'sending'
+                ? now + TRANSFER_ACTIVITY_HOLD_MS
+                : (prev?.sendingUntil ?? 0);
+        const receivingUntil =
+            activity === 'receiving'
+                ? now + TRANSFER_ACTIVITY_HOLD_MS
+                : (prev?.receivingUntil ?? 0);
+        if (prev) {
+            prev.sendingUntil = sendingUntil;
+            prev.receivingUntil = receivingUntil;
+            prev.lastNoted = activity;
         } else {
-            this._receivingUntil = now + TRANSFER_ACTIVITY_HOLD_MS;
+            this._transitionTransferActivity({
+                kind: 'active',
+                sendingUntil,
+                receivingUntil,
+                lastNoted: activity,
+                timer: null
+            });
         }
         this._emitTransferActivity();
     }
@@ -2791,25 +2916,29 @@ export class CloudAdapter implements FileSystemAdapter {
         this._armTransferIdleTimer();
     }
 
-    private _clearTransferIdleTimer(): void {
-        if (this._transferIdleTimer !== null) {
-            clearTimeout(this._transferIdleTimer);
-            this._transferIdleTimer = null;
-        }
-    }
-
     private _armTransferIdleTimer(): void {
-        this._clearTransferIdleTimer();
-        if (this._destroyed) {
+        if (this._isStopped()) {
+            this._transitionTransferActivity({ kind: 'idle' });
             return;
+        }
+        if (this._transferActivityState.kind !== 'active') {
+            return;
+        }
+        const state = this._transferActivityState;
+        if (state.timer !== null) {
+            clearTimeout(state.timer);
+            state.timer = null;
         }
         const now = Date.now();
-        const until = Math.max(this._sendingUntil, this._receivingUntil);
+        const until = Math.max(state.sendingUntil, state.receivingUntil);
         if (until <= now) {
+            this._transitionTransferActivity({ kind: 'idle' });
             return;
         }
-        this._transferIdleTimer = setTimeout(() => {
-            this._transferIdleTimer = null;
+        state.timer = setTimeout(() => {
+            if (this._transferActivityState === state) {
+                state.timer = null;
+            }
             this._emitTransferActivity();
         }, until - now);
     }
@@ -2874,7 +3003,7 @@ export class CloudAdapter implements FileSystemAdapter {
         const generation = this._bumpConnectGeneration('superseded-connect');
         try {
             const { token, roomUrl } = await this._fetchRoomToken();
-            if (this._destroyed || generation !== this._connectGeneration) {
+            if (this._isStopped() || generation !== this._connectGeneration) {
                 return;
             }
             const normalizedWsUrl = normalizeCloudShardWebSocketUrl(
@@ -2908,7 +3037,10 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._checkpointLogId = null;
                     this._appliedLogId = null;
                 }
-                if (this._destroyed || generation !== this._connectGeneration) {
+                if (
+                    this._isStopped() ||
+                    generation !== this._connectGeneration
+                ) {
                     return;
                 }
             } else {
@@ -2919,7 +3051,7 @@ export class CloudAdapter implements FileSystemAdapter {
 
             await this._openWebSocket(token, normalizedWsUrl);
         } catch (err) {
-            if (this._destroyed || generation !== this._connectGeneration) {
+            if (this._isStopped() || generation !== this._connectGeneration) {
                 return;
             }
             if (isTerminalDocumentError(err)) {
@@ -2933,7 +3065,7 @@ export class CloudAdapter implements FileSystemAdapter {
             console.error('CloudAdapter: connection failed:', msg);
             this._lastReconnectReason = 'connect-failed';
             this._setStatus('error', msg);
-            if (!this._destroyed) this._scheduleReconnect();
+            if (!this._isStopped()) this._scheduleReconnect();
         }
     }
 
@@ -3027,6 +3159,18 @@ export class CloudAdapter implements FileSystemAdapter {
         if (!this._initialServerStateApplied) {
             this._initialServerStateApplied = true;
         }
+        const deferredWorkerReseed =
+            (this._initialSyncState.kind === 'awaiting-pages' ||
+                this._initialSyncState.kind === 'receiving-page') &&
+            this._initialSyncState.needsWorkerReseed === true;
+        if (
+            deferredWorkerReseed &&
+            this._shouldReseedWorkerAfterServerState()
+        ) {
+            if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
+                return;
+            }
+        }
         // The room's complete state is in: rows that waited for it apply
         // now, before any live frame. One that still does not fit is a gap.
         if (this._unsentRowsAwaitingRoomState.length) {
@@ -3091,7 +3235,7 @@ export class CloudAdapter implements FileSystemAdapter {
         generation = this._connectGeneration
     ): Promise<void> {
         const isStale = (): boolean =>
-            this._destroyed || generation !== this._connectGeneration;
+            this._isStopped() || generation !== this._connectGeneration;
         const httpUrl = this._shardHttpUrl(roomUrl);
         const signal = this._connectAbortController?.signal;
         this._noteTransferActivity('receiving');
@@ -3215,7 +3359,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 HYDRATE_PACK_FETCH_TIMEOUT_MS
             )
         });
-        if (this._destroyed) {
+        if (this._isStopped()) {
             return null;
         }
 
@@ -3323,7 +3467,7 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private async _openWebSocket(token: string, wsUrl: string): Promise<void> {
-        if (this._destroyed) return;
+        if (this._isStopped()) return;
         try {
             const normalizedWsUrl = normalizeCloudRoomWebSocketUrl(
                 wsUrl,
@@ -3354,7 +3498,7 @@ export class CloudAdapter implements FileSystemAdapter {
             ws.binaryType = 'arraybuffer';
 
             ws.onopen = () => {
-                if (this._ws !== ws) return;
+                if (this._ws !== ws || this._isStopped()) return;
                 this._setStatus('authenticating');
                 if (
                     !this._trySendJson(
@@ -3526,7 +3670,7 @@ export class CloudAdapter implements FileSystemAdapter {
             const msg = err instanceof Error ? err.message : String(err);
             console.error('CloudAdapter: _openWebSocket failed:', msg);
             this._lastReconnectReason = 'open-failed';
-            if (!this._destroyed) {
+            if (!this._isStopped()) {
                 this._setStatus('connecting', msg);
                 this._scheduleReconnect();
             }
@@ -3567,6 +3711,10 @@ export class CloudAdapter implements FileSystemAdapter {
                         this._pendingDurabilityMessages
                     );
                 }
+                const priorNeedsWorkerReseed =
+                    (this._initialSyncState.kind === 'awaiting-pages' ||
+                        this._initialSyncState.kind === 'receiving-page') &&
+                    this._initialSyncState.needsWorkerReseed === true;
                 this._transitionInitialSync({
                     kind: 'receiving-page',
                     timer: this._currentInitialSyncTimer(),
@@ -3581,7 +3729,10 @@ export class CloudAdapter implements FileSystemAdapter {
                     checkpointLogId: Number.isInteger(frame.logId)
                         ? frame.logId
                         : 0,
-                    serverStateApplied: this._initialServerStateApplied
+                    serverStateApplied: this._initialServerStateApplied,
+                    ...(priorNeedsWorkerReseed
+                        ? { needsWorkerReseed: true }
+                        : {})
                 });
                 continue;
             }
@@ -3622,11 +3773,13 @@ export class CloudAdapter implements FileSystemAdapter {
         const frames = pageState?.tailFrames ?? [];
         const pageMeta = pageState?.meta ?? null;
         const pageCheckpointLogId = pageState?.checkpointLogId ?? 0;
+        const priorNeedsWorkerReseed = pageState?.needsWorkerReseed === true;
         if (pageState) {
             this._transitionInitialSync({
                 kind: 'awaiting-pages',
                 timer: pageState.timer,
-                serverStateApplied: pageState.serverStateApplied
+                serverStateApplied: pageState.serverStateApplied,
+                ...(priorNeedsWorkerReseed ? { needsWorkerReseed: true } : {})
             });
         }
         let appliedBytes = 0;
@@ -3674,8 +3827,22 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         this._initialServerStateApplied = true;
         if (appliedBytes > 0 && this._documentId === FONT_CORE_DOCUMENT_ID) {
-            if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
-                return;
+            // Preserve CT-186: reset fullFontCompilation tracking synchronously
+            // on every font-core page, but defer the full Rust worker reseed
+            // until the final page (`!hasMore`) so multi-page reconnects only
+            // encode and reseed once.
+            window.fullFontCompilation?.resetWorkerDocumentTracking?.();
+            if (pageMeta?.hasMore) {
+                if (this._initialSyncState.kind === 'awaiting-pages') {
+                    this._initialSyncState.needsWorkerReseed = true;
+                }
+            } else {
+                if (this._initialSyncState.kind === 'awaiting-pages') {
+                    this._initialSyncState.needsWorkerReseed = false;
+                }
+                if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
+                    return;
+                }
             }
         }
         // Every row through the page's end is in the document now.
@@ -4049,6 +4216,10 @@ export class CloudAdapter implements FileSystemAdapter {
                 }
 
                 if (msg.framed === true) {
+                    const priorNeedsWorkerReseed =
+                        (this._initialSyncState.kind === 'awaiting-pages' ||
+                            this._initialSyncState.kind === 'receiving-page') &&
+                        this._initialSyncState.needsWorkerReseed === true;
                     this._armInitialSyncTimeout();
                     this._transitionInitialSync({
                         kind: 'receiving-page',
@@ -4063,12 +4234,16 @@ export class CloudAdapter implements FileSystemAdapter {
                         },
                         tailFrames: [],
                         checkpointLogId: 0,
-                        serverStateApplied: this._initialServerStateApplied
+                        serverStateApplied: this._initialServerStateApplied,
+                        ...(priorNeedsWorkerReseed
+                            ? { needsWorkerReseed: true }
+                            : {})
                     });
                     break;
                 }
 
                 this._armInitialSyncTimeout();
+                const pageHasMore = this._syncPageHasMore(msg);
                 const encodedUpdates = Array.isArray(msg.updates)
                     ? (msg.updates as string[])
                     : typeof msg.update === 'string' &&
@@ -4101,24 +4276,44 @@ export class CloudAdapter implements FileSystemAdapter {
                     if (applied) {
                         const rest = mergedUpdates.slice(1);
                         if (rest.length) {
-                            for (const merged of rest) {
-                                if (!this._applyServerState(merged)) {
+                            for (let i = 0; i < rest.length; i += 1) {
+                                const defer =
+                                    pageHasMore || i < rest.length - 1;
+                                if (
+                                    !this._applyServerState(rest[i], {
+                                        deferWorkerReseed: defer
+                                    })
+                                ) {
                                     applied = false;
                                     break;
                                 }
                             }
-                        } else if (!this._applyServerState(new Uint8Array())) {
+                        } else if (
+                            !this._applyServerState(new Uint8Array(), {
+                                deferWorkerReseed: pageHasMore
+                            })
+                        ) {
                             applied = false;
                         }
                     }
                 } else if (mergedUpdates.length) {
-                    for (const merged of mergedUpdates) {
-                        if (!this._applyServerState(merged)) {
+                    for (let i = 0; i < mergedUpdates.length; i += 1) {
+                        const defer =
+                            pageHasMore || i < mergedUpdates.length - 1;
+                        if (
+                            !this._applyServerState(mergedUpdates[i], {
+                                deferWorkerReseed: defer
+                            })
+                        ) {
                             applied = false;
                             break;
                         }
                     }
-                } else if (!this._applyServerState(new Uint8Array())) {
+                } else if (
+                    !this._applyServerState(new Uint8Array(), {
+                        deferWorkerReseed: pageHasMore
+                    })
+                ) {
                     applied = false;
                 }
                 if (!applied) {
@@ -4126,7 +4321,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 }
                 // Every row through the page's end is in the document now.
                 this._advanceAppliedLogIdFromPage(msg);
-                if (this._syncPageHasMore(msg)) {
+                if (pageHasMore) {
                     this._sendFollowupSyncRequest();
                 } else {
                     this._finishInitialSyncAfterPages(serverSV);
@@ -4489,12 +4684,37 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     /** Apply a full-state snapshot received from the server. */
-    private _applyServerState(update: Uint8Array): boolean {
-        if (update.length === 0) {
-            if (this._shouldReseedWorkerAfterServerState()) {
-                if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
-                    return false;
+    private _applyServerState(
+        update: Uint8Array,
+        options?: { deferWorkerReseed?: boolean }
+    ): boolean {
+        const triggerWorkerReseed = (): boolean => {
+            if (!this._shouldReseedWorkerAfterServerState()) {
+                return true;
+            }
+            if (options?.deferWorkerReseed) {
+                if (this._documentId === FONT_CORE_DOCUMENT_ID) {
+                    window.fullFontCompilation?.resetWorkerDocumentTracking?.();
                 }
+                if (
+                    this._initialSyncState.kind === 'awaiting-pages' ||
+                    this._initialSyncState.kind === 'receiving-page'
+                ) {
+                    this._initialSyncState.needsWorkerReseed = true;
+                }
+                return true;
+            }
+            if (
+                this._initialSyncState.kind === 'awaiting-pages' ||
+                this._initialSyncState.kind === 'receiving-page'
+            ) {
+                this._initialSyncState.needsWorkerReseed = false;
+            }
+            return this._scheduleWorkerBridgeSyncAfterServerState();
+        };
+        if (update.length === 0) {
+            if (!triggerWorkerReseed()) {
+                return false;
             }
             this._initialServerStateApplied = true;
             return true;
@@ -4505,10 +4725,8 @@ export class CloudAdapter implements FileSystemAdapter {
         try {
             this._applyServerStateToBridge(update);
             this._lastAppliedServerUpdate = update;
-            if (this._shouldReseedWorkerAfterServerState()) {
-                if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
-                    return false;
-                }
+            if (!triggerWorkerReseed()) {
+                return false;
             }
             this._initialServerStateApplied = true;
             console.log(
@@ -4533,7 +4751,8 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private _scheduleWorkerBridgeSyncAfterServerState(): boolean {
-        const syncGeneration = ++this._syncGeneration;
+        const syncGeneration = this._workerRebaselineState.syncGeneration + 1;
+        const needsVisibleRebaseline = this._needsVisibleRebaseline;
         if (this._documentId === FONT_CORE_DOCUMENT_ID) {
             // Rebaseline replaces font-core on the editing worker; reset the
             // full-export worker's document tracking so later font-core deltas
@@ -4542,7 +4761,11 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         const fontCompilation = window.fontCompilation;
         if (!fontCompilation) {
-            this._workerBridgeSyncPromise = null;
+            this._workerRebaselineState = {
+                kind: 'idle',
+                syncGeneration,
+                needsVisibleRebaseline
+            };
             return true;
         }
 
@@ -4550,10 +4773,12 @@ export class CloudAdapter implements FileSystemAdapter {
         if (fontCompilation.isInitialized) {
             const seed = this._encodeWorkerBridgeSeed();
             if (!seed) {
-                if (this._syncGeneration === syncGeneration) {
-                    fontCompilation.setWorkerCacheDocumentReady?.(false);
-                }
-                this._workerBridgeSyncPromise = null;
+                this._workerRebaselineState = {
+                    kind: 'idle',
+                    syncGeneration,
+                    needsVisibleRebaseline
+                };
+                fontCompilation.setWorkerCacheDocumentReady?.(false);
                 this._setStatus('error', 'Cloud worker rebaseline failed');
                 console.warn(
                     'Unable to rebuild Rust worker state after cloud server sync: missing bridge Yjs state'
@@ -4567,7 +4792,7 @@ export class CloudAdapter implements FileSystemAdapter {
         }
 
         const syncPromise = seedWork.catch((error) => {
-            if (this._syncGeneration !== syncGeneration) {
+            if (this._workerRebaselineState.syncGeneration !== syncGeneration) {
                 this._scheduleCurrentWorkerBridgeSyncRecovery();
             } else {
                 fontCompilation.setWorkerCacheDocumentReady?.(false);
@@ -4580,15 +4805,27 @@ export class CloudAdapter implements FileSystemAdapter {
             throw error;
         });
 
-        this._workerBridgeSyncPromise = syncPromise;
+        this._workerRebaselineState = {
+            kind: 'seeding-worker',
+            syncGeneration,
+            promise: syncPromise,
+            needsVisibleRebaseline
+        };
         void syncPromise
             .catch(() => undefined)
             .finally(() => {
                 if (
-                    this._workerBridgeSyncPromise === syncPromise &&
-                    this._syncGeneration === syncGeneration
+                    this._workerRebaselineState.kind === 'seeding-worker' &&
+                    this._workerRebaselineState.promise === syncPromise &&
+                    this._workerRebaselineState.syncGeneration ===
+                        syncGeneration
                 ) {
-                    this._workerBridgeSyncPromise = null;
+                    this._workerRebaselineState = {
+                        kind: 'idle',
+                        syncGeneration,
+                        needsVisibleRebaseline:
+                            this._workerRebaselineState.needsVisibleRebaseline
+                    };
                 }
             });
         return true;
@@ -4612,9 +4849,9 @@ export class CloudAdapter implements FileSystemAdapter {
         // A failed earlier seed is recovered by this one.
         await fontCompilation.awaitWorkerDocumentSync().catch(() => undefined);
         if (
-            this._destroyed ||
+            this._isStopped() ||
             this._bridge !== bridge ||
-            this._syncGeneration !== syncGeneration
+            this._workerRebaselineState.syncGeneration !== syncGeneration
         ) {
             // A newer sync (or teardown) owns the worker now.
             return;
@@ -4711,7 +4948,8 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
 
-        const syncGeneration = this._syncGeneration;
+        const syncGeneration = this._workerRebaselineState.syncGeneration;
+        const needsVisibleRebaseline = this._needsVisibleRebaseline;
         const syncPromise = this._sendWorkerBridgeSeed(seed).catch((error) => {
             fontCompilation.setWorkerCacheDocumentReady?.(false);
             console.warn(
@@ -4721,22 +4959,33 @@ export class CloudAdapter implements FileSystemAdapter {
             throw error;
         });
 
-        this._workerBridgeSyncPromise = syncPromise;
+        this._workerRebaselineState = {
+            kind: 'seeding-worker',
+            syncGeneration,
+            promise: syncPromise,
+            needsVisibleRebaseline
+        };
         try {
             await syncPromise;
         } finally {
             if (
-                this._workerBridgeSyncPromise === syncPromise &&
-                this._syncGeneration === syncGeneration
+                this._workerRebaselineState.kind === 'seeding-worker' &&
+                this._workerRebaselineState.promise === syncPromise &&
+                this._workerRebaselineState.syncGeneration === syncGeneration
             ) {
-                this._workerBridgeSyncPromise = null;
+                this._workerRebaselineState = {
+                    kind: 'idle',
+                    syncGeneration,
+                    needsVisibleRebaseline:
+                        this._workerRebaselineState.needsVisibleRebaseline
+                };
             }
         }
     }
 
     private _scheduleCurrentWorkerBridgeSyncRecovery(): void {
         if (
-            this._destroyed ||
+            this._isStopped() ||
             !this._bridge ||
             !this._hasSynced ||
             !this._initialServerStateApplied ||
@@ -4745,15 +4994,19 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
 
-        const currentWorkerBridgeSyncPromise = this._workerBridgeSyncPromise;
+        const currentWorkerBridgeSyncPromise =
+            this._workerRebaselineState.kind === 'seeding-worker'
+                ? this._workerRebaselineState.promise
+                : null;
         if (currentWorkerBridgeSyncPromise) {
             void currentWorkerBridgeSyncPromise
                 .catch(() => undefined)
                 .finally(() => {
-                    if (
-                        this._workerBridgeSyncPromise !==
-                        currentWorkerBridgeSyncPromise
-                    ) {
+                    const active =
+                        this._workerRebaselineState.kind === 'seeding-worker'
+                            ? this._workerRebaselineState.promise
+                            : null;
+                    if (active !== currentWorkerBridgeSyncPromise) {
                         this._scheduleCurrentWorkerBridgeSyncRecovery();
                     }
                 });
@@ -4774,8 +5027,8 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private _canMarkInitialSyncConnected(syncGeneration: number): boolean {
         return (
-            !this._destroyed &&
-            this._syncGeneration === syncGeneration &&
+            !this._isStopped() &&
+            this._workerRebaselineState.syncGeneration === syncGeneration &&
             this._hasSynced &&
             this._initialServerStateApplied
         );
@@ -4785,29 +5038,51 @@ export class CloudAdapter implements FileSystemAdapter {
         // Every ack of a later edit lands here. Once connected there is
         // nothing to mark; reporting `connected` again made the session rerun
         // its whole ready barrier (HTTP catch-up of every live glyph) per edit.
-        if (this._status === 'connected') {
+        if (this._status === 'connected' || this._isStopped()) {
             return;
         }
-        const syncGeneration = this._syncGeneration;
+        const syncGeneration = this._workerRebaselineState.syncGeneration;
         if (this._canMarkInitialSyncConnected(syncGeneration)) {
             this._clearInitialSyncTimeout();
-            const workerBridgeSyncPromise = this._workerBridgeSyncPromise;
-            if (workerBridgeSyncPromise) {
-                await workerBridgeSyncPromise;
+            if (this._workerRebaselineState.kind === 'seeding-worker') {
+                await this._workerRebaselineState.promise;
             }
             if (!this._canMarkInitialSyncConnected(syncGeneration)) return;
             if (this._needsVisibleRebaseline && !this._deferVisibleRebaseline) {
-                if (!this._visibleRebaselinePromise) {
+                let rebaselinePromise: Promise<void>;
+                if (
+                    this._workerRebaselineState.kind === 'rebaselining-visible'
+                ) {
+                    rebaselinePromise = this._workerRebaselineState.promise;
+                } else {
                     this._setStatus(
                         'syncing',
                         'Rebuilding visible state after reconnect'
                     );
-                    this._visibleRebaselinePromise =
+                    rebaselinePromise =
                         this._runVisibleReconnectRebaseline().finally(() => {
-                            this._visibleRebaselinePromise = null;
+                            if (
+                                this._workerRebaselineState.kind ===
+                                    'rebaselining-visible' &&
+                                this._workerRebaselineState.promise ===
+                                    rebaselinePromise
+                            ) {
+                                this._workerRebaselineState = {
+                                    kind: 'idle',
+                                    syncGeneration:
+                                        this._workerRebaselineState
+                                            .syncGeneration,
+                                    needsVisibleRebaseline: false
+                                };
+                            }
                         });
+                    this._workerRebaselineState = {
+                        kind: 'rebaselining-visible',
+                        syncGeneration,
+                        promise: rebaselinePromise
+                    };
                 }
-                await this._visibleRebaselinePromise;
+                await rebaselinePromise;
             }
             if (!this._canMarkInitialSyncConnected(syncGeneration)) return;
             this._canSkipBootstrapOnReconnect = true;
@@ -4988,6 +5263,10 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
         this._outboundFlushScheduled = false;
+
+        if (this._isStopped()) {
+            return;
+        }
 
         if (this._isBrowserOffline()) {
             pushCollabIntegrityEvent('flush-skip-offline', {
@@ -5777,6 +6056,13 @@ export class CloudAdapter implements FileSystemAdapter {
     // ── Helpers ───────────────────────────────────────────────────
 
     private _setStatus(status: CloudConnectionStatus, detail?: string): void {
+        if (
+            this._isStopped() &&
+            status !== 'error' &&
+            status !== 'disconnected'
+        ) {
+            return;
+        }
         this._lastStatusDetail = detail;
         this._status = status;
         this._onConnectionStatus?.(status, detail);
@@ -5953,7 +6239,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 )
             });
             if (
-                this._destroyed ||
+                this._isStopped() ||
                 this._status !== 'connected' ||
                 this._directConnection !== connection ||
                 !response.ok
@@ -5965,7 +6251,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 tailFull?: boolean;
             };
             if (
-                this._destroyed ||
+                this._isStopped() ||
                 this._status !== 'connected' ||
                 this._directConnection !== connection
             ) {
@@ -6117,7 +6403,7 @@ export class CloudAdapter implements FileSystemAdapter {
                     ...(forceRefresh && token ? { staleToken: token } : {})
                 });
                 if (
-                    this._destroyed ||
+                    this._isStopped() ||
                     generation !== this._connectGenerationCounter
                 ) {
                     return;
@@ -6133,7 +6419,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 }
             } catch (error) {
                 if (
-                    this._destroyed ||
+                    this._isStopped() ||
                     generation !== this._connectGenerationCounter
                 ) {
                     return;

@@ -459,13 +459,6 @@ export class CloudDurableWal {
                 }
                 if (changed) {
                     this._invalidatePendingCaches();
-                    if (
-                        this._unpersisted.size === 0 &&
-                        this._pendingDeletes.size === 0 &&
-                        this._health === 'unavailable'
-                    ) {
-                        this._markPersisted();
-                    }
                     this._emitChange();
                 }
             };
@@ -1354,7 +1347,9 @@ export class CloudDurableWal {
             }
         }
         if (
+            persistedKeys.length > 0 &&
             !deleteError &&
+            this._loaded &&
             this._unpersisted.size === 0 &&
             this._pendingDeletes.size === 0 &&
             this._health === 'unavailable'

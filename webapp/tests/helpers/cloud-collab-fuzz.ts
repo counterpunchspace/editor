@@ -1536,25 +1536,44 @@ export async function runFuzzWindowPrep(
                         editor.setTextBuffer(openRequest.text);
                         await editor.shapeText?.(true);
                     }
-                    const index = (editor.glyphNameBuffer ?? []).indexOf(
-                        openRequest.name
-                    );
-                    if (index >= 0) {
-                        await editor.selectGlyphByIndex(index, true);
+                    const glyphChanged =
+                        canvas.outlineEditor?.active !== true ||
+                        canvas.outlineEditor?.currentGlyphName !==
+                            openRequest.name;
+                    if (glyphChanged) {
+                        const index = (editor.glyphNameBuffer ?? []).indexOf(
+                            openRequest.name
+                        );
+                        if (index >= 0) {
+                            await editor.selectGlyphByIndex(index, true);
+                        }
+                        canvas.outlineEditor.active = true;
+                        canvas.outlineEditor.currentGlyphName =
+                            openRequest.name;
+                        w.fontManager?.notifyActiveEditorGlyphRoom?.();
                     }
-                    canvas.outlineEditor.active = true;
-                    canvas.outlineEditor.currentGlyphName = openRequest.name;
-                    w.fontManager?.notifyActiveEditorGlyphRoom?.();
-                    axes?.setVariation?.('wght', openRequest.location);
-                    axes?.call?.(
-                        'onSliderChange',
-                        'wght',
-                        openRequest.location
-                    );
+                    const locationChanged =
+                        Number(axes?.variationSettings?.wght) !==
+                        openRequest.location;
+                    if (locationChanged) {
+                        axes?.setVariation?.('wght', openRequest.location);
+                        axes?.call?.(
+                            'onSliderChange',
+                            'wght',
+                            openRequest.location
+                        );
+                    }
                     await canvas.outlineEditor.autoSelectMatchingDrawing?.({
                         skipRender: true
                     });
-                    await canvas.doUIUpdateAsync?.();
+                    if (
+                        glyphChanged ||
+                        locationChanged ||
+                        canvas.outlineEditor.selectedDrawingId !==
+                            openRequest.targetStationId
+                    ) {
+                        await canvas.doUIUpdateAsync?.();
+                    }
                     if (
                         canvas.outlineEditor.selectedDrawingId !==
                         openRequest.targetStationId

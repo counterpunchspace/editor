@@ -263,25 +263,87 @@ export function committedChangeAffectsResidentClosure(
     );
 }
 
+export function fetchCloudWebsite(
+    websiteBaseUrl: string,
+    path: string,
+    options?: {
+        method?: string;
+        body?: unknown;
+        cache?: RequestCache;
+        signal?: AbortSignal;
+        timeoutMs?: number;
+    }
+): Promise<Response> {
+    const hasBody = options?.body !== undefined;
+    return fetch(`${websiteBaseUrl}${path}`, {
+        ...(options?.method ? { method: options.method } : {}),
+        ...(options?.cache ? { cache: options.cache } : {}),
+        credentials: 'include',
+        headers: getCloudRequestHeaders(
+            hasBody ? { 'Content-Type': 'application/json' } : undefined
+        ),
+        ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
+        signal: abortSignalWithTimeout(
+            options?.signal,
+            options?.timeoutMs ?? 15_000
+        )
+    });
+}
+
+export async function fetchCloudWebsiteJson<T = Record<string, unknown>>(
+    websiteBaseUrl: string,
+    path: string,
+    options?: {
+        method?: string;
+        body?: unknown;
+        cache?: RequestCache;
+        signal?: AbortSignal;
+        timeoutMs?: number;
+        defaultError?: string;
+        rawErrorPrefix?: string;
+    }
+): Promise<T> {
+    const resp = await fetchCloudWebsite(websiteBaseUrl, path, options);
+    if (options?.rawErrorPrefix) {
+        if (!resp.ok) {
+            const body = await resp.text().catch(() => '');
+            throw new Error(
+                `${options.rawErrorPrefix}: ${resp.status} ${body}`
+            );
+        }
+        return (await resp.json()) as T;
+    }
+    const data = (await resp.json().catch(() => ({}))) as T & {
+        error?: string;
+    };
+    if (!resp.ok) {
+        throw new Error(
+            data.error ||
+                options?.defaultError ||
+                `Request failed (${resp.status})`
+        );
+    }
+    return data;
+}
+
 export async function createPendingCloudAsset(options: {
     websiteBaseUrl: string;
     name: string;
     estimatedSeedBytes: number;
     estimatedGlyphCount: number;
 }): Promise<CloudAsset> {
-    const resp = await fetch(`${options.websiteBaseUrl}/api/cloud/assets`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: getCloudRequestHeaders({
-            'Content-Type': 'application/json'
-        }),
-        body: JSON.stringify({
-            name: options.name,
-            estimatedSeedBytes: options.estimatedSeedBytes,
-            estimatedGlyphCount: options.estimatedGlyphCount
-        }),
-        signal: abortSignalWithTimeout(undefined, 15_000)
-    });
+    const resp = await fetchCloudWebsite(
+        options.websiteBaseUrl,
+        '/api/cloud/assets',
+        {
+            method: 'POST',
+            body: {
+                name: options.name,
+                estimatedSeedBytes: options.estimatedSeedBytes,
+                estimatedGlyphCount: options.estimatedGlyphCount
+            }
+        }
+    );
 
     if (!resp.ok) {
         const err = await resp.text().catch(() => '');

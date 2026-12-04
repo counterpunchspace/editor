@@ -1063,7 +1063,7 @@ test.describe('cloud collaboration fuzz', () => {
                             `${label}: windows did not converge\n${differences.join('\n')}\n${logs.join('\n')}`
                         );
                     }
-                    const pollDelay = [25, 50, 100, 200, 500][
+                    const pollDelay = [25, 50, 75, 100, 150][
                         Math.min(attempt, 4)
                     ];
                     attempt++;
@@ -1587,7 +1587,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         },
                                         {
                                             timeout: 30000,
-                                            intervals: [25, 50, 100, 250, 500],
+                                            intervals: [25, 50, 75, 100, 150],
                                             message: `${label}: stale overview tiles in ${window.name}`
                                         }
                                     )
@@ -1703,7 +1703,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 },
                                 {
                                     timeout: 60000,
-                                    intervals: [25, 50, 100, 250, 500],
+                                    intervals: [25, 50, 75, 100, 150],
                                     message: `${label}: compiled outlines in ${entry.window.name} are stale`
                                 }
                             )
@@ -1884,7 +1884,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|walLoadState=loading|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.snapshotSend=sending|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+))$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+))$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -1911,7 +1911,7 @@ test.describe('cloud collaboration fuzz', () => {
                         await expect
                             .poll(() => readStateMachineIssues(pollWindows), {
                                 timeout: 15000,
-                                intervals: [50, 100, 250, 500],
+                                intervals: [25, 50, 75, 100, 150],
                                 message: `${label}: explicit state machines did not settle cleanly after transient reconnect`
                             })
                             .toEqual([]);
@@ -3292,177 +3292,221 @@ test.describe('cloud collaboration fuzz', () => {
                           (station) => station.id === openTarget.stationId
                       )!.wght
                     : null;
-                const windowSnapshots = await Promise.all(
-                    windows.map(async (fuzzWindow) => {
-                        // Fast path: optionally open the target glyph on this
-                        // window FIRST (strictly before pending commits, live
-                        // document settle, and traffic baseline capture),
-                        // optionally prime overview tiles (local Rust worker
-                        // only, zero room traffic), wait for pending commits,
-                        // check idle + settle live documents + collect live
-                        // glyph names, unsettled work, and (on M) glyph-id &
-                        // layout-id maps in a single Playwright IPC round-trip.
-                        const isMain = fuzzWindow.page === mainPage;
-                        const openForThisWindow =
-                            openTarget &&
-                            fuzzWindow.page === openTarget.page &&
-                            openTargetWght !== null
-                                ? {
-                                      text: FUZZ_TEXT,
-                                      name: openTarget.glyphName,
-                                      location: openTargetWght,
-                                      targetStationId: openTarget.stationId
-                                  }
-                                : null;
-                        const first = await runFuzzWindowPrep(fuzzWindow.page, {
-                            openRequest: openForThisWindow,
-                            paintNames: paintGlyphNames,
-                            collectTrafficState: true,
-                            includeMeta: isMain
-                        });
-                        let didFallbackOpen = false;
-                        if (
-                            openForThisWindow &&
-                            first.openedSelected !==
-                                openForThisWindow.targetStationId
-                        ) {
-                            await openFuzzGlyph(
-                                fuzzWindow.page,
-                                openForThisWindow.name,
-                                openForThisWindow.targetStationId
-                            );
-                            didFallbackOpen = true;
-                        }
-                        let liveGlyphs = first.liveGlyphs;
-                        let unsettledWork = first.unsettledWork;
-                        let glyphNameEntries = first.glyphNameEntries;
-                        let layoutIds = first.layoutIds;
-                        if (first.roomSession) {
-                            cachedMainRoomSession = first.roomSession;
-                        }
-                        if (!first.isIdle || didFallbackOpen) {
-                            await waitForCloudLiveIdle(fuzzWindow.page).catch(
-                                async (error) => {
-                                    if (PROFILE) {
-                                        const walDump = await fuzzWindow.page
-                                            .evaluate(() => {
-                                                const s = (window as any)
-                                                    .cloudPlugin?._liveSession;
-                                                const wal = s?._wal;
-                                                const records = (
-                                                    wal?.recordsFor?.() ?? []
-                                                ).map((r: any) => ({
-                                                    doc: r.documentId,
-                                                    tx: r.clientTransactionId,
-                                                    state: r.state,
-                                                    staged:
-                                                        wal?._heldStaged?.has?.(
-                                                            `${r.assetId}\0${r.documentId}\0${r.clientTransactionId}`
-                                                        ) ??
-                                                        wal?._heldStaged
-                                                            ?.size ??
-                                                        null,
-                                                    attempts: r.attempts,
-                                                    lastError:
-                                                        r.lastError ?? null,
-                                                    dependsOn:
-                                                        r.dependsOn ?? null
-                                                }));
-                                                const outboxes = Array.from(
-                                                    (s?._httpOutboxes?.entries?.() ??
-                                                        []) as any[]
-                                                ).map(([doc, box]: any) => ({
-                                                    doc,
-                                                    len: box.packets.length,
-                                                    sending: box.sending,
-                                                    halted: box.halted,
-                                                    written0:
-                                                        box.packets[0]
-                                                            ?.written ?? null,
-                                                    tx0:
-                                                        box.packets[0]
-                                                            ?.clientTransactionId ??
-                                                        null
-                                                }));
-                                                return {
-                                                    heldSize:
-                                                        wal?._heldStaged
-                                                            ?.size ?? null,
-                                                    records,
-                                                    outboxes
-                                                };
-                                            })
-                                            .catch(() => null);
-                                        console.log(
-                                            `[fuzz-profile] waitForCloudLiveIdle failed on ${fuzzWindow.name}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}\n  walDump=${JSON.stringify(walDump)}`
-                                        );
-                                    }
+                const prepOneWindow = async (fuzzWindow: FuzzWindow) => {
+                    // Fast path: optionally open the target glyph on this
+                    // window FIRST (strictly before pending commits, live
+                    // document settle, and traffic baseline capture),
+                    // optionally prime overview tiles (local Rust worker
+                    // only, zero room traffic), wait for pending commits,
+                    // check idle + settle live documents + collect live
+                    // glyph names, unsettled work, and (on M) glyph-id &
+                    // layout-id maps in a single Playwright IPC round-trip.
+                    const isMain = fuzzWindow.page === mainPage;
+                    const openForThisWindow =
+                        openTarget &&
+                        fuzzWindow.page === openTarget.page &&
+                        openTargetWght !== null
+                            ? {
+                                  text: FUZZ_TEXT,
+                                  name: openTarget.glyphName,
+                                  location: openTargetWght,
+                                  targetStationId: openTarget.stationId
+                              }
+                            : null;
+                    const first = await runFuzzWindowPrep(fuzzWindow.page, {
+                        openRequest: openForThisWindow,
+                        paintNames: paintGlyphNames,
+                        collectTrafficState: true,
+                        includeMeta: isMain
+                    });
+                    let didFallbackOpen = false;
+                    if (
+                        openForThisWindow &&
+                        first.openedSelected !==
+                            openForThisWindow.targetStationId
+                    ) {
+                        await openFuzzGlyph(
+                            fuzzWindow.page,
+                            openForThisWindow.name,
+                            openForThisWindow.targetStationId
+                        );
+                        didFallbackOpen = true;
+                    }
+                    let liveGlyphs = first.liveGlyphs;
+                    let unsettledWork = first.unsettledWork;
+                    let glyphNameEntries = first.glyphNameEntries;
+                    let layoutIds = first.layoutIds;
+                    if (first.roomSession) {
+                        cachedMainRoomSession = first.roomSession;
+                    }
+                    if (!first.isIdle || didFallbackOpen) {
+                        await waitForCloudLiveIdle(fuzzWindow.page).catch(
+                            async (error) => {
+                                if (PROFILE) {
+                                    const walDump = await fuzzWindow.page
+                                        .evaluate(() => {
+                                            const s = (window as any)
+                                                .cloudPlugin?._liveSession;
+                                            const wal = s?._wal;
+                                            const records = (
+                                                wal?.recordsFor?.() ?? []
+                                            ).map((r: any) => ({
+                                                doc: r.documentId,
+                                                tx: r.clientTransactionId,
+                                                state: r.state,
+                                                staged:
+                                                    wal?._heldStaged?.has?.(
+                                                        `${r.assetId}\0${r.documentId}\0${r.clientTransactionId}`
+                                                    ) ??
+                                                    wal?._heldStaged?.size ??
+                                                    null,
+                                                attempts: r.attempts,
+                                                lastError: r.lastError ?? null,
+                                                dependsOn: r.dependsOn ?? null
+                                            }));
+                                            const outboxes = Array.from(
+                                                (s?._httpOutboxes?.entries?.() ??
+                                                    []) as any[]
+                                            ).map(([doc, box]: any) => ({
+                                                doc,
+                                                len: box.packets.length,
+                                                sending: box.sending,
+                                                halted: box.halted,
+                                                written0:
+                                                    box.packets[0]?.written ??
+                                                    null,
+                                                tx0:
+                                                    box.packets[0]
+                                                        ?.clientTransactionId ??
+                                                    null
+                                            }));
+                                            return {
+                                                heldSize:
+                                                    wal?._heldStaged?.size ??
+                                                    null,
+                                                records,
+                                                outboxes
+                                            };
+                                        })
+                                        .catch(() => null);
+                                    console.log(
+                                        `[fuzz-profile] waitForCloudLiveIdle failed on ${fuzzWindow.name}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}\n  walDump=${JSON.stringify(walDump)}`
+                                    );
                                 }
+                            }
+                        );
+                    }
+                    if (
+                        !first.isIdle ||
+                        didFallbackOpen ||
+                        (first.unsettledLive && first.unsettledLive.length > 0)
+                    ) {
+                        // A glyph opened for this step connects its live socket,
+                        // and asks for the room’s status once connected. A room
+                        // that joins or reconnects late also loads its state.
+                        // None of it is the step’s traffic, so wait until every
+                        // room the window wants has a synced socket, and read
+                        // post-settle live glyphs/meta in the same evaluate.
+                        let postSettle: WindowCollabWorkAndMeta | null = null;
+                        await expect
+                            .poll(
+                                async () => {
+                                    const res =
+                                        await settleLiveAndReadWindowCollabWorkAndMeta(
+                                            fuzzWindow.page,
+                                            {
+                                                includeLive: true,
+                                                wantMainMeta: isMain,
+                                                settleLiveFirst: true
+                                            }
+                                        );
+                                    if (res.meta) {
+                                        postSettle = res.meta;
+                                    }
+                                    return res.unsettledLive;
+                                },
+                                {
+                                    timeout: 30000,
+                                    intervals: [20, 40, 80, 150, 250],
+                                    message: `${fuzzWindow.name}: live sockets connected`
+                                }
+                            )
+                            .toEqual([]);
+                        const settledMeta =
+                            postSettle ??
+                            (await readWindowCollabWorkAndMeta(
+                                fuzzWindow.page,
+                                {
+                                    includeLive: true,
+                                    wantMainMeta: isMain
+                                }
+                            ));
+                        liveGlyphs = settledMeta.liveGlyphs;
+                        unsettledWork = settledMeta.unsettledWork;
+                        if (isMain) {
+                            glyphNameEntries = settledMeta.glyphNameEntries;
+                            layoutIds = settledMeta.layoutIds;
+                        }
+                    }
+                    return {
+                        name: fuzzWindow.name,
+                        liveGlyphs,
+                        unsettledWork,
+                        glyphNameEntries,
+                        layoutIds
+                    };
+                };
+                // FG-6: when `openTarget` is a linked window (L1/L2), its
+                // `notifyActiveEditorGlyphRoom()` relays the active glyph to
+                // `mainOf(openTarget)` over BroadcastChannel. Prep the linked
+                // window (and unrelated windows) first, then settle its main
+                // window so the relayed glyph WS opens before `beforeReadSig`
+                // instead of tripping `settledRoomTrafficStart`'s 500ms fallback.
+                const openTargetWindow = openTarget
+                    ? windows.find((w) => w.page === openTarget.page)
+                    : undefined;
+                const linkedOpenMainName =
+                    openTargetWindow &&
+                    (openTargetWindow.name === 'L1' ||
+                        openTargetWindow.name === 'L2')
+                        ? mainOf(openTargetWindow)
+                        : null;
+                let windowSnapshots: Array<
+                    Awaited<ReturnType<typeof prepOneWindow>>
+                >;
+                if (linkedOpenMainName) {
+                    const deferredIndex = windows.findIndex(
+                        (w) => w.name === linkedOpenMainName
+                    );
+                    if (deferredIndex >= 0) {
+                        const firstWaveWindows = windows.filter(
+                            (_, idx) => idx !== deferredIndex
+                        );
+                        const firstWaveSnaps = await Promise.all(
+                            firstWaveWindows.map(prepOneWindow)
+                        );
+                        const deferredSnap = await prepOneWindow(
+                            windows[deferredIndex]
+                        );
+                        windowSnapshots = [];
+                        let waveIdx = 0;
+                        for (let idx = 0; idx < windows.length; idx += 1) {
+                            windowSnapshots.push(
+                                idx === deferredIndex
+                                    ? deferredSnap
+                                    : firstWaveSnaps[waveIdx++]
                             );
                         }
-                        if (
-                            !first.isIdle ||
-                            didFallbackOpen ||
-                            (first.unsettledLive &&
-                                first.unsettledLive.length > 0)
-                        ) {
-                            // A glyph opened for this step connects its live socket,
-                            // and asks for the room’s status once connected. A room
-                            // that joins or reconnects late also loads its state.
-                            // None of it is the step’s traffic, so wait until every
-                            // room the window wants has a synced socket, and read
-                            // post-settle live glyphs/meta in the same evaluate.
-                            let postSettle: WindowCollabWorkAndMeta | null =
-                                null;
-                            await expect
-                                .poll(
-                                    async () => {
-                                        const res =
-                                            await settleLiveAndReadWindowCollabWorkAndMeta(
-                                                fuzzWindow.page,
-                                                {
-                                                    includeLive: true,
-                                                    wantMainMeta: isMain,
-                                                    settleLiveFirst: true
-                                                }
-                                            );
-                                        if (res.meta) {
-                                            postSettle = res.meta;
-                                        }
-                                        return res.unsettledLive;
-                                    },
-                                    {
-                                        timeout: 30000,
-                                        intervals: [20, 40, 80, 150, 250],
-                                        message: `${fuzzWindow.name}: live sockets connected`
-                                    }
-                                )
-                                .toEqual([]);
-                            const settledMeta =
-                                postSettle ??
-                                (await readWindowCollabWorkAndMeta(
-                                    fuzzWindow.page,
-                                    {
-                                        includeLive: true,
-                                        wantMainMeta: isMain
-                                    }
-                                ));
-                            liveGlyphs = settledMeta.liveGlyphs;
-                            unsettledWork = settledMeta.unsettledWork;
-                            if (isMain) {
-                                glyphNameEntries = settledMeta.glyphNameEntries;
-                                layoutIds = settledMeta.layoutIds;
-                            }
-                        }
-                        return {
-                            name: fuzzWindow.name,
-                            liveGlyphs,
-                            unsettledWork,
-                            glyphNameEntries,
-                            layoutIds
-                        };
-                    })
-                );
+                    } else {
+                        windowSnapshots = await Promise.all(
+                            windows.map(prepOneWindow)
+                        );
+                    }
+                } else {
+                    windowSnapshots = await Promise.all(
+                        windows.map(prepOneWindow)
+                    );
+                }
                 if (activeProfile) {
                     activeProfile.beginIdleMs = Math.round(
                         performance.now() - tIdle
@@ -3784,8 +3828,6 @@ test.describe('cloud collaboration fuzz', () => {
                         : [
                               ...new Set([
                                   'font-core',
-                                  'font-deps',
-                                  ...layoutIdsAfter,
                                   ...touchedDocIds,
                                   ...roomDocsAfter.filter(
                                       (docId) => !(docId in measured.rooms)
@@ -9242,6 +9284,25 @@ test.describe('cloud collaboration fuzz', () => {
                         'sparse eviction (FG-2): O2 POST /live 503 fault actually fired and released'
                     ).toBe(0);
                     await waitForCloudLiveIdle(o2Page, 60000);
+                    // SY-5: live decoded glyph-doc count must stay <= MAX_LIVE_GLYPH_DOCS (64)
+                    // after sparse eviction & pending-write settle.
+                    const sparseLiveDocCounts = await o2Page.evaluate(() => {
+                        const bridge = (window as any).patchSyncEngine;
+                        return {
+                            liveDocs:
+                                bridge?.listLiveGlyphDocumentIds?.()?.length ??
+                                -1,
+                            lruSize: bridge?._liveGlyphLruOrder?.size ?? -1
+                        };
+                    });
+                    expect(
+                        sparseLiveDocCounts.liveDocs,
+                        'sparse eviction (SY-5): O2 live decoded glyph docs <= MAX_LIVE_GLYPH_DOCS (64) after sparse eviction'
+                    ).toBeLessThanOrEqual(64);
+                    expect(
+                        sparseLiveDocCounts.lruSize,
+                        'sparse eviction (SY-5): O2 _liveGlyphLruOrder <= MAX_LIVE_GLYPH_DOCS (64) after sparse eviction'
+                    ).toBeLessThanOrEqual(64);
                 } finally {
                     record('sparse eviction: O2 restores full residency');
                     await o2Page
@@ -9257,6 +9318,22 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after O2 sparse re-hydration', {
                     convergeTimeout: 180000
                 });
+                const rehydratedLiveDocCounts = await o2Page.evaluate(() => {
+                    const bridge = (window as any).patchSyncEngine;
+                    return {
+                        liveDocs:
+                            bridge?.listLiveGlyphDocumentIds?.()?.length ?? -1,
+                        lruSize: bridge?._liveGlyphLruOrder?.size ?? -1
+                    };
+                });
+                expect(
+                    rehydratedLiveDocCounts.liveDocs,
+                    'sparse eviction (SY-5): O2 live decoded glyph docs <= MAX_LIVE_GLYPH_DOCS (64) after re-hydration settles'
+                ).toBeLessThanOrEqual(64);
+                expect(
+                    rehydratedLiveDocCounts.lruSize,
+                    'sparse eviction (SY-5): O2 _liveGlyphLruOrder <= MAX_LIVE_GLYPH_DOCS (64) after re-hydration settles'
+                ).toBeLessThanOrEqual(64);
                 if (typeof qWidthBeforeSparse === 'number') {
                     expect(
                         (snapshot.glyphs['q'] as any)?.M1?.width,
@@ -9379,6 +9456,25 @@ test.describe('cloud collaboration fuzz', () => {
                     await ownerSecondContext.setOffline(false);
                     tookOffline = false;
                     await waitForCloudLiveIdle(o2Page, 60000);
+                    // FG-4 / FG-1: ACKing the unpersisted in-memory row while
+                    // `_putRows` is still throwing QuotaExceededError must NOT
+                    // prematurely flip WAL health back to 'ready' before
+                    // `recover()` probes IndexedDB.
+                    const walAfterAckWhileBroken = await o2Page.evaluate(() => {
+                        const wal = (window as any).cloudPlugin?._liveSession
+                            ?._wal;
+                        return {
+                            health: wal?.health ?? null,
+                            unpersisted: wal?._unpersisted?.size ?? -1
+                        };
+                    });
+                    expect(
+                        walAfterAckWhileBroken,
+                        'WAL IDB fault (FG-4/FG-1): WAL stays unavailable after ACK while IDB still throws'
+                    ).toEqual({
+                        health: 'unavailable',
+                        unpersisted: 0
+                    });
                 } finally {
                     if (tookOffline) {
                         await ownerSecondContext
@@ -9543,18 +9639,70 @@ test.describe('cloud collaboration fuzz', () => {
                     await o2Page
                         .unroute('**/room-token*', o2Token401Handler)
                         .catch(() => {});
-                    await o2Page
-                        .evaluate(() => {
-                            (
-                                window as any
-                            ).cloudPlugin?._liveSession?.resumeAfterSignIn?.();
-                        })
-                        .catch(() => {});
                 }
                 expect(
                     live401Left === 0 && token401Left === 0,
                     'sign-out recovery (FG-5): both 401 faults fired'
                 ).toBe(true);
+                // FG-4: inject a 1-shot 503 on `/room-token` when invoking
+                // `resumeAfterSignIn()` to verify O2 stays `signed-out` (does
+                // not assume `writable` with the stale pre-signout token) and
+                // recovers automatically via its bounded retry timer.
+                let resumeToken503Left = 1;
+                const o2ResumeToken503Handler = async (route: any) => {
+                    try {
+                        if (
+                            route.request().method() !== 'OPTIONS' &&
+                            resumeToken503Left > 0
+                        ) {
+                            resumeToken503Left -= 1;
+                            await route.fulfill({
+                                status: 503,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    error: 'fuzz simulated transient 503 on resumeAfterSignIn room-token'
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignSignInRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                await o2Page.route(
+                    '**/api/cloud/assets/*/room-token*',
+                    o2ResumeToken503Handler
+                );
+                try {
+                    const resumeSnapshot = await o2Page.evaluate(async () => {
+                        const session = (window as any).cloudPlugin
+                            ?._liveSession;
+                        await session?.resumeAfterSignIn?.();
+                        return {
+                            lifecycleKind:
+                                session?.sessionLifecycleState?.kind ?? null,
+                            retryArmed: session?._signInResumeRetryTimer != null
+                        };
+                    });
+                    expect(
+                        resumeToken503Left,
+                        'sign-out recovery (FG-4): transient 503 on resumeAfterSignIn room-token fired'
+                    ).toBe(0);
+                    expect(
+                        resumeSnapshot.lifecycleKind,
+                        'sign-out recovery (FG-4): O2 stayed signed-out after transient 503 on resumeAfterSignIn'
+                    ).toBe('signed-out');
+                } finally {
+                    await o2Page
+                        .unroute(
+                            '**/api/cloud/assets/*/room-token*',
+                            o2ResumeToken503Handler
+                        )
+                        .catch(() => {});
+                }
                 await waitForCloudLiveIdle(o2Page, 60000);
                 snapshot = await checkAll('after sign-out/sign-in recovery', {
                     convergeTimeout: 120000

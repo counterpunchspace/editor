@@ -617,6 +617,9 @@ export class WindowSync {
     }
     /** Take-backs that wait for the inbound packets queued before them. */
     private _pendingHistoryTakeBacks: HistoryEntryTakeBack[] = [];
+    /** Take-backs that already removed an entry while sibling shards remain held. */
+    private readonly _matchedHistoryTakeBacks =
+        new WeakSet<HistoryEntryTakeBack>();
     private _livePreviewReceiver: LinkedLivePreviewReceiver | null = null;
     private _livePreviewSender: LivePreviewSenderState = { kind: 'idle' };
     private _livePreviewSerial = 0;
@@ -836,6 +839,9 @@ export class WindowSync {
         const takeBacks = this._pendingHistoryTakeBacks;
         this._pendingHistoryTakeBacks = [];
         const engine = this._bridge as PatchSyncEngine & HistoryTakeBackEngine;
+        const hasPendingPackets =
+            this._heldUntilLoaded.documentIds().length > 0 ||
+            this._refusedWhileReadOnly.size > 0;
         for (const takeBack of takeBacks) {
             if (typeof engine.takeBackHistoryEntry !== 'function') {
                 console.error(
@@ -852,15 +858,19 @@ export class WindowSync {
                 recordCollabTrace('history-entry-taken-back', [], {
                     ...takeBack
                 });
-            } else if (
-                this._heldUntilLoaded.documentIds().length ||
-                this._refusedWhileReadOnly.size > 0
-            ) {
+                if (hasPendingPackets) {
+                    // Sibling shards from the same multi-document replay may
+                    // still be held until loaded or read-only lifts; keep the
+                    // take-back armed until those queues drain.
+                    this._matchedHistoryTakeBacks.add(takeBack);
+                    this._pendingHistoryTakeBacks.push(takeBack);
+                }
+            } else if (hasPendingPackets) {
                 // The entry may come with a packet still held until its
                 // document loads or until read-only lifts: try again after
                 // those apply.
                 this._pendingHistoryTakeBacks.push(takeBack);
-            } else {
+            } else if (!this._matchedHistoryTakeBacks.has(takeBack)) {
                 // This window never got the entry (it opened after it, or
                 // the replay failed before anything was sent).
                 recordCollabTrace('history-take-back-unmatched', [], {
@@ -3051,12 +3061,13 @@ export class WindowSync {
                 const update = toUint8Array(packet.update);
                 const doc = documentInstanceOf(this._bridge, documentId);
                 if (!doc) {
-                    // Document was unloaded while read-only: move remaining kept
-                    // packets to `_heldUntilLoaded` so they apply once hydrated
-                    // instead of throwing DocumentStateNotLoadedError.
-                    for (let i = index; i < kept.length; i += 1) {
-                        this._heldUntilLoaded.hold(documentId, kept[i]);
-                    }
+                    // Document was unloaded while read-only: prepend remaining
+                    // kept packets ahead of any newer deltas already waiting in
+                    // `_heldUntilLoaded` so hydration applies them in arrival order.
+                    this._heldUntilLoaded.prepend(
+                        documentId,
+                        kept.slice(index)
+                    );
                     kept.length = 0;
                     index = 0;
                     this._refusedWhileReadOnly.delete(documentId);

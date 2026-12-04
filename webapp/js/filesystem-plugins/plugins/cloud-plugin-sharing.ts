@@ -2,15 +2,12 @@
  * CloudPlugin sharing / membership / ownership-transfer API.
  * Installed onto CloudPlugin.prototype from cloud-plugin.ts.
  */
+import type { CloudAssetRole } from '../../cloud-adapter-support';
 import {
-    abortSignalWithTimeout,
-    getCloudRequestHeaders,
-    type CloudAssetRole
-} from '../../cloud-adapter-support';
-import type {
-    CloudAssetInvitation,
-    CloudOwnershipTransfer,
-    CloudShareState
+    fetchCloudWebsiteJson,
+    type CloudAssetInvitation,
+    type CloudOwnershipTransfer,
+    type CloudShareState
 } from './cloud-plugin-support';
 
 interface CloudPluginSharingHost {
@@ -38,42 +35,12 @@ async function requestShareApi<T = Record<string, unknown>>(
     if (!user) {
         throw new Error('Authentication required');
     }
-
     const resolvedAssetId = plugin._resolveShareAssetId(options.assetId);
-    const hasBody = options.body !== undefined;
-    const init: RequestInit = {
-        ...(options.method ? { method: options.method } : {}),
-        credentials: 'include',
-        headers: getCloudRequestHeaders(
-            hasBody ? { 'Content-Type': 'application/json' } : undefined
-        ),
-        ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
-        signal: abortSignalWithTimeout(undefined, 15_000)
-    };
-    const resp = await fetch(
-        `${plugin._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(resolvedAssetId)}${pathSuffix}`,
-        init
+    const data = await fetchCloudWebsiteJson<T>(
+        plugin._websiteBaseUrl,
+        `/api/cloud/assets/${encodeURIComponent(resolvedAssetId)}${pathSuffix}`,
+        options
     );
-
-    if (options.rawErrorPrefix) {
-        if (!resp.ok) {
-            const body = await resp.text().catch(() => '');
-            throw new Error(
-                `${options.rawErrorPrefix}: ${resp.status} ${body}`
-            );
-        }
-        return {
-            assetId: resolvedAssetId,
-            data: (await resp.json()) as T
-        };
-    }
-
-    const data = (await resp.json().catch(() => ({}))) as T & {
-        error?: string;
-    };
-    if (!resp.ok) {
-        throw new Error(data.error || options.defaultError);
-    }
     return { assetId: resolvedAssetId, data };
 }
 

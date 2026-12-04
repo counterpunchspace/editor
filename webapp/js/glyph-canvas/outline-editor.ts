@@ -42,6 +42,7 @@ import {
     installReadOnlyRefusalNotices,
     reportRefusedEdit
 } from './edit-refusal-notice';
+import { CascadePreviewGate } from './cascade-preview-gate';
 import type {
     GlyphModelRebuildEvent,
     GlyphModelRebuildSource
@@ -1361,6 +1362,51 @@ function snapSmoothHandlePairToAxis(
     return true;
 }
 
+export type PendingKeyboardPreviewCommit = {
+    preMoveDesc?: string;
+    affectedGlyphNames?: Set<string>;
+};
+
+export type PreviewEditGuard = {
+    glyphName: string;
+    drawingId: string;
+    /** The model drawing object the edit started on. */
+    modelDrawing: object | null;
+    modelBaseline: string;
+    editorBaseline: string;
+    editorExpected: string | null;
+};
+
+export type KeyboardPreviewCommitState =
+    | {
+          kind: 'idle';
+          guard: PreviewEditGuard | null;
+          sidebearingActive: boolean;
+      }
+    | {
+          kind: 'pending';
+          commit: PendingKeyboardPreviewCommit;
+          guard: PreviewEditGuard | null;
+          sidebearingActive: boolean;
+          refreshAfterCommit: boolean;
+      }
+    | {
+          kind: 'committing';
+          commit: PendingKeyboardPreviewCommit;
+          guard: PreviewEditGuard | null;
+          sidebearingActive: boolean;
+          refreshAfterCommit: boolean;
+          inFlight: Promise<void>;
+      }
+    | {
+          kind: 'writing';
+          commit: PendingKeyboardPreviewCommit;
+          guard: PreviewEditGuard | null;
+          sidebearingActive: boolean;
+          refreshAfterCommit: boolean;
+          inFlight: Promise<void> | null;
+      };
+
 export class OutlineEditor {
     active: boolean = false;
     isPreviewMode: boolean = false;
@@ -1413,8 +1459,6 @@ export class OutlineEditor {
         x: number;
         y: number;
     } | null = null;
-    /** True while a keyboard sidebearing preview burst owns the paint frame. */
-    private _keyboardSidebearingPreviewActive: boolean = false;
     private _lastPropertyPanelUpdateTime: number = 0;
     private _pendingDragMetricsUpdate: boolean = false;
     private _dragMetricsFlushTimer: number | null = null;
@@ -1455,22 +1499,10 @@ export class OutlineEditor {
     private _liveSidebearingPreviewGeneration: number = 0;
     /** rAF handle for paint-only frames owned by a returning preview compile. */
     private _sidebearingPaintFrame: number | null = null;
-    /** True while a live preview stage/compile is in flight for this drag. */
-    private _sidebearingPreviewPending: boolean = false;
-    /** True when a pointer sample arrived while a sidebearing cascade compile was in flight. */
-    private _sidebearingDragDirtyWhilePending: boolean = false;
-    /** Safety fallback timer so a failed/dropped sidebearing compile never stalls paint. */
-    private _sidebearingPreviewFallbackTimer: number | null = null;
-    /** True while a cascading anchor preview compile is in flight. */
-    private _anchorPreviewPending: boolean = false;
+    private readonly _sidebearingPreviewGate = new CascadePreviewGate<void>();
     /** True when the active anchor drag has visible dependent glyphs. */
     private _anchorDragHasCascadeDependents: boolean = false;
-    /** True when a pointer sample arrived while an anchor cascade compile was in flight. */
-    private _anchorDragDirtyWhilePending: boolean = false;
-    private _anchorDragLatestEvent: MouseEvent | null = null;
-    private _anchorPreviewFallbackTimer: number | null = null;
-    /** True while a cascading outline/component preview compile is in flight. */
-    private _outlinePreviewPending: boolean = false;
+    private readonly _anchorPreviewGate = new CascadePreviewGate<MouseEvent>();
     /**
      * Live advance deltas deferred until the matching `outline-only` preview
      * blob swaps into HarfBuzz, so outlines and advances present atomically.
@@ -1485,10 +1517,7 @@ export class OutlineEditor {
     } | null = null;
     /** Cached per-drag check for whether the edited glyph has visible cascade dependents. */
     private _outlineDragHasCascadeDependents: boolean | null = null;
-    /** True when a pointer sample arrived while an outline cascade compile was in flight. */
-    private _outlineDragDirtyWhilePending: boolean = false;
-    private _outlineDragLatestEvent: MouseEvent | null = null;
-    private _outlinePreviewFallbackTimer: number | null = null;
+    private readonly _outlinePreviewGate = new CascadePreviewGate<MouseEvent>();
     private static readonly CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS = 150;
     /** Glyphs whose stored width changed (source ∪ recompose) for live advances. */
     private _lastLiveSidebearingWidthGlyphNames: Set<string> = new Set();
@@ -1526,29 +1555,97 @@ export class OutlineEditor {
     private get keyboardPreviewEditFunnel(): KeyboardPreviewEditFunnel {
         return this.livePreviewEditFunnel;
     }
-    private _pendingKeyboardPreviewCommit: {
-        preMoveDesc?: string;
-        affectedGlyphNames?: Set<string>;
-    } | null = null;
-    private _keyboardPreviewCommitInFlight: Promise<void> | null = null;
-    /** True while a keyboard preview commit writes to the documents. */
-    private _keyboardPreviewCommitWriting = false;
-    /**
-     * What the edited drawing looked like before the pending arrow-key
-     * edit, and what the editor shows after it, to tell a written edit
-     * from a lost one.
-     */
-    private _previewEditGuard: {
-        glyphName: string;
-        drawingId: string;
-        /** The model drawing object the edit started on. */
-        modelDrawing: object | null;
-        modelBaseline: string;
-        editorBaseline: string;
-        editorExpected: string | null;
-    } | null = null;
-    /** A reload of the edited drawing waits for the commit in flight. */
-    private _refreshAfterPreviewCommit = false;
+    private _keyboardPreviewCommitState: KeyboardPreviewCommitState = {
+        kind: 'idle',
+        guard: null,
+        sidebearingActive: false
+    };
+    get keyboardPreviewCommitState(): KeyboardPreviewCommitState {
+        return this._keyboardPreviewCommitState;
+    }
+    private _isKeyboardPreviewCommitBusy(): boolean {
+        return (
+            this._keyboardPreviewCommitState.kind === 'committing' ||
+            this._keyboardPreviewCommitState.kind === 'writing'
+        );
+    }
+    private _keyboardPreviewInFlightPromise(): Promise<void> | null {
+        const state = this._keyboardPreviewCommitState;
+        return state.kind === 'committing' || state.kind === 'writing'
+            ? state.inFlight
+            : null;
+    }
+    private _markRefreshAfterPreviewCommit(): void {
+        if (this._keyboardPreviewCommitState.kind !== 'idle') {
+            this._keyboardPreviewCommitState.refreshAfterCommit = true;
+        }
+    }
+    /** @internal Projection over `_keyboardPreviewCommitState` for legacy tests. */
+    private get _pendingKeyboardPreviewCommit(): PendingKeyboardPreviewCommit | null {
+        return this._keyboardPreviewCommitState.kind === 'idle'
+            ? null
+            : this._keyboardPreviewCommitState.commit;
+    }
+    private set _pendingKeyboardPreviewCommit(
+        commit: PendingKeyboardPreviewCommit | null
+    ) {
+        const state = this._keyboardPreviewCommitState;
+        if (commit === null) {
+            this._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: state.guard,
+                sidebearingActive: state.sidebearingActive
+            };
+        } else if (state.kind === 'idle') {
+            this._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit,
+                guard: state.guard,
+                sidebearingActive: state.sidebearingActive,
+                refreshAfterCommit: false
+            };
+        } else {
+            state.commit = commit;
+        }
+    }
+    /** @internal Projection over `_keyboardPreviewCommitState` for legacy tests. */
+    private get _keyboardPreviewCommitInFlight(): Promise<void> | null {
+        return this._keyboardPreviewInFlightPromise();
+    }
+    private set _keyboardPreviewCommitInFlight(inFlight: Promise<void> | null) {
+        const state = this._keyboardPreviewCommitState;
+        if (inFlight) {
+            this._keyboardPreviewCommitState = {
+                kind: 'committing',
+                commit: state.kind === 'idle' ? {} : state.commit,
+                guard: state.guard,
+                sidebearingActive: state.sidebearingActive,
+                refreshAfterCommit:
+                    state.kind === 'idle' ? false : state.refreshAfterCommit,
+                inFlight
+            };
+        } else if (state.kind === 'committing' || state.kind === 'writing') {
+            this._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: state.guard,
+                sidebearingActive: state.sidebearingActive
+            };
+        }
+    }
+    /** @internal Projection over `_keyboardPreviewCommitState` for legacy tests. */
+    private get _previewEditGuard(): PreviewEditGuard | null {
+        return this._keyboardPreviewCommitState.guard;
+    }
+    private set _previewEditGuard(guard: PreviewEditGuard | null) {
+        this._keyboardPreviewCommitState.guard = guard;
+    }
+    /** @internal Projection over `_keyboardPreviewCommitState` for legacy tests. */
+    private get _keyboardSidebearingPreviewActive(): boolean {
+        return this._keyboardPreviewCommitState.sidebearingActive;
+    }
+    private set _keyboardSidebearingPreviewActive(active: boolean) {
+        this._keyboardPreviewCommitState.sidebearingActive = active;
+    }
     private _glyphModelRebuildSubscription: {
         engine: GlyphModelRebuildSource;
         unsubscribe: Array<() => void>;
@@ -4129,15 +4226,9 @@ export class OutlineEditor {
     private resetLiveOutlineRefreshState(): void {
         this.liveDragEditFunnel.clearQueued();
         this._liveOutlineRefreshGlyphNames = new Set();
-        this._outlinePreviewPending = false;
         this._pendingLiveOutlineAdvanceSync = null;
         this._outlineDragHasCascadeDependents = null;
-        this._outlineDragDirtyWhilePending = false;
-        this._outlineDragLatestEvent = null;
-        if (this._outlinePreviewFallbackTimer !== null) {
-            window.clearTimeout(this._outlinePreviewFallbackTimer);
-            this._outlinePreviewFallbackTimer = null;
-        }
+        this._outlinePreviewGate.reset();
     }
 
     private queuePendingLiveOutlineAdvanceSync(entry: {
@@ -4273,47 +4364,40 @@ export class OutlineEditor {
     }
 
     private armOutlinePreviewFallbackTimer(): void {
-        if (this._outlinePreviewFallbackTimer !== null) {
-            window.clearTimeout(this._outlinePreviewFallbackTimer);
-        }
-        this._outlinePreviewFallbackTimer = window.setTimeout(() => {
-            this._outlinePreviewFallbackTimer = null;
-            if (!this._outlinePreviewPending) {
-                return;
+        this._outlinePreviewGate.arm(
+            OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS,
+            (coalesced) => {
+                this.applyPendingLiveOutlineAdvanceSync();
+                this.glyphCanvas.render();
+                this.drainCoalescedOutlineDragEvent(coalesced);
             }
-            this._outlinePreviewPending = false;
-            this.applyPendingLiveOutlineAdvanceSync();
-            this.glyphCanvas.render();
-            this.drainCoalescedOutlineDragEvent();
-        }, OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS);
+        );
     }
 
-    private drainCoalescedOutlineDragEvent(): void {
-        if (!this._outlineDragDirtyWhilePending) {
+    private drainCoalescedOutlineDragEvent(coalesced: {
+        wasDirty: boolean;
+        latestEvent: MouseEvent | null;
+    }): void {
+        if (
+            !coalesced.wasDirty ||
+            !coalesced.latestEvent ||
+            !(this.isDraggingPoint || this.isDraggingComponent)
+        ) {
             return;
         }
-        const latestEvent = this._outlineDragLatestEvent;
-        this._outlineDragDirtyWhilePending = false;
-        this._outlineDragLatestEvent = null;
-        if (latestEvent && (this.isDraggingPoint || this.isDraggingComponent)) {
-            queueMicrotask(() => {
-                if (
-                    (this.isDraggingPoint || this.isDraggingComponent) &&
-                    !this._outlinePreviewPending
-                ) {
-                    this.onMouseMove(latestEvent);
-                }
-            });
-        }
+        const latestEvent = coalesced.latestEvent;
+        queueMicrotask(() => {
+            if (
+                (this.isDraggingPoint || this.isDraggingComponent) &&
+                !this._outlinePreviewGate.isPending
+            ) {
+                this.onMouseMove(latestEvent);
+            }
+        });
     }
 
     markLiveOutlinePreviewPresented(): void {
-        if (this._outlinePreviewFallbackTimer !== null) {
-            window.clearTimeout(this._outlinePreviewFallbackTimer);
-            this._outlinePreviewFallbackTimer = null;
-        }
-        this._outlinePreviewPending = false;
-        this.drainCoalescedOutlineDragEvent();
+        this.drainCoalescedOutlineDragEvent(this._outlinePreviewGate.release());
     }
 
     private getCurrentExplicitDrawingCacheInput(): {
@@ -4500,8 +4584,7 @@ export class OutlineEditor {
 
     hasPendingKeyboardPreviewCommit(): boolean {
         return (
-            this._pendingKeyboardPreviewCommit !== null ||
-            this._keyboardPreviewCommitInFlight !== null ||
+            this._keyboardPreviewCommitState.kind !== 'idle' ||
             this.keyboardPreviewEditFunnel.hasPendingWork()
         );
     }
@@ -4715,17 +4798,36 @@ export class OutlineEditor {
     }
 
     private async commitPendingKeyboardPreviewCommit(): Promise<void> {
-        if (this._keyboardPreviewCommitInFlight) {
-            await this._keyboardPreviewCommitInFlight;
+        const existingInFlight = this._keyboardPreviewInFlightPromise();
+        if (existingInFlight) {
+            await existingInFlight;
             return;
         }
 
-        const pendingCommit = this._pendingKeyboardPreviewCommit;
-        if (!pendingCommit) {
+        const state = this._keyboardPreviewCommitState;
+        if (state.kind !== 'pending') {
             return;
         }
+        const pendingCommit = state.commit;
 
-        const commitPromise = (async () => {
+        let resolveCommit!: () => void;
+        let rejectCommit!: (error: unknown) => void;
+        const commitPromise = new Promise<void>((resolve, reject) => {
+            resolveCommit = resolve;
+            rejectCommit = reject;
+        });
+        // Enter `committing` before executing the commit body so a synchronous
+        // conflict return or throw can never overwrite state after `finally`.
+        this._keyboardPreviewCommitState = {
+            kind: 'committing',
+            commit: pendingCommit,
+            guard: state.guard,
+            sidebearingActive: state.sidebearingActive,
+            refreshAfterCommit: state.refreshAfterCommit,
+            inFlight: commitPromise
+        };
+
+        void (async () => {
             const committedChangeSource =
                 this.getCommittedKeyboardSelectionChangeSource();
             const bridge = window.patchSyncEngine;
@@ -4748,7 +4850,7 @@ export class OutlineEditor {
                     await this.refreshFinalSidebearingWorkerStateBeforeCommit();
                 }
 
-                const guard = this._previewEditGuard;
+                const guard = this._keyboardPreviewCommitState.guard;
                 if (guard && this.previewEditConflicts(guard)) {
                     // The documents changed this drawing under the pending
                     // edit; writing the editor's drawing would undo that.
@@ -4757,6 +4859,7 @@ export class OutlineEditor {
                         'conflict',
                         'debounced-commit'
                     );
+                    resolveCommit();
                     return;
                 }
 
@@ -4771,6 +4874,9 @@ export class OutlineEditor {
                 );
                 wrote = true;
                 await saved;
+                resolveCommit();
+            } catch (error) {
+                rejectCommit(error);
             } finally {
                 if (hasTransaction) {
                     bridge.endTransaction();
@@ -4782,7 +4888,6 @@ export class OutlineEditor {
             }
         })();
 
-        this._keyboardPreviewCommitInFlight = commitPromise;
         await commitPromise;
     }
 
@@ -4796,16 +4901,12 @@ export class OutlineEditor {
      * skipped; the commit uses the closure the preview prepared.
      */
     private commitPendingKeyboardPreviewNow(reason: string): boolean {
-        const pendingCommit = this._pendingKeyboardPreviewCommit;
-        if (
-            !pendingCommit ||
-            this._keyboardPreviewCommitInFlight ||
-            this._keyboardPreviewCommitWriting
-        ) {
+        const state = this._keyboardPreviewCommitState;
+        if (state.kind !== 'pending') {
             return false;
         }
-
-        const guard = this._previewEditGuard;
+        const pendingCommit = state.commit;
+        const guard = state.guard;
         if (guard && !this.isPreviewEditTargetCurrent(guard)) {
             // The selection moved to another drawing without the flush
             // every selection change does first. Writing the editor's data
@@ -4865,10 +4966,7 @@ export class OutlineEditor {
 
     /** The synchronous part of a keyboard preview commit. */
     private writeKeyboardPreviewCommit(
-        pendingCommit: {
-            preMoveDesc?: string;
-            affectedGlyphNames?: Set<string>;
-        },
+        pendingCommit: PendingKeyboardPreviewCommit,
         committedChangeSource: string
     ): void {
         const isKeyboardSidebearing =
@@ -4900,7 +4998,21 @@ export class OutlineEditor {
                 sourceTargets
             );
 
-        this._keyboardPreviewCommitWriting = true;
+        const prevState = this._keyboardPreviewCommitState;
+        this._keyboardPreviewCommitState = {
+            kind: 'writing',
+            commit: pendingCommit,
+            guard: prevState.guard,
+            sidebearingActive: prevState.sidebearingActive,
+            refreshAfterCommit:
+                prevState.kind === 'idle'
+                    ? false
+                    : prevState.refreshAfterCommit,
+            inFlight:
+                prevState.kind === 'committing' || prevState.kind === 'writing'
+                    ? prevState.inFlight
+                    : null
+        };
         try {
             this._syncCurrentGlyphToYDoc(
                 'Arrow key',
@@ -4918,7 +5030,25 @@ export class OutlineEditor {
                 this.getCommittedCompileMetadata(committedChangeSource)
             );
         } finally {
-            this._keyboardPreviewCommitWriting = false;
+            const current = this._keyboardPreviewCommitState;
+            if (current.kind === 'writing') {
+                this._keyboardPreviewCommitState = current.inFlight
+                    ? {
+                          kind: 'committing',
+                          commit: current.commit,
+                          guard: current.guard,
+                          sidebearingActive: current.sidebearingActive,
+                          refreshAfterCommit: current.refreshAfterCommit,
+                          inFlight: current.inFlight
+                      }
+                    : {
+                          kind: 'pending',
+                          commit: current.commit,
+                          guard: current.guard,
+                          sidebearingActive: current.sidebearingActive,
+                          refreshAfterCommit: current.refreshAfterCommit
+                      };
+            }
         }
     }
 
@@ -4926,8 +5056,22 @@ export class OutlineEditor {
     private finishKeyboardPreviewCommit(options?: {
         discardPending?: boolean;
     }): void {
-        this._pendingKeyboardPreviewCommit = null;
-        this._previewEditGuard = null;
+        const shouldRefresh =
+            this._keyboardPreviewCommitState !== undefined
+                ? this._keyboardPreviewCommitState.kind !== 'idle' &&
+                  this._keyboardPreviewCommitState.refreshAfterCommit
+                : Boolean(
+                      (
+                          this as unknown as {
+                              _refreshAfterPreviewCommit?: boolean;
+                          }
+                      )._refreshAfterPreviewCommit
+                  );
+        this._keyboardPreviewCommitState = {
+            kind: 'idle',
+            guard: null,
+            sidebearingActive: false
+        };
         this._metricsKeyEditedSide = null;
         this._metricsKeyInteractionSide = null;
         // Preserve the compile-facing overlay across the logical Yjs
@@ -4938,13 +5082,10 @@ export class OutlineEditor {
         window.windowSync?.endLivePreview?.(
             options?.discardPending ? { discardPending: true } : undefined
         );
-        this._keyboardPreviewCommitInFlight = null;
-        this._keyboardSidebearingPreviewActive = false;
         this._pendingSidebearingBboxCenterAnchorScreen = null;
         this.activeSidebearingDragLayout = null;
-        if (this._refreshAfterPreviewCommit) {
+        if (shouldRefresh) {
             // A reload of the edited drawing waited for this commit.
-            this._refreshAfterPreviewCommit = false;
             this.requestEditedDrawingReload();
         }
     }
@@ -4971,10 +5112,7 @@ export class OutlineEditor {
      * was written.
      */
     private capturePreviewEditBaseline(): void {
-        if (
-            this._pendingKeyboardPreviewCommit ||
-            this._keyboardPreviewCommitInFlight
-        ) {
+        if (this._keyboardPreviewCommitState.kind !== 'idle') {
             return;
         }
         const drawingId = this.getCurrentDrawingId();
@@ -5142,14 +5280,11 @@ export class OutlineEditor {
     private protectPendingPreviewBeforeReload(
         reason: string
     ): 'proceed' | 'deferred' {
-        if (
-            this._keyboardPreviewCommitInFlight ||
-            this._keyboardPreviewCommitWriting
-        ) {
-            this._refreshAfterPreviewCommit = true;
+        if (this._isKeyboardPreviewCommitBusy()) {
+            this._markRefreshAfterPreviewCommit();
             return 'deferred';
         }
-        if (this._pendingKeyboardPreviewCommit) {
+        if (this._keyboardPreviewCommitState.kind === 'pending') {
             this.commitPendingKeyboardPreviewNow(reason);
         }
         return 'proceed';
@@ -5212,19 +5347,16 @@ export class OutlineEditor {
     /** The engine is about to replace the model objects of these glyphs. */
     beforeGlyphModelRebuild(event: GlyphModelRebuildEvent): void {
         if (
-            !this._pendingKeyboardPreviewCommit ||
+            this._keyboardPreviewCommitState.kind === 'idle' ||
             !this.glyphModelRebuildTouchesEdit(event)
         ) {
             return;
         }
-        if (
-            this._keyboardPreviewCommitInFlight ||
-            this._keyboardPreviewCommitWriting
-        ) {
+        if (this._isKeyboardPreviewCommitBusy()) {
             // The editor still holds the edit, and the commit in flight
             // writes it into whatever model drawing exists then. The reload
             // after the rebuild waits for it.
-            this._refreshAfterPreviewCommit = true;
+            this._markRefreshAfterPreviewCommit();
             return;
         }
         this.commitPendingKeyboardPreviewNow(
@@ -5242,13 +5374,10 @@ export class OutlineEditor {
             this.pendingRemoteRefreshAfterDrag = true;
             return;
         }
-        if (
-            this._keyboardPreviewCommitInFlight ||
-            this._keyboardPreviewCommitWriting
-        ) {
+        if (this._isKeyboardPreviewCommitBusy()) {
             // The commit writes the editor's drawing into whatever model
             // drawing exists when it writes; reload after it.
-            this._refreshAfterPreviewCommit = true;
+            this._markRefreshAfterPreviewCommit();
             return;
         }
         // This can run inside an engine commit or remote apply, where a
@@ -5259,8 +5388,9 @@ export class OutlineEditor {
     }
 
     public async flushPendingKeyboardPreviewCommit(): Promise<void> {
-        if (this._keyboardPreviewCommitInFlight) {
-            await this._keyboardPreviewCommitInFlight;
+        const inFlight = this._keyboardPreviewInFlightPromise();
+        if (inFlight) {
+            await inFlight;
             return;
         }
 
@@ -5274,17 +5404,22 @@ export class OutlineEditor {
         preMoveDesc?: string,
         affectedGlyphNames?: Set<string>
     ): void {
-        if (!this._pendingKeyboardPreviewCommit) {
-            this._pendingKeyboardPreviewCommit = {
-                preMoveDesc,
-                affectedGlyphNames: affectedGlyphNames
-                    ? new Set(affectedGlyphNames)
-                    : undefined
+        const state = this._keyboardPreviewCommitState;
+        if (state.kind === 'idle') {
+            this._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit: {
+                    preMoveDesc,
+                    affectedGlyphNames: affectedGlyphNames
+                        ? new Set(affectedGlyphNames)
+                        : undefined
+                },
+                guard: state.guard,
+                sidebearingActive: state.sidebearingActive,
+                refreshAfterCommit: false
             };
         } else if (affectedGlyphNames) {
-            this._pendingKeyboardPreviewCommit.affectedGlyphNames = new Set(
-                affectedGlyphNames
-            );
+            state.commit.affectedGlyphNames = new Set(affectedGlyphNames);
         }
         this.keyboardPreviewEditFunnel.scheduleCommit(async () => {
             await this.commitPendingKeyboardPreviewCommit();
@@ -5792,56 +5927,43 @@ export class OutlineEditor {
         this._cachedAnchorDragScopeGlyphNames = null;
         this._lastLiveAnchorPreviewTargets = [];
         this._lastLiveAnchorRecomposeTargets = [];
-        this._anchorPreviewPending = false;
         this._anchorDragHasCascadeDependents = false;
-        this._anchorDragDirtyWhilePending = false;
-        this._anchorDragLatestEvent = null;
-        if (this._anchorPreviewFallbackTimer !== null) {
-            window.clearTimeout(this._anchorPreviewFallbackTimer);
-            this._anchorPreviewFallbackTimer = null;
-        }
+        this._anchorPreviewGate.reset();
         this.resetLiveOutlineRefreshState();
         this.resetLiveSidebearingRefreshState();
     }
 
     private armAnchorPreviewFallbackTimer(): void {
-        if (this._anchorPreviewFallbackTimer !== null) {
-            window.clearTimeout(this._anchorPreviewFallbackTimer);
-        }
-        this._anchorPreviewFallbackTimer = window.setTimeout(() => {
-            this._anchorPreviewFallbackTimer = null;
-            if (!this._anchorPreviewPending) {
-                return;
+        this._anchorPreviewGate.arm(
+            OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS,
+            (coalesced) => {
+                this.glyphCanvas.render();
+                this.drainCoalescedAnchorDragEvent(coalesced);
             }
-            this._anchorPreviewPending = false;
-            this.glyphCanvas.render();
-            this.drainCoalescedAnchorDragEvent();
-        }, OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS);
+        );
     }
 
-    private drainCoalescedAnchorDragEvent(): void {
-        if (!this._anchorDragDirtyWhilePending) {
+    private drainCoalescedAnchorDragEvent(coalesced: {
+        wasDirty: boolean;
+        latestEvent: MouseEvent | null;
+    }): void {
+        if (
+            !coalesced.wasDirty ||
+            !coalesced.latestEvent ||
+            !this.isDraggingAnchor
+        ) {
             return;
         }
-        const latestEvent = this._anchorDragLatestEvent;
-        this._anchorDragDirtyWhilePending = false;
-        this._anchorDragLatestEvent = null;
-        if (latestEvent && this.isDraggingAnchor) {
-            queueMicrotask(() => {
-                if (this.isDraggingAnchor && !this._anchorPreviewPending) {
-                    this.onMouseMove(latestEvent);
-                }
-            });
-        }
+        const latestEvent = coalesced.latestEvent;
+        queueMicrotask(() => {
+            if (this.isDraggingAnchor && !this._anchorPreviewGate.isPending) {
+                this.onMouseMove(latestEvent);
+            }
+        });
     }
 
     markLiveAnchorPreviewPresented(): void {
-        if (this._anchorPreviewFallbackTimer !== null) {
-            window.clearTimeout(this._anchorPreviewFallbackTimer);
-            this._anchorPreviewFallbackTimer = null;
-        }
-        this._anchorPreviewPending = false;
-        this.drainCoalescedAnchorDragEvent();
+        this.drainCoalescedAnchorDragEvent(this._anchorPreviewGate.release());
     }
 
     private getCachedAnchorDragScopeGlyphNames(
@@ -5934,7 +6056,6 @@ export class OutlineEditor {
             this._anchorDragHasCascadeDependents &&
             window.fontCompilation?.isInitialized
         ) {
-            this._anchorPreviewPending = true;
             this.armAnchorPreviewFallbackTimer();
         }
 
@@ -6183,12 +6304,7 @@ export class OutlineEditor {
             cancelAnimationFrame(this._sidebearingPaintFrame);
             this._sidebearingPaintFrame = null;
         }
-        this._sidebearingPreviewPending = false;
-        this._sidebearingDragDirtyWhilePending = false;
-        if (this._sidebearingPreviewFallbackTimer !== null) {
-            window.clearTimeout(this._sidebearingPreviewFallbackTimer);
-            this._sidebearingPreviewFallbackTimer = null;
-        }
+        this._sidebearingPreviewGate.reset();
     }
 
     /**
@@ -6380,38 +6496,30 @@ export class OutlineEditor {
     }
 
     private armSidebearingPreviewFallbackTimer(): void {
-        if (this._sidebearingPreviewFallbackTimer !== null) {
-            window.clearTimeout(this._sidebearingPreviewFallbackTimer);
-        }
-        this._sidebearingPreviewFallbackTimer = window.setTimeout(() => {
-            this._sidebearingPreviewFallbackTimer = null;
-            if (!this._sidebearingPreviewPending) {
-                return;
+        this._sidebearingPreviewGate.arm(
+            OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS,
+            (coalesced) => {
+                this.reapplyLastLiveSidebearingAdvances();
+                this.reapplyPendingSidebearingBboxCenterAnchor();
+                this.glyphCanvas.render();
+                this.drainCoalescedSidebearingDragFrame(coalesced.wasDirty);
             }
-            this._sidebearingPreviewPending = false;
-            this.reapplyLastLiveSidebearingAdvances();
-            this.reapplyPendingSidebearingBboxCenterAnchor();
-            this.glyphCanvas.render();
-            this.drainCoalescedSidebearingDragFrame();
-        }, OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS);
+        );
     }
 
-    private drainCoalescedSidebearingDragFrame(): void {
-        if (!this._sidebearingDragDirtyWhilePending) {
+    private drainCoalescedSidebearingDragFrame(wasDirty: boolean): void {
+        if (!wasDirty || !this.isDraggingSidebearing || !this.drawingData) {
             return;
         }
-        this._sidebearingDragDirtyWhilePending = false;
-        if (this.isDraggingSidebearing && this.drawingData) {
-            queueMicrotask(() => {
-                if (
-                    this.isDraggingSidebearing &&
-                    this.drawingData &&
-                    !this._sidebearingPreviewPending
-                ) {
-                    this.processSidebearingDragFrame();
-                }
-            });
-        }
+        queueMicrotask(() => {
+            if (
+                this.isDraggingSidebearing &&
+                this.drawingData &&
+                !this._sidebearingPreviewGate.isPending
+            ) {
+                this.processSidebearingDragFrame();
+            }
+        });
     }
 
     private queueLiveVisibleSidebearingDependentRefresh(): void {
@@ -6424,10 +6532,9 @@ export class OutlineEditor {
         // Strict 1-in-flight gate: while a cascading sidebearing preview is in
         // flight, pointer moves coalesce without mutating ahead of the compiled
         // blob, and the next generation fires immediately on atomic paint.
-        if (this._sidebearingPreviewPending) {
+        if (this._sidebearingPreviewGate.isPending) {
             return;
         }
-        this._sidebearingPreviewPending = true;
         this.armSidebearingPreviewFallbackTimer();
 
         this.liveDragEditFunnel.queue({
@@ -6522,11 +6629,7 @@ export class OutlineEditor {
     scheduleSidebearingOwnedRepaint(options?: { immediate?: boolean }): void {
         // The preview result has landed; release the 1-in-flight gate so any
         // coalesced pointer sample may stage the next generation immediately.
-        this._sidebearingPreviewPending = false;
-        if (this._sidebearingPreviewFallbackTimer !== null) {
-            window.clearTimeout(this._sidebearingPreviewFallbackTimer);
-            this._sidebearingPreviewFallbackTimer = null;
-        }
+        const { wasDirty } = this._sidebearingPreviewGate.release();
 
         if (options?.immediate) {
             if (this._sidebearingPaintFrame !== null) {
@@ -6536,7 +6639,7 @@ export class OutlineEditor {
             this.reapplyLastLiveSidebearingAdvances();
             this.reapplyPendingSidebearingBboxCenterAnchor();
             this.glyphCanvas.render();
-            this.drainCoalescedSidebearingDragFrame();
+            this.drainCoalescedSidebearingDragFrame(wasDirty);
             return;
         }
 
@@ -6545,6 +6648,9 @@ export class OutlineEditor {
             // defer their paint while a preview is in flight, so this is the
             // first frame allowed to show the recomposed outlines.
             this.scheduleSidebearingPaintFrame();
+            if (wasDirty) {
+                this.scheduleSidebearingDragFrame();
+            }
             return;
         }
         if (this._sidebearingDragFrame !== null) {
@@ -6567,13 +6673,8 @@ export class OutlineEditor {
             cancelAnimationFrame(this._sidebearingPaintFrame);
             this._sidebearingPaintFrame = null;
         }
-        if (this._sidebearingPreviewFallbackTimer !== null) {
-            window.clearTimeout(this._sidebearingPreviewFallbackTimer);
-            this._sidebearingPreviewFallbackTimer = null;
-        }
-        const hadDirtySample = this._sidebearingDragDirtyWhilePending;
-        this._sidebearingDragDirtyWhilePending = false;
-        this._sidebearingPreviewPending = false;
+        const { wasDirty: hadDirtySample } =
+            this._sidebearingPreviewGate.release();
         if (this._sidebearingDragFrame === null && !hadDirtySample) {
             return;
         }
@@ -6604,8 +6705,7 @@ export class OutlineEditor {
     }
 
     private processSidebearingDragFrame(): void {
-        if (this._sidebearingPreviewPending) {
-            this._sidebearingDragDirtyWhilePending = true;
+        if (this._sidebearingPreviewGate.markDirty()) {
             return;
         }
 
@@ -6633,7 +6733,7 @@ export class OutlineEditor {
         // The source drawing mutates synchronously, while automatic component
         // outlines arrive in the live preview. Wait for that preview before
         // presenting this frame so both appearances change together.
-        if (!this._sidebearingPreviewPending) {
+        if (!this._sidebearingPreviewGate.isPending) {
             this.glyphCanvas.render();
         }
     }
@@ -10699,16 +10799,11 @@ export class OutlineEditor {
             )
             .map((item) => item.componentIndex);
 
-        const pendingGuard = this._previewEditGuard;
-        if (
-            this._pendingKeyboardPreviewCommit &&
-            pendingGuard &&
-            !this._keyboardPreviewCommitInFlight &&
-            !this._keyboardPreviewCommitWriting
-        ) {
+        const pendingState = this._keyboardPreviewCommitState;
+        if (pendingState.kind === 'pending' && pendingState.guard) {
             // The drawing the pending arrow-key edit belongs to is gone.
             this.reportPreviewEditLost(
-                pendingGuard,
+                pendingState.guard,
                 'drawing-removed',
                 'reconcile-selection'
             );
@@ -14038,17 +14133,13 @@ export class OutlineEditor {
         // Strict 1-in-flight coalescing for cascading anchor and outline drags:
         // keep active glyph vector, model, and compiled dependents locked to
         // the exact same generation until the in-flight preview presents.
-        if (this.isDraggingAnchor && this._anchorPreviewPending) {
-            this._anchorDragDirtyWhilePending = true;
-            this._anchorDragLatestEvent = e;
+        if (this.isDraggingAnchor && this._anchorPreviewGate.markDirty(e)) {
             return;
         }
         if (
             (this.isDraggingPoint || this.isDraggingComponent) &&
-            this._outlinePreviewPending
+            this._outlinePreviewGate.markDirty(e)
         ) {
-            this._outlineDragDirtyWhilePending = true;
-            this._outlineDragLatestEvent = e;
             return;
         }
 
@@ -14229,7 +14320,6 @@ export class OutlineEditor {
                         );
                     });
                 }
-                this._outlinePreviewPending = true;
                 this.armOutlinePreviewFallbackTimer();
             } else if (this.isDraggingAnchor || hasOutlineDragDelta) {
                 this.schedulePendingDragMetricsUpdate();
@@ -14272,7 +14362,10 @@ export class OutlineEditor {
             this._lastPropertyPanelUpdateTime = now;
             this.glyphCanvas.updatePropertyPanel();
         }
-        if (!this._anchorPreviewPending && !this._outlinePreviewPending) {
+        if (
+            !this._anchorPreviewGate.isPending &&
+            !this._outlinePreviewGate.isPending
+        ) {
             this.glyphCanvas.render();
         }
     }
@@ -14649,33 +14742,19 @@ export class OutlineEditor {
         if (this.isDraggingSidebearing) {
             this.flushSidebearingDragFrame();
         }
-        if (this.isDraggingAnchor && this._anchorDragDirtyWhilePending) {
-            const latestAnchorEvent = this._anchorDragLatestEvent;
-            this._anchorDragDirtyWhilePending = false;
-            this._anchorDragLatestEvent = null;
-            this._anchorPreviewPending = false;
-            if (this._anchorPreviewFallbackTimer !== null) {
-                window.clearTimeout(this._anchorPreviewFallbackTimer);
-                this._anchorPreviewFallbackTimer = null;
-            }
-            if (latestAnchorEvent) {
-                this.onMouseMove(latestAnchorEvent);
+        if (this.isDraggingAnchor && this._anchorPreviewGate.isDirty) {
+            const { latestEvent } = this._anchorPreviewGate.release();
+            if (latestEvent) {
+                this.onMouseMove(latestEvent);
             }
         }
         if (
             (this.isDraggingPoint || this.isDraggingComponent) &&
-            this._outlineDragDirtyWhilePending
+            this._outlinePreviewGate.isDirty
         ) {
-            const latestOutlineEvent = this._outlineDragLatestEvent;
-            this._outlineDragDirtyWhilePending = false;
-            this._outlineDragLatestEvent = null;
-            this._outlinePreviewPending = false;
-            if (this._outlinePreviewFallbackTimer !== null) {
-                window.clearTimeout(this._outlinePreviewFallbackTimer);
-                this._outlinePreviewFallbackTimer = null;
-            }
-            if (latestOutlineEvent) {
-                this.onMouseMove(latestOutlineEvent);
+            const { latestEvent } = this._outlinePreviewGate.release();
+            if (latestEvent) {
+                this.onMouseMove(latestEvent);
             }
         }
 
@@ -21148,8 +21227,6 @@ export class OutlineEditor {
             // keyboard preview or exact stored drawing with an interpolated frame.
             if (
                 this.hasPendingKeyboardPreviewCommit() ||
-                this._keyboardPreviewCommitInFlight ||
-                this._keyboardPreviewCommitWriting ||
                 (this.glyphCanvas.axesManager?.isSliderActive &&
                     this.findMatchingDrawingForActiveEdit())
             ) {
@@ -21277,8 +21354,9 @@ export class OutlineEditor {
                 this.selectedAnchors.length > 0 ||
                 this.selectedComponents.length > 0 ||
                 !!this.selectedSidebearingHandle);
-        if (isKeyboardPreviewArrowKey && this._keyboardPreviewCommitInFlight) {
-            await this._keyboardPreviewCommitInFlight;
+        const inFlight = this._keyboardPreviewInFlightPromise();
+        if (isKeyboardPreviewArrowKey && inFlight) {
+            await inFlight;
         }
         const isModifierOnlyKey =
             e.key === 'Shift' ||
@@ -22439,12 +22517,8 @@ export class OutlineEditor {
                       glyphName,
                       userspaceLocation
                   );
-            const hasPendingKeyboardEdit =
-                this.hasPendingKeyboardPreviewCommit() ||
-                Boolean(this._keyboardPreviewCommitInFlight) ||
-                this._keyboardPreviewCommitWriting;
-            if (hasPendingKeyboardEdit) {
-                this._refreshAfterPreviewCommit = true;
+            if (this.hasPendingKeyboardPreviewCommit()) {
+                this._markRefreshAfterPreviewCommit();
                 return;
             }
             if (!isCurrentFetch() || this.draggingSomething) {

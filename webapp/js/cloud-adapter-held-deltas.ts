@@ -84,6 +84,19 @@ export class HeldDocumentDeltas<T> {
         }
     }
 
+    /** Prepend older deltas ahead of any packets already waiting for `documentId`. */
+    prepend(documentId: string, items: T[]): void {
+        if (!items.length) {
+            return;
+        }
+        const queue = this._held.get(documentId);
+        if (queue) {
+            queue.unshift(...items);
+        } else {
+            this._held.set(documentId, [...items]);
+        }
+    }
+
     has(documentId: string): boolean {
         return this._held.has(documentId);
     }

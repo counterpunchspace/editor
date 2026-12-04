@@ -18,6 +18,7 @@ const console = new Logger('CloudAdapter');
 
 export interface CloudAdapterTimeoutHost {
     _destroyed: boolean;
+    _isStopped?(): boolean;
     _status: CloudConnectionStatus;
     _ws: WebSocket | null;
     _clientId: string | null;
@@ -56,9 +57,13 @@ export interface CloudAdapterTimeoutHost {
     ): void;
 }
 
+function isAdapterStopped(adapter: CloudAdapterTimeoutHost): boolean {
+    return adapter._destroyed || adapter._isStopped?.() === true;
+}
+
 function isInitialSyncStillPending(adapter: CloudAdapterTimeoutHost): boolean {
     if (
-        adapter._destroyed ||
+        isAdapterStopped(adapter) ||
         adapter._status !== 'syncing' ||
         !isWebSocketOpen(adapter._ws)
     ) {
@@ -215,7 +220,7 @@ export const cloudAdapterTimeoutMethods = {
         seq: number
     ): void {
         if (
-            this._destroyed ||
+            isAdapterStopped(this) ||
             (this._status !== 'connected' && this._status !== 'syncing')
         ) {
             return;
@@ -266,7 +271,7 @@ export const cloudAdapterTimeoutMethods = {
         this._authenticationTimer = setTimeout(() => {
             this._authenticationTimer = null;
             if (
-                this._destroyed ||
+                isAdapterStopped(this) ||
                 this._ws !== ws ||
                 this._status !== 'authenticating'
             ) {

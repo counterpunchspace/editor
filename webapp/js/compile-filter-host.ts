@@ -7,6 +7,7 @@ import {
     DecomposedAffineTransform,
     writePluginSettingValue
 } from './babelfont-model';
+import { processCommittedEdit } from './compiled-edit-funnel';
 import { fingerprintFontJsonParts } from './font-json-fingerprint';
 import { runHostPythonAsync } from './skills/host-python';
 
@@ -55,6 +56,10 @@ export type CompileFilterCacheState =
           featureKeyHash: string;
           features: string;
           anchorShifts?: CachedAnchorShift[];
+          fontRef?: WeakRef<object> | null;
+          changeVersion?: number;
+          activeIdsKey?: string;
+          subsetKey?: string;
       };
 
 export type CompileFilterDiscoveryState =
@@ -457,36 +462,10 @@ export function invalidateCompileFilterCache(): void {
 
 async function recompileAfterCompileFilterChange(): Promise<void> {
     invalidateCompileFilterCache();
-    const opened = (
-        window as unknown as {
-            fontManager?: {
-                currentFont?: {
-                    needsRecompile?: boolean;
-                    requestRecompileWithoutDataChange?: (options: {
-                        compileContext: {
-                            changeSource: string;
-                            editType: null;
-                            dataFreshnessMode: 'authoritative-worker-yjs';
-                        };
-                    }) => void;
-                };
-                recompileEditingFont?: () => Promise<unknown>;
-            };
-        }
-    ).fontManager;
-    const current = opened?.currentFont;
-    current?.requestRecompileWithoutDataChange?.({
-        compileContext: {
-            changeSource: 'compile-filter',
-            editType: null,
-            dataFreshnessMode: 'authoritative-worker-yjs'
-        }
+    await processCommittedEdit('compile-filter', null, {
+        forceTrigger: true,
+        waitForCompletion: true
     });
-    // The flag would also wake the auto-compile loop.
-    if (current) {
-        current.needsRecompile = false;
-    }
-    await opened?.recompileEditingFont?.();
 }
 
 export async function onCompileFilterGuideChange(
@@ -1324,6 +1303,41 @@ export async function prepareCompileFilters(
     const needsDrawingData = active.some(
         (info) => info.hasDrawing || info.hasPropagated
     );
+    const activeIds = active.map((info) => info.id);
+    const activeIdsKey = activeIds.join(',');
+    const subsetKey =
+        glyphNames && glyphNames.length > 0
+            ? Array.from(new Set(glyphNames)).sort().join('\u001f')
+            : '*';
+    const openedFont = (
+        window as unknown as {
+            fontManager?: {
+                currentFont?: { fontModel?: unknown; changeVersion?: number };
+            };
+        }
+    ).fontManager?.currentFont;
+    const currentChangeVersion =
+        openedFont?.fontModel === font &&
+        typeof openedFont.changeVersion === 'number'
+            ? openedFont.changeVersion
+            : null;
+    if (
+        !needsDrawingData &&
+        currentChangeVersion !== null &&
+        compileFilterCacheState.kind === 'warm' &&
+        compileFilterCacheState.fontRef?.deref() === font &&
+        compileFilterCacheState.changeVersion === currentChangeVersion &&
+        compileFilterCacheState.activeIdsKey === activeIdsKey &&
+        compileFilterCacheState.subsetKey === subsetKey
+    ) {
+        return {
+            drawingUpdates: anchorShiftDrawingUpdates(
+                font,
+                compileFilterCacheState.anchorShifts
+            ),
+            features: compileFilterCacheState.features
+        };
+    }
     const wantsAnchors = active.some((info) => info.hasPropagated);
     const selected = new Set(glyphNames || []);
     const glyphs = new Map(
@@ -1456,19 +1470,33 @@ export async function prepareCompileFilters(
             ...boundsOnly.map((glyph) => drawingJson(glyph, true))
         ]
     };
-    const activeIds = active.map((info) => info.id);
     const shiftGlyphMap = glyphs as unknown as Map<string, AnchorShiftGlyph>;
     if (!needsDrawingData) {
         const fontJsonStr = JSON.stringify(fontJson);
         const featureKeyHash = fingerprintFontJsonParts([
-            activeIds.join(','),
+            activeIdsKey,
             '\u001f',
             fontJsonStr
         ]);
+        const fastPathMeta =
+            currentChangeVersion !== null
+                ? {
+                      fontRef: new WeakRef(font),
+                      changeVersion: currentChangeVersion,
+                      activeIdsKey,
+                      subsetKey
+                  }
+                : undefined;
         if (
             compileFilterCacheState.kind === 'warm' &&
             compileFilterCacheState.featureKeyHash === featureKeyHash
         ) {
+            if (fastPathMeta) {
+                compileFilterCacheState = {
+                    ...compileFilterCacheState,
+                    ...fastPathMeta
+                };
+            }
             return {
                 drawingUpdates: anchorShiftDrawingUpdates(
                     font,
@@ -1495,7 +1523,8 @@ export async function prepareCompileFilters(
                 epoch: startEpoch,
                 featureKeyHash,
                 features,
-                anchorShifts: parsed.anchorShifts
+                anchorShifts: parsed.anchorShifts,
+                ...fastPathMeta
             };
         }
         return {

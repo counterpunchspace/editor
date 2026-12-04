@@ -513,4 +513,128 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             session.disconnect();
         }
     });
+
+    test('CO-2: overlapping resumeAfterSignIn coalesces without clobbering viewer demotion or leaking retry timers', async () => {
+        const makeRoleToken = (role) => {
+            const payload = Buffer.from(
+                JSON.stringify({
+                    role,
+                    exp: Math.floor(Date.now() / 1000) + 3600
+                })
+            ).toString('base64url');
+            return `hdr.${payload}.sig`;
+        };
+        let resolveRefresh;
+        const refreshCredentials = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveRefresh = resolve;
+                })
+        );
+        const onReadOnly = jest.fn();
+        const { session } = makeSession({
+            token: makeRoleToken('editor'),
+            refreshCredentials,
+            onReadOnly
+        });
+        try {
+            session._signedOut = true;
+            expect(session.sessionLifecycleState.kind).toBe('signed-out');
+
+            const p1 = session.resumeAfterSignIn();
+            expect(session.sessionLifecycleState.kind).toBe('resuming-sign-in');
+            const p2 = session.resumeAfterSignIn();
+            expect(p2).toBe(p1);
+            expect(refreshCredentials).toHaveBeenCalledTimes(1);
+
+            resolveRefresh({
+                token: makeRoleToken('viewer'),
+                roomUrl: 'wss://rooms.example/room/asset-sm'
+            });
+            await Promise.all([p1, p2]);
+            await new Promise((r) => setTimeout(r, 0));
+
+            expect(session.sessionLifecycleState.kind).toBe('active');
+            expect(session.sessionLifecycleState.writeAccess).toBe('read-only');
+            expect(onReadOnly).toHaveBeenCalledTimes(1);
+        } finally {
+            session.disconnect();
+        }
+    });
+
+    test('CO-2: exhausted sign-in resume retries recover when browser online event fires', async () => {
+        const refreshCredentials = jest
+            .fn()
+            .mockRejectedValue(new Error('network offline'));
+        const { session } = makeSession({ refreshCredentials });
+        try {
+            session._transitionSessionLifecycle({
+                kind: 'signed-out',
+                retryAttempts: 6,
+                retryTimer: null
+            });
+            await session.resumeAfterSignIn();
+            expect(session.sessionLifecycleState).toEqual({
+                kind: 'signed-out',
+                retryAttempts: 6,
+                retryTimer: null,
+                retryExhausted: true
+            });
+
+            refreshCredentials.mockResolvedValueOnce({
+                token: 'fresh-tok',
+                roomUrl: 'wss://rooms.example/room/asset-sm'
+            });
+            window.dispatchEvent(new Event('online'));
+            await new Promise((r) => setTimeout(r, 0));
+            expect(session.sessionLifecycleState.kind).toBe('active');
+        } finally {
+            session.disconnect();
+        }
+    });
+
+    test('FG-2: waitForLayoutRoomsStored only latches lastRefreshedToken after a successful refresh', async () => {
+        const refreshCredentials = jest
+            .fn()
+            .mockRejectedValueOnce(new Error('503 temporary'))
+            .mockResolvedValueOnce({
+                token: 'tok-fresh',
+                roomUrl: 'wss://rooms.example/room/asset-sm'
+            });
+        const bridge = {
+            onLocalUpdate: jest.fn(),
+            offLocalUpdate: jest.fn(),
+            listLiveGlyphDocumentIds: () => [],
+            layoutDocumentIds: () => ['features:0'],
+            encodeDocumentState: () => new Uint8Array([1, 2, 3, 4])
+        };
+        const { session } = makeSession({
+            bridge,
+            token: 'tok-stale',
+            refreshCredentials
+        });
+        const prevFetch = globalThis.fetch;
+        let fetchCount = 0;
+        globalThis.fetch = jest.fn(async (_url, init) => {
+            fetchCount += 1;
+            const auth = init?.headers?.Authorization;
+            if (auth === 'Bearer tok-stale') {
+                return { status: 401, ok: false };
+            }
+            return {
+                status: 200,
+                ok: true,
+                arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer
+            };
+        });
+        try {
+            session._sleep = jest.fn(async () => true);
+            await session.waitForLayoutRoomsStored(5_000);
+            expect(refreshCredentials).toHaveBeenCalledTimes(2);
+            expect(fetchCount).toBe(3);
+        } finally {
+            globalThis.fetch = prevFetch;
+            session.disconnect();
+        }
+    });
 });

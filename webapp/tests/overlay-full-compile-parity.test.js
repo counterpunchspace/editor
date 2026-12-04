@@ -1010,6 +1010,66 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
             }
         };
 
+        // --- 13. Cold LAST_COMPILED_TTF_CACHE fallback with OUTLINE_LIVE_OVERRIDES (CM-1) ---
+        const coldModel = Font.fromData(cloneBaseData());
+        const coldMaster = findRegularMaster(coldModel);
+        const coldDrawingAlef = findDrawingForMaster(
+            coldModel,
+            'alef-ar',
+            coldMaster.id
+        );
+        const coldFirstPath = coldDrawingAlef.paths?.[0];
+        expect(coldFirstPath && coldFirstPath.nodes.length > 0).toBe(true);
+        coldFirstPath.nodes[0].data.x += 25;
+        coldFirstPath.nodes[0].data.y += 15;
+        const coldTargets = [
+            { glyphName: 'alef-ar', layerId: coldDrawingAlef.id }
+        ];
+        const coldOutlineLiveScenario = {
+            name: '13-cold-ttf-cache-outline-live-overrides-arabic-wght400',
+            baseState,
+            commitYjsUpdates: [
+                buildIncrementalLayerCommitUpdate(
+                    baseState,
+                    coldModel,
+                    coldTargets
+                )
+            ],
+            subsetGlyphs: ['dal-ar', 'alef-ar', 'reh-ar', 'waw-ar'],
+            // `skip_outlines: true` skips storing LAST_COMPILED_TTF_CACHE so the
+            // live preview runs on a cold TTF cache under OUTLINE_LIVE_OVERRIDES.
+            baseOptions: {
+                skip_kerning: false,
+                skip_features: false,
+                skip_outlines: true,
+                produce_varc_table: false
+            },
+            overlayOptions: {
+                skip_kerning: true,
+                skip_features: true,
+                skip_outlines: false,
+                produce_varc_table: false
+            },
+            overlay: {
+                layerUpdates: [
+                    {
+                        glyphName: 'alef-ar',
+                        layerId: coldDrawingAlef.id,
+                        layerData: coldDrawingAlef.toCompileJSON()
+                    }
+                ],
+                metadata: {
+                    changedGlyphs: ['alef-ar'],
+                    layerTargets: coldTargets
+                }
+            },
+            shape: {
+                text: 'داراوارا',
+                direction: 'rtl',
+                variationsList: VARIATION_LOCATIONS
+            }
+        };
+
         const results = runParityScenarios([
             outlineScenario,
             sidebearingScenario,
@@ -1022,7 +1082,8 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
             boolScenario,
             varBracketScenario,
             compTransformScenario,
-            delKernScenario
+            delKernScenario,
+            coldOutlineLiveScenario
         ]);
         resultsByName = new Map(results.map((r) => [r.name, r]));
     });
@@ -1039,7 +1100,8 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
         ['9-fip001-boolean-subtraction-drag-wght400', 400],
         ['10-variation-bracket-layer-drag-wght800', 800],
         ['11-composite-component-transform-drag-gpos-anchors-wght400', 400],
-        ['12-delete-last-kerning-pair-gpos-splice-wght400', 400]
+        ['12-delete-last-kerning-pair-gpos-splice-wght400', 400],
+        ['13-cold-ttf-cache-outline-live-overrides-arabic-wght400', 400]
     ])(
         '%s matches authoritative full fontc catch-up compile 100% point-for-point across wght 200/300/400/600/800',
         (name, checkWght) => {

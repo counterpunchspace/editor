@@ -9817,7 +9817,7 @@ export class PatchSyncEngine {
     private _announceLoadedDocuments(): void {
         this._documentLoadedNoticeScheduled = false;
         const documentIds = [...this._documentsLoadedPendingNotice].filter(
-            (documentId) => this._docForId(documentId) !== null
+            (documentId) => this._hasDocForId(documentId)
         );
         this._documentsLoadedPendingNotice.clear();
         if (this._destroyed || !documentIds.length) {
@@ -18997,7 +18997,7 @@ export class PatchSyncEngine {
         if (baselines.has(documentId)) {
             return false;
         }
-        if (!this._docForId(documentId)) {
+        if (!this._hasDocForId(documentId)) {
             return false;
         }
         baselines.add(documentId);

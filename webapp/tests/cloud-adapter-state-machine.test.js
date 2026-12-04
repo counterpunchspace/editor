@@ -520,4 +520,156 @@ describe('CloudAdapter explicit state machines', () => {
             adapter.disconnect();
         });
     });
+
+    describe('Cycle 49: stopped-adapter guards, transfer/rebaseline unions, and multi-page worker reseed coalescing', () => {
+        test('CO-1: _failDocument aborts in-flight connect and never opens a zombie WebSocket', async () => {
+            const statuses = [];
+            const adapter = new CloudAdapter({
+                assetId: 'asset-co1',
+                documentId: 'font-core',
+                onConnectionStatus: (status, detail) =>
+                    statuses.push({ status, detail })
+            });
+            const openWsSpy = jest.spyOn(adapter, '_openWebSocket');
+            let resolveRestore;
+            adapter._restorePersistentOutboxIntoBridge = jest.fn(
+                () =>
+                    new Promise((resolve) => {
+                        resolveRestore = resolve;
+                    })
+            );
+            const connectPromise = adapter.connectWithCredentials(
+                { onLocalUpdate: jest.fn(), offLocalUpdate: jest.fn() },
+                'tok-1',
+                'wss://rooms.example/room/asset-co1/shards/font-core',
+                { bootstrapMode: 'skip' }
+            );
+            const abortSignal = adapter._connectAbortController?.signal;
+            expect(abortSignal?.aborted).toBe(false);
+
+            adapter._failDocument(new Error('fatal gap'), 'protocol-error');
+            expect(abortSignal?.aborted).toBe(true);
+            expect(adapter.connectionLifecycleState.kind).toBe('stopped');
+
+            resolveRestore();
+            await connectPromise;
+            expect(openWsSpy).not.toHaveBeenCalled();
+            expect(
+                statuses.some(
+                    (s) => s.status === 'connected' || s.status === 'connecting'
+                )
+            ).toBe(false);
+            adapter.disconnect();
+        });
+
+        test('CO-1/CO-3: markSignedOut suppresses ws.onopen auth, outbound flush, and clears transfer idle timer', () => {
+            jest.useFakeTimers();
+            const statuses = [];
+            const adapter = new CloudAdapter({
+                assetId: 'asset-co1-so',
+                documentId: 'font-core',
+                onConnectionStatus: (status) => statuses.push(status)
+            });
+            const sent = [];
+            const fakeWs = {
+                readyState: 1,
+                send: jest.fn((payload) => sent.push(payload)),
+                close: jest.fn()
+            };
+            adapter._ws = fakeWs;
+            adapter._hasSynced = true;
+            adapter._bridge = {};
+            adapter._noteTransferActivity('sending');
+            expect(adapter.transferActivityState.kind).toBe('active');
+            expect(adapter._transferIdleTimer).not.toBeNull();
+
+            adapter.markSignedOut();
+            expect(adapter.transferActivityState).toEqual({ kind: 'idle' });
+            expect(adapter._transferIdleTimer).toBeNull();
+
+            adapter._pendingOutboundPackets.push({
+                update: new Uint8Array([1, 2, 3]),
+                clientTransactionId: 'tx-1',
+                collaborationMessage: {
+                    transactionId: 'tx-1',
+                    changes: []
+                }
+            });
+            adapter._outboundFlushScheduled = true;
+            adapter._flushPendingOutboundUpdates();
+            expect(sent).toHaveLength(0);
+
+            // Stopped adapter cannot emit non-stopped statuses.
+            const before = statuses.length;
+            adapter._setStatus('connected');
+            adapter._setStatus('syncing');
+            expect(statuses).toHaveLength(before);
+            adapter.disconnect();
+        });
+
+        test('CO-4: multi-page font-core sync resets fullFontCompilation synchronously and coalesces Rust worker reseed to once', () => {
+            const resetTracking = jest.fn();
+            const seedWorker = jest.fn().mockResolvedValue(undefined);
+            const prevFull = window.fullFontCompilation;
+            const prevComp = window.fontCompilation;
+            window.fullFontCompilation = {
+                resetWorkerDocumentTracking: resetTracking
+            };
+            window.fontCompilation = {
+                isInitialized: true,
+                setWorkerCacheDocumentReady: jest.fn()
+            };
+            const adapter = new CloudAdapter({
+                assetId: 'asset-co4',
+                documentId: 'font-core'
+            });
+            try {
+                adapter._bridge = {
+                    applyFullState: jest.fn(),
+                    onLocalUpdate: jest.fn(),
+                    offLocalUpdate: jest.fn()
+                };
+                adapter._ws = {
+                    readyState: 1,
+                    send: jest.fn(),
+                    close: jest.fn()
+                };
+                adapter._applyServerStateToBridge = jest.fn();
+                adapter._encodeWorkerBridgeSeed = jest.fn(() => ({
+                    fontBytes: new Uint8Array([1])
+                }));
+                adapter._sendWorkerBridgeSeed = seedWorker;
+
+                // Page 1: hasMore = true -> resets tracking synchronously, defers worker reseed.
+                adapter._handleMessage(
+                    JSON.stringify({
+                        type: 'sync-response',
+                        updates: ['AQID'],
+                        hasMore: true,
+                        throughLogId: 1
+                    })
+                );
+                expect(resetTracking).toHaveBeenCalledTimes(1);
+                expect(seedWorker).toHaveBeenCalledTimes(0);
+
+                // Page 2: hasMore = false -> reseeds worker exactly once.
+                adapter._handleMessage(
+                    JSON.stringify({
+                        type: 'sync-response',
+                        updates: ['BAUG'],
+                        hasMore: false,
+                        throughLogId: 2
+                    })
+                );
+                expect(seedWorker).toHaveBeenCalledTimes(1);
+                expect(adapter.workerRebaselineState.kind).toBe(
+                    'seeding-worker'
+                );
+            } finally {
+                adapter.disconnect();
+                window.fullFontCompilation = prevFull;
+                window.fontCompilation = prevComp;
+            }
+        });
+    });
 });

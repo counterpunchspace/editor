@@ -5,9 +5,15 @@ const {
     invalidateCompileFilterCache,
     linkedCompileFilterIds,
     linkedCompileFilters,
+    onCompileFilterGuideChange,
     prepareCompileFilters,
     setLinkedCompileFilters
 } = require('../js/compile-filter-host.ts');
+const {
+    getDeferredFullCompileState,
+    processCommittedEdit,
+    reset: resetCompiledEditFunnel
+} = require('../js/compiled-edit-funnel.ts');
 
 const KEY = 'com.counterpunch.compile-filters';
 
@@ -307,12 +313,35 @@ describe('compile filter links', () => {
             },
             glyphs: []
         };
+        const forceTrigger = jest.fn(async () => {
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontRevisionKey:
+                            window.fontManager.currentFont.compileRequestVersion
+                    }
+                })
+            );
+        });
         window.fontManager = {
             currentFont: {
+                changeVersion: 1,
+                compileRequestVersion: 1,
                 needsRecompile: true,
                 requestRecompileWithoutDataChange
             },
+            editingFont: new Uint8Array([1]),
             recompileEditingFont
+        };
+        const prevAutoCompile = window.autoCompileManager;
+        window.autoCompileManager = {
+            checkAndSchedule: jest.fn(),
+            forceTrigger,
+            getStatus: () => ({
+                isEnabled: true,
+                isStartupBlocked: false,
+                isCurrentRequestFailureLatched: false
+            })
         };
         try {
             const ok = await commitTransientAnchor({
@@ -334,10 +363,12 @@ describe('compile filter links', () => {
                 ]['de.yanone.harakat'].values.minimum_by_master;
             expect(canonical).toEqual({ m0: 500, m1: 620 });
             expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
-            expect(window.fontManager.currentFont.needsRecompile).toBe(false);
-            expect(recompileEditingFont).toHaveBeenCalledTimes(1);
+            expect(forceTrigger).toHaveBeenCalledTimes(1);
+            expect(recompileEditingFont).not.toHaveBeenCalled();
         } finally {
             invalidateCompileFilterCache();
+            if (prevAutoCompile === undefined) delete window.autoCompileManager;
+            else window.autoCompileManager = prevAutoCompile;
             delete window.currentFontModel;
             delete window.fontManager;
             delete window.pyodide;
@@ -462,6 +493,202 @@ describe('compile filter links', () => {
             ]);
         } finally {
             invalidateCompileFilterCache();
+            delete window.currentFontModel;
+            delete window.pyodide;
+        }
+    });
+
+    test('CM-2: onCompileFilterGuideChange routes through CompiledEditFunnel & autoCompileManager and cancels deferred full compile', async () => {
+        invalidateCompileFilterCache();
+        resetCompiledEditFunnel();
+        const runPythonAsync = jest.fn(async (code) => {
+            if (code.startsWith('_cp_compile_filters_discover')) {
+                return JSON.stringify([
+                    {
+                        id: 'de.yanone.harakat',
+                        name: 'Harakat',
+                        description: 'Positions Arabic marks',
+                        hasDrawing: false,
+                        hasPropagated: false,
+                        hasFont: true,
+                        hasSetup: false,
+                        hasTakedown: false,
+                        hasGuide: true
+                    }
+                ]);
+            }
+            return true;
+        });
+        const globals = new Map([
+            ['_cp_compile_filters_discover', () => '[]'],
+            ['_cp_compile_filter_guide', () => true]
+        ]);
+        window.pyodide = {
+            runPythonAsync,
+            globals: {
+                has: (name) => globals.has(name),
+                get: (name) => globals.get(name)
+            }
+        };
+        window.currentFontModel = {
+            format_specific: {
+                [KEY]: [{ id: 'de.yanone.harakat', active: true }]
+            }
+        };
+
+        const directRecompile = jest.fn();
+        const requestRecompileWithoutDataChange = jest.fn(function () {
+            this.compileRequestVersion += 1;
+            this.needsRecompile = true;
+        });
+        const currentFont = {
+            changeVersion: 1,
+            compileRequestVersion: 1,
+            needsRecompile: false,
+            requestRecompileWithoutDataChange
+        };
+        const forceTrigger = jest.fn(async () => {
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontRevisionKey: currentFont.compileRequestVersion
+                    }
+                })
+            );
+        });
+        const prevFontManager = window.fontManager;
+        const prevAutoCompile = window.autoCompileManager;
+        window.fontManager = {
+            currentFont,
+            editingFont: new Uint8Array([1]),
+            lastCompilationMode: 'kerning-only',
+            clearEditingCompileContext: jest.fn(),
+            recompileEditingFont: directRecompile
+        };
+        window.autoCompileManager = {
+            checkAndSchedule: jest.fn(),
+            forceTrigger,
+            getStatus: () => ({
+                isEnabled: true,
+                isStartupBlocked: false,
+                isCurrentRequestFailureLatched: false
+            })
+        };
+
+        try {
+            await discoverCompileFilters();
+            // Arm a deferred full-compile timer from a prior kerning burst.
+            await processCommittedEdit('keyboard-kerning', 'kerning-value');
+            expect(getDeferredFullCompileState().kind).toBe('armed');
+
+            const wrote = await onCompileFilterGuideChange({
+                kind: 'position',
+                scope: 'station',
+                stationId: 'm1',
+                name: 'min_top_harakat',
+                pos: { y: 620 }
+            });
+            expect(wrote).toBe(true);
+            // Deferred timer must be cancelled by CompiledEditFunnel.
+            expect(getDeferredFullCompileState().kind).toBe('idle');
+            // Must go through autoCompileManager.forceTrigger, NOT direct recompileEditingFont.
+            expect(forceTrigger).toHaveBeenCalledTimes(1);
+            expect(directRecompile).not.toHaveBeenCalled();
+            expect(requestRecompileWithoutDataChange).toHaveBeenLastCalledWith({
+                compileContext: {
+                    changeSource: 'compile-filter',
+                    editType: null,
+                    dataFreshnessMode: 'authoritative-worker-yjs'
+                }
+            });
+        } finally {
+            resetCompiledEditFunnel();
+            invalidateCompileFilterCache();
+            if (prevFontManager === undefined) delete window.fontManager;
+            else window.fontManager = prevFontManager;
+            if (prevAutoCompile === undefined) delete window.autoCompileManager;
+            else window.autoCompileManager = prevAutoCompile;
+            delete window.currentFontModel;
+            delete window.pyodide;
+        }
+    });
+
+    test('CM-5: prepareCompileFilters hits O(1) revision fast-path without JSON.stringify when changeVersion and subset are unchanged', async () => {
+        invalidateCompileFilterCache();
+        const runPythonAsync = jest.fn(async (code) => {
+            if (code.startsWith('_cp_compile_filters_discover')) {
+                return JSON.stringify([
+                    {
+                        id: 'de.yanone.harakat',
+                        name: 'Harakat',
+                        description: 'Positions Arabic marks',
+                        hasDrawing: false,
+                        hasPropagated: false,
+                        hasFont: true,
+                        hasSetup: false,
+                        hasTakedown: false,
+                        hasGuide: false
+                    }
+                ]);
+            }
+            return JSON.stringify({
+                drawings: {},
+                features: 'feature mkmk { } mkmk;'
+            });
+        });
+        const globals = new Map([
+            ['_cp_compile_filters_discover', () => '[]'],
+            ['_cp_compile_filters_run', () => '{}']
+        ]);
+        window.pyodide = {
+            runPythonAsync,
+            globals: {
+                has: (name) => globals.has(name),
+                get: (name) => globals.get(name)
+            }
+        };
+        const fontModel = {
+            upm: 1000,
+            format_specific: {
+                [KEY]: [{ id: 'de.yanone.harakat', active: true }]
+            },
+            axes: [],
+            features: {},
+            stations: [{ id: 'm1', name: { dflt: 'Regular' } }],
+            glyphs: []
+        };
+        window.currentFontModel = fontModel;
+        const prevFontManager = window.fontManager;
+        const openedFont = { fontModel, changeVersion: 7 };
+        window.fontManager = { currentFont: openedFont };
+
+        const stringifySpy = jest.spyOn(JSON, 'stringify');
+        try {
+            await discoverCompileFilters();
+            runPythonAsync.mockClear();
+
+            const first = await prepareCompileFilters(['a', 'b']);
+            expect(first.features).toBe('feature mkmk { } mkmk;');
+            expect(runPythonAsync).toHaveBeenCalledTimes(1);
+
+            stringifySpy.mockClear();
+            // Same changeVersion + same subset (even unsorted/duplicated) hits O(1) fast-path.
+            const second = await prepareCompileFilters(['b', 'a', 'a']);
+            expect(second.features).toBe('feature mkmk { } mkmk;');
+            expect(runPythonAsync).toHaveBeenCalledTimes(1);
+            expect(stringifySpy).not.toHaveBeenCalled();
+
+            // Advancing changeVersion bypasses O(1) fast-path and checks content hash.
+            openedFont.changeVersion = 8;
+            const third = await prepareCompileFilters(['a', 'b']);
+            expect(third.features).toBe('feature mkmk { } mkmk;');
+            expect(stringifySpy).toHaveBeenCalled();
+            expect(runPythonAsync).toHaveBeenCalledTimes(1);
+        } finally {
+            stringifySpy.mockRestore();
+            invalidateCompileFilterCache();
+            if (prevFontManager === undefined) delete window.fontManager;
+            else window.fontManager = prevFontManager;
             delete window.currentFontModel;
             delete window.pyodide;
         }

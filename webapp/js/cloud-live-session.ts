@@ -274,7 +274,18 @@ export type SessionLifecycleState =
           writeAccess: 'writable' | 'losing-write-access' | 'read-only';
           writeAccessLostHandling?: Promise<void>;
       }
-    | { kind: 'signed-out' }
+    | {
+          kind: 'signed-out';
+          retryAttempts: number;
+          retryTimer: ReturnType<typeof setTimeout> | null;
+          retryExhausted?: boolean;
+      }
+    | {
+          kind: 'resuming-sign-in';
+          promise: Promise<void>;
+          roleBeforeResume: CloudAssetRole | null;
+          retryAttempts: number;
+      }
     | { kind: 'access-revoked'; detail: string }
     | { kind: 'disconnected' };
 
@@ -991,6 +1002,17 @@ export class CloudLiveSession {
         this._bindDocumentLoadedHook();
         if (typeof window !== 'undefined') {
             this._browserOnlineHandler = () => {
+                if (
+                    this._sessionLifecycle.kind === 'signed-out' &&
+                    this._sessionLifecycle.retryExhausted
+                ) {
+                    this._transitionSessionLifecycle({
+                        kind: 'signed-out',
+                        retryAttempts: 0,
+                        retryTimer: null
+                    });
+                    void this.resumeAfterSignIn();
+                }
                 this._wakeRetryWaitingHttpOutboxes();
             };
             window.addEventListener('online', this._browserOnlineHandler);
@@ -1080,23 +1102,52 @@ export class CloudLiveSession {
 
     // ── Thin compatibility projections over explicit state machines ──
 
+    private _transitionSessionLifecycle(next: SessionLifecycleState): void {
+        const prev = this._sessionLifecycle;
+        if (prev === next) {
+            return;
+        }
+        if (prev.kind === 'signed-out' && prev.retryTimer != null) {
+            const kept =
+                next.kind === 'signed-out' &&
+                next.retryTimer === prev.retryTimer;
+            if (!kept) {
+                clearTimeout(prev.retryTimer);
+                this._timers.delete(prev.retryTimer);
+                prev.retryTimer = null;
+            }
+        }
+        this._sessionLifecycle = next;
+    }
+
+    private get _signInResumeRetryTimer(): ReturnType<
+        typeof setTimeout
+    > | null {
+        return this._sessionLifecycle.kind === 'signed-out'
+            ? (this._sessionLifecycle.retryTimer ?? null)
+            : null;
+    }
+
     private get _disconnected(): boolean {
         return this._sessionLifecycle.kind === 'disconnected';
     }
 
     private set _disconnected(disconnected: boolean) {
         if (disconnected) {
-            this._sessionLifecycle = { kind: 'disconnected' };
+            this._transitionSessionLifecycle({ kind: 'disconnected' });
         } else if (this._sessionLifecycle.kind === 'disconnected') {
-            this._sessionLifecycle = {
+            this._transitionSessionLifecycle({
                 kind: 'active',
                 writeAccess: 'writable'
-            };
+            });
         }
     }
 
     private get _signedOut(): boolean {
-        return this._sessionLifecycle.kind === 'signed-out';
+        return (
+            this._sessionLifecycle.kind === 'signed-out' ||
+            this._sessionLifecycle.kind === 'resuming-sign-in'
+        );
     }
 
     private set _signedOut(signedOut: boolean) {
@@ -1105,16 +1156,23 @@ export class CloudLiveSession {
                 this._sessionLifecycle.kind !== 'disconnected' &&
                 this._sessionLifecycle.kind !== 'access-revoked'
             ) {
-                this._sessionLifecycle = { kind: 'signed-out' };
+                this._transitionSessionLifecycle({
+                    kind: 'signed-out',
+                    retryAttempts: 0,
+                    retryTimer: null
+                });
             }
-        } else if (this._sessionLifecycle.kind === 'signed-out') {
-            this._sessionLifecycle = {
+        } else if (
+            this._sessionLifecycle.kind === 'signed-out' ||
+            this._sessionLifecycle.kind === 'resuming-sign-in'
+        ) {
+            this._transitionSessionLifecycle({
                 kind: 'active',
                 writeAccess:
                     this._currentTokenRole() === 'viewer'
                         ? 'read-only'
                         : 'writable'
-            };
+            });
         }
     }
 
@@ -1125,16 +1183,16 @@ export class CloudLiveSession {
     private set _accessRevoked(revoked: boolean) {
         if (revoked) {
             if (this._sessionLifecycle.kind !== 'disconnected') {
-                this._sessionLifecycle = {
+                this._transitionSessionLifecycle({
                     kind: 'access-revoked',
                     detail: 'Access revoked'
-                };
+                });
             }
         } else if (this._sessionLifecycle.kind === 'access-revoked') {
-            this._sessionLifecycle = {
+            this._transitionSessionLifecycle({
                 kind: 'active',
                 writeAccess: 'writable'
-            };
+            });
         }
     }
 
@@ -2043,17 +2101,7 @@ export class CloudLiveSession {
         }
     }
 
-    private _clearSignInResumeRetryTimer(): void {
-        if (this._signInResumeRetryTimer !== null) {
-            clearTimeout(this._signInResumeRetryTimer);
-            this._timers.delete(this._signInResumeRetryTimer);
-            this._signInResumeRetryTimer = null;
-        }
-    }
-
     private _haltSessionOnAuthStop(): void {
-        this._clearSignInResumeRetryTimer();
-        this._signInResumeRetryAttempts = 0;
         this._clearHttpOutboxRetryTimers();
         this._clearReadyBarrierRetryTimer();
         for (const [documentId, state] of [...this._transportStates]) {
@@ -2070,8 +2118,7 @@ export class CloudLiveSession {
         if (this._sessionLifecycle.kind === 'disconnected') {
             return;
         }
-        this._clearSignInResumeRetryTimer();
-        this._sessionLifecycle = { kind: 'access-revoked', detail };
+        this._transitionSessionLifecycle({ kind: 'access-revoked', detail });
         this._haltSessionOnAuthStop();
         for (const adapter of this._allAdapters()) {
             adapter.markAccessRevoked?.(detail);
@@ -2086,8 +2133,14 @@ export class CloudLiveSession {
         ) {
             return Promise.resolve();
         }
-        this._clearSignInResumeRetryTimer();
+        if (this._sessionLifecycle.kind === 'resuming-sign-in') {
+            return this._sessionLifecycle.promise;
+        }
         const wasSignedOut = this._sessionLifecycle.kind === 'signed-out';
+        const priorRetryAttempts =
+            this._sessionLifecycle.kind === 'signed-out'
+                ? (this._sessionLifecycle.retryAttempts ?? 0)
+                : 0;
         const roleBeforeResume = this._currentTokenRole();
         const needsRefresh =
             Boolean(this._options.refreshCredentials) &&
@@ -2116,7 +2169,9 @@ export class CloudLiveSession {
             if (
                 this._sessionLifecycle.kind === 'disconnected' ||
                 this._sessionLifecycle.kind === 'access-revoked' ||
-                (!wasSignedOut && this._sessionLifecycle.kind === 'signed-out')
+                (!wasSignedOut &&
+                    (this._sessionLifecycle.kind === 'signed-out' ||
+                        this._sessionLifecycle.kind === 'resuming-sign-in'))
             ) {
                 return;
             }
@@ -2129,16 +2184,16 @@ export class CloudLiveSession {
                     nextWriteAccess === 'read-only' &&
                     roleBeforeResume !== 'viewer'
                 ) {
-                    this._sessionLifecycle = {
+                    this._transitionSessionLifecycle({
                         kind: 'active',
                         writeAccess: 'writable'
-                    };
+                    });
                     void this.keepUnsentEditsAfterWriteAccessLost();
                 } else {
-                    this._sessionLifecycle = {
+                    this._transitionSessionLifecycle({
                         kind: 'active',
                         writeAccess: nextWriteAccess
-                    };
+                    });
                     if (nextWriteAccess === 'read-only') {
                         this._options.onReadOnly?.();
                     }
@@ -2180,7 +2235,11 @@ export class CloudLiveSession {
             finishResume();
             return Promise.resolve();
         }
-        return (async () => {
+        let resumingState: Extract<
+            SessionLifecycleState,
+            { kind: 'resuming-sign-in' }
+        > | null = null;
+        const run = (async () => {
             let refreshed = false;
             try {
                 refreshed = await this._refreshCredentialsOnce({
@@ -2190,37 +2249,65 @@ export class CloudLiveSession {
             } catch {
                 // `_fetchFreshCredentials` already transitioned the session to
                 // `signed-out` or `access-revoked` on 401/403/404; do not resume.
-                this._signInResumeRetryAttempts = 0;
+                if (resumingState && this._sessionLifecycle === resumingState) {
+                    this._transitionSessionLifecycle({
+                        kind: 'signed-out',
+                        retryAttempts: 0,
+                        retryTimer: null
+                    });
+                }
                 return;
             }
             if (
                 this._sessionLifecycle.kind === 'disconnected' ||
-                this._sessionLifecycle.kind === 'access-revoked'
+                this._sessionLifecycle.kind === 'access-revoked' ||
+                (resumingState && this._sessionLifecycle !== resumingState)
             ) {
-                this._signInResumeRetryAttempts = 0;
                 return;
             }
             if (wasSignedOut && !refreshed) {
                 // Transient refresh failure (e.g. 503 or offline) while signed
                 // out: stay signed-out rather than assuming `writable` with the
                 // stale pre-signout token, and schedule a bounded retry.
-                if (this._signInResumeRetryAttempts < 6) {
-                    const delayMs = cloudReconnectDelayMs(
-                        this._signInResumeRetryAttempts
-                    );
-                    this._signInResumeRetryAttempts += 1;
-                    this._signInResumeRetryTimer = this._scheduleTimer(() => {
-                        this._signInResumeRetryTimer = null;
-                        if (this._sessionLifecycle.kind === 'signed-out') {
+                if (priorRetryAttempts < 6) {
+                    const delayMs = cloudReconnectDelayMs(priorRetryAttempts);
+                    const nextSignedOut: Extract<
+                        SessionLifecycleState,
+                        { kind: 'signed-out' }
+                    > = {
+                        kind: 'signed-out',
+                        retryAttempts: priorRetryAttempts + 1,
+                        retryTimer: null
+                    };
+                    nextSignedOut.retryTimer = this._scheduleTimer(() => {
+                        if (this._sessionLifecycle === nextSignedOut) {
+                            nextSignedOut.retryTimer = null;
                             void this.resumeAfterSignIn();
                         }
                     }, delayMs);
+                    this._transitionSessionLifecycle(nextSignedOut);
+                } else {
+                    this._transitionSessionLifecycle({
+                        kind: 'signed-out',
+                        retryAttempts: priorRetryAttempts,
+                        retryTimer: null,
+                        retryExhausted: true
+                    });
                 }
                 return;
             }
-            this._signInResumeRetryAttempts = 0;
             finishResume();
         })();
+        if (wasSignedOut) {
+            resumingState = {
+                kind: 'resuming-sign-in',
+                promise: run,
+                roleBeforeResume,
+                retryAttempts: priorRetryAttempts
+            };
+            this._transitionSessionLifecycle(resumingState);
+        }
+        return run;
     }
 
     captureIntegritySnapshot(): Record<string, unknown> {
@@ -2610,8 +2697,6 @@ export class CloudLiveSession {
 
     disconnect(): void {
         this._disconnected = true;
-        this._clearSignInResumeRetryTimer();
-        this._signInResumeRetryAttempts = 0;
         this._lifetimeAbort.abort();
         for (const timer of this._timers) {
             clearTimeout(timer);
@@ -3474,9 +3559,6 @@ export class CloudLiveSession {
         kind: 'idle',
         fetchedAt: 0
     };
-    private _signInResumeRetryTimer: ReturnType<typeof setTimeout> | null =
-        null;
-    private _signInResumeRetryAttempts = 0;
 
     /** Read-only view of the room-token credential refresh lifecycle. */
     get credentialRefreshState(): CredentialRefreshState {
@@ -3614,7 +3696,11 @@ export class CloudLiveSession {
                     this._sessionLifecycle.kind !== 'disconnected' &&
                     this._sessionLifecycle.kind !== 'access-revoked'
                 ) {
-                    this._sessionLifecycle = { kind: 'signed-out' };
+                    this._transitionSessionLifecycle({
+                        kind: 'signed-out',
+                        retryAttempts: 0,
+                        retryTimer: null
+                    });
                 }
                 this._haltSessionOnAuthStop();
                 for (const adapter of this._allAdapters()) {
@@ -5555,7 +5641,7 @@ export class CloudLiveSession {
             roomsToWait,
             CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
             async (documentId) => {
-                let refreshedForAuth = false;
+                let lastRefreshedToken: string | null = null;
                 for (;;) {
                     if (this._disconnected) {
                         throw new Error('cloud session disconnected');
@@ -5579,8 +5665,11 @@ export class CloudLiveSession {
                         )
                     }).catch(() => null);
                     if (response?.status === 401 || response?.status === 403) {
-                        if (!refreshedForAuth) {
-                            refreshedForAuth = true;
+                        if (
+                            lastRefreshedToken === null ||
+                            lastRefreshedToken !== this._token ||
+                            !canReuseRoomToken(this._token)
+                        ) {
                             const refreshed =
                                 await this._refreshCredentialsOnce({
                                     force: true,
@@ -5590,6 +5679,7 @@ export class CloudLiveSession {
                                 throw new Error('cloud session disconnected');
                             }
                             if (refreshed) {
+                                lastRefreshedToken = this._token;
                                 continue;
                             }
                         }
@@ -5599,7 +5689,7 @@ export class CloudLiveSession {
                             );
                         }
                     } else if (response) {
-                        refreshedForAuth = false;
+                        lastRefreshedToken = null;
                     }
                     if (response?.ok) {
                         let bytes: Uint8Array | null = null;

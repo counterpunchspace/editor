@@ -1192,6 +1192,110 @@ export type CloudBadgeDelayState =
           timer: ReturnType<typeof setTimeout>;
       };
 
+type FusedPreviewLayerUpdate = {
+    glyphName: string;
+    layerId: string;
+    layerData: Babelfont.Layer;
+};
+
+type FusedPreviewKerningUpdate = {
+    masterId: string;
+    isRtl: boolean;
+    firstKey: string;
+    secondKey: string;
+    value: number | null;
+};
+
+type FusedPreviewOverlay = {
+    layerUpdates: FusedPreviewLayerUpdate[];
+    changedGlyphs: string[];
+    nonGlyphChangeHints: string[];
+    layerTargets: WorkerReplayTarget[];
+    invalidateLayoutClosure: boolean;
+    kerningUpdates?: FusedPreviewKerningUpdate[];
+};
+
+export type FusedPreviewOverlayState =
+    { kind: 'empty' } | { kind: 'staged'; overlay: FusedPreviewOverlay };
+
+type QueuedEditingCompile = {
+    text: string;
+    features: string[];
+    subsetGlyphs?: string[];
+    promise: Promise<unknown>;
+    resolve: (value: unknown) => void;
+    reject: (reason?: unknown) => void;
+};
+
+export type EditingCompileRunnerState =
+    | { kind: 'idle'; lastSkippedNotReady: boolean }
+    | {
+          kind: 'running';
+          sessionEpoch: number;
+          run: Promise<unknown>;
+          next: QueuedEditingCompile | null;
+          lastSkippedNotReady: boolean;
+      };
+
+function mergeFusedPreviewOverlay(
+    base: FusedPreviewOverlay | null,
+    incoming: {
+        layerUpdates?: FusedPreviewLayerUpdate[];
+        kerningUpdates?: FusedPreviewKerningUpdate[];
+        nonGlyphChangeHints?: string[];
+        invalidateLayoutClosure?: boolean;
+    }
+): FusedPreviewOverlay {
+    const layersByKey = new Map<string, FusedPreviewLayerUpdate>();
+    for (const u of base?.layerUpdates ?? []) {
+        layersByKey.set(`${u.glyphName}\0${u.layerId}`, u);
+    }
+    for (const u of incoming.layerUpdates ?? []) {
+        layersByKey.set(`${u.glyphName}\0${u.layerId}`, u);
+    }
+    const layerUpdates = Array.from(layersByKey.values());
+
+    const kerningByKey = new Map<string, FusedPreviewKerningUpdate>();
+    for (const k of base?.kerningUpdates ?? []) {
+        kerningByKey.set(
+            `${k.masterId}\0${k.isRtl ? 1 : 0}\0${k.firstKey}\0${k.secondKey}`,
+            k
+        );
+    }
+    for (const k of incoming.kerningUpdates ?? []) {
+        kerningByKey.set(
+            `${k.masterId}\0${k.isRtl ? 1 : 0}\0${k.firstKey}\0${k.secondKey}`,
+            k
+        );
+    }
+    const kerningUpdates = Array.from(kerningByKey.values());
+    const nonGlyphChangeHints = Array.from(
+        new Set([
+            ...(base?.nonGlyphChangeHints ?? []),
+            ...(incoming.nonGlyphChangeHints ?? [])
+        ])
+    );
+
+    return {
+        layerUpdates,
+        changedGlyphs: Array.from(
+            new Set(layerUpdates.map((u) => u.glyphName))
+        ),
+        nonGlyphChangeHints,
+        layerTargets: normalizeWorkerReplayTargets(
+            layerUpdates.map((u) => ({
+                glyphName: u.glyphName,
+                layerId: u.layerId
+            }))
+        ),
+        invalidateLayoutClosure:
+            incoming.invalidateLayoutClosure ??
+            base?.invalidateLayoutClosure ??
+            false,
+        ...(kerningUpdates.length > 0 ? { kerningUpdates } : undefined)
+    };
+}
+
 /** Shared zero-allocation empty Map that ignores writes so detached projections stay empty. */
 class EmptyNoOpMap<K, V> extends Map<K, V> {
     override set(_key: K, _value: V): this {
@@ -1264,8 +1368,10 @@ class FontManager {
     } | null = null;
     private localSparseHydrator: LocalSparseHydrator | null = null;
     private fontSessionEpoch = 0;
-    private editingCompileInFlight: Promise<unknown> | null = null;
-    private editingCompileEnqueueGen = 0;
+    private _editingCompileRunnerState: EditingCompileRunnerState = {
+        kind: 'idle',
+        lastSkippedNotReady: false
+    };
     isExternalReloading: boolean = false;
     private pendingExternalSourcePaths = new Set<string>();
     private externalSourceChangeQueue: Promise<void> = Promise.resolve();
@@ -1280,7 +1386,6 @@ class FontManager {
         stagedAt: number;
     } | null = null;
     forceFullEditingCacheRefresh: boolean;
-    private lastEditingCompileSkippedNotReady: boolean;
     /**
      * Explicit worker Y.Doc mirror health state machine:
      * - `synced`: mirror is coherent with the bridge and holds live epochs + drawing fingerprints
@@ -1395,24 +1500,9 @@ class FontManager {
         EditingCompileContext
     >;
     private stickyTypingSubsetGlyphs: Set<string> = new Set();
-    private pendingFusedPreviewOverlay: {
-        layerUpdates: Array<{
-            glyphName: string;
-            layerId: string;
-            layerData: Babelfont.Layer;
-        }>;
-        changedGlyphs: string[];
-        nonGlyphChangeHints: string[];
-        layerTargets: WorkerReplayTarget[];
-        invalidateLayoutClosure: boolean;
-        kerningUpdates?: Array<{
-            masterId: string;
-            isRtl: boolean;
-            firstKey: string;
-            secondKey: string;
-            value: number | null;
-        }>;
-    } | null = null;
+    private _fusedPreviewOverlayState: FusedPreviewOverlayState = {
+        kind: 'empty'
+    };
     private workerYjsSendQueue: Promise<unknown>;
     private workerPreviewSendQueue: Promise<unknown>;
     private pendingCloudBadgeVisibleAtByAssetId: Map<string, number>;
@@ -1487,7 +1577,6 @@ class FontManager {
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.workerCacheUpdatePromise = null;
         this.forceFullEditingCacheRefresh = false;
-        this.lastEditingCompileSkippedNotReady = false;
         this.resetWorkerMirrorState();
         this.editingCompileContextsByRevision = new Map();
         this.workerYjsSendQueue = Promise.resolve();
@@ -2619,15 +2708,23 @@ class FontManager {
         this.coveredSparseHydrationKey = null;
         this.coveredSparseHydrationState = null;
         this.pendingSparseHydrationForCompile = null;
-        this.editingCompileInFlight = null;
-        this.editingCompileEnqueueGen += 1;
+        if (
+            this._editingCompileRunnerState.kind === 'running' &&
+            this._editingCompileRunnerState.next
+        ) {
+            this._editingCompileRunnerState.next.resolve(this.editingFont);
+        }
+        this._editingCompileRunnerState = {
+            kind: 'idle',
+            lastSkippedNotReady: false
+        };
         this.localSparseHydrator = null;
         this.clearEditingCompileContext();
         this.lastCompilationMode = 'full';
         this.lastFullCompiledDataVersion = -1;
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
-        this.pendingFusedPreviewOverlay = null;
+        this._fusedPreviewOverlayState = { kind: 'empty' };
         this._stagedLinkedPreview = null;
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
@@ -4692,11 +4789,21 @@ class FontManager {
      * @param {Array<string>} features - Selected OpenType features (stored for recompilation)
      * @param {Array<string>} subsetGlyphs - Glyph names to include in the subset
      */
+    /** Current explicit editing-compile runner state. */
+    get editingCompileRunnerState(): Readonly<EditingCompileRunnerState> {
+        return Object.freeze({ ...this._editingCompileRunnerState });
+    }
+
+    /** Current explicit fused-preview overlay state. */
+    get fusedPreviewOverlayState(): Readonly<FusedPreviewOverlayState> {
+        return Object.freeze({ ...this._fusedPreviewOverlayState });
+    }
+
     async compileEditingFont(
         text: string = '',
         features: string[] = [],
         subsetGlyphs?: string[]
-    ) {
+    ): Promise<unknown> {
         if (!this.currentFont) {
             throw new Error('No font loaded');
         }
@@ -4705,12 +4812,10 @@ class FontManager {
             throw new Error('Font compilation system not initialized');
         }
 
-        this.lastEditingCompileSkippedNotReady = false;
-
         const sessionEpoch = this.fontSessionEpoch;
         const fontBefore = this.currentFont;
-        const generation = ++this.editingCompileEnqueueGen;
-        if (this.editingCompileInFlight) {
+
+        if (this._editingCompileRunnerState.kind === 'running') {
             if (
                 typeof this.currentFont.requestRecompileWithoutDataChange ===
                 'function'
@@ -4726,49 +4831,100 @@ class FontManager {
                 this.currentFont.compileRequestVersion =
                     Number(this.currentFont.compileRequestVersion || 0) + 1;
             }
-            try {
-                await this.editingCompileInFlight;
-            } catch {
-                /* in-flight compile already reported */
+            const existingNext = this._editingCompileRunnerState.next;
+            if (existingNext) {
+                existingNext.text = text;
+                existingNext.features = features;
+                existingNext.subsetGlyphs = subsetGlyphs;
+                return existingNext.promise;
             }
-            if (
-                this.fontSessionEpoch !== sessionEpoch ||
-                this.currentFont !== fontBefore
-            ) {
-                return this.editingFont;
-            }
-            if (generation !== this.editingCompileEnqueueGen) {
-                // Yield one microtask so the superseding caller can install its
-                // `editingCompileInFlight`, then await it instead of returning
-                // a stale `editingFont` before the newer compile has run.
-                await Promise.resolve();
-                if (
-                    this.fontSessionEpoch === sessionEpoch &&
-                    this.editingCompileInFlight
-                ) {
-                    try {
-                        await this.editingCompileInFlight;
-                    } catch {
-                        /* superseding compile already reported */
-                    }
+            let resolveNext!: (value: unknown) => void;
+            let rejectNext!: (reason?: unknown) => void;
+            const nextPromise = new Promise<unknown>((resolve, reject) => {
+                resolveNext = resolve;
+                rejectNext = reject;
+            });
+            this._editingCompileRunnerState = {
+                ...this._editingCompileRunnerState,
+                next: {
+                    text,
+                    features,
+                    subsetGlyphs,
+                    promise: nextPromise,
+                    resolve: resolveNext,
+                    reject: rejectNext
                 }
-                return this.editingFont;
-            }
+            };
+            return nextPromise;
         }
 
+        return this.launchEditingCompileRun(
+            sessionEpoch,
+            fontBefore,
+            text,
+            features,
+            subsetGlyphs
+        );
+    }
+
+    private launchEditingCompileRun(
+        sessionEpoch: number,
+        fontBefore: OpenedFont,
+        text: string,
+        features: string[],
+        subsetGlyphs?: string[]
+    ): Promise<unknown> {
         const run = this.compileEditingFontUnqueued(
             text,
             features,
             subsetGlyphs
         );
-        this.editingCompileInFlight = run;
-        try {
-            return await run;
-        } finally {
-            if (this.editingCompileInFlight === run) {
-                this.editingCompileInFlight = null;
+        this._editingCompileRunnerState = {
+            kind: 'running',
+            sessionEpoch,
+            run,
+            next: null,
+            lastSkippedNotReady: false
+        };
+        const finalize = () => {
+            const state = this._editingCompileRunnerState;
+            if (state.kind !== 'running' || state.run !== run) {
+                return;
             }
-        }
+            const queued = state.next;
+            if (
+                queued &&
+                this.fontSessionEpoch === state.sessionEpoch &&
+                this.currentFont === fontBefore
+            ) {
+                const nextRun = this.launchEditingCompileRun(
+                    sessionEpoch,
+                    fontBefore,
+                    queued.text,
+                    queued.features,
+                    queued.subsetGlyphs
+                );
+                nextRun.then(queued.resolve, queued.reject);
+                return;
+            }
+            if (queued) {
+                queued.resolve(this.editingFont);
+            }
+            this._editingCompileRunnerState = {
+                kind: 'idle',
+                lastSkippedNotReady: state.lastSkippedNotReady
+            };
+        };
+        return run.then(
+            (value) => {
+                finalize();
+                return value;
+            },
+            (error) => {
+                finalize();
+                throw error;
+            }
+        );
     }
 
     private async compileEditingFontUnqueued(
@@ -4784,7 +4940,10 @@ class FontManager {
             throw new Error('Font compilation system not initialized');
         }
 
-        this.lastEditingCompileSkippedNotReady = false;
+        this._editingCompileRunnerState = {
+            ...this._editingCompileRunnerState,
+            lastSkippedNotReady: false
+        };
 
         // Store current text and features for future use
         const resolvedText = this.resolveEditingTextForCompile(text);
@@ -5141,14 +5300,15 @@ class FontManager {
                 }
 
                 if (dataFreshnessModeAtRequest === 'authoritative-worker-yjs') {
-                    this.pendingFusedPreviewOverlay = null;
+                    this._fusedPreviewOverlayState = { kind: 'empty' };
                 }
-                let fusedPreviewOverlay =
-                    dataFreshnessModeAtRequest === 'live-drag-worker-preview'
-                        ? this.pendingFusedPreviewOverlay
+                let fusedPreviewOverlay: FusedPreviewOverlay | null =
+                    dataFreshnessModeAtRequest === 'live-drag-worker-preview' &&
+                    this._fusedPreviewOverlayState.kind === 'staged'
+                        ? this._fusedPreviewOverlayState.overlay
                         : null;
                 if (fusedPreviewOverlay) {
-                    this.pendingFusedPreviewOverlay = null;
+                    this._fusedPreviewOverlayState = { kind: 'empty' };
                 }
 
                 const hasFilterDrawingUpdates =
@@ -5160,58 +5320,27 @@ class FontManager {
                     // drag overlay so Rust's single PREVIEW_OVERLAY slot holds
                     // both (live drag wins per glyphName/layerId) without a
                     // separate apply/clear round-trip clobbering the drag.
-                    const mergedByKey = new Map<
-                        string,
-                        {
-                            glyphName: string;
-                            layerId: string;
-                            layerData: Babelfont.Layer;
-                        }
-                    >();
-                    for (const update of compileFilters.drawingUpdates) {
-                        mergedByKey.set(
-                            `${update.glyphName}\0${update.layerId}`,
-                            {
+                    const filterBase = mergeFusedPreviewOverlay(null, {
+                        layerUpdates: compileFilters.drawingUpdates.map(
+                            (update) => ({
                                 glyphName: update.glyphName,
                                 layerId: update.layerId,
                                 layerData: update.layerData as Babelfont.Layer
-                            }
-                        );
-                    }
-                    for (const update of fusedPreviewOverlay.layerUpdates) {
-                        mergedByKey.set(
-                            `${update.glyphName}\0${update.layerId}`,
-                            update
-                        );
-                    }
-                    const mergedUpdates = Array.from(mergedByKey.values());
-                    fusedPreviewOverlay = {
-                        ...fusedPreviewOverlay,
-                        layerUpdates: mergedUpdates,
-                        changedGlyphs: Array.from(
-                            new Set([
-                                ...fusedPreviewOverlay.changedGlyphs,
-                                ...mergedUpdates.map((u) => u.glyphName)
-                            ])
-                        ),
-                        layerTargets: normalizeWorkerReplayTargets(
-                            mergedUpdates.map((u) => ({
-                                glyphName: u.glyphName,
-                                layerId: u.layerId
-                            }))
+                            })
                         )
-                    };
+                    });
+                    fusedPreviewOverlay = mergeFusedPreviewOverlay(
+                        filterBase,
+                        fusedPreviewOverlay
+                    );
                 } else if (stagedCompileFilterOverlay) {
                     await this.sendWorkerPreviewDrawingOverlay(
-                        compileFilters.drawingUpdates as Array<{
-                            glyphName: string;
-                            layerId: string;
-                            layerData: Babelfont.Layer;
-                        }>,
+                        compileFilters.drawingUpdates as FusedPreviewLayerUpdate[],
                         compileFilters.drawingUpdates.map(
                             (update) => update.glyphName
                         ),
-                        true
+                        true,
+                        ['compile-filter']
                     );
                 }
 
@@ -5422,7 +5551,10 @@ class FontManager {
                     'Editing compile requires a ready worker Yjs document'
                 )
             ) {
-                this.lastEditingCompileSkippedNotReady = true;
+                this._editingCompileRunnerState = {
+                    ...this._editingCompileRunnerState,
+                    lastSkippedNotReady: true
+                };
                 window.glyphCanvas?.releaseDeferredPaintAfterFailedCompile?.();
                 return this.editingFont;
             }
@@ -5720,7 +5852,7 @@ class FontManager {
             subsetGlyphs.length > 0 ? subsetGlyphs : undefined
         );
 
-        if (this.lastEditingCompileSkippedNotReady) {
+        if (this._editingCompileRunnerState.lastSkippedNotReady) {
             // Worker was not ready for this compile; keep needsRecompile set
             // so the auto-compile loop retries once the worker becomes ready
             // instead of leaving a stale font on screen.
@@ -6926,7 +7058,7 @@ class FontManager {
      * after any incremental packets already queued.
      */
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
-        this.pendingFusedPreviewOverlay = null;
+        this._fusedPreviewOverlayState = { kind: 'empty' };
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const queuedReseed = this.workerYjsSendQueue
             .catch(() => undefined)
@@ -6937,7 +7069,7 @@ class FontManager {
                 await fontCompilation
                     ?.awaitWorkerDocumentSync()
                     .catch(() => undefined);
-                this.pendingFusedPreviewOverlay = null;
+                this._fusedPreviewOverlayState = { kind: 'empty' };
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
                     quiet: true
                 });
@@ -7267,7 +7399,7 @@ class FontManager {
         // Keep JS-side fused preview staging in lockstep with Rust's
         // apply_yjs_update, which clears PREVIEW_OVERLAY on every committed
         // document mutation.
-        this.pendingFusedPreviewOverlay = null;
+        this._fusedPreviewOverlayState = { kind: 'empty' };
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
             update,
             changedGlyphs,
@@ -8291,53 +8423,19 @@ class FontManager {
                         )
                     })
                 );
-                const mergedByKey = new Map<
-                    string,
-                    {
-                        glyphName: string;
-                        layerId: string;
-                        layerData: Babelfont.Layer;
-                    }
-                >();
-                if (this.pendingFusedPreviewOverlay) {
-                    for (const existing of this.pendingFusedPreviewOverlay
-                        .layerUpdates) {
-                        mergedByKey.set(
-                            `${existing.glyphName}\0${existing.layerId}`,
-                            existing
-                        );
-                    }
-                }
-                for (const update of normalizedUpdates) {
-                    mergedByKey.set(
-                        `${update.glyphName}\0${update.layerId}`,
-                        update
-                    );
-                }
-                const mergedUpdates = Array.from(mergedByKey.values());
-                const existingKerningUpdates =
-                    this.pendingFusedPreviewOverlay?.kerningUpdates;
-                const existingNonGlyphChangeHints =
-                    this.pendingFusedPreviewOverlay?.nonGlyphChangeHints ?? [];
-                this.pendingFusedPreviewOverlay = {
-                    layerUpdates: mergedUpdates,
-                    changedGlyphs: Array.from(
-                        new Set(mergedUpdates.map((u) => u.glyphName))
-                    ),
-                    nonGlyphChangeHints: [...existingNonGlyphChangeHints],
-                    layerTargets: normalizeWorkerReplayTargets(
-                        mergedUpdates.map((u) => ({
-                            glyphName: u.glyphName,
-                            layerId: u.layerId
-                        }))
-                    ),
-                    invalidateLayoutClosure: false,
-                    ...(existingKerningUpdates?.length
-                        ? { kerningUpdates: existingKerningUpdates }
-                        : undefined)
+                const existingOverlay =
+                    this._fusedPreviewOverlayState.kind === 'staged'
+                        ? this._fusedPreviewOverlayState.overlay
+                        : null;
+                this._fusedPreviewOverlayState = {
+                    kind: 'staged',
+                    overlay: mergeFusedPreviewOverlay(existingOverlay, {
+                        layerUpdates: normalizedUpdates,
+                        invalidateLayoutClosure: false
+                    })
                 };
             } else {
-                this.pendingFusedPreviewOverlay = null;
+                this._fusedPreviewOverlayState = { kind: 'empty' };
                 const updatedIncrementally =
                     !!pendingDrawingUpdates &&
                     pendingDrawingUpdates.length > 0 &&
@@ -8468,7 +8566,7 @@ class FontManager {
         // A remote cascade preview uses applyPreviewDrawingOverlay directly
         // and triggers a live-drag-worker-preview compile; never let it sweep
         // up a stale local fused preview overlay.
-        this.pendingFusedPreviewOverlay = null;
+        this._fusedPreviewOverlayState = { kind: 'empty' };
         for (let attempt = 0; attempt < 5; attempt += 1) {
             const pending = this.workerCacheUpdatePromise;
             if (!pending) {
@@ -8522,45 +8620,17 @@ class FontManager {
         ) {
             return false;
         }
-        const mergedByKey = new Map<
-            string,
-            {
-                masterId: string;
-                isRtl: boolean;
-                firstKey: string;
-                secondKey: string;
-                value: number | null;
-            }
-        >();
-        if (this.pendingFusedPreviewOverlay?.kerningUpdates) {
-            for (const existing of this.pendingFusedPreviewOverlay
-                .kerningUpdates) {
-                mergedByKey.set(
-                    `${existing.masterId}\0${existing.isRtl ? 1 : 0}\0${existing.firstKey}\0${existing.secondKey}`,
-                    existing
-                );
-            }
-        }
-        for (const update of updates) {
-            mergedByKey.set(
-                `${update.masterId}\0${update.isRtl ? 1 : 0}\0${update.firstKey}\0${update.secondKey}`,
-                update
-            );
-        }
-        const mergedKerningUpdates = Array.from(mergedByKey.values());
-        this.pendingFusedPreviewOverlay = {
-            layerUpdates: this.pendingFusedPreviewOverlay?.layerUpdates ?? [],
-            changedGlyphs: this.pendingFusedPreviewOverlay?.changedGlyphs ?? [],
-            nonGlyphChangeHints: Array.from(
-                new Set([
-                    ...(this.pendingFusedPreviewOverlay?.nonGlyphChangeHints ??
-                        []),
-                    'kerning'
-                ])
-            ),
-            layerTargets: this.pendingFusedPreviewOverlay?.layerTargets ?? [],
-            invalidateLayoutClosure: false,
-            kerningUpdates: mergedKerningUpdates
+        const existingOverlay =
+            this._fusedPreviewOverlayState.kind === 'staged'
+                ? this._fusedPreviewOverlayState.overlay
+                : null;
+        this._fusedPreviewOverlayState = {
+            kind: 'staged',
+            overlay: mergeFusedPreviewOverlay(existingOverlay, {
+                kerningUpdates: updates,
+                nonGlyphChangeHints: ['kerning'],
+                invalidateLayoutClosure: false
+            })
         };
         return true;
     }
@@ -8571,12 +8641,12 @@ class FontManager {
      * Rust's PREVIEW_OVERLAY).
      */
     clearPendingFusedPreviewOverlay(): void {
-        this.pendingFusedPreviewOverlay = null;
+        this._fusedPreviewOverlayState = { kind: 'empty' };
     }
 
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
         this._stagedLinkedPreview = null;
-        this.pendingFusedPreviewOverlay = null;
+        this._fusedPreviewOverlayState = { kind: 'empty' };
         if (options?.notifyPeers !== false) {
             window.windowSync?.endLivePreview?.();
         }
