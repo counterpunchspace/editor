@@ -6117,7 +6117,12 @@ export class PatchSyncEngine {
      */
     applyGlyphRevisionFeed(
         revisions: Array<{ glyphId: string; revision: string }>,
-        options: { initial?: boolean; hold?: boolean; own?: boolean } = {}
+        options: {
+            initial?: boolean;
+            hold?: boolean;
+            own?: boolean;
+            trackAwaitingFetch?: boolean;
+        } = {}
     ): string[] {
         const hold = options.hold !== false && options.initial !== true;
         const ready: HeldGlyphRevision[] = [];
@@ -6161,7 +6166,8 @@ export class PatchSyncEngine {
         return this._applyReadyGlyphRevisions(
             ready,
             options.initial === true,
-            options.own === true
+            options.own === true,
+            options.trackAwaitingFetch !== false
         );
     }
 
@@ -6188,7 +6194,8 @@ export class PatchSyncEngine {
     private _applyReadyGlyphRevisions(
         ready: HeldGlyphRevision[],
         initial: boolean,
-        own = false
+        own = false,
+        trackAwaitingFetch = true
     ): string[] {
         const changed: string[] = [];
         for (const item of ready) {
@@ -6217,10 +6224,12 @@ export class PatchSyncEngine {
                         this._glyphRevisionFeed.get(item.glyphId) !==
                             item.revision
                     ) {
-                        this._lateGlyphRevisionsAwaitingFetch.set(
-                            item.glyphId,
-                            item.revision
-                        );
+                        if (trackAwaitingFetch) {
+                            this._lateGlyphRevisionsAwaitingFetch.set(
+                                item.glyphId,
+                                item.revision
+                            );
+                        }
                         if (!changed.includes(item.glyphId)) {
                             changed.push(item.glyphId);
                         }
@@ -6234,7 +6243,7 @@ export class PatchSyncEngine {
                 if (!changed.includes(item.glyphId)) {
                     changed.push(item.glyphId);
                 }
-                if (!own && !initial) {
+                if (!own && !initial && trackAwaitingFetch) {
                     if (
                         this._hasHeldGlyphDoc(item.glyphId) &&
                         this.glyphHasCatchUpRevision(
@@ -6253,6 +6262,7 @@ export class PatchSyncEngine {
             } else if (
                 !own &&
                 !initial &&
+                trackAwaitingFetch &&
                 this._hasHeldGlyphDoc(item.glyphId) &&
                 !this.glyphHasCatchUpRevision(
                     glyphDocumentId(item.glyphId),

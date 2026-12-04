@@ -234,6 +234,62 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 engine.destroy();
             }
         });
+
+        test('linked-window glyph-revisions relay updates feed without populating awaiting-fetch maps on LWW-losing revisions', () => {
+            const engine = makeEngine(['A']);
+            const ws = new WindowSync(engine, 'test-m48-linked-rev-relay');
+            const prevWindowRole = window.windowRole;
+            window.windowRole = {
+                isMainWindow: () => false,
+                isLinkedWindow: () => true
+            };
+            try {
+                const glyphIdA = engine._glyphIdByName.get('A');
+                const docA = engine._wakeGlyphDoc(glyphIdA);
+                // Main's own revision won LWW in the glyph Y.Doc.
+                docA.transact(() => {
+                    docA.getMap(GLYPH_SYNC_MAP_KEY).set(
+                        GLYPH_SYNC_REVISION_KEY,
+                        'main:41/39-41'
+                    );
+                }, 'system-remote');
+
+                const observed = [];
+                const unsub = engine.onGlyphRevisionFeed((ids) => {
+                    observed.push(...ids);
+                });
+                // Linked window receives Main's relayed glyph-revisions with LWW-losing revision.
+                ws._handleMessage({
+                    type: 'glyph-revisions',
+                    windowId: 'main-window',
+                    sessionId: ws._sessionId,
+                    revisions: [
+                        { glyphId: glyphIdA, revision: 'collab:21/19-21' }
+                    ]
+                });
+                unsub();
+
+                expect(engine.getGlyphRevisionToken(glyphIdA)).toBe(
+                    'collab:21/19-21'
+                );
+                expect(observed).toContain(glyphIdA);
+                expect(engine._glyphRevisionsAwaitingFetch.size).toBe(0);
+                expect(engine._lateGlyphRevisionsAwaitingFetch.size).toBe(0);
+
+                // Main window default (`trackAwaitingFetch: true`) still tracks it.
+                engine.applyGlyphRevisionFeed(
+                    [{ glyphId: glyphIdA, revision: 'collab:22/22-24' }],
+                    { initial: false, hold: false }
+                );
+                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)).toBe(
+                    'collab:22/22-24'
+                );
+            } finally {
+                window.windowRole = prevWindowRole;
+                ws.destroy();
+                engine.destroy();
+            }
+        });
     });
 
     describe('SY-2: non-waking dormant syncRevision checks', () => {

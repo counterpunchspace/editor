@@ -3345,10 +3345,11 @@ export class WindowSync {
                 if (window.windowRole?.isMainWindow()) {
                     return;
                 }
-                // Main held each commit's revisions until all had come.
+                // Main held each commit's revisions until all had come; linked
+                // windows never run cloud catch-up fetches themselves.
                 this._bridge.applyGlyphRevisionFeed?.(
                     Array.isArray(msg.revisions) ? msg.revisions : [],
-                    { hold: false }
+                    { hold: false, trackAwaitingFetch: false }
                 );
                 break;
 
