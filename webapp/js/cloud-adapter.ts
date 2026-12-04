@@ -1546,6 +1546,11 @@ export class CloudAdapter implements FileSystemAdapter {
             reason: 'access-revoked',
             detail
         });
+        this._bumpConnectGeneration('access-revoked');
+        this._stopLiveness();
+        this._clearAuthenticationTimeout();
+        this._clearInitialSyncTimeout();
+        this._clearOutboundAckTimeout();
         this.cacheAssetRole(this._assetId, null);
         this._setStatus('error', detail);
         this._flushDurableWaiters();
@@ -1564,6 +1569,11 @@ export class CloudAdapter implements FileSystemAdapter {
             reason: 'signed-out',
             detail: CLOUD_SIGNED_OUT_MESSAGE
         });
+        this._bumpConnectGeneration('signed-out');
+        this._stopLiveness();
+        this._clearAuthenticationTimeout();
+        this._clearInitialSyncTimeout();
+        this._clearOutboundAckTimeout();
         this._setStatus('error', CLOUD_SIGNED_OUT_MESSAGE);
         this._flushDurableWaiters();
     }
@@ -1584,6 +1594,23 @@ export class CloudAdapter implements FileSystemAdapter {
         const ws = this._ws;
         if (!ws || ws.readyState === WebSocket.CLOSED) {
             this._setStatus('connecting');
+            this._scheduleReconnect();
+        } else if (isWebSocketOpen(ws) && this._hasSynced) {
+            this._setStatus('connected');
+            this._startLiveness();
+            if (this._outboundAckSentAtBySeq.size > 0) {
+                this._armOutboundAckTimeout();
+            }
+        } else {
+            teardownSocketForReconnect(this._asLivenessHost(), {
+                reason: 'resume-after-sign-in',
+                ws,
+                clearReconnectTimer: true,
+                status: {
+                    status: 'connecting',
+                    detail: 'Reconnecting after sign-in'
+                }
+            });
             this._scheduleReconnect();
         }
     }
@@ -4034,13 +4061,19 @@ export class CloudAdapter implements FileSystemAdapter {
                         code ?? detail
                     );
                 } else if (
-                    code === 'validator_unavailable' ||
-                    code === 'incomplete_limit' ||
-                    code === 'spool_busy'
+                    code !== undefined &&
+                    RECONNECT_TRANSIENT_CODES.has(code)
                 ) {
-                    // The room could not take the edit right now. It stays in
-                    // the local queue; reconnect resends it, later each time
-                    // while the room stays busy.
+                    // The room could not take the edit right now. Record the
+                    // refused seq before closing so any pipelined `prior_refused`
+                    // frame already buffered on this socket is treated as
+                    // following a transient refusal rather than halting the doc.
+                    if (frameSeq !== null) {
+                        this._transientRefusedSeqs.add(frameSeq);
+                    }
+                    if (refusedSeq !== null) {
+                        this._transientRefusedSeqs.add(refusedSeq);
+                    }
                     this._serverBusyCount += 1;
                     this._reconnectAttempt = Math.max(
                         this._reconnectAttempt,
@@ -5865,7 +5898,11 @@ export class CloudAdapter implements FileSystemAdapter {
     }
 
     private async _reconnectDirectConnection(): Promise<void> {
-        if (this._isStopped() || this._isBrowserOffline()) {
+        if (this._isStopped()) {
+            return;
+        }
+        if (this._isBrowserOffline()) {
+            this._setStatus('disconnected', 'Browser is offline');
             return;
         }
         const generation = this._bumpConnectGeneration('superseded-connect');
@@ -5934,9 +5971,12 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         if (
             this._isStopped() ||
-            generation !== this._connectGenerationCounter ||
-            this._isBrowserOffline()
+            generation !== this._connectGenerationCounter
         ) {
+            return;
+        }
+        if (this._isBrowserOffline()) {
+            this._setStatus('disconnected', 'Browser is offline');
             return;
         }
         if (!token || !roomUrl) {
@@ -5994,6 +6034,10 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private _scheduleReconnect(): void {
         if (this._isStopped()) {
+            return;
+        }
+        if (this._isBrowserOffline()) {
+            this._setStatus('disconnected', 'Browser is offline');
             return;
         }
         const idle =

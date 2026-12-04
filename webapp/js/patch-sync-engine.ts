@@ -1652,6 +1652,25 @@ export type PatchSyncTransactionState =
     | ({ kind: 'open'; depth: number } & PatchSyncTransactionPayload)
     | ({ kind: 'committing' } & PatchSyncTransactionPayload);
 
+/**
+ * Serialized author-only undo collaborator-touch state transferred during
+ * linked-window full-state bootstrap so newly opened or reloaded linked
+ * windows block Undo over collaborator edits identically to main.
+ */
+export type CollaboratorTouchSnapshot = {
+    touches: Array<{
+        seq: number;
+        path: string;
+        isBackground?: boolean;
+    }>;
+    drawingSetTouches: Array<{
+        seq: number;
+        glyphName: string;
+    }>;
+    droppedMaxSeq: number | null;
+    stationIdByHistoryEntryId?: Array<[number, string]>;
+};
+
 const utf8Encoder = new TextEncoder();
 
 /** UTF-8 size of a value's JSON. */
@@ -1693,6 +1712,13 @@ export class PatchSyncEngine {
      */
     private _dormantGlyphStates = new Map<string, Uint8Array>();
     private _dormantDocumentCheckpoints = new Map<string, string>();
+    /**
+     * Stable residency token per loaded document id. Allocated on load/creation
+     * or replacement, preserved across `_parkGlyphDoc`/`_wakeGlyphDoc`, and
+     * deleted on true unload/destroy so catch-up cursors keyed by residency
+     * survive LRU parking.
+     */
+    private _documentResidencyTokens = new Map<string, object>();
     private _glyphEvictionSuspendDepth = 0;
     private static readonly MAX_LIVE_GLYPH_DOCS = 64;
     private static readonly INITIAL_LIVE_GLYPH_DOCS = 16;
@@ -2480,6 +2506,7 @@ export class PatchSyncEngine {
             this._docUpdateUnsubById.get(documentId)?.();
             this._docUpdateUnsubById.delete(documentId);
             this._outbox.delete(documentId);
+            this._deleteResidencyToken(documentId);
             doc.destroy();
         }
         for (const documentId of [...this._retiredLayoutDocs.keys()]) {
@@ -2506,6 +2533,7 @@ export class PatchSyncEngine {
         this._docUpdateUnsubById.get(documentId)?.();
         this._docUpdateUnsubById.delete(documentId);
         this._retiredLayoutDocs.delete(documentId);
+        this._deleteResidencyToken(documentId);
         doc.destroy();
     }
 
@@ -2540,6 +2568,7 @@ export class PatchSyncEngine {
             }
             const doc = new Y.Doc({ gc: false });
             this._retiredLayoutDocs.set(documentId, doc);
+            this._allocateResidencyToken(documentId);
             this._bindDocUpdates(doc, documentId);
             this._retiredForwardReady = false;
         }
@@ -2980,6 +3009,7 @@ export class PatchSyncEngine {
             this._docUpdateUnsubById.delete(documentId);
             this._outbox.delete(documentId);
             this._stateLoadedDocumentIds.delete(documentId);
+            this._deleteResidencyToken(documentId);
             doc.destroy();
         }
         this._layoutDocs.clear();
@@ -2993,6 +3023,7 @@ export class PatchSyncEngine {
             this._assertDocumentIdWritable(documentId);
             doc = new Y.Doc({ gc: false });
             this._layoutDocs.set(documentId, doc);
+            this._allocateResidencyToken(documentId);
             this._bindDocUpdates(doc, documentId);
             this._noteDocumentLoaded(documentId);
         }
@@ -3924,6 +3955,57 @@ export class PatchSyncEngine {
         return this._docForId(documentId);
     }
 
+    /**
+     * Non-waking residency check: true when `documentId` is held in this
+     * window (live or dormant), without waking dormant glyph shards.
+     */
+    hasDocumentInstance(documentId: string): boolean {
+        return this._hasDocForId(documentId);
+    }
+
+    /**
+     * Stable residency token for `documentId`, or null when not loaded.
+     * Preserved across `_parkGlyphDoc`/`_wakeGlyphDoc` and replaced only when
+     * the document is truly unloaded, replaced, or reinitialized.
+     */
+    getDocumentResidencyToken(documentId: string): object | null {
+        if (!this._hasDocForId(documentId)) {
+            return null;
+        }
+        const canonicalId = this._canonicalDocumentId(documentId);
+        let token = this._documentResidencyTokens.get(canonicalId);
+        if (!token) {
+            token = {};
+            this._documentResidencyTokens.set(canonicalId, token);
+        }
+        return token;
+    }
+
+    private _canonicalDocumentId(documentId: string): string {
+        if (
+            documentId === FONT_CORE_DOCUMENT_ID ||
+            documentId === FONT_DEPS_DOCUMENT_ID ||
+            isLayoutDocumentId(documentId) ||
+            documentId.startsWith('glyph:')
+        ) {
+            return documentId;
+        }
+        return glyphDocumentId(documentId);
+    }
+
+    private _allocateResidencyToken(documentId: string): object {
+        const canonicalId = this._canonicalDocumentId(documentId);
+        const token = {};
+        this._documentResidencyTokens.set(canonicalId, token);
+        return token;
+    }
+
+    private _deleteResidencyToken(documentId: string): void {
+        this._documentResidencyTokens.delete(
+            this._canonicalDocumentId(documentId)
+        );
+    }
+
     private _docForId(documentId: string): Y.Doc | null {
         if (documentId === FONT_CORE_DOCUMENT_ID) {
             return this.yDoc;
@@ -4180,6 +4262,7 @@ export class PatchSyncEngine {
             this._assertDocumentIdWritable(glyphDocumentId(glyphId));
             doc = new Y.Doc({ gc: true });
             this._glyphDocs.set(glyphId, doc);
+            this._allocateResidencyToken(glyphDocumentId(glyphId));
             this._bindDocUpdates(doc, glyphDocumentId(glyphId));
             this._noteDocumentLoaded(glyphDocumentId(glyphId));
             // Every caller fills it with the glyph's whole state: the font,
@@ -4211,10 +4294,13 @@ export class PatchSyncEngine {
             this._docUpdateUnsubById.get(documentId)?.();
             this._docUpdateUnsubById.delete(documentId);
             this._stateLoadedDocumentIds.delete(documentId);
+            this._deleteResidencyToken(documentId);
             doc.destroy();
         }
         for (const glyphId of this._dormantGlyphStates.keys()) {
-            this._stateLoadedDocumentIds.delete(glyphDocumentId(glyphId));
+            const documentId = glyphDocumentId(glyphId);
+            this._stateLoadedDocumentIds.delete(documentId);
+            this._deleteResidencyToken(documentId);
         }
         this._glyphDocs.clear();
         this._dormantGlyphStates.clear();
@@ -4725,6 +4811,7 @@ export class PatchSyncEngine {
         this._docUpdateUnsubById.delete(documentId);
         const doc = this._glyphDocs.get(glyphId);
         this._glyphDocs.delete(glyphId);
+        this._deleteResidencyToken(documentId);
         doc?.destroy();
         this._stateLoadedDocumentIds.delete(documentId);
         this._documentsLoadedPendingNotice.delete(documentId);
@@ -4744,6 +4831,7 @@ export class PatchSyncEngine {
         this._docUpdateUnsubById.delete(documentId);
         const doc = this._layoutDocs.get(documentId);
         this._layoutDocs.delete(documentId);
+        this._deleteResidencyToken(documentId);
         doc?.destroy();
         this._stateLoadedDocumentIds.delete(documentId);
         this._documentsLoadedPendingNotice.delete(documentId);
@@ -6490,6 +6578,7 @@ export class PatchSyncEngine {
             this._glyphDocs.delete(glyphId);
             this._dormantGlyphStates.delete(glyphId);
             this._dormantDocumentCheckpoints.delete(documentId);
+            this._deleteResidencyToken(documentId);
             this._forgetGlyphNameForId(glyphId);
             this._deleteGlyphNameIfOwned(name, glyphId);
             this._lastEncodedShardBytes.delete(documentId);
@@ -6668,6 +6757,7 @@ export class PatchSyncEngine {
             this._assertDocumentIdWritable(glyphDocumentId(glyphId));
             doc = new Y.Doc({ gc: true });
             this._glyphDocs.set(glyphId, doc);
+            this._allocateResidencyToken(glyphDocumentId(glyphId));
             this._bindDocUpdates(doc, glyphDocumentId(glyphId));
             this._noteDocumentLoaded(glyphDocumentId(glyphId));
         }
@@ -8047,6 +8137,7 @@ export class PatchSyncEngine {
         this._clearSparseWorkingSet();
         // font-core and deps keep their document objects with new content.
         this._documentCheckpoints = new WeakMap();
+        this._documentResidencyTokens.clear();
         this._fontJson = fontJson;
         this._isSyncing = true;
         stampImmutableGlyphIds(fontJson);
@@ -9371,6 +9462,7 @@ export class PatchSyncEngine {
         }
         this._readOnlyChangedListeners.clear();
         this._stateLoadedDocumentIds.clear();
+        this._documentResidencyTokens.clear();
         this._glyphCatchUpsInFlight.clear();
         this._glyphCatchUpsPending.clear();
         this._fontJson = null;
@@ -13275,9 +13367,25 @@ export class PatchSyncEngine {
         const fontRecord = this._fontJson as Record<string, unknown>;
         const nextTopLevelKeys = this._logicalTopLevelKeys();
 
-        this._syncAllGlyphsFromYDoc(options?.mergeExistingGlyphs === true, {
-            preserveDormantExisting: options?.preserveDormantExisting === true
-        });
+        const preserveDormantExisting =
+            options?.preserveDormantExisting === true;
+        if (!preserveDormantExisting) {
+            this._glyphEvictionSuspendDepth += 1;
+        }
+        try {
+            this._syncAllGlyphsFromYDoc(options?.mergeExistingGlyphs === true, {
+                preserveDormantExisting
+            });
+        } finally {
+            if (!preserveDormantExisting) {
+                this._glyphEvictionSuspendDepth -= 1;
+                if (this._glyphEvictionSuspendDepth === 0) {
+                    this._evictIdleLiveGlyphDocs(
+                        PatchSyncEngine.MAX_LIVE_GLYPH_DOCS
+                    );
+                }
+            }
+        }
 
         for (const key of nextTopLevelKeys) {
             if (key === 'glyphs' || key === 'glyphOrder') {
@@ -14575,7 +14683,132 @@ export class PatchSyncEngine {
         );
         this._lastBroadcastLogIndex = this._changeLog.length;
         this._lastLocalUpdateLogIndex = this._changeLog.length;
+        invalidateHistoryStateCache(this._changeLog);
+        this._historyGlyphNames = null;
         this._notifyChangeLogListeners();
+    }
+
+    /**
+     * Export collaborator-touch and station-id history metadata shifted to a
+     * linked-window bootstrap change-log slice starting at `sliceStartIndex`.
+     */
+    exportCollaboratorTouchState(
+        sliceStartIndex: number = 0
+    ): CollaboratorTouchSnapshot {
+        const offset = Math.max(0, Math.floor(sliceStartIndex));
+        let shiftedDroppedMaxSeq: number | null =
+            this._droppedCollaboratorTouchMaxSeq !== null &&
+            this._droppedCollaboratorTouchMaxSeq > offset
+                ? this._droppedCollaboratorTouchMaxSeq - offset
+                : null;
+        const touches: CollaboratorTouchSnapshot['touches'] = [];
+        for (const touch of this._collaboratorTouches) {
+            if (touch.seq > offset) {
+                touches.push({
+                    seq: touch.seq - offset,
+                    path: touch.path,
+                    ...(touch.isBackground ? { isBackground: true } : undefined)
+                });
+            }
+        }
+        const drawingSetTouches: CollaboratorTouchSnapshot['drawingSetTouches'] =
+            [];
+        for (const touch of this._collaboratorDrawingSetTouches) {
+            if (touch.seq > offset) {
+                drawingSetTouches.push({
+                    seq: touch.seq - offset,
+                    glyphName: touch.glyphName
+                });
+            }
+        }
+        const stationIdByHistoryEntryId: Array<[number, string]> = [];
+        if (this._stationIdByHistoryEntryId.size > 0) {
+            for (let i = offset; i < this._changeLog.length; i += 1) {
+                const entryId = this._changeLog[i]?.id;
+                if (typeof entryId !== 'number') {
+                    continue;
+                }
+                const stationId = this._stationIdByHistoryEntryId.get(entryId);
+                if (stationId) {
+                    stationIdByHistoryEntryId.push([entryId, stationId]);
+                }
+            }
+        }
+        return {
+            touches,
+            drawingSetTouches,
+            droppedMaxSeq: shiftedDroppedMaxSeq,
+            ...(stationIdByHistoryEntryId.length > 0
+                ? { stationIdByHistoryEntryId }
+                : undefined)
+        };
+    }
+
+    /**
+     * Install collaborator-touch and station-id history metadata received
+     * alongside `importChangeLog` during linked-window bootstrap.
+     */
+    importCollaboratorTouchState(
+        snapshot: CollaboratorTouchSnapshot | null | undefined
+    ): void {
+        if (!snapshot || typeof snapshot !== 'object') {
+            return;
+        }
+        const maxSeq = this._changeLog.length;
+        this._collaboratorTouches = Array.isArray(snapshot.touches)
+            ? snapshot.touches
+                  .filter(
+                      (touch) =>
+                          touch &&
+                          typeof touch.path === 'string' &&
+                          touch.path.length > 0 &&
+                          Number.isFinite(touch.seq) &&
+                          touch.seq >= 0
+                  )
+                  .map((touch) => ({
+                      seq: Math.min(maxSeq, Math.floor(touch.seq)),
+                      path: touch.path,
+                      ...(touch.isBackground
+                          ? { isBackground: true }
+                          : undefined)
+                  }))
+            : [];
+        this._collaboratorDrawingSetTouches = Array.isArray(
+            snapshot.drawingSetTouches
+        )
+            ? snapshot.drawingSetTouches
+                  .filter(
+                      (touch) =>
+                          touch &&
+                          typeof touch.glyphName === 'string' &&
+                          touch.glyphName.length > 0 &&
+                          Number.isFinite(touch.seq) &&
+                          touch.seq >= 0
+                  )
+                  .map((touch) => ({
+                      seq: Math.min(maxSeq, Math.floor(touch.seq)),
+                      glyphName: touch.glyphName
+                  }))
+            : [];
+        this._droppedCollaboratorTouchMaxSeq =
+            typeof snapshot.droppedMaxSeq === 'number' &&
+            Number.isFinite(snapshot.droppedMaxSeq) &&
+            snapshot.droppedMaxSeq >= 0
+                ? Math.min(maxSeq, Math.floor(snapshot.droppedMaxSeq))
+                : null;
+        this._stationIdByHistoryEntryId.clear();
+        if (Array.isArray(snapshot.stationIdByHistoryEntryId)) {
+            for (const pair of snapshot.stationIdByHistoryEntryId) {
+                if (
+                    Array.isArray(pair) &&
+                    typeof pair[0] === 'number' &&
+                    typeof pair[1] === 'string' &&
+                    pair[1].length > 0
+                ) {
+                    this._stationIdByHistoryEntryId.set(pair[0], pair[1]);
+                }
+            }
+        }
     }
 
     importCollaborationMessages(messages: CollaborationLogItem[]): void {
@@ -15301,7 +15534,9 @@ export class PatchSyncEngine {
                     );
                 }
             }
-            this._rehydrateEntireFontJsonFromYDoc();
+            this._rehydrateEntireFontJsonFromYDoc({
+                preserveDormantExisting: true
+            });
         } finally {
             this._popApplyKind();
         }
@@ -15416,7 +15651,9 @@ export class PatchSyncEngine {
      */
     private _rejectLocalCollabSubmit(decision: CollabSubmitDecision): void {
         this._withGlyphModelRebuild('submit-refused', null, () =>
-            this._rehydrateEntireFontJsonFromYDoc()
+            this._rehydrateEntireFontJsonFromYDoc({
+                preserveDormantExisting: true
+            })
         );
         this._onAfterSync?.();
         const plugin = this._collabSubmitPlugin();
@@ -15770,7 +16007,9 @@ export class PatchSyncEngine {
             // the edit, so it is read back from the documents first, as a
             // refused collaboration submit is (_rejectLocalCollabSubmit).
             this._withGlyphModelRebuild('read-only-refused', null, () =>
-                this._rehydrateEntireFontJsonFromYDoc()
+                this._rehydrateEntireFontJsonFromYDoc({
+                    preserveDormantExisting: true
+                })
             );
             this._onAfterSync?.();
             this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');

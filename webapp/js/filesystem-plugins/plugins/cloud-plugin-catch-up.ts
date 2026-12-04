@@ -930,9 +930,8 @@ export const cloudPluginCatchUpMethods = {
             prefetchedTokenByGlyphId ?? buildGlyphRevisionTokenMap(bridge);
         const selected = requestedIds.map((glyphId) => ({
             glyphId,
-            revision: this._glyphCatchUpForceBody.has(glyphId)
-                ? undefined
-                : tokenByGlyphId.get(glyphId)
+            revision: tokenByGlyphId.get(glyphId),
+            forceBody: this._glyphCatchUpForceBody.has(glyphId)
         }));
         // Why each glyph is fetched or not, for the collaboration trace.
         const traceOn = isCollabTraceOn();
@@ -949,7 +948,8 @@ export const cloudPluginCatchUpMethods = {
         const targets = selected
             .map((entry) => ({
                 documentId: glyphDocumentId(entry.glyphId),
-                expectedRevision: entry.revision
+                expectedRevision: entry.revision,
+                ...(entry.forceBody ? { forceBody: true } : {})
             }))
             .filter((target) => {
                 if (
@@ -999,6 +999,7 @@ export const cloudPluginCatchUpMethods = {
                 // it was loaded: nobody edited it. Fetching it again on every
                 // core change only downloads what this window already has.
                 if (
+                    !target.forceBody &&
                     !target.expectedRevision &&
                     !this._glyphCatchUpForceBody.has(
                         target.documentId.slice('glyph:'.length)
@@ -1014,6 +1015,7 @@ export const cloudPluginCatchUpMethods = {
                     return skip(target, 'in flight, again after');
                 }
                 if (
+                    !target.forceBody &&
                     target.expectedRevision &&
                     typeof bridge.glyphHasCatchUpRevision === 'function' &&
                     bridge.glyphHasCatchUpRevision(
@@ -1182,64 +1184,24 @@ export const cloudPluginCatchUpMethods = {
                         handledIds.add(entry.documentId);
                         const retryGlyphId =
                             glyphIdFromDocumentId(entry.documentId) ?? '';
-                        this._glyphCatchUpAgain.delete(entry.documentId);
-                        this._glyphCatchUpInFlight.delete(entry.documentId);
-                        bridge.noteGlyphCatchUpInFlight?.(
+                        cloudPluginCatchUpMethods._scheduleCatchUpRetryState.call(
+                            this,
+                            bridge,
                             entry.documentId,
-                            false
-                        );
-                        bridge.noteGlyphCatchUpPending?.(
-                            entry.documentId,
-                            false
+                            entry.nextAttempts,
+                            { forceBody: true }
                         );
                         if (retryGlyphId) {
-                            this._glyphCatchUpForceBody?.add(retryGlyphId);
-                            this._glyphCatchUpAttempts?.set(
-                                entry.documentId,
-                                entry.nextAttempts
-                            );
                             deferredGeometryRetryIds.push(retryGlyphId);
                         }
                     }
                     if (stopped.length) {
                         for (const entry of stopped) {
                             handledIds.add(entry.documentId);
-                            const stoppedGlyphId =
-                                glyphIdFromDocumentId(entry.documentId) ?? '';
-                            this._glyphCatchUpInFlight.delete(entry.documentId);
-                            bridge.noteGlyphCatchUpInFlight?.(
-                                entry.documentId,
-                                false
-                            );
-                            this._glyphCatchUpAgain.delete(entry.documentId);
-                            bridge.noteGlyphCatchUpPending?.(
-                                entry.documentId,
-                                false
-                            );
-                            this._glyphCatchUpAttempts?.delete(
-                                entry.documentId
-                            );
-                            if (stoppedGlyphId) {
-                                this._glyphCatchUpForceBody?.delete(
-                                    stoppedGlyphId
-                                );
-                                this._glyphCatchUpRetryIds?.delete(
-                                    stoppedGlyphId
-                                );
-                            }
-                            this._glyphCatchUpStates?.set(entry.documentId, {
-                                kind: 'terminal',
-                                error: entry.error
-                            });
-                            // Mark by document id in the engine's broken
-                            // scope too, so an unloaded glyph that failed
-                            // terminally stays refused if loaded later.
-                            bridge.markDocumentBroken?.(
-                                entry.documentId,
-                                entry.error
-                            );
-                            cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
+                            cloudPluginCatchUpMethods._markCatchUpTerminal.call(
                                 this,
+                                bridge,
+                                entry.documentId,
                                 entry.error
                             );
                         }
@@ -1270,6 +1232,72 @@ export const cloudPluginCatchUpMethods = {
             });
     },
 
+    /** Atomically transition a glyph catch-up state into `pending-retry`. */
+    _scheduleCatchUpRetryState(
+        this: CloudPluginCatchUpHost,
+        bridge: PatchSyncEngine,
+        documentId: string,
+        attempts: number,
+        options?: { forceBody?: boolean }
+    ): void {
+        const forceBody = options?.forceBody === true;
+        if (this._glyphCatchUpStates) {
+            this._glyphCatchUpStates.set(documentId, {
+                kind: 'pending-retry',
+                attempts,
+                forceBody,
+                queuedForRetry: false
+            });
+        } else {
+            const glyphId = glyphIdFromDocumentId(documentId) ?? '';
+            this._glyphCatchUpAgain.delete(documentId);
+            this._glyphCatchUpInFlight.delete(documentId);
+            if (glyphId && forceBody) {
+                this._glyphCatchUpForceBody?.add(glyphId);
+            }
+            this._glyphCatchUpAttempts?.set(documentId, attempts);
+        }
+        bridge.noteGlyphCatchUpInFlight?.(documentId, false);
+        bridge.noteGlyphCatchUpPending?.(documentId, false);
+    },
+
+    /** Atomically transition a glyph catch-up state into `terminal` and surface the error. */
+    _markCatchUpTerminal(
+        this: CloudPluginCatchUpHost,
+        bridge: PatchSyncEngine,
+        documentId: string,
+        error: Error,
+        retryIds?: string[]
+    ): void {
+        const glyphId = glyphIdFromDocumentId(documentId) ?? '';
+        if (this._glyphCatchUpStates) {
+            this._glyphCatchUpStates.set(documentId, {
+                kind: 'terminal',
+                error
+            });
+        } else {
+            this._glyphCatchUpInFlight.delete(documentId);
+            this._glyphCatchUpAgain.delete(documentId);
+            this._glyphCatchUpAttempts?.delete(documentId);
+            if (glyphId) {
+                this._glyphCatchUpForceBody?.delete(glyphId);
+                this._glyphCatchUpRetryIds?.delete(glyphId);
+            }
+        }
+        if (glyphId && retryIds) {
+            const retryIndex = retryIds.indexOf(glyphId);
+            if (retryIndex >= 0) {
+                retryIds.splice(retryIndex, 1);
+            }
+        }
+        bridge.noteGlyphCatchUpInFlight?.(documentId, false);
+        bridge.noteGlyphCatchUpPending?.(documentId, false);
+        // Mark by document id in the engine's broken scope too, so an unloaded
+        // glyph that failed terminally stays refused if loaded later.
+        bridge.markDocumentBroken?.(documentId, error);
+        cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(this, error);
+    },
+
     /** Show a catch-up failure on the font's cloud status; never hide it. */
     _surfaceCatchUpFailure(this: CloudPluginCatchUpHost, error: unknown): void {
         const detail = error instanceof Error ? error.message : String(error);
@@ -1283,7 +1311,11 @@ export const cloudPluginCatchUpMethods = {
     _settleGlyphCatchUp(
         this: CloudPluginCatchUpHost,
         bridge: PatchSyncEngine,
-        targets: Array<{ documentId: string; expectedRevision?: string }>,
+        targets: Array<{
+            documentId: string;
+            expectedRevision?: string;
+            forceBody?: boolean;
+        }>,
         reachedTail: Set<string>,
         initialRetryIds: string[] = []
     ): void {
@@ -1348,7 +1380,11 @@ export const cloudPluginCatchUpMethods = {
     _settleOneGlyphCatchUp(
         this: CloudPluginCatchUpHost,
         bridge: PatchSyncEngine,
-        target: { documentId: string; expectedRevision?: string },
+        target: {
+            documentId: string;
+            expectedRevision?: string;
+            forceBody?: boolean;
+        },
         reachedTail: Set<string>,
         retryIds: string[],
         workingSetBatch?: { ids: Set<string>; dirty: boolean } | null
@@ -1392,12 +1428,14 @@ export const cloudPluginCatchUpMethods = {
                 // A split geometry edit can still have trailing parts in
                 // flight to the room; retry boundedly before marking the
                 // glyph terminally broken.
+                cloudPluginCatchUpMethods._scheduleCatchUpRetryState.call(
+                    this,
+                    bridge,
+                    target.documentId,
+                    nextAttempts,
+                    { forceBody: true }
+                );
                 if (glyphId) {
-                    this._glyphCatchUpForceBody.add(glyphId);
-                    this._glyphCatchUpAttempts.set(
-                        target.documentId,
-                        nextAttempts
-                    );
                     retryIds.push(glyphId);
                 }
                 return;
@@ -1405,25 +1443,12 @@ export const cloudPluginCatchUpMethods = {
             // The glyph holds the room's complete state and still cannot
             // be modelled: its stored data is broken. Marked and shown,
             // never retried away.
-            this._glyphCatchUpAttempts.delete(target.documentId);
-            this._glyphCatchUpForceBody.delete(glyphId);
-            this._glyphCatchUpAgain.delete(target.documentId);
-            this._glyphCatchUpRetryIds?.delete(glyphId);
-            if (glyphId) {
-                const retryIndex = retryIds.indexOf(glyphId);
-                if (retryIndex >= 0) {
-                    retryIds.splice(retryIndex, 1);
-                }
-            }
-            this._glyphCatchUpStates?.set(target.documentId, {
-                kind: 'terminal',
-                error: materializeError
-            });
-            bridge.noteGlyphCatchUpPending?.(target.documentId, false);
-            bridge.markDocumentBroken?.(target.documentId, materializeError);
-            cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
+            cloudPluginCatchUpMethods._markCatchUpTerminal.call(
                 this,
-                materializeError
+                bridge,
+                target.documentId,
+                materializeError,
+                retryIds
             );
             return;
         }
@@ -1436,14 +1461,15 @@ export const cloudPluginCatchUpMethods = {
         // Loaded is not caught up: a collaborator’s glyph edit
         // published over HTTP can reach the room after its core
         // revision stamp, so a catch-up may finish without it.
-        const current =
-            !target.expectedRevision ||
-            reachedTail.has(target.documentId) ||
-            typeof bridge.glyphHasCatchUpRevision !== 'function' ||
-            bridge.glyphHasCatchUpRevision(
-                target.documentId,
-                target.expectedRevision
-            ) === true;
+        const current = target.forceBody
+            ? reachedTail.has(target.documentId)
+            : !target.expectedRevision ||
+              reachedTail.has(target.documentId) ||
+              typeof bridge.glyphHasCatchUpRevision !== 'function' ||
+              bridge.glyphHasCatchUpRevision(
+                  target.documentId,
+                  target.expectedRevision
+              ) === true;
         recordCollabTrace(
             'catch-up-done',
             [bridge.glyphNameForId?.(glyphId)].filter((name): name is string =>

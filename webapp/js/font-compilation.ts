@@ -674,6 +674,11 @@ export type WorkerRuntimeState =
     | { kind: 'ready'; worker: Worker | null }
     | { kind: 'failed'; reason?: unknown };
 
+export type QueuedWorkerDocumentReplace = {
+    bytes: Uint8Array;
+    reader?: () => Uint8Array | null | undefined;
+};
+
 export type ReplaceFlushState =
     | { kind: 'idle' }
     | {
@@ -721,10 +726,9 @@ export class FontCompilation {
     private _workerDocCacheState: WorkerDocCacheState;
     pendingWorkerDocumentSync: Promise<void>;
     pendingWorkerDocumentSyncCount: number;
-    pendingWorkerDocumentReplaces: Map<string, Uint8Array>;
-    pendingWorkerDocumentReaders: Map<
+    private _queuedWorkerDocumentReplaces: Map<
         string,
-        () => Uint8Array | null | undefined
+        QueuedWorkerDocumentReplace
     >;
     private _replaceFlushState: ReplaceFlushState;
     compileFeatureOverlay: string;
@@ -743,10 +747,91 @@ export class FontCompilation {
         };
         this.pendingWorkerDocumentSync = Promise.resolve();
         this.pendingWorkerDocumentSyncCount = 0;
-        this.pendingWorkerDocumentReplaces = new Map();
-        this.pendingWorkerDocumentReaders = new Map();
+        this._queuedWorkerDocumentReplaces = new Map();
         this._replaceFlushState = { kind: 'idle' };
         this.compileFeatureOverlay = '';
+    }
+
+    /** Thin read-only projection of queued shard-replace bytes. */
+    get pendingWorkerDocumentReplaces(): ReadonlyMap<string, Uint8Array> {
+        const view = new Map<string, Uint8Array>();
+        for (const [docId, entry] of this._queuedWorkerDocumentReplaces) {
+            view.set(docId, entry.bytes);
+        }
+        return view;
+    }
+
+    /** Thin read-only projection of queued shard-replace readers. */
+    get pendingWorkerDocumentReaders(): ReadonlyMap<
+        string,
+        () => Uint8Array | null | undefined
+    > {
+        const view = new Map<string, () => Uint8Array | null | undefined>();
+        for (const [docId, entry] of this._queuedWorkerDocumentReplaces) {
+            if (entry.reader) {
+                view.set(docId, entry.reader);
+            }
+        }
+        return view;
+    }
+
+    /** Enqueue or overwrite a pending shard replace with an optional live reader. */
+    enqueueWorkerDocumentReplace(
+        documentId: string,
+        bytes: Uint8Array,
+        reader?: () => Uint8Array | null | undefined
+    ): void {
+        this._queuedWorkerDocumentReplaces.set(
+            documentId,
+            reader ? { bytes, reader } : { bytes }
+        );
+    }
+
+    /** Merge a live Yjs delta into any queued shard replace for `documentId`. */
+    private mergeUpdateIntoQueuedReplace(
+        documentId: string,
+        update: Uint8Array
+    ): void {
+        const queued = this._queuedWorkerDocumentReplaces.get(documentId);
+        if (!queued) {
+            return;
+        }
+        this._queuedWorkerDocumentReplaces.set(documentId, {
+            ...queued,
+            bytes: Y.mergeUpdates([queued.bytes, update])
+        });
+    }
+
+    /** Drop a single queued shard replace entry. */
+    dropQueuedWorkerDocumentReplace(documentId: string): void {
+        this._queuedWorkerDocumentReplaces.delete(documentId);
+    }
+
+    /** Clear all queued shard replaces and readers atomically. */
+    clearQueuedWorkerDocumentReplaces(): void {
+        this._queuedWorkerDocumentReplaces.clear();
+    }
+
+    /** Whether a shard replace is currently queued for `documentId`. */
+    hasQueuedWorkerDocumentReplace(documentId: string): boolean {
+        return this._queuedWorkerDocumentReplaces.has(documentId);
+    }
+
+    /** Take and clear the current queued shard replace batch atomically. */
+    private takeQueuedWorkerDocumentReplaceBatch(): Array<{
+        documentId: string;
+        bytes: Uint8Array;
+        reader?: () => Uint8Array | null | undefined;
+    }> {
+        const batch = Array.from(
+            this._queuedWorkerDocumentReplaces.entries()
+        ).map(([documentId, entry]) => ({
+            documentId,
+            bytes: entry.bytes,
+            reader: entry.reader
+        }));
+        this._queuedWorkerDocumentReplaces.clear();
+        return batch;
     }
 
     /** Current explicit state of the worker runtime lifecycle. */
@@ -1013,8 +1098,7 @@ export class FontCompilation {
             // older queued shard replaces and fence any already-flushing
             // pre-seed replace or update so it cannot poison readiness or add
             // stale shard ids after this seed.
-            this.pendingWorkerDocumentReplaces.clear();
-            this.pendingWorkerDocumentReaders.clear();
+            this.clearQueuedWorkerDocumentReplaces();
             this._replaceFlushState = { kind: 'idle' };
             this._workerDocCacheState = {
                 kind: 'seeding',
@@ -1366,23 +1450,20 @@ export class FontCompilation {
     }
 
     /**
-     * Apply an update the bridge sent, in order behind any seed or sync in
-     * flight. Nothing is sent while this worker holds no bridge documents:
-     * its next seed reads them whole. A worker that misses one update keeps
-     * every later update of that document pending, and a delete applied
-     * without its insert leaves records with fields missing.
+     * Run a worker-document mutation strictly after any prior tracked document
+     * syncs, with shared epoch fencing, `queuedMirrors` accounting, one-shot
+     * handoff release, and synchronous-catch cache poisoning (CM-5).
      */
-    mirrorYjsUpdate(message: Record<string, unknown>): Promise<void> {
-        if (!this.hasSeededWorkerDocuments()) {
-            return Promise.resolve();
-        }
+    private enqueueSerializedWorkerDocumentMutation(
+        run: (context: {
+            startEpoch: number;
+            startReplaceEpoch: number;
+            releaseQueuedMirror: () => void;
+        }) => Promise<void>
+    ): Promise<void> {
         const startEpoch = this._workerDocCacheState.epoch;
         const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
         const previous = this.pendingWorkerDocumentSync;
-        const documentId =
-            typeof message.documentId === 'string'
-                ? message.documentId
-                : undefined;
         this.incrementQueuedMirrorCount();
         let handedOffToSend = false;
         const releaseQueuedMirror = () => {
@@ -1402,6 +1483,44 @@ export class FontCompilation {
                 ) {
                     return;
                 }
+                await run({
+                    startEpoch,
+                    startReplaceEpoch,
+                    releaseQueuedMirror
+                });
+            } catch (error) {
+                if (
+                    this._workerDocCacheState.epoch === startEpoch &&
+                    this._workerDocCacheState.replaceEpoch === startReplaceEpoch
+                ) {
+                    this.poisonWorkerDocCache(error);
+                }
+                throw error;
+            } finally {
+                releaseQueuedMirror();
+            }
+        })();
+        this.trackWorkerDocumentSync(work);
+        return work;
+    }
+
+    /**
+     * Apply an update the bridge sent, in order behind any seed or sync in
+     * flight. Nothing is sent while this worker holds no bridge documents:
+     * its next seed reads them whole. A worker that misses one update keeps
+     * every later update of that document pending, and a delete applied
+     * without its insert leaves records with fields missing.
+     */
+    mirrorYjsUpdate(message: Record<string, unknown>): Promise<void> {
+        if (!this.hasSeededWorkerDocuments()) {
+            return Promise.resolve();
+        }
+        const documentId =
+            typeof message.documentId === 'string'
+                ? message.documentId
+                : undefined;
+        return this.enqueueSerializedWorkerDocumentMutation(
+            async ({ startEpoch, startReplaceEpoch, releaseQueuedMirror }) => {
                 await this.ensureWorkerHoldsDocument(documentId, undefined, {
                     skipSyncTracking: true
                 });
@@ -1441,20 +1560,8 @@ export class FontCompilation {
                         `The compile worker holds no font document, so it refused the update for ${documentId ?? 'font-core'}.`
                     );
                 }
-            } catch (error) {
-                if (
-                    this._workerDocCacheState.epoch === startEpoch &&
-                    this._workerDocCacheState.replaceEpoch === startReplaceEpoch
-                ) {
-                    this.poisonWorkerDocCache(error);
-                }
-                throw error;
-            } finally {
-                releaseQueuedMirror();
             }
-        })();
-        this.trackWorkerDocumentSync(work);
-        return work;
+        );
     }
 
     /** Whether the worker holds `documentId` whole (seeded or replaced). */
@@ -1505,7 +1612,7 @@ export class FontCompilation {
     hasWorkerCacheDocument(): boolean {
         return (
             this._workerDocCacheState.kind === 'ready' &&
-            this.pendingWorkerDocumentReplaces.size === 0
+            this._queuedWorkerDocumentReplaces.size === 0
         );
     }
 
@@ -1579,7 +1686,7 @@ export class FontCompilation {
     async awaitWorkerDocumentReadyForCompile(): Promise<void> {
         await this.awaitWorkerDocumentSync();
         while (
-            this.pendingWorkerDocumentReplaces.size > 0 ||
+            this._queuedWorkerDocumentReplaces.size > 0 ||
             this.getCurrentEpochReplaceFlush() !== null
         ) {
             const flush = this.getCurrentEpochReplaceFlush();
@@ -1742,41 +1849,21 @@ export class FontCompilation {
         if (!this.worker || !this.hasSeededWorkerDocuments()) {
             for (const id of ids) {
                 this.deleteWorkerLoadedDocumentId(id);
-                this.pendingWorkerDocumentReplaces.delete(id);
-                this.pendingWorkerDocumentReaders.delete(id);
+                this.dropQueuedWorkerDocumentReplace(id);
             }
             return;
         }
-        const startEpoch = this._workerDocCacheState.epoch;
-        const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
-        const previous = this.pendingWorkerDocumentSync;
         for (const id of ids) {
-            this.pendingWorkerDocumentReplaces.delete(id);
-            this.pendingWorkerDocumentReaders.delete(id);
+            this.dropQueuedWorkerDocumentReplace(id);
         }
-        this.incrementQueuedMirrorCount();
-        let handedOffToSend = false;
-        const releaseQueuedMirror = () => {
-            if (!handedOffToSend) {
-                handedOffToSend = true;
-                this.decrementQueuedMirrorCount(startEpoch, startReplaceEpoch);
-            }
-        };
-        const work = (async () => {
-            try {
-                await previous.catch(() => undefined);
-                if (
-                    this._workerDocCacheState.epoch !== startEpoch ||
-                    this._workerDocCacheState.replaceEpoch !==
-                        startReplaceEpoch ||
-                    !this.worker ||
-                    !this.hasSeededWorkerDocuments()
-                ) {
+        await this.enqueueSerializedWorkerDocumentMutation(
+            async ({ releaseQueuedMirror }) => {
+                if (!this.worker) {
                     return;
                 }
                 // Skip any document re-scheduled for replace while waiting on `previous`.
                 const idsToUnload = ids.filter(
-                    (id) => !this.pendingWorkerDocumentReplaces.has(id)
+                    (id) => !this.hasQueuedWorkerDocumentReplace(id)
                 );
                 if (!idsToUnload.length) {
                     return;
@@ -1795,12 +1882,8 @@ export class FontCompilation {
                 // sendMessage synchronously transitioned state out of ready.
                 releaseQueuedMirror();
                 await sendPromise;
-            } finally {
-                releaseQueuedMirror();
             }
-        })();
-        this.trackWorkerDocumentSync(work);
-        await work;
+        );
     }
 
     /**
@@ -1884,12 +1967,7 @@ export class FontCompilation {
                 `Cannot replace worker document ${documentId} without its whole state.`
             );
         }
-        this.pendingWorkerDocumentReplaces.set(documentId, bytes);
-        if (readCurrent) {
-            this.pendingWorkerDocumentReaders.set(documentId, readCurrent);
-        } else {
-            this.pendingWorkerDocumentReaders.delete(documentId);
-        }
+        this.enqueueWorkerDocumentReplace(documentId, bytes, readCurrent);
         this._ensureWorkerDocumentReplaceFlush();
     }
 
@@ -1918,24 +1996,14 @@ export class FontCompilation {
                 if (!isCurrentFlush()) {
                     return;
                 }
-                while (this.pendingWorkerDocumentReplaces.size > 0) {
+                while (this._queuedWorkerDocumentReplaces.size > 0) {
                     if (!isCurrentFlush()) {
                         return;
                     }
                     // Take the batch before reading it: an entry left queued
                     // after a failure would make the `finally` below rerun
                     // this flush on it forever.
-                    const batch = Array.from(
-                        this.pendingWorkerDocumentReplaces.entries()
-                    ).map(([documentId, bytes]) => ({
-                        documentId,
-                        bytes,
-                        reader: this.pendingWorkerDocumentReaders.get(
-                            documentId
-                        )
-                    }));
-                    this.pendingWorkerDocumentReplaces.clear();
-                    this.pendingWorkerDocumentReaders.clear();
+                    const batch = this.takeQueuedWorkerDocumentReplaceBatch();
                     const documents: Array<{
                         documentId: string;
                         bytes: Uint8Array;
@@ -1989,7 +2057,7 @@ export class FontCompilation {
                 }
                 if (
                     isCurrentFlush() &&
-                    this.pendingWorkerDocumentReplaces.size > 0
+                    this._queuedWorkerDocumentReplaces.size > 0
                 ) {
                     this._ensureWorkerDocumentReplaceFlush();
                 }
@@ -2172,6 +2240,16 @@ export class FontCompilation {
                     );
                 }, 30000);
 
+                checkError = (e: ErrorEvent) => {
+                    cleanup();
+                    reject(
+                        new Error(
+                            `Worker initialization failed: ${e.message || 'unknown error'}`
+                        )
+                    );
+                };
+                activeWorker.addEventListener('error', checkError);
+
                 if (prestartedReadyPromise) {
                     prestartedReadyPromise.then(
                         (value) => {
@@ -2197,17 +2275,7 @@ export class FontCompilation {
                     }
                 };
 
-                checkError = (e: ErrorEvent) => {
-                    cleanup();
-                    reject(
-                        new Error(
-                            `Worker initialization failed: ${e.message || 'unknown error'}`
-                        )
-                    );
-                };
-
                 activeWorker.addEventListener('message', checkReady);
-                activeWorker.addEventListener('error', checkError);
 
                 console.log(
                     '[FontCompilation]',
@@ -2216,16 +2284,29 @@ export class FontCompilation {
                 activeWorker.postMessage({});
             });
 
-            if (ready) {
+            if (
+                ready &&
+                this._workerRuntimeState.kind === 'initializing' &&
+                this._workerRuntimeState.worker === activeWorkerRef
+            ) {
                 this._workerRuntimeState = {
                     kind: 'ready',
                     worker: activeWorkerRef
                 };
-            } else {
+            } else if (
+                this._workerRuntimeState.kind === 'initializing' &&
+                this._workerRuntimeState.worker === activeWorkerRef
+            ) {
                 this._workerRuntimeState = {
                     kind: 'failed',
                     reason: new Error('Worker did not report ready')
                 };
+                return false;
+            } else {
+                // Worker crashed or runtime state transitioned while awaiting
+                // readiness; preserve the current state (e.g. 'failed') and do
+                // not wire interpolation to a terminated worker (CM-3).
+                return false;
             }
             timelineMark('fontCompilation.initialize.ready');
             console.log(
@@ -2457,8 +2538,7 @@ export class FontCompilation {
         };
         this._storeFontJsonState = { kind: 'idle' };
         this.lastEditingSubsetKey = null;
-        this.pendingWorkerDocumentReplaces.clear();
-        this.pendingWorkerDocumentReaders.clear();
+        this.clearQueuedWorkerDocumentReplaces();
         this._replaceFlushState = { kind: 'idle' };
     }
 
@@ -2542,15 +2622,7 @@ export class FontCompilation {
             // A replace queued for this document is sent after this update
             // and builds the worker's copy afresh from its bytes: they take
             // the update too, so the replace never sets the copy back.
-            const queued = this.pendingWorkerDocumentReplaces.get(
-                data.documentId
-            );
-            if (queued) {
-                this.pendingWorkerDocumentReplaces.set(
-                    data.documentId,
-                    Y.mergeUpdates([queued, data.update])
-                );
-            }
+            this.mergeUpdateIntoQueuedReplace(data.documentId, data.update);
         }
         const shouldAttachFeatureOverlay =
             (messageType === 'compile' ||

@@ -559,6 +559,8 @@ export async function collectBinaryFacts(
                                 problems.push(
                                     `transport[${docId}]=errored(${st.detail ?? ''})`
                                 );
+                            } else if (st?.kind === 'draining') {
+                                problems.push(`transport[${docId}]=draining`);
                             } else if (
                                 st?.kind === 'connecting' &&
                                 st.retryTimer !== null &&
@@ -568,6 +570,40 @@ export async function collectBinaryFacts(
                                 problems.push(
                                     `transport[${docId}]=orphaned-connecting-retry`
                                 );
+                            }
+                            const outbox =
+                                st?.kind === 'http'
+                                    ? st.outbox
+                                    : st?.pendingOutbox;
+                            if (outbox) {
+                                const phaseKind: string =
+                                    outbox.phase?.kind ??
+                                    (outbox.halted
+                                        ? 'halted'
+                                        : outbox.retryTimer
+                                          ? 'retry-waiting'
+                                          : outbox.sending
+                                            ? 'sending'
+                                            : 'idle');
+                                if (phaseKind !== 'idle') {
+                                    const detail =
+                                        phaseKind === 'halted'
+                                            ? `(${outbox.phase?.error?.message ?? outbox.halted?.message ?? ''})`
+                                            : '';
+                                    problems.push(
+                                        `transport[${docId}].outbox=${phaseKind}${detail}`
+                                    );
+                                }
+                                const packetCount = Array.isArray(
+                                    outbox.packets
+                                )
+                                    ? outbox.packets.length
+                                    : 0;
+                                if (packetCount > 0) {
+                                    problems.push(
+                                        `transport[${docId}].outboxPackets=${packetCount}`
+                                    );
+                                }
                             }
                         }
                     }

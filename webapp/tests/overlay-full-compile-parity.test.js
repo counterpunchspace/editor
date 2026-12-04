@@ -660,6 +660,43 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
             }
         };
 
+        // --- 8. RTL kerning with Arabic combining marks & composites ("دَارَاوَارَا" at wght:400, CM-1) ---
+        const rtlMarkKernScenario = {
+            name: '8-rtl-kerning-with-marks-and-composites-wght400',
+            baseState,
+            committedState: buildCommittedYDocState(rtlKernModel.toJSON()),
+            subsetGlyphs: [
+                'dal-ar',
+                'alef-ar',
+                'reh-ar',
+                'waw-ar',
+                'fatha-ar',
+                'damma-ar'
+            ],
+            overlayOptions: {
+                skip_kerning: false,
+                skip_features: false,
+                skip_outlines: false,
+                produce_varc_table: false
+            },
+            overlay: {
+                kerningUpdates: [
+                    {
+                        masterId: rtlMaster.id,
+                        isRtl: true,
+                        firstKey: rtlFirstKey,
+                        secondKey: rtlSecondKey,
+                        value: -95
+                    }
+                ]
+            },
+            shape: {
+                text: 'دَارَاوَارَا',
+                direction: 'rtl',
+                variationsList: VARIATION_LOCATIONS
+            }
+        };
+
         const results = runParityScenarios([
             outlineScenario,
             sidebearingScenario,
@@ -667,7 +704,8 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
             ltrKerningScenario,
             rtlKerningScenario,
             lsbOutlineScenario,
-            rsbOutlineScenario
+            rsbOutlineScenario,
+            rtlMarkKernScenario
         ]);
         resultsByName = new Map(results.map((r) => [r.name, r]));
     });
@@ -679,7 +717,8 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
         '4-ltr-group-kerning-TATAVAVA-wght400',
         '5-rtl-group-kerning-arabic-wght400',
         '6-outline-leftmost-node-lsb-cascade-lana-wght400',
-        '7-outline-rightmost-node-rsb-cascade-lana-wght400'
+        '7-outline-rightmost-node-rsb-cascade-lana-wght400',
+        '8-rtl-kerning-with-marks-and-composites-wght400'
     ])(
         '%s matches authoritative full fontc catch-up compile 100% point-for-point across wght 200/300/400/600/800',
         (name) => {

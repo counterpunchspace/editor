@@ -1077,8 +1077,14 @@ test.describe('cloud collaboration fuzz', () => {
             // after the last check, for the per-edit change check.
             let binaryDefaults: Record<string, string> | null = null;
             let binaryDigest: BinaryDigest | null = null;
-            const checkAll = async (label: string) => {
-                const snapshot = await converge(label);
+            const checkAll = async (
+                label: string,
+                options?: { convergeTimeout?: number }
+            ) => {
+                const snapshot = await converge(
+                    label,
+                    options?.convergeTimeout
+                );
                 for (const window of windows) {
                     if (window.errors.length) {
                         // Is a layer without a width still in the shared
@@ -1876,7 +1882,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|readyBarrier=running|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+)$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -3177,9 +3183,11 @@ test.describe('cloud collaboration fuzz', () => {
                 const beforePrepSig = baseline
                     ? roomTrafficQuietSignature(roomTraffic)
                     : null;
-                const prepRequestCountBefore = roomTraffic.map(
-                    (traffic) => traffic.requests.length
-                );
+                const prepCountsBefore = roomTraffic.map((traffic) => ({
+                    requests: traffic.requests.length,
+                    sockets: traffic.sockets.length,
+                    frames: traffic.frames.length
+                }));
                 const paintGlyphNames = options?.paintGlyphNames ?? null;
                 const openTarget = options?.openTarget ?? null;
                 const openTargetWght = openTarget
@@ -3419,9 +3427,9 @@ test.describe('cloud collaboration fuzz', () => {
                     allDocsInBaseline &&
                     beforePrepSig === baseline.signature &&
                     roomTraffic.every((traffic, idx) => {
-                        const start = prepRequestCountBefore[idx] ?? 0;
+                        const start = prepCountsBefore[idx];
                         for (
-                            let i = start;
+                            let i = start?.requests ?? 0;
                             i < traffic.requests.length;
                             i += 1
                         ) {
@@ -3434,24 +3442,98 @@ test.describe('cloud collaboration fuzz', () => {
                                 return false;
                             }
                         }
+                        for (
+                            let i = start?.frames ?? 0;
+                            i < traffic.frames.length;
+                            i += 1
+                        ) {
+                            const frame = traffic.frames[i];
+                            if (frame?.direction === 'sent' && frame.binary) {
+                                return false;
+                            }
+                        }
                         return true;
                     })
                 ) {
+                    // FG-5: extract only the 1–2 shard rooms touched by read-only
+                    // prep traffic (socket opens/syncs/GETs) so we verify their
+                    // `updatesApplied` against `baseline.rooms` without polling
+                    // `/status` across all 30+ untouched rooms. Fall back to full
+                    // `roomDocs` if any prep URL cannot be mapped cleanly.
+                    const roomDocSet = new Set(roomDocs);
+                    const touchedDocIds = new Set<string>();
+                    let allPrepUrlsMapped = true;
+                    const recordTouchedUrl = (rawUrl: string | undefined) => {
+                        if (!rawUrl) {
+                            allPrepUrlsMapped = false;
+                            return;
+                        }
+                        try {
+                            const pathname = new URL(rawUrl).pathname;
+                            const match = pathname.match(
+                                /\/shards\/(.+?)(?:\/(?:live|state|status))?\/?$/
+                            );
+                            if (match) {
+                                const docId = decodeURIComponent(
+                                    match[1]
+                                ).replace(/\//g, ':');
+                                if (roomDocSet.has(docId)) {
+                                    touchedDocIds.add(docId);
+                                    return;
+                                }
+                            }
+                        } catch {
+                            // Unparseable URL -> fall back to full roomDocs.
+                        }
+                        allPrepUrlsMapped = false;
+                    };
+                    for (let idx = 0; idx < roomTraffic.length; idx += 1) {
+                        const traffic = roomTraffic[idx];
+                        const start = prepCountsBefore[idx];
+                        for (
+                            let i = start?.requests ?? 0;
+                            i < traffic.requests.length;
+                            i += 1
+                        ) {
+                            recordTouchedUrl(traffic.requests[i]?.url);
+                        }
+                        for (
+                            let i = start?.sockets ?? 0;
+                            i < traffic.sockets.length;
+                            i += 1
+                        ) {
+                            recordTouchedUrl(traffic.sockets[i]?.url);
+                        }
+                        for (
+                            let i = start?.frames ?? 0;
+                            i < traffic.frames.length;
+                            i += 1
+                        ) {
+                            recordTouchedUrl(traffic.frames[i]?.url);
+                        }
+                    }
+                    const docsToVerify =
+                        allPrepUrlsMapped && touchedDocIds.size > 0
+                            ? [...touchedDocIds]
+                            : roomDocs;
                     const beforeReadSig =
                         roomTrafficQuietSignature(roomTraffic);
                     const verifiedRooms = await readRoomCounters(
                         mainPage,
-                        roomDocs,
+                        docsToVerify,
                         cachedMainRoomSession
                     );
                     const afterReadSig = roomTrafficQuietSignature(roomTraffic);
-                    const updatesUnchanged = roomDocs.every(
+                    const updatesUnchanged = docsToVerify.every(
                         (docId) =>
                             verifiedRooms[docId]?.updatesApplied ===
                             baseline.rooms[docId]?.updatesApplied
                     );
                     if (afterReadSig === beforeReadSig && updatesUnchanged) {
-                        rooms = verifiedRooms;
+                        rooms =
+                            docsToVerify === roomDocs
+                                ? verifiedRooms
+                                : { ...baseline.rooms, ...verifiedRooms };
                         mark = markCloudRoomTraffic(...roomTraffic);
                         baselineHit = true;
                     } else {
@@ -4395,12 +4477,9 @@ test.describe('cloud collaboration fuzz', () => {
                     } finally {
                         await ownerSecondContext.setOffline(false);
                     }
-                    await converge(
-                        `after mid-loop micro-offline at step ${step}`,
-                        180000
-                    );
                     snapshot = await checkAll(
-                        `after mid-loop micro-offline at step ${step}`
+                        `after mid-loop micro-offline at step ${step}`,
+                        { convergeTimeout: 180000 }
                     );
                     const after = flatten(snapshot);
                     const changed = changedKeys(before, after);
@@ -5604,8 +5683,9 @@ test.describe('cloud collaboration fuzz', () => {
                         .unroute('**/room/**', jitterHandler)
                         .catch(() => {});
                 }
-                await converge('after asymmetric RTT burst', 180000);
-                snapshot = await checkAll('after asymmetric RTT burst');
+                snapshot = await checkAll('after asymmetric RTT burst', {
+                    convergeTimeout: 180000
+                });
                 step++;
             }
 
@@ -5694,8 +5774,9 @@ test.describe('cloud collaboration fuzz', () => {
                     await ownerSecondContext.setOffline(false);
                     record('O2 online');
                 }
-                await converge('after O2 reconnects', 180000);
-                snapshot = await checkAll('after O2 reconnects');
+                snapshot = await checkAll('after O2 reconnects', {
+                    convergeTimeout: 180000
+                });
                 const o2PendingAfter = await ownerSecondPage.evaluate(
                     () =>
                         (window as any).cloudPlugin?._liveSession
@@ -5786,8 +5867,9 @@ test.describe('cloud collaboration fuzz', () => {
                         await ownerSecondContext.setOffline(false);
                         record('offline undo: O2 online');
                     }
-                    await converge('after offline undo reconnect', 180000);
-                    snapshot = await checkAll('after offline undo reconnect');
+                    snapshot = await checkAll('after offline undo reconnect', {
+                        convergeTimeout: 180000
+                    });
                     const o2PendingUndo = await ownerSecondPage.evaluate(
                         () =>
                             (window as any).cloudPlugin?._liveSession
@@ -5838,8 +5920,9 @@ test.describe('cloud collaboration fuzz', () => {
                     await ownerSecondContext.setOffline(false);
                     record('network cut: O2 online');
                 }
-                await converge('after the network came back', 180000);
-                snapshot = await checkAll('after a network cut mid-send');
+                snapshot = await checkAll('after a network cut mid-send', {
+                    convergeTimeout: 180000
+                });
                 expect(
                     snapshot.kerning[station]?.[pair],
                     'network cut: the edit on its way survived'
@@ -5926,8 +6009,9 @@ test.describe('cloud collaboration fuzz', () => {
                     durability.durable,
                     'mid-flight WS drop: O2 durability settled after reconnect'
                 ).toBe(true);
-                await converge('after mid-flight WS drop', 180000);
-                snapshot = await checkAll('after mid-flight WS drop');
+                snapshot = await checkAll('after mid-flight WS drop', {
+                    convergeTimeout: 180000
+                });
                 expect(
                     snapshot.kerning[station]?.[pair],
                     'mid-flight WS drop: O2 kerning edit survived'
@@ -6328,12 +6412,9 @@ test.describe('cloud collaboration fuzz', () => {
                     });
                 }
                 await waitForCloudLiveIdle(ownerSecondPage, 120000);
-                await converge(
-                    'after WS tail_full & validator_unavailable',
-                    180000
-                );
                 snapshot = await checkAll(
-                    'after WS tail_full & validator_unavailable'
+                    'after WS tail_full & validator_unavailable',
+                    { convergeTimeout: 180000 }
                 );
                 const o2PendingTransient = await ownerSecondPage.evaluate(
                     () =>
@@ -6968,6 +7049,7 @@ test.describe('cloud collaboration fuzz', () => {
                     let o2HttpPart2503Left = 1;
                     let o2HttpPart2401Left = 1;
                     let iMidPartGetCount = 0;
+                    let iForceBodyRetry503Left = 1;
                     let resolvePart2Held: (() => void) | null = null;
                     const part2HeldPromise = new Promise<void>((resolve) => {
                         resolvePart2Held = resolve;
@@ -7032,11 +7114,27 @@ test.describe('cloud collaboration fuzz', () => {
                         try {
                             if (
                                 route.request().method() === 'GET' &&
-                                matchesPartedUrl(route.request().url()) &&
-                                o2HttpPart2Held &&
-                                !httpPart2Released
+                                matchesPartedUrl(route.request().url())
                             ) {
-                                iMidPartGetCount += 1;
+                                if (o2HttpPart2Held && !httpPart2Released) {
+                                    iMidPartGetCount += 1;
+                                } else if (
+                                    httpPart2Released &&
+                                    iMidPartGetCount >= 1 &&
+                                    iForceBodyRetry503Left > 0
+                                ) {
+                                    iForceBodyRetry503Left -= 1;
+                                    await route.fulfill({
+                                        status: 503,
+                                        contentType: 'application/json',
+                                        body: JSON.stringify({
+                                            code: 'validator_unavailable',
+                                            retryable: true,
+                                            error: 'fuzz transient 503 on forceBody retry GET /live'
+                                        })
+                                    });
+                                    return;
+                                }
                             }
                             await route.fallback();
                         } catch (err) {
@@ -7196,6 +7294,28 @@ test.describe('cloud collaboration fuzz', () => {
                                 { timeout: 10000 }
                             )
                             .catch(() => {});
+                        // FG-1: arm `_glyphCatchUpForceBody` before releasing
+                        // part 2/N so I's post-release catch-up runs with
+                        // `forceBody: true` and hits our injected transient
+                        // 503 on `GET /live`, proving it retries instead of
+                        // falsely settling and wiping `_glyphRevisionsAwaitingFetch`.
+                        await inviteePage.evaluate((glyphId) => {
+                            (
+                                window as any
+                            ).cloudPlugin?._glyphCatchUpForceBody?.add?.(
+                                glyphId
+                            );
+                        }, partedGlyphId);
+                        releasePart2?.();
+                        await waitForCloudLiveIdle(windows[2].page, 120000);
+                        await expect
+                            .poll(() => iForceBodyRetry503Left, {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'multipart split (FG-1): I forceBody retry GET /live hit injected transient 503'
+                            })
+                            .toBe(0);
                     } finally {
                         releasePart2?.();
                         await waitForCloudLiveIdle(
@@ -7225,11 +7345,25 @@ test.describe('cloud collaboration fuzz', () => {
                         iMidPartGetCount,
                         'multipart split (FG-2): I ran overlapping GET /live mid-multipart'
                     ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        iForceBodyRetry503Left,
+                        'multipart split (FG-1): I forceBody retry GET /live hit injected transient 503 and recovered'
+                    ).toBe(0);
                     await waitForCloudLiveIdle(windows[2].page, 120000);
                     await converge(
                         'after multipart split deletion update',
                         180000
                     );
+                    const iStaleRevisionsAfterForceBody =
+                        await inviteePage.evaluate(
+                            () =>
+                                (window as any).patchSyncEngine
+                                    ?._glyphRevisionsAwaitingFetch?.size ?? 0
+                        );
+                    expect(
+                        iStaleRevisionsAfterForceBody,
+                        'multipart split (FG-1): I has zero stale awaited revisions after forceBody 503 recovery'
+                    ).toBe(0);
                     const mainPartedAfterDelete = await mainPage.evaluate(
                         (name) => {
                             const drawing = (window as any).currentFontModel
@@ -7290,8 +7424,9 @@ test.describe('cloud collaboration fuzz', () => {
                         name: partedGlyph
                     }).catch(() => {});
                 }
-                await converge('after deleting fuzz.parted', 120000);
-                snapshot = await checkAll('after multipart split cleanup');
+                snapshot = await checkAll('after multipart split cleanup', {
+                    convergeTimeout: 120000
+                });
                 step++;
             }
 
@@ -7428,8 +7563,9 @@ test.describe('cloud collaboration fuzz', () => {
                 if (loaded.length) {
                     record(`tab close: O2 loads ${loaded.join(', ')}`);
                 }
-                await converge('after O2 reopened', 180000);
-                snapshot = await checkAll('after O2 reopened');
+                snapshot = await checkAll('after O2 reopened', {
+                    convergeTimeout: 180000
+                });
                 expect(
                     snapshot.kerning[station]?.[pair],
                     'tab close: the unsent edit was sent by the reopened tab'
@@ -7505,8 +7641,9 @@ test.describe('cloud collaboration fuzz', () => {
                     record('delete-race: O2 online');
                 }
                 await waitForCloudLiveIdle(windows[2].page, 120000);
-                await converge('after delete-race reconnect', 180000);
-                snapshot = await checkAll('after delete-race reconnect');
+                snapshot = await checkAll('after delete-race reconnect', {
+                    convergeTimeout: 180000
+                });
                 const o2PendingDelRace = await windows[2].page.evaluate(
                     () =>
                         (window as any).cloudPlugin?._liveSession
@@ -7592,8 +7729,9 @@ test.describe('cloud collaboration fuzz', () => {
                         await inviteeContext.setOffline(false);
                         record('I+L2 online');
                     }
-                    await converge('after I+L2 reconnect', 180000);
-                    snapshot = await checkAll('after I+L2 offline relay');
+                    snapshot = await checkAll('after I+L2 offline relay', {
+                        convergeTimeout: 180000
+                    });
                     const iPendingAfter = await inviteePage.evaluate(
                         () =>
                             (window as any).cloudPlugin?._liveSession
@@ -7687,12 +7825,9 @@ test.describe('cloud collaboration fuzz', () => {
                         'read-only linked relay: I queued L2 packet in _refusedWhileReadOnly'
                     ).toBeGreaterThan(0);
                     await waitForCloudLiveIdle(inviteePage, 120000);
-                    await converge(
-                        'after I read-only linked packet replay',
-                        180000
-                    );
                     snapshot = await checkAll(
-                        'after I read-only linked packet replay'
+                        'after I read-only linked packet replay',
+                        { convergeTimeout: 180000 }
                     );
                     const refusedRemainingOnI = await inviteePage.evaluate(
                         (docId) =>
@@ -8095,8 +8230,140 @@ test.describe('cloud collaboration fuzz', () => {
                     await ownerSecondContext.setOffline(false);
                 }
                 await waitForCloudLiveIdle(o2Page, 60000);
-                await converge('after offline HTTP-outbox wake', 120000);
-                snapshot = await checkAll('after offline HTTP-outbox wake');
+                snapshot = await checkAll('after offline HTTP-outbox wake', {
+                    convergeTimeout: 120000
+                });
+                // FG-3: staggered 401s across 3 concurrent glyph GET /live
+                // catch-up calls must coalesce to at most 1 `/api/room-token`
+                // refresh via `staleToken` check in `_refreshCredentialsOnce`.
+                record(
+                    'staggered concurrent 401s (FG-3): 3 concurrent glyph GET /live catch-ups on I trigger at most 1 /api/room-token refresh'
+                );
+                await openFuzzGlyph(inviteePage, 'a', FUZZ_STATIONS[0].id);
+                const staggerTargets = await inviteePage.evaluate(() => {
+                    const w = window as any;
+                    const bridge = w.patchSyncEngine;
+                    const session = w.cloudPlugin?._liveSession;
+                    const candidates = ['l', 'n', 'm', 'o', 'p', 'q'];
+                    const selected: Array<{
+                        docId: string;
+                        glyphId: string;
+                    }> = [];
+                    for (const name of candidates) {
+                        const docId = bridge?.glyphDocumentIdForName?.(name);
+                        if (
+                            typeof docId === 'string' &&
+                            docId.startsWith('glyph:') &&
+                            !session?._adapters?.has?.(docId)
+                        ) {
+                            selected.push({
+                                docId,
+                                glyphId: docId.slice('glyph:'.length)
+                            });
+                            if (selected.length === 3) {
+                                break;
+                            }
+                        }
+                    }
+                    return selected;
+                });
+                expect(
+                    staggerTargets.length,
+                    'FG-3: found 3 non-active HTTP catch-up glyph shards on I'
+                ).toBe(3);
+                let iStagger401Left = staggerTargets.length;
+                let iStaggerTokenCalls = 0;
+                const staggeredHitGlyphIds = new Set<string>();
+                const iStaggerTokenHandler = async (route: any) => {
+                    try {
+                        iStaggerTokenCalls += 1;
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                const iStagger401Handler = async (route: any) => {
+                    try {
+                        if (route.request().method() === 'GET') {
+                            const url = route.request().url();
+                            const matched = staggerTargets.find(
+                                (t) =>
+                                    !staggeredHitGlyphIds.has(t.glyphId) &&
+                                    (url.includes(t.glyphId) ||
+                                        url.includes(
+                                            encodeURIComponent(t.docId)
+                                        ))
+                            );
+                            if (matched && iStagger401Left > 0) {
+                                staggeredHitGlyphIds.add(matched.glyphId);
+                                const order =
+                                    staggerTargets.length - iStagger401Left;
+                                iStagger401Left -= 1;
+                                if (order > 0) {
+                                    await new Promise((r) =>
+                                        setTimeout(r, order * 40)
+                                    );
+                                }
+                                await route.fulfill({
+                                    status: 401,
+                                    contentType: 'application/json',
+                                    body: JSON.stringify({
+                                        error: 'Room token expired'
+                                    })
+                                });
+                                return;
+                            }
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                try {
+                    await inviteePage.route(
+                        '**/api/room-token*',
+                        iStaggerTokenHandler
+                    );
+                    await inviteePage.route('**/live*', iStagger401Handler);
+                    const caughtUp = await inviteePage.evaluate(
+                        async (docIds) => {
+                            const session = (window as any).cloudPlugin
+                                ?._liveSession;
+                            return await session?.catchUpDocuments?.(docIds, {
+                                includeLiveDocuments: false,
+                                matchCoreRevision: false
+                            });
+                        },
+                        staggerTargets.map((t) => t.docId)
+                    );
+                    expect(
+                        Array.isArray(caughtUp) ? caughtUp.length : 0,
+                        'FG-3: all 3 concurrent glyph catch-ups recovered after staggered 401s'
+                    ).toBe(3);
+                } finally {
+                    await inviteePage
+                        .unroute('**/live*', iStagger401Handler)
+                        .catch(() => {});
+                    await inviteePage
+                        .unroute('**/api/room-token*', iStaggerTokenHandler)
+                        .catch(() => {});
+                }
+                expect(
+                    iStagger401Left,
+                    'FG-3: all 3 concurrent glyph GET /live requests hit staggered 401s'
+                ).toBe(0);
+                expect(
+                    iStaggerTokenCalls,
+                    'FG-3: staggered 401s across 3 concurrent glyph catch-ups triggered at most 1 /api/room-token refresh'
+                ).toBeLessThanOrEqual(1);
+                expect(
+                    iStaggerTokenCalls,
+                    'FG-3: staggered 401s triggered at least 1 /api/room-token refresh'
+                ).toBeGreaterThanOrEqual(1);
                 step++;
             }
 
@@ -8457,6 +8724,173 @@ test.describe('cloud collaboration fuzz', () => {
                             'sparse eviction: O2 undo restored q/M1 width while sparse'
                         ).toBe(qWidthBeforeSparse);
                     }
+                    // FG-2: hold a non-active sparse glyph's POST /live with a
+                    // transient 503, shift the sparse working set away from it
+                    // to trigger `unloadCleanGlyphDocuments`, assert it stays
+                    // resident while its WAL/HTTP outbox is pending, then
+                    // release the 503 and verify clean recovery.
+                    record(
+                        'sparse eviction (FG-2): O2 holds dieresiscomb POST /live with 503, shifts working set away, asserts residency retained'
+                    );
+                    const markDocInfo = await o2Page.evaluate(() => {
+                        const bridge = (window as any).patchSyncEngine;
+                        const docId =
+                            bridge?.glyphDocumentIdForName?.('dieresiscomb') ??
+                            null;
+                        return {
+                            docId,
+                            glyphId:
+                                typeof docId === 'string' &&
+                                docId.startsWith('glyph:')
+                                    ? docId.slice('glyph:'.length)
+                                    : null
+                        };
+                    });
+                    expect(
+                        markDocInfo.docId && markDocInfo.glyphId,
+                        'sparse eviction (FG-2): resolved dieresiscomb document id'
+                    ).toBeTruthy();
+                    let o2SparsePost503Left = 1;
+                    let sparsePostRetryReleased = false;
+                    let releaseSparsePostRetry: (() => void) | null = null;
+                    const releaseSparsePostRetryPromise = new Promise<void>(
+                        (resolve) => {
+                            releaseSparsePostRetry = () => {
+                                sparsePostRetryReleased = true;
+                                resolve();
+                            };
+                        }
+                    );
+                    const o2Sparse503Handler = async (route: any) => {
+                        try {
+                            const url = route.request().url();
+                            if (
+                                route.request().method() === 'POST' &&
+                                markDocInfo.glyphId &&
+                                (url.includes(markDocInfo.glyphId) ||
+                                    url.includes(
+                                        encodeURIComponent(
+                                            String(markDocInfo.docId)
+                                        )
+                                    ))
+                            ) {
+                                if (o2SparsePost503Left > 0) {
+                                    o2SparsePost503Left -= 1;
+                                    await route.fulfill({
+                                        status: 503,
+                                        contentType: 'application/json',
+                                        body: JSON.stringify({
+                                            code: 'validator_unavailable',
+                                            retryable: true,
+                                            error: 'fuzz transient 503 holding sparse glyph outbox'
+                                        })
+                                    });
+                                    return;
+                                }
+                                if (!sparsePostRetryReleased) {
+                                    await releaseSparsePostRetryPromise;
+                                }
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignPackRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    await o2Page.route('**/live*', o2Sparse503Handler);
+                    try {
+                        const committedSparseEdit = await o2Page.evaluate(
+                            () => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const drawing = w.currentFontModel
+                                    ?.findGlyph?.('dieresiscomb')
+                                    ?.findDrawingById?.('M1');
+                                const anchor = drawing?.anchors?.[0];
+                                if (!bridge || !anchor) {
+                                    return false;
+                                }
+                                bridge.beginTransaction(
+                                    'Fuzz sparse pending outbox retention',
+                                    null,
+                                    {
+                                        compileChangeSource: 'outline-edit',
+                                        compileEditType: 'outline'
+                                    }
+                                );
+                                try {
+                                    anchor.x = (anchor.x ?? 0) + 1;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                return true;
+                            }
+                        );
+                        expect(
+                            committedSparseEdit,
+                            'sparse eviction (FG-2): committed dieresiscomb/M1 anchor edit on O2'
+                        ).toBe(true);
+                        await expect
+                            .poll(() => o2SparsePost503Left, {
+                                timeout: 15000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'sparse eviction (FG-2): O2 dieresiscomb POST /live hit injected 503'
+                            })
+                            .toBe(0);
+                        const afterShiftEviction = await o2Page.evaluate(
+                            async ({ docId, glyphId }) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const session = w.cloudPlugin?._liveSession;
+                                const retainedBefore: string[] | null =
+                                    typeof session?.getRetainedGlyphIds ===
+                                    'function'
+                                        ? session.getRetainedGlyphIds()
+                                        : null;
+                                await w.cloudPlugin?.ensureSparseHydration?.({
+                                    glyphNames: ['reh-ar', 'alef-ar', 'beh-ar'],
+                                    purpose: 'ui'
+                                });
+                                return {
+                                    retainedBefore,
+                                    residentAfterShift:
+                                        bridge?.hasResidentGlyphDocument?.(
+                                            docId
+                                        ) === true,
+                                    hasGlyphId:
+                                        retainedBefore === null
+                                            ? null
+                                            : retainedBefore.includes(glyphId)
+                                };
+                            },
+                            {
+                                docId: markDocInfo.docId!,
+                                glyphId: markDocInfo.glyphId!
+                            }
+                        );
+                        if (afterShiftEviction.hasGlyphId !== null) {
+                            expect(
+                                afterShiftEviction.hasGlyphId,
+                                'sparse eviction (FG-2): CloudLiveSession.getRetainedGlyphIds retains glyph with pending 503-held outbox/WAL'
+                            ).toBe(true);
+                        }
+                        expect(
+                            afterShiftEviction.residentAfterShift,
+                            'sparse eviction (FG-2): dieresiscomb stayed resident across working-set shift while POST /live was held by 503'
+                        ).toBe(true);
+                    } finally {
+                        releaseSparsePostRetry?.();
+                        await o2Page
+                            .unroute('**/live*', o2Sparse503Handler)
+                            .catch(() => {});
+                    }
+                    expect(
+                        o2SparsePost503Left,
+                        'sparse eviction (FG-2): O2 POST /live 503 fault actually fired and released'
+                    ).toBe(0);
+                    await waitForCloudLiveIdle(o2Page, 60000);
                 } finally {
                     record('sparse eviction: O2 restores full residency');
                     await o2Page
@@ -8469,8 +8903,9 @@ test.describe('cloud collaboration fuzz', () => {
                     await loadCatalogGlyphs(o2Page);
                     await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
                 }
-                await converge('after O2 sparse re-hydration', 180000);
-                snapshot = await checkAll('after O2 sparse re-hydration');
+                snapshot = await checkAll('after O2 sparse re-hydration', {
+                    convergeTimeout: 180000
+                });
                 if (typeof qWidthBeforeSparse === 'number') {
                     expect(
                         (snapshot.glyphs['q'] as any)?.M1?.width,
@@ -9462,12 +9897,9 @@ test.describe('cloud collaboration fuzz', () => {
                         l1Drift[0],
                         'live preview isolation: L1 a/M1 has zero model-vs-document drift'
                     ).not.toContain('DRIFTED');
-                    await converge(
-                        'after linked live preview isolation',
-                        90000
-                    );
                     snapshot = await checkAll(
-                        'after linked live preview isolation'
+                        'after linked live preview isolation',
+                        { convergeTimeout: 90000 }
                     );
                     step++;
                 }

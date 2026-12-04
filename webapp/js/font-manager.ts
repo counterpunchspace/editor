@@ -1176,6 +1176,22 @@ export type WorkerMirrorState =
     | { kind: 'quarantined'; reason: string }
     | { kind: 'broken'; errors: Map<string, Error> };
 
+export type CloudPersistFailureState =
+    | { kind: 'ok' }
+    | {
+          kind: 'failed';
+          assetId: string | null;
+          storageFullMessage: string | null;
+      };
+
+export type CloudBadgeDelayState =
+    | { kind: 'idle' }
+    | {
+          kind: 'armed';
+          assetId: string;
+          timer: ReturnType<typeof setTimeout>;
+      };
+
 class FontManager {
     fontDisplay: HTMLElement | null;
     fontIconElement: HTMLElement | null;
@@ -1393,11 +1409,21 @@ class FontManager {
     private workerYjsSendQueue: Promise<unknown>;
     private workerPreviewSendQueue: Promise<unknown>;
     private pendingCloudBadgeVisibleAtByAssetId: Map<string, number>;
-    private cloudPersistFailed = false;
-    private cloudPersistStorageFullMessage: string | null = null;
-    private pendingCloudBadgeDelayTimer: ReturnType<typeof setTimeout> | null;
-    private pendingCloudBadgeDelayAssetId: string | null;
+    private _cloudPersistFailureState: CloudPersistFailureState = {
+        kind: 'ok'
+    };
+    private _cloudBadgeDelayState: CloudBadgeDelayState = { kind: 'idle' };
     private cloudStatusTippy: TippyInstance | null;
+
+    /** Current cloud persist-failure state (scoped to the failing asset). */
+    get cloudPersistFailureState(): CloudPersistFailureState {
+        return this._cloudPersistFailureState;
+    }
+
+    /** Current cloud status badge delay timer state. */
+    get cloudBadgeDelayState(): CloudBadgeDelayState {
+        return this._cloudBadgeDelayState;
+    }
 
     /**
      * The font serialization `validateFontDataForRust` last saw. The
@@ -1462,8 +1488,8 @@ class FontManager {
         this.workerYjsSendQueue = Promise.resolve();
         this.workerPreviewSendQueue = Promise.resolve();
         this.pendingCloudBadgeVisibleAtByAssetId = new Map();
-        this.pendingCloudBadgeDelayTimer = null;
-        this.pendingCloudBadgeDelayAssetId = null;
+        this._cloudPersistFailureState = { kind: 'ok' };
+        this._cloudBadgeDelayState = { kind: 'idle' };
         this.cloudStatusTippy = null;
 
         window.addEventListener('cloudAssetRoleChanged', () => {
@@ -1494,15 +1520,29 @@ class FontManager {
             );
         });
         window.addEventListener('cloud-persist-failed', (event) => {
-            this.cloudPersistFailed = true;
             const detail = (
-                event as CustomEvent<{ storageFull?: boolean; reason?: string }>
+                event as CustomEvent<{
+                    assetId?: string;
+                    storageFull?: boolean;
+                    reason?: string;
+                }>
             ).detail;
-            this.cloudPersistStorageFullMessage =
-                detail?.storageFull === true &&
-                typeof detail.reason === 'string'
-                    ? detail.reason
-                    : null;
+            const font = this.currentFontId
+                ? (this.openedFonts.get(this.currentFontId) ?? null)
+                : null;
+            const assetId =
+                typeof detail?.assetId === 'string' && detail.assetId
+                    ? detail.assetId
+                    : this.normalizeCloudAssetId(font);
+            this._cloudPersistFailureState = {
+                kind: 'failed',
+                assetId,
+                storageFullMessage:
+                    detail?.storageFull === true &&
+                    typeof detail.reason === 'string'
+                        ? detail.reason
+                        : null
+            };
             this.updateFontDisplay();
         });
         window.addEventListener('cloudConnectionStatusChanged', () => {
@@ -1511,14 +1551,16 @@ class FontManager {
                 : null;
             const assetId = this.normalizeCloudAssetId(font);
             if (
-                this.cloudPersistFailed &&
+                this._cloudPersistFailureState.kind === 'failed' &&
                 assetId &&
+                (this._cloudPersistFailureState.assetId === null ||
+                    this._cloudPersistFailureState.assetId === assetId) &&
                 (window.cloudPlugin?.getAssetPendingSyncCount?.(assetId) ??
                     -1) === 0 &&
                 window.cloudPlugin?.getAssetConnectionStatus?.(assetId) ===
                     'connected'
             ) {
-                this.cloudPersistFailed = false;
+                this._cloudPersistFailureState = { kind: 'ok' };
             }
             if (this.dirtyIndicator || this.fontDisplay) {
                 this.updateFontDisplay();
@@ -1649,7 +1691,10 @@ class FontManager {
             hasConnectionProblem
         ) {
             this.pendingCloudBadgeVisibleAtByAssetId.delete(assetId);
-            if (this.pendingCloudBadgeDelayAssetId === assetId) {
+            if (
+                this._cloudBadgeDelayState.kind === 'armed' &&
+                this._cloudBadgeDelayState.assetId === assetId
+            ) {
                 this.clearPendingCloudBadgeDelayTimer();
             }
             return false;
@@ -1664,7 +1709,10 @@ class FontManager {
         }
 
         if (now >= visibleAt) {
-            if (this.pendingCloudBadgeDelayAssetId === assetId) {
+            if (
+                this._cloudBadgeDelayState.kind === 'armed' &&
+                this._cloudBadgeDelayState.assetId === assetId
+            ) {
                 this.clearPendingCloudBadgeDelayTimer();
             }
             return true;
@@ -1679,30 +1727,33 @@ class FontManager {
         delayMs: number
     ): void {
         if (
-            this.pendingCloudBadgeDelayTimer !== null &&
-            this.pendingCloudBadgeDelayAssetId === assetId
+            this._cloudBadgeDelayState.kind === 'armed' &&
+            this._cloudBadgeDelayState.assetId === assetId
         ) {
             return;
         }
 
         this.clearPendingCloudBadgeDelayTimer();
-        this.pendingCloudBadgeDelayAssetId = assetId;
-        this.pendingCloudBadgeDelayTimer = setTimeout(
+        const timer = setTimeout(
             () => {
-                this.pendingCloudBadgeDelayTimer = null;
-                this.pendingCloudBadgeDelayAssetId = null;
+                if (
+                    this._cloudBadgeDelayState.kind === 'armed' &&
+                    this._cloudBadgeDelayState.timer === timer
+                ) {
+                    this._cloudBadgeDelayState = { kind: 'idle' };
+                }
                 this.updateFontDisplay();
             },
             Math.max(0, delayMs)
         );
+        this._cloudBadgeDelayState = { kind: 'armed', assetId, timer };
     }
 
     private clearPendingCloudBadgeDelayTimer(): void {
-        if (this.pendingCloudBadgeDelayTimer !== null) {
-            clearTimeout(this.pendingCloudBadgeDelayTimer);
-            this.pendingCloudBadgeDelayTimer = null;
+        if (this._cloudBadgeDelayState.kind === 'armed') {
+            clearTimeout(this._cloudBadgeDelayState.timer);
+            this._cloudBadgeDelayState = { kind: 'idle' };
         }
-        this.pendingCloudBadgeDelayAssetId = null;
     }
 
     private getCloudConnectionWarningState(font: OpenedFont | null): {
@@ -1748,11 +1799,15 @@ class FontManager {
             };
         }
 
-        if (this.cloudPersistFailed) {
+        if (
+            this._cloudPersistFailureState.kind === 'failed' &&
+            (this._cloudPersistFailureState.assetId === null ||
+                this._cloudPersistFailureState.assetId === assetId)
+        ) {
             return {
                 visible: true,
                 title: `Cloud status: Not saving — ${
-                    this.cloudPersistStorageFullMessage ??
+                    this._cloudPersistFailureState.storageFullMessage ??
                     'local durability persist failed'
                 }`,
                 icon: 'cloud_off',

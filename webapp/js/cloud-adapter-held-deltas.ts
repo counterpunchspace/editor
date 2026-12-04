@@ -13,13 +13,15 @@ import {
 } from './filesystem-plugins/cloud-document-set';
 
 type DocumentInstanceSource = {
+    hasDocumentInstance?: (documentId: string) => boolean;
     getDocumentInstance?: (documentId: string) => object | null | undefined;
 };
 
 /**
  * True when `documentId` is loaded in this window. Font-core and font-deps
- * always are. An engine without `getDocumentInstance` cannot tell, so every
- * document counts as loaded and the engine’s own refusal applies.
+ * always are. An engine without `hasDocumentInstance` or `getDocumentInstance`
+ * cannot tell, so every document counts as loaded and the engine’s own refusal
+ * applies.
  */
 export function documentIsLoaded(bridge: unknown, documentId: string): boolean {
     if (
@@ -29,10 +31,13 @@ export function documentIsLoaded(bridge: unknown, documentId: string): boolean {
         return true;
     }
     const source = bridge as DocumentInstanceSource | null | undefined;
+    if (typeof source?.hasDocumentInstance === 'function') {
+        return source.hasDocumentInstance(documentId);
+    }
     if (typeof source?.getDocumentInstance !== 'function') {
         return true;
     }
-    return !!source.getDocumentInstance(documentId);
+    return Boolean(source.getDocumentInstance(documentId));
 }
 
 type DocumentLoadedSource = {

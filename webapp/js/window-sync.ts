@@ -31,7 +31,10 @@ import {
     type LinkedLivePreviewReceiver,
     type LivePreviewPayload
 } from './linked-live-preview';
-import type { CollaborationLogItem } from './patch-sync-engine';
+import type {
+    CollaborationLogItem,
+    CollaboratorTouchSnapshot
+} from './patch-sync-engine';
 import {
     createLinkedWindowCatchUpEnvelope,
     isCollaborationMessageEnvelope,
@@ -184,6 +187,15 @@ export type MainLivenessState =
           probeTimer: ReturnType<typeof setTimeout> | null;
       };
 
+export type LivePreviewSenderState =
+    | { kind: 'idle' }
+    | {
+          kind: 'active';
+          previewId: string;
+          lastAt: number;
+          committed: boolean;
+      };
+
 export type LinkedWindowHydrationRequest = {
     text?: string;
     glyphNames?: string[];
@@ -247,6 +259,7 @@ interface FullStateBeginMsg {
     type: 'full-state-begin';
     documents: SnapshotDocument[];
     changeLog: ChangeLogEntry[];
+    collaboratorTouchState?: CollaboratorTouchSnapshot;
     collaborationLog: CollaborationLogItem[];
     cloudRelayState?: CloudConnectionRelayState;
     residency: SparseResidencyRelay;
@@ -554,17 +567,19 @@ export class WindowSync {
     /** Take-backs that wait for the inbound packets queued before them. */
     private _pendingHistoryTakeBacks: HistoryEntryTakeBack[] = [];
     private _livePreviewReceiver: LinkedLivePreviewReceiver | null = null;
-    private _livePreviewId: string | null = null;
+    private _livePreviewSender: LivePreviewSenderState = { kind: 'idle' };
     private _livePreviewSerial = 0;
-    private _livePreviewLastAt = 0;
     private _livePreviewThrottle = new LivePreviewThrottle<LivePreviewPayload>(
         (payload) => {
-            if (!this._livePreviewId) {
+            if (
+                this._livePreviewSender.kind !== 'active' ||
+                this._livePreviewSender.committed
+            ) {
                 return;
             }
             this._send({
                 type: 'live-preview',
-                previewId: this._livePreviewId,
+                previewId: this._livePreviewSender.previewId,
                 payload,
                 windowId: this._bridge.windowId,
                 sessionId: this._sessionId
@@ -1363,6 +1378,17 @@ export class WindowSync {
         const transferId = `${this._bridge.windowId}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
         try {
             const residency = this._readSparseResidency();
+            const fullChangeLog = this._bridge.getChangeLog();
+            const slicedChangeLog = linkedWindowChangeLogSlice(
+                fullChangeLog,
+                LINKED_BOOTSTRAP_HISTORY_LIMIT
+            );
+            const sliceStartIndex = Math.max(
+                0,
+                fullChangeLog.length - slicedChangeLog.length
+            );
+            const collaboratorTouchState =
+                this._bridge.exportCollaboratorTouchState?.(sliceStartIndex);
             const postedBegin = this._send({
                 type: 'full-state-begin',
                 documents: this._encodeDocuments([
@@ -1371,10 +1397,10 @@ export class WindowSync {
                     // Room layout 2: the font is not whole without these.
                     ...(this._bridge.layoutDocumentIds?.() ?? [])
                 ]),
-                changeLog: linkedWindowChangeLogSlice(
-                    this._bridge.getChangeLog(),
-                    LINKED_BOOTSTRAP_HISTORY_LIMIT
-                ),
+                changeLog: slicedChangeLog,
+                ...(collaboratorTouchState
+                    ? { collaboratorTouchState }
+                    : undefined),
                 collaborationLog: this._bridge
                     .getCollaborationLog()
                     .slice(-LINKED_BOOTSTRAP_HISTORY_LIMIT),
@@ -2110,6 +2136,7 @@ export class WindowSync {
             this._failFullStateTransfer(destroyed);
         }
         this._livePreviewThrottle.cancel();
+        this._livePreviewSender = { kind: 'idle' };
         this._livePreviewReceiver?.destroy();
         this._livePreviewReceiver = null;
         this._flushOutboundBroadcast();
@@ -2177,21 +2204,41 @@ export class WindowSync {
         this._livePreviewReceiver = receiver;
     }
 
+    /** Current outbound live-preview sender lifecycle state. */
+    get livePreviewSenderState(): LivePreviewSenderState {
+        return this._livePreviewSender;
+    }
+
     /** Post the newest state of a drag or key burst to the other windows. */
     queueLivePreview(payload: LivePreviewPayload): void {
         const now = performance.now?.() ?? Date.now();
-        if (!this._livePreviewId || now - this._livePreviewLastAt > 2000) {
-            this._livePreviewId = `${this._bridge.windowId}:${++this._livePreviewSerial}`;
+        if (
+            this._livePreviewSender.kind !== 'active' ||
+            this._livePreviewSender.committed ||
+            now - this._livePreviewSender.lastAt > 2000
+        ) {
+            this._livePreviewSender = {
+                kind: 'active',
+                previewId: `${this._bridge.windowId}:${++this._livePreviewSerial}`,
+                lastAt: now,
+                committed: false
+            };
+        } else {
+            this._livePreviewSender.lastAt = now;
         }
-        this._livePreviewLastAt = now;
         this._livePreviewThrottle.push(payload);
     }
 
     /** The gesture is over; peers drop what the commit has not replaced. */
     endLivePreview(): void {
-        const previewId = this._livePreviewId;
-        this._livePreviewThrottle.flush();
-        this._livePreviewId = null;
+        const sender = this._livePreviewSender;
+        const previewId = sender.kind === 'active' ? sender.previewId : null;
+        if (sender.kind === 'active' && !sender.committed) {
+            this._livePreviewThrottle.flush();
+        } else {
+            this._livePreviewThrottle.cancel();
+        }
+        this._livePreviewSender = { kind: 'idle' };
         // The commit goes first, or peers would show the old state in between.
         this._flushOutboundBroadcast();
         if (previewId) {
@@ -2204,10 +2251,16 @@ export class WindowSync {
         }
     }
 
-    /** A commit supersedes previews still waiting to go out. */
+    /**
+     * A commit supersedes previews still waiting to go out, while retaining
+     * `previewId` so `endLivePreview()` still sends `live-preview-end` for any
+     * earlier previewed target not covered by the commit.
+     */
     private _dropPendingLivePreview(): void {
         this._livePreviewThrottle.cancel();
-        this._livePreviewId = null;
+        if (this._livePreviewSender.kind === 'active') {
+            this._livePreviewSender.committed = true;
+        }
     }
 
     private _queueOutboundBroadcast(
@@ -2820,6 +2873,11 @@ export class WindowSync {
                     return;
                 }
                 this._bridge.importChangeLog(msg.changeLog);
+                if (msg.collaboratorTouchState) {
+                    this._bridge.importCollaboratorTouchState?.(
+                        msg.collaboratorTouchState
+                    );
+                }
                 this._bridge.importCollaborationMessages(
                     msg.collaborationLog ?? []
                 );

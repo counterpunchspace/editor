@@ -104,18 +104,162 @@ export type HttpOutboxPacket = {
     envelopeFitted?: boolean;
 };
 
+/** Explicit lifecycle phase of one glyph's HTTP outbox. */
+export type HttpOutboxPhase =
+    | {
+          kind: 'idle';
+          attempts: number;
+          refreshed: boolean;
+          lastRefreshedToken: string | null;
+      }
+    | {
+          kind: 'sending';
+          attempts: number;
+          refreshed: boolean;
+          lastRefreshedToken: string | null;
+      }
+    | {
+          kind: 'retry-waiting';
+          attempts: number;
+          refreshed: boolean;
+          lastRefreshedToken: string | null;
+          timer: ReturnType<typeof setTimeout>;
+      }
+    | {
+          kind: 'halted';
+          error: Error;
+          attempts: number;
+          refreshed: boolean;
+          lastRefreshedToken: string | null;
+      };
+
 /** The ordered HTTP outbox of one glyph without a socket. */
 export type HttpDocumentOutbox = {
     packets: HttpOutboxPacket[];
+    phase: HttpOutboxPhase;
+    /** Compatibility projections over `phase` for existing tests & probes. */
     sending: boolean;
-    /** The room refused the head: nothing more is sent for this glyph. */
     halted: Error | null;
     attempts: number;
     refreshed: boolean;
-    /** Token that was active after the last forced credential refresh for this outbox. */
-    lastRefreshedToken?: string | null;
+    lastRefreshedToken: string | null;
     retryTimer: ReturnType<typeof setTimeout> | null;
 };
+
+function createHttpDocumentOutbox(): HttpDocumentOutbox {
+    let phase: HttpOutboxPhase = {
+        kind: 'idle',
+        attempts: 0,
+        refreshed: false,
+        lastRefreshedToken: null
+    };
+    return {
+        packets: [],
+        get phase(): HttpOutboxPhase {
+            return phase;
+        },
+        set phase(next: HttpOutboxPhase) {
+            phase = next;
+        },
+        get sending(): boolean {
+            return phase.kind === 'sending';
+        },
+        set sending(value: boolean) {
+            if (value) {
+                if (phase.kind !== 'sending' && phase.kind !== 'halted') {
+                    if (phase.kind === 'retry-waiting') {
+                        clearTimeout(phase.timer);
+                    }
+                    phase = {
+                        kind: 'sending',
+                        attempts: phase.attempts,
+                        refreshed: phase.refreshed,
+                        lastRefreshedToken: phase.lastRefreshedToken
+                    };
+                }
+            } else if (phase.kind === 'sending') {
+                phase = {
+                    kind: 'idle',
+                    attempts: phase.attempts,
+                    refreshed: phase.refreshed,
+                    lastRefreshedToken: phase.lastRefreshedToken
+                };
+            }
+        },
+        get halted(): Error | null {
+            return phase.kind === 'halted' ? phase.error : null;
+        },
+        set halted(error: Error | null) {
+            if (error) {
+                if (phase.kind === 'retry-waiting') {
+                    clearTimeout(phase.timer);
+                }
+                phase = {
+                    kind: 'halted',
+                    error,
+                    attempts: phase.attempts,
+                    refreshed: phase.refreshed,
+                    lastRefreshedToken: phase.lastRefreshedToken
+                };
+            } else if (phase.kind === 'halted') {
+                phase = {
+                    kind: 'idle',
+                    attempts: phase.attempts,
+                    refreshed: phase.refreshed,
+                    lastRefreshedToken: phase.lastRefreshedToken
+                };
+            }
+        },
+        get attempts(): number {
+            return phase.attempts;
+        },
+        set attempts(value: number) {
+            phase.attempts = value;
+        },
+        get refreshed(): boolean {
+            return phase.refreshed;
+        },
+        set refreshed(value: boolean) {
+            phase.refreshed = value;
+        },
+        get lastRefreshedToken(): string | null {
+            return phase.lastRefreshedToken;
+        },
+        set lastRefreshedToken(value: string | null) {
+            phase.lastRefreshedToken = value;
+        },
+        get retryTimer(): ReturnType<typeof setTimeout> | null {
+            return phase.kind === 'retry-waiting' ? phase.timer : null;
+        },
+        set retryTimer(timer: ReturnType<typeof setTimeout> | null) {
+            if (timer === null) {
+                if (phase.kind === 'retry-waiting') {
+                    phase = {
+                        kind: 'idle',
+                        attempts: phase.attempts,
+                        refreshed: phase.refreshed,
+                        lastRefreshedToken: phase.lastRefreshedToken
+                    };
+                }
+                return;
+            }
+            if (phase.kind === 'halted') {
+                clearTimeout(timer);
+                return;
+            }
+            if (phase.kind === 'retry-waiting' && phase.timer !== timer) {
+                clearTimeout(phase.timer);
+            }
+            phase = {
+                kind: 'retry-waiting',
+                attempts: phase.attempts,
+                refreshed: phase.refreshed,
+                lastRefreshedToken: phase.lastRefreshedToken,
+                timer
+            };
+        }
+    };
+}
 
 /**
  * Explicit session-level lifecycle state for `CloudLiveSession`.
@@ -314,6 +458,7 @@ export type CloudLiveSessionOptions = {
 export type GlyphCatchUpTarget = {
     documentId: string;
     expectedRevision?: string;
+    forceBody?: boolean;
 };
 
 export function activeEditorGlyphNames(
@@ -1142,13 +1287,35 @@ export class CloudLiveSession {
         }
     }
 
+    private _transitionHttpOutboxPhase(
+        outbox: HttpDocumentOutbox,
+        next: HttpOutboxPhase
+    ): void {
+        const prev = outbox.phase;
+        if (prev === next) {
+            return;
+        }
+        if (prev.kind === 'retry-waiting') {
+            const keptTimer =
+                next.kind === 'retry-waiting' && next.timer === prev.timer;
+            if (!keptTimer) {
+                clearTimeout(prev.timer);
+                this._timers.delete(prev.timer);
+            }
+        }
+        outbox.phase = next;
+    }
+
     private _cancelOutboxRetryTimer(
         outbox: HttpDocumentOutbox | undefined
     ): void {
-        if (outbox?.retryTimer) {
-            clearTimeout(outbox.retryTimer);
-            this._timers.delete(outbox.retryTimer);
-            outbox.retryTimer = null;
+        if (outbox?.phase.kind === 'retry-waiting') {
+            this._transitionHttpOutboxPhase(outbox, {
+                kind: 'idle',
+                attempts: outbox.phase.attempts,
+                refreshed: outbox.phase.refreshed,
+                lastRefreshedToken: outbox.phase.lastRefreshedToken
+            });
         }
     }
 
@@ -1400,6 +1567,52 @@ export class CloudLiveSession {
 
     liveDocumentIds(): string[] {
         return [...this._adapters.keys()];
+    }
+
+    /**
+     * Glyph ids that this live session still retains (pending WAL rows,
+     * non-empty HTTP outboxes, unsent rows awaiting room state, or live/
+     * draining/connecting glyph sockets) so sparse unloading never evicts
+     * their resident documents prematurely.
+     */
+    getRetainedGlyphIds(): string[] {
+        const retained = new Set<string>();
+        const addDocId = (documentId: string): void => {
+            if (documentId.startsWith('glyph:')) {
+                const glyphId = documentId.slice('glyph:'.length);
+                if (glyphId) {
+                    retained.add(glyphId);
+                }
+            }
+        };
+        for (const record of this._wal.recordsFor()) {
+            if (
+                record.state !== 'acknowledged' &&
+                walUpdateByteLength(record) > 0
+            ) {
+                addDocId(record.documentId);
+            }
+        }
+        for (const [documentId, rows] of this._walRowsAwaitingState) {
+            if (rows.length > 0) {
+                addDocId(documentId);
+            }
+        }
+        for (const [documentId, state] of this._transportStates) {
+            if (
+                state.kind === 'socket' ||
+                state.kind === 'draining' ||
+                state.kind === 'connecting'
+            ) {
+                addDocId(documentId);
+                continue;
+            }
+            const outbox = this._outboxOfState(state);
+            if (outbox && outbox.packets.length > 0) {
+                addDocId(documentId);
+            }
+        }
+        return [...retained];
     }
 
     /** Live shard sockets that are connecting or open. */
@@ -1682,16 +1895,17 @@ export class CloudLiveSession {
             const outbox = this._outboxOfState(state);
             if (
                 !outbox ||
-                outbox.halted ||
-                outbox.retryTimer === null ||
+                outbox.phase.kind !== 'retry-waiting' ||
                 outbox.packets.length === 0
             ) {
                 continue;
             }
-            this._cancelOutboxRetryTimer(outbox);
-            outbox.attempts = 0;
-            outbox.refreshed = false;
-            outbox.lastRefreshedToken = null;
+            this._transitionHttpOutboxPhase(outbox, {
+                kind: 'idle',
+                attempts: 0,
+                refreshed: false,
+                lastRefreshedToken: null
+            });
             wokeAny = true;
         }
         if (wokeAny) {
@@ -1745,13 +1959,21 @@ export class CloudLiveSession {
         this._credentialsFetchedAt = 0;
         for (const state of this._transportStates.values()) {
             const outbox = this._outboxOfState(state);
-            if (!outbox || outbox.halted) {
+            if (!outbox || outbox.phase.kind === 'halted') {
                 continue;
             }
-            this._cancelOutboxRetryTimer(outbox);
-            outbox.attempts = 0;
-            outbox.refreshed = false;
-            outbox.lastRefreshedToken = null;
+            if (outbox.phase.kind === 'retry-waiting') {
+                this._transitionHttpOutboxPhase(outbox, {
+                    kind: 'idle',
+                    attempts: 0,
+                    refreshed: false,
+                    lastRefreshedToken: null
+                });
+            } else {
+                outbox.phase.attempts = 0;
+                outbox.phase.refreshed = false;
+                outbox.phase.lastRefreshedToken = null;
+            }
         }
         for (const adapter of this._allAdapters()) {
             adapter.resumeAfterSignIn?.();
@@ -1881,6 +2103,7 @@ export class CloudLiveSession {
                     assetId,
                     documentId: target.documentId,
                     expectedRevision: target.expectedRevision,
+                    ...(target.forceBody ? { forceBody: true } : {}),
                     signal: this._abortSignal,
                     resolveExpectedRevision:
                         options?.matchCoreRevision === false
@@ -2190,10 +2413,7 @@ export class CloudLiveSession {
                 state.adapter?.disconnect?.();
             }
             const outbox = this._outboxOfState(state);
-            if (outbox?.retryTimer) {
-                clearTimeout(outbox.retryTimer);
-                outbox.retryTimer = null;
-            }
+            this._cancelOutboxRetryTimer(outbox);
         }
         // Unsent HTTP rows stay in the WAL and go out with the next session.
         this._transportStates.clear();
@@ -2978,13 +3198,20 @@ export class CloudLiveSession {
      * a request in flight.
      */
     private _refreshCredentialsOnce(
-        options: { force?: boolean } = {}
+        options: { force?: boolean; staleToken?: string } = {}
     ): Promise<boolean> {
         if (this._disconnected || !this._options.refreshCredentials) {
             return Promise.resolve(false);
         }
         if (this._credentialRefresh) {
             return this._credentialRefresh;
+        }
+        if (
+            options.staleToken &&
+            this._token !== options.staleToken &&
+            canReuseRoomToken(this._token)
+        ) {
+            return Promise.resolve(true);
         }
         const now = Date.now();
         if (
@@ -3058,15 +3285,7 @@ export class CloudLiveSession {
         if (existing) {
             return existing;
         }
-        const outbox: HttpDocumentOutbox = {
-            packets: [],
-            sending: false,
-            halted: null,
-            attempts: 0,
-            refreshed: false,
-            lastRefreshedToken: null,
-            retryTimer: null
-        };
+        const outbox = createHttpDocumentOutbox();
         if (state && state.kind !== 'http') {
             state.pendingOutbox = outbox;
         } else {
@@ -3294,15 +3513,18 @@ export class CloudLiveSession {
             const outbox = this._outboxOfState(state);
             if (
                 !outbox ||
-                outbox.sending ||
-                outbox.halted ||
-                outbox.retryTimer ||
+                outbox.phase.kind !== 'idle' ||
                 !outbox.packets.length ||
                 !outbox.packets[0].written
             ) {
                 continue;
             }
-            outbox.sending = true;
+            this._transitionHttpOutboxPhase(outbox, {
+                kind: 'sending',
+                attempts: outbox.phase.attempts,
+                refreshed: outbox.phase.refreshed,
+                lastRefreshedToken: outbox.phase.lastRefreshedToken
+            });
             this._httpPublishActive += 1;
             let running: Promise<void>;
             running = this._publishHttpHead(documentId, outbox)
@@ -3316,7 +3538,14 @@ export class CloudLiveSession {
                     );
                 })
                 .finally(() => {
-                    outbox.sending = false;
+                    if (outbox.phase.kind === 'sending') {
+                        this._transitionHttpOutboxPhase(outbox, {
+                            kind: 'idle',
+                            attempts: outbox.phase.attempts,
+                            refreshed: outbox.phase.refreshed,
+                            lastRefreshedToken: outbox.phase.lastRefreshedToken
+                        });
+                    }
                     this._httpPublishInFlight.delete(running);
                     if (this._disconnected) {
                         return;
@@ -3358,9 +3587,10 @@ export class CloudLiveSession {
             head.seq = ++this._httpPublishSeq;
         }
         const seq = head.seq;
+        const usedToken = this._token;
         try {
             const durable = await publishCloudDocumentUpdate({
-                token: this._token,
+                token: usedToken,
                 roomUrl: this._roomUrl,
                 websiteBaseUrl,
                 assetId,
@@ -3420,7 +3650,8 @@ export class CloudLiveSession {
             if ((status === 401 || status === 403) && shouldForceRefresh) {
                 try {
                     const refreshed = await this._refreshCredentialsOnce({
-                        force: true
+                        force: true,
+                        staleToken: usedToken
                     });
                     outbox.refreshed = refreshed;
                     outbox.lastRefreshedToken = refreshed ? this._token : null;
@@ -3525,12 +3756,31 @@ export class CloudLiveSession {
                 attempt: outbox.attempts,
                 delayMs: delay
             });
-            outbox.retryTimer = this._scheduleTimer(() => {
-                outbox.retryTimer = null;
-                outbox.refreshed = false;
+            const retryTimer = this._scheduleTimer(() => {
+                if (
+                    outbox.phase.kind !== 'retry-waiting' ||
+                    outbox.phase.timer !== retryTimer
+                ) {
+                    return;
+                }
+                this._transitionHttpOutboxPhase(outbox, {
+                    kind: 'idle',
+                    attempts: outbox.phase.attempts,
+                    refreshed: false,
+                    lastRefreshedToken: outbox.phase.lastRefreshedToken
+                });
                 this._pumpHttpPublishQueue();
                 this._notifyHttpFlushWaiters();
             }, delay);
+            if (retryTimer !== null && outbox.phase.kind !== 'halted') {
+                this._transitionHttpOutboxPhase(outbox, {
+                    kind: 'retry-waiting',
+                    attempts: outbox.phase.attempts,
+                    refreshed: outbox.phase.refreshed,
+                    lastRefreshedToken: outbox.phase.lastRefreshedToken,
+                    timer: retryTimer
+                });
+            }
         }
     }
 
@@ -3577,7 +3827,13 @@ export class CloudLiveSession {
         outbox: HttpDocumentOutbox,
         error: Error
     ): void {
-        outbox.halted = error;
+        this._transitionHttpOutboxPhase(outbox, {
+            kind: 'halted',
+            error,
+            attempts: outbox.phase.attempts,
+            refreshed: outbox.phase.refreshed,
+            lastRefreshedToken: outbox.phase.lastRefreshedToken
+        });
         this._notifyHttpFlushWaiters();
         this._emitTransferActivity();
         console.error(
@@ -4826,6 +5082,7 @@ export class CloudLiveSession {
 
     /** Retry an HTTP catch-up once after forcing a room-token refresh on 401/403. */
     private async _withAuthRetry<T>(run: () => Promise<T>): Promise<T> {
+        const usedToken = this._token;
         try {
             return await run();
         } catch (error) {
@@ -4842,9 +5099,10 @@ export class CloudLiveSession {
                 !this._signedOut &&
                 !this._accessRevoked &&
                 isAuthError &&
-                (await this._refreshCredentialsOnce({ force: true }).catch(
-                    () => false
-                ))
+                (await this._refreshCredentialsOnce({
+                    force: true,
+                    staleToken: usedToken
+                }).catch(() => false))
             ) {
                 return await run();
             }

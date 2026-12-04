@@ -19,20 +19,29 @@ const console = new Logger('CloudAdapter');
 export interface CloudAdapterLivenessHost extends CloudAdapterTimeoutHost {
     _livenessTimer: ReturnType<typeof setInterval> | null;
     _livenessTimeoutCount: number;
+    _isStopped?(): boolean;
     _startLiveness(): void;
     _sendPing(): void;
     _checkLiveness(): void;
 }
 
+function isAdapterStopped(host: CloudAdapterLivenessHost): boolean {
+    return host._destroyed || host._isStopped?.() === true;
+}
+
 export const cloudAdapterLivenessMethods = {
     _startLiveness(this: CloudAdapterLivenessHost): void {
         this._stopLiveness();
-        if (this._destroyed || !this._ws) {
+        if (isAdapterStopped(this) || !this._ws) {
             return;
         }
         this._livenessTimer = setInterval(() => {
+            if (isAdapterStopped(this)) {
+                this._stopLiveness();
+                return;
+            }
             this._checkLiveness();
-            if (!this._destroyed && this._ws) {
+            if (!isAdapterStopped(this) && this._ws) {
                 this._sendPing();
             }
         }, CLOUD_PING_INTERVAL_MS);
@@ -60,7 +69,11 @@ export const cloudAdapterLivenessMethods = {
     },
 
     _checkLiveness(this: CloudAdapterLivenessHost): void {
-        if (this._destroyed || !this._ws || !this._lastInboundMessageAt) {
+        if (
+            isAdapterStopped(this) ||
+            !this._ws ||
+            !this._lastInboundMessageAt
+        ) {
             return;
         }
         const inboundAgeMs = Date.now() - this._lastInboundMessageAt;

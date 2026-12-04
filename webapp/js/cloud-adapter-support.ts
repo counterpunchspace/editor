@@ -1152,6 +1152,9 @@ export function refreshEditorAfterGlyphDocumentCatchUp(
 let glyphLogCursors = new WeakMap<object, number>();
 
 type GlyphDocumentInstanceSource = {
+    getDocumentResidencyToken?: (
+        documentId: string
+    ) => object | null | undefined;
     getDocumentInstance?: (documentId: string) => object | null | undefined;
 };
 
@@ -1159,11 +1162,11 @@ function glyphDocumentInstance(
     bridge: unknown,
     documentId: string
 ): object | null {
-    return (
-        (bridge as GlyphDocumentInstanceSource | null)?.getDocumentInstance?.(
-            documentId
-        ) ?? null
-    );
+    const source = bridge as GlyphDocumentInstanceSource | null;
+    if (typeof source?.getDocumentResidencyToken === 'function') {
+        return source.getDocumentResidencyToken(documentId) ?? null;
+    }
+    return source?.getDocumentInstance?.(documentId) ?? null;
 }
 
 function glyphLogCursorFor(bridge: unknown, documentId: string): number {
@@ -1319,6 +1322,7 @@ export async function catchUpCloudDocument(options: {
     assetId: string;
     documentId: string;
     expectedRevision?: string;
+    forceBody?: boolean;
     resolveExpectedRevision?: () => string | undefined;
     maxAttempts?: number;
     wait?: (attempt: number) => Promise<void>;
@@ -1536,6 +1540,7 @@ export async function catchUpCloudDocument(options: {
         }
         const expectedRevision = resolvedCatchUpRevision(options);
         if (
+            !options.forceBody &&
             expectedRevision &&
             typeof options.bridge.glyphHasCatchUpRevision === 'function' &&
             options.bridge.glyphHasCatchUpRevision(

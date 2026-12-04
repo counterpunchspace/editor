@@ -3,6 +3,7 @@
 
 const {
     affineTransformDeterminant,
+    collectBinaryFacts,
     modelContours,
     svgContours,
     compareContours,
@@ -1137,5 +1138,142 @@ describe('negative default-station width OpenType hmtx clamp (seed 47001)', () =
         expect(compareBinaryWithModel(wrongDefault, {}).problems).toContain(
             'a M1: advance 5, model width -7'
         );
+    });
+});
+
+describe('state machine oracle: transport draining & HTTP outbox phase (FG-4)', () => {
+    const runStateMachineCheck = async (transportStates) => {
+        const prevCloudPlugin = global.window?.cloudPlugin;
+        const prevFontCompilation = global.window?.fontCompilation;
+        if (!global.window) {
+            global.window = {};
+        }
+        global.window.fontCompilation = {
+            workerDocCacheState: { kind: 'ready' }
+        };
+        global.window.cloudPlugin = {
+            _liveSession: {
+                sessionLifecycleState: {
+                    kind: 'active',
+                    writeAccess: 'writable'
+                },
+                readyBarrierState: { kind: 'idle' },
+                _transportStates: transportStates,
+                _desiredDocumentIds: new Set(['font-core']),
+                _adapters: new Map(),
+                _wal: {
+                    health: 'ready',
+                    _unpersisted: new Set(),
+                    _pendingDeletes: new Set(),
+                    _heldStaged: new Set(),
+                    pendingCount: 0
+                }
+            },
+            _glyphCatchUpStates: new Map()
+        };
+        try {
+            const fakePage = {
+                evaluate: (fn, arg) => fn(arg)
+            };
+            const res = await collectBinaryFacts(fakePage, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            });
+            return res.stateMachineIssues ?? [];
+        } finally {
+            global.window.cloudPlugin = prevCloudPlugin;
+            global.window.fontCompilation = prevFontCompilation;
+        }
+    };
+
+    it('passes when transport outboxes are idle with zero packets', async () => {
+        const states = new Map([
+            [
+                'glyph:a',
+                {
+                    kind: 'http',
+                    outbox: { phase: { kind: 'idle' }, packets: [] }
+                }
+            ],
+            [
+                'glyph:b',
+                {
+                    kind: 'socket',
+                    adapter: {},
+                    pendingOutbox: { phase: { kind: 'idle' }, packets: [] }
+                }
+            ]
+        ]);
+        expect(await runStateMachineCheck(states)).toEqual([]);
+    });
+
+    it('flags draining transport and non-idle outbox phases/packets', async () => {
+        const states = new Map([
+            ['glyph:drain', { kind: 'draining', adapter: {} }],
+            [
+                'glyph:send',
+                {
+                    kind: 'http',
+                    outbox: {
+                        phase: { kind: 'sending', attempts: 0 },
+                        packets: [{}]
+                    }
+                }
+            ],
+            [
+                'glyph:retry',
+                {
+                    kind: 'http',
+                    outbox: {
+                        phase: { kind: 'retry-waiting', attempts: 1, timer: 1 },
+                        packets: [{}]
+                    }
+                }
+            ],
+            [
+                'glyph:halt',
+                {
+                    kind: 'socket',
+                    adapter: {},
+                    pendingOutbox: {
+                        phase: {
+                            kind: 'halted',
+                            error: new Error('refused')
+                        },
+                        packets: [{}, {}]
+                    }
+                }
+            ]
+        ]);
+        expect(await runStateMachineCheck(states)).toEqual([
+            'transport[glyph:drain]=draining',
+            'transport[glyph:send].outbox=sending',
+            'transport[glyph:send].outboxPackets=1',
+            'transport[glyph:retry].outbox=retry-waiting',
+            'transport[glyph:retry].outboxPackets=1',
+            'transport[glyph:halt].outbox=halted(refused)',
+            'transport[glyph:halt].outboxPackets=2'
+        ]);
+    });
+
+    it('supports legacy outbox fields without phase union', async () => {
+        const states = new Map([
+            [
+                'glyph:legacy',
+                {
+                    kind: 'http',
+                    outbox: {
+                        sending: false,
+                        halted: new Error('legacy-halt'),
+                        retryTimer: null,
+                        packets: [{}]
+                    }
+                }
+            ]
+        ]);
+        expect(await runStateMachineCheck(states)).toEqual([
+            'transport[glyph:legacy].outbox=halted(legacy-halt)',
+            'transport[glyph:legacy].outboxPackets=1'
+        ]);
     });
 });

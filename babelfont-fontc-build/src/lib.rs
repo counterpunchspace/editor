@@ -2001,6 +2001,357 @@ fn validate_feature_font(font: &babelfont::Font) -> Result<(), JsValue> {
     Ok(())
 }
 
+fn collect_missing_component_references_native(
+    font: &babelfont::Font,
+) -> HashSet<(String, String)> {
+    let glyph_names: HashSet<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
+    let mut missing = HashSet::new();
+    for glyph in font.glyphs.iter() {
+        for layer in &glyph.layers {
+            for shape in &layer.shapes {
+                if let babelfont::Shape::Component(comp) = shape {
+                    if !glyph_names.contains(comp.reference.as_str()) {
+                        missing.insert((glyph.name.to_string(), comp.reference.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    missing
+}
+
+fn rewrite_component_references_for_renames_native(
+    font: &mut babelfont::Font,
+    glyph_renames: &[GlyphRename],
+) {
+    if glyph_renames.is_empty() {
+        return;
+    }
+    let rename_map: HashMap<&str, &str> = glyph_renames
+        .iter()
+        .map(|rename| (rename.old_name.as_str(), rename.new_name.as_str()))
+        .collect();
+    for glyph in font.glyphs.iter_mut() {
+        for layer in &mut glyph.layers {
+            for shape in &mut layer.shapes {
+                if let babelfont::Shape::Component(comp) = shape {
+                    if let Some(&new_name) = rename_map.get(comp.reference.as_str()) {
+                        comp.reference = SmolStr::from(new_name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_component_references_native(
+    font: &babelfont::Font,
+    glyph_renames: &[GlyphRename],
+    pre_existing_missing: &HashSet<(String, String)>,
+) -> Result<(), String> {
+    let glyph_names: HashSet<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
+    let old_names: HashSet<&str> = glyph_renames
+        .iter()
+        .map(|rename| rename.old_name.as_str())
+        .collect();
+    let new_to_old: HashMap<&str, &str> = glyph_renames
+        .iter()
+        .map(|rename| (rename.new_name.as_str(), rename.old_name.as_str()))
+        .collect();
+
+    for glyph in font.glyphs.iter() {
+        let glyph_name = glyph.name.as_str();
+        for layer in &glyph.layers {
+            for shape in &layer.shapes {
+                if let babelfont::Shape::Component(comp) = shape {
+                    let reference = comp.reference.as_str();
+                    if glyph_names.contains(reference) {
+                        continue;
+                    }
+                    if old_names.contains(reference) {
+                        return Err(format!(
+                            "glyph rename transaction: {} references missing component {}",
+                            glyph_name, reference
+                        ));
+                    }
+                    let pre_host = new_to_old.get(glyph_name).copied().unwrap_or(glyph_name);
+                    if pre_existing_missing.contains(&(pre_host.to_string(), reference.to_string()))
+                    {
+                        continue;
+                    }
+                    return Err(format!(
+                        "glyph rename transaction: {} references missing component {}",
+                        glyph_name, reference
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn replace_glyph_in_native_font(
+    font: &mut babelfont::Font,
+    glyph_index: &mut HashMap<String, usize>,
+    glyph_name: &str,
+    new_glyph: Option<babelfont::Glyph>,
+) -> bool {
+    match new_glyph {
+        Some(glyph) => {
+            if let Some(&index) = glyph_index.get(glyph_name) {
+                if let Some(slot) = font.glyphs.get_by_index_mut(index) {
+                    *slot = glyph;
+                    return true;
+                }
+            }
+            let idx = font.glyphs.len();
+            font.glyphs.push(glyph);
+            glyph_index.insert(glyph_name.to_string(), idx);
+            true
+        }
+        None => {
+            let Some(index) = glyph_index.remove(glyph_name) else {
+                return false;
+            };
+            if index >= font.glyphs.len() {
+                return false;
+            }
+            font.glyphs.0.remove(index);
+            for cached_index in glyph_index.values_mut() {
+                if *cached_index > index {
+                    *cached_index -= 1;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn rename_glyph_entries_in_native_font(
+    font: &mut babelfont::Font,
+    glyph_index: &mut HashMap<String, usize>,
+    renames: &[GlyphRename],
+    renamed_glyphs: &HashMap<String, serde_json::Value>,
+) -> Result<bool, String> {
+    let mut replacements: Vec<(usize, &GlyphRename, babelfont::Glyph)> =
+        Vec::with_capacity(renames.len());
+    for rename in renames {
+        let Some(&index) = glyph_index.get(&rename.old_name) else {
+            return Ok(false);
+        };
+        let Some(glyph_json) = renamed_glyphs.get(&rename.new_name) else {
+            return Ok(false);
+        };
+        let parsed = validate_glyph_json_for_native_cache(&rename.new_name, glyph_json)
+            .map_err(|error| format!("glyph rename transaction: {}", error))?;
+        replacements.push((index, rename, parsed));
+    }
+
+    for (index, _, _) in &replacements {
+        if *index >= font.glyphs.len() {
+            return Ok(false);
+        }
+    }
+    for (index, _, parsed) in replacements.iter() {
+        if let Some(slot) = font.glyphs.get_by_index_mut(*index) {
+            *slot = parsed.clone();
+        }
+    }
+    for (_, rename, _) in &replacements {
+        glyph_index.remove(&rename.old_name);
+    }
+    for (index, rename, _) in replacements {
+        glyph_index.insert(rename.new_name.clone(), index);
+    }
+    Ok(true)
+}
+
+/// Native-only rename transaction path when `CANONICAL_JSON_CACHE` is `None`
+/// (sharded cloud and local-sparse fonts): operates directly on a cloned
+/// `babelfont::Font` without a whole-font `serde_json::to_value` /
+/// `deserialize_json` round-trip (CM-2).
+#[allow(clippy::too_many_arguments)]
+fn apply_glyph_rename_transaction_native(
+    base_font: &babelfont::Font,
+    rebuilt_from_post_rename_ydoc: bool,
+    glyph_renames: &[GlyphRename],
+    renamed_glyph_snapshots: &HashMap<String, serde_json::Value>,
+    changed_glyph_snapshots: &[(String, Option<serde_json::Value>)],
+    changed_layer_snapshots: &[(LayerTarget, Option<serde_json::Value>)],
+    masters_json: Option<serde_json::Value>,
+    kern_masters_json: Option<serde_json::Value>,
+    format_specific_json: Option<serde_json::Value>,
+    first_kern_groups_json: Option<serde_json::Value>,
+    second_kern_groups_json: Option<serde_json::Value>,
+    features_json: Option<serde_json::Value>,
+    axes_json: Option<serde_json::Value>,
+    refresh_masters: bool,
+    refresh_features: bool,
+    refresh_master_kerning: bool,
+    refresh_kern_groups: bool,
+    refresh_axes: bool,
+) -> Result<(babelfont::Font, HashMap<String, usize>), String> {
+    let mut candidate_native = base_font.clone();
+    let pre_existing_missing = collect_missing_component_references_native(&candidate_native);
+    let mut candidate_index: HashMap<String, usize> = candidate_native
+        .glyphs
+        .iter()
+        .enumerate()
+        .map(|(idx, g)| (g.name.to_string(), idx))
+        .collect();
+
+    if refresh_masters {
+        if let Some(masters_val) = masters_json.as_ref() {
+            let masters: Vec<babelfont::Master> = serde_path_to_error::deserialize(masters_val)
+                .map_err(|e| format!("glyph rename transaction: invalid masters: {e}"))?;
+            candidate_native.masters = masters;
+        }
+    } else if refresh_master_kerning {
+        if let Some(ref km_json) = kern_masters_json {
+            let incoming = deserialize_master_kerning_patches(km_json).ok_or_else(|| {
+                "glyph rename transaction: invalid kerning masters payload".to_string()
+            })?;
+            if candidate_native.masters.len() != incoming.len()
+                || candidate_native.masters.iter().zip(incoming.iter()).any(
+                    |(existing, (explicit_id, _))| {
+                        explicit_id
+                            .as_deref()
+                            .is_some_and(|id| id != existing.id.as_str())
+                    },
+                )
+            {
+                return Err("glyph rename transaction: kerning masters mismatch".to_string());
+            }
+            for (existing, (_, inc)) in candidate_native
+                .masters
+                .iter_mut()
+                .zip(incoming.into_iter())
+            {
+                existing.kerning = inc.kerning;
+                existing.kerning_rtl = inc.kerning_rtl;
+            }
+        }
+    }
+    if refresh_master_kerning {
+        candidate_native.format_specific =
+            deserialize_optional_or_default(format_specific_json.as_ref()).ok_or_else(|| {
+                "glyph rename transaction: invalid format_specific payload".to_string()
+            })?;
+    }
+    if refresh_kern_groups {
+        candidate_native.first_kern_groups =
+            deserialize_optional_or_default(first_kern_groups_json.as_ref()).ok_or_else(|| {
+                "glyph rename transaction: invalid first_kern_groups payload".to_string()
+            })?;
+        candidate_native.second_kern_groups =
+            deserialize_optional_or_default(second_kern_groups_json.as_ref()).ok_or_else(|| {
+                "glyph rename transaction: invalid second_kern_groups payload".to_string()
+            })?;
+    }
+    if refresh_axes {
+        if let Some(axes_val) = axes_json.as_ref() {
+            let axes: Vec<babelfont::Axis> = serde_path_to_error::deserialize(axes_val)
+                .map_err(|e| format!("glyph rename transaction: invalid axes: {e}"))?;
+            candidate_native.axes = axes;
+        }
+    }
+
+    let sharded = has_any_glyph_shards();
+    let mut pending_renames: Vec<GlyphRename> = Vec::with_capacity(glyph_renames.len());
+    for rename in glyph_renames {
+        if !candidate_index.contains_key(&rename.old_name)
+            && (rebuilt_from_post_rename_ydoc || sharded)
+        {
+            if let Some(snapshot) = renamed_glyph_snapshots.get(&rename.new_name) {
+                let parsed = validate_glyph_json_for_native_cache(&rename.new_name, snapshot)
+                    .map_err(|error| format!("glyph rename transaction: {}", error))?;
+                replace_glyph_in_native_font(
+                    &mut candidate_native,
+                    &mut candidate_index,
+                    &rename.new_name,
+                    Some(parsed),
+                );
+            }
+        } else {
+            pending_renames.push(GlyphRename {
+                old_name: rename.old_name.clone(),
+                new_name: rename.new_name.clone(),
+            });
+        }
+    }
+    if !pending_renames.is_empty()
+        && !rename_glyph_entries_in_native_font(
+            &mut candidate_native,
+            &mut candidate_index,
+            &pending_renames,
+            renamed_glyph_snapshots,
+        )?
+    {
+        return Err(
+            "glyph rename transaction: rename target is absent from canonical cache".to_string(),
+        );
+    }
+
+    for (target, layer_json) in changed_layer_snapshots {
+        let Some(layer_json) = layer_json else {
+            continue;
+        };
+        if let Some(&idx) = candidate_index.get(&target.glyph_name) {
+            if let Some(glyph) = candidate_native.glyphs.get_by_index_mut(idx) {
+                let parsed_layer = validate_layer_json_for_native_cache(
+                    &target.glyph_name,
+                    &target.layer_id,
+                    layer_json,
+                )
+                .map_err(|error| format!("glyph rename transaction: {}", error))?;
+                if let Some(slot) = glyph
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
+                {
+                    *slot = parsed_layer;
+                } else {
+                    glyph.layers.push(parsed_layer);
+                }
+            }
+        }
+    }
+
+    for (glyph_name, glyph_json) in changed_glyph_snapshots {
+        let parsed = match glyph_json {
+            Some(json) => Some(
+                validate_glyph_json_for_native_cache(glyph_name, json)
+                    .map_err(|error| format!("glyph rename transaction: {}", error))?,
+            ),
+            None => None,
+        };
+        if !replace_glyph_in_native_font(
+            &mut candidate_native,
+            &mut candidate_index,
+            glyph_name,
+            parsed,
+        ) {
+            return Err(format!(
+                "glyph rename transaction: missing glyph {}",
+                glyph_name
+            ));
+        }
+    }
+
+    if refresh_features {
+        candidate_native.features = match features_json.as_ref() {
+            Some(val) => native_features_from_json(val)
+                .ok_or_else(|| "glyph rename transaction: invalid features payload".to_string())?,
+            None => babelfont::Features::default(),
+        };
+    }
+
+    rewrite_component_references_for_renames_native(&mut candidate_native, glyph_renames);
+    validate_component_references_native(&candidate_native, glyph_renames, &pre_existing_missing)?;
+
+    Ok((candidate_native, candidate_index))
+}
+
 /// Applies rename snapshots to private caches and publishes them only after
 /// native component and feature validation succeeds.
 /// CW-05: called after dropping `Y_DOC` so cache mutexes are never nested under `Y_DOC`.
@@ -2025,6 +2376,56 @@ fn apply_glyph_rename_transaction(
     refresh_axes: bool,
 ) -> Result<(), JsValue> {
     let had_canonical_json = lock_unpoisoned(&CANONICAL_JSON_CACHE).is_some();
+    if !had_canonical_json
+        && extra_top_level_values
+            .iter()
+            .all(|(key, _)| *key == "glyphOrder")
+    {
+        let mut rebuilt_from_post_rename_ydoc = false;
+        let cached_native = if FONT_CACHE_EPOCH.load(Ordering::Relaxed)
+            == FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed)
+        {
+            lock_unpoisoned(&FONT_CACHE).as_ref().cloned()
+        } else {
+            None
+        };
+        let font = match cached_native {
+            Some(cached) => cached,
+            None => {
+                rebuilt_from_post_rename_ydoc = true;
+                Arc::new(stream_native_font_from_ydoc_set()?)
+            }
+        };
+        let (candidate_native, candidate_index) = apply_glyph_rename_transaction_native(
+            &font,
+            rebuilt_from_post_rename_ydoc,
+            glyph_renames,
+            renamed_glyph_snapshots,
+            changed_glyph_snapshots,
+            changed_layer_snapshots,
+            masters_json,
+            kern_masters_json,
+            format_specific_json,
+            first_kern_groups_json,
+            second_kern_groups_json,
+            features_json,
+            axes_json,
+            refresh_masters,
+            refresh_features,
+            refresh_master_kerning,
+            refresh_kern_groups,
+            refresh_axes,
+        )
+        .map_err(|msg| JsValue::from_str(&msg))?;
+        validate_feature_font(&candidate_native)?;
+        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(candidate_index);
+        *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(candidate_native));
+        clear_active_subset_caches_for_closure_invalidation();
+        let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
+        glyph_outlines::clear_outline_cache();
+        return Ok(());
+    }
     let mut rebuilt_from_post_rename_ydoc = false;
     let mut candidate_canonical = if had_canonical_json {
         lock_unpoisoned(&CANONICAL_JSON_CACHE)
@@ -12074,15 +12475,28 @@ fn get_or_populate_filtered_base_font(
     Ok((arc, false))
 }
 
-/// Clone a filtered `babelfont::Font` without any `layer.shapes` (paths/components)
-/// or unused metadata (`instances`, `names`, `note`, `layer.guides`, `layer.format_specific`),
-/// keeping every glyph's `name`, `exported`, `production_name`, `category`,
-/// `codepoints`, `anchors`, `width`, `master`, `location`, and all `Font`-level
-/// `masters`, `axes`, `kerning`, `kern_groups`, `features`, and `font.format_specific`
-/// (which carries RTL kerning `kerningRTL`) intact so `skip_outlines = true`
-/// GPOS/GDEF compilation produces 100% byte-identical output without cloning
-/// outline geometry or unused metadata.
-fn clone_font_without_shapes(src: &babelfont::Font) -> babelfont::Font {
+fn font_has_exported_anchors(font: &babelfont::Font) -> bool {
+    font.glyphs.iter().any(|glyph| {
+        glyph.exported
+            && glyph
+                .layers
+                .iter()
+                .any(|layer| !layer.is_background && !layer.anchors.is_empty())
+    })
+}
+
+/// Clone a filtered `babelfont::Font` for live kerning `GPOS`/`GDEF` compilation
+/// without cloning path contours or unused metadata (`instances`, `names`, `note`,
+/// `layer.guides`, `layer.format_specific`), keeping every glyph's `name`,
+/// `exported`, `production_name`, `category`, `codepoints`, `anchors`, `width`,
+/// `master`, `location`, and all `Font`-level `masters`, `axes`, `kerning`,
+/// `kern_groups`, `features`, and `font.format_specific` (which carries RTL
+/// kerning `kerningRTL`, CW-102) intact.
+///
+/// When `keep_components` is `true`, `Shape::Component` references are retained
+/// (stripping only `Shape::Path` contours) so `fontir`/`fontbe` propagates
+/// component anchors onto composites identically to full `fontc`.
+fn clone_font_for_kerning_gpos(src: &babelfont::Font, keep_components: bool) -> babelfont::Font {
     let mut font = babelfont::Font::new();
     font.upm = src.upm;
     font.version = src.version;
@@ -12122,6 +12536,14 @@ fn clone_font_without_shapes(src: &babelfont::Font) -> babelfont::Font {
                         l.background_layer_id = layer.background_layer_id.clone();
                         l.location = layer.location.clone();
                         l.smart_component_location = layer.smart_component_location.clone();
+                        if keep_components {
+                            l.shapes = layer
+                                .shapes
+                                .iter()
+                                .filter(|shape| matches!(shape, babelfont::Shape::Component(_)))
+                                .cloned()
+                                .collect();
+                        }
                         l
                     })
                     .collect();
@@ -12130,6 +12552,14 @@ fn clone_font_without_shapes(src: &babelfont::Font) -> babelfont::Font {
             .collect(),
     );
     font
+}
+
+fn clone_font_without_shapes(src: &babelfont::Font) -> babelfont::Font {
+    clone_font_for_kerning_gpos(src, false)
+}
+
+fn clone_font_without_paths(src: &babelfont::Font) -> babelfont::Font {
+    clone_font_for_kerning_gpos(src, true)
 }
 
 fn try_fast_patch_kerning_gpos(
@@ -12145,10 +12575,21 @@ fn try_fast_patch_kerning_gpos(
     if !can_compile_already_filtered(base_filtered, compilation_options) {
         return None;
     }
+    // `babelfont-rs`'s `fontir/glyphs.rs` skips all anchors and all non-default
+    // master layers when `skip_outlines == true`. Keep `skip_outlines = false`
+    // (with path contours stripped via `clone_font_without_paths`) whenever any
+    // exported glyph defines anchors so `mark`, `mkmk`, `curs`, and
+    // `GDEF.LigatureCaretList` remain 100% point-identical to full `fontc`
+    // during live kerning drags/bursts (CM-1).
+    let has_anchors = font_has_exported_anchors(base_filtered);
     let mut gpos_opts = compilation_options.clone();
-    gpos_opts.skip_outlines = true;
+    gpos_opts.skip_outlines = !has_anchors;
     gpos_opts.produce_varc_table = false;
-    let mut kerning_font = clone_font_without_shapes(base_filtered);
+    let mut kerning_font = if has_anchors {
+        clone_font_without_paths(base_filtered)
+    } else {
+        clone_font_without_shapes(base_filtered)
+    };
     apply_kerning_overlay_entries_to_filtered_subset_font(
         &mut kerning_font,
         kerning_overlay_entries,
@@ -27319,6 +27760,468 @@ mod tests {
             .filter_map(|g| g.get("name").and_then(|v| v.as_str()))
             .collect();
         assert_eq!(stale_names, vec!["F", "E", "D", "C", "B", "A"]);
+
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m45_cm1_try_fast_patch_kerning_gpos_preserves_mark_curs_and_composite_anchors() {
+        use babelfont::{
+            Anchor, Axis, Component, Glyph, GlyphCategory, Layer, LayerType, Master, Node,
+            NodeType, Path, Shape,
+        };
+        use fontdrasil::coords::{DesignCoord, DesignLocation, UserCoord};
+        use read_fonts::{types::Tag, FontRef, TableProvider};
+
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let wght_tag = Tag::new(b"wght");
+        let mut axis = Axis::new("Weight".to_string(), wght_tag);
+        axis.min = Some(UserCoord::new(400.0));
+        axis.default = Some(UserCoord::new(400.0));
+        axis.max = Some(UserCoord::new(700.0));
+        font.axes.push(axis);
+
+        let mut loc0 = DesignLocation::new();
+        loc0.insert(wght_tag, DesignCoord::new(400.0));
+        let mut loc1 = DesignLocation::new();
+        loc1.insert(wght_tag, DesignCoord::new(700.0));
+        font.masters.push(Master::new("Regular", "m0", loc0));
+        font.masters.push(Master::new("Bold", "m1", loc1));
+        font.format_specific.insert(
+            "com.schriftgestalt.Glyphs.kerningRTL".to_string(),
+            serde_json::json!({}),
+        );
+
+        let make_square = |x_max: f64| -> Shape {
+            Shape::Path(Path {
+                nodes: vec![
+                    Node {
+                        x: 0.0,
+                        y: 0.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        format_specific: Default::default(),
+                        id: None,
+                    },
+                    Node {
+                        x: x_max,
+                        y: 0.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        format_specific: Default::default(),
+                        id: None,
+                    },
+                    Node {
+                        x: x_max,
+                        y: 500.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        format_specific: Default::default(),
+                        id: None,
+                    },
+                    Node {
+                        x: 0.0,
+                        y: 500.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        format_specific: Default::default(),
+                        id: None,
+                    },
+                ],
+                closed: true,
+                format_specific: Default::default(),
+                id: None,
+            })
+        };
+
+        let mut notdef = Glyph::new(".notdef");
+        notdef.exported = true;
+        for (mid, w) in [("m0", 500.0), ("m1", 520.0)] {
+            let mut l = Layer::new(w);
+            l.id = Some(mid.to_string());
+            l.master = LayerType::DefaultForMaster(mid.to_string());
+            l.shapes.push(make_square(w as f64 - 50.0));
+            notdef.layers.push(l);
+        }
+        font.glyphs.push(notdef);
+
+        // Base glyph `a` with `top` (mark) and `exit` (curs) anchors across both masters.
+        let mut glyph_a = Glyph::new("a");
+        glyph_a.exported = true;
+        glyph_a.codepoints.push(0x0061);
+        for (mid, w, top_x, top_y, exit_x) in [
+            ("m0", 500.0, 250.0, 520.0, 500.0),
+            ("m1", 560.0, 280.0, 560.0, 560.0),
+        ] {
+            let mut l = Layer::new(w);
+            l.id = Some(mid.to_string());
+            l.master = LayerType::DefaultForMaster(mid.to_string());
+            l.shapes.push(make_square(w as f64 - 40.0));
+            l.anchors.push(Anchor {
+                x: top_x,
+                y: top_y,
+                name: "top".to_string(),
+                format_specific: Default::default(),
+                id: None,
+            });
+            l.anchors.push(Anchor {
+                x: exit_x,
+                y: 200.0,
+                name: "exit".to_string(),
+                format_specific: Default::default(),
+                id: None,
+            });
+            glyph_a.layers.push(l);
+        }
+        font.glyphs.push(glyph_a);
+
+        // Base glyph `b` with `entry` (curs) anchor across both masters.
+        let mut glyph_b = Glyph::new("b");
+        glyph_b.exported = true;
+        glyph_b.codepoints.push(0x0062);
+        for (mid, w) in [("m0", 500.0), ("m1", 560.0)] {
+            let mut l = Layer::new(w);
+            l.id = Some(mid.to_string());
+            l.master = LayerType::DefaultForMaster(mid.to_string());
+            l.shapes.push(make_square(w as f64 - 40.0));
+            l.anchors.push(Anchor {
+                x: 0.0,
+                y: 200.0,
+                name: "entry".to_string(),
+                format_specific: Default::default(),
+                id: None,
+            });
+            glyph_b.layers.push(l);
+        }
+        font.glyphs.push(glyph_b);
+
+        // Composite glyph `a.comp` referencing `a` with zero explicit anchors (propagated `top`).
+        let mut glyph_comp = Glyph::new("a.comp");
+        glyph_comp.exported = true;
+        for (mid, w) in [("m0", 500.0), ("m1", 560.0)] {
+            let mut l = Layer::new(w);
+            l.id = Some(mid.to_string());
+            l.master = LayerType::DefaultForMaster(mid.to_string());
+            l.shapes.push(Shape::Component(Component {
+                reference: SmolStr::from("a"),
+                transform: Default::default(),
+                location: Default::default(),
+                format_specific: Default::default(),
+                id: None,
+            }));
+            glyph_comp.layers.push(l);
+        }
+        font.glyphs.push(glyph_comp);
+
+        // Mark glyph `acutecomb` with `_top` anchor across both masters.
+        let mut mark = Glyph::new("acutecomb");
+        mark.exported = true;
+        mark.category = GlyphCategory::Mark;
+        mark.codepoints.push(0x0301);
+        for (mid, top_y) in [("m0", 520.0), ("m1", 560.0)] {
+            let mut l = Layer::new(0.0);
+            l.id = Some(mid.to_string());
+            l.master = LayerType::DefaultForMaster(mid.to_string());
+            l.shapes.push(make_square(120.0));
+            l.anchors.push(Anchor {
+                x: 60.0,
+                y: top_y,
+                name: "_top".to_string(),
+                format_specific: Default::default(),
+                id: None,
+            });
+            mark.layers.push(l);
+        }
+        font.glyphs.push(mark);
+
+        assert!(font_has_exported_anchors(&font));
+        let pathless = clone_font_without_paths(&font);
+        assert!(pathless
+            .format_specific
+            .contains_key("com.schriftgestalt.Glyphs.kerningRTL"));
+        assert!(pathless.glyphs.get("a").unwrap().layers[0]
+            .shapes
+            .is_empty());
+        assert_eq!(
+            pathless.glyphs.get("a.comp").unwrap().layers[0]
+                .shapes
+                .len(),
+            1
+        );
+
+        let options = CompilationOptions {
+            skip_kerning: false,
+            skip_features: false,
+            skip_metrics: false,
+            skip_outlines: false,
+            dont_use_production_names: true,
+            drop_incompatible_paths: true,
+            produce_varc_table: false,
+            ..Default::default()
+        };
+        let base_filtered =
+            apply_filter_pipeline_owned(font.clone(), &options, false).expect("filter base font");
+        let base_ttf = compile_filtered_with_feature_debug_context(
+            base_filtered.clone(),
+            &options,
+            "m45_cm1_base",
+        )
+        .expect("compile base font");
+        let base_glyph_order =
+            fast_ttf_patch::extract_ttf_glyph_order(&base_ttf).expect("base glyph order");
+
+        let kerning_entries = vec![
+            PreviewKerningOverlayEntry {
+                master_id: "m0".to_string(),
+                is_rtl: false,
+                first_key: "a".to_string(),
+                second_key: "b".to_string(),
+                value: Some(-60),
+            },
+            PreviewKerningOverlayEntry {
+                master_id: "m1".to_string(),
+                is_rtl: false,
+                first_key: "a".to_string(),
+                second_key: "b".to_string(),
+                value: Some(-90),
+            },
+        ];
+
+        let patched_ttf = try_fast_patch_kerning_gpos(
+            &base_filtered,
+            &kerning_entries,
+            &options,
+            &base_ttf,
+            &base_glyph_order,
+        )
+        .expect("try_fast_patch_kerning_gpos must succeed");
+
+        let mut full_font = base_filtered.clone();
+        apply_kerning_overlay_entries_to_filtered_subset_font(&mut full_font, &kerning_entries);
+        let full_ttf =
+            compile_filtered_with_feature_debug_context(full_font, &options, "m45_cm1_full")
+                .expect("compile full kerning font");
+
+        let patched_ref = FontRef::new(&patched_ttf).expect("parse patched_ttf");
+        let full_ref = FontRef::new(&full_ttf).expect("parse full_ttf");
+
+        let gpos_tag = Tag::new(b"GPOS");
+        let gdef_tag = Tag::new(b"GDEF");
+        assert_eq!(
+            patched_ref.table_data(gpos_tag).map(|d| d.as_bytes()),
+            full_ref.table_data(gpos_tag).map(|d| d.as_bytes()),
+            "CM-1: spliced GPOS must be 100% byte-identical to full fontc (preserving mark, curs, and composite anchors)"
+        );
+        assert_eq!(
+            patched_ref.table_data(gdef_tag).map(|d| d.as_bytes()),
+            full_ref.table_data(gdef_tag).map(|d| d.as_bytes()),
+            "CM-1: spliced GDEF must be 100% byte-identical to full fontc"
+        );
+        let gpos_table = patched_ref.gpos().expect("GPOS table must exist");
+        let lookup_count = gpos_table
+            .lookup_list()
+            .expect("lookup list")
+            .lookup_count();
+        assert!(
+            lookup_count >= 3,
+            "GPOS must retain kern + mark + curs lookups (got {lookup_count})"
+        );
+    }
+
+    #[test]
+    fn m45_cm2_apply_glyph_rename_transaction_native_path_without_canonical_json() {
+        use babelfont::{Component, Glyph, Layer, LayerType, Master, Shape};
+
+        reset_ydoc_set();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.masters.push(Master::new(
+            "Regular",
+            "m0",
+            babelfont::DesignLocation::new(),
+        ));
+
+        let mut glyph_a = Glyph::new("A");
+        glyph_a.exported = true;
+        let mut layer_a = Layer::new(600.0);
+        layer_a.id = Some("m0".to_string());
+        layer_a.master = LayerType::DefaultForMaster("m0".to_string());
+        glyph_a.layers.push(layer_a);
+        font.glyphs.push(glyph_a);
+
+        // Composite `B` referencing `A` on both foreground and background layers,
+        // plus a pre-existing dangling reference `missing_preexisting` on background.
+        let mut glyph_b = Glyph::new("B");
+        glyph_b.exported = true;
+        let mut layer_b = Layer::new(600.0);
+        layer_b.id = Some("m0".to_string());
+        layer_b.master = LayerType::DefaultForMaster("m0".to_string());
+        layer_b.shapes.push(Shape::Component(Component {
+            reference: SmolStr::from("A"),
+            transform: Default::default(),
+            location: Default::default(),
+            format_specific: Default::default(),
+            id: None,
+        }));
+        let mut bg_b = Layer::new(600.0);
+        bg_b.id = Some("m0-bg".to_string());
+        bg_b.is_background = true;
+        bg_b.master = LayerType::FreeFloating;
+        bg_b.shapes.push(Shape::Component(Component {
+            reference: SmolStr::from("A"),
+            transform: Default::default(),
+            location: Default::default(),
+            format_specific: Default::default(),
+            id: None,
+        }));
+        bg_b.shapes.push(Shape::Component(Component {
+            reference: SmolStr::from("missing_preexisting"),
+            transform: Default::default(),
+            location: Default::default(),
+            format_specific: Default::default(),
+            id: None,
+        }));
+        glyph_b.layers.push(layer_b);
+        glyph_b.layers.push(bg_b);
+        font.glyphs.push(glyph_b);
+
+        // Seed ONLY `FONT_CACHE` (leave `CANONICAL_JSON_CACHE` as `None`, matching sharded/sparse fonts).
+        *lock_unpoisoned(&CANONICAL_JSON_CACHE) = None;
+        *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(font));
+        let epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        FONT_CACHE_BUILT_AT_EPOCH.store(epoch, Ordering::Relaxed);
+
+        let renamed_a_json = serde_json::json!({
+            "name": "A.alt",
+            "exported": true,
+            "category": "Base",
+            "codepoints": [],
+            "layers": [{
+                "id": "m0",
+                "width": 620.0,
+                "master": { "type": "DefaultForMaster", "master": "m0" },
+                "shapes": []
+            }]
+        });
+        let mut renamed_map = HashMap::new();
+        renamed_map.insert("A.alt".to_string(), renamed_a_json);
+
+        let mut updated_features_obj = babelfont::Features::default();
+        updated_features_obj
+            .features
+            .push((SmolStr::from("ss01"), Default::default()));
+        if let Some((_, entry)) = updated_features_obj.features.last_mut() {
+            entry.code = "sub B by A.alt;".to_string();
+            entry.automatic = false;
+        }
+        let updated_features =
+            serde_json::to_value(&updated_features_obj).expect("serialize features");
+
+        apply_glyph_rename_transaction(
+            &[GlyphRename {
+                old_name: "A".to_string(),
+                new_name: "A.alt".to_string(),
+            }],
+            &renamed_map,
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(updated_features),
+            None,
+            vec![("glyphOrder", Some(serde_json::json!(["A.alt", "B"])))],
+            false,
+            true,
+            false,
+            false,
+            false,
+        )
+        .expect("native rename transaction should succeed");
+
+        assert!(
+            lock_unpoisoned(&CANONICAL_JSON_CACHE).is_none(),
+            "CM-2: native rename path must not materialize CANONICAL_JSON_CACHE"
+        );
+        {
+            let font_guard = lock_unpoisoned(&FONT_CACHE);
+            let updated = font_guard.as_ref().expect("FONT_CACHE populated");
+            assert!(updated.glyphs.get("A").is_none());
+            let a_alt = updated.glyphs.get("A.alt").expect("A.alt present");
+            assert_eq!(a_alt.layers[0].width, 620.0);
+            let b = updated.glyphs.get("B").expect("B present");
+            match &b.layers[0].shapes[0] {
+                Shape::Component(c) => assert_eq!(c.reference.as_str(), "A.alt"),
+                other => panic!("expected component, got {other:?}"),
+            }
+            match &b.layers[1].shapes[0] {
+                Shape::Component(c) => assert_eq!(c.reference.as_str(), "A.alt"),
+                other => panic!("expected bg component, got {other:?}"),
+            }
+            assert_eq!(updated.features.features.len(), 1);
+            assert_eq!(updated.features.features[0].1.code, "sub B by A.alt;");
+        }
+        {
+            let index_guard = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
+            let idx = index_guard.as_ref().expect("index populated");
+            assert_eq!(idx.get("A.alt"), Some(&0));
+            assert_eq!(idx.get("B"), Some(&1));
+            assert!(!idx.contains_key("A"));
+        }
+
+        // Introducing a brand-new dangling component reference must fail without mutating FONT_CACHE.
+        let bad_b_json = serde_json::json!({
+            "name": "B.bad",
+            "exported": true,
+            "category": "Base",
+            "codepoints": [],
+            "layers": [{
+                "id": "m0",
+                "width": 600.0,
+                "master": { "type": "DefaultForMaster", "master": "m0" },
+                "shapes": [{ "reference": "brand_new_missing", "transform": { "translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0] } }]
+            }]
+        });
+        let mut bad_map = HashMap::new();
+        bad_map.insert("B.bad".to_string(), bad_b_json);
+        let snapshot_font = lock_unpoisoned(&FONT_CACHE)
+            .as_ref()
+            .expect("FONT_CACHE intact")
+            .clone();
+        let err = apply_glyph_rename_transaction_native(
+            &snapshot_font,
+            false,
+            &[GlyphRename {
+                old_name: "B".to_string(),
+                new_name: "B.bad".to_string(),
+            }],
+            &bad_map,
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            err.is_err(),
+            "new dangling component reference must fail in native rename path"
+        );
+        assert!(
+            err.unwrap_err().contains("brand_new_missing"),
+            "error must name the dangling component"
+        );
 
         reset_ydoc_set();
     }

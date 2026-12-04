@@ -1071,11 +1071,18 @@ async function initializeWasm(traceContext?: TimelineTraceContext) {
     }
 }
 
-let workerMessageQueue: Promise<void> | null = null;
-let workerMessageActive = false;
+export type WorkerDispatchState =
+    | { kind: 'idle' }
+    | { kind: 'running-sync' }
+    | { kind: 'queued'; tail: Promise<void> };
+
+let workerDispatchState: WorkerDispatchState = { kind: 'idle' };
+
+export function getWorkerDispatchState(): Readonly<WorkerDispatchState> {
+    return Object.freeze({ ...workerDispatchState });
+}
 
 async function handleWorkerMessage(event: MessageEvent): Promise<void> {
-    workerMessageActive = true;
     const data = event.data;
     const messageType = data?.type || 'legacy';
     const rawTraceContext = normalizeTraceContext(
@@ -2667,7 +2674,9 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
             });
         }
     } finally {
-        workerMessageActive = false;
+        if (workerDispatchState.kind === 'running-sync') {
+            workerDispatchState = { kind: 'idle' };
+        }
         setWasmPerfTraceContext(null);
         timelineSpanEnd(messageSpanId);
     }
@@ -2677,13 +2686,16 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
 // Serialize messages in strict FIFO order whenever an async handler (such as
 // `await initializeWasm()`) is suspended, so subsequent messages cannot race
 // `requireInitialized` or clobber `__cpPerfTraceContext`. Synchronous post-init
-// messages complete immediately with zero microtask queueing overhead.
+// messages complete immediately with zero microtask queueing overhead (CW-92).
 function registerWorkerMessageTail(next: Promise<void>): Promise<void> {
     const tail = next.catch(() => undefined);
-    workerMessageQueue = tail;
+    workerDispatchState = { kind: 'queued', tail };
     void tail.finally(() => {
-        if (workerMessageQueue === tail) {
-            workerMessageQueue = null;
+        if (
+            workerDispatchState.kind === 'queued' &&
+            workerDispatchState.tail === tail
+        ) {
+            workerDispatchState = { kind: 'idle' };
         }
     });
     return next;
@@ -2691,13 +2703,18 @@ function registerWorkerMessageTail(next: Promise<void>): Promise<void> {
 
 self.onmessage = (event) => {
     const run = () => handleWorkerMessage(event);
-    if (!workerMessageQueue && !workerMessageActive) {
+    if (workerDispatchState.kind === 'idle') {
+        workerDispatchState = { kind: 'running-sync' };
         const next = run();
-        if (!workerMessageActive) {
+        if (getWorkerDispatchState().kind === 'idle') {
             return next;
         }
         return registerWorkerMessageTail(next);
     }
-    const next = (workerMessageQueue ?? Promise.resolve()).then(run, run);
+    const base =
+        workerDispatchState.kind === 'queued'
+            ? workerDispatchState.tail
+            : Promise.resolve();
+    const next = base.then(run, run);
     return registerWorkerMessageTail(next);
 };

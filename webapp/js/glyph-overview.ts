@@ -184,18 +184,30 @@ function formatNameList(names: readonly string[]): string {
     return extra > 0 ? `${body}, and ${extra} more` : body;
 }
 
+export type DragSelectionState =
+    | { kind: 'idle' }
+    | { kind: 'pressed'; startX: number; startY: number }
+    | {
+          kind: 'dragging';
+          startX: number;
+          startY: number;
+          selectionBox: HTMLDivElement;
+          tileRects: DragTileRect[] | null;
+          propertyPanelDeferred: boolean;
+      }
+    | { kind: 'suppress-next-click' };
+
 class GlyphOverview extends GlyphOverviewView {
     private propertyPanel: HTMLElement | null = null;
     private glyphDataPopup: TippyInstance | null = null;
     private propertyPanelUpdateRafId: number | null = null;
-    private propertyPanelDeferredUntilDragEnd = false;
     private selectionUiFlushPending = false;
-    private dragTileRects: DragTileRect[] | null = null;
-    private isDragging = false;
-    private hasDragged = false;
-    private dragStartX = 0;
-    private dragStartY = 0;
-    private selectionBox: HTMLDivElement | null = null;
+    private dragSelection: DragSelectionState = { kind: 'idle' };
+
+    /** Current marquee drag-selection lifecycle state. */
+    get dragSelectionState(): DragSelectionState {
+        return this.dragSelection;
+    }
     private tileContextMenu: TippyInstance | null = null;
     private contextMenuRequest = 0;
     private listenerAbortController = new AbortController();
@@ -618,8 +630,8 @@ class GlyphOverview extends GlyphOverviewView {
     }
 
     protected override onTilesScrolled(): void {
-        if (this.isDragging && this.hasDragged) {
-            this.dragTileRects = null;
+        if (this.dragSelection.kind === 'dragging') {
+            this.dragSelection.tileRects = null;
         }
     }
 
@@ -642,7 +654,10 @@ class GlyphOverview extends GlyphOverviewView {
         // Click handler for selection
         tileElement.addEventListener('click', (e) => {
             // Don't handle click if a drag just occurred
-            if (this.hasDragged) {
+            if (
+                this.dragSelection.kind === 'dragging' ||
+                this.dragSelection.kind === 'suppress-next-click'
+            ) {
                 return;
             }
 
@@ -659,7 +674,10 @@ class GlyphOverview extends GlyphOverviewView {
 
         // Double-click inserts explicit glyph token into text buffer
         tileElement.addEventListener('dblclick', (e) => {
-            if (this.hasDragged) {
+            if (
+                this.dragSelection.kind === 'dragging' ||
+                this.dragSelection.kind === 'suppress-next-click'
+            ) {
                 return;
             }
 
@@ -1928,8 +1946,8 @@ class GlyphOverview extends GlyphOverviewView {
      * drag-select, defer until mouseup so selection stays responsive.
      */
     private schedulePropertyPanelUpdate(): void {
-        if (this.isDragging && this.hasDragged) {
-            this.propertyPanelDeferredUntilDragEnd = true;
+        if (this.dragSelection.kind === 'dragging') {
+            this.dragSelection.propertyPanelDeferred = true;
             return;
         }
 
@@ -1948,16 +1966,14 @@ class GlyphOverview extends GlyphOverviewView {
         });
     }
 
-    private flushDeferredPropertyPanelUpdate(): void {
+    private flushDeferredPropertyPanelUpdate(
+        propertyPanelDeferred: boolean = false
+    ): void {
         if (this.propertyPanelUpdateRafId !== null) {
             window.cancelAnimationFrame(this.propertyPanelUpdateRafId);
             this.propertyPanelUpdateRafId = null;
         }
-        if (
-            this.propertyPanelDeferredUntilDragEnd ||
-            this.selectionUiFlushPending
-        ) {
-            this.propertyPanelDeferredUntilDragEnd = false;
+        if (propertyPanelDeferred || this.selectionUiFlushPending) {
             if (this.selectionUiFlushPending) {
                 this.flushSelectionUi();
                 return;
@@ -2870,85 +2886,106 @@ class GlyphOverview extends GlyphOverviewView {
 
     // Drag selection handlers
     private onMouseDown(e: MouseEvent): void {
-        this.isDragging = true;
-        this.hasDragged = false;
-        this.dragTileRects = null;
+        if (this.dragSelection.kind === 'dragging') {
+            this.dragSelection.selectionBox.remove();
+        }
         const rect = this.container!.getBoundingClientRect();
-        this.dragStartX = e.clientX - rect.left + this.container!.scrollLeft;
-        this.dragStartY = e.clientY - rect.top + this.container!.scrollTop;
+        this.dragSelection = {
+            kind: 'pressed',
+            startX: e.clientX - rect.left + this.container!.scrollLeft,
+            startY: e.clientY - rect.top + this.container!.scrollTop
+        };
 
         // Clear selection if no modifier key (but only if we're dragging, not clicking a tile)
         // We'll handle this in onMouseMove when we know it's actually a drag
     }
 
     private onMouseMove(e: MouseEvent): void {
-        if (!this.isDragging || !this.container) return;
+        if (
+            (this.dragSelection.kind !== 'pressed' &&
+                this.dragSelection.kind !== 'dragging') ||
+            !this.container
+        ) {
+            return;
+        }
 
         const rect = this.container.getBoundingClientRect();
         const currentX = e.clientX - rect.left + this.container.scrollLeft;
         const currentY = e.clientY - rect.top + this.container.scrollTop;
 
-        // Check if we've moved enough to consider this a drag (not just a click)
-        const deltaX = Math.abs(currentX - this.dragStartX);
-        const deltaY = Math.abs(currentY - this.dragStartY);
-        if (deltaX > 3 || deltaY > 3) {
-            if (!this.hasDragged) {
-                this.hasDragged = true;
-
-                // Clear selection if no modifier key (now that we know it's a drag)
-                if (!e.shiftKey && !e.metaKey && !e.ctrlKey) {
-                    this.clearSelection(false);
-                }
-                this.ensureDragTileRectCache();
+        if (this.dragSelection.kind === 'pressed') {
+            // Check if we've moved enough to consider this a drag (not just a click)
+            const deltaX = Math.abs(currentX - this.dragSelection.startX);
+            const deltaY = Math.abs(currentY - this.dragSelection.startY);
+            if (deltaX <= 3 && deltaY <= 3) {
+                return;
             }
 
-            // Create selection box on first movement
-            if (!this.selectionBox) {
-                this.selectionBox = document.createElement('div');
-                this.selectionBox.style.position = 'absolute';
-                this.selectionBox.style.border =
-                    '1px solid var(--accent-primary)';
-                this.selectionBox.style.backgroundColor =
-                    'rgba(var(--accent-primary-rgb), 0.1)';
-                this.selectionBox.style.pointerEvents = 'none';
-                this.container!.appendChild(this.selectionBox);
+            // Clear selection if no modifier key (now that we know it's a drag)
+            if (!e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                this.clearSelection(false);
             }
+            const selectionBox = document.createElement('div');
+            selectionBox.style.position = 'absolute';
+            selectionBox.style.border = '1px solid var(--accent-primary)';
+            selectionBox.style.backgroundColor =
+                'rgba(var(--accent-primary-rgb), 0.1)';
+            selectionBox.style.pointerEvents = 'none';
+            this.container.appendChild(selectionBox);
+            this.dragSelection = {
+                kind: 'dragging',
+                startX: this.dragSelection.startX,
+                startY: this.dragSelection.startY,
+                selectionBox,
+                tileRects: null,
+                propertyPanelDeferred: false
+            };
+            this.ensureDragTileRectCache();
         }
 
-        if (!this.selectionBox) return;
+        const { startX, startY, selectionBox } = this.dragSelection;
+        const left = Math.min(startX, currentX);
+        const top = Math.min(startY, currentY);
+        const width = Math.abs(currentX - startX);
+        const height = Math.abs(currentY - startY);
 
-        const left = Math.min(this.dragStartX, currentX);
-        const top = Math.min(this.dragStartY, currentY);
-        const width = Math.abs(currentX - this.dragStartX);
-        const height = Math.abs(currentY - this.dragStartY);
-
-        this.selectionBox.style.left = `${left}px`;
-        this.selectionBox.style.top = `${top}px`;
-        this.selectionBox.style.width = `${width}px`;
-        this.selectionBox.style.height = `${height}px`;
+        selectionBox.style.left = `${left}px`;
+        selectionBox.style.top = `${top}px`;
+        selectionBox.style.width = `${width}px`;
+        selectionBox.style.height = `${height}px`;
 
         // Update selection based on intersection with tiles
         this.updateDragSelection(left, top, width, height);
     }
 
     private onMouseUp(_e: MouseEvent): void {
-        if (this.isDragging) {
-            this.isDragging = false;
-            if (this.selectionBox) {
-                this.selectionBox.remove();
-                this.selectionBox = null;
-            }
-            this.dragTileRects = null;
-            if (this.hasDragged) {
-                this.flushDeferredPropertyPanelUpdate();
-            } else if (this.selectionUiFlushPending) {
+        if (this.dragSelection.kind === 'dragging') {
+            const { selectionBox, propertyPanelDeferred } = this.dragSelection;
+            selectionBox.remove();
+            const suppressed: DragSelectionState = {
+                kind: 'suppress-next-click'
+            };
+            this.dragSelection = suppressed;
+            queueMicrotask(() => {
+                if (this.dragSelection === suppressed) {
+                    this.dragSelection = { kind: 'idle' };
+                }
+            });
+            this.flushDeferredPropertyPanelUpdate(propertyPanelDeferred);
+        } else if (this.dragSelection.kind === 'pressed') {
+            this.dragSelection = { kind: 'idle' };
+            if (this.selectionUiFlushPending) {
                 this.flushSelectionUi();
             }
         }
     }
 
     private ensureDragTileRectCache(): void {
-        if (this.dragTileRects || !this.container) {
+        if (
+            this.dragSelection.kind !== 'dragging' ||
+            this.dragSelection.tileRects ||
+            !this.container
+        ) {
             return;
         }
 
@@ -2973,7 +3010,7 @@ class GlyphOverview extends GlyphOverviewView {
             });
         });
 
-        this.dragTileRects = rects;
+        this.dragSelection.tileRects = rects;
     }
 
     private updateDragSelection(
@@ -2983,7 +3020,10 @@ class GlyphOverview extends GlyphOverviewView {
         boxHeight: number
     ): void {
         this.ensureDragTileRectCache();
-        if (!this.dragTileRects) {
+        if (
+            this.dragSelection.kind !== 'dragging' ||
+            !this.dragSelection.tileRects
+        ) {
             return;
         }
 
@@ -2991,7 +3031,7 @@ class GlyphOverview extends GlyphOverviewView {
         const boxBottom = boxTop + boxHeight;
         let changed = false;
 
-        for (const tileRect of this.dragTileRects) {
+        for (const tileRect of this.dragSelection.tileRects) {
             const intersects = !(
                 boxRight < tileRect.left ||
                 boxLeft > tileRect.right ||
@@ -3014,7 +3054,7 @@ class GlyphOverview extends GlyphOverviewView {
 
         if (changed) {
             this.selectionUiFlushPending = true;
-            this.propertyPanelDeferredUntilDragEnd = true;
+            this.dragSelection.propertyPanelDeferred = true;
         }
     }
 
@@ -3198,13 +3238,10 @@ class GlyphOverview extends GlyphOverviewView {
             this.glyphDataPopup.destroy();
             this.glyphDataPopup = null;
         }
-        if (this.selectionBox) {
-            this.selectionBox.remove();
-            this.selectionBox = null;
+        if (this.dragSelection.kind === 'dragging') {
+            this.dragSelection.selectionBox.remove();
         }
-        this.dragTileRects = null;
-        this.isDragging = false;
-        this.hasDragged = false;
+        this.dragSelection = { kind: 'idle' };
         this.listenerAbortController.abort();
         super.destroy();
     }

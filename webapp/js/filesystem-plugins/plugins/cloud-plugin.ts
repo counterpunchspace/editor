@@ -211,6 +211,22 @@ export type CloudAssetNotice = {
     tone: 'warning' | 'error';
 };
 
+export type CloudAssetConnectionTraceEntry = {
+    timestamp: number;
+    status: CloudConnectionStatus;
+    detail?: string;
+};
+
+export type CloudAssetConnectionRecord = {
+    status: CloudConnectionStatus;
+    detail?: string;
+    pendingSyncCount: number;
+    transferActivity: CloudTransferActivity;
+    trace: CloudAssetConnectionTraceEntry[];
+    everConnected: boolean;
+    lastAlertedError?: string;
+};
+
 const WRITE_ACCESS_LOST_NOTICE = 'write-access-lost';
 /** Shown with every edit the engine refuses while this user may only view. */
 export const WRITE_ACCESS_READ_ONLY_REASON =
@@ -434,26 +450,87 @@ export class CloudPlugin extends FilesystemPlugin {
         purpose?: 'ui' | 'compile';
     }> = [];
     private _cloudSessionBootstrapEmail = 'local-dev@counterpunch.test';
-    private _connectionStatusByAssetId = new Map<
+    private readonly _assetConnectionState = new Map<
         string,
-        CloudConnectionStatus
+        CloudAssetConnectionRecord
     >();
-    private _connectionDetailByAssetId = new Map<string, string>();
-    private _pendingSyncCountByAssetId = new Map<string, number>();
-    private _transferActivityByAssetId = new Map<
-        string,
-        CloudTransferActivity
-    >();
-    private _connectionTraceByAssetId = new Map<
-        string,
-        Array<{
-            timestamp: number;
-            status: CloudConnectionStatus;
-            detail?: string;
-        }>
-    >();
-    private _connectedAssetIds = new Set<string>();
-    private _lastAlertedConnectionErrorByAssetId = new Map<string, string>();
+
+    private _getOrCreateAssetConnectionRecord(
+        assetId: string
+    ): CloudAssetConnectionRecord {
+        let record = this._assetConnectionState.get(assetId);
+        if (!record) {
+            record = {
+                status: 'disconnected',
+                pendingSyncCount: 0,
+                transferActivity: 'idle',
+                trace: [],
+                everConnected: false
+            };
+            this._assetConnectionState.set(assetId, record);
+        }
+        return record;
+    }
+
+    private _clearAssetConnectionState(assetId: string): void {
+        this._assetConnectionState.delete(assetId);
+    }
+
+    /** Thin compatibility projections over `_assetConnectionState` for unit tests. */
+    private get _connectionStatusByAssetId(): {
+        get: (assetId: string) => CloudConnectionStatus | undefined;
+        set: (assetId: string, status: CloudConnectionStatus) => void;
+        delete: (assetId: string) => boolean;
+        has: (assetId: string) => boolean;
+    } {
+        return {
+            get: (assetId) => this._assetConnectionState.get(assetId)?.status,
+            set: (assetId, status) => {
+                this._getOrCreateAssetConnectionRecord(assetId).status = status;
+            },
+            delete: (assetId) => this._assetConnectionState.delete(assetId),
+            has: (assetId) => this._assetConnectionState.has(assetId)
+        };
+    }
+
+    private get _connectionDetailByAssetId(): {
+        get: (assetId: string) => string | undefined;
+        set: (assetId: string, detail: string) => void;
+        delete: (assetId: string) => boolean;
+    } {
+        return {
+            get: (assetId) => this._assetConnectionState.get(assetId)?.detail,
+            set: (assetId, detail) => {
+                this._getOrCreateAssetConnectionRecord(assetId).detail = detail;
+            },
+            delete: (assetId) => {
+                const record = this._assetConnectionState.get(assetId);
+                if (!record || record.detail === undefined) {
+                    return false;
+                }
+                delete record.detail;
+                return true;
+            }
+        };
+    }
+
+    private get _pendingSyncCountByAssetId(): {
+        get: (assetId: string) => number | undefined;
+        set: (assetId: string, count: number) => void;
+        has: (assetId: string) => boolean;
+    } {
+        return {
+            get: (assetId) =>
+                this._assetConnectionState.get(assetId)?.pendingSyncCount,
+            set: (assetId, count) => {
+                this._getOrCreateAssetConnectionRecord(
+                    assetId
+                ).pendingSyncCount = count;
+            },
+            has: (assetId) => this._assetConnectionState.has(assetId)
+        };
+    }
+
     private _assetEstimatedBytesByAssetId = new Map<string, number>();
     private _activeAssetSizeBridge: PatchSyncEngine | null = null;
     private _activeAssetSizeListener: CommittedChangeListener | null = null;
@@ -499,8 +576,10 @@ export class CloudPlugin extends FilesystemPlugin {
         currentFont.directoryHandle = undefined;
         currentFont.hasUnsavedChanges = true;
 
+        const prevAlertedError =
+            this._assetConnectionState.get(assetId)?.lastAlertedError;
         this._disconnectCurrent();
-        this._connectionStatusByAssetId.delete(assetId);
+        this._clearAssetConnectionState(assetId);
 
         void window.fontManager?.updateFontDisplay?.();
         void window.fontManager?.updateDirtyIndicator?.();
@@ -519,15 +598,9 @@ export class CloudPlugin extends FilesystemPlugin {
             detail === CLOUD_ASSET_DELETED_MESSAGE
                 ? 'Cloud asset was deleted. The open font was kept locally in Memory with unsaved changes.'
                 : `Cloud connection error: ${detail ?? CLOUD_ASSET_DELETED_MESSAGE}`;
-        if (
-            !options?.suppressAlert &&
-            this._lastAlertedConnectionErrorByAssetId.get(assetId) !==
-                alertMessage
-        ) {
-            this._lastAlertedConnectionErrorByAssetId.set(
-                assetId,
-                alertMessage
-            );
+        if (!options?.suppressAlert && prevAlertedError !== alertMessage) {
+            this._getOrCreateAssetConnectionRecord(assetId).lastAlertedError =
+                alertMessage;
             alert(alertMessage);
         }
     }
@@ -671,11 +744,13 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     getAssetConnectionStatus(assetId: string): CloudConnectionStatus {
-        return this._connectionStatusByAssetId.get(assetId) ?? 'disconnected';
+        return (
+            this._assetConnectionState.get(assetId)?.status ?? 'disconnected'
+        );
     }
 
     getAssetConnectionDetail(assetId: string): string | undefined {
-        return this._connectionDetailByAssetId.get(assetId);
+        return this._assetConnectionState.get(assetId)?.detail;
     }
 
     getAssetNotice(assetId: string): CloudAssetNotice | null {
@@ -933,7 +1008,7 @@ export class CloudPlugin extends FilesystemPlugin {
             return this._cloudAdapter.pendingSyncCount;
         }
 
-        return this._pendingSyncCountByAssetId.get(assetId) ?? 0;
+        return this._assetConnectionState.get(assetId)?.pendingSyncCount ?? 0;
     }
 
     getAssetTransferActivity(assetId: string): CloudTransferActivity {
@@ -951,15 +1026,13 @@ export class CloudPlugin extends FilesystemPlugin {
             return this._cloudAdapter.transferActivity;
         }
 
-        return this._transferActivityByAssetId.get(assetId) ?? 'idle';
+        return (
+            this._assetConnectionState.get(assetId)?.transferActivity ?? 'idle'
+        );
     }
 
-    getConnectionTrace(assetId: string): Array<{
-        timestamp: number;
-        status: CloudConnectionStatus;
-        detail?: string;
-    }> {
-        return [...(this._connectionTraceByAssetId.get(assetId) ?? [])];
+    getConnectionTrace(assetId: string): CloudAssetConnectionTraceEntry[] {
+        return [...(this._assetConnectionState.get(assetId)?.trace ?? [])];
     }
 
     getCloudDebugSnapshot(): string {
@@ -1506,7 +1579,8 @@ export class CloudPlugin extends FilesystemPlugin {
             status === 'disconnected'
         ) {
             return (
-                this._connectedAssetIds.has(assetId) ||
+                this._assetConnectionState.get(assetId)?.everConnected ===
+                    true ||
                 this._activeAssetId === assetId ||
                 this._isCurrentFontOpenForAsset(assetId)
             );
@@ -1520,26 +1594,24 @@ export class CloudPlugin extends FilesystemPlugin {
         status: CloudConnectionStatus,
         detail?: string
     ): void {
-        this._connectionStatusByAssetId.set(assetId, status);
+        const record = this._getOrCreateAssetConnectionRecord(assetId);
+        record.status = status;
         if (detail) {
-            this._connectionDetailByAssetId.set(assetId, detail);
+            record.detail = detail;
         } else {
-            this._connectionDetailByAssetId.delete(assetId);
+            delete record.detail;
         }
-        this._connectionTraceByAssetId.set(
-            assetId,
-            [
-                ...(this._connectionTraceByAssetId.get(assetId) ?? []),
-                {
-                    timestamp: Date.now(),
-                    status,
-                    ...(detail ? { detail } : {})
-                }
-            ].slice(-50)
-        );
+        record.trace.push({
+            timestamp: Date.now(),
+            status,
+            ...(detail ? { detail } : {})
+        });
+        if (record.trace.length > 50) {
+            record.trace.splice(0, record.trace.length - 50);
+        }
 
         if (status === 'connected') {
-            this._connectedAssetIds.add(assetId);
+            record.everConnected = true;
         }
         if (
             assetId === this._activeAssetId &&
@@ -1553,7 +1625,7 @@ export class CloudPlugin extends FilesystemPlugin {
             this._offlineEditLimit.noteStatus(status);
         }
         if (status !== 'error') {
-            this._lastAlertedConnectionErrorByAssetId.delete(assetId);
+            delete record.lastAlertedError;
         } else if (detail === CLOUD_ASSET_DELETED_MESSAGE) {
             this.handleDeletedAsset(assetId, detail);
         }
@@ -1565,13 +1637,12 @@ export class CloudPlugin extends FilesystemPlugin {
 
     private _updatePendingSyncCount(assetId: string, count: number): void {
         const normalized = Math.max(0, count);
-        if (
-            this._pendingSyncCountByAssetId.has(assetId) &&
-            this._pendingSyncCountByAssetId.get(assetId) === normalized
-        ) {
+        const existing = this._assetConnectionState.get(assetId);
+        if (existing && existing.pendingSyncCount === normalized) {
             return;
         }
-        this._pendingSyncCountByAssetId.set(assetId, normalized);
+        this._getOrCreateAssetConnectionRecord(assetId).pendingSyncCount =
+            normalized;
         this._emitConnectionStatus(assetId);
     }
 
@@ -1610,13 +1681,12 @@ export class CloudPlugin extends FilesystemPlugin {
         assetId: string,
         activity: CloudTransferActivity
     ): void {
-        if (
-            this._transferActivityByAssetId.has(assetId) &&
-            this._transferActivityByAssetId.get(assetId) === activity
-        ) {
+        const existing = this._assetConnectionState.get(assetId);
+        if (existing && existing.transferActivity === activity) {
             return;
         }
-        this._transferActivityByAssetId.set(assetId, activity);
+        this._getOrCreateAssetConnectionRecord(assetId).transferActivity =
+            activity;
         this._emitConnectionStatus(assetId);
     }
 
@@ -2085,26 +2155,17 @@ export class CloudPlugin extends FilesystemPlugin {
                 : 'idle';
 
         if (state.assetId) {
-            this._connectionStatusByAssetId.set(
-                state.assetId,
-                this._relayedConnectionStatus
+            const record = this._getOrCreateAssetConnectionRecord(
+                state.assetId
             );
+            record.status = this._relayedConnectionStatus;
             if (state.detail) {
-                this._connectionDetailByAssetId.set(
-                    state.assetId,
-                    state.detail
-                );
+                record.detail = state.detail;
             } else {
-                this._connectionDetailByAssetId.delete(state.assetId);
+                delete record.detail;
             }
-            this._pendingSyncCountByAssetId.set(
-                state.assetId,
-                this._relayedPendingSyncCount
-            );
-            this._transferActivityByAssetId.set(
-                state.assetId,
-                this._relayedTransferActivity
-            );
+            record.pendingSyncCount = this._relayedPendingSyncCount;
+            record.transferActivity = this._relayedTransferActivity;
         }
 
         if (
@@ -3209,15 +3270,20 @@ export class CloudPlugin extends FilesystemPlugin {
                         arrivedIds.push(glyphId);
                     }
                 }
-                // A glyph with a catch-up in flight or queued for retry
-                // stays: its rows apply to the instance its cursor was
-                // read from.
+                // A glyph with a catch-up in flight or queued for retry, or
+                // retained by the live session (pending WAL, HTTP outbox,
+                // awaiting room state, or live/draining/connecting socket)
+                // stays: its rows apply to the instance its cursor was read
+                // from.
                 const catchUpInFlightIds = this._glyphIdsWithCatchUpInFlight();
+                const sessionRetainedIds =
+                    this._liveSession?.getRetainedGlyphIds?.() ?? [];
                 const alreadyKept = new Set<string>([
                     ...result.workingIds,
                     ...result.hiddenIds,
                     ...arrivedIds,
-                    ...catchUpInFlightIds
+                    ...catchUpInFlightIds,
+                    ...sessionRetainedIds
                 ]);
                 // Also shield any resident glyph whose revision-feed stamp has
                 // arrived ahead of its body catch-up (e.g. a resurrection whose
@@ -5049,8 +5115,8 @@ export class CloudPlugin extends FilesystemPlugin {
             ? this.getConnectionTrace(activeAssetId).slice(-12)
             : [];
         const roleLabel = window.windowRole?.getRoleLabel?.() ?? 'Main';
-        const connectedAssetIds = [...this._connectionStatusByAssetId.entries()]
-            .filter(([, connectionStatus]) => connectionStatus === 'connected')
+        const connectedAssetIds = [...this._assetConnectionState.entries()]
+            .filter(([, record]) => record.status === 'connected')
             .map(([assetId]) => assetId)
             .sort();
         const workerCacheReady =

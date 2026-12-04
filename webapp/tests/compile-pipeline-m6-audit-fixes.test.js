@@ -96,12 +96,9 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
 
         test('seedYdoc, clearCache, and handleWorkerError clear queued pendingWorkerDocumentReplaces', () => {
             const { compiler } = createReadyCompiler();
-            compiler.pendingWorkerDocumentReplaces.set(
+            compiler.enqueueWorkerDocumentReplace(
                 'glyph:a',
-                new Uint8Array([1, 2, 3])
-            );
-            compiler.pendingWorkerDocumentReaders.set(
-                'glyph:a',
+                new Uint8Array([1, 2, 3]),
                 () => new Uint8Array([1, 2, 3])
             );
 
@@ -116,12 +113,9 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 data: { id: seedId, type: 'seedYdoc', success: true }
             });
             return seedPromise.then(() => {
-                compiler.pendingWorkerDocumentReplaces.set(
+                compiler.enqueueWorkerDocumentReplace(
                     'glyph:b',
-                    new Uint8Array([4, 5, 6])
-                );
-                compiler.pendingWorkerDocumentReaders.set(
-                    'glyph:b',
+                    new Uint8Array([4, 5, 6]),
                     () => new Uint8Array([4, 5, 6])
                 );
                 const clearPromise = compiler.sendMessage({
@@ -139,12 +133,9 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                     expect(compiler.workerDocumentsSeeded).toBe(false);
                     expect(compiler.workerLoadedDocumentIds.size).toBe(0);
 
-                    compiler.pendingWorkerDocumentReplaces.set(
+                    compiler.enqueueWorkerDocumentReplace(
                         'glyph:c',
-                        new Uint8Array([7, 8, 9])
-                    );
-                    compiler.pendingWorkerDocumentReaders.set(
-                        'glyph:c',
+                        new Uint8Array([7, 8, 9]),
                         () => new Uint8Array([7, 8, 9])
                     );
                     const errSpy = jest
@@ -208,7 +199,7 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 'font-core',
                 'glyph:old'
             ]);
-            fontCompilation.pendingWorkerDocumentReplaces.set(
+            fontCompilation.enqueueWorkerDocumentReplace(
                 'glyph:old',
                 new Uint8Array([1, 2])
             );
@@ -226,7 +217,7 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 fontCompilation.workerCacheDocumentReady = origReady;
                 fontCompilation.workerDocumentsSeeded = origSeeded;
                 fontCompilation.workerLoadedDocumentIds = origLoaded;
-                fontCompilation.pendingWorkerDocumentReplaces.clear();
+                fontCompilation.clearQueuedWorkerDocumentReplaces();
             }
         });
 

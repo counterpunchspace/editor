@@ -98,11 +98,39 @@ import {
 import { recordLiveTextDiagnostic } from './live-text-diagnostics';
 import type { TransactionBufferedOperation } from './patch-sync-engine';
 const console = new Logger('ChangeBridgeInit');
+export type UndoRedoLifecycleState =
+    | { kind: 'idle' }
+    | {
+          kind: 'running';
+          context: LocalUndoRedoVisualContext | null;
+      };
+
+export type CatchUpRefreshState =
+    | { kind: 'idle' }
+    | {
+          kind: 'coalescing';
+          entries: ChangeLogEntry[];
+          workerForwards: Promise<void>[];
+      };
+
 let bridgeSyncQueue: Promise<void> = Promise.resolve();
 let committedChangeRefreshQueue: Promise<void> = Promise.resolve();
 let committedChangeRefreshGeneration = 0;
-let pendingLocalUndoRedoContext: LocalUndoRedoVisualContext | null = null;
-let bridgeUndoRedoInFlight = false;
+let undoRedoLifecycleState: UndoRedoLifecycleState = { kind: 'idle' };
+let catchUpRefreshState: CatchUpRefreshState = { kind: 'idle' };
+
+export function getUndoRedoLifecycleState(): UndoRedoLifecycleState {
+    return undoRedoLifecycleState;
+}
+
+export function getCatchUpRefreshState(): CatchUpRefreshState {
+    return catchUpRefreshState;
+}
+
+function resetBridgeLifecycleStates(): void {
+    undoRedoLifecycleState = { kind: 'idle' };
+    catchUpRefreshState = { kind: 'idle' };
+}
 
 type Unsafe = ReturnType<typeof JSON.parse>;
 
@@ -116,7 +144,7 @@ function enqueueCommittedChangeRefresh(
 ): Promise<void> {
     // Any non-catch-up refresh breaks the coalescing window so later catch-ups
     // cannot merge into an earlier pending catch-up and execute out of order.
-    pendingCatchUpRefresh = null;
+    catchUpRefreshState = { kind: 'idle' };
     committedChangeRefreshGeneration += 1;
     committedChangeRefreshQueue = committedChangeRefreshQueue.then(task, task);
     return committedChangeRefreshQueue;
@@ -131,11 +159,6 @@ function isCatchUpOnlyCommittedPacket(entries: ChangeLogEntry[]): boolean {
     );
 }
 
-let pendingCatchUpRefresh: {
-    entries: ChangeLogEntry[];
-    workerForwards: Promise<void>[];
-} | null = null;
-
 /**
  * Catch-ups arrive one shard at a time (a station added elsewhere touches
  * every glyph). They all compile full, so the ones still queued behind a
@@ -145,25 +168,26 @@ function enqueueCatchUpRefresh(
     entries: ChangeLogEntry[],
     workerForwards: Promise<void>[]
 ): void {
-    if (pendingCatchUpRefresh) {
-        pendingCatchUpRefresh.entries.push(...entries);
-        pendingCatchUpRefresh.workerForwards.push(...workerForwards);
+    if (catchUpRefreshState.kind === 'coalescing') {
+        catchUpRefreshState.entries.push(...entries);
+        catchUpRefreshState.workerForwards.push(...workerForwards);
         return;
     }
-    const pending = {
+    const pending: Extract<CatchUpRefreshState, { kind: 'coalescing' }> = {
+        kind: 'coalescing',
         entries: [...entries],
         workerForwards: [...workerForwards]
     };
     enqueueCommittedChangeRefresh(() => {
-        if (pendingCatchUpRefresh === pending) {
-            pendingCatchUpRefresh = null;
+        if (catchUpRefreshState === pending) {
+            catchUpRefreshState = { kind: 'idle' };
         }
         return handleCommittedChangeRefresh(pending.entries, 'remote', {
             awaitWorkerSync: () =>
                 awaitWorkerReadyForRefresh(pending.workerForwards)
         });
     }).catch(logRefreshFailure);
-    pendingCatchUpRefresh = pending;
+    catchUpRefreshState = pending;
 }
 
 /**
@@ -3386,12 +3410,15 @@ export function runBridgeUndoRedo(
     historyTargetKey?: string | null,
     surface?: HistoryUndoSurface | null
 ): Promise<void> {
-    if (bridgeUndoRedoInFlight) {
+    if (undoRedoLifecycleState.kind === 'running') {
         return Promise.resolve();
     }
-    bridgeUndoRedoInFlight = true;
+    const runState: Extract<UndoRedoLifecycleState, { kind: 'running' }> = {
+        kind: 'running',
+        context: null
+    };
+    undoRedoLifecycleState = runState;
     return enqueueBridgeSync(async () => {
-        let activeUndoRedoContext: LocalUndoRedoVisualContext | null = null;
         try {
             await window.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
 
@@ -3448,8 +3475,7 @@ export function runBridgeUndoRedo(
                 previousWidth
             };
             const committedGenerationBefore = committedChangeRefreshGeneration;
-            activeUndoRedoContext = localUndoRedoContext;
-            pendingLocalUndoRedoContext = localUndoRedoContext;
+            runState.context = localUndoRedoContext;
 
             let appliedChange: ReturnType<PatchSyncEngine['undo']>;
             try {
@@ -3468,18 +3494,14 @@ export function runBridgeUndoRedo(
                               surface
                           );
             } catch (error) {
-                if (pendingLocalUndoRedoContext === localUndoRedoContext) {
-                    pendingLocalUndoRedoContext = null;
-                }
+                runState.context = null;
                 restoreFontInfoScroll();
                 reportRefusedEdit(error);
                 return;
             }
 
             if (!appliedChange) {
-                if (pendingLocalUndoRedoContext === localUndoRedoContext) {
-                    pendingLocalUndoRedoContext = null;
-                }
+                runState.context = null;
                 restoreFontInfoScroll();
                 return;
             }
@@ -3493,9 +3515,7 @@ export function runBridgeUndoRedo(
                 return;
             }
 
-            if (pendingLocalUndoRedoContext === localUndoRedoContext) {
-                pendingLocalUndoRedoContext = null;
-            }
+            runState.context = null;
 
             const historyItem =
                 appliedChange.historyItem as HistoryStackItem | null;
@@ -3512,13 +3532,10 @@ export function runBridgeUndoRedo(
                 localUndoRedoContext
             });
         } finally {
-            if (
-                activeUndoRedoContext &&
-                pendingLocalUndoRedoContext === activeUndoRedoContext
-            ) {
-                pendingLocalUndoRedoContext = null;
+            runState.context = null;
+            if (undoRedoLifecycleState === runState) {
+                undoRedoLifecycleState = { kind: 'idle' };
             }
-            bridgeUndoRedoInFlight = false;
         }
     });
 }
@@ -3546,8 +3563,7 @@ let activeCascadePreviewHostDispose: (() => void) | null = null;
 function destroyExisting(): void {
     resetCommittedUiRefreshCoalescer();
     resetUndoRedoContextStickyState();
-    pendingCatchUpRefresh = null;
-    pendingLocalUndoRedoContext = null;
+    resetBridgeLifecycleStates();
     activeCascadePreviewHostDispose?.();
     activeCascadePreviewHostDispose = null;
     const activeCascadePreview = (
@@ -3773,11 +3789,12 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         const localUndoRedoContext =
             !skipped &&
             context.origin === 'local' &&
-            pendingLocalUndoRedoContext
-                ? pendingLocalUndoRedoContext
+            undoRedoLifecycleState.kind === 'running' &&
+            undoRedoLifecycleState.context
+                ? undoRedoLifecycleState.context
                 : undefined;
-        if (localUndoRedoContext) {
-            pendingLocalUndoRedoContext = null;
+        if (localUndoRedoContext && undoRedoLifecycleState.kind === 'running') {
+            undoRedoLifecycleState.context = null;
         }
         const refresh = takeCommittedUiRefresh(
             entries,

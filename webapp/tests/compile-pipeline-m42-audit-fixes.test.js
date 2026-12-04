@@ -91,16 +91,16 @@ describe('Mega-Round 42 compile pipeline audit fixes', () => {
         );
 
         // Pre-existing queued replace for glyph:b should be cleared by unload.
-        fc.pendingWorkerDocumentReplaces.set(
+        fc.enqueueWorkerDocumentReplace(
             'glyph:b',
             new Uint8Array([10, 11, 12])
         );
 
         const unloadPromise = fc.unloadWorkerDocuments(['glyph:a', 'glyph:b']);
-        expect(fc.pendingWorkerDocumentReplaces.has('glyph:b')).toBe(false);
+        expect(fc.hasQueuedWorkerDocumentReplace('glyph:b')).toBe(false);
 
         // Re-schedule a replace for glyph:a while unload is waiting on `previous`.
-        fc.pendingWorkerDocumentReplaces.set(
+        fc.enqueueWorkerDocumentReplace(
             'glyph:a',
             new Uint8Array([20, 21, 22])
         );
@@ -112,13 +112,13 @@ describe('Mega-Round 42 compile pipeline audit fixes', () => {
         expect(posted).toHaveLength(2);
         expect(posted[1].type).toBe('unloadYdocDocuments');
         expect(posted[1].documentIds).toEqual(['glyph:b']);
-        expect(fc.pendingWorkerDocumentReplaces.has('glyph:a')).toBe(true);
+        expect(fc.hasQueuedWorkerDocumentReplace('glyph:a')).toBe(true);
         expect(fc.workerHoldsDocument('glyph:a')).toBe(true);
         expect(fc.workerHoldsDocument('glyph:b')).toBe(false);
 
         replySuccess(1, { removedCount: 1 });
         await unloadPromise;
-        fc.pendingWorkerDocumentReplaces.clear();
+        fc.clearQueuedWorkerDocumentReplaces();
         expect(fc.workerDocCacheState.kind).toBe('ready');
     });
 
