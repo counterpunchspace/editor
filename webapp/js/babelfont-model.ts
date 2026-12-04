@@ -5378,6 +5378,39 @@ abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
         this._parentObject = parentObject;
     }
 
+    protected get _currentData(): TData {
+        return this._data;
+    }
+
+    protected _setDataProp<K extends keyof TData & string>(
+        key: K,
+        value: TData[K]
+    ): TData[K] {
+        assertModelMutationAllowed();
+        const data = this._currentData;
+        const old = data[key];
+        data[key] = value;
+        recordAndMarkDirty(this, key, old, value);
+        return old;
+    }
+
+    protected _getLiveProp<K extends keyof TData & string>(key: K): TData[K] {
+        return getLiveMutableValue(
+            this,
+            key,
+            this._currentData[key],
+            () => this._currentData[key]
+        );
+    }
+
+    get format_specific(): Record<string, Unsafe> | undefined {
+        return getFormatSpecificValue(this);
+    }
+
+    set format_specific(value: Record<string, Unsafe> | undefined) {
+        setFormatSpecificValue(this, value);
+    }
+
     /**
      * Get the underlying JSON data for this object
      */
@@ -5446,6 +5479,10 @@ abstract class ArrayElementBase<
      */
     protected get data(): TData {
         return this._parent[this._index];
+    }
+
+    protected override get _currentData(): TData {
+        return this.data;
     }
 
     /** True when this element still indexes into `array`. */
@@ -6669,10 +6706,7 @@ export class Component extends ArrayElementBase<ComponentData, Shape> {
     }
 
     set reference(value: string) {
-        assertModelMutationAllowed();
-        const old = this.data.reference;
-        this.data.reference = value;
-        recordAndMarkDirty(this, 'reference', old, value);
+        this._setDataProp('reference', value);
         // Invalidate reverse component index when component reference changes
         const shape = this.parent();
         const drawing = shape instanceof Shape ? shape.parent() : null;
@@ -6702,19 +6736,11 @@ export class Component extends ArrayElementBase<ComponentData, Shape> {
      * component.transform.translation = [10, 0]
      */
     get transform(): Babelfont.DecomposedAffine {
-        return getLiveMutableValue(
-            this,
-            'transform',
-            this.data.transform,
-            () => this.data.transform
-        );
+        return this._getLiveProp('transform');
     }
 
     set transform(value: Babelfont.DecomposedAffine) {
-        assertModelMutationAllowed();
-        const old = this.data.transform;
-        this.data.transform = value;
-        recordAndMarkDirty(this, 'transform', old, value);
+        this._setDataProp('transform', value);
     }
 
     /**
@@ -6722,19 +6748,11 @@ export class Component extends ArrayElementBase<ComponentData, Shape> {
      * (`component.location.wght`).
      */
     get location(): DesignspaceLocation | undefined {
-        return getLiveMutableValue(
-            this,
-            'location',
-            this.data.location,
-            () => this.data.location
-        );
+        return this._getLiveProp('location');
     }
 
     set location(value: DesignspaceLocation | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.location;
-        this.data.location = value;
-        recordAndMarkDirty(this, 'location', old, value);
+        this._setDataProp('location', value);
     }
 
     /**
@@ -6802,14 +6820,6 @@ export class Component extends ArrayElementBase<ComponentData, Shape> {
      */
     hasExplicitManualAlignment(): boolean {
         return hasExplicitManualComponentAlignment(this);
-    }
-
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
     }
 
     /**
@@ -6982,10 +6992,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     }
 
     set x(value: number) {
-        assertModelMutationAllowed();
-        const old = this.data.x;
-        this.data.x = value;
-        recordAndMarkDirty(this, 'x', old, value);
+        this._setDataProp('x', value);
         const drawing = getDrawingForSelectableObject(this);
         drawing?.invalidateLayoutCache();
     }
@@ -6995,10 +7002,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     }
 
     set y(value: number) {
-        assertModelMutationAllowed();
-        const old = this.data.y;
-        this.data.y = value;
-        recordAndMarkDirty(this, 'y', old, value);
+        this._setDataProp('y', value);
         const drawing = getDrawingForSelectableObject(this);
         drawing?.invalidateLayoutCache();
     }
@@ -7008,18 +7012,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     }
 
     set name(value: string | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.name;
-        this.data.name = value;
-        recordAndMarkDirty(this, 'name', old, value);
-    }
-
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
+        this._setDataProp('name', value);
     }
 
     get [Symbol.toStringTag](): string {
@@ -7059,6 +7052,28 @@ function addGuideToOwner(
     const index = data.guides.length - 1;
     recordAddAndMarkDirty([...owner.getPath(), 'guides', index], guideData);
     return new Guide(data.guides, index, owner);
+}
+
+function getGuidesForOwner(
+    owner: Drawing | Station,
+    rawGuides: Babelfont.Guide[] | undefined,
+    cached: Guide[] | null,
+    setCached: (wrappers: Guide[]) => void,
+    readOnlyMessage: string
+): Guide[] | undefined {
+    if (!rawGuides) return undefined;
+    let wrappers = cached;
+    if (
+        !wrappers ||
+        wrappers.length !== rawGuides.length ||
+        (wrappers.length > 0 && !wrappers[0].isBoundToArray(rawGuides))
+    ) {
+        wrappers = rawGuides.map(
+            (_: Unsafe, i: number) => new Guide(rawGuides, i, owner)
+        );
+        setCached(wrappers);
+    }
+    return getReadOnlyCollectionValue(wrappers, readOnlyMessage);
 }
 
 function removeGuideFromOwner(
@@ -7194,19 +7209,11 @@ export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
      * guide.pos.y = 700
      */
     get pos(): Babelfont.Position {
-        return getLiveMutableValue(
-            this,
-            'pos',
-            this.data.pos,
-            () => this.data.pos
-        );
+        return this._getLiveProp('pos');
     }
 
     set pos(value: Babelfont.Position) {
-        assertModelMutationAllowed();
-        const old = this.data.pos;
-        this.data.pos = value;
-        recordAndMarkDirty(this, 'pos', old, value);
+        this._setDataProp('pos', value);
     }
 
     get name(): string | undefined {
@@ -7214,37 +7221,18 @@ export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
     }
 
     set name(value: string | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.name;
-        this.data.name = value;
-        recordAndMarkDirty(this, 'name', old, value);
+        this._setDataProp('name', value);
     }
 
     /**
      * RGBA color channels `r`, `g`, `b`, `a`.
      */
     get color(): Babelfont.Color | undefined {
-        return getLiveMutableValue(
-            this,
-            'color',
-            this.data.color,
-            () => this.data.color
-        );
+        return this._getLiveProp('color');
     }
 
     set color(value: Babelfont.Color | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.color;
-        this.data.color = value;
-        recordAndMarkDirty(this, 'color', old, value);
-    }
-
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
+        this._setDataProp('color', value);
     }
 
     get [Symbol.toStringTag](): string {
@@ -9899,10 +9887,7 @@ export class Drawing extends ArrayElementBase {
     }
 
     set name(value: string | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.name;
-        this.data.name = value;
-        recordAndMarkDirty(this, 'name', old, value);
+        this._setDataProp('name', value);
     }
 
     get id(): string | undefined {
@@ -9910,10 +9895,7 @@ export class Drawing extends ArrayElementBase {
     }
 
     set id(value: string | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.id;
-        this.data.id = value;
-        recordAndMarkDirty(this, 'id', old, value);
+        this._setDataProp('id', value);
     }
 
     /**
@@ -9952,35 +9934,21 @@ export class Drawing extends ArrayElementBase {
      * Smart-component location: glyph-axis tag → userspace value.
      */
     get smart_component_location(): UserspaceLocation | undefined {
-        return getLiveMutableValue(
-            this,
-            'smart_component_location',
-            this.data.smart_component_location,
-            () => this.data.smart_component_location
-        );
+        return this._getLiveProp('smart_component_location');
     }
 
     set smart_component_location(value: UserspaceLocation | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.smart_component_location;
-        this.data.smart_component_location = value;
-        recordAndMarkDirty(this, 'smart_component_location', old, value);
+        this._setDataProp('smart_component_location', value);
     }
 
     get guides(): Guide[] | undefined {
-        if (!this.data.guides) return undefined;
-        if (
-            !this._guideWrappers ||
-            this._guideWrappers.length !== this.data.guides.length ||
-            (this._guideWrappers.length > 0 &&
-                !this._guideWrappers[0].isBoundToArray(this.data.guides))
-        ) {
-            this._guideWrappers = this.data.guides.map(
-                (_: Unsafe, i: number) => new Guide(this.data.guides, i, this)
-            );
-        }
-        return getReadOnlyCollectionValue(
-            this._guideWrappers!,
+        return getGuidesForOwner(
+            this,
+            this.data.guides,
+            this._guideWrappers,
+            (wrappers) => {
+                this._guideWrappers = wrappers;
+            },
             'Drawing.guides is a read-only collection view. Use addGuide() or removeGuide() for structural edits.'
         );
     }
@@ -10179,10 +10147,7 @@ export class Drawing extends ArrayElementBase {
     }
 
     set color(value: Babelfont.Color | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.color;
-        this.data.color = value;
-        recordAndMarkDirty(this, 'color', old, value);
+        this._setDataProp('color', value);
     }
 
     get drawing_index(): number | undefined {
@@ -10190,10 +10155,7 @@ export class Drawing extends ArrayElementBase {
     }
 
     set drawing_index(value: number | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.layer_index;
-        this.data.layer_index = value;
-        recordAndMarkDirty(this, 'layer_index', old, value);
+        this._setDataProp('layer_index', value);
     }
 
     get is_background(): boolean | undefined {
@@ -10201,10 +10163,7 @@ export class Drawing extends ArrayElementBase {
     }
 
     set is_background(value: boolean | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.is_background;
-        this.data.is_background = value;
-        recordAndMarkDirty(this, 'is_background', old, value);
+        this._setDataProp('is_background', value);
     }
 
     get background_drawing_id(): string | undefined {
@@ -10212,10 +10171,7 @@ export class Drawing extends ArrayElementBase {
     }
 
     set background_drawing_id(value: string | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.background_layer_id;
-        this.data.background_layer_id = value;
-        recordAndMarkDirty(this, 'background_layer_id', old, value);
+        this._setDataProp('background_layer_id', value);
     }
 
     /**
@@ -10285,33 +10241,15 @@ export class Drawing extends ArrayElementBase {
      * (`drawing.location.wght`). Absent when the drawing sits at its station.
      */
     get location(): DesignspaceLocation | undefined {
-        return getLiveMutableValue(
-            this,
-            'location',
-            this.data.location,
-            () => this.data.location
-        );
+        return this._getLiveProp('location');
     }
 
     set location(value: DesignspaceLocation | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.location;
-        this.data.location = value;
-        recordAndMarkDirty(this, 'location', old, value);
-    }
-
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
+        this._setDataProp('location', value);
     }
 
     getPluginSetting(pluginId: string, settingId: string): unknown {
-        return pluginSettingsBag(this.format_specific)?.[pluginId]?.values?.[
-            settingId
-        ];
+        return readPluginSettingValue(this, pluginId, settingId);
     }
 
     setPluginSetting(
@@ -10319,14 +10257,7 @@ export class Drawing extends ArrayElementBase {
         settingId: string,
         value: unknown
     ): void {
-        withBridgeTransaction(
-            'Change plugin setting',
-            'model-edit',
-            null,
-            () => {
-                writePluginSettingValue(this, pluginId, settingId, value);
-            }
-        );
+        writePluginSettingInTransaction(this, pluginId, settingId, value);
     }
 
     /**
@@ -12375,10 +12306,7 @@ export class Glyph extends ArrayElementBase {
     }
 
     set production_name(value: string | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.production_name;
-        this.data.production_name = value;
-        recordAndMarkDirty(this, 'production_name', old, value);
+        this._setDataProp('production_name', value);
     }
 
     get category(): Babelfont.GlyphCategory {
@@ -12398,12 +12326,7 @@ export class Glyph extends ArrayElementBase {
     }
 
     get codepoints(): number[] | undefined {
-        return getLiveMutableValue(
-            this,
-            'codepoints',
-            this.data.codepoints,
-            () => this.data.codepoints
-        );
+        return this._getLiveProp('codepoints');
     }
 
     set codepoints(value: number[] | undefined) {
@@ -12756,10 +12679,7 @@ export class Glyph extends ArrayElementBase {
     }
 
     set exported(value: boolean | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.exported;
-        this.data.exported = value;
-        recordAndMarkDirty(this, 'exported', old, value);
+        this._setDataProp('exported', value);
     }
 
     get direction(): Babelfont.Direction | undefined {
@@ -12767,18 +12687,7 @@ export class Glyph extends ArrayElementBase {
     }
 
     set direction(value: Babelfont.Direction | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.direction;
-        this.data.direction = value;
-        recordAndMarkDirty(this, 'direction', old, value);
-    }
-
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
+        this._setDataProp('direction', value);
     }
 
     /**
@@ -13506,19 +13415,11 @@ export class Axis extends ArrayElementBase {
      * (`axis.name.dflt`). Do not use `.get()`.
      */
     get name(): Babelfont.I18NDictionary {
-        return getLiveMutableValue(
-            this,
-            'name',
-            this.data.name,
-            () => this.data.name
-        );
+        return this._getLiveProp('name');
     }
 
     set name(value: Babelfont.I18NDictionary) {
-        assertModelMutationAllowed();
-        const old = this.data.name;
-        this.data.name = value;
-        recordAndMarkDirty(this, 'name', old, value);
+        this._setDataProp('name', value);
     }
 
     get tag(): string {
@@ -13526,10 +13427,7 @@ export class Axis extends ArrayElementBase {
     }
 
     set tag(value: string) {
-        assertModelMutationAllowed();
-        const old = this.data.tag;
-        this.data.tag = value;
-        recordAndMarkDirty(this, 'tag', old, value);
+        this._setDataProp('tag', value);
     }
 
     get id(): string {
@@ -13537,10 +13435,7 @@ export class Axis extends ArrayElementBase {
     }
 
     set id(value: string) {
-        assertModelMutationAllowed();
-        const old = this.data.id;
-        this.data.id = value;
-        recordAndMarkDirty(this, 'id', old, value);
+        this._setDataProp('id', value);
     }
 
     get min(): number | undefined {
@@ -13548,10 +13443,7 @@ export class Axis extends ArrayElementBase {
     }
 
     set min(value: number | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.min;
-        this.data.min = value;
-        recordAndMarkDirty(this, 'min', old, value);
+        this._setDataProp('min', value);
     }
 
     get max(): number | undefined {
@@ -13559,10 +13451,7 @@ export class Axis extends ArrayElementBase {
     }
 
     set max(value: number | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.max;
-        this.data.max = value;
-        recordAndMarkDirty(this, 'max', old, value);
+        this._setDataProp('max', value);
     }
 
     get default(): number | undefined {
@@ -13570,29 +13459,18 @@ export class Axis extends ArrayElementBase {
     }
 
     set default(value: number | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.default;
-        this.data.default = value;
-        recordAndMarkDirty(this, 'default', old, value);
+        this._setDataProp('default', value);
     }
 
     /**
      * avar mapping: list of `[userspace, designspace]` coordinate pairs.
      */
     get map(): [number, number][] | undefined {
-        return getLiveMutableValue(
-            this,
-            'map',
-            this.data.map,
-            () => this.data.map
-        );
+        return this._getLiveProp('map');
     }
 
     set map(value: [number, number][] | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.map;
-        this.data.map = value;
-        recordAndMarkDirty(this, 'map', old, value);
+        this._setDataProp('map', value);
     }
 
     get hidden(): boolean | undefined {
@@ -13600,34 +13478,15 @@ export class Axis extends ArrayElementBase {
     }
 
     set hidden(value: boolean | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.hidden;
-        this.data.hidden = value;
-        recordAndMarkDirty(this, 'hidden', old, value);
+        this._setDataProp('hidden', value);
     }
 
     get values(): number[] | undefined {
-        return getLiveMutableValue(
-            this,
-            'values',
-            this.data.values,
-            () => this.data.values
-        );
+        return this._getLiveProp('values');
     }
 
     set values(value: number[] | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.values;
-        this.data.values = value;
-        recordAndMarkDirty(this, 'values', old, value);
-    }
-
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
+        this._setDataProp('values', value);
     }
 
     get [Symbol.toStringTag](): string {
@@ -13655,19 +13514,11 @@ export class Station extends ArrayElementBase {
      * (`station.name.dflt`). Do not use `.get()`.
      */
     get name(): Babelfont.I18NDictionary {
-        return getLiveMutableValue(
-            this,
-            'name',
-            this.data.name,
-            () => this.data.name
-        );
+        return this._getLiveProp('name');
     }
 
     set name(value: Babelfont.I18NDictionary) {
-        assertModelMutationAllowed();
-        const old = this.data.name;
-        this.data.name = value;
-        recordAndMarkDirty(this, 'name', old, value);
+        this._setDataProp('name', value);
     }
 
     get id(): string {
@@ -13675,10 +13526,7 @@ export class Station extends ArrayElementBase {
     }
 
     set id(value: string) {
-        assertModelMutationAllowed();
-        const old = this.data.id;
-        this.data.id = value;
-        recordAndMarkDirty(this, 'id', old, value);
+        this._setDataProp('id', value);
     }
 
     /**
@@ -13689,35 +13537,21 @@ export class Station extends ArrayElementBase {
      * print(station.location.wght)
      */
     get location(): DesignspaceLocation | undefined {
-        return getLiveMutableValue(
-            this,
-            'location',
-            this.data.location,
-            () => this.data.location
-        );
+        return this._getLiveProp('location');
     }
 
     set location(value: DesignspaceLocation | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.location;
-        this.data.location = value;
-        recordAndMarkDirty(this, 'location', old, value);
+        this._setDataProp('location', value);
     }
 
     get guides(): Guide[] | undefined {
-        if (!this.data.guides) return undefined;
-        if (
-            !this._guideWrappers ||
-            this._guideWrappers.length !== this.data.guides.length ||
-            (this._guideWrappers.length > 0 &&
-                !this._guideWrappers[0].isBoundToArray(this.data.guides))
-        ) {
-            this._guideWrappers = this.data.guides.map(
-                (_: Unsafe, i: number) => new Guide(this.data.guides, i, this)
-            );
-        }
-        return getReadOnlyCollectionValue(
-            this._guideWrappers!,
+        return getGuidesForOwner(
+            this,
+            this.data.guides,
+            this._guideWrappers,
+            (wrappers) => {
+                this._guideWrappers = wrappers;
+            },
             'Station.guides is a read-only collection view. Use addGuide() or removeGuide() for structural edits.'
         );
     }
@@ -13764,19 +13598,11 @@ export class Station extends ArrayElementBase {
      * station.metrics.Ascender = 800
      */
     get metrics(): StationMetrics {
-        return getLiveMutableValue(
-            this,
-            'metrics',
-            this.data.metrics,
-            () => this.data.metrics
-        );
+        return this._getLiveProp('metrics');
     }
 
     set metrics(value: StationMetrics) {
-        assertModelMutationAllowed();
-        const old = this.data.metrics;
-        this.data.metrics = value;
-        recordAndMarkDirty(this, 'metrics', old, value);
+        this._setDataProp('metrics', value);
     }
 
     /**
@@ -13786,12 +13612,7 @@ export class Station extends ArrayElementBase {
      * station.kerning["A:V"] = -80
      */
     get kerning(): Record<string, number> {
-        return getLiveMutableValue(
-            this,
-            'kerning',
-            this.data.kerning,
-            () => this.data.kerning
-        );
+        return this._getLiveProp('kerning');
     }
 
     set kerning(value: Record<string, number>) {
@@ -13843,12 +13664,7 @@ export class Station extends ArrayElementBase {
      * station.kerning_rtl["reh-ar:alef-ar"] = -80
      */
     get kerning_rtl(): Record<string, number> {
-        return getLiveMutableValue(
-            this,
-            'kerning_rtl',
-            this.data.kerning_rtl,
-            () => this.data.kerning_rtl
-        );
+        return this._getLiveProp('kerning_rtl');
     }
 
     set kerning_rtl(value: Record<string, number>) {
@@ -13864,27 +13680,11 @@ export class Station extends ArrayElementBase {
      * belong on `metrics`, not here.
      */
     get custom_ot_values(): Babelfont.CustomOTValues | undefined {
-        return getLiveMutableValue(
-            this,
-            'custom_ot_values',
-            this.data.custom_ot_values,
-            () => this.data.custom_ot_values
-        );
+        return this._getLiveProp('custom_ot_values');
     }
 
     set custom_ot_values(value: Babelfont.CustomOTValues | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.custom_ot_values;
-        this.data.custom_ot_values = value;
-        recordAndMarkDirty(this, 'custom_ot_values', old, value);
-    }
-
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
+        this._setDataProp('custom_ot_values', value);
     }
 
     async reinterpolateDrawings(): Promise<void> {
@@ -13969,10 +13769,7 @@ export class Instance extends ArrayElementBase {
     }
 
     set id(value: string) {
-        assertModelMutationAllowed();
-        const old = this.data.id;
-        this.data.id = value;
-        recordAndMarkDirty(this, 'id', old, value);
+        this._setDataProp('id', value);
     }
 
     /**
@@ -13980,19 +13777,11 @@ export class Instance extends ArrayElementBase {
      * (`instance.name.dflt`). Do not use `.get()`.
      */
     get name(): Babelfont.I18NDictionary {
-        return getLiveMutableValue(
-            this,
-            'name',
-            this.data.name,
-            () => this.data.name
-        );
+        return this._getLiveProp('name');
     }
 
     set name(value: Babelfont.I18NDictionary) {
-        assertModelMutationAllowed();
-        const old = this.data.name;
-        this.data.name = value;
-        recordAndMarkDirty(this, 'name', old, value);
+        this._setDataProp('name', value);
     }
 
     /**
@@ -14000,19 +13789,11 @@ export class Instance extends ArrayElementBase {
      * (`instance.location.wght`).
      */
     get location(): DesignspaceLocation | undefined {
-        return getLiveMutableValue(
-            this,
-            'location',
-            this.data.location,
-            () => this.data.location
-        );
+        return this._getLiveProp('location');
     }
 
     set location(value: DesignspaceLocation | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.location;
-        this.data.location = value;
-        recordAndMarkDirty(this, 'location', old, value);
+        this._setDataProp('location', value);
     }
 
     /**
@@ -14021,19 +13802,11 @@ export class Instance extends ArrayElementBase {
      * `.get()`.
      */
     get custom_names(): Babelfont.Names {
-        return getLiveMutableValue(
-            this,
-            'custom_names',
-            this.data.custom_names,
-            () => this.data.custom_names
-        );
+        return this._getLiveProp('custom_names');
     }
 
     set custom_names(value: Babelfont.Names) {
-        assertModelMutationAllowed();
-        const old = this.data.custom_names;
-        this.data.custom_names = value;
-        recordAndMarkDirty(this, 'custom_names', old, value);
+        this._setDataProp('custom_names', value);
     }
 
     get variable(): boolean | undefined {
@@ -14041,10 +13814,7 @@ export class Instance extends ArrayElementBase {
     }
 
     set variable(value: boolean | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.variable;
-        this.data.variable = value;
-        recordAndMarkDirty(this, 'variable', old, value);
+        this._setDataProp('variable', value);
     }
 
     get linked_style(): string | undefined {
@@ -14052,18 +13822,7 @@ export class Instance extends ArrayElementBase {
     }
 
     set linked_style(value: string | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.linked_style;
-        this.data.linked_style = value;
-        recordAndMarkDirty(this, 'linked_style', old, value);
-    }
-
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
+        this._setDataProp('linked_style', value);
     }
 
     get [Symbol.toStringTag](): string {
@@ -14213,6 +13972,27 @@ function pluginValuesBag(
     ).values;
 }
 
+function readPluginSettingValue(
+    owner: ModelBase,
+    pluginId: string,
+    settingId: string
+): unknown {
+    return pluginSettingsBag(owner.format_specific)?.[pluginId]?.values?.[
+        settingId
+    ];
+}
+
+function writePluginSettingInTransaction(
+    owner: Font | Drawing,
+    pluginId: string,
+    settingId: string,
+    value: unknown
+): void {
+    withBridgeTransaction('Change plugin setting', 'model-edit', null, () => {
+        writePluginSettingValue(owner, pluginId, settingId, value);
+    });
+}
+
 export function writePluginSettingValue(
     owner: { format_specific?: Record<string, Unsafe> | undefined },
     pluginId: string,
@@ -14283,26 +14063,15 @@ export class Font extends ModelBase {
     }
 
     set upm(value: number) {
-        assertModelMutationAllowed();
-        const old = this._data.upm;
-        this._data.upm = value;
-        recordAndMarkDirty(this, 'upm', old, value);
+        this._setDataProp('upm', value);
     }
 
     get version(): [number, number] {
-        return getLiveMutableValue(
-            this,
-            'version',
-            this._data.version,
-            () => this._data.version
-        );
+        return this._getLiveProp('version');
     }
 
     set version(value: [number, number]) {
-        assertModelMutationAllowed();
-        const old = this._data.version;
-        this._data.version = value;
-        recordAndMarkDirty(this, 'version', old, value);
+        this._setDataProp('version', value);
     }
 
     get axes(): Axis[] | undefined {
@@ -15447,10 +15216,7 @@ export class Font extends ModelBase {
     }
 
     set note(value: string | undefined) {
-        assertModelMutationAllowed();
-        const old = this._data.note;
-        this._data.note = value;
-        recordAndMarkDirty(this, 'note', old, value);
+        this._setDataProp('note', value);
     }
 
     get date(): string {
@@ -15458,10 +15224,7 @@ export class Font extends ModelBase {
     }
 
     set date(value: string) {
-        assertModelMutationAllowed();
-        const old = this._data.date;
-        this._data.date = value;
-        recordAndMarkDirty(this, 'date', old, value);
+        this._setDataProp('date', value);
     }
 
     /**
@@ -15479,19 +15242,11 @@ export class Font extends ModelBase {
      * font.names.family_name.dflt = "My Family"
      */
     get names(): Babelfont.Names {
-        return getLiveMutableValue(
-            this,
-            'names',
-            this._data.names,
-            () => this._data.names
-        );
+        return this._getLiveProp('names');
     }
 
     set names(value: Babelfont.Names) {
-        assertModelMutationAllowed();
-        const old = this._data.names;
-        this._data.names = value;
-        recordAndMarkDirty(this, 'names', old, value);
+        this._setDataProp('names', value);
     }
 
     /**
@@ -15507,19 +15262,11 @@ export class Font extends ModelBase {
      * font.custom_ot_values.os2_us_weight_class = 400
      */
     get custom_ot_values(): Babelfont.CustomOTValues | undefined {
-        return getLiveMutableValue(
-            this,
-            'custom_ot_values',
-            this._data.custom_ot_values,
-            () => this._data.custom_ot_values
-        );
+        return this._getLiveProp('custom_ot_values');
     }
 
     set custom_ot_values(value: Babelfont.CustomOTValues | undefined) {
-        assertModelMutationAllowed();
-        const old = this._data.custom_ot_values;
-        this._data.custom_ot_values = value;
-        recordAndMarkDirty(this, 'custom_ot_values', old, value);
+        this._setDataProp('custom_ot_values', value);
     }
 
     /**
@@ -15528,21 +15275,13 @@ export class Font extends ModelBase {
      */
     get variation_sequences():
         Record<number, Record<number, string>> | undefined {
-        return getLiveMutableValue(
-            this,
-            'variation_sequences',
-            this._data.variation_sequences,
-            () => this._data.variation_sequences
-        );
+        return this._getLiveProp('variation_sequences');
     }
 
     set variation_sequences(
         value: Record<number, Record<number, string>> | undefined
     ) {
-        assertModelMutationAllowed();
-        const old = this._data.variation_sequences;
-        this._data.variation_sequences = value;
-        recordAndMarkDirty(this, 'variation_sequences', old, value);
+        this._setDataProp('variation_sequences', value);
     }
 
     /**
@@ -15563,10 +15302,7 @@ export class Font extends ModelBase {
     }
 
     set features(value: Babelfont.Features) {
-        assertModelMutationAllowed();
-        const old = this._data.features;
-        this._data.features = value;
-        recordAndMarkDirty(this, 'features', old, value);
+        this._setDataProp('features', value);
     }
 
     /**
@@ -15574,19 +15310,11 @@ export class Font extends ModelBase {
      * → glyph names. Generally keyed by the glyph's *right-side* profile.
      */
     get first_kern_groups(): Record<string, string[]> | undefined {
-        return getLiveMutableValue(
-            this,
-            'first_kern_groups',
-            this._data.first_kern_groups,
-            () => this._data.first_kern_groups
-        );
+        return this._getLiveProp('first_kern_groups');
     }
 
     set first_kern_groups(value: Record<string, string[]> | undefined) {
-        assertModelMutationAllowed();
-        const old = this._data.first_kern_groups;
-        this._data.first_kern_groups = value;
-        recordAndMarkDirty(this, 'first_kern_groups', old, value);
+        const old = this._setDataProp('first_kern_groups', value);
         if (suppressModelRecordingDepth === 0) {
             const changed = collectChangedKerningGroupMembers(old, value);
             if (changed.size > 0) {
@@ -15603,19 +15331,11 @@ export class Font extends ModelBase {
      * → glyph names. Generally keyed by the glyph's *left-side* profile.
      */
     get second_kern_groups(): Record<string, string[]> | undefined {
-        return getLiveMutableValue(
-            this,
-            'second_kern_groups',
-            this._data.second_kern_groups,
-            () => this._data.second_kern_groups
-        );
+        return this._getLiveProp('second_kern_groups');
     }
 
     set second_kern_groups(value: Record<string, string[]> | undefined) {
-        assertModelMutationAllowed();
-        const old = this._data.second_kern_groups;
-        this._data.second_kern_groups = value;
-        recordAndMarkDirty(this, 'second_kern_groups', old, value);
+        const old = this._setDataProp('second_kern_groups', value);
         if (suppressModelRecordingDepth === 0) {
             const changed = collectChangedKerningGroupMembers(old, value);
             if (changed.size > 0) {
@@ -15627,22 +15347,12 @@ export class Font extends ModelBase {
         }
     }
 
-    get format_specific(): Record<string, Unsafe> | undefined {
-        return getFormatSpecificValue(this);
-    }
-
-    set format_specific(value: Record<string, Unsafe> | undefined) {
-        setFormatSpecificValue(this, value);
-    }
-
     /**
      * Read one font-scoped plugin setting. Missing and invalid values return
      * `undefined` so the caller can use the plugin default.
      */
     getPluginSetting(pluginId: string, settingId: string): unknown {
-        return pluginSettingsBag(this.format_specific)?.[pluginId]?.values?.[
-            settingId
-        ];
+        return readPluginSettingValue(this, pluginId, settingId);
     }
 
     /**
@@ -15653,14 +15363,7 @@ export class Font extends ModelBase {
         settingId: string,
         value: unknown
     ): void {
-        withBridgeTransaction(
-            'Change plugin setting',
-            'model-edit',
-            null,
-            () => {
-                writePluginSettingValue(this, pluginId, settingId, value);
-            }
-        );
+        writePluginSettingInTransaction(this, pluginId, settingId, value);
     }
 
     /**
@@ -15705,10 +15408,7 @@ export class Font extends ModelBase {
     }
 
     set source(value: string | null) {
-        assertModelMutationAllowed();
-        const old = this._data.source;
-        this._data.source = value;
-        recordAndMarkDirty(this, 'source', old, value);
+        this._setDataProp('source', value);
     }
 
     /**

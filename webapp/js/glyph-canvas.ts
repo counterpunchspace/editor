@@ -148,6 +148,7 @@ let latestOpenSessionId: string | null = null;
 function syncLatestOpenSessionId(event: Event): void {
     const detail = (event as CustomEvent).detail;
     latestOpenSessionId = detail?.openSessionId || null;
+    window.glyphCanvas?.cancelLiveKerningPreview?.();
 }
 
 function syncLatestOpenSessionIdFromLifecycle(event: Event): void {
@@ -156,6 +157,7 @@ function syncLatestOpenSessionIdFromLifecycle(event: Event): void {
         return;
     }
     latestOpenSessionId = detail?.openSessionId || null;
+    window.glyphCanvas?.cancelLiveKerningPreview?.();
 }
 
 function isPlainNumericInputValue(value: string): boolean {
@@ -362,6 +364,36 @@ interface TextModeKerningWrite {
     context: TextModeKerningContext;
     focusCanvas: boolean;
 }
+
+type LiveKerningPreviewSession = {
+    writeKey: string;
+    context: TextModeKerningContext;
+    station: Station;
+    firstKey: string;
+    secondKey: string;
+    isRTL: boolean;
+    isDrag: boolean;
+    focusCanvas: boolean;
+    targetValue: number;
+    inFlightValue: number;
+    shapedValue: number;
+    lastPropertyPanelUpdateAt: number;
+};
+
+type LiveKerningPreviewState =
+    | { kind: 'idle' }
+    | {
+          kind: 'awaiting-commit';
+          session: LiveKerningPreviewSession;
+          commitTimer: number | null;
+      }
+    | {
+          kind: 'compiling';
+          session: LiveKerningPreviewSession;
+          dirty: boolean;
+          commitTimer: number | null;
+          fallbackTimer: number;
+      };
 
 function getTextModeKerningPairKey(
     firstKey: string,
@@ -1189,24 +1221,7 @@ class GlyphCanvas {
         /** The value the shaped text shows (the last compiled write). */
         shaped: number;
     } | null = null;
-    private _liveKerningPreview: {
-        writeKey: string;
-        context: TextModeKerningContext;
-        station: Station;
-        firstKey: string;
-        secondKey: string;
-        isRTL: boolean;
-        isDrag: boolean;
-        focusCanvas: boolean;
-        targetValue: number;
-        inFlightValue: number;
-        shapedValue: number;
-        compileInFlight: boolean;
-        dirtyWhileInFlight: boolean;
-        commitTimer: number | null;
-        fallbackTimer: number | null;
-        lastPropertyPanelUpdateAt: number;
-    } | null = null;
+    private _liveKerningPreview: LiveKerningPreviewState = { kind: 'idle' };
     /**
      * Kerning writes wait for the compile of the previous one, so a held
      * key or a drag renders every step instead of queueing commits.
@@ -1355,13 +1370,12 @@ class GlyphCanvas {
      * Copy selected overview glyphs as Counterpunch JSON (whole-glyph payload)
      * plus SVG of paths from each glyph's first foreground drawing.
      */
-    private copySelectedOverviewGlyphsToClipboard(
+    private writePreparedOverviewGlyphsToClipboard(
+        prepared: NonNullable<
+            ReturnType<GlyphCanvas['prepareOverviewGlyphsClipboardWrite']>
+        >,
         event?: ClipboardEvent | null
     ): boolean {
-        const prepared = this.prepareOverviewGlyphsClipboardWrite();
-        if (!prepared) {
-            return false;
-        }
         if (event) {
             if (!event.clipboardData) {
                 return false;
@@ -1374,6 +1388,19 @@ class GlyphCanvas {
                 prepared.svgPaths,
                 prepared.fontraOptions
             );
+        }
+        return true;
+    }
+
+    private copySelectedOverviewGlyphsToClipboard(
+        event?: ClipboardEvent | null
+    ): boolean {
+        const prepared = this.prepareOverviewGlyphsClipboardWrite();
+        if (
+            !prepared ||
+            !this.writePreparedOverviewGlyphsToClipboard(prepared, event)
+        ) {
+            return false;
         }
         void writeClipboardDocumentAsync(
             prepared.document,
@@ -1590,21 +1617,13 @@ class GlyphCanvas {
         event?: ClipboardEvent | null
     ): Promise<boolean> {
         const prepared = this.prepareOverviewGlyphsClipboardWrite();
-        if (!prepared) {
+        if (
+            !prepared ||
+            !this.writePreparedOverviewGlyphsToClipboard(prepared, event)
+        ) {
             return false;
         }
         if (event) {
-            if (!event.clipboardData) {
-                return false;
-            }
-            event.preventDefault();
-            event.stopPropagation();
-            writeClipboardDocumentToDataTransfer(
-                event.clipboardData,
-                prepared.document,
-                prepared.svgPaths,
-                prepared.fontraOptions
-            );
             void writeClipboardDocumentAsync(
                 prepared.document,
                 prepared.svgPaths,
@@ -3426,7 +3445,7 @@ class GlyphCanvas {
             (reason?: string, options?: { skipRender?: boolean }) => {
                 if (
                     !options?.skipRender ||
-                    (!this._liveKerningPreview &&
+                    (this._liveKerningPreview.kind === 'idle' &&
                         !this.outlineEditor.draggingSomething)
                 ) {
                     this.updatePropertyPanel();
@@ -7740,75 +7759,67 @@ class GlyphCanvas {
         );
     }
 
-    private async commitAnchorPositionPropertyPanelValue(
-        field: AnchorPositionField,
-        value: string
+    private async commitNumericPropertyPanelEdit(
+        value: string,
+        label: string,
+        compileChangeSource: string,
+        applyToDrawing: (
+            drawing: Drawing,
+            numericValue: number
+        ) => boolean | null,
+        finalize: (
+            affectedGlyphNames: string[],
+            drawingId: string | null
+        ) => Promise<void>
     ): Promise<void> {
         if (this.outlineEditor.draggingSomething) {
             return;
         }
-
         const drawing = this.getCurrentEditingDrawingModel();
         if (!drawing) {
             return;
         }
-
         const trimmedValue = value.trim();
         if (!isPlainNumericInputValue(trimmedValue)) {
             this.updatePropertyPanel();
             return;
         }
-
         const numericValue = Number(trimmedValue);
-        const selectedAnchors = this.getSelectedAnchorModels(drawing);
-        if (selectedAnchors.length === 0) {
-            return;
-        }
-
         let changed = false;
         const affectedGlyphNames = new Set<string>();
-        window.patchSyncEngine?.beginTransaction('Set anchor position', null, {
-            compileChangeSource: 'keyboard-anchor',
+        window.patchSyncEngine?.beginTransaction(label, null, {
+            compileChangeSource,
             compileEditType: null
         });
+        let applied: boolean | null = null;
         try {
-            for (const anchor of selectedAnchors) {
-                if (field === 'x') {
-                    if (Math.abs(anchor.x - numericValue) > 0.000001) {
-                        anchor.x = numericValue;
-                        changed = true;
-                    }
-                } else if (Math.abs(anchor.y - numericValue) > 0.000001) {
-                    anchor.y = numericValue;
-                    changed = true;
-                }
+            applied = applyToDrawing(drawing, numericValue);
+            if (applied) {
+                changed = true;
             }
-
-            const glyphName = drawing.parent()?.name;
-            if (glyphName) {
-                affectedGlyphNames.add(glyphName);
-                for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                    new Set([glyphName])
-                ) || []) {
-                    affectedGlyphNames.add(affectedGlyphName);
+            if (applied !== null) {
+                const glyphName = drawing.parent()?.name;
+                if (glyphName) {
+                    affectedGlyphNames.add(glyphName);
+                    for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
+                        new Set([glyphName])
+                    ) || []) {
+                        affectedGlyphNames.add(affectedGlyphName);
+                    }
                 }
             }
         } finally {
             window.patchSyncEngine?.endTransaction();
         }
-
-        if (!changed) {
-            this.updatePropertyPanel();
+        if (applied === null) {
             return;
         }
-
         const glyphName = drawing.parent()?.name;
-        if (!glyphName) {
+        if (!changed || !glyphName) {
             this.updatePropertyPanel();
             return;
         }
-
-        await this.finalizeAnchorPropertyPanelMutation(
+        await finalize(
             Array.from(
                 affectedGlyphNames.size > 0
                     ? affectedGlyphNames
@@ -7818,96 +7829,78 @@ class GlyphCanvas {
         );
     }
 
+    private async commitAnchorPositionPropertyPanelValue(
+        field: AnchorPositionField,
+        value: string
+    ): Promise<void> {
+        await this.commitNumericPropertyPanelEdit(
+            value,
+            'Set anchor position',
+            'keyboard-anchor',
+            (drawing, numericValue) => {
+                const selectedAnchors = this.getSelectedAnchorModels(drawing);
+                if (selectedAnchors.length === 0) {
+                    return null;
+                }
+                let changed = false;
+                for (const anchor of selectedAnchors) {
+                    if (Math.abs(anchor[field] - numericValue) > 0.000001) {
+                        anchor[field] = numericValue;
+                        changed = true;
+                    }
+                }
+                return changed;
+            },
+            (affectedGlyphNames, drawingId) =>
+                this.finalizeAnchorPropertyPanelMutation(
+                    affectedGlyphNames,
+                    drawingId
+                )
+        );
+    }
+
     private async commitComponentTransformPropertyPanelValue(
         field: ComponentTransformField,
         value: string
     ): Promise<void> {
-        // During canvas drag operations, transform changes are already tracked
-        // by the drag transaction in OutlineEditor. Avoid creating a second
-        // history item from property-panel blur/change events.
-        if (this.outlineEditor.draggingSomething) {
-            return;
-        }
-
-        const drawing = this.getCurrentEditingDrawingModel();
-        if (!drawing) {
-            return;
-        }
-
-        const trimmedValue = value.trim();
-        if (!isPlainNumericInputValue(trimmedValue)) {
-            this.updatePropertyPanel();
-            return;
-        }
-
-        const numericValue = Number(trimmedValue);
-        const selectedComponents = this.getSelectedComponentModels(drawing);
-        if (selectedComponents.length === 0) {
-            return;
-        }
-
-        if (
-            (field === 'translateX' || field === 'translateY') &&
-            !this.canEditSelectedComponentTranslation(
-                drawing,
-                selectedComponents
-            )
-        ) {
-            this.updatePropertyPanel();
-            return;
-        }
-
-        let changed = false;
-        const affectedGlyphNames = new Set<string>();
-        window.patchSyncEngine?.beginTransaction(
+        await this.commitNumericPropertyPanelEdit(
+            value,
             'Set component transform',
-            null,
-            { compileChangeSource: 'keyboard-outline', compileEditType: null }
-        );
-        try {
-            for (const component of selectedComponents) {
+            'keyboard-outline',
+            (drawing, numericValue) => {
+                const selectedComponents =
+                    this.getSelectedComponentModels(drawing);
+                if (selectedComponents.length === 0) {
+                    return null;
+                }
                 if (
-                    this.setComponentTransformFieldValue(
-                        component,
-                        field,
-                        numericValue
+                    (field === 'translateX' || field === 'translateY') &&
+                    !this.canEditSelectedComponentTranslation(
+                        drawing,
+                        selectedComponents
                     )
                 ) {
-                    changed = true;
+                    return false;
                 }
-            }
-
-            const glyphName = drawing.parent()?.name;
-            if (glyphName) {
-                affectedGlyphNames.add(glyphName);
-                for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                    new Set([glyphName])
-                ) || []) {
-                    affectedGlyphNames.add(affectedGlyphName);
+                let changed = false;
+                for (const component of selectedComponents) {
+                    if (
+                        this.setComponentTransformFieldValue(
+                            component,
+                            field,
+                            numericValue
+                        )
+                    ) {
+                        changed = true;
+                    }
                 }
-            }
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
-
-        if (!changed) {
-            this.updatePropertyPanel();
-            return;
-        }
-
-        const glyphName = drawing.parent()?.name;
-        if (!glyphName) {
-            this.updatePropertyPanel();
-            return;
-        }
-
-        await this.finalizeComponentPropertyPanelMutation(
-            Array.from(
-                affectedGlyphNames.size > 0
-                    ? affectedGlyphNames
-                    : new Set([glyphName])
-            ),
-            drawing.id ?? null
+                return changed;
+            },
+            (affectedGlyphNames, drawingId) =>
+                this.finalizeComponentPropertyPanelMutation(
+                    affectedGlyphNames,
+                    drawingId
+                )
         );
     }
 
@@ -9378,9 +9371,10 @@ class GlyphCanvas {
         // is waiting, so no step of a held key is lost.
         const writeKey = this.getTextModeKerningWriteKey(context);
         if (this.canUseLiveKerningOverlay()) {
+            const activeSession = this.getActiveLiveKerningSession();
             const currentValue =
-                (this._liveKerningPreview?.writeKey === writeKey
-                    ? this._liveKerningPreview.targetValue
+                (activeSession?.writeKey === writeKey
+                    ? activeSession.targetValue
                     : null) ??
                 context.selectedValue ??
                 0;
@@ -9411,6 +9405,12 @@ class GlyphCanvas {
         );
     }
 
+    private getActiveLiveKerningSession(): LiveKerningPreviewSession | null {
+        return this._liveKerningPreview.kind === 'idle'
+            ? null
+            : this._liveKerningPreview.session;
+    }
+
     private pushLiveKerningPreview(
         writeKey: string,
         nextValue: number,
@@ -9426,15 +9426,16 @@ class GlyphCanvas {
         }
 
         if (
-            this._liveKerningPreview &&
-            this._liveKerningPreview.writeKey !== writeKey
+            this._liveKerningPreview.kind !== 'idle' &&
+            this._liveKerningPreview.session.writeKey !== writeKey
         ) {
             this.commitLiveKerningPreview();
         }
 
-        if (!this._liveKerningPreview) {
+        let session: LiveKerningPreviewSession;
+        if (this._liveKerningPreview.kind === 'idle') {
             const initialShaped = context.selectedValue ?? 0;
-            this._liveKerningPreview = {
+            session = {
                 writeKey,
                 context,
                 station: context.station,
@@ -9446,102 +9447,125 @@ class GlyphCanvas {
                 targetValue: nextValue,
                 inFlightValue: initialShaped,
                 shapedValue: initialShaped,
-                compileInFlight: false,
-                dirtyWhileInFlight: false,
-                commitTimer: null,
-                fallbackTimer: null,
                 lastPropertyPanelUpdateAt: 0
             };
+            this._liveKerningPreview = {
+                kind: 'awaiting-commit',
+                session,
+                commitTimer: null
+            };
         } else {
-            this._liveKerningPreview.context = context;
-            this._liveKerningPreview.targetValue = nextValue;
-            this._liveKerningPreview.isDrag =
-                this._liveKerningPreview.isDrag || options.isDrag;
-            this._liveKerningPreview.focusCanvas =
-                this._liveKerningPreview.focusCanvas || options.focusCanvas;
+            session = this._liveKerningPreview.session;
+            session.context = context;
+            session.targetValue = nextValue;
+            session.isDrag = session.isDrag || options.isDrag;
+            session.focusCanvas = session.focusCanvas || options.focusCanvas;
         }
 
-        const preview = this._liveKerningPreview;
         const pairKey = getTextModeKerningPairKey(
-            preview.firstKey,
-            preview.secondKey
+            session.firstKey,
+            session.secondKey
         );
         this.textModeKerningDraftPairKey = pairKey;
         this.textModeKerningDraftScopeKey =
             this.getTextModeKerningDraftScopeKey(
-                preview.station.id || null,
-                preview.isRTL
+                session.station.id || null,
+                session.isRTL
             );
         this.textModeKerningDraftValue = String(nextValue);
 
         if (!options.isDrag) {
-            if (preview.commitTimer !== null) {
-                window.clearTimeout(preview.commitTimer);
+            if (this._liveKerningPreview.commitTimer !== null) {
+                window.clearTimeout(this._liveKerningPreview.commitTimer);
             }
-            preview.commitTimer = window.setTimeout(() => {
-                if (this._liveKerningPreview === preview) {
-                    preview.commitTimer = null;
+            this._liveKerningPreview.commitTimer = window.setTimeout(() => {
+                if (
+                    this._liveKerningPreview.kind !== 'idle' &&
+                    this._liveKerningPreview.session === session
+                ) {
+                    this._liveKerningPreview.commitTimer = null;
                     this.commitLiveKerningPreview();
                 }
             }, APP_SETTINGS.KEYBOARD_PREVIEW_COMMIT_DEBOUNCE);
         }
 
-        if (preview.compileInFlight) {
-            preview.dirtyWhileInFlight = true;
+        if (this._liveKerningPreview.kind === 'compiling') {
+            this._liveKerningPreview.dirty = true;
             return;
         }
 
-        this.dispatchNextLiveKerningPreviewCompile(preview);
+        this.dispatchNextLiveKerningPreviewCompile(session);
     }
 
     private dispatchNextLiveKerningPreviewCompile(
-        preview: NonNullable<GlyphCanvas['_liveKerningPreview']>
+        session: LiveKerningPreviewSession
     ): void {
         const currentFont = fontManager.currentFont;
-        if (!currentFont) {
+        if (
+            !currentFont ||
+            this._liveKerningPreview.kind === 'idle' ||
+            this._liveKerningPreview.session !== session
+        ) {
             return;
         }
 
-        preview.compileInFlight = true;
-        preview.dirtyWhileInFlight = false;
-        preview.inFlightValue = preview.targetValue;
+        if (this._liveKerningPreview.kind === 'compiling') {
+            window.clearTimeout(this._liveKerningPreview.fallbackTimer);
+        }
+        const commitTimer = this._liveKerningPreview.commitTimer;
+        session.inFlightValue = session.targetValue;
 
         const drag = this.textModeKerningHandleDrag;
-        if (drag && drag.writeKey === preview.writeKey) {
-            drag.written = preview.inFlightValue;
+        if (drag && drag.writeKey === session.writeKey) {
+            drag.written = session.inFlightValue;
         }
 
         const staged = fontManager.stageLiveKerningPreview([
             {
-                masterId: preview.station.id || '',
-                isRtl: preview.isRTL,
-                firstKey: preview.firstKey,
-                secondKey: preview.secondKey,
-                value: preview.inFlightValue
+                masterId: session.station.id || '',
+                isRtl: session.isRTL,
+                firstKey: session.firstKey,
+                secondKey: session.secondKey,
+                value: session.inFlightValue
             }
         ]);
         if (!staged) {
-            preview.compileInFlight = false;
+            this._liveKerningPreview = {
+                kind: 'awaiting-commit',
+                session,
+                commitTimer
+            };
             return;
         }
 
-        if (preview.fallbackTimer !== null) {
-            window.clearTimeout(preview.fallbackTimer);
-        }
-        preview.fallbackTimer = window.setTimeout(() => {
+        const fallbackTimer = window.setTimeout(() => {
             if (
-                this._liveKerningPreview !== preview ||
-                !preview.compileInFlight
+                this._liveKerningPreview.kind !== 'compiling' ||
+                this._liveKerningPreview.session !== session
             ) {
                 return;
             }
-            preview.fallbackTimer = null;
-            preview.compileInFlight = false;
+            const shouldDrain = this._liveKerningPreview.dirty;
+            this._liveKerningPreview = {
+                kind: 'awaiting-commit',
+                session,
+                commitTimer: this._liveKerningPreview.commitTimer
+            };
             this.render();
-            this.drainCoalescedLiveKerningPreview();
+            if (shouldDrain) {
+                this.scheduleCoalescedLiveKerningPreview(session);
+            }
         }, 150);
 
-        const changeSource = preview.isDrag
+        this._liveKerningPreview = {
+            kind: 'compiling',
+            session,
+            dirty: false,
+            commitTimer,
+            fallbackTimer
+        };
+
+        const changeSource = session.isDrag
             ? 'mouse-drag-kerning'
             : 'keyboard-kerning-value';
         fontManager.setEditingCompileContext(changeSource, 'kerning-value');
@@ -9555,99 +9579,125 @@ class GlyphCanvas {
         window.autoCompileManager?.checkAndSchedule?.();
 
         const now = performance.now();
-        if (now - preview.lastPropertyPanelUpdateAt >= 100) {
-            preview.lastPropertyPanelUpdateAt = now;
-            if (preview.focusCanvas) {
+        if (now - session.lastPropertyPanelUpdateAt >= 100) {
+            session.lastPropertyPanelUpdateAt = now;
+            if (session.focusCanvas) {
                 const active = document.activeElement as HTMLElement | null;
                 if (active && this.propertyPanel?.contains(active)) {
                     active.blur();
                 }
             }
             this.updatePropertyPanel();
-            if (preview.focusCanvas) {
+            if (session.focusCanvas) {
                 this.focusCanvasForTextModeKerning();
             }
         }
     }
 
-    markLiveKerningPreviewPresented(): void {
-        const preview = this._liveKerningPreview;
-        if (!preview) {
-            return;
-        }
-        if (preview.fallbackTimer !== null) {
-            window.clearTimeout(preview.fallbackTimer);
-            preview.fallbackTimer = null;
-        }
-        preview.compileInFlight = false;
-        preview.shapedValue = preview.inFlightValue;
-        const drag = this.textModeKerningHandleDrag;
-        if (drag && drag.writeKey === preview.writeKey) {
-            drag.shaped = preview.inFlightValue;
-        }
-    }
-
-    drainCoalescedLiveKerningPreview(): void {
-        const preview = this._liveKerningPreview;
-        if (
-            !preview ||
-            preview.compileInFlight ||
-            !preview.dirtyWhileInFlight ||
-            preview.targetValue === preview.shapedValue
-        ) {
-            return;
-        }
-        preview.dirtyWhileInFlight = false;
+    private scheduleCoalescedLiveKerningPreview(
+        session: LiveKerningPreviewSession
+    ): void {
         queueMicrotask(() => {
             if (
-                this._liveKerningPreview === preview &&
-                !preview.compileInFlight &&
-                preview.targetValue !== preview.shapedValue
+                this._liveKerningPreview.kind === 'awaiting-commit' &&
+                this._liveKerningPreview.session === session &&
+                session.targetValue !== session.shapedValue
             ) {
-                this.dispatchNextLiveKerningPreviewCompile(preview);
+                this.dispatchNextLiveKerningPreviewCompile(session);
             }
         });
     }
 
+    markLiveKerningPreviewPresented(): void {
+        if (this._liveKerningPreview.kind === 'idle') {
+            return;
+        }
+        const { session, commitTimer } = this._liveKerningPreview;
+        const wasDirty =
+            this._liveKerningPreview.kind === 'compiling' &&
+            this._liveKerningPreview.dirty;
+        if (this._liveKerningPreview.kind === 'compiling') {
+            window.clearTimeout(this._liveKerningPreview.fallbackTimer);
+        }
+        session.shapedValue = session.inFlightValue;
+        const drag = this.textModeKerningHandleDrag;
+        if (drag && drag.writeKey === session.writeKey) {
+            drag.shaped = session.inFlightValue;
+        }
+        this._liveKerningPreview = {
+            kind: 'awaiting-commit',
+            session,
+            commitTimer
+        };
+        if (wasDirty && session.targetValue !== session.shapedValue) {
+            this.scheduleCoalescedLiveKerningPreview(session);
+        }
+    }
+
+    drainCoalescedLiveKerningPreview(): void {
+        if (this._liveKerningPreview.kind !== 'awaiting-commit') {
+            return;
+        }
+        const { session } = this._liveKerningPreview;
+        if (session.targetValue === session.shapedValue) {
+            return;
+        }
+        this.scheduleCoalescedLiveKerningPreview(session);
+    }
+
     hasActiveLiveKerningPreview(): boolean {
-        return !!(this._liveKerningPreview || this.textModeKerningHandleDrag);
+        return (
+            this._liveKerningPreview.kind !== 'idle' ||
+            !!this.textModeKerningHandleDrag
+        );
+    }
+
+    flushLiveKerningPreview(): void {
+        this.commitLiveKerningPreview();
+    }
+
+    cancelLiveKerningPreview(): void {
+        const state = this._liveKerningPreview;
+        if (state.kind === 'idle') {
+            return;
+        }
+        if (state.commitTimer !== null) {
+            window.clearTimeout(state.commitTimer);
+        }
+        if (state.kind === 'compiling') {
+            window.clearTimeout(state.fallbackTimer);
+        }
+        this._liveKerningPreview = { kind: 'idle' };
     }
 
     private commitLiveKerningPreview(): void {
-        const preview = this._liveKerningPreview;
-        if (!preview) {
+        const state = this._liveKerningPreview;
+        if (state.kind === 'idle') {
             return;
         }
-        if (preview.commitTimer !== null) {
-            window.clearTimeout(preview.commitTimer);
-            preview.commitTimer = null;
-        }
-        if (preview.fallbackTimer !== null) {
-            window.clearTimeout(preview.fallbackTimer);
-            preview.fallbackTimer = null;
-        }
-        this._liveKerningPreview = null;
+        const { session } = state;
+        this.cancelLiveKerningPreview();
 
-        const finalValue = preview.targetValue;
+        const finalValue = session.targetValue;
         // Commit one authoritative Yjs transaction + full subsetted fontc
         // catch-up compile (compileEditType: null) so the worker clears its
         // transient kerning overlay and verifies 100% full-compile parity.
         this.writeTextModeKerningPairValue(
-            preview.station,
-            preview.firstKey,
-            preview.secondKey,
+            session.station,
+            session.firstKey,
+            session.secondKey,
             finalValue,
-            preview.isRTL,
+            session.isRTL,
             { fullCatchUpCompile: true }
         );
-        if (preview.focusCanvas) {
+        if (session.focusCanvas) {
             const active = document.activeElement as HTMLElement | null;
             if (active && this.propertyPanel?.contains(active)) {
                 active.blur();
             }
         }
         this.updatePropertyPanel();
-        if (preview.focusCanvas) {
+        if (session.focusCanvas) {
             this.focusCanvasForTextModeKerning();
         }
     }
@@ -9838,7 +9888,7 @@ class GlyphCanvas {
         // handle by the compile lead. With atomic live kerning overlay,
         // painting waits for the compiled blob so handle & glyphs stay locked.
         const drag = this.textModeKerningHandleDrag;
-        const livePreview = this._liveKerningPreview;
+        const livePreview = this.getActiveLiveKerningSession();
         const lead =
             drag && !livePreview
                 ? (drag.target - drag.shaped) * (drag.isRTL ? -1 : 1)
@@ -9992,7 +10042,7 @@ class GlyphCanvas {
             return;
         }
         this.kerningHandleMoves.cancel();
-        if (this._liveKerningPreview) {
+        if (this._liveKerningPreview.kind !== 'idle') {
             this.commitLiveKerningPreview();
         } else {
             this.textModeKerningWrites.flush();
@@ -10010,7 +10060,7 @@ class GlyphCanvas {
 
     getTextModeKerningOverlayState(): TextModeKerningOverlay | null {
         const context = this.getCurrentTextModeKerningContext();
-        const livePreview = this._liveKerningPreview;
+        const livePreview = this.getActiveLiveKerningSession();
         const activeValue =
             livePreview &&
             context.status === 'ready' &&
@@ -12033,15 +12083,7 @@ class GlyphCanvas {
         this.endTextModeKerningHandleDrag();
         this.pointerMoves.cancel();
         this.textModeKerningWrites.cancel();
-        if (this._liveKerningPreview) {
-            if (this._liveKerningPreview.commitTimer !== null) {
-                window.clearTimeout(this._liveKerningPreview.commitTimer);
-            }
-            if (this._liveKerningPreview.fallbackTimer !== null) {
-                window.clearTimeout(this._liveKerningPreview.fallbackTimer);
-            }
-            this._liveKerningPreview = null;
-        }
+        this.cancelLiveKerningPreview();
         void window.patchSyncEngine?.flushPendingCloudSends?.();
 
         // Clear any pending blur timeout

@@ -1143,12 +1143,17 @@ function anchorShiftDrawingUpdates(
     glyphMap?: Map<string, AnchorShiftGlyph>
 ): Array<{ glyphName: string; layerId: string; layerData: unknown }> {
     const updates = [];
+    const lookupMap =
+        glyphMap ??
+        (shifts && shifts.length > 1 && font.glyphs
+            ? new Map(font.glyphs.map((item) => [item.name, item]))
+            : undefined);
     for (const shift of shifts || []) {
         if (!shift.dx) {
             continue;
         }
-        const glyph = glyphMap
-            ? glyphMap.get(shift.glyph)
+        const glyph = lookupMap
+            ? lookupMap.get(shift.glyph)
             : font.glyphs?.find((item) => item.name === shift.glyph);
         const drawing = glyph?.drawings?.find(
             (item) => item.id === shift.drawingId

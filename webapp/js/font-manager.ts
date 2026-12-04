@@ -1481,6 +1481,9 @@ function expandComponentReferences(
     }
 }
 
+export type WorkerCacheSyncState =
+    { kind: 'idle' } | { kind: 'syncing'; tail: Promise<void> };
+
 class FontManager {
     fontDisplay: HTMLElement | null;
     fontIconElement: HTMLElement | null;
@@ -1493,7 +1496,6 @@ class FontManager {
     editingFont: Uint8Array | null;
     currentText: string;
     selectedFeatures: string[];
-    isCompiling: boolean;
     glyphOrderCache: string[] | null;
     lastChangeSource: string | null = null; // Track what triggered the last change (keyboard, mouse-drag, etc.)
     lastEditType: CompileEditStamp = null;
@@ -1524,11 +1526,6 @@ class FontManager {
      * dropping them all would freeze the text until the gesture ends.
      */
     private lastAppliedEditingRevision: number = -1;
-    closureCache: {
-        subsetGlyphs: string[];
-        activeFeatures: string;
-        closureSet: string[];
-    } | null = null;
     editingSubsetSnapshotGlyphs: string[];
     editingSubsetSnapshotKey: string;
     private _sparseHydrationState: SparseHydrationState = { kind: 'idle' };
@@ -1543,7 +1540,7 @@ class FontManager {
         queueTail: Promise.resolve()
     };
     pendingBabelfontJsonSyncAfterDrag: boolean;
-    workerCacheUpdatePromise: Promise<void> | null;
+    private _workerCacheSyncState: WorkerCacheSyncState = { kind: 'idle' };
     /**
      * Drawings the last live stage sent to the worker, for the live compile
      * request that follows it; linked windows get the same.
@@ -1588,6 +1585,24 @@ class FontManager {
     /** Invalidate cached sparse-hydration coverage after glyphs are unloaded. */
     invalidateSparseHydrationCoverage(): void {
         this.resetSparseHydrationState();
+    }
+
+    /** Current explicit worker-cache sync promise-tail state. */
+    get workerCacheSyncState(): Readonly<WorkerCacheSyncState> {
+        return this._workerCacheSyncState;
+    }
+
+    /** @internal Compatibility projection over `workerCacheSyncState`. */
+    get workerCacheUpdatePromise(): Promise<void> | null {
+        return this._workerCacheSyncState.kind === 'syncing'
+            ? this._workerCacheSyncState.tail
+            : null;
+    }
+
+    set workerCacheUpdatePromise(promise: Promise<void> | null) {
+        this._workerCacheSyncState = promise
+            ? { kind: 'syncing', tail: promise }
+            : { kind: 'idle' };
     }
 
     /** Current worker mirror health state. */
@@ -1739,14 +1754,12 @@ class FontManager {
         this.editingFont = null; // Uint8Array of compiled editing font
         this.currentText = '';
         this.selectedFeatures = [];
-        this.isCompiling = false;
         this.glyphOrderCache = null; // Cache for glyph order to avoid re-parsing
         this.clearEditingCompileContext();
         this.lastCompilationMode = 'full';
         this.lastFullCompiledDataVersion = -1;
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
-        this.closureCache = null;
         this.editingSubsetSnapshotGlyphs = [];
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
@@ -1757,7 +1770,7 @@ class FontManager {
             queueTail: Promise.resolve()
         };
         this.pendingBabelfontJsonSyncAfterDrag = false;
-        this.workerCacheUpdatePromise = null;
+        this._workerCacheSyncState = { kind: 'idle' };
         this.forceFullEditingCacheRefresh = false;
         this.resetWorkerMirrorState();
         this.editingCompileContextsByRevision = new Map();
@@ -2885,7 +2898,6 @@ class FontManager {
         this.currentFontId = null;
         this.editingFont = null;
         this.glyphOrderCache = null;
-        this.closureCache = null;
         this.editingSubsetSnapshotGlyphs = [];
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
@@ -3465,7 +3477,6 @@ class FontManager {
         const previousOpenedFont = this.currentFont;
         const previousEditingFont = this.editingFont;
         const previousGlyphOrderCache = this.glyphOrderCache;
-        const previousClosureCache = this.closureCache;
         const bridge = window.patchSyncEngine;
         const bridgeStateVector = bridge?.encodeBridgeStateVector();
 
@@ -3534,7 +3545,6 @@ class FontManager {
 
             this.editingFont = null;
             this.glyphOrderCache = null;
-            this.closureCache = null;
             this.editingSubsetSnapshotGlyphs = [];
             this.editingSubsetSnapshotKey = '';
             this.resetSparseHydrationState();
@@ -3578,7 +3588,6 @@ class FontManager {
             this.currentFontId = previousFontId;
             this.editingFont = previousEditingFont;
             this.glyphOrderCache = previousGlyphOrderCache;
-            this.closureCache = previousClosureCache;
             throw error;
         } finally {
             const state = this._externalReloadState;
@@ -5568,7 +5577,8 @@ class FontManager {
                                 layerId: update.layerId,
                                 layerData: update.layerData as Babelfont.Layer
                             })
-                        )
+                        ),
+                        nonGlyphChangeHints: ['compile-filter']
                     });
                     fusedPreviewOverlay = mergeFusedPreviewOverlay(
                         filterBase,
@@ -7203,17 +7213,23 @@ class FontManager {
     }
 
     private trackWorkerCacheUpdate(work: Promise<unknown>): Promise<void> {
-        const previous = this.workerCacheUpdatePromise;
+        const previous =
+            this._workerCacheSyncState.kind === 'syncing'
+                ? this._workerCacheSyncState.tail
+                : null;
         const tracked = (
             previous ? previous.catch(() => undefined).then(() => work) : work
         ).then(() => undefined);
-        this.workerCacheUpdatePromise = tracked;
+        this._workerCacheSyncState = { kind: 'syncing', tail: tracked };
         // The failure reaches the caller through `work`; this bookkeeping chain
         // only clears the tail slot when no newer update has chained behind it.
         void tracked
             .finally(() => {
-                if (this.workerCacheUpdatePromise === tracked) {
-                    this.workerCacheUpdatePromise = null;
+                if (
+                    this._workerCacheSyncState.kind === 'syncing' &&
+                    this._workerCacheSyncState.tail === tracked
+                ) {
+                    this._workerCacheSyncState = { kind: 'idle' };
                 }
             })
             .catch(() => undefined);
@@ -7484,6 +7500,51 @@ class FontManager {
         };
     }
 
+    private indexExplicitDrawingData(
+        inputs?: Iterable<ExplicitDrawingCacheInput>
+    ): Map<string, Babelfont.Layer> {
+        const explicitDrawingData = new Map<string, Babelfont.Layer>();
+        for (const input of inputs || []) {
+            if (input?.glyphName && input?.layerId && input?.layerData) {
+                explicitDrawingData.set(
+                    this.getWorkerDrawingFingerprintKey(
+                        input.glyphName,
+                        input.layerId
+                    ),
+                    input.layerData
+                );
+            }
+        }
+        return explicitDrawingData;
+    }
+
+    private serializeCompileFacingDrawingUpdate(
+        glyphName: string,
+        drawingId: string,
+        modelDrawing: {
+            toCompileJSON?: () => unknown;
+            toJSON?: () => unknown;
+        },
+        explicitDrawingData: Map<string, Babelfont.Layer>
+    ): DrawingCacheUpdate {
+        const fingerprintKey = this.getWorkerDrawingFingerprintKey(
+            glyphName,
+            drawingId
+        );
+        const rawDrawingData =
+            explicitDrawingData.get(fingerprintKey) ??
+            (typeof modelDrawing.toCompileJSON === 'function'
+                ? (modelDrawing.toCompileJSON() as Babelfont.Layer)
+                : typeof modelDrawing.toJSON === 'function'
+                  ? (modelDrawing.toJSON() as Babelfont.Layer)
+                  : (modelDrawing as Babelfont.Layer));
+        return this.prepareCompileFacingDrawingUpdate(
+            glyphName,
+            drawingId,
+            rawDrawingData
+        );
+    }
+
     private collectChangedDrawingUpdatesFromTargets(
         targets: Iterable<WorkerReplayTarget>,
         options?: {
@@ -7503,18 +7564,9 @@ class FontManager {
         }
 
         const updates: DrawingCacheUpdate[] = [];
-        const explicitDrawingData = new Map<string, Babelfont.Layer>();
-        for (const input of options?.explicitDrawingData || []) {
-            if (input?.glyphName && input?.layerId && input?.layerData) {
-                explicitDrawingData.set(
-                    this.getWorkerDrawingFingerprintKey(
-                        input.glyphName,
-                        input.layerId
-                    ),
-                    input.layerData
-                );
-            }
-        }
+        const explicitDrawingData = this.indexExplicitDrawingData(
+            options?.explicitDrawingData
+        );
 
         for (const target of normalizedTargets) {
             const modelGlyph = currentFont.fontModel?.findGlyph?.(
@@ -7528,30 +7580,12 @@ class FontManager {
                 );
                 continue;
             }
-
-            const fingerprintKey = this.getWorkerDrawingFingerprintKey(
-                target.glyphName,
-                target.layerId
-            );
-            const explicitDrawing = explicitDrawingData.get(fingerprintKey);
-            const rawDrawingData =
-                explicitDrawing ??
-                (typeof (modelDrawing as { toCompileJSON?: () => unknown })
-                    .toCompileJSON === 'function'
-                    ? (
-                          modelDrawing as {
-                              toCompileJSON: () => Babelfont.Layer;
-                          }
-                      ).toCompileJSON()
-                    : typeof modelDrawing.toJSON === 'function'
-                      ? (modelDrawing.toJSON() as Babelfont.Layer)
-                      : (modelDrawing as Babelfont.Layer));
-
             updates.push(
-                this.prepareCompileFacingDrawingUpdate(
+                this.serializeCompileFacingDrawingUpdate(
                     target.glyphName,
                     target.layerId,
-                    rawDrawingData
+                    modelDrawing,
+                    explicitDrawingData
                 )
             );
         }
@@ -7574,18 +7608,9 @@ class FontManager {
         }
 
         const updates: DrawingCacheUpdate[] = [];
-        const explicitDrawingData = new Map<string, Babelfont.Layer>();
-        for (const input of options?.explicitDrawingData || []) {
-            if (input?.glyphName && input?.layerId && input?.layerData) {
-                explicitDrawingData.set(
-                    this.getWorkerDrawingFingerprintKey(
-                        input.glyphName,
-                        input.layerId
-                    ),
-                    input.layerData
-                );
-            }
-        }
+        const explicitDrawingData = this.indexExplicitDrawingData(
+            options?.explicitDrawingData
+        );
         const glyphNameList = Array.from(glyphNames);
         const sourceGlyphName =
             window.glyphCanvas?.outlineEditor?.currentGlyphName ||
@@ -7638,25 +7663,12 @@ class FontManager {
                 if (typeof drawingId !== 'string' || !drawingId) {
                     return null;
                 }
-
-                const fingerprintKey = this.getWorkerDrawingFingerprintKey(
-                    glyphName,
-                    drawingId
-                );
-                const explicitDrawing = explicitDrawingData.get(fingerprintKey);
-                const rawDrawingData =
-                    explicitDrawing ??
-                    (typeof modelDrawing.toCompileJSON === 'function'
-                        ? modelDrawing.toCompileJSON()
-                        : typeof modelDrawing.toJSON === 'function'
-                          ? modelDrawing.toJSON()
-                          : modelDrawing);
-
                 updates.push(
-                    this.prepareCompileFacingDrawingUpdate(
+                    this.serializeCompileFacingDrawingUpdate(
                         glyphName,
                         drawingId,
-                        rawDrawingData
+                        modelDrawing,
+                        explicitDrawingData
                     )
                 );
             }
@@ -7739,7 +7751,6 @@ class FontManager {
             babelfontData: unknown;
         }>;
         editingFontBytes: number;
-        closureCache: FontManager['closureCache'];
         glyphOrderCache: string[] | null;
     } {
         const fonts = Array.from(this.openedFonts.entries()).map(
@@ -7753,7 +7764,6 @@ class FontManager {
         return {
             fonts,
             editingFontBytes: this.editingFont?.byteLength ?? 0,
-            closureCache: this.closureCache,
             glyphOrderCache: this.glyphOrderCache
         };
     }
@@ -7799,23 +7809,8 @@ class FontManager {
             return true;
         })();
 
-        const previousWorkerCacheUpdatePromise = this.workerCacheUpdatePromise;
-        const cacheUpdatePromise = previousWorkerCacheUpdatePromise
-            ? Promise.allSettled([
-                  previousWorkerCacheUpdatePromise,
-                  refreshPromise
-              ]).then(() => undefined)
-            : refreshPromise.then(() => undefined);
-        this.workerCacheUpdatePromise = cacheUpdatePromise;
-        // Awaited by awaitWorkerCacheUpdate, and surfaced below.
-        void cacheUpdatePromise.catch(() => undefined);
-        try {
-            return await refreshPromise;
-        } finally {
-            if (this.workerCacheUpdatePromise === cacheUpdatePromise) {
-                this.workerCacheUpdatePromise = null;
-            }
-        }
+        this.trackWorkerCacheUpdate(refreshPromise);
+        return await refreshPromise;
     }
 
     /**
@@ -8064,11 +8059,11 @@ class FontManager {
     }
 
     async awaitWorkerCacheUpdate(): Promise<void> {
-        if (!this.workerCacheUpdatePromise) {
+        if (this._workerCacheSyncState.kind !== 'syncing') {
             return;
         }
         // A failed worker update is surfaced to the caller.
-        await this.workerCacheUpdatePromise;
+        await this._workerCacheSyncState.tail;
     }
 
     async refreshGlyphsAfterModelBatch(

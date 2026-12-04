@@ -747,29 +747,102 @@ test.describe('cloud collaboration fuzz', () => {
                 let lastMainHash: string | undefined = lastConvergedMainHash;
                 let lastMainSnapshot: FuzzSnapshot | null =
                     lastConvergedMainSnapshot;
+                let states: Array<
+                    Awaited<ReturnType<typeof readFuzzConvergeState>>
+                > = [];
+                let targetHashForLagging: string | null = null;
+                let laggingIndices: number[] | null = null;
+                let needFinalFullVerify = false;
                 for (;;) {
-                    const states = await Promise.all(
-                        windows.map((window) =>
-                            withinTime(
-                                window === reference
-                                    ? readFuzzConvergeState(window.page, {
-                                          includeRoomMeta: true,
-                                          skipSnapshotWhenPending: true,
-                                          ...(lastMainHash
-                                              ? {
-                                                    skipSnapshotIfHash:
-                                                        lastMainHash
-                                                }
-                                              : {})
-                                      })
-                                    : readFuzzConvergeState(window.page, {
-                                          digestOnly: true
-                                      }),
-                                60000,
-                                `${window.name}: reading its font`
-                            )
-                        )
+                    const isPartialPoll =
+                        attempt > 0 &&
+                        states.length === windows.length &&
+                        laggingIndices !== null &&
+                        laggingIndices.length > 0 &&
+                        laggingIndices.length < windows.length;
+                    const awaitTimeoutMs = Math.min(
+                        250,
+                        Math.max(25, deadline - Date.now())
                     );
+                    const readWindowState = (
+                        index: number,
+                        awaitChange?: {
+                            fromHash?: string;
+                            expectedHash?: string;
+                            timeoutMs: number;
+                        }
+                    ) => {
+                        const window = windows[index];
+                        return withinTime(
+                            window === reference
+                                ? readFuzzConvergeState(window.page, {
+                                      includeRoomMeta: true,
+                                      skipSnapshotWhenPending: true,
+                                      ...(lastMainHash
+                                          ? {
+                                                skipSnapshotIfHash: lastMainHash
+                                            }
+                                          : {}),
+                                      ...(awaitChange
+                                          ? { awaitHashChange: awaitChange }
+                                          : {})
+                                  })
+                                : readFuzzConvergeState(window.page, {
+                                      digestOnly: true,
+                                      ...(awaitChange
+                                          ? { awaitHashChange: awaitChange }
+                                          : {})
+                                  }),
+                            60000,
+                            `${window.name}: reading its font`
+                        );
+                    };
+                    let usedEventWait = false;
+                    if (isPartialPoll && laggingIndices) {
+                        usedEventWait = true;
+                        const awaitOpt = targetHashForLagging
+                            ? {
+                                  expectedHash: targetHashForLagging,
+                                  timeoutMs: awaitTimeoutMs
+                              }
+                            : lastMainHash
+                              ? {
+                                    fromHash: lastMainHash,
+                                    timeoutMs: awaitTimeoutMs
+                                }
+                              : undefined;
+                        const updated = await Promise.all(
+                            laggingIndices.map((idx) =>
+                                readWindowState(idx, awaitOpt)
+                            )
+                        );
+                        for (let i = 0; i < laggingIndices.length; i += 1) {
+                            states[laggingIndices[i]] = updated[i];
+                        }
+                        needFinalFullVerify = true;
+                    } else {
+                        const awaitOpt =
+                            attempt > 0 && !needFinalFullVerify
+                                ? targetHashForLagging
+                                    ? {
+                                          expectedHash: targetHashForLagging,
+                                          timeoutMs: awaitTimeoutMs
+                                      }
+                                    : lastMainHash
+                                      ? {
+                                            fromHash: lastMainHash,
+                                            timeoutMs: awaitTimeoutMs
+                                        }
+                                      : undefined
+                                : undefined;
+                        usedEventWait = Boolean(awaitOpt);
+                        states = await Promise.all(
+                            windows.map((_, index) =>
+                                readWindowState(index, awaitOpt)
+                            )
+                        );
+                        needFinalFullVerify = false;
+                    }
                     // A document that refused an update stays refused until
                     // reload, so a broken one fails the run at once (before
                     // serializing any fallback snapshot).
@@ -873,6 +946,15 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                     if (!differences.length) {
+                        if (needFinalFullVerify) {
+                            // Confirm all 5 windows simultaneously after a
+                            // lagging-only re-poll so no skipped window could
+                            // have mutated or broken in the meantime.
+                            laggingIndices = null;
+                            targetHashForLagging = null;
+                            attempt++;
+                            continue;
+                        }
                         const resolvedSnapshot =
                             snapshot ??
                             (
@@ -1063,13 +1145,49 @@ test.describe('cloud collaboration fuzz', () => {
                             `${label}: windows did not converge\n${differences.join('\n')}\n${logs.join('\n')}`
                         );
                     }
-                    const pollDelay = [25, 50, 75, 100, 150][
-                        Math.min(attempt, 4)
-                    ];
+                    // Track which windows are still lagging so the next poll
+                    // re-evaluates only them (with event-driven awaitHashChange)
+                    // instead of re-polling already-converged windows.
+                    const movedHash =
+                        referenceHash !== null && referenceHash !== lastMainHash
+                            ? referenceHash
+                            : (states.find(
+                                  (s) =>
+                                      s.snapshotHash !== null &&
+                                      s.snapshotHash !== lastMainHash
+                              )?.snapshotHash ?? referenceHash);
+                    targetHashForLagging = movedHash ?? null;
+                    if (targetHashForLagging !== null) {
+                        const nextLagging: number[] = [];
+                        for (let index = 0; index < windows.length; index++) {
+                            const st = states[index];
+                            if (
+                                st.broken.length > 0 ||
+                                st.snapshotHash !== targetHashForLagging ||
+                                st.pendingTargets.length > 0 ||
+                                st.pendingChecks.length > 0 ||
+                                st.hasCatchUpInFlight
+                            ) {
+                                nextLagging.push(index);
+                            }
+                        }
+                        laggingIndices =
+                            nextLagging.length > 0 &&
+                            nextLagging.length < windows.length
+                                ? nextLagging
+                                : null;
+                    } else {
+                        laggingIndices = null;
+                    }
                     attempt++;
-                    await new Promise<void>((resolve) =>
-                        setTimeout(resolve, pollDelay)
-                    );
+                    if (!usedEventWait) {
+                        const pollDelay = [25, 50, 75, 100, 150][
+                            Math.min(attempt - 1, 4)
+                        ];
+                        await new Promise<void>((resolve) =>
+                            setTimeout(resolve, pollDelay)
+                        );
+                    }
                 }
             };
             // The compiled font against the model, in every window: names
@@ -1886,7 +2004,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing)$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -9632,6 +9750,288 @@ test.describe('cloud collaboration fuzz', () => {
                             'sparse eviction (FG-1): ensureSparseHydrationForCompile re-hydrated evicted reh-ar at unchanged changeVersion'
                         ).toBe(true);
                     }
+                    // FG-5: sparse write-blocker enforcement (`listSparseWriteBlockers`)
+                    // on local base-glyph edit and rename while a dependent
+                    // composite (`idieresis`) is evicted, followed by
+                    // `ensureSparseHydration` unblock, edit + rename + undo.
+                    record(
+                        'sparse eviction (FG-5): O2 verifies listSparseWriteBlockers refusal on idotless edit & rename while idieresis is evicted, then hydrates & unblocks'
+                    );
+                    const sparseBlockerCheck = await o2Page.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const fm = w.fontManager;
+                            const bridge = w.patchSyncEngine;
+                            const font = w.currentFontModel;
+                            const baseName = 'idotless';
+                            const depName = 'idieresis';
+                            const renamedName = 'idotless.fuzz_sparse_tmp';
+                            const baseDocId =
+                                bridge?.glyphDocumentIdForName?.(baseName) ??
+                                null;
+                            const depDocId =
+                                bridge?.glyphDocumentIdForName?.(depName) ??
+                                null;
+                            if (
+                                !fm ||
+                                !bridge ||
+                                !font ||
+                                !baseDocId ||
+                                !depDocId
+                            ) {
+                                return { skipped: true as const };
+                            }
+                            const depGlyphId = depDocId.slice('glyph:'.length);
+                            // Ensure base `idotless` is resident, then evict `idieresis`.
+                            await fm.ensureSparseHydration?.({
+                                glyphNames: [baseName],
+                                purpose: 'compile'
+                            });
+                            const keepIds = (
+                                bridge.listLiveGlyphDocumentIds?.() ?? []
+                            )
+                                .map((id: string) => id.slice('glyph:'.length))
+                                .filter((id: string) => id !== depGlyphId);
+                            bridge._sparseWorkingGlyphIds?.delete?.(depGlyphId);
+                            bridge.unloadCleanGlyphDocuments?.(keepIds);
+                            const depResidentBefore =
+                                bridge.hasResidentGlyphDocument?.(depDocId) ===
+                                true;
+                            const blockersBefore: string[] =
+                                bridge.listSparseWriteBlockers?.([baseName]) ??
+                                [];
+                            const widthBefore = Number(
+                                font
+                                    .findGlyph?.(baseName)
+                                    ?.findDrawingById?.('M1')?.width ?? 0
+                            );
+                            let editError = '';
+                            try {
+                                bridge.beginTransaction(
+                                    'Fuzz blocked sparse base edit',
+                                    null,
+                                    {
+                                        compileChangeSource:
+                                            'keyboard-sidebearing',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const drawing = font
+                                        .findGlyph?.(baseName)
+                                        ?.findDrawingById?.('M1');
+                                    if (drawing) {
+                                        drawing.width = widthBefore + 4;
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                            } catch (err) {
+                                editError =
+                                    err instanceof Error
+                                        ? err.message
+                                        : String(err);
+                            }
+                            const widthAfterBlockedEdit = Number(
+                                font
+                                    .findGlyph?.(baseName)
+                                    ?.findDrawingById?.('M1')?.width ?? 0
+                            );
+                            let renameError = '';
+                            try {
+                                font.renameGlyphs?.(
+                                    new Map([[baseName, renamedName]])
+                                );
+                            } catch (err) {
+                                renameError =
+                                    err instanceof Error
+                                        ? err.message
+                                        : String(err);
+                            }
+                            const stillHasBaseAfterBlockedRename = Boolean(
+                                font.findGlyph?.(baseName)
+                            );
+                            const brokenAfterRefusals: string[] = (
+                                w.__collabBrokenDocuments?.() ?? []
+                            ).map((d: any) => String(d.documentId));
+
+                            // Now hydrate dependents via the production UI path
+                            // (`loadSparseRenameDependents` delegates to `ensureSparseHydration({ purpose: 'ui' })`).
+                            await fm.ensureSparseHydration?.({
+                                glyphNames: [baseName],
+                                purpose: 'ui'
+                            });
+                            const depResidentAfterHydrate =
+                                bridge.hasResidentGlyphDocument?.(depDocId) ===
+                                true;
+                            const blockersAfterHydrate: string[] =
+                                bridge.listSparseWriteBlockers?.([baseName]) ??
+                                [];
+                            let renamedOk = false;
+                            let depRefUpdated = false;
+                            let restoredOk = false;
+                            try {
+                                font.renameGlyphs?.(
+                                    new Map([[baseName, renamedName]])
+                                );
+                                renamedOk = Boolean(
+                                    font.findGlyph?.(renamedName) &&
+                                    !font.findGlyph?.(baseName)
+                                );
+                                const depDrawing = font
+                                    .findGlyph?.(depName)
+                                    ?.findDrawingById?.('M1');
+                                const shapes = depDrawing?.shapes ?? [];
+                                depRefUpdated = shapes.some(
+                                    (s: any) =>
+                                        (s.isComponent?.()
+                                            ? s.asComponent?.()?.reference
+                                            : s.reference) === renamedName
+                                );
+                                // Edit the renamed glyph's width and undo both
+                                // edit and rename (falling back to explicit
+                                // rename-back so canonical `idotless` is always
+                                // restored cleanly).
+                                bridge.beginTransaction(
+                                    'Fuzz unblocked sparse base edit',
+                                    null,
+                                    {
+                                        compileChangeSource:
+                                            'keyboard-sidebearing',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const drawing = font
+                                        .findGlyph?.(renamedName)
+                                        ?.findDrawingById?.('M1');
+                                    if (drawing) {
+                                        drawing.width = widthBefore + 4;
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                await w.runBridgeUndoRedo?.(
+                                    'undo',
+                                    renamedName,
+                                    renamedName,
+                                    'M1',
+                                    null
+                                );
+                            } finally {
+                                if (
+                                    font.findGlyph?.(renamedName) &&
+                                    !font.findGlyph?.(baseName)
+                                ) {
+                                    font.renameGlyphs?.(
+                                        new Map([[renamedName, baseName]])
+                                    );
+                                }
+                                const restoredDrawing = font
+                                    .findGlyph?.(baseName)
+                                    ?.findDrawingById?.('M1');
+                                if (
+                                    restoredDrawing &&
+                                    Number(restoredDrawing.width) !==
+                                        widthBefore
+                                ) {
+                                    bridge.beginTransaction(
+                                        'Fuzz restore sparse base width',
+                                        null,
+                                        {
+                                            compileChangeSource:
+                                                'keyboard-sidebearing',
+                                            compileEditType: null
+                                        }
+                                    );
+                                    try {
+                                        restoredDrawing.width = widthBefore;
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                }
+                                restoredOk =
+                                    Boolean(font.findGlyph?.(baseName)) &&
+                                    !font.findGlyph?.(renamedName) &&
+                                    Number(
+                                        font
+                                            .findGlyph?.(baseName)
+                                            ?.findDrawingById?.('M1')?.width ??
+                                            -1
+                                    ) === widthBefore;
+                            }
+                            const brokenAfterUnblock: string[] = (
+                                w.__collabBrokenDocuments?.() ?? []
+                            ).map((d: any) => String(d.documentId));
+                            return {
+                                skipped: false as const,
+                                depResidentBefore,
+                                blockersBefore,
+                                editError,
+                                widthUnchanged:
+                                    widthAfterBlockedEdit === widthBefore,
+                                renameError,
+                                stillHasBaseAfterBlockedRename,
+                                brokenAfterRefusals,
+                                depResidentAfterHydrate,
+                                blockersAfterHydrate,
+                                renamedOk,
+                                depRefUpdated,
+                                restoredOk,
+                                brokenAfterUnblock
+                            };
+                        }
+                    );
+                    expect(
+                        sparseBlockerCheck.skipped,
+                        'sparse eviction (FG-5): ran sparse write-blocker check on O2'
+                    ).toBe(false);
+                    if (!sparseBlockerCheck.skipped) {
+                        expect(
+                            sparseBlockerCheck.depResidentBefore,
+                            'sparse eviction (FG-5): idieresis evicted before write-blocker check'
+                        ).toBe(false);
+                        expect(
+                            sparseBlockerCheck.blockersBefore,
+                            'sparse eviction (FG-5): listSparseWriteBlockers names evicted idieresis'
+                        ).toContain('idieresis');
+                        expect(
+                            sparseBlockerCheck.editError,
+                            'sparse eviction (FG-5): local base-glyph edit refused while dependent is evicted'
+                        ).toMatch(/still on the server/i);
+                        expect(
+                            sparseBlockerCheck.widthUnchanged,
+                            'sparse eviction (FG-5): refused base-glyph edit did not mutate width'
+                        ).toBe(true);
+                        expect(
+                            sparseBlockerCheck.renameError,
+                            'sparse eviction (FG-5): local base-glyph rename refused while dependent is evicted'
+                        ).toMatch(/still on the server/i);
+                        expect(
+                            sparseBlockerCheck.stillHasBaseAfterBlockedRename,
+                            'sparse eviction (FG-5): refused rename kept idotless intact'
+                        ).toBe(true);
+                        expect(
+                            sparseBlockerCheck.brokenAfterRefusals,
+                            'sparse eviction (FG-5): zero broken documents after sparse write-blocker refusals'
+                        ).toEqual([]);
+                        expect(
+                            sparseBlockerCheck.depResidentAfterHydrate &&
+                                sparseBlockerCheck.blockersAfterHydrate
+                                    .length === 0,
+                            'sparse eviction (FG-5): ensureSparseHydration unblocked idotless by hydrating idieresis'
+                        ).toBe(true);
+                        expect(
+                            sparseBlockerCheck.renamedOk &&
+                                sparseBlockerCheck.depRefUpdated &&
+                                sparseBlockerCheck.restoredOk,
+                            'sparse eviction (FG-5): unblocked rename updated idieresis component ref and restored cleanly'
+                        ).toBe(true);
+                        expect(
+                            sparseBlockerCheck.brokenAfterUnblock,
+                            'sparse eviction (FG-5): zero broken documents after unblocked sparse rename & edit'
+                        ).toEqual([]);
+                    }
                 } finally {
                     record('sparse eviction: O2 restores full residency');
                     await o2Page
@@ -10008,8 +10408,72 @@ test.describe('cloud collaboration fuzz', () => {
                     'sign-out recovery (FG-5): O2 hits 401 on HTTP publish + room-token → signed-out → resumeAfterSignIn()'
                 );
                 await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                // FG-5 (verifying FG-2): seed a held peer leading part on O2's
+                // live `glyph:a` WS adapter and an in-flight revision-feed flag
+                // on `font-core` before triggering 401 sign-out so we prove
+                // `_stopForAccessLoss` runs `_abandonSocketState()`, clears
+                // `_partedInbound`, steps `_appliedLogId` back, and resets
+                // `_initialSyncState` + `glyphRevisionFeedState` before
+                // `resumeAfterSignIn()`.
+                const seededSignOutWsState = await o2Page.evaluate(async () => {
+                    const w = window as any;
+                    const session = w.cloudPlugin?._liveSession;
+                    const bridge = w.patchSyncEngine;
+                    await session?.settleLiveDocuments?.();
+                    const aDocId = bridge?.glyphDocumentIdForName?.('a');
+                    const getAdapter = (docId: string | null | undefined) => {
+                        if (!docId) return null;
+                        const st = session?.getGlyphTransportState?.(docId);
+                        return st &&
+                            (st.kind === 'socket' ||
+                                st.kind === 'draining' ||
+                                st.kind === 'connecting')
+                            ? st.adapter
+                            : null;
+                    };
+                    const aAdapter = getAdapter(aDocId);
+                    const coreAdapter = getAdapter('font-core');
+                    if (
+                        !aAdapter?._partedInbound ||
+                        typeof aAdapter._appliedLogId !== 'number' ||
+                        !coreAdapter?._glyphRevisionFeedState
+                    ) {
+                        return { seeded: false as const };
+                    }
+                    const appliedBefore: number = aAdapter._appliedLogId;
+                    const syntheticLogId = appliedBefore + 1;
+                    aAdapter._partedInbound.accept(
+                        new Uint8Array([0, 0]),
+                        [
+                            {
+                                transactionId: 'fuzz-signout-part#part-1/2',
+                                clientId: 'fuzz-peer',
+                                windowId: 'fuzz-peer',
+                                timestamp: Date.now(),
+                                changes: [],
+                                part: {
+                                    of: 'fuzz-signout-part',
+                                    index: 0,
+                                    total: 2
+                                }
+                            }
+                        ],
+                        Date.now(),
+                        syntheticLogId
+                    );
+                    aAdapter._partedHeldFromLogId =
+                        aAdapter._partedInbound.earliestHeldLogId();
+                    aAdapter._appliedLogId = syntheticLogId;
+                    coreAdapter._glyphRevisionFeedState.requestInFlight = true;
+                    return {
+                        seeded: true as const,
+                        aDocId: aDocId as string,
+                        appliedBefore
+                    };
+                });
                 let live401Left = 1;
                 let token401Left = 1;
+                let enteredSignedOut = false;
                 const isBenignSignInRouteError = (err: unknown) => {
                     const msg =
                         err instanceof Error ? err.message : String(err);
@@ -10109,6 +10573,70 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toBe('signed-out');
+                    enteredSignedOut = true;
+                    if (seededSignOutWsState.seeded) {
+                        const postSignOutWsState = await o2Page.evaluate(
+                            (docId) => {
+                                const w = window as any;
+                                const session = w.cloudPlugin?._liveSession;
+                                const getAdapter = (id: string) => {
+                                    const st =
+                                        session?.getGlyphTransportState?.(id);
+                                    return st &&
+                                        (st.kind === 'socket' ||
+                                            st.kind === 'draining' ||
+                                            st.kind === 'connecting')
+                                        ? st.adapter
+                                        : null;
+                                };
+                                const aAdapter = getAdapter(docId);
+                                const coreAdapter = getAdapter('font-core');
+                                return {
+                                    partedSize:
+                                        aAdapter?._partedInbound?.size ?? -1,
+                                    partedHeldFromLogId:
+                                        aAdapter?._partedHeldFromLogId ?? null,
+                                    appliedLogId: aAdapter?._appliedLogId ?? -1,
+                                    initialSyncKind:
+                                        aAdapter?.initialSyncState?.kind ??
+                                        null,
+                                    revFeedInFlight:
+                                        coreAdapter?._glyphRevisionFeedState
+                                            ?.requestInFlight ?? null,
+                                    broken: (
+                                        w.__collabBrokenDocuments?.() ?? []
+                                    ).map((d: any) => String(d.documentId))
+                                };
+                            },
+                            seededSignOutWsState.aDocId
+                        );
+                        expect(
+                            postSignOutWsState.partedSize,
+                            'sign-out recovery (FG-5/FG-2): _stopForAccessLoss cleared _partedInbound'
+                        ).toBe(0);
+                        expect(
+                            postSignOutWsState.partedHeldFromLogId,
+                            'sign-out recovery (FG-5/FG-2): _stopForAccessLoss cleared _partedHeldFromLogId'
+                        ).toBeNull();
+                        expect(
+                            postSignOutWsState.appliedLogId,
+                            'sign-out recovery (FG-5/FG-2): _stopForAccessLoss stepped _appliedLogId back before held leading part'
+                        ).toBeLessThanOrEqual(
+                            seededSignOutWsState.appliedBefore
+                        );
+                        expect(
+                            postSignOutWsState.initialSyncKind,
+                            'sign-out recovery (FG-5/FG-2): _stopForAccessLoss reset initialSyncState to idle'
+                        ).toBe('idle');
+                        expect(
+                            postSignOutWsState.revFeedInFlight,
+                            'sign-out recovery (FG-5/FG-2): _stopForAccessLoss cleared font-core glyphRevisionFeed.requestInFlight'
+                        ).toBe(false);
+                        expect(
+                            postSignOutWsState.broken,
+                            'sign-out recovery (FG-5/FG-2): zero broken documents after live-WS/parted sign-out'
+                        ).toEqual([]);
+                    }
                 } finally {
                     await o2Page
                         .unroute('**/live*', o2Live401Handler)
@@ -10116,6 +10644,43 @@ test.describe('cloud collaboration fuzz', () => {
                     await o2Page
                         .unroute('**/room-token*', o2Token401Handler)
                         .catch(() => {});
+                    if (seededSignOutWsState.seeded && !enteredSignedOut) {
+                        await o2Page
+                            .evaluate(
+                                ({ docId, appliedBefore }) => {
+                                    const w = window as any;
+                                    const session = w.cloudPlugin?._liveSession;
+                                    const getAdapter = (id: string) => {
+                                        const st =
+                                            session?.getGlyphTransportState?.(
+                                                id
+                                            );
+                                        return st &&
+                                            (st.kind === 'socket' ||
+                                                st.kind === 'draining' ||
+                                                st.kind === 'connecting')
+                                            ? st.adapter
+                                            : null;
+                                    };
+                                    const aAdapter = getAdapter(docId);
+                                    const coreAdapter = getAdapter('font-core');
+                                    aAdapter?._partedInbound?.clear?.();
+                                    if (aAdapter) {
+                                        aAdapter._partedHeldFromLogId = null;
+                                        aAdapter._appliedLogId = appliedBefore;
+                                    }
+                                    if (coreAdapter?._glyphRevisionFeedState) {
+                                        coreAdapter._glyphRevisionFeedState.requestInFlight = false;
+                                    }
+                                },
+                                {
+                                    docId: seededSignOutWsState.aDocId,
+                                    appliedBefore:
+                                        seededSignOutWsState.appliedBefore
+                                }
+                            )
+                            .catch(() => {});
+                    }
                 }
                 expect(
                     live401Left === 0 && token401Left === 0,
@@ -10524,9 +11089,6 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         w.__fuzzTokenExpiryPrevWs = core._ws;
                         w.__fuzzTokenExpiryPrevToken = session?._token ?? null;
-                        if (core._directConnection && session?._token) {
-                            core._directConnection.token = session._token;
-                        }
                         core._ws.dispatchEvent(
                             new MessageEvent('message', {
                                 data: JSON.stringify({

@@ -330,31 +330,5 @@ describe('Mega-Round 12 compile-pipeline hardening regressions', () => {
             expect(recompileEditingFont).toHaveBeenCalledTimes(2);
             expect(global.requestAnimationFrame).not.toHaveBeenCalled();
         });
-
-        test('compileFromJson forwards babelfontJson to worker without synchronous main-thread JSON.parse', async () => {
-            const { FontCompilation } = require('../js/font-compilation');
-            const fc = new FontCompilation({ connectInterpolation: false });
-            fc.isInitialized = true;
-            fc.worker = { postMessage: jest.fn() };
-            fc.sendMessage = jest.fn(async () => ({
-                result: new Uint8Array([0, 1, 0, 0]),
-                filename: 'out.ttf',
-                time_taken: 1
-            }));
-
-            const parseSpy = jest.spyOn(JSON, 'parse');
-            try {
-                await fc.compileFromJson('{"glyphs":[]}', 'out.ttf', 'user');
-                expect(parseSpy).not.toHaveBeenCalled();
-                expect(fc.sendMessage).toHaveBeenCalledWith(
-                    expect.objectContaining({
-                        type: 'compile',
-                        babelfontJson: '{"glyphs":[]}'
-                    })
-                );
-            } finally {
-                parseSpy.mockRestore();
-            }
-        });
     });
 });

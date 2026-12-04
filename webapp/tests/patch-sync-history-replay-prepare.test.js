@@ -236,4 +236,39 @@ describe('undo that fails part way', () => {
         engine.recordChange(['names'], 'familyName', 'Changed', 'Next');
         expect(committed.map((entry) => entry.newValue)).toContain('Next');
     });
+
+    test('skips _snapshotGlyphNameMaps on routine drawing undo/redo but snapshots and restores on failed glyph rename undo', () => {
+        const snapSpy = jest.spyOn(engine, '_snapshotGlyphNameMaps');
+
+        engine.beginTransaction('Widen A', null, {
+            compileChangeSource: 'test-sync',
+            compileEditType: null
+        });
+        engine.recordChange(['glyphs', 'A', 'layers', 'm1'], 'width', 500, 620);
+        engine.endTransaction();
+
+        snapSpy.mockClear();
+        expect(engine.undo()).toBeTruthy();
+        expect(engine.redo()).toBeTruthy();
+        expect(snapSpy).not.toHaveBeenCalled();
+
+        // A glyph rename undo mutates glyph name maps and must snapshot + restore on failure.
+        Font.fromData(engine.getFontJsonSnapshot()).renameGlyphs(
+            new Map([['A', 'A.alt']])
+        );
+
+        snapSpy.mockClear();
+        const restoreSpy = jest.spyOn(engine, '_restoreGlyphNameMaps');
+        jest.spyOn(engine, '_applyHistoryReplayEntry').mockImplementation(
+            () => {
+                throw new Error('rename replay failed');
+            }
+        );
+
+        expect(() => engine.undo()).toThrow('rename replay failed');
+        expect(snapSpy).toHaveBeenCalled();
+        expect(restoreSpy).toHaveBeenCalled();
+        expect(engine._glyphIdByName.get('A.alt')).toBe('id-a');
+        expect(engine._glyphIdByName.has('A')).toBe(false);
+    });
 });

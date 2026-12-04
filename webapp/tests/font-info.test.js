@@ -117,7 +117,6 @@ describe('FontInfo feature code compilation scheduling', () => {
         const markDirty = jest.fn();
         const syncJsonFromModel = jest.fn();
         const compileEditingFont = jest.fn().mockResolvedValue(false);
-        const compileFromJson = jest.fn().mockResolvedValue({ result: [] });
         const awaitWorkerDocumentSync = jest.fn().mockResolvedValue(undefined);
         const checkAndSchedule = jest.fn();
         const beginTransaction = jest.fn();
@@ -135,7 +134,6 @@ describe('FontInfo feature code compilation scheduling', () => {
         });
 
         fontCompilation.awaitWorkerDocumentSync = awaitWorkerDocumentSync;
-        fontCompilation.compileFromJson = compileFromJson;
 
         window.currentFontModel = {
             features: {
@@ -183,7 +181,6 @@ describe('FontInfo feature code compilation scheduling', () => {
             markDirty,
             syncJsonFromModel,
             compileEditingFont,
-            compileFromJson,
             awaitWorkerDocumentSync,
             checkAndSchedule,
             beginTransaction,

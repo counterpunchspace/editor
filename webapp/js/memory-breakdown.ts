@@ -313,13 +313,6 @@ function collectMainJsDomain(): MemoryDomain {
                     : 'may be external to V8 heap'
         });
         rows.push({
-            id: 'closure-cache',
-            label: 'Layout closure cache',
-            bytes: estimateRowBytes(fontSnapshot.closureCache),
-            method: 'est.',
-            inSum: true
-        });
-        rows.push({
             id: 'glyph-order-cache',
             label: 'Glyph order cache',
             bytes: estimateRowBytes(fontSnapshot.glyphOrderCache),

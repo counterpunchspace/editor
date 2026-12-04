@@ -267,6 +267,127 @@ type SeedPackSharedState = {
     allRows: SeedRowResult[];
 };
 
+async function fetchPackResponseStream(
+    url: string,
+    init: RequestInit,
+    channel: 'pack seed failed' | 'pack hydrate failed',
+    prefix: string,
+    logUnsupported = false
+): Promise<{ response: Response; body: ReadableStream<Uint8Array> }> {
+    const response = await fetch(url, init);
+    if (isPackUnsupportedStatus(response.status)) {
+        if (logUnsupported) {
+            logCloudPackFailure(channel, {
+                phase: 'http',
+                status: response.status,
+                message: 'pack unsupported'
+            });
+        }
+        throw new Error('pack unsupported');
+    }
+    if (!response.ok) {
+        await throwPackHttpError(response, channel, prefix);
+    }
+    if (!response.body) {
+        throw new Error(`${prefix}: ${response.status} empty body`);
+    }
+    return { response, body: response.body };
+}
+
+async function runPackAttempts<R>(options: {
+    attempts: number;
+    channel: 'pack seed failed' | 'pack hydrate failed';
+    baseDelayMs: number;
+    signal?: AbortSignal;
+    isRetryable: (error: unknown, attempt: number, attempts: number) => boolean;
+    work: (attempt: number) => Promise<R>;
+}): Promise<R> {
+    let lastError: unknown = null;
+    const attempts = Math.max(1, options.attempts);
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+        try {
+            return await options.work(attempt);
+        } catch (error) {
+            lastError = error;
+            const message =
+                error instanceof Error ? error.message : String(error);
+            const retryable = options.isRetryable(error, attempt, attempts);
+            logCloudPackFailure(options.channel, {
+                phase: 'transport',
+                attempt,
+                retryable,
+                message
+            });
+            if (!retryable) {
+                throw error;
+            }
+            await waitForRetry(
+                retryDelayWithRetryAfterMs(
+                    options.baseDelayMs * 2 ** attempt,
+                    error
+                ),
+                options.signal
+            );
+        }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+async function assertAndInitShardIoCursor<T>(
+    batches: T[][],
+    byteLengthOf: (batch: T[]) => number,
+    totalCount: number,
+    totalBytes: number,
+    options: CloudShardIoOptions | undefined
+): Promise<CloudShardIoProgress> {
+    for (const batch of batches) {
+        assertHydrateBatchBudget({
+            requestCount: batch.length,
+            byteLength: byteLengthOf(batch),
+            maxRequests: options?.maxRequests,
+            maxBytes: options?.maxBytes
+        });
+    }
+    const cursor = shardIoTotals(options, totalCount, totalBytes);
+    await emitShardIoProgress(options, {
+        completed: cursor.completed,
+        total: cursor.total,
+        bytesCompleted: cursor.bytesCompleted,
+        bytesTotal: cursor.bytesTotal
+    });
+    return cursor;
+}
+
+function collectPackSeedFrame(
+    frame: PackFrame,
+    rows: SeedRowResult[],
+    onError: (error: PackStreamError) => void
+): void {
+    if (frame.type === PACK_FRAME_TYPE.ERROR) {
+        onError(
+            parsePackErrorFrame(
+                frame,
+                'pack seed failed',
+                'shard pack seed failed'
+            )
+        );
+        return;
+    }
+    if (frame.type !== PACK_FRAME_TYPE.RECEIPT || !frame.receipt) {
+        return;
+    }
+    const receipt = frame.receipt;
+    const shardId = String(receipt.shardId || frame.shardId || '');
+    const attestation = parseSeedAttestation(shardId, receipt);
+    rows.push({
+        coreCheckpointLogId:
+            attestation && shardId === FONT_CORE_DOCUMENT_ID
+                ? attestation.checkpointLogId
+                : null,
+        attestation
+    });
+}
+
 export interface CloudAdapterShardIoHost {
     _assetId: string;
     _websiteBaseUrl: string;
@@ -290,11 +411,6 @@ export interface CloudAdapterShardIoHost {
         sharedState?: SeedPackSharedState,
         maxAttempts?: number
     ): Promise<SeedRowResult[]>;
-    _collectPackSeedFrame(
-        frame: PackFrame,
-        rows: SeedRowResult[],
-        onError: (error: PackStreamError) => void
-    ): void;
     _seedOneShard(
         token: string,
         roomUrl: string,
@@ -561,29 +677,16 @@ export const cloudAdapterShardIoMethods = {
             bytes: bytesTotal,
             lanes: CLIENT_PACK_CONCURRENCY
         });
-        for (const batch of batches) {
-            assertHydrateBatchBudget({
-                requestCount: batch.length,
-                byteLength: batch.reduce(
-                    (sum, shard) => sum + shard.bytes.byteLength,
-                    0
-                ),
-                maxRequests: options?.maxRequests,
-                maxBytes: options?.maxBytes
-            });
-        }
         const usePack = options?.transport !== 'per-shard';
-        const rows: Array<{
-            coreCheckpointLogId: number | null;
-            attestation: CloudSeededShardAttestation | null;
-        }> = [];
-        const cursor = shardIoTotals(options, shards.length, bytesTotal);
-        await emitShardIoProgress(options, {
-            completed: cursor.completed,
-            total: cursor.total,
-            bytesCompleted: cursor.bytesCompleted,
-            bytesTotal: cursor.bytesTotal
-        });
+        const rows: SeedRowResult[] = [];
+        const cursor = await assertAndInitShardIoCursor(
+            batches,
+            (batch) =>
+                batch.reduce((sum, shard) => sum + shard.bytes.byteLength, 0),
+            shards.length,
+            bytesTotal,
+            options
+        );
         if (usePack) {
             const packStates = new WeakMap<
                 EncodedShard[],
@@ -699,15 +802,24 @@ export const cloudAdapterShardIoMethods = {
         const saveGrantHeader = this._saveGrant
             ? JSON.stringify(this._saveGrant)
             : null;
-        let lastError: unknown = null;
-        const attempts = Math.max(1, maxAttempts);
-        for (let attempt = 0; attempt < attempts; attempt += 1) {
-            throwIfAborted(options?.signal);
-            if (state.remaining.length !== idempotencyRemainingCount) {
-                idempotencyKey = makeIdempotencyKey();
-                idempotencyRemainingCount = state.remaining.length;
-            }
-            try {
+        return runPackAttempts({
+            attempts: maxAttempts,
+            channel: 'pack seed failed',
+            baseDelayMs: 800,
+            signal: options?.signal,
+            isRetryable: (error, attempt, attempts) =>
+                isRetryablePackTransportError(error, {
+                    callerAborted: options?.signal?.aborted === true,
+                    attempt,
+                    maxAttempts: attempts - 1,
+                    maxTimeoutAttempts: attempts - 1
+                }),
+            work: async () => {
+                throwIfAborted(options?.signal);
+                if (state.remaining.length !== idempotencyRemainingCount) {
+                    idempotencyKey = makeIdempotencyKey();
+                    idempotencyRemainingCount = state.remaining.length;
+                }
                 this._noteTransferActivity('sending');
                 const remainingFrames: Uint8Array[] = [];
                 const assemblyStartedAt = performance.now();
@@ -747,7 +859,7 @@ export const cloudAdapterShardIoMethods = {
                     performance.now() - assemblyStartedAt
                 );
                 const httpStartedAt = performance.now();
-                const response = await fetch(
+                const { response, body } = await fetchPackResponseStream(
                     normalizeCloudShardPackUrl(
                         roomUrl,
                         this._websiteBaseUrl,
@@ -771,23 +883,11 @@ export const cloudAdapterShardIoMethods = {
                             options?.signal,
                             SEED_PACK_FETCH_TIMEOUT_MS
                         )
-                    }
+                    },
+                    'pack seed failed',
+                    'shard pack seed failed',
+                    true
                 );
-                if (isPackUnsupportedStatus(response.status)) {
-                    logCloudPackFailure('pack seed failed', {
-                        phase: 'http',
-                        status: response.status,
-                        message: 'pack unsupported'
-                    });
-                    throw new Error('pack unsupported');
-                }
-                if (!response.ok) {
-                    await throwPackHttpError(
-                        response,
-                        'pack seed failed',
-                        'shard pack seed failed'
-                    );
-                }
                 console.log('seed pack response', {
                     shards: state.remaining.length,
                     bytes: remainingBody.byteLength,
@@ -795,15 +895,7 @@ export const cloudAdapterShardIoMethods = {
                     httpWaitMs: Math.round(performance.now() - httpStartedAt),
                     status: response.status
                 });
-                if (!response.body) {
-                    throw new Error(
-                        `shard pack seed failed: ${response.status} empty body`
-                    );
-                }
-                const rows: Array<{
-                    coreCheckpointLogId: number | null;
-                    attestation: CloudSeededShardAttestation | null;
-                }> = [];
+                const rows: SeedRowResult[] = [];
                 const commitLandedSeedRows = () => {
                     if (!rows.length) {
                         return;
@@ -832,11 +924,11 @@ export const cloudAdapterShardIoMethods = {
                 let packError: PackStreamError | null = null;
                 try {
                     await readPackResponseStream(
-                        response.body,
+                        body,
                         options?.signal,
                         async (frame) => {
                             const before = rows.length;
-                            this._collectPackSeedFrame(frame, rows, (error) => {
+                            collectPackSeedFrame(frame, rows, (error) => {
                                 packError = error;
                             });
                             if (rows.length > before) {
@@ -884,65 +976,7 @@ export const cloudAdapterShardIoMethods = {
                     return allRows;
                 }
                 throw new Error('shard pack seed incomplete');
-            } catch (error) {
-                lastError = error;
-                const message =
-                    error instanceof Error ? error.message : String(error);
-                const retryable = isRetryablePackTransportError(error, {
-                    callerAborted: options?.signal?.aborted === true,
-                    attempt,
-                    maxAttempts: attempts - 1,
-                    maxTimeoutAttempts: attempts - 1
-                });
-                logCloudPackFailure('pack seed failed', {
-                    phase: 'transport',
-                    attempt,
-                    retryable,
-                    message
-                });
-                if (!retryable) {
-                    throw error;
-                }
-                await waitForRetry(
-                    retryDelayWithRetryAfterMs(800 * 2 ** attempt, error),
-                    options?.signal
-                );
             }
-        }
-        throw lastError instanceof Error
-            ? lastError
-            : new Error(String(lastError));
-    },
-    _collectPackSeedFrame(
-        frame: PackFrame,
-        rows: Array<{
-            coreCheckpointLogId: number | null;
-            attestation: CloudSeededShardAttestation | null;
-        }>,
-        onError: (error: PackStreamError) => void
-    ): void {
-        if (frame.type === PACK_FRAME_TYPE.ERROR) {
-            onError(
-                parsePackErrorFrame(
-                    frame,
-                    'pack seed failed',
-                    'shard pack seed failed'
-                )
-            );
-            return;
-        }
-        if (frame.type !== PACK_FRAME_TYPE.RECEIPT || !frame.receipt) {
-            return;
-        }
-        const receipt = frame.receipt;
-        const shardId = String(receipt.shardId || frame.shardId || '');
-        const attestation = parseSeedAttestation(shardId, receipt);
-        rows.push({
-            coreCheckpointLogId:
-                attestation && shardId === FONT_CORE_DOCUMENT_ID
-                    ? attestation.checkpointLogId
-                    : null,
-            attestation
         });
     },
     async _seedOneShard(
@@ -1082,23 +1116,15 @@ export const cloudAdapterShardIoMethods = {
             options?.maxRequests ?? HYDRATE_BATCH_MAX_REQUESTS,
             options?.maxBytes ?? HYDRATE_BATCH_MAX_BYTES
         );
-        for (const batch of batches) {
-            assertHydrateBatchBudget({
-                requestCount: batch.length,
-                byteLength: batch.length * SPARSE_ESTIMATED_BYTES_PER_GLYPH,
-                maxRequests: options?.maxRequests,
-                maxBytes: options?.maxBytes
-            });
-        }
         const result = new Map<string, Uint8Array>();
         const usePack = options?.transport !== 'per-shard';
-        const cursor = shardIoTotals(options, documentIds.length, 0);
-        await emitShardIoProgress(options, {
-            completed: cursor.completed,
-            total: cursor.total,
-            bytesCompleted: cursor.bytesCompleted,
-            bytesTotal: cursor.bytesTotal
-        });
+        const cursor = await assertAndInitShardIoCursor(
+            batches,
+            (batch) => batch.length * SPARSE_ESTIMATED_BYTES_PER_GLYPH,
+            documentIds.length,
+            0,
+            options
+        );
         if (usePack) {
             const packStates = new WeakMap<
                 string[],
@@ -1174,19 +1200,28 @@ export const cloudAdapterShardIoMethods = {
         accumulated: Map<string, Uint8Array> = new Map<string, Uint8Array>(),
         missingShards: Set<string> = new Set<string>()
     ): Promise<Map<string, Uint8Array>> {
-        let lastError: unknown = null;
-        const attempts = Math.max(1, maxAttempts);
-        for (let attempt = 0; attempt < attempts; attempt += 1) {
-            const unreceived = documentIds.filter(
-                (documentId) =>
-                    !accumulated.has(documentId) &&
-                    !missingShards.has(documentId)
-            );
-            // If every shard was already received on a prior attempt that
-            // errored mid-stream before `done`, re-request the batch so
-            // trailing RECEIPT/END framing is not missed.
-            const toRequest = unreceived.length ? unreceived : documentIds;
-            try {
+        return runPackAttempts({
+            attempts: maxAttempts,
+            channel: 'pack hydrate failed',
+            baseDelayMs: 100,
+            signal: options?.signal,
+            isRetryable: (error, attempt, attempts) =>
+                attempt < attempts - 1 &&
+                shouldRetryHydrateTransport(
+                    error,
+                    options?.signal?.aborted === true,
+                    attempt
+                ),
+            work: async () => {
+                const unreceived = documentIds.filter(
+                    (documentId) =>
+                        !accumulated.has(documentId) &&
+                        !missingShards.has(documentId)
+                );
+                // If every shard was already received on a prior attempt that
+                // errored mid-stream before `done`, re-request the batch so
+                // trailing RECEIPT/END framing is not missed.
+                const toRequest = unreceived.length ? unreceived : documentIds;
                 const batchResult = await this._hydratePackOnce(
                     token,
                     roomUrl,
@@ -1203,35 +1238,8 @@ export const cloudAdapterShardIoMethods = {
                     }
                 }
                 return accumulated;
-            } catch (error) {
-                lastError = error;
-                const message =
-                    error instanceof Error ? error.message : String(error);
-                const retryable =
-                    attempt < attempts - 1 &&
-                    shouldRetryHydrateTransport(
-                        error,
-                        options?.signal?.aborted === true,
-                        attempt
-                    );
-                logCloudPackFailure('pack hydrate failed', {
-                    phase: 'transport',
-                    attempt,
-                    retryable,
-                    message
-                });
-                if (!retryable) {
-                    throw error;
-                }
-                await waitForRetry(
-                    retryDelayWithRetryAfterMs(100 * 2 ** attempt, error),
-                    options?.signal
-                );
             }
-        }
-        throw lastError instanceof Error
-            ? lastError
-            : new Error(String(lastError));
+        });
     },
     async _hydratePackOnce(
         this: CloudAdapterShardIoHost,
@@ -1245,7 +1253,7 @@ export const cloudAdapterShardIoMethods = {
         missingShards?: Set<string>
     ): Promise<Map<string, Uint8Array>> {
         this._noteTransferActivity('receiving');
-        const response = await fetch(
+        const { body } = await fetchPackResponseStream(
             normalizeCloudShardPackUrl(
                 roomUrl,
                 this._websiteBaseUrl,
@@ -1262,36 +1270,19 @@ export const cloudAdapterShardIoMethods = {
                     options?.signal,
                     HYDRATE_PACK_FETCH_TIMEOUT_MS
                 )
-            }
+            },
+            'pack hydrate failed',
+            'shard pack hydrate failed'
         );
-        if (isPackUnsupportedStatus(response.status)) {
-            throw new Error('pack unsupported');
-        }
-        if (!response.ok) {
-            await throwPackHttpError(
-                response,
-                'pack hydrate failed',
-                'shard pack hydrate failed'
-            );
-        }
-        if (!response.body) {
-            throw new Error(
-                `shard pack hydrate failed: ${response.status} empty body`
-            );
-        }
         const result = new Map<string, Uint8Array>();
         // Shards the room left out to stay within its subrequest budget.
         const deferred: string[] = [];
         // Log ids named by shard receipts, by shard.
         const receiptLogIds = new Map<string, number | null>();
-        let packError: {
-            message: string;
-            receipt: Record<string, unknown>;
-            shardId: string;
-        } | null = null;
+        let packError: PackStreamError | null = null;
         try {
             await readPackResponseStream(
-                response.body,
+                body,
                 options?.signal,
                 async (frame) => {
                     if (frame.type === PACK_FRAME_TYPE.ERROR) {

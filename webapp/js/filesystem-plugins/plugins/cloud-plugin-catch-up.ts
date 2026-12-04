@@ -209,9 +209,12 @@ function finishCatchUpInFlight(
 }
 
 function clearCatchUpAttemptsAndForceBody(
-    states: Map<string, GlyphCatchUpState>,
+    states: Map<string, GlyphCatchUpState> | undefined,
     documentId: string
 ): void {
+    if (!states) {
+        return;
+    }
     const state = states.get(documentId);
     if (!state || state.kind === 'terminal') {
         return;
@@ -294,6 +297,10 @@ export const cloudPluginCatchUpMethods = {
                             bridge.noteGlyphRevisionFetched?.(
                                 glyphId,
                                 expectedRevision
+                            );
+                            clearCatchUpAttemptsAndForceBody(
+                                this._glyphCatchUpStates,
+                                context.documentId
                             );
                         }
                     }
@@ -606,6 +613,10 @@ export const cloudPluginCatchUpMethods = {
                         target.expectedRevision,
                         { applied: false }
                     );
+                    clearCatchUpAttemptsAndForceBody(
+                        this._glyphCatchUpStates,
+                        target.documentId
+                    );
                     return skip(target, 'deleted');
                 }
                 // The open glyph’s synced socket already receives every
@@ -628,6 +639,10 @@ export const cloudPluginCatchUpMethods = {
                         bridge.noteGlyphRevisionFetched?.(
                             target.documentId.slice('glyph:'.length),
                             target.expectedRevision
+                        );
+                        clearCatchUpAttemptsAndForceBody(
+                            this._glyphCatchUpStates,
+                            target.documentId
                         );
                     }
                     return skip(target, 'live socket');
@@ -667,6 +682,10 @@ export const cloudPluginCatchUpMethods = {
                     bridge.noteGlyphRevisionFetched?.(
                         target.documentId.slice('glyph:'.length),
                         target.expectedRevision
+                    );
+                    clearCatchUpAttemptsAndForceBody(
+                        this._glyphCatchUpStates,
+                        target.documentId
                     );
                     return skip(target, 'has revision');
                 }

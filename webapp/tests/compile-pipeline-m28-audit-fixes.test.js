@@ -24,7 +24,7 @@ describe('Mega-Round 28 fontc-worker regressions', () => {
             __esModule: true,
             default: jest.fn().mockResolvedValue(undefined),
             version: jest.fn(() => '0.1.0-test'),
-            compile_babelfont: jest.fn(() => new Uint8Array([0, 1, 0, 0])),
+            compile_cached_font: jest.fn(() => new Uint8Array([0, 1, 0, 0])),
             set_compile_feature_overlay: jest.fn(),
             reset_ydoc_set: jest.fn()
         };
@@ -62,9 +62,8 @@ describe('Mega-Round 28 fontc-worker regressions', () => {
 
         await onmessage({
             data: {
-                type: 'compile',
+                type: 'compileCached',
                 id: 1,
-                babelfontJson: '{}',
                 options: {},
                 featureOverlay: 'feature kern { pos A A -10; } kern;'
             }
@@ -85,9 +84,8 @@ describe('Mega-Round 28 fontc-worker regressions', () => {
 
         await onmessage({
             data: {
-                type: 'compile',
+                type: 'compileCached',
                 id: 3,
-                babelfontJson: '{}',
                 options: {},
                 featureOverlay: 'feature kern { pos A A -10; } kern;'
             }

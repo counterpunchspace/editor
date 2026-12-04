@@ -1052,7 +1052,7 @@ describe('FontCompilation worker document readiness', () => {
             expect(fc.hasWorkerCacheDocument()).toBe(false);
         });
 
-        test('compileFromJson forwards compileFeatureOverlay in worker payload', async () => {
+        test('compileCached forwards compileFeatureOverlay in worker payload', async () => {
             const fc = new FontCompilation({ connectInterpolation: false });
             const posted = [];
             fc.worker = {
@@ -1071,11 +1071,12 @@ describe('FontCompilation worker document readiness', () => {
                 }
             };
             fc.isInitialized = true;
+            fc.setWorkerCacheDocumentReady(true);
             fc.setCompileFeatureOverlay('pos A B -25;');
 
-            await fc.compileFromJson('{"glyphs":[]}', 'test.ttf', 'user');
+            await fc.compileCached('user', 'test.ttf');
 
-            expect(posted[0].type).toBe('compile');
+            expect(posted[0].type).toBe('compileCached');
             expect(posted[0].featureOverlay).toBe('pos A B -25;');
         });
 
@@ -1218,14 +1219,6 @@ describe('FontCompilation worker document readiness', () => {
 
         test('unknown compilation target throws instead of silently compiling with empty options', async () => {
             const { fontCompilation } = createReadyFontCompilation();
-
-            await expect(
-                fontCompilation.compileFromJson(
-                    '{"glyphs":[]}',
-                    'font.babelfont',
-                    'nonexistent-target'
-                )
-            ).rejects.toThrow('Unknown compilation target: nonexistent-target');
 
             await expect(
                 fontCompilation.compileCached('nonexistent-target')

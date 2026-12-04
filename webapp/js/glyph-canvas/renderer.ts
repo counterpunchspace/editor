@@ -726,6 +726,47 @@ export class GlyphCanvasRenderer {
         );
     }
 
+    private pushShapedGlyphBounds(
+        glyphIndex: number,
+        x: number,
+        y: number,
+        xAdvance: number,
+        pathBounds: {
+            minX: number;
+            minY: number;
+            maxX: number;
+            maxY: number;
+        } | null
+    ): boolean {
+        const isVisuallyEmpty =
+            this.glyphCanvas.isShapedGlyphVisuallyEmpty(glyphIndex);
+        const metricsBand = isVisuallyEmpty
+            ? this.glyphCanvas.getTextModeVerticalMetricsBand()
+            : null;
+        this.glyphCanvas.glyphBounds.push({
+            x,
+            y,
+            width: xAdvance,
+            height: isVisuallyEmpty
+                ? (metricsBand?.highest ?? 1000) - (metricsBand?.lowest ?? 0)
+                : 1000,
+            x1: pathBounds ? pathBounds.minX : 0,
+            y1: pathBounds
+                ? pathBounds.minY
+                : isVisuallyEmpty
+                  ? (metricsBand?.lowest ?? 0)
+                  : 0,
+            x2: pathBounds ? pathBounds.maxX : xAdvance,
+            y2: pathBounds
+                ? pathBounds.maxY
+                : isVisuallyEmpty
+                  ? (metricsBand?.highest ?? 1000)
+                  : 1000,
+            isEmpty: isVisuallyEmpty
+        });
+        return isVisuallyEmpty;
+    }
+
     drawShapedGlyphs() {
         if (
             !this.textRunEditor.shapedGlyphs ||
@@ -782,37 +823,14 @@ export class GlyphCanvasRenderer {
                             maxY: explicitOutline.bounds.yMax
                         }
                       : null;
-                const isVisuallyEmpty =
-                    this.glyphCanvas.isShapedGlyphVisuallyEmpty(glyphIndex);
-                const metricsBand = isVisuallyEmpty
-                    ? this.glyphCanvas.getTextModeVerticalMetricsBand()
-                    : null;
-
                 // Store bounds for hit testing and tooltip positioning
-                this.glyphCanvas.glyphBounds.push({
-                    x: x,
-                    y: y,
-                    width: xAdvance,
-                    height: isVisuallyEmpty
-                        ? (metricsBand?.highest ?? 1000) -
-                          (metricsBand?.lowest ?? 0)
-                        : 1000, // Font units height approximation for hit testing
-                    // Visual bounds from actual glyph path; empty glyphs use the
-                    // metrics band so labels/hit targets don't depend on ink.
-                    x1: pathBounds ? pathBounds.minX : 0,
-                    y1: pathBounds
-                        ? pathBounds.minY
-                        : isVisuallyEmpty
-                          ? (metricsBand?.lowest ?? 0)
-                          : 0,
-                    x2: pathBounds ? pathBounds.maxX : xAdvance,
-                    y2: pathBounds
-                        ? pathBounds.maxY
-                        : isVisuallyEmpty
-                          ? (metricsBand?.highest ?? 1000)
-                          : 1000,
-                    isEmpty: isVisuallyEmpty
-                });
+                const isVisuallyEmpty = this.pushShapedGlyphBounds(
+                    glyphIndex,
+                    x,
+                    y,
+                    xAdvance,
+                    pathBounds
+                );
 
                 if (featureChangeDraw) {
                     return;
@@ -6088,34 +6106,13 @@ export class GlyphCanvasRenderer {
                 const pathBounds = glyphData
                     ? Drawing.calculateSvgPathBounds(glyphData)
                     : null;
-                const isVisuallyEmpty =
-                    this.glyphCanvas.isShapedGlyphVisuallyEmpty(glyphIndex);
-                const metricsBand = isVisuallyEmpty
-                    ? this.glyphCanvas.getTextModeVerticalMetricsBand()
-                    : null;
-
-                this.glyphCanvas.glyphBounds.push({
-                    x: x,
-                    y: y,
-                    width: xAdvance,
-                    height: isVisuallyEmpty
-                        ? (metricsBand?.highest ?? 1000) -
-                          (metricsBand?.lowest ?? 0)
-                        : 1000,
-                    x1: pathBounds ? pathBounds.minX : 0,
-                    y1: pathBounds
-                        ? pathBounds.minY
-                        : isVisuallyEmpty
-                          ? (metricsBand?.lowest ?? 0)
-                          : 0,
-                    x2: pathBounds ? pathBounds.maxX : xAdvance,
-                    y2: pathBounds
-                        ? pathBounds.maxY
-                        : isVisuallyEmpty
-                          ? (metricsBand?.highest ?? 1000)
-                          : 1000,
-                    isEmpty: isVisuallyEmpty
-                });
+                this.pushShapedGlyphBounds(
+                    glyphIndex,
+                    x,
+                    y,
+                    xAdvance,
+                    pathBounds
+                );
 
                 const isSelected =
                     glyphIndex === this.textRunEditor.selectedGlyphIndex;

@@ -1286,6 +1286,14 @@ export class CloudAdapter implements FileSystemAdapter {
         this._clearPartedOutbound();
         const ws = this._ws;
         if (ws) {
+            this._markVisibleRebaselineNeeded();
+        }
+        this._bootstrappedRoomState = false;
+        this._lastInboundMessageAt = 0;
+        this._transitionInitialSync({ kind: 'idle' });
+        this._resetWorkerBridgeSyncState();
+        if (ws) {
+            this._abandonSocketState();
             this._ws = null;
             this._clientId = null;
             this._requestSocketClose(ws, CLIENT_RECONNECT_CLOSE_CODE, reason);
@@ -1295,6 +1303,16 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         this._setStatus('error', detail);
         this._flushDurableWaiters();
+    }
+
+    /** Keep `_directConnection.token` aligned when the session refreshes its shared token. */
+    updateDirectToken(token: string): void {
+        if (this._directConnection && token) {
+            this._directConnection = {
+                ...this._directConnection,
+                token
+            };
+        }
     }
 
     markAccessRevoked(detail = 'Access revoked'): void {
@@ -1333,6 +1351,10 @@ export class CloudAdapter implements FileSystemAdapter {
             isWebSocketOpen(ws) &&
             this._initialSyncState.kind === 'synced'
         ) {
+            this._transitionLifecycle({
+                kind: 'live',
+                generation: this._connectGenerationCounter
+            });
             this._setStatus('connected');
             this._startLiveness();
             if (this._outboundAckSentAtBySeq.size > 0) {
@@ -1387,7 +1409,7 @@ export class CloudAdapter implements FileSystemAdapter {
         await this._restorePersistentOutboxIntoBridge();
         if (
             generation !== undefined &&
-            (this._isStopped() || generation !== this._connectGenerationCounter)
+            this._isStaleConnectGeneration(generation)
         ) {
             return false;
         }
@@ -1447,6 +1469,67 @@ export class CloudAdapter implements FileSystemAdapter {
         return this._connectGenerationCounter;
     }
 
+    private _isStaleConnectGeneration(generation: number): boolean {
+        return (
+            this._isStopped() || generation !== this._connectGenerationCounter
+        );
+    }
+
+    private async _bootstrapFromR2IfNeeded(
+        token: string,
+        roomUrl: string,
+        mode: 'required' | 'if-present' | 'skip',
+        generation: number
+    ): Promise<void> {
+        if (mode === 'skip') {
+            return;
+        }
+        try {
+            await this._bootstrapFromR2(token, roomUrl, generation);
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            if (mode !== 'if-present' || !/no checkpoint available/.test(msg)) {
+                throw error;
+            }
+            this._checkpointLogId = null;
+            this._appliedLogId = null;
+        }
+    }
+
+    private _handleConnectFailure(
+        error: unknown,
+        generation: number,
+        options: {
+            reason: string;
+            status: 'connecting' | 'error';
+            logPrefix: string;
+            markStaleOnAuthHttp?: boolean;
+        }
+    ): void {
+        if (this._isStaleConnectGeneration(generation)) {
+            return;
+        }
+        if (isTerminalDocumentError(error)) {
+            this._failDocument(
+                error instanceof Error ? error : new Error(String(error)),
+                'reconnect-bootstrap-failed'
+            );
+            return;
+        }
+        if (
+            options.markStaleOnAuthHttp &&
+            error instanceof CloudRoomHttpError &&
+            (error.status === 401 || error.status === 403)
+        ) {
+            this._setStaleAccessPending(true);
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        console.warn(`${options.logPrefix}: ${msg}`);
+        this._lastReconnectReason = options.reason;
+        this._setStatus(options.status, msg);
+        this._scheduleReconnect();
+    }
+
     private async _connectWithCredentials(
         bridge: PatchSyncEngine,
         token: string,
@@ -1459,10 +1542,7 @@ export class CloudAdapter implements FileSystemAdapter {
             | undefined,
         generation: number
     ): Promise<void> {
-        if (
-            this._isStopped() ||
-            generation !== this._connectGenerationCounter
-        ) {
+        if (this._isStaleConnectGeneration(generation)) {
             if (this._isStopped()) {
                 console.warn('CloudAdapter: already stopped');
             }
@@ -1481,30 +1561,17 @@ export class CloudAdapter implements FileSystemAdapter {
         this._checkpointLogId = Number.isInteger(options?.checkpointLogId)
             ? (options?.checkpointLogId as number)
             : null;
-        if (options?.bootstrapMode === 'if-present') {
-            // A room that has no checkpoint yet syncs from the socket alone:
-            // its socket replays every row. Any other failure would leave
-            // this document without the checkpoint the room's tail builds on.
-            try {
-                await this._bootstrapFromR2(token, roomUrl, generation);
-            } catch (error) {
-                const msg =
-                    error instanceof Error ? error.message : String(error);
-                if (!/no checkpoint available/.test(msg)) {
-                    throw error;
-                }
-                this._checkpointLogId = null;
-                this._appliedLogId = null;
-            }
-            this._bootstrappedRoomState = true;
-        } else if (options?.bootstrapMode !== 'skip') {
-            await this._bootstrapFromR2(token, roomUrl, generation);
+        const bootstrapMode = options?.bootstrapMode ?? 'required';
+        if (bootstrapMode !== 'skip') {
+            await this._bootstrapFromR2IfNeeded(
+                token,
+                roomUrl,
+                bootstrapMode,
+                generation
+            );
             this._bootstrappedRoomState = true;
         }
-        if (
-            this._isStopped() ||
-            generation !== this._connectGenerationCounter
-        ) {
+        if (this._isStaleConnectGeneration(generation)) {
             return;
         }
         if (this._isBrowserOffline()) {
@@ -2499,10 +2566,7 @@ export class CloudAdapter implements FileSystemAdapter {
         const generation = this._bumpConnectGeneration('superseded-connect');
         try {
             const { token, roomUrl } = await this._fetchRoomToken();
-            if (
-                this._isStopped() ||
-                generation !== this._connectGenerationCounter
-            ) {
+            if (this._isStaleConnectGeneration(generation)) {
                 return;
             }
             const normalizedWsUrl = normalizeCloudShardWebSocketUrl(
@@ -2511,63 +2575,25 @@ export class CloudAdapter implements FileSystemAdapter {
                 this._assetId,
                 this._documentId
             );
-
             if (!this._canSkipBootstrapOnReconnect) {
                 this._checkpointLogId = null;
-                // Phase 5: Try to bootstrap from R2 before opening WebSocket.
-                // Downloads the latest checkpoint as raw binary, applies it to
-                // the bridge, and captures the checkpointLogId for the
-                // subsequent sync-request. Falls back to WebSocket-only on
-                // 404 (no checkpoint) or 503 (R2 failure).
-                try {
-                    await this._bootstrapFromR2(token, roomUrl, generation);
-                } catch (err) {
-                    const msg =
-                        err instanceof Error ? err.message : String(err);
-                    // Only a room without a checkpoint syncs from the socket
-                    // alone. Any other failure would leave this document
-                    // without the checkpoint the room's tail builds on.
-                    if (!/no checkpoint available/.test(msg)) {
-                        throw err;
-                    }
-                    console.log(
-                        `CloudAdapter: R2 bootstrap skipped (${msg}), falling back to WebSocket sync`
-                    );
-                    this._checkpointLogId = null;
-                    this._appliedLogId = null;
-                }
-                if (
-                    this._isStopped() ||
-                    generation !== this._connectGenerationCounter
-                ) {
+                await this._bootstrapFromR2IfNeeded(
+                    token,
+                    roomUrl,
+                    'if-present',
+                    generation
+                );
+                if (this._isStaleConnectGeneration(generation)) {
                     return;
                 }
-            } else {
-                console.log(
-                    'CloudAdapter: skipping R2 bootstrap on reconnect; bridge already hydrated'
-                );
             }
-
             await this._openWebSocket(token, normalizedWsUrl);
         } catch (err) {
-            if (
-                this._isStopped() ||
-                generation !== this._connectGenerationCounter
-            ) {
-                return;
-            }
-            if (isTerminalDocumentError(err)) {
-                this._failDocument(
-                    err instanceof Error ? err : new Error(String(err)),
-                    'reconnect-bootstrap-failed'
-                );
-                return;
-            }
-            const msg = err instanceof Error ? err.message : String(err);
-            console.error('CloudAdapter: connection failed:', msg);
-            this._lastReconnectReason = 'connect-failed';
-            this._setStatus('error', msg);
-            if (!this._isStopped()) this._scheduleReconnect();
+            this._handleConnectFailure(err, generation, {
+                reason: 'connect-failed',
+                status: 'error',
+                logPrefix: 'CloudAdapter: connection failed'
+            });
         }
     }
 
@@ -3902,7 +3928,9 @@ export class CloudAdapter implements FileSystemAdapter {
                 if (
                     (this._outboundQueueState.kind === 'read-only-kept' ||
                         this._outboundQueueState.kind === 'halted') &&
-                    heldTransient
+                    (heldTransient ||
+                        code === 'prior_refused' ||
+                        detail === 'Write access requires owner or editor role')
                 ) {
                     // A row held behind the refusal that removed write
                     // access or halted the queue: it stays untouched.
@@ -4722,6 +4750,85 @@ export class CloudAdapter implements FileSystemAdapter {
         };
     }
 
+    private _sendWireUpdateFrame(
+        ws: WebSocket,
+        item: {
+            update: Uint8Array;
+            clientTransactionId?: string | null;
+            collaborationMessage?: CollaborationMessageEnvelope | null;
+            envelopeFitted?: boolean;
+        },
+        options: {
+            alwaysTrackAckTimestamp?: boolean;
+            warnMessage: string;
+            onEnvelopeTooLarge: () => void;
+            onBeforeSend?: (seq: number) => void;
+            onSent?: () => void;
+            onSendError: () => void;
+        }
+    ): boolean {
+        let collaborationMessage: CollaborationMessageEnvelope | null;
+        try {
+            if (!item.collaborationMessage) {
+                collaborationMessage = null;
+            } else if (item.envelopeFitted) {
+                collaborationMessage = item.collaborationMessage;
+            } else {
+                collaborationMessage = fitEnvelopeForWire(
+                    item.collaborationMessage,
+                    { documentId: this._documentId }
+                );
+                item.collaborationMessage = collaborationMessage;
+                item.envelopeFitted = true;
+            }
+        } catch (error) {
+            if (!(error instanceof EnvelopeTooLargeError)) {
+                throw error;
+            }
+            options.onEnvelopeTooLarge();
+            this._haltOutbound(error);
+            return false;
+        }
+        const seq = this._seqFor(item.clientTransactionId);
+        if (item.clientTransactionId) {
+            this._outboundPendingTransactionIds.set(seq, [
+                item.clientTransactionId
+            ]);
+        }
+        if (item.clientTransactionId || options.alwaysTrackAckTimestamp) {
+            this._outboundAckSentAtBySeq.set(seq, Date.now());
+        }
+        options.onBeforeSend?.(seq);
+        try {
+            ws.send(
+                encodeLiveUpdateFrame({
+                    clientId: this._clientId ?? '',
+                    seq,
+                    update: item.update,
+                    clientTransactionId: item.clientTransactionId ?? null,
+                    collaborationMessages: collaborationMessage
+                        ? [collaborationMessage]
+                        : null
+                })
+            );
+            options.onSent?.();
+            return true;
+        } catch (error) {
+            console.warn(options.warnMessage, error);
+            this._outboundPendingTransactionIds.delete(seq);
+            this._outboundAckSentAtBySeq.delete(seq);
+            options.onSendError();
+            if (typeof ws?.close === 'function') {
+                reconnectAfterTimeout(this._asLivenessHost(), {
+                    reason: 'send-failed',
+                    detail: 'Cloud update send failed',
+                    ws
+                });
+            }
+            return false;
+        }
+    }
+
     private _flushPendingOutboundUpdates(): void {
         if (!this._outboundFlushScheduled) {
             return;
@@ -4848,78 +4955,23 @@ export class CloudAdapter implements FileSystemAdapter {
                     return;
                 }
             }
-            let collaborationMessages: CollaborationMessageEnvelope[];
-            try {
-                if (!packet.collaborationMessage) {
-                    collaborationMessages = [];
-                } else if (packet.envelopeFitted) {
-                    collaborationMessages = [packet.collaborationMessage];
-                } else {
-                    const fitted = fitEnvelopeForWire(
-                        packet.collaborationMessage,
-                        {
-                            documentId: this._documentId
+            if (
+                !this._sendWireUpdateFrame(this._ws, packet, {
+                    warnMessage:
+                        'CloudAdapter: failed to send outbound update; will retry after reconnect:',
+                    onEnvelopeTooLarge: () => restoreUnsent(packetIndex),
+                    onSent: () => {
+                        this._pushInFlightPacket(packet);
+                        if (
+                            packet.clientTransactionId &&
+                            this._outboundAckTimer === null
+                        ) {
+                            this._armOutboundAckTimeout();
                         }
-                    );
-                    packet.collaborationMessage = fitted;
-                    packet.envelopeFitted = true;
-                    collaborationMessages = [fitted];
-                }
-            } catch (error) {
-                if (!(error instanceof EnvelopeTooLargeError)) {
-                    throw error;
-                }
-                // Never dropped: the packet keeps its place, the queue halts
-                // on it and the document is marked broken.
-                restoreUnsent(packetIndex);
-                this._haltOutbound(error);
-                return;
-            }
-            const seq = this._seqFor(packet.clientTransactionId);
-            const pendingTransactionIds = packet.clientTransactionId
-                ? [packet.clientTransactionId]
-                : [];
-
-            if (pendingTransactionIds.length) {
-                this._outboundPendingTransactionIds.set(
-                    seq,
-                    pendingTransactionIds
-                );
-                this._outboundAckSentAtBySeq.set(seq, Date.now());
-            }
-
-            try {
-                const payload = encodeLiveUpdateFrame({
-                    clientId: this._clientId ?? '',
-                    seq,
-                    update: packet.update,
-                    clientTransactionId: packet.clientTransactionId,
-                    collaborationMessages: collaborationMessages.length
-                        ? collaborationMessages
-                        : null
-                });
-                this._ws.send(payload);
-                this._pushInFlightPacket(packet);
-                if (
-                    pendingTransactionIds.length &&
-                    this._outboundAckTimer === null
-                ) {
-                    this._armOutboundAckTimeout();
-                }
-            } catch (error) {
-                console.warn(
-                    'CloudAdapter: failed to send outbound update; will retry after reconnect:',
-                    error
-                );
-                this._outboundPendingTransactionIds.delete(seq);
-                this._outboundAckSentAtBySeq.delete(seq);
-                restoreUnsent(packetIndex);
-                if (typeof this._ws?.close === 'function') {
-                    reconnectAfterTimeout(this._asLivenessHost(), {
-                        reason: 'send-failed',
-                        detail: 'Cloud update send failed'
-                    });
-                }
+                    },
+                    onSendError: () => restoreUnsent(packetIndex)
+                })
+            ) {
                 return;
             }
         }
@@ -5048,62 +5100,22 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         state.retryTimer = null;
         const part = state.parts[state.next];
-        let collaborationMessage: CollaborationMessageEnvelope | null;
-        try {
-            collaborationMessage = !part.collaborationMessage
-                ? null
-                : part.envelopeFitted
-                  ? part.collaborationMessage
-                  : fitEnvelopeForWire(part.collaborationMessage, {
-                        documentId: this._documentId
-                    });
-        } catch (error) {
-            if (!(error instanceof EnvelopeTooLargeError)) {
-                throw error;
-            }
-            // Never dropped: the edit goes back to the head of the queue,
-            // which halts on it, and the document is marked broken.
+        const restoreParted = () => {
             this._clearPartedOutbound();
             this._pendingOutboundPackets.unshift(state.packet);
-            this._haltOutbound(error);
-            return;
-        }
-        const seq = this._seqFor(part.clientTransactionId);
-        if (part.clientTransactionId) {
-            this._outboundPendingTransactionIds.set(seq, [
-                part.clientTransactionId
-            ]);
-        }
-        this._outboundAckSentAtBySeq.set(seq, Date.now());
-        state.inFlightSeq = seq;
-        try {
-            state.ws.send(
-                encodeLiveUpdateFrame({
-                    clientId: this._clientId ?? '',
-                    seq,
-                    update: part.update,
-                    clientTransactionId: part.clientTransactionId ?? null,
-                    collaborationMessages: collaborationMessage
-                        ? [collaborationMessage]
-                        : null
-                })
-            );
-        } catch (error) {
-            console.warn(
-                'CloudAdapter: failed to send part of a large update; will retry after reconnect:',
-                error
-            );
-            this._outboundPendingTransactionIds.delete(seq);
-            this._outboundAckSentAtBySeq.delete(seq);
-            this._clearPartedOutbound();
-            this._pendingOutboundPackets.unshift(state.packet);
-            if (typeof state.ws?.close === 'function') {
-                reconnectAfterTimeout(this._asLivenessHost(), {
-                    reason: 'send-failed',
-                    detail: 'Cloud update send failed',
-                    ws: state.ws
-                });
-            }
+        };
+        if (
+            !this._sendWireUpdateFrame(state.ws, part, {
+                alwaysTrackAckTimestamp: true,
+                warnMessage:
+                    'CloudAdapter: failed to send part of a large update; will retry after reconnect:',
+                onEnvelopeTooLarge: restoreParted,
+                onBeforeSend: (seq) => {
+                    state.inFlightSeq = seq;
+                },
+                onSendError: restoreParted
+            })
+        ) {
             return;
         }
         this._armOutboundAckTimeout();
@@ -5863,34 +5875,13 @@ export class CloudAdapter implements FileSystemAdapter {
                 generation
             );
         } catch (error) {
-            if (
-                this._isStopped() ||
-                generation !== this._connectGenerationCounter
-            ) {
-                return;
-            }
-            if (isTerminalDocumentError(error)) {
-                this._failDocument(
-                    error instanceof Error ? error : new Error(String(error)),
-                    'reconnect-bootstrap-failed'
-                );
-                return;
-            }
-            if (
-                error instanceof CloudRoomHttpError &&
-                (error.status === 401 || error.status === 403)
-            ) {
-                // Force a fresh room token on the next attempt instead of
-                // reusing the rejected cached token for CREDENTIAL_REUSE_MS.
-                this._setStaleAccessPending(true);
-            }
-            const msg = error instanceof Error ? error.message : String(error);
-            console.warn(
-                `CloudAdapter: reconnect bootstrap failed (${msg}); scheduling retry`
-            );
-            this._lastReconnectReason = 'reconnect-bootstrap-failed';
-            this._setStatus('connecting', msg);
-            this._scheduleReconnect();
+            this._handleConnectFailure(error, generation, {
+                reason: 'reconnect-bootstrap-failed',
+                status: 'connecting',
+                logPrefix:
+                    'CloudAdapter: reconnect bootstrap failed; scheduling retry',
+                markStaleOnAuthHttp: true
+            });
         }
     }
 

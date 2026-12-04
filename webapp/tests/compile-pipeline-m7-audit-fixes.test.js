@@ -202,10 +202,10 @@ describe('Mega-Round 7 compile-pipeline hardening regressions', () => {
         });
     });
 
-    describe('Item 7: FontCompilation.compileFromJson delegates through sendMessage', () => {
+    describe('Item 7: FontCompilation.compileCached delegates through sendMessage', () => {
         const { FontCompilation } = require('../js/font-compilation');
 
-        test('compileFromJson routes through sendMessage with messageType, traceContext, and featureOverlay', async () => {
+        test('compileCached routes through sendMessage with messageType, traceContext, and featureOverlay', async () => {
             const compiler = new FontCompilation({
                 connectInterpolation: false
             });
@@ -227,28 +227,25 @@ describe('Mega-Round 7 compile-pipeline hardening regressions', () => {
                 })
             };
             compiler.isInitialized = true;
+            compiler.setWorkerCacheDocumentReady(true);
             compiler.setCompileFeatureOverlay('pos a b -20;');
 
-            const res = await compiler.compileFromJson(
-                '{"glyphs":[]}',
-                'sample.babelfont',
-                'user'
-            );
+            const res = await compiler.compileCached('user', 'sample.ttf');
 
             expect(posted).toHaveLength(1);
             expect(posted[0]).toEqual(
                 expect.objectContaining({
-                    type: 'compile',
-                    filename: 'sample.babelfont',
+                    type: 'compileCached',
+                    filename: 'sample.ttf',
                     featureOverlay: 'pos a b -20;',
                     traceContext: expect.objectContaining({
                         process: 'main',
-                        traceId: expect.stringMatching(/^compile-/)
+                        traceId: expect.stringMatching(/^compileCached-/)
                     })
                 })
             );
             expect(res.result).toBeInstanceOf(Uint8Array);
-            expect(res.filename).toBe('sample.babelfont');
+            expect(res.filename).toBe('sample.ttf');
             expect(res.time_taken).toBe(12);
         });
     });

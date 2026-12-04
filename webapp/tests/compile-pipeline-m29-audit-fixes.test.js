@@ -27,7 +27,7 @@ describe('Mega-Round 29 compile-pipeline regressions', () => {
             __esModule: true,
             default: jest.fn().mockResolvedValue(undefined),
             version: jest.fn(() => '0.1.0-test'),
-            compile_babelfont: jest.fn(() => new Uint8Array([0, 1, 0, 0])),
+            compile_cached_font: jest.fn(() => new Uint8Array([0, 1, 0, 0])),
             set_compile_feature_overlay: jest.fn(),
             store_font: jest.fn(),
             reset_ydoc_set: jest.fn(),
@@ -68,9 +68,8 @@ describe('Mega-Round 29 compile-pipeline regressions', () => {
         // Stage a non-empty compile feature overlay.
         await onmessage({
             data: {
-                type: 'compile',
+                type: 'compileCached',
                 id: 1,
-                babelfontJson: '{}',
                 options: {},
                 featureOverlay: 'pos mark @A <anchor 0 0> mark @B;'
             }
@@ -89,9 +88,8 @@ describe('Mega-Round 29 compile-pipeline regressions', () => {
         });
         await onmessage({
             data: {
-                type: 'compile',
+                type: 'compileCached',
                 id: 3,
-                babelfontJson: '{}',
                 options: {},
                 featureOverlay: ''
             }
@@ -119,9 +117,8 @@ describe('Mega-Round 29 compile-pipeline regressions', () => {
         });
         await onmessage({
             data: {
-                type: 'compile',
+                type: 'compileCached',
                 id: 5,
-                babelfontJson: '{}',
                 options: {},
                 featureOverlay: ''
             }
@@ -148,9 +145,8 @@ describe('Mega-Round 29 compile-pipeline regressions', () => {
         });
         await onmessage({
             data: {
-                type: 'compile',
+                type: 'compileCached',
                 id: 7,
-                babelfontJson: '{}',
                 options: {},
                 featureOverlay: ''
             }

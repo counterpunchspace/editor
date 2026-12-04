@@ -2603,8 +2603,7 @@ export class FontCompilation {
             this.mergeUpdateIntoQueuedReplace(data.documentId, data.update);
         }
         const shouldAttachFeatureOverlay =
-            (messageType === 'compile' ||
-                messageType === 'compileCached' ||
+            (messageType === 'compileCached' ||
                 messageType === 'compileEditingCached' ||
                 messageType === 'compileDebugCached' ||
                 messageType === 'compileBinaryFont') &&
@@ -2991,99 +2990,6 @@ export class FontCompilation {
             throw new Error('Boolean operation returned invalid paths');
         }
         return parsed;
-    }
-
-    /**
-     * Compile font directly from .babelfont JSON string
-     * This is the NEW direct path: Python → JSON → JavaScript → WASM
-     * NO FILE SYSTEM OPERATIONS!
-     *
-     * @param {string} babelfontJson - Complete .babelfont JSON string
-     * @param {string} filename - Optional filename for output (default: 'font.ttf')
-     * @param {string|object} target - Compilation target name ('user', 'glyph_overview', 'editing') or custom options object
-     * @param {Array<string>} subsetGlyphs - Optional array of glyph names to include (for 'editing' target)
-     * @returns {Promise<Object>} - { result: Uint8Array, filename: string, timeTaken: number }
-     */
-    async compileFromJson(
-        babelfontJson: string,
-        filename: string = 'font.babelfont',
-        target: string | CompilationOptions = 'user',
-        subsetGlyphs?: Array<string>
-    ): Promise<{ result: Uint8Array; filename: string; time_taken: number }> {
-        const compileSpanId = timelineSpanStart(
-            'fontCompilation.compileFromJson'
-        );
-
-        try {
-            try {
-                await this.ensureInitialized();
-            } catch (error) {
-                timelineMark('fontCompilation.compileFromJson.notInitialized');
-                throw error;
-            }
-
-            // Resolve compilation options
-            const resolveOptionsSpanId = timelineSpanStart(
-                'fontCompilation.compileFromJson.resolveOptions'
-            );
-            let options: CompilationOptions;
-            try {
-                options = resolveCompilationOptions(target);
-            } finally {
-                timelineSpanEnd(resolveOptionsSpanId);
-            }
-
-            // Add subset glyphs if provided
-            const subsetOptionsSpanId = timelineSpanStart(
-                'fontCompilation.compileFromJson.applySubsetOptions'
-            );
-            if (subsetGlyphs && subsetGlyphs.length > 0) {
-                options.subset_glyphs = subsetGlyphs;
-                console.log(
-                    '[FontCompilation]',
-                    `Subsetting to ${subsetGlyphs.length} glyphs:`,
-                    subsetGlyphs
-                );
-            } else {
-                console.log(
-                    '[FontCompilation]',
-                    'No subset_glyphs specified, compiling full font'
-                );
-            }
-            timelineSpanEnd(subsetOptionsSpanId);
-
-            console.log(
-                '[FontCompilation]',
-                `🔨 Compiling ${filename} from .babelfont JSON (target: ${typeof target === 'string' ? target : 'custom'})...`
-            );
-            console.log(
-                '[FontCompilation]',
-                `📊 JSON size: ${babelfontJson.length} bytes`
-            );
-
-            // Send JSON string directly to worker without blocking the main thread
-            // with a throwaway JSON.parse; the worker parses in Rust and emits
-            // line/column + shape diagnostics on malformed input.
-            timelineMark('fontCompilation.compileFromJson.posted');
-            try {
-                const result = await this.sendMessage({
-                    type: 'compile',
-                    babelfontJson,
-                    filename,
-                    options
-                });
-                return {
-                    result: result.result,
-                    filename: result.filename || filename,
-                    time_taken: result.time_taken || 0
-                };
-            } catch (error) {
-                timelineMark('fontCompilation.compileFromJson.failed');
-                throw error;
-            }
-        } finally {
-            timelineSpanEnd(compileSpanId);
-        }
     }
 
     async compileCached(

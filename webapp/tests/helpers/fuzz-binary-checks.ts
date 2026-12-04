@@ -543,8 +543,24 @@ export async function collectBinaryFacts(
                     problems.push(`workerRuntimeState=${workerRuntime.kind}`);
                 }
                 const autoStatus = w.autoCompileManager?.getStatus?.();
-                if (autoStatus?.isCurrentRequestFailureLatched) {
+                if (autoStatus?.isCurrentRequestFailureLatched === true) {
                     problems.push('CompileRunnerState=failed-latched');
+                }
+                if (autoStatus?.isCompiling === true) {
+                    problems.push('autoCompile.isCompiling=true');
+                }
+                if (autoStatus?.loopRunning === true) {
+                    problems.push('autoCompile.loopRunning=true');
+                }
+                const deferredFull =
+                    typeof w.getDeferredFullCompileState === 'function'
+                        ? w.getDeferredFullCompileState()
+                        : typeof w.compiledEditFunnel
+                                ?.getDeferredFullCompileState === 'function'
+                          ? w.compiledEditFunnel.getDeferredFullCompileState()
+                          : null;
+                if (deferredFull && deferredFull.kind !== 'idle') {
+                    problems.push(`deferredFullCompile=${deferredFull.kind}`);
                 }
                 const bridge = w.patchSyncEngine;
                 if (bridge) {
@@ -1037,6 +1053,46 @@ export async function collectBinaryFacts(
                                     );
                                 }
                             }
+                            const partedInboundSize: number =
+                                adapter?._partedInbound?.size ?? 0;
+                            if (partedInboundSize > 0) {
+                                problems.push(
+                                    `adapter[${docId}].partedInbound=${partedInboundSize}`
+                                );
+                            } else if (adapter?._partedHeldFromLogId != null) {
+                                problems.push(
+                                    `adapter[${docId}].partedHeldFromLogId=${String(adapter._partedHeldFromLogId)}`
+                                );
+                            }
+                            const unsentAwaiting: number =
+                                adapter?._unsentRowsAwaitingRoomState?.length ??
+                                0;
+                            if (unsentAwaiting > 0) {
+                                problems.push(
+                                    `adapter[${docId}].unsentRowsAwaitingRoomState=${unsentAwaiting}`
+                                );
+                            }
+                            const adapterHeldUntilLoaded: number =
+                                adapter?._heldUntilLoaded?.length ?? 0;
+                            if (adapterHeldUntilLoaded > 0) {
+                                problems.push(
+                                    `adapter[${docId}].heldUntilLoaded=${adapterHeldUntilLoaded}`
+                                );
+                            }
+                            const pendingOutbound: number =
+                                adapter?._pendingOutboundPackets?.length ?? 0;
+                            if (pendingOutbound > 0) {
+                                problems.push(
+                                    `adapter[${docId}].pendingOutboundPackets=${pendingOutbound}`
+                                );
+                            }
+                            const outboundAckPending: number =
+                                adapter?._outboundAckSentAtBySeq?.size ?? 0;
+                            if (outboundAckPending > 0) {
+                                problems.push(
+                                    `adapter[${docId}].outboundAckPending=${outboundAckPending}`
+                                );
+                            }
                             if (docId === 'font-core') {
                                 const revFeed =
                                     adapter?.glyphRevisionFeedState ??
@@ -1174,10 +1230,18 @@ export async function collectBinaryFacts(
                             `fontManager.externalReload=${externalReload.kind}`
                         );
                     }
-                }
-                const autoCompile = w.autoCompileManager?.getStatus?.() || null;
-                if (autoCompile?.isCurrentRequestFailureLatched === true) {
-                    problems.push('autoCompile.failureLatched=true');
+                    const openSession =
+                        (typeof w.getFontOpenSessionState === 'function'
+                            ? w.getFontOpenSessionState()
+                            : null) ??
+                        fm.openSessionState ??
+                        fm._openSessionState ??
+                        null;
+                    if (openSession && openSession.kind !== 'idle') {
+                        problems.push(
+                            `fontManager.openSession=${openSession.kind}`
+                        );
+                    }
                 }
                 const oe = w.glyphCanvas?.outlineEditor;
                 if (oe) {

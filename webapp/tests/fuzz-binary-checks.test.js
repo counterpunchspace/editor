@@ -2197,7 +2197,9 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
             'windowSync',
             'remoteCascadePreview',
             'currentFontModel',
-            'fontInfoManager'
+            'fontInfoManager',
+            'getDeferredFullCompileState',
+            'getFontOpenSessionState'
         ];
         const prev = Object.fromEntries(keys.map((k) => [k, global.window[k]]));
         for (const k of keys) {
@@ -2395,7 +2397,7 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
                 'fontManager.fusedPreviewOverlay=staged',
                 'fontManager.editingCompileRunner=running',
                 'fontManager.editingCompileRunner.lastSkippedNotReady=true',
-                'autoCompile.failureLatched=true',
+                'CompileRunnerState=failed-latched',
                 'outlineEditor.keyboardPreviewCommit=idle(dirty)',
                 'outlineEditor.sidebearingPreviewGate=pending',
                 'outlineEditor.outlinePreviewGate=pending'
@@ -2618,6 +2620,94 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
         });
         expect(JSON.stringify(result.compiledOutlines?.editing)).toBe(
             expectedJson
+        );
+    });
+
+    it('reports CloudAdapter buffers, AutoCompileManager runner, DeferredFullCompileState, and FontOpenSessionState in readStateMachineIssuesNow (FG-4)', async () => {
+        const fakeWindow = {
+            autoCompileManager: {
+                getStatus: () => ({
+                    isCurrentRequestFailureLatched: true,
+                    isCompiling: true,
+                    loopRunning: true
+                })
+            },
+            getDeferredFullCompileState: () => ({ kind: 'armed' }),
+            getFontOpenSessionState: () => ({ kind: 'opening' }),
+            fontManager: {},
+            cloudPlugin: {
+                _liveSession: {
+                    _transportStates: new Map([
+                        [
+                            'glyph:g1',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    _partedInbound: { size: 2 },
+                                    _unsentRowsAwaitingRoomState: [{}, {}],
+                                    _heldUntilLoaded: [{}],
+                                    _pendingOutboundPackets: [{}],
+                                    _outboundAckSentAtBySeq: new Map([[1, 100]])
+                                }
+                            }
+                        ],
+                        [
+                            'glyph:g2',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    _partedInbound: { size: 0 },
+                                    _partedHeldFromLogId: 42
+                                }
+                            }
+                        ]
+                    ])
+                }
+            }
+        };
+        const result = await withWindowState(fakeWindow, (page) =>
+            collectBinaryFacts(page, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            })
+        );
+        const issues = result.stateMachineIssues ?? [];
+        // Deduplicated: CompileRunnerState=failed-latched reported once, not duplicated.
+        expect(
+            issues.filter(
+                (s) =>
+                    s.includes('failed-latched') || s.includes('failureLatched')
+            )
+        ).toEqual(['CompileRunnerState=failed-latched']);
+        expect(issues).toEqual(
+            expect.arrayContaining([
+                'autoCompile.isCompiling=true',
+                'autoCompile.loopRunning=true',
+                'deferredFullCompile=armed',
+                'fontManager.openSession=opening',
+                'adapter[glyph:g1].partedInbound=2',
+                'adapter[glyph:g1].unsentRowsAwaitingRoomState=2',
+                'adapter[glyph:g1].heldUntilLoaded=1',
+                'adapter[glyph:g1].pendingOutboundPackets=1',
+                'adapter[glyph:g1].outboundAckPending=1',
+                'adapter[glyph:g2].partedHeldFromLogId=42'
+            ])
         );
     });
 });

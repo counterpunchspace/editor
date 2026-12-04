@@ -1247,8 +1247,13 @@ export function collectStaleResidentGlyphIds(
  * per glyph.
  */
 export function createMicrotaskRevisionLookup(
-    bridge: Pick<PatchSyncEngine, 'listGlyphRevisionTokens'>
+    bridge: Pick<PatchSyncEngine, 'listGlyphRevisionTokens'> &
+        Partial<Pick<PatchSyncEngine, 'getGlyphRevisionToken'>>
 ): (glyphId: string) => string | undefined {
+    if (typeof bridge.getGlyphRevisionToken === 'function') {
+        return (glyphId: string): string | undefined =>
+            bridge.getGlyphRevisionToken!(glyphId);
+    }
     let cached: Map<string, string> | null = null;
     return (glyphId: string): string | undefined => {
         if (!cached) {
@@ -1825,39 +1830,27 @@ export async function catchUpCloudDocument(options: {
                 }
                 continue;
             }
-            if (response.status === 409) {
-                const body = await readRoomErrorBody(response);
-                if (body?.code === 'rebaseline_required') {
-                    // The cursor is behind the retained checkpoint. Fetch the
-                    // shard's folded state; only advance `afterLogId` once
-                    // that state actually applies (inside
-                    // `applyCertifiedCheckpoint`). Advancing the cursor before
-                    // `/state` succeeds would skip missed rows on retry.
-                    if ((await applyCertifiedCheckpoint()) === 'applied') {
-                        refreshEditorAfterGlyphDocumentCatchUp(
-                            options.documentId
-                        );
-                        return true;
+            if (!response.ok) {
+                let body: Record<string, unknown> | null | undefined;
+                if (response.status === 409) {
+                    body = await readRoomErrorBody(response);
+                    if (body?.code === 'rebaseline_required') {
+                        // The cursor is behind the retained checkpoint. Fetch the
+                        // shard's folded state; only advance `afterLogId` once
+                        // that state actually applies (inside
+                        // `applyCertifiedCheckpoint`). Advancing the cursor before
+                        // `/state` succeeds would skip missed rows on retry.
+                        if ((await applyCertifiedCheckpoint()) === 'applied') {
+                            refreshEditorAfterGlyphDocumentCatchUp(
+                                options.documentId
+                            );
+                            return true;
+                        }
                     }
                 }
                 const roomError = await parseRoomHttpErrorResponse(response, {
                     documentId: options.documentId,
-                    body,
-                    message: (status, errorBody) =>
-                        `Live glyph catch-up failed (${status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}) for ${options.documentId}`
-                });
-                if (
-                    roomError instanceof CloudRefusalError ||
-                    !isTransientRoomHttpAnswer(roomError)
-                ) {
-                    throw roomError;
-                }
-                lastError = roomError;
-                continue;
-            }
-            if (!response.ok) {
-                const roomError = await parseRoomHttpErrorResponse(response, {
-                    documentId: options.documentId,
+                    ...(body !== undefined ? { body } : {}),
                     message: (status, errorBody) =>
                         `Live glyph catch-up failed (${status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}) for ${options.documentId}`
                 });

@@ -421,18 +421,17 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
         }
     });
 
-    test('#1395.8a: CloudPlugin._stopTrackingActiveAssetSize unsubscribes revision feed even without activeAssetSizeListener', () => {
+    test('#1395.8a: CloudPlugin._stopTrackingActiveAssetSize unsubscribes revision feed via active-asset disposers', () => {
         const plugin = new CloudPlugin({
             websiteBaseUrl: 'https://example.test'
         });
         const unsub = jest.fn();
-        plugin._glyphRevisionFeedUnsubscribe = unsub;
-        plugin._activeAssetSizeListener = null;
+        plugin._activeAssetDisposers.push(unsub);
         plugin._activeAssetSizeBridge = null;
 
         plugin._stopTrackingActiveAssetSize();
 
         expect(unsub).toHaveBeenCalledTimes(1);
-        expect(plugin._glyphRevisionFeedUnsubscribe).toBeNull();
+        expect(plugin._activeAssetDisposers).toHaveLength(0);
     });
 });

@@ -3,7 +3,6 @@
 // Consolidated worker supporting multiple message protocols
 
 import init, {
-    compile_babelfont,
     compile_cached_font,
     compile_cached_font_to_debug_hash,
     compile_cached_font_from_last_layout_closure,
@@ -577,118 +576,6 @@ function setWasmPerfTraceContext(context: TimelineTraceContext | null): void {
     }
 }
 
-function parseErrorLineColumn(message: string): {
-    line?: number;
-    column?: number;
-} {
-    const match = message.match(/line\s+(\d+)\s+column\s+(\d+)/i);
-    if (!match) return {};
-    return {
-        line: parseInt(match[1], 10),
-        column: parseInt(match[2], 10)
-    };
-}
-
-function getJsonSnippetAtLineColumn(
-    jsonText: string,
-    line: number,
-    column: number,
-    contextRadius: number = 120
-): string {
-    if (line < 1 || column < 1) return '';
-
-    let offset = 0;
-    let currentLine = 1;
-    while (currentLine < line && offset < jsonText.length) {
-        const nextNewline = jsonText.indexOf('\n', offset);
-        if (nextNewline === -1) {
-            return '';
-        }
-        offset = nextNewline + 1;
-        currentLine++;
-    }
-
-    const targetOffset = Math.min(offset + column - 1, jsonText.length - 1);
-    const start = Math.max(0, targetOffset - contextRadius);
-    const end = Math.min(jsonText.length, targetOffset + contextRadius);
-    const snippet = jsonText.slice(start, end);
-    const pointerPad = Math.max(0, targetOffset - start);
-    return `${snippet}\n${' '.repeat(pointerPad)}^`;
-}
-
-function inspectInvalidShapes(fontData: any, maxIssues: number = 8): string[] {
-    const issues: string[] = [];
-
-    const glyphEntries: Array<{ glyph: any; glyphIndex: number }> = [];
-    if (Array.isArray(fontData?.glyphs)) {
-        fontData.glyphs.forEach((g: any, i: number) =>
-            glyphEntries.push({ glyph: g, glyphIndex: i })
-        );
-    } else if (fontData?.glyphs && typeof fontData.glyphs === 'object') {
-        Object.values(fontData.glyphs).forEach((g: any, i: number) =>
-            glyphEntries.push({ glyph: g, glyphIndex: i })
-        );
-    }
-
-    const isValidShapeForUntaggedEnum = (shape: any): boolean => {
-        if (!shape || typeof shape !== 'object') return false;
-
-        const hasPathLike = 'nodes' in shape && Array.isArray(shape.nodes);
-        const hasComponentLike =
-            'reference' in shape && typeof shape.reference === 'string';
-
-        return hasPathLike || hasComponentLike;
-    };
-
-    for (const { glyph, glyphIndex } of glyphEntries) {
-        if (!glyph || !Array.isArray(glyph.layers)) continue;
-        const glyphName = glyph.name || `[glyph-${glyphIndex}]`;
-
-        for (
-            let drawingIndex = 0;
-            drawingIndex < glyph.layers.length;
-            drawingIndex++
-        ) {
-            const drawing = glyph.layers[drawingIndex];
-            if (!drawing || !Array.isArray(drawing.shapes)) continue;
-            const drawingId = drawing.id || `[drawing-${drawingIndex}]`;
-
-            for (
-                let shapeIndex = 0;
-                shapeIndex < drawing.shapes.length;
-                shapeIndex++
-            ) {
-                const shape = drawing.shapes[shapeIndex];
-                if (isValidShapeForUntaggedEnum(shape)) {
-                    continue;
-                }
-
-                const keys =
-                    shape && typeof shape === 'object'
-                        ? Object.keys(shape).join(',')
-                        : typeof shape;
-                issues.push(
-                    `glyph=${glyphName} drawing=${drawingId} drawingIndex=${drawingIndex} shapeIndex=${shapeIndex} keys=${keys}`
-                );
-
-                if (shape && typeof shape === 'object') {
-                    const hint =
-                        'Path' in shape || 'Component' in shape
-                            ? ' (looks like wrapped shape: Path/Component key present)'
-                            : '';
-                    issues.push(`  shape=${JSON.stringify(shape)}${hint}`);
-                }
-
-                if (issues.length >= maxIssues * 2) {
-                    return issues;
-                }
-            }
-        }
-    }
-
-    return issues;
-}
-
 function normalizeWorkerError(error: unknown): {
     message: string;
     payload?: unknown;
@@ -765,40 +652,6 @@ function requireInitialized(id: unknown): boolean {
         error: 'Worker not initialized'
     });
     return false;
-}
-
-function postJsonParseDiagnostics(
-    label: string,
-    jsonText: string,
-    errorText: string
-): void {
-    const { line, column } = parseErrorLineColumn(errorText);
-    if (line && column) {
-        try {
-            const snippet = getJsonSnippetAtLineColumn(jsonText, line, column);
-            if (snippet) {
-                self.postMessage({
-                    type: 'debug',
-                    message: `[Worker] ${label} parse context (line ${line}, col ${column}):\n${snippet}`
-                });
-            }
-        } catch {
-            // Best-effort diagnostics only
-        }
-    }
-
-    try {
-        const parsed = JSON.parse(jsonText || '{}');
-        const shapeIssues = inspectInvalidShapes(parsed);
-        if (shapeIssues.length > 0) {
-            self.postMessage({
-                type: 'debug',
-                message: `[Worker] ${label} potential invalid shapes:\n${shapeIssues.join('\n')}`
-            });
-        }
-    } catch {
-        // Best-effort diagnostics only
-    }
 }
 
 /**
@@ -1201,78 +1054,6 @@ async function handleInitMessage(ctx: WorkerMessageContext): Promise<void> {
     }
 }
 
-function handleCompileMessage(ctx: WorkerMessageContext): void {
-    const { data, messageTraceContext, messageSpanId } = ctx;
-    if (!requireInitialized(data.id)) {
-        return;
-    }
-
-    const compileSpanId = timelineSpanStart(
-        'font.worker.compile',
-        undefined,
-        withProcess(messageTraceContext, 'worker', messageSpanId)
-    );
-
-    let cleanedJson = '';
-    try {
-        timelineMark(
-            'font.worker.compile.started',
-            withProcess(messageTraceContext, 'worker', compileSpanId)
-        );
-        const startTime = performance.now();
-
-        cleanedJson =
-            typeof data.babelfontJson === 'string'
-                ? data.babelfontJson
-                : JSON.stringify(data.babelfontJson);
-
-        // Explicit export compilation for a Python-produced font. Editor
-        // commits compile from the worker's Yjs-backed cache instead.
-        const wasmCompileBridgeSpanId = timelineSpanStart(
-            'font.worker.compile.invokeWasm'
-        );
-        let ttfBytes: Uint8Array;
-        try {
-            applyCompileFeatureOverlay(data);
-            ttfBytes = compile_babelfont(cleanedJson, data.options || {});
-        } finally {
-            timelineSpanEnd(wasmCompileBridgeSpanId);
-        }
-        const endTime = performance.now();
-
-        console.log(
-            `[Fontc Worker] Compiled in ${(endTime - startTime).toFixed(0)}ms`
-        );
-
-        postCompiledResult(
-            {
-                id: data.id,
-                time_taken: endTime - startTime
-            },
-            ttfBytes
-        );
-        timelineMark(
-            'font.worker.compile.success',
-            withProcess(messageTraceContext, 'worker', compileSpanId)
-        );
-    } catch (error: unknown) {
-        timelineMark(
-            'font.worker.compile.failed',
-            withProcess(messageTraceContext, 'worker', compileSpanId)
-        );
-        console.error('[Fontc Worker] Error:', error);
-        const normalizedError = normalizeWorkerError(error);
-        postJsonParseDiagnostics(
-            'JSON',
-            cleanedJson || data.babelfontJson || '',
-            normalizedError.message
-        );
-        postWorkerError(data.id, error);
-    } finally {
-        timelineSpanEnd(compileSpanId);
-    }
-}
-
 function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
     const { data, messageTraceContext, messageSpanId } = ctx;
     if (!requireInitialized(data.id)) {
@@ -1638,7 +1419,6 @@ function handleCompileDebugCachedMessage(ctx: WorkerMessageContext): void {
 
 const COMPILE_AND_DEBUG_HANDLERS: Record<string, WorkerMessageHandler> = {
     init: handleInitMessage,
-    compile: handleCompileMessage,
     compileEditingCached: handleCompileEditingCachedMessage,
     previewOverlayAndCompile: handleCompileEditingCachedMessage,
     compileDebugCached: handleCompileDebugCachedMessage,
@@ -1784,8 +1564,6 @@ function handleStoreFontJsonMessage(
     const finishError = (e: unknown) => {
         timelineMark('font.worker.storeFontJson.failed');
         console.error(`[Fontc Worker] Error storing font JSON:`, e);
-        const errorText = normalizeWorkerError(e).message;
-        postJsonParseDiagnostics('storeFontJson', babelfontJson, errorText);
         postTypedWorkerError(id, 'storeFontJson', e);
     };
     const run = () => {

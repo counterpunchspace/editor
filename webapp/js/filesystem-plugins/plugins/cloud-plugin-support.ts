@@ -740,15 +740,18 @@ export function encodedShardByteLength(shards: EncodedShard[]): number {
 }
 
 export async function flushPendingCloudSaveMutations(): Promise<void> {
-    await (
+    const glyphCanvas = (
         window as Window & {
             glyphCanvas?: {
+                flushLiveKerningPreview?: () => void;
                 outlineEditor?: {
                     flushPendingKeyboardPreviewCommit?: () => Promise<void>;
                 };
             };
         }
-    ).glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
+    ).glyphCanvas;
+    glyphCanvas?.flushLiveKerningPreview?.();
+    await glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
 }
 
 export async function waitForCloudSaveBridge(

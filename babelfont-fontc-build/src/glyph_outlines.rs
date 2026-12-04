@@ -577,6 +577,162 @@ where
     get_glyphs_outlines_with_loader(glyph_names, location_json, flatten_components, load_font)
 }
 
+trait GlyphBatchCache<V> {
+    fn entries(&self) -> &HashMap<String, V>;
+    fn entries_mut(&mut self) -> (&mut HashMap<String, V>, &mut VecDeque<String>);
+}
+
+impl GlyphBatchCache<String> for OutlineCache {
+    fn entries(&self) -> &HashMap<String, String> {
+        &self.results
+    }
+    fn entries_mut(&mut self) -> (&mut HashMap<String, String>, &mut VecDeque<String>) {
+        (&mut self.results, &mut self.order)
+    }
+}
+
+impl GlyphBatchCache<Vec<u8>> for OverviewBinaryCache {
+    fn entries(&self) -> &HashMap<String, Vec<u8>> {
+        &self.records
+    }
+    fn entries_mut(&mut self) -> (&mut HashMap<String, Vec<u8>>, &mut VecDeque<String>) {
+        (&mut self.records, &mut self.order)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_cached_glyph_batch<C, V, Out, R, F>(
+    cache_mutex: &Mutex<Option<C>>,
+    max_entries: usize,
+    glyph_names: &[String],
+    location_json: &str,
+    empty_output: impl FnOnce() -> Out,
+    cache_matches: impl Fn(&C, &str) -> bool,
+    new_cache: impl FnOnce(&str) -> C,
+    assemble: impl Fn(&[String], &HashMap<String, V>) -> Out,
+    load_font: F,
+    warn_on_interp_error: bool,
+    mut encode_glyph: impl FnMut(
+        &babelfont::Font,
+        &str,
+        &Layer,
+        &DesignLocation,
+        &RefCell<HashMap<String, Arc<Layer>>>,
+        bool,
+        &mut HashSet<SmolStr>,
+    ) -> Result<V, JsValue>,
+) -> Result<Out, JsValue>
+where
+    C: GlyphBatchCache<V>,
+    R: Deref<Target = babelfont::Font>,
+    F: FnOnce(&[String]) -> Result<R, JsValue>,
+{
+    if glyph_names.is_empty() {
+        return Ok(empty_output());
+    }
+    let normalized_location = normalize_location_json(location_json);
+    let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
+
+    {
+        let mut cache_guard = crate::lock_unpoisoned(cache_mutex);
+        if let Some(ref cache) = *cache_guard {
+            if !cache_matches(cache, normalized_location) {
+                *cache_guard = None;
+            }
+        }
+    }
+    invalidate_layer_cache_if_key_changed(&current_layer_cache_key);
+
+    let glyphs_to_process: Vec<String> = {
+        let cache_guard = crate::lock_unpoisoned(cache_mutex);
+        if let Some(ref cache) = *cache_guard {
+            let entries = cache.entries();
+            if glyph_names.iter().all(|name| entries.contains_key(name)) {
+                return Ok(assemble(glyph_names, entries));
+            }
+            collect_missing_unique_glyphs(glyph_names, Some(entries))
+        } else {
+            collect_missing_unique_glyphs::<V>(glyph_names, None)
+        }
+    };
+
+    let mut new_results: Vec<(String, V)> = Vec::new();
+    if !glyphs_to_process.is_empty() {
+        let font_ref = load_font(&glyphs_to_process)?;
+        let font: &babelfont::Font = &font_ref;
+        let (_, design_location) = parse_userspace_location(font, normalized_location)?;
+        // Wrap persistent layer cache in RAII guard so early `?` errors never drop it (CW-36).
+        let layer_cache_guard = LayerCacheGuard::take(&current_layer_cache_key);
+        let layer_cache = &layer_cache_guard.layers;
+        new_results.reserve(glyphs_to_process.len());
+        let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
+        let mut visited: HashSet<SmolStr> = HashSet::new();
+
+        for glyph_name in &glyphs_to_process {
+            let (layer, _) = match get_or_interpolate_cached_layer(
+                font,
+                glyph_name,
+                &design_location,
+                false,
+                layer_cache,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if warn_on_interp_error && !e.contains("GlyphNotFound") {
+                        web_sys::console::warn_1(&JsValue::from_str(&format!(
+                            "Interpolation failed for '{}': {}",
+                            glyph_name, e
+                        )));
+                    }
+                    continue;
+                }
+            };
+            let has_components = layer
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape, Shape::Component(_)));
+            let encoded = encode_glyph(
+                font,
+                glyph_name,
+                &layer,
+                &design_location,
+                layer_cache,
+                has_components,
+                &mut visited,
+            )?;
+            new_results.push((glyph_name.clone(), encoded));
+            if has_components {
+                composite_dep_entries.push((glyph_name.as_str(), layer));
+            }
+        }
+
+        // CW-05: drop LAYER_CACHE guard before locking COMPONENT_DEPENDENTS / result cache.
+        drop(layer_cache_guard);
+        if !composite_dep_entries.is_empty() {
+            let dep_refs: Vec<(&str, &Layer)> = composite_dep_entries
+                .iter()
+                .map(|(name, layer)| (*name, layer.as_ref()))
+                .collect();
+            record_component_dependencies_batch(font, &dep_refs);
+        }
+    }
+
+    // Insert newly computed results, assemble output from borrowed slices, and
+    // evict LRU overflow afterward so a batch never drops its own results.
+    let mut cache_guard = crate::lock_unpoisoned(cache_mutex);
+    let cache = cache_guard.get_or_insert_with(|| new_cache(normalized_location));
+    let (entries, order) = cache.entries_mut();
+    for (name, value) in new_results {
+        if !entries.contains_key(&name) {
+            order.push_back(name.clone());
+        }
+        entries.insert(name, value);
+    }
+    let output = assemble(glyph_names, entries);
+    evict_lru_overflow(entries, order, max_entries);
+    Ok(output)
+}
+
 fn get_glyphs_outlines_with_loader<R, F>(
     glyph_names: &[String],
     location_json: &str,
@@ -587,223 +743,91 @@ where
     R: Deref<Target = babelfont::Font>,
     F: FnOnce(&[String]) -> Result<R, JsValue>,
 {
-    if glyph_names.is_empty() {
-        return Ok("[]".to_string());
-    }
-    // Normalize location for cache key comparison
-    let normalized_location = normalize_location_json(location_json);
-    let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
-
-    // Check if location or flatten mode changed - clear cache if so
-    {
-        let mut cache_guard = crate::lock_unpoisoned(&OUTLINE_CACHE);
-        if let Some(ref cache) = *cache_guard {
-            if cache.location_json != normalized_location
-                || cache.flatten_components != flatten_components
-            {
-                // Location or flatten mode changed, clear cache
-                *cache_guard = None;
-            }
-        }
-    }
-    invalidate_layer_cache_if_key_changed(&current_layer_cache_key);
-
-    // Check how many glyphs are already in persistent cache (deduplicating
-    // repeated glyph names so we never interpolate/encode the same glyph twice).
-    let glyphs_to_process: Vec<String> = {
-        let cache_guard = crate::lock_unpoisoned(&OUTLINE_CACHE);
-        if let Some(ref cache) = *cache_guard {
-            // Fast path: full cache hit — assemble pre-serialized JSON entries
-            // directly with zero clones, zero font loading, and zero fallible
-            // `serde_json::to_string` under lock (CW-05).
-            if glyph_names
-                .iter()
-                .all(|glyph_name| cache.results.contains_key(glyph_name))
-            {
-                let borrowed: Vec<&str> = glyph_names
-                    .iter()
-                    .filter_map(|glyph_name| cache.results.get(glyph_name).map(String::as_str))
-                    .collect();
-                return Ok(join_json_objects(&borrowed));
-            }
-            collect_missing_unique_glyphs(glyph_names, Some(&cache.results))
-        } else {
-            collect_missing_unique_glyphs::<String>(glyph_names, None)
-        }
-    };
-
-    let font_ref = load_font(&glyphs_to_process)?;
-    let font: &babelfont::Font = &font_ref;
-
-    // Parse user-space location and convert to design space via axis maps.
-    // Empty/"{}" leaves DesignLocation empty so babelfont uses font.default_location()
-    // in design space (never raw UserCoord values).
-    let (_, design_location) = parse_userspace_location(font, normalized_location)?;
-
-    // Get or create persistent layer cache wrapped in RAII guard so early `?`
-    // errors never drop the taken cache (CW-36).
-    let layer_cache_guard = LayerCacheGuard::take(&current_layer_cache_key);
-    let layer_cache = &layer_cache_guard.layers;
-
-    // Per-request JSON cache (not persisted, just for this batch)
     let json_cache: RefCell<HashMap<String, JsonValue>> = RefCell::new(HashMap::new());
-
-    let mut new_results: Vec<(String, String)> = Vec::with_capacity(glyphs_to_process.len());
-    let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
-    let mut visited: HashSet<SmolStr> = HashSet::new();
-
-    for glyph_name in &glyphs_to_process {
-        // Check cache first, then interpolate (skips missing glyphs without a
-        // redundant O(N) `font.glyphs.get` pre-scan).
-        let (layer, _) = match get_or_interpolate_cached_layer(
-            font,
-            glyph_name,
-            &design_location,
-            false,
-            layer_cache,
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                if !e.contains("GlyphNotFound") {
-                    web_sys::console::warn_1(&JsValue::from_str(&format!(
-                        "Interpolation failed for '{}': {}",
-                        glyph_name, e
-                    )));
+    resolve_cached_glyph_batch(
+        &OUTLINE_CACHE,
+        MAX_OUTLINE_CACHE_ENTRIES,
+        glyph_names,
+        location_json,
+        || "[]".to_string(),
+        |cache, normalized| {
+            cache.location_json == normalized && cache.flatten_components == flatten_components
+        },
+        |normalized| OutlineCache {
+            location_json: normalized.to_string(),
+            flatten_components,
+            results: HashMap::new(),
+            order: VecDeque::new(),
+        },
+        |names, entries| {
+            let borrowed: Vec<&str> = names
+                .iter()
+                .filter_map(|name| entries.get(name).map(String::as_str))
+                .collect();
+            join_json_objects(&borrowed)
+        },
+        load_font,
+        true,
+        |font, glyph_name, layer, design_location, layer_cache, has_components, visited| {
+            let (shapes_json, bounds) = if flatten_components {
+                visited.clear();
+                if has_components {
+                    visited.insert(SmolStr::from(glyph_name));
                 }
-                continue;
-            }
-        };
+                let (flattened, _, _) = flatten_layer_components_cached(
+                    font,
+                    layer,
+                    design_location,
+                    layer_cache,
+                    visited,
+                    0,
+                )?;
+                let json = serde_json::to_value(&flattened)
+                    .map_err(|e| JsValue::from_str(&format!("Serialization failed: {}", e)))?;
+                let bounds = calculate_bounds(&flattened);
+                (json, bounds)
+            } else {
+                let layer_json = serialize_layer_with_components_cached(
+                    layer,
+                    font,
+                    design_location,
+                    false,
+                    layer_cache,
+                    &json_cache,
+                )
+                .map_err(|e| JsValue::from_str(&e))?;
+                let shapes_json = layer_json
+                    .get("shapes")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+                visited.clear();
+                if has_components {
+                    visited.insert(SmolStr::from(glyph_name));
+                }
+                let mut bounds_acc = BoundsAccumulator::new();
+                accumulate_layer_bounds_cached(
+                    font,
+                    layer,
+                    design_location,
+                    layer_cache,
+                    Affine::IDENTITY,
+                    visited,
+                    0,
+                    &mut bounds_acc,
+                );
+                (shapes_json, bounds_acc.to_json())
+            };
 
-        let has_components = layer
-            .shapes
-            .iter()
-            .any(|shape| matches!(shape, Shape::Component(_)));
-
-        let (shapes_json, bounds) = if flatten_components {
-            // For flattened mode, use cached flattening with cycle detection
-            visited.clear();
-            if has_components {
-                visited.insert(SmolStr::from(glyph_name.as_str()));
-            }
-            let (flattened, _, _) = flatten_layer_components_cached(
-                font,
-                &layer,
-                &design_location,
-                layer_cache,
-                &mut visited,
-                0,
-            )?;
-            let json = serde_json::to_value(&flattened)
-                .map_err(|e| JsValue::from_str(&format!("Serialization failed: {}", e)))?;
-            let bounds = calculate_bounds(&flattened);
-            (json, bounds)
-        } else {
-            // For non-flattened mode, use cached serialization
-            let layer_json = serialize_layer_with_components_cached(
-                &layer,
-                font,
-                &design_location,
-                false,
-                layer_cache,
-                &json_cache,
-            )
-            .map_err(|e| JsValue::from_str(&e))?;
-
-            // Extract shapes array from layer JSON, or use empty array if missing
-            let shapes_json = layer_json
-                .get("shapes")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-
-            // Compute bounds directly across nested components without cloning
-            // `Vec<Shape>` / `Vec<Node>`.
-            visited.clear();
-            if has_components {
-                visited.insert(SmolStr::from(glyph_name.as_str()));
-            }
-            let mut bounds_acc = BoundsAccumulator::new();
-            accumulate_layer_bounds_cached(
-                font,
-                &layer,
-                &design_location,
-                layer_cache,
-                Affine::IDENTITY,
-                &mut visited,
-                0,
-                &mut bounds_acc,
-            );
-            (shapes_json, bounds_acc.to_json())
-        };
-
-        // Build and serialize result object outside `OUTLINE_CACHE` lock (CW-05).
-        let result = serde_json::json!({
-            "name": glyph_name,
-            "width": layer.width,
-            "shapes": shapes_json,
-            "bounds": bounds,
-        });
-        let encoded_result = serde_json::to_string(&result)
-            .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)))?;
-
-        // Store in new_results for adding to persistent cache
-        new_results.push((glyph_name.clone(), encoded_result));
-
-        if has_components {
-            composite_dep_entries.push((glyph_name.as_str(), layer));
-        }
-    }
-
-    // CW-05: drop LAYER_CACHE guard before locking COMPONENT_DEPENDENTS / OUTLINE_CACHE.
-    drop(layer_cache_guard);
-    if !composite_dep_entries.is_empty() {
-        let dep_refs: Vec<(&str, &Layer)> = composite_dep_entries
-            .iter()
-            .map(|(name, layer)| (*name, layer.as_ref()))
-            .collect();
-        record_component_dependencies_batch(font, &dep_refs);
-    }
-
-    // Insert newly computed pre-serialized results, assemble the response JSON
-    // directly from borrowed `&str` slices (zero clones, zero fallible
-    // `serde_json::to_string` under lock), and evict LRU overflow afterward so
-    // a batch never drops its own results.
-    let result_json = {
-        let mut cache_guard = crate::lock_unpoisoned(&OUTLINE_CACHE);
-        if cache_guard.is_none() {
-            *cache_guard = Some(OutlineCache {
-                location_json: normalized_location.to_string(),
-                flatten_components,
-                results: HashMap::new(),
-                order: VecDeque::new(),
+            let result = serde_json::json!({
+                "name": glyph_name,
+                "width": layer.width,
+                "shapes": shapes_json,
+                "bounds": bounds,
             });
-        }
-        let result_json = if let Some(ref mut cache) = *cache_guard {
-            for (name, result) in new_results {
-                if !cache.results.contains_key(&name) {
-                    cache.order.push_back(name.clone());
-                }
-                cache.results.insert(name, result);
-            }
-            let mut final_results: Vec<&str> = Vec::with_capacity(glyph_names.len());
-            for glyph_name in glyph_names {
-                if let Some(result) = cache.results.get(glyph_name) {
-                    final_results.push(result.as_str());
-                }
-            }
-            let encoded = join_json_objects(&final_results);
-            evict_lru_overflow(
-                &mut cache.results,
-                &mut cache.order,
-                MAX_OUTLINE_CACHE_ENTRIES,
-            );
-            encoded
-        } else {
-            "[]".to_string()
-        };
-        result_json
-    };
-
-    Ok(result_json)
+            serde_json::to_string(&result)
+                .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)))
+        },
+    )
 }
 
 /// Flatten all components in a layer into paths, using a cache for interpolated layers
@@ -1322,6 +1346,28 @@ where
     get_glyphs_overview_binary_with_loader(glyph_names, location_json, load_font)
 }
 
+fn assemble_overview_binary_packet(
+    glyph_names: &[String],
+    records: &HashMap<String, Vec<u8>>,
+) -> Vec<u8> {
+    let mut total_bytes = 4usize;
+    let mut ordered_count = 0u32;
+    for glyph_name in glyph_names {
+        if let Some(record) = records.get(glyph_name) {
+            total_bytes += record.len();
+            ordered_count += 1;
+        }
+    }
+    let mut packet = Vec::with_capacity(total_bytes);
+    packet.extend_from_slice(&ordered_count.to_le_bytes());
+    for glyph_name in glyph_names {
+        if let Some(record) = records.get(glyph_name) {
+            packet.extend_from_slice(record);
+        }
+    }
+    packet
+}
+
 fn get_glyphs_overview_binary_with_loader<R, F>(
     glyph_names: &[String],
     location_json: &str,
@@ -1331,153 +1377,41 @@ where
     R: Deref<Target = babelfont::Font>,
     F: FnOnce(&[String]) -> Result<R, JsValue>,
 {
-    if glyph_names.is_empty() {
-        return Ok(0u32.to_le_bytes().to_vec());
-    }
-    let normalized_location = normalize_location_json(location_json);
-    let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
-
-    {
-        let mut cache_guard = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
-        if let Some(ref cache) = *cache_guard {
-            if cache.location_json != normalized_location {
-                *cache_guard = None;
-            }
-        }
-    }
-    invalidate_layer_cache_if_key_changed(&current_layer_cache_key);
-
-    let glyphs_to_process: Vec<String> = {
-        let cache_guard = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
-        if let Some(ref cache) = *cache_guard {
-            // Fast path: full cache hit — assemble output packet directly from
-            // OVERVIEW_BINARY_CACHE with zero per-record Vec<u8> clones and zero
-            // font cloning.
-            if glyph_names
-                .iter()
-                .all(|glyph_name| cache.records.contains_key(glyph_name))
-            {
-                let mut total_bytes = 4usize;
-                for glyph_name in glyph_names {
-                    if let Some(record) = cache.records.get(glyph_name) {
-                        total_bytes += record.len();
-                    }
-                }
-                let mut packet = Vec::with_capacity(total_bytes);
-                packet.extend_from_slice(&(glyph_names.len() as u32).to_le_bytes());
-                for glyph_name in glyph_names {
-                    if let Some(record) = cache.records.get(glyph_name) {
-                        packet.extend_from_slice(record);
-                    }
-                }
-                return Ok(packet);
-            }
-            collect_missing_unique_glyphs(glyph_names, Some(&cache.records))
-        } else {
-            collect_missing_unique_glyphs::<Vec<u8>>(glyph_names, None)
-        }
-    };
-
-    let mut newly_encoded: Vec<(String, Vec<u8>)> = Vec::new();
-    if !glyphs_to_process.is_empty() {
-        let font_ref = load_font(&glyphs_to_process)?;
-        let font: &babelfont::Font = &font_ref;
-        let (_, design_location) = parse_userspace_location(font, normalized_location)?;
-        let layer_cache_guard = LayerCacheGuard::take(&current_layer_cache_key);
-        let layer_cache = &layer_cache_guard.layers;
-        newly_encoded.reserve(glyphs_to_process.len());
-        let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
-        let mut visited: HashSet<SmolStr> = HashSet::new();
-
-        for glyph_name in &glyphs_to_process {
-            let Ok((layer, _)) = get_or_interpolate_cached_layer(
-                font,
-                glyph_name,
-                &design_location,
-                false,
-                layer_cache,
-            ) else {
-                continue;
-            };
-
-            let has_components = layer
-                .shapes
-                .iter()
-                .any(|shape| matches!(shape, Shape::Component(_)));
+    resolve_cached_glyph_batch(
+        &OVERVIEW_BINARY_CACHE,
+        MAX_OVERVIEW_BINARY_CACHE_ENTRIES,
+        glyph_names,
+        location_json,
+        || 0u32.to_le_bytes().to_vec(),
+        |cache, normalized| cache.location_json == normalized,
+        |normalized| OverviewBinaryCache {
+            location_json: normalized.to_string(),
+            records: HashMap::new(),
+            order: VecDeque::new(),
+        },
+        assemble_overview_binary_packet,
+        load_font,
+        false,
+        |font, glyph_name, layer, design_location, layer_cache, has_components, visited| {
             let mut builder = OverviewGlyphBuilder::new();
             if has_components {
                 visited.clear();
-                visited.insert(SmolStr::from(glyph_name.as_str()));
+                visited.insert(SmolStr::from(glyph_name));
             }
             collect_overview_binary_shapes(
                 font,
-                &layer,
-                &design_location,
+                layer,
+                design_location,
                 layer_cache,
                 Affine::IDENTITY,
                 OVERVIEW_FILL_PATH,
-                &mut visited,
+                visited,
                 0,
                 &mut builder,
             );
-            let record = builder.encode_record(glyph_name, layer.width);
-            newly_encoded.push((glyph_name.clone(), record));
-            if has_components {
-                composite_dep_entries.push((glyph_name.as_str(), layer));
-            }
-        }
-
-        // CW-05: drop LAYER_CACHE guard before locking COMPONENT_DEPENDENTS / OVERVIEW_BINARY_CACHE.
-        drop(layer_cache_guard);
-        if !composite_dep_entries.is_empty() {
-            let dep_refs: Vec<(&str, &Layer)> = composite_dep_entries
-                .iter()
-                .map(|(name, layer)| (*name, layer.as_ref()))
-                .collect();
-            record_component_dependencies_batch(font, &dep_refs);
-        }
-    }
-
-    // Insert newly encoded records, assemble the response packet directly from
-    // borrowed cache slices (zero per-record Vec<u8> clones), and evict LRU
-    // overflow afterward so a batch never drops its own results.
-    let mut cache_guard = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE);
-    let cache = cache_guard.get_or_insert_with(|| OverviewBinaryCache {
-        location_json: normalized_location.to_string(),
-        records: HashMap::new(),
-        order: VecDeque::new(),
-    });
-    for (name, record) in newly_encoded {
-        if !cache.records.contains_key(&name) {
-            cache.order.push_back(name.clone());
-        }
-        cache.records.insert(name, record);
-    }
-
-    let mut total_bytes = 4usize;
-    let mut ordered_count = 0u32;
-    for glyph_name in glyph_names {
-        if let Some(record) = cache.records.get(glyph_name) {
-            total_bytes += record.len();
-            ordered_count += 1;
-        }
-    }
-
-    let mut packet = Vec::with_capacity(total_bytes);
-    packet.extend_from_slice(&ordered_count.to_le_bytes());
-    for glyph_name in glyph_names {
-        if let Some(record) = cache.records.get(glyph_name) {
-            packet.extend_from_slice(record);
-        }
-    }
-
-    evict_lru_overflow(
-        &mut cache.records,
-        &mut cache.order,
-        MAX_OVERVIEW_BINARY_CACHE_ENTRIES,
-    );
-
-    Ok(packet)
+            Ok(builder.encode_record(glyph_name, layer.width))
+        },
+    )
 }
 
 #[cfg(test)]

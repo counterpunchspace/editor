@@ -2271,13 +2271,6 @@ describe('FontManager editing subset inclusion', () => {
     });
 
     test('active mouse-drag compiles use the cached incremental worker path', async () => {
-        const compileFromJsonSpy = jest
-            .spyOn(fontCompilation, 'compileFromJson')
-            .mockResolvedValue({
-                result: new Uint8Array([4, 5, 6]),
-                filename: 'editing.ttf',
-                time_taken: 2
-            });
         const stagePreviewSpy = jest
             .spyOn(fontManager, 'stageLiveDragPreviewFromModel')
             .mockImplementation(async () => {
@@ -2297,7 +2290,6 @@ describe('FontManager editing subset inclusion', () => {
 
             await fontManager.compileEditingFont('a', [], ['a']);
 
-            expect(compileFromJsonSpy).not.toHaveBeenCalled();
             expect(compileEditingSpy).toHaveBeenCalledWith(
                 expect.any(String),
                 ['a', 'n'],
@@ -2316,7 +2308,6 @@ describe('FontManager editing subset inclusion', () => {
         } finally {
             window.glyphCanvas.outlineEditor.draggingSomething = false;
             stagePreviewSpy.mockRestore();
-            compileFromJsonSpy.mockRestore();
         }
     });
 
@@ -5849,25 +5840,27 @@ describe('Cloud disconnect on font switch', () => {
         const fontModelReadyHandler = jest.fn();
         window.addEventListener('fontModelReady', fontModelReadyHandler);
 
-        adapter._destroyed = false;
         adapter._bridge = mockBridge;
         adapter._ws = mockWs;
         adapter._localUpdateUnsubscribe = jest.fn();
         adapter._fontModelReadyHandler = fontModelReadyHandler;
-        adapter._hasSynced = true;
 
         // Call disconnect — this is what disconnectFromRoom → _disconnectCurrent → disconnect does
         adapter.disconnect();
 
         // Verify the adapter is fully torn down
-        expect(adapter._destroyed).toBe(true);
+        expect(adapter.connectionLifecycleState).toEqual({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
         expect(adapter._bridge).toBeNull();
         expect(adapter._ws).toBeNull();
         expect(adapter._localUpdateUnsubscribe).toBeNull();
         expect(adapter._directConnection).toBeNull();
         expect(adapter._pendingOutboundPackets).toEqual([]);
         expect(adapter._pendingInboundUpdates).toEqual([]);
-        expect(adapter._initialServerStateApplied).toBe(false);
+        expect(adapter.initialSyncState.kind).toBe('idle');
         expect(adapter.status).toBe('disconnected');
         expect(mockWs.close).toHaveBeenCalledWith(1000, 'disconnect');
     });
@@ -5876,7 +5869,6 @@ describe('Cloud disconnect on font switch', () => {
         const adapter = new CloudAdapter({ assetId: 'test-asset' });
 
         // Simulate connected state
-        adapter._destroyed = false;
         adapter._bridge = {
             onLocalUpdate: jest.fn(),
             offLocalUpdate: jest.fn()
@@ -5915,7 +5907,11 @@ describe('Cloud disconnect on font switch', () => {
         );
 
         // Verify the adapter was disconnected
-        expect(adapter._destroyed).toBe(true);
+        expect(adapter.connectionLifecycleState).toEqual({
+            kind: 'stopped',
+            reason: 'destroyed',
+            detail: null
+        });
         expect(adapter._bridge).toBeNull();
         expect(window.cloudPlugin._cloudAdapter).toBeNull();
         expect(window.cloudPlugin._activeAssetId).toBeNull();

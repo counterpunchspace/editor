@@ -823,13 +823,19 @@ function getOffCurveDragConstraintReference(
     };
 }
 
-function realignSmoothHandles(
+function resolveSmoothAnchorHandles(
     contour: EditableContour,
     anchorIndex: number
-): boolean {
+): {
+    anchor: EditableContour['nodes'][number];
+    prevIndex: number | null;
+    nextIndex: number | null;
+    prevHandleIndex: number | null;
+    nextHandleIndex: number | null;
+} | null {
     const anchor = contour.nodes[anchorIndex];
     if (!anchor || !isOnCurveNode(anchor) || !anchor.smooth) {
-        return false;
+        return null;
     }
 
     const prevIndex = getNeighborNodeIndex(
@@ -853,6 +859,20 @@ function realignSmoothHandles(
         nextIndex !== null && isOffCurveNode(contour.nodes[nextIndex])
             ? nextIndex
             : null;
+
+    return { anchor, prevIndex, nextIndex, prevHandleIndex, nextHandleIndex };
+}
+
+function realignSmoothHandles(
+    contour: EditableContour,
+    anchorIndex: number
+): boolean {
+    const resolved = resolveSmoothAnchorHandles(contour, anchorIndex);
+    if (!resolved) {
+        return false;
+    }
+    const { anchor, prevIndex, nextIndex, prevHandleIndex, nextHandleIndex } =
+        resolved;
 
     if (prevHandleIndex === null && nextHandleIndex === null) {
         return false;
@@ -1053,32 +1073,11 @@ function realignSmoothHandlesForToggle(
     contour: EditableContour,
     anchorIndex: number
 ): boolean {
-    const anchor = contour.nodes[anchorIndex];
-    if (!anchor || !isOnCurveNode(anchor) || !anchor.smooth) {
+    const resolved = resolveSmoothAnchorHandles(contour, anchorIndex);
+    if (!resolved) {
         return false;
     }
-
-    const prevIndex = getNeighborNodeIndex(
-        anchorIndex,
-        -1,
-        contour.nodes.length,
-        contour.closed
-    );
-    const nextIndex = getNeighborNodeIndex(
-        anchorIndex,
-        1,
-        contour.nodes.length,
-        contour.closed
-    );
-
-    const prevHandleIndex =
-        prevIndex !== null && isOffCurveNode(contour.nodes[prevIndex])
-            ? prevIndex
-            : null;
-    const nextHandleIndex =
-        nextIndex !== null && isOffCurveNode(contour.nodes[nextIndex])
-            ? nextIndex
-            : null;
+    const { anchor, prevHandleIndex, nextHandleIndex } = resolved;
 
     if (prevHandleIndex !== null && nextHandleIndex !== null) {
         const prevHandle = contour.nodes[prevHandleIndex];
@@ -2890,16 +2889,12 @@ export class OutlineEditor {
         return this.copySelectionToClipboard(event);
     }
 
-    /**
-     * Copy the current outline selection. With a copy/cut event, writes the
-     * sync DataTransfer and kicks off the async ClipboardItem publish. Without
-     * an event (Edit menu), only the async write runs.
-     */
-    copySelectionToClipboard(event?: ClipboardEvent | null): boolean {
-        const prepared = this.prepareSelectionClipboardWrite();
-        if (!prepared) {
-            return false;
-        }
+    private writePreparedSelectionToClipboard(
+        prepared: NonNullable<
+            ReturnType<OutlineEditor['prepareSelectionClipboardWrite']>
+        >,
+        event?: ClipboardEvent | null
+    ): boolean {
         if (event) {
             if (!event.clipboardData) {
                 return false;
@@ -2912,6 +2907,22 @@ export class OutlineEditor {
                 prepared.document.paths,
                 prepared.fontraOptions
             );
+        }
+        return true;
+    }
+
+    /**
+     * Copy the current outline selection. With a copy/cut event, writes the
+     * sync DataTransfer and kicks off the async ClipboardItem publish. Without
+     * an event (Edit menu), only the async write runs.
+     */
+    copySelectionToClipboard(event?: ClipboardEvent | null): boolean {
+        const prepared = this.prepareSelectionClipboardWrite();
+        if (
+            !prepared ||
+            !this.writePreparedSelectionToClipboard(prepared, event)
+        ) {
+            return false;
         }
         void writeClipboardDocumentAsync(
             prepared.document,
@@ -2933,21 +2944,13 @@ export class OutlineEditor {
         event?: ClipboardEvent | null
     ): Promise<boolean> {
         const prepared = this.prepareSelectionClipboardWrite();
-        if (!prepared) {
+        if (
+            !prepared ||
+            !this.writePreparedSelectionToClipboard(prepared, event)
+        ) {
             return false;
         }
         if (event) {
-            if (!event.clipboardData) {
-                return false;
-            }
-            event.preventDefault();
-            event.stopPropagation();
-            writeClipboardDocumentToDataTransfer(
-                event.clipboardData,
-                prepared.document,
-                prepared.document.paths,
-                prepared.fontraOptions
-            );
             void writeClipboardDocumentAsync(
                 prepared.document,
                 prepared.document.paths,
@@ -15133,16 +15136,9 @@ export class OutlineEditor {
                     }
                 } else if (dragType === 'slide-point') {
                     const currentGlyphModel = this.getCurrentGlyphModel();
-                    if (!fontManager.currentFont && currentGlyphModel?.name) {
-                        window.dispatchEvent(
-                            new CustomEvent('glyphChanged', {
-                                detail: {
-                                    glyphName: currentGlyphModel.name,
-                                    layerId: this.getCurrentDrawingId()
-                                }
-                            })
-                        );
-                    }
+                    this.dispatchStandaloneGlyphChanged(
+                        currentGlyphModel?.name
+                    );
                 }
             } catch (error) {
                 endDragTransaction();
@@ -16268,10 +16264,7 @@ export class OutlineEditor {
                 nodeIndex: segment.endNodeIndex
             }
         ];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
     }
@@ -16351,10 +16344,7 @@ export class OutlineEditor {
                 nodeIndex
             })
         );
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
         return true;
@@ -16716,10 +16706,7 @@ export class OutlineEditor {
         };
 
         this.selectedPoints = [insertedPoint];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.hoveredAddPointPreview = null;
 
         const drawingId = this.getCurrentDrawingId();
@@ -16728,16 +16715,7 @@ export class OutlineEditor {
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
 
-        if (!fontManager.currentFont && currentGlyphModel.name) {
-            window.dispatchEvent(
-                new CustomEvent('glyphChanged', {
-                    detail: {
-                        glyphName: currentGlyphModel.name,
-                        layerId: drawingId
-                    }
-                })
-            );
-        }
+        this.dispatchStandaloneGlyphChanged(currentGlyphModel.name, drawingId);
 
         return insertedPoint;
     }
@@ -17731,31 +17709,41 @@ export class OutlineEditor {
                 });
             }
         }
+        this.clearNonPointSelection();
+        this.performHitDetection(null);
+        this.glyphCanvas.updatePropertyPanel();
+
+        this.dispatchStandaloneGlyphChanged(currentGlyphModel.name);
+        return true;
+    }
+
+    private clearNonPointSelection(): void {
         this.selectedAnchors = [];
         this.selectedComponents = [];
         this.selectedGuideHandle = null;
         this.selectedSidebearingHandle = null;
-        this.performHitDetection(null);
-        this.glyphCanvas.updatePropertyPanel();
+    }
 
-        if (!fontManager.currentFont && currentGlyphModel.name) {
+    private dispatchStandaloneGlyphChanged(
+        glyphName?: string | null,
+        layerId: string | null = this.getCurrentDrawingId()
+    ): void {
+        if (!fontManager.currentFont && glyphName) {
             window.dispatchEvent(
                 new CustomEvent('glyphChanged', {
                     detail: {
-                        glyphName: currentGlyphModel.name,
-                        layerId: this.getCurrentDrawingId()
+                        glyphName,
+                        layerId
                     }
                 })
             );
         }
-        return true;
     }
 
     private applyPathMutationAcrossLinkedDrawings(
         pathIndex: number,
         label: string,
-        mutate: (path: any, drawingIndex?: number) => boolean,
-        options: { granularSync?: boolean } = {}
+        mutate: (path: any, drawingIndex?: number) => boolean
     ): boolean {
         const currentDrawingModel = this.getCurrentDrawingModel();
         const currentGlyphModel = this.getCurrentGlyphModel();
@@ -17769,15 +17757,6 @@ export class OutlineEditor {
         }
 
         const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
-        const structuralDrawingTargets = [
-            currentDrawingModel,
-            ...linkedDrawings
-        ]
-            .filter((drawing) => !!drawing.id)
-            .map((drawing) => ({
-                glyphName: currentGlyphModel.name,
-                layerId: drawing.id!
-            }));
         let changed = false;
         const drawingTargets = normalizeWorkerReplayTargets(
             [currentDrawingModel, ...linkedDrawings].map((drawing) => ({
@@ -17789,45 +17768,13 @@ export class OutlineEditor {
         const bridge =
             (window as any).patchSyncEngine ?? (window as any).changeBridge;
 
-        if (options.granularSync && bridge) {
+        if (bridge) {
             bridge.beginTransaction(label, null, {
                 compileChangeSource: 'keyboard-outline',
                 compileEditType: null
             });
-            try {
-                withSuppressedModelRecording(() => {
-                    changed = mutate(activePath, 0);
-                    if (changed) {
-                        for (
-                            let drawingIndex = 0;
-                            drawingIndex < linkedDrawings.length;
-                            drawingIndex++
-                        ) {
-                            const linkedDrawing = linkedDrawings[drawingIndex];
-                            const linkedPath = linkedDrawing.paths?.[pathIndex];
-                            if (!linkedPath) continue;
-                            mutate(linkedPath, drawingIndex + 1);
-                        }
-                    }
-                });
-
-                if (changed) {
-                    this.syncCurrentExactDrawingDataFromModel();
-                    this.commitStructuralOutlineChange(label, {
-                        reuseTransaction: true,
-                        layerTargets: drawingTargets.length
-                            ? drawingTargets
-                            : undefined
-                    });
-                }
-            } finally {
-                bridge.endTransaction();
-            }
-            if (!changed) return false;
-        } else {
-            // Legacy fallback: suppress recording then commit via closure.
-            // All callers now pass granularSync: true; this branch
-            // remains as a safety net for edge cases.
+        }
+        try {
             withSuppressedModelRecording(() => {
                 changed = mutate(activePath, 0);
                 if (!changed) return;
@@ -17842,27 +17789,25 @@ export class OutlineEditor {
                     mutate(linkedPath, drawingIndex + 1);
                 }
             });
-            if (!changed) return false;
-            this.syncCurrentExactDrawingDataFromModel();
-            this.commitStructuralOutlineChange(label, {
-                layerTargets: drawingTargets.length ? drawingTargets : undefined
-            });
+
+            if (changed) {
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: Boolean(bridge),
+                    layerTargets: drawingTargets.length
+                        ? drawingTargets
+                        : undefined
+                });
+            }
+        } finally {
+            bridge?.endTransaction();
         }
+        if (!changed) return false;
 
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
-
-        if (!fontManager.currentFont && currentGlyphModel.name) {
-            window.dispatchEvent(
-                new CustomEvent('glyphChanged', {
-                    detail: {
-                        glyphName: currentGlyphModel.name,
-                        layerId: this.getCurrentDrawingId()
-                    }
-                })
-            );
-        }
+        this.dispatchStandaloneGlyphChanged(currentGlyphModel.name);
         return true;
     }
 
@@ -17972,8 +17917,7 @@ export class OutlineEditor {
                 }
 
                 return path?._setStartNode?.(mappedNodeIndex) ?? false;
-            },
-            { granularSync: true }
+            }
         );
 
         if (!changed) {
@@ -17986,10 +17930,7 @@ export class OutlineEditor {
                 nodeIndex: 0
             }
         ];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
@@ -18014,18 +17955,14 @@ export class OutlineEditor {
         const changed = this.applyPathMutationAcrossLinkedDrawings(
             resolvedPathIndex,
             'Reverse path direction',
-            (path: any) => path?._reverseDirection?.() ?? false,
-            { granularSync: true }
+            (path: any) => path?._reverseDirection?.() ?? false
         );
 
         if (!changed) {
             return false;
         }
 
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
@@ -18423,10 +18360,7 @@ export class OutlineEditor {
             this.syncCurrentContourDataFromModel(pathIndex, shapeIndex);
         }
         this.selectedPoints = [{ contourIndex: shapeIndex, nodeIndex: 0 }];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
@@ -18532,10 +18466,7 @@ export class OutlineEditor {
                 nodeIndex: insertedNodeIndex
             }
         ];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
@@ -18697,24 +18628,12 @@ export class OutlineEditor {
 
         this.suppressSelectedEndpointCommandSeedUntilCommandRelease = true;
         this.selectedPoints = [selectedPoint];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
 
-        if (!fontManager.currentFont && currentGlyphModel?.name) {
-            window.dispatchEvent(
-                new CustomEvent('glyphChanged', {
-                    detail: {
-                        glyphName: currentGlyphModel.name,
-                        layerId: this.getCurrentDrawingId()
-                    }
-                })
-            );
-        }
+        this.dispatchStandaloneGlyphChanged(currentGlyphModel?.name);
     }
 
     private openClosedPathAtNode(point: Point): boolean {
@@ -18925,9 +18844,7 @@ export class OutlineEditor {
             closed: boolean;
         } | null = null;
 
-        if (options.pendingCommandEdit) {
-            // Deferred-commit flow: suppress recording during the edit;
-            // finalizePendingCommandPathEdit will sync on key release.
+        const runConnectLoop = (): void => {
             withSuppressedModelRecording(() => {
                 let pendingPair: {
                     sourceEndpoint: OpenPathEndpointRef;
@@ -18964,6 +18881,12 @@ export class OutlineEditor {
                         : null;
                 }
             });
+        };
+
+        if (options.pendingCommandEdit) {
+            // Deferred-commit flow: suppress recording during the edit;
+            // finalizePendingCommandPathEdit will sync on key release.
+            runConnectLoop();
         } else {
             // Granular path: transaction + skipGlyphSnapshot
             const _closeBridge =
@@ -18975,42 +18898,7 @@ export class OutlineEditor {
                     compileEditType: null
                 });
             try {
-                let pendingPair: {
-                    sourceEndpoint: OpenPathEndpointRef;
-                    targetEndpoint: OpenPathEndpointRef;
-                } | null = {
-                    sourceEndpoint,
-                    targetEndpoint
-                };
-
-                withSuppressedModelRecording(() => {
-                    while (pendingPair) {
-                        result = currentDrawingModel.connectOpenPathEndpoints(
-                            pendingPair.sourceEndpoint.pathIndex,
-                            pendingPair.sourceEndpoint.edge,
-                            pendingPair.targetEndpoint.pathIndex,
-                            pendingPair.targetEndpoint.edge
-                        );
-                        if (!result) {
-                            return;
-                        }
-
-                        for (const linkedDrawing of linkedDrawings) {
-                            linkedDrawing.connectOpenPathEndpoints(
-                                pendingPair.sourceEndpoint.pathIndex,
-                                pendingPair.sourceEndpoint.edge,
-                                pendingPair.targetEndpoint.pathIndex,
-                                pendingPair.targetEndpoint.edge
-                            );
-                        }
-
-                        pendingPair = options.cascadeCoincidentConnections
-                            ? this.findCoincidentOpenPathEndpointPairInDrawingModel(
-                                  currentDrawingModel
-                              )
-                            : null;
-                    }
-                });
+                runConnectLoop();
 
                 if (!result) {
                     return false;
@@ -19058,10 +18946,7 @@ export class OutlineEditor {
                     nodeIndex: finalizedResult.boundaryNodeIndex
                 }
             ];
-            this.selectedAnchors = [];
-            this.selectedComponents = [];
-            this.selectedGuideHandle = null;
-            this.selectedSidebearingHandle = null;
+            this.clearNonPointSelection();
             this.performHitDetection(null);
             this.glyphCanvas.updatePropertyPanel();
             this.glyphCanvas.render();
@@ -19095,24 +18980,12 @@ export class OutlineEditor {
                 nodeIndex: finalizedResult.boundaryNodeIndex
             }
         ];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
 
-        if (!fontManager.currentFont && currentGlyphModel.name) {
-            window.dispatchEvent(
-                new CustomEvent('glyphChanged', {
-                    detail: {
-                        glyphName: currentGlyphModel.name,
-                        layerId: this.getCurrentDrawingId()
-                    }
-                })
-            );
-        }
+        this.dispatchStandaloneGlyphChanged(currentGlyphModel.name);
 
         return true;
     }
@@ -19196,24 +19069,12 @@ export class OutlineEditor {
         this.syncCurrentExactDrawingDataFromModel();
 
         this.selectedPoints = [{ contourIndex, nodeIndex: 0 }];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
 
-        if (!fontManager.currentFont && currentGlyphModel.name) {
-            window.dispatchEvent(
-                new CustomEvent('glyphChanged', {
-                    detail: {
-                        glyphName: currentGlyphModel.name,
-                        layerId: this.getCurrentDrawingId()
-                    }
-                })
-            );
-        }
+        this.dispatchStandaloneGlyphChanged(currentGlyphModel.name);
         return true;
     }
 
@@ -19308,16 +19169,7 @@ export class OutlineEditor {
             layerTargets: drawingTargets.length ? drawingTargets : undefined
         });
 
-        if (!fontManager.currentFont && currentGlyphModel?.name) {
-            window.dispatchEvent(
-                new CustomEvent('glyphChanged', {
-                    detail: {
-                        glyphName: currentGlyphModel.name,
-                        layerId: drawingId
-                    }
-                })
-            );
-        }
+        this.dispatchStandaloneGlyphChanged(currentGlyphModel?.name, drawingId);
 
         this.refreshKeyedMetricsAfterStructuralEdit(
             affectedGlyphNames,
@@ -19606,6 +19458,13 @@ export class OutlineEditor {
             preserveHandlePositions
         );
 
+        return this.finalizeSelectedGeometryMove(options);
+    }
+
+    private finalizeSelectedGeometryMove(options?: {
+        deferRender?: boolean;
+        deferAdvanceRefreshUntilCompile?: boolean;
+    }): Set<string> {
         const metricsUpdate = this.applyMetricsKeysToCurrentEditedDrawing(
             true,
             {
@@ -19705,27 +19564,7 @@ export class OutlineEditor {
             }
         }
 
-        const metricsUpdate = this.applyMetricsKeysToCurrentEditedDrawing(
-            true,
-            {
-                rebuildAutomaticComposites: true,
-                deferAdvanceRefreshUntilCompile:
-                    options?.deferAdvanceRefreshUntilCompile === true
-            }
-        );
-
-        this.glyphCanvas.updatePropertyPanel();
-        if (!options?.deferRender) {
-            this.glyphCanvas.render();
-        }
-        return (
-            metricsUpdate?.affectedGlyphNames ||
-            new Set(
-                [this.getCurrentGlyphModel()?.name].filter(
-                    (glyphName): glyphName is string => !!glyphName
-                )
-            )
-        );
+        return this.finalizeSelectedGeometryMove(options);
     }
 
     private syncKeyboardOutlineDrawingEdit(
@@ -20876,10 +20715,7 @@ export class OutlineEditor {
 
         // Clear selection
         this.selectedPoints = [];
-        this.selectedAnchors = [];
-        this.selectedComponents = [];
-        this.selectedGuideHandle = null;
-        this.selectedSidebearingHandle = null;
+        this.clearNonPointSelection();
 
         // Update UI
         const currentFont = fontManager.currentFont;
@@ -20888,16 +20724,7 @@ export class OutlineEditor {
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
 
-        if (!currentFont && currentGlyphModel.name) {
-            window.dispatchEvent(
-                new CustomEvent('glyphChanged', {
-                    detail: {
-                        glyphName: currentGlyphModel.name,
-                        layerId: this.getCurrentDrawingId()
-                    }
-                })
-            );
-        }
+        this.dispatchStandaloneGlyphChanged(currentGlyphModel.name);
 
         this.syncEditToolAvailability();
     }

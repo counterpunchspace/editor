@@ -121,6 +121,10 @@ struct CompiledTtfCacheEntry {
     has_kerning_overlay: bool,
     /// Hash of the compile-filter overlay layers baked into `ttf_bytes` (0 when none).
     compile_filter_overlay_hash: u64,
+    /// All glyphs whose drawings were modified by a compile-filter overlay in `ttf_bytes`.
+    /// A subsequent non-compile-filter preview may reuse this base only if it overwrites
+    /// every glyph listed here, preventing stale compile-filter outlines from leaking.
+    compile_filter_dirty_glyphs: Vec<SmolStr>,
     /// Glyphs whose anchors were modified by a compile-filter overlay in `ttf_bytes`.
     /// Live drags touching these glyphs bypass `fast_ttf_patch` so GPOS is recomputed
     /// cleanly instead of reusing stale compile-filter GPOS.
@@ -3911,6 +3915,7 @@ fn lookup_patchable_ttf_base(
     current_base_epoch: u64,
     current_compile_fp: u64,
     dirty_glyph_names: Option<&[SmolStr]>,
+    overlay_is_compile_filter: bool,
 ) -> Option<(Arc<Vec<u8>>, Arc<Vec<SmolStr>>, Arc<HashMap<SmolStr, u16>>)> {
     let ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     ttf_guard.as_ref().and_then(|entry| {
@@ -3921,10 +3926,19 @@ fn lookup_patchable_ttf_base(
                     && !dirty
                         .iter()
                         .any(|g| entry.compile_filter_anchor_glyphs.contains(g))
+                    && (entry.compile_filter_overlay_hash == 0
+                        || overlay_is_compile_filter
+                        || entry
+                            .compile_filter_dirty_glyphs
+                            .iter()
+                            .all(|g| dirty.contains(g)))
             }
             None => {
                 entry.overlay_dirty_glyphs.is_empty()
                     && entry.compile_filter_anchor_glyphs.is_empty()
+                    && (entry.compile_filter_overlay_hash == 0
+                        || overlay_is_compile_filter
+                        || entry.compile_filter_dirty_glyphs.is_empty())
             }
         };
         if entry.subset_key == prepared_subset_key
@@ -3952,6 +3966,7 @@ fn store_last_compiled_ttf_with_overlay(
     overlay_dirty_glyphs: Vec<SmolStr>,
     has_kerning_overlay: bool,
     compile_filter_overlay_hash: u64,
+    compile_filter_dirty_glyphs: Vec<SmolStr>,
     compile_filter_anchor_glyphs: Vec<SmolStr>,
 ) {
     if options.skip_outlines {
@@ -3971,6 +3986,7 @@ fn store_last_compiled_ttf_with_overlay(
         overlay_dirty_glyphs,
         has_kerning_overlay,
         compile_filter_overlay_hash,
+        compile_filter_dirty_glyphs,
         compile_filter_anchor_glyphs,
     });
 }
@@ -3989,6 +4005,7 @@ fn store_last_compiled_ttf(
         Vec::new(),
         false,
         0,
+        Vec::new(),
         Vec::new(),
     );
 }
@@ -4021,6 +4038,7 @@ fn store_preview_compiled_ttf_if_needed(
             overlay_dirty_glyphs,
             has_kerning_overlay,
             0,
+            Vec::new(),
             Vec::new(),
         );
     }
@@ -9090,20 +9108,15 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         // Do not walk/deserialize every active-subset Y.Doc layer here — that
         // cloned the whole editing subset on every outline commit.
 
-        // -- 3. Update CANONICAL_JSON_CACHE -----------------------------------
-        if changed_glyphs.is_empty()
-            && changed_layer_snapshots.is_empty()
-            && glyph_renames.is_empty()
-        {
-            if refresh_feature_caches {
-                let _rebuild_span = PerfSpan::start("apply_yjs_update.feature_refresh");
-                refresh_feature_related_caches_from_json(features_json)?;
-            }
-            if refresh_masters || refresh_master_kerning || refresh_kern_groups {
-                if refresh_masters {
-                    let _rebuild_span = PerfSpan::start("apply_yjs_update.masters_refresh");
-                    refresh_masters_related_caches_from_json(masters_json.clone())?;
-                }
+        let refresh_kerning_and_extra_top_level =
+            |top_level_values: Vec<(&str, Option<serde_json::Value>)>,
+             masters_json: Option<serde_json::Value>,
+             format_specific_json: Option<serde_json::Value>,
+             first_kern_groups_json: Option<serde_json::Value>,
+             second_kern_groups_json: Option<serde_json::Value>,
+             axes_already_handled: bool,
+             top_level_span_name: &'static str|
+             -> Result<(), JsValue> {
                 if refresh_master_kerning || refresh_kern_groups {
                     let _rebuild_span = PerfSpan::start("apply_yjs_update.kerning_refresh");
                     refresh_kerning_related_caches_from_json(
@@ -9115,19 +9128,43 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         second_kern_groups_json,
                     )?;
                 }
+                let extra_top_level_values = filter_unhandled_top_level_values(
+                    top_level_values,
+                    refresh_masters,
+                    refresh_feature_caches,
+                    refresh_master_kerning,
+                    refresh_kern_groups,
+                    axes_already_handled,
+                );
+                if !extra_top_level_values.is_empty() {
+                    let _patch_span = PerfSpan::start(top_level_span_name);
+                    refresh_top_level_caches_from_values(&extra_top_level_values)?;
+                }
+                Ok(())
+            };
+
+        // -- 3. Update native font caches -------------------------------------
+        if changed_glyphs.is_empty()
+            && changed_layer_snapshots.is_empty()
+            && glyph_renames.is_empty()
+        {
+            if refresh_feature_caches {
+                let _rebuild_span = PerfSpan::start("apply_yjs_update.feature_refresh");
+                refresh_feature_related_caches_from_json(features_json)?;
             }
-            let extra_top_level_values = filter_unhandled_top_level_values(
+            if refresh_masters {
+                let _rebuild_span = PerfSpan::start("apply_yjs_update.masters_refresh");
+                refresh_masters_related_caches_from_json(masters_json.clone())?;
+            }
+            refresh_kerning_and_extra_top_level(
                 top_level_values,
-                refresh_masters,
-                refresh_feature_caches,
-                refresh_master_kerning,
-                refresh_kern_groups,
+                masters_json,
+                format_specific_json,
+                first_kern_groups_json,
+                second_kern_groups_json,
                 false,
-            );
-            if !extra_top_level_values.is_empty() {
-                let _patch_span = PerfSpan::start("apply_yjs_update.top_level_refresh");
-                refresh_top_level_caches_from_values(&extra_top_level_values)?;
-            }
+                "apply_yjs_update.top_level_refresh",
+            )?;
             // A packet of keys no compile cache reads (revision stamps,
             // font dependencies) says so explicitly; it is applied above so
             // the worker's copy has no gap. Anything else without metadata
@@ -9493,37 +9530,17 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     }
                 }
 
-                // Layer/glyph packets can also carry kerning-group or
-                // kerning-value edits (enabling automatic alignment).
-                // The dedicated non-glyph branch is skipped when layer
-                // targets are present. Refresh after dropping
-                // CANONICAL_JSON_CACHE — that mutex is not reentrant.
-                if refresh_master_kerning || refresh_kern_groups {
-                    let _rebuild_span = PerfSpan::start("apply_yjs_update.kerning_refresh");
-                    refresh_kerning_related_caches_from_json(
-                        refresh_master_kerning,
-                        refresh_kern_groups,
-                        masters_json,
-                        format_specific_json,
-                        first_kern_groups_json,
-                        second_kern_groups_json,
-                    )?;
-                }
-                // Refresh any other top-level font fields (upm, names, instances,
-                // format_specific, glyphOrder, etc.) that traveled in the same
-                // transaction as glyph/layer edits.
-                let extra_top_level_values = filter_unhandled_top_level_values(
+                // Layer/glyph packets can also carry kerning-group, kerning-value,
+                // or top-level font edits (upm, names, instances, glyphOrder, etc.).
+                refresh_kerning_and_extra_top_level(
                     top_level_values,
-                    refresh_masters,
-                    refresh_feature_caches,
-                    refresh_master_kerning,
-                    refresh_kern_groups,
+                    masters_json,
+                    format_specific_json,
+                    first_kern_groups_json,
+                    second_kern_groups_json,
                     true,
-                );
-                if !extra_top_level_values.is_empty() {
-                    let _patch_span = PerfSpan::start("apply_yjs_update.partial_top_level_refresh");
-                    refresh_top_level_caches_from_values(&extra_top_level_values)?;
-                }
+                    "apply_yjs_update.partial_top_level_refresh",
+                )?;
             }
         }
 
@@ -10221,11 +10238,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
         .map(|target| {
             font_cache_arc
                 .as_deref()
-                .and_then(|font| {
-                    font.glyphs
-                        .iter()
-                        .find(|glyph| glyph.name.as_str() == target.glyph_name)
-                })
+                .and_then(|font| font.glyphs.get(target.glyph_name.as_str()))
                 .and_then(|glyph| {
                     glyph
                         .layers
@@ -10260,11 +10273,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
                 subset_font_cache_lock
                     .as_ref()
                     .map(|(_, _, font)| font)
-                    .and_then(|font| {
-                        font.glyphs
-                            .iter()
-                            .find(|glyph| glyph.name.as_str() == target.glyph_name)
-                    })
+                    .and_then(|font| font.glyphs.get(target.glyph_name.as_str()))
                     .and_then(|glyph| {
                         glyph
                             .layers
@@ -10278,17 +10287,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
     };
     let subset_layers: Vec<Option<serde_json::Value>> = raw_subset_layers
         .into_iter()
-        .enumerate()
-        .map(|(idx, maybe_layer)| {
-            maybe_layer.and_then(|layer| {
-                // Prefer the canonical Y.Doc layer JSON when this layer is
-                // present in SUBSET_FONT_CACHE so explicit defaults
-                // (guides, anchors, identity transform) match canonicalLayer.
-                ydoc_layers[idx]
-                    .clone()
-                    .or_else(|| serde_json::to_value(&layer).ok())
-            })
-        })
+        .map(|maybe_layer| maybe_layer.and_then(|layer| serde_json::to_value(&layer).ok()))
         .collect();
 
     let last_layout_closure_key = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).clone();
@@ -11054,6 +11053,7 @@ fn try_fast_patch_or_build_filtered_overlay(
     skip_layers: &HashSet<LayerTarget>,
     anchors_changed_by_overlay: bool,
     touches_feature_variation: bool,
+    overlay_is_compile_filter: bool,
 ) -> Result<OverlayCompileOutcome, JsValue> {
     let dirty_glyph_names = collect_overlay_dirty_glyphs(overlay_layers);
     let current_compile_fp = options_compile_fingerprint(compilation_options);
@@ -11065,6 +11065,7 @@ fn try_fast_patch_or_build_filtered_overlay(
             current_base_epoch,
             current_compile_fp,
             Some(&dirty_glyph_names),
+            overlay_is_compile_filter,
         )
     };
     let mut materialized_compile_font: Option<babelfont::Font> = None;
@@ -11177,7 +11178,8 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
 
     let mut preview_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
     let mut gpos_or_variation_mutated_by_preview = !kerning_overlay_entries.is_empty();
-    let overlay_layers = snapshot_active_preview_layer_overrides(current_base_epoch);
+    let (overlay_layers, overlay_is_compile_filter) =
+        snapshot_active_preview_layer_overrides_with_flags(current_base_epoch);
 
     let mut filtered_font = {
         if !overlay_layers.is_empty() {
@@ -11211,6 +11213,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                 &skip_layers,
                 anchors_changed_by_overlay,
                 touches_feature_variation,
+                overlay_is_compile_filter,
             )? {
                 OverlayCompileOutcome::Patched(patched) => return Ok(patched),
                 OverlayCompileOutcome::Filtered(filtered, dirty_glyph_names) => {
@@ -11236,6 +11239,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                 current_base_epoch,
                 current_compile_fp,
                 None,
+                overlay_is_compile_filter,
             );
             if let Some((base_ttf, base_glyph_order, _)) = cached_base_ttf {
                 if let Some(patched) = try_fast_patch_kerning_gpos(
@@ -11706,8 +11710,11 @@ fn compile_cached_font_from_last_layout_closure_with_options(
     } else if overlay_is_compile_filter && !overlay_touches_feature_variation {
         let compile_filter_overlay_hash =
             hash_overlay_layers_iter(overlay_layers.iter().map(|(t, v)| (t, v)));
+        let compile_filter_dirty_glyphs = overlay_dirty_glyphs_for_cache
+            .clone()
+            .unwrap_or_default();
         let compile_filter_anchor_glyphs = if overlay_mutates_anchors {
-            overlay_dirty_glyphs_for_cache.clone().unwrap_or_default()
+            compile_filter_dirty_glyphs.clone()
         } else {
             Vec::new()
         };
@@ -11719,6 +11726,7 @@ fn compile_cached_font_from_last_layout_closure_with_options(
             Vec::new(),
             false,
             compile_filter_overlay_hash,
+            compile_filter_dirty_glyphs,
             compile_filter_anchor_glyphs,
         );
     } else if !overlay_mutates_anchors && !overlay_touches_feature_variation {
@@ -12130,10 +12138,24 @@ fn save_font_source_entries_for_font(
 ) -> Result<String, JsValue> {
     let request: SourceSaveRequest = serde_json::from_str(request_json)
         .map_err(|e| JsValue::from_str(&format!("Invalid save request: {}", e)))?;
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct NeedsFullSaveResponse<'a> {
-        needs_full_save: &'a str,
+    fn serialize_ufo_save(
+        save: babelfont::convertors::ufo::UfoSave,
+    ) -> Result<String, serde_json::Error> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct NeedsFullSaveResponse<'a> {
+            needs_full_save: &'a str,
+        }
+        match save {
+            babelfont::convertors::ufo::UfoSave::Entries(entries) => {
+                serde_json::to_string(&entries)
+            }
+            babelfont::convertors::ufo::UfoSave::NeedsFullSave(reason) => {
+                serde_json::to_string(&NeedsFullSaveResponse {
+                    needs_full_save: &reason,
+                })
+            }
+        }
     }
     let result = match format {
         "ufo" => {
@@ -12149,16 +12171,7 @@ fn save_font_source_entries_for_font(
                 },
             )
             .map_err(js_error("Failed to save UFO"))?;
-            match save {
-                babelfont::convertors::ufo::UfoSave::Entries(entries) => {
-                    serde_json::to_string(&entries)
-                }
-                babelfont::convertors::ufo::UfoSave::NeedsFullSave(reason) => {
-                    serde_json::to_string(&NeedsFullSaveResponse {
-                        needs_full_save: &reason,
-                    })
-                }
-            }
+            serialize_ufo_save(save)
         }
         "designspace" => {
             let layouts =
@@ -12174,16 +12187,7 @@ fn save_font_source_entries_for_font(
                 },
             )
             .map_err(js_error("Failed to save designspace"))?;
-            match save {
-                babelfont::convertors::ufo::UfoSave::Entries(entries) => {
-                    serde_json::to_string(&entries)
-                }
-                babelfont::convertors::ufo::UfoSave::NeedsFullSave(reason) => {
-                    serde_json::to_string(&NeedsFullSaveResponse {
-                        needs_full_save: &reason,
-                    })
-                }
-            }
+            serialize_ufo_save(save)
         }
         "glyphspackage" => serde_json::to_string(
             &babelfont::convertors::glyphs3::save_package_entries(
@@ -17373,7 +17377,7 @@ mod tests {
             dump_value["targets"][0]["canonicalLayer"]["width"],
             json!(410)
         );
-        assert_eq!(dump_value["targets"][0]["subsetLayer"]["width"], json!(410));
+        assert_eq!(dump_value["targets"][0]["subsetLayer"]["width"], json!(405.0));
         assert_eq!(dump_value["targets"][0]["ydocLayer"]["width"], json!(410));
 
         clear_font_cache();
@@ -20267,6 +20271,7 @@ mod tests {
             overlay_dirty_glyphs: Vec::new(),
             has_kerning_overlay: false,
             compile_filter_overlay_hash: 0,
+            compile_filter_dirty_glyphs: Vec::new(),
             compile_filter_anchor_glyphs: Vec::new(),
         });
         let filter_epoch_before = FILTER_EPOCH.load(Ordering::Relaxed);
@@ -21486,6 +21491,7 @@ mod tests {
             overlay_dirty_glyphs: Vec::new(),
             has_kerning_overlay: false,
             compile_filter_overlay_hash: 0,
+            compile_filter_dirty_glyphs: Vec::new(),
             compile_filter_anchor_glyphs: Vec::new(),
         });
 
@@ -24155,6 +24161,7 @@ mod tests {
             overlay_dirty_glyphs: vec![SmolStr::from("A")],
             has_kerning_overlay: false,
             compile_filter_overlay_hash: 0,
+            compile_filter_dirty_glyphs: Vec::new(),
             compile_filter_anchor_glyphs: Vec::new(),
         });
         clear_preview_overlay_internal();
@@ -24177,6 +24184,7 @@ mod tests {
             overlay_dirty_glyphs: Vec::new(),
             has_kerning_overlay: false,
             compile_filter_overlay_hash: 0,
+            compile_filter_dirty_glyphs: Vec::new(),
             compile_filter_anchor_glyphs: Vec::new(),
         });
         clear_preview_overlay_internal();
@@ -24553,6 +24561,7 @@ mod tests {
             overlay_dirty_glyphs: Vec::new(),
             has_kerning_overlay: false,
             compile_filter_overlay_hash: 0,
+            compile_filter_dirty_glyphs: Vec::new(),
             compile_filter_anchor_glyphs: Vec::new(),
         });
 
@@ -24854,14 +24863,16 @@ mod tests {
             overlay_dirty_glyphs: Vec::new(),
             has_kerning_overlay: true,
             compile_filter_overlay_hash: 0,
+            compile_filter_dirty_glyphs: Vec::new(),
             compile_filter_anchor_glyphs: Vec::new(),
         });
         assert!(
-            lookup_patchable_ttf_base("a\u{1f}b", 7, fp, None).is_some(),
+            lookup_patchable_ttf_base("a\u{1f}b", 7, fp, None, false).is_some(),
             "kerning GPOS splice must reuse a cold-populated kerning-preview TTF base"
         );
         assert!(
-            lookup_patchable_ttf_base("a\u{1f}b", 7, fp, Some(&[SmolStr::from("a")])).is_none(),
+            lookup_patchable_ttf_base("a\u{1f}b", 7, fp, Some(&[SmolStr::from("a")]), false)
+                .is_none(),
             "outline splice must reject a kerning-preview TTF base"
         );
         clear_preview_overlay_internal();
@@ -25562,6 +25573,7 @@ mod tests {
             overlay_dirty_glyphs: Vec::new(),
             has_kerning_overlay,
             compile_filter_overlay_hash: 0,
+            compile_filter_dirty_glyphs: Vec::new(),
             compile_filter_anchor_glyphs: Vec::new(),
         };
 
@@ -27062,6 +27074,7 @@ mod tests {
             &skip_layers,
             false,
             false,
+            false,
         )
         .expect("preview compile")
         {
@@ -27095,6 +27108,7 @@ mod tests {
             current_base_epoch,
             options_compile_fingerprint(&opts),
             None,
+            false,
         )
         .expect("warm LAST_COMPILED_TTF_CACHE");
         let kern_preview_ttf = try_fast_patch_kerning_gpos(
@@ -27309,6 +27323,7 @@ mod tests {
             &skip_layers,
             false,
             false,
+            false,
         )
         .expect("cold fallback preview");
         let filtered = match outcome {
@@ -27414,17 +27429,29 @@ mod tests {
         };
         let fp = options_compile_fingerprint(&opts);
         assert!(
-            lookup_patchable_ttf_base(&subset_key, base_epoch, fp, Some(&[SmolStr::from("acutecomb")]))
-                .is_none(),
+            lookup_patchable_ttf_base(
+                &subset_key,
+                base_epoch,
+                fp,
+                Some(&[SmolStr::from("acutecomb")]),
+                true,
+            )
+            .is_none(),
             "CM-4: live drag on compile-filter anchor-shifted glyph must bypass fast_ttf_patch"
         );
         assert!(
-            lookup_patchable_ttf_base(&subset_key, base_epoch, fp, Some(&[SmolStr::from("A")]))
-                .is_some(),
+            lookup_patchable_ttf_base(
+                &subset_key,
+                base_epoch,
+                fp,
+                Some(&[SmolStr::from("A")]),
+                true,
+            )
+            .is_some(),
             "CM-4: live drag on unrelated glyph may still reuse committed compile-filter TTF"
         );
         assert!(
-            lookup_patchable_ttf_base(&subset_key, base_epoch, fp, None).is_none(),
+            lookup_patchable_ttf_base(&subset_key, base_epoch, fp, None, true).is_none(),
             "CM-5: kerning-only fast GPOS splice (dirty=None) must reject committed TTF with compile_filter_anchor_glyphs"
         );
 
@@ -27442,6 +27469,165 @@ mod tests {
         assert!(
             lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
             "CM-4: updated compile-filter overlay must invalidate stale LAST_COMPILED_TTF_CACHE"
+        );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn cm2_non_compile_filter_live_drag_rejects_stale_compile_filter_ttf_base() {
+        use read_fonts::TableProvider;
+        clear_font_cache();
+        reset_ydoc_set();
+        set_compile_feature_overlay("");
+
+        let mut font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let layer_id = font_json["glyphs"][0]["layers"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        font_json["glyphs"][0]["layers"][0]["width"] = serde_json::json!(600.0);
+        let mut glyph_x = font_json["glyphs"][0].clone();
+        glyph_x["name"] = serde_json::json!("X");
+        glyph_x["codepoints"] = serde_json::json!([88]);
+        glyph_x["layers"][0]["width"] = serde_json::json!(500.0);
+        font_json["glyphs"].as_array_mut().unwrap().push(glyph_x);
+        store_font(&font_json.to_string()).expect("store font");
+
+        let subset_glyphs = vec!["A".to_string(), "X".to_string()];
+        let subset_key = "cm2-cf-parity";
+        prime_layout_closure_cache(subset_key, &serde_json::to_string(&subset_glyphs).unwrap())
+            .expect("prime main closure");
+        prime_preview_layout_closure_cache(
+            subset_key,
+            &serde_json::to_string(&subset_glyphs).unwrap(),
+        )
+        .expect("prime preview closure");
+
+        // 1. Authoritative compile with a drawing-only compile filter shifting `X`
+        //    (no anchor mutation -> compile_filter_anchor_glyphs is empty, but
+        //    compile_filter_dirty_glyphs records `X`).
+        let mut cf_x_layer = font_json["glyphs"][1]["layers"][0].clone();
+        cf_x_layer["width"] = serde_json::json!(550.0);
+        let cf_overlay = serde_json::json!([{
+            "glyphName": "X",
+            "layerId": layer_id,
+            "layerData": cf_x_layer
+        }]);
+        let cf_meta = serde_json::json!({
+            "changedGlyphs": ["X"],
+            "nonGlyphChangeHints": ["compile-filter"],
+            "layerTargets": [{ "glyphName": "X", "layerId": layer_id }]
+        })
+        .to_string();
+        apply_preview_layer_overlay_internal(&cf_overlay.to_string(), &cf_meta)
+            .expect("stage compile-filter overlay");
+
+        let opts = CompilationOptions::default();
+        let _committed = compile_cached_font_from_last_layout_closure_with_options(opts.clone())
+            .expect("committed compile with compile-filter");
+
+        let (cached_subset_key, base_epoch) = {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let entry = guard
+                .as_ref()
+                .expect("committed compile-filter TTF must populate LAST_COMPILED_TTF_CACHE");
+            assert_ne!(entry.compile_filter_overlay_hash, 0);
+            assert!(entry.compile_filter_anchor_glyphs.is_empty());
+            assert!(entry
+                .compile_filter_dirty_glyphs
+                .contains(&SmolStr::from("X")));
+            (entry.subset_key.clone(), entry.base_font_cache_epoch)
+        };
+        let fp = options_compile_fingerprint(&opts);
+
+        // 2. Live drag on `A` after the compile filter stopped shifting `X`
+        //    (`overlay_is_compile_filter = false`, `dirty = ["A"]`) must NOT reuse
+        //    the stale compile-filter TTF base.
+        assert!(
+            lookup_patchable_ttf_base(
+                &cached_subset_key,
+                base_epoch,
+                fp,
+                Some(&[SmolStr::from("A")]),
+                false,
+            )
+            .is_none(),
+            "CM-2: non-compile-filter live drag missing previously filter-shifted glyph X must reject cached TTF"
+        );
+        assert!(
+            lookup_patchable_ttf_base(&cached_subset_key, base_epoch, fp, None, false).is_none(),
+            "CM-2: non-compile-filter kerning preview must reject cached TTF with stale compile_filter_dirty_glyphs"
+        );
+
+        // 3. End-to-end parity: live-drag preview on `A` without compile-filter on `X`
+        //    must produce `X`'s unshifted authoritative width (500), never stale 550.
+        let mut dragged_a = font_json["glyphs"][0]["layers"][0].clone();
+        dragged_a["width"] = serde_json::json!(640.0);
+        let drag_overlay = serde_json::json!([{
+            "glyphName": "A",
+            "layerId": layer_id,
+            "layerData": dragged_a
+        }]);
+        let drag_meta = serde_json::json!({
+            "changedGlyphs": ["A"],
+            "nonGlyphChangeHints": [],
+            "layerTargets": [{ "glyphName": "A", "layerId": layer_id }]
+        })
+        .to_string();
+        apply_preview_layer_overlay_internal(&drag_overlay.to_string(), &drag_meta)
+            .expect("stage non-compile-filter live drag");
+
+        let (overlay_layers, overlay_is_compile_filter) =
+            snapshot_active_preview_layer_overrides_with_flags(base_epoch);
+        assert!(!overlay_is_compile_filter);
+        let skip_layers: HashSet<LayerTarget> =
+            overlay_layers.iter().map(|(t, _)| t.clone()).collect();
+        let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        let preview_ttf = match try_fast_patch_or_build_filtered_overlay(
+            &cached_subset_key,
+            current_filter_epoch,
+            base_epoch,
+            &opts,
+            &subset_glyphs,
+            &overlay_layers,
+            &skip_layers,
+            false,
+            false,
+            overlay_is_compile_filter,
+        )
+        .expect("preview compile after compile-filter cleared")
+        {
+            OverlayCompileOutcome::Patched(_) => {
+                panic!("CM-2: must not fast-patch against stale compile-filter TTF base")
+            }
+            OverlayCompileOutcome::Filtered(filtered, _) => {
+                compile_filtered_with_feature_debug_context(filtered, &opts, "cm2_test")
+                    .expect("fallback compile")
+            }
+        };
+        let parsed = read_fonts::FontRef::new(&preview_ttf).expect("parse preview TTF");
+        let glyph_order =
+            fast_ttf_patch::extract_ttf_glyph_order(&preview_ttf).expect("glyph order");
+        let x_gid = glyph_order
+            .iter()
+            .position(|name| name == "X")
+            .expect("X in glyph order") as u16;
+        let a_gid = glyph_order
+            .iter()
+            .position(|name| name == "A")
+            .expect("A in glyph order") as u16;
+        let hmtx = parsed.hmtx().expect("hmtx");
+        assert_eq!(
+            hmtx.advance(read_fonts::types::GlyphId::from(a_gid)),
+            Some(640),
+            "CM-2: dragged glyph A must have live-drag width 640"
+        );
+        assert_eq!(
+            hmtx.advance(read_fonts::types::GlyphId::from(x_gid)),
+            Some(500),
+            "CM-2: glyph X must revert to authoritative width 500 instead of leaking stale compile-filter width 550"
         );
 
         clear_font_cache();

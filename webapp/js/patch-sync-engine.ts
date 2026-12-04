@@ -12628,7 +12628,9 @@ export class PatchSyncEngine {
                 this._appendChangeLogEntry(entry);
                 const loggedEntryIndex = this._changeLog.length - 1;
                 const loggedEntry = this._changeLog[loggedEntryIndex];
-                const nameMaps = this._snapshotGlyphNameMaps();
+                const nameMaps = this._replayMayMutateGlyphNameMaps(prepared)
+                    ? this._snapshotGlyphNameMaps()
+                    : null;
                 const committed: Array<[string, ChangeLogEntry[]]> = [];
 
                 const replaySession: Extract<
@@ -18140,6 +18142,28 @@ export class PatchSyncEngine {
         }
     }
 
+    private _replayMayMutateGlyphNameMaps(
+        prepared: PreparedHistoryReplay
+    ): boolean {
+        if (prepared.itemRenames.length > 0) {
+            return true;
+        }
+        return prepared.replayEntries.some((entry) => {
+            const path = entry.path;
+            if (path === 'glyphs') {
+                return true;
+            }
+            if (!path.startsWith('glyphs.')) {
+                return false;
+            }
+            const segments = this._getPathSegments(path);
+            return (
+                segments.length === 2 ||
+                (segments.length === 3 && segments[2] === 'name')
+            );
+        });
+    }
+
     /** The glyph name index, copied, so a replay can put it back. */
     private _snapshotGlyphNameMaps(): GlyphNameMapsSnapshot {
         return {
@@ -18181,7 +18205,7 @@ export class PatchSyncEngine {
             historyItemId: string;
             prepared: PreparedHistoryReplay;
             committed: Array<[string, ChangeLogEntry[]]>;
-            nameMaps: GlyphNameMapsSnapshot;
+            nameMaps: GlyphNameMapsSnapshot | null;
             loggedEntry: ChangeLogEntry | undefined;
             loggedEntryIndex: number;
             baselines: Set<string>;
@@ -18279,7 +18303,9 @@ export class PatchSyncEngine {
                 );
             }
         }
-        this._restoreGlyphNameMaps(replay.nameMaps);
+        if (replay.nameMaps) {
+            this._restoreGlyphNameMaps(replay.nameMaps);
+        }
         let takenBackHistoryItemId: string | undefined;
         if (replay.loggedEntry) {
             const entryIndex =

@@ -789,6 +789,12 @@ export type FuzzConvergeDigestState = Omit<
  * room meta on M) in a single `page.evaluate`, avoiding redundant serial CDP
  * round-trips per window during `converge`.
  */
+export type FuzzConvergeAwaitHashChange = {
+    fromHash?: string;
+    expectedHash?: string;
+    timeoutMs: number;
+};
+
 export async function readFuzzConvergeState(
     page: Page,
     options?: {
@@ -796,6 +802,7 @@ export async function readFuzzConvergeState(
         digestOnly?: false;
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: false;
+        awaitHashChange?: FuzzConvergeAwaitHashChange;
     }
 ): Promise<FuzzConvergeState>;
 export async function readFuzzConvergeState(
@@ -805,6 +812,7 @@ export async function readFuzzConvergeState(
         digestOnly: true;
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: boolean;
+        awaitHashChange?: FuzzConvergeAwaitHashChange;
     }
 ): Promise<FuzzConvergeDigestState>;
 export async function readFuzzConvergeState(
@@ -814,6 +822,7 @@ export async function readFuzzConvergeState(
         digestOnly?: boolean;
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending: true;
+        awaitHashChange?: FuzzConvergeAwaitHashChange;
     }
 ): Promise<FuzzConvergeDigestState>;
 export async function readFuzzConvergeState(
@@ -823,6 +832,7 @@ export async function readFuzzConvergeState(
         digestOnly?: boolean;
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: boolean;
+        awaitHashChange?: FuzzConvergeAwaitHashChange;
     }
 ): Promise<FuzzConvergeDigestState> {
     return page.evaluate(
@@ -833,78 +843,35 @@ export async function readFuzzConvergeState(
             includeRoomMeta,
             digestOnly,
             skipSnapshotIfHash,
-            skipSnapshotWhenPending
+            skipSnapshotWhenPending,
+            awaitHashChange
         }) => {
             const w = window as any;
             const bridge = w.patchSyncEngine;
-            const broken: string[] = (w.__collabBrokenDocuments?.() ?? []).map(
-                (entry: { documentId: string; error: string }) =>
-                    `${entry.documentId}: ${entry.error}`
-            );
-            const pendingTargets: string[] = (
-                w.remoteCascadePreview?.pendingTargets ?? []
-            ).map(
-                (target: { glyphName: string; layerId: string }) =>
-                    `${target.glyphName}/${target.layerId}`
-            );
-            const pendingChecks: string[] = [
-                ...(w.remoteCascadePreview?.pendingChecks ?? [])
-            ];
-            const plugin = w.cloudPlugin;
-            let hasCatchUpInFlight = false;
-            const catchUpStates: Map<string, any> | undefined =
-                plugin?._glyphCatchUpStates;
-            if (catchUpStates) {
-                for (const st of catchUpStates.values()) {
-                    if (
-                        st?.kind === 'in-flight' ||
-                        st?.kind === 'rerun-queued' ||
-                        (st?.kind === 'pending-retry' &&
-                            (st.queuedForRetry || st.attempts > 0))
-                    ) {
-                        hasCatchUpInFlight = true;
-                        break;
-                    }
-                }
-            }
-            const session = plugin?._liveSession;
-            const roomMeta = includeRoomMeta
-                ? {
-                      glyphNameEntries: [
-                          ...(w.changeBridge?._glyphNameById ?? new Map())
-                      ] as Array<[string, string]>,
-                      layoutIds: (bridge?.layoutDocumentIds?.() ??
-                          []) as string[],
-                      roomUrl: (session?._roomUrl as string) || '',
-                      assetId: (session?._options?.assetId as string) || ''
-                  }
-                : null;
-            if (
-                (digestOnly || skipSnapshotWhenPending) &&
-                (broken.length > 0 || pendingTargets.length > 0)
-            ) {
-                return {
-                    snapshot: null,
-                    snapshotHash: null,
-                    broken,
-                    pendingTargets,
-                    pendingChecks,
-                    hasCatchUpInFlight,
-                    roomMeta
-                };
-            }
             const currentFont = w.currentFontModel;
             // Cache `(revisionStamp, snapshotHash)` per window for digest-only
             // / unchanged-hash converge polls so already-converged windows skip
             // walking and re-hashing the full model while still reporting live
             // `broken`, `pendingTargets`, `pendingChecks`, and
-            // `hasCatchUpInFlight` on every poll.
+            // `hasCatchUpInFlight` on every poll. Also holds event waiters for
+            // FG-6 event-driven `awaitHashChange` convergence.
             type ConvergeDigestCache = {
                 bridge: unknown;
                 font: unknown;
                 mut: number;
                 revisionStamp: string | null;
                 snapshotHash: string | null;
+                waiters: Set<() => void>;
+            };
+            const notifyWaiters = (cache: ConvergeDigestCache | undefined) => {
+                if (!cache?.waiters?.size) {
+                    return;
+                }
+                const callbacks = [...cache.waiters];
+                cache.waiters.clear();
+                for (const cb of callbacks) {
+                    cb();
+                }
             };
             let digestCache = w.__fuzzConvergeDigestCache as
                 ConvergeDigestCache | undefined;
@@ -914,12 +881,14 @@ export async function readFuzzConvergeState(
                     font: currentFont,
                     mut: 0,
                     revisionStamp: null,
-                    snapshotHash: null
+                    snapshotHash: null,
+                    waiters: new Set()
                 };
                 w.__fuzzConvergeDigestCache = digestCache;
                 const bump = () => {
                     if (w.__fuzzConvergeDigestCache === digestCache) {
                         digestCache!.mut += 1;
+                        notifyWaiters(digestCache);
                     }
                 };
                 if (typeof bridge?.onCommittedChange === 'function') {
@@ -938,6 +907,7 @@ export async function readFuzzConvergeState(
                             ConvergeDigestCache | undefined;
                         if (cur) {
                             cur.mut += 1;
+                            notifyWaiters(cur);
                         }
                     };
                     for (const ev of [
@@ -950,534 +920,690 @@ export async function readFuzzConvergeState(
                         window.addEventListener(ev, bumpCurrent);
                     }
                 }
-            } else if (digestCache.font !== currentFont) {
-                digestCache.font = currentFont;
-                digestCache.mut += 1;
-                digestCache.revisionStamp = null;
-                digestCache.snapshotHash = null;
-            }
-            const changeLogArr =
-                typeof bridge?.getChangeLog === 'function'
-                    ? (bridge.getChangeLog() as Array<{
-                          seq?: number;
-                          id?: string;
-                      }>)
-                    : [];
-            const lastChange = changeLogArr.length
-                ? changeLogArr[changeLogArr.length - 1]
-                : null;
-            const collabLogArr =
-                typeof bridge?.getCollaborationLog === 'function'
-                    ? (bridge.getCollaborationLog() as Array<{ id?: string }>)
-                    : [];
-            const lastCollab = collabLogArr.length
-                ? collabLogArr[collabLogArr.length - 1]
-                : null;
-            const adapterLogIdEntries: string[] = [];
-            const transportStates: Map<string, any> | undefined =
-                session?._transportStates;
-            if (transportStates) {
-                for (const [docId, st] of transportStates) {
-                    if (
-                        (st?.kind === 'socket' ||
-                            st?.kind === 'draining' ||
-                            st?.kind === 'connecting') &&
-                        st.adapter
-                    ) {
-                        adapterLogIdEntries.push(
-                            `${docId}:${st.adapter?._appliedLogId ?? -1}`
-                        );
-                    }
+            } else {
+                if (!digestCache.waiters) {
+                    digestCache.waiters = new Set();
+                }
+                if (digestCache.font !== currentFont) {
+                    digestCache.font = currentFont;
+                    digestCache.mut += 1;
+                    digestCache.revisionStamp = null;
+                    digestCache.snapshotHash = null;
                 }
             }
-            const adapterLogIds = adapterLogIdEntries.sort().join(',');
-            const revisionStamp = [
-                digestCache.mut,
-                changeLogArr.length,
-                lastChange?.seq ?? lastChange?.id ?? '',
-                collabLogArr.length,
-                lastCollab?.id ?? '',
-                bridge?.listLiveGlyphDocumentIds?.()?.length ?? -1,
-                bridge?._depsVersion ?? 0,
-                bridge?._glyphRevisionArrivals ?? 0,
-                bridge?._glyphRevisionClock ?? 0,
-                currentFont?.glyphs?.length ?? 0,
-                currentFont?.stations?.length ?? 0,
-                w.fontManager?.currentFont?.compileRequestVersion ?? 0,
-                pendingTargets.length,
-                pendingChecks.length,
-                hasCatchUpInFlight ? 1 : 0,
-                adapterLogIds
-            ].join('|');
-            if (
-                (digestOnly || skipSnapshotIfHash !== null) &&
-                digestCache.revisionStamp === revisionStamp &&
-                digestCache.snapshotHash !== null &&
-                (digestOnly || digestCache.snapshotHash === skipSnapshotIfHash)
-            ) {
+            const readOnce = async () => {
+                const liveFont = w.currentFontModel;
+                if (digestCache!.font !== liveFont) {
+                    digestCache!.font = liveFont;
+                    digestCache!.mut += 1;
+                    digestCache!.revisionStamp = null;
+                    digestCache!.snapshotHash = null;
+                }
+                const broken: string[] = (
+                    w.__collabBrokenDocuments?.() ?? []
+                ).map(
+                    (entry: { documentId: string; error: string }) =>
+                        `${entry.documentId}: ${entry.error}`
+                );
+                const pendingTargets: string[] = (
+                    w.remoteCascadePreview?.pendingTargets ?? []
+                ).map(
+                    (target: { glyphName: string; layerId: string }) =>
+                        `${target.glyphName}/${target.layerId}`
+                );
+                const pendingChecks: string[] = [
+                    ...(w.remoteCascadePreview?.pendingChecks ?? [])
+                ];
+                const plugin = w.cloudPlugin;
+                let hasCatchUpInFlight = false;
+                const catchUpStates: Map<string, any> | undefined =
+                    plugin?._glyphCatchUpStates;
+                if (catchUpStates) {
+                    for (const st of catchUpStates.values()) {
+                        if (
+                            st?.kind === 'in-flight' ||
+                            st?.kind === 'rerun-queued' ||
+                            (st?.kind === 'pending-retry' &&
+                                (st.queuedForRetry || st.attempts > 0))
+                        ) {
+                            hasCatchUpInFlight = true;
+                            break;
+                        }
+                    }
+                }
+                const session = plugin?._liveSession;
+                const roomMeta = includeRoomMeta
+                    ? {
+                          glyphNameEntries: [
+                              ...(w.changeBridge?._glyphNameById ?? new Map())
+                          ] as Array<[string, string]>,
+                          layoutIds: (bridge?.layoutDocumentIds?.() ??
+                              []) as string[],
+                          roomUrl: (session?._roomUrl as string) || '',
+                          assetId: (session?._options?.assetId as string) || ''
+                      }
+                    : null;
+                if (
+                    (digestOnly || skipSnapshotWhenPending) &&
+                    (broken.length > 0 || pendingTargets.length > 0)
+                ) {
+                    return {
+                        snapshot: null,
+                        snapshotHash: null,
+                        broken,
+                        pendingTargets,
+                        pendingChecks,
+                        hasCatchUpInFlight,
+                        roomMeta
+                    };
+                }
+                const currentFont = liveFont;
+                const changeLogArr =
+                    typeof bridge?.getChangeLog === 'function'
+                        ? (bridge.getChangeLog() as Array<{
+                              seq?: number;
+                              id?: string;
+                          }>)
+                        : [];
+                const lastChange = changeLogArr.length
+                    ? changeLogArr[changeLogArr.length - 1]
+                    : null;
+                const collabLogArr =
+                    typeof bridge?.getCollaborationLog === 'function'
+                        ? (bridge.getCollaborationLog() as Array<{
+                              id?: string;
+                          }>)
+                        : [];
+                const lastCollab = collabLogArr.length
+                    ? collabLogArr[collabLogArr.length - 1]
+                    : null;
+                const adapterLogIdEntries: string[] = [];
+                const transportStates: Map<string, any> | undefined =
+                    session?._transportStates;
+                if (transportStates) {
+                    for (const [docId, st] of transportStates) {
+                        if (
+                            (st?.kind === 'socket' ||
+                                st?.kind === 'draining' ||
+                                st?.kind === 'connecting') &&
+                            st.adapter
+                        ) {
+                            adapterLogIdEntries.push(
+                                `${docId}:${st.adapter?._appliedLogId ?? -1}`
+                            );
+                        }
+                    }
+                }
+                const adapterLogIds = adapterLogIdEntries.sort().join(',');
+                const revisionStamp = [
+                    digestCache.mut,
+                    changeLogArr.length,
+                    lastChange?.seq ?? lastChange?.id ?? '',
+                    collabLogArr.length,
+                    lastCollab?.id ?? '',
+                    bridge?.listLiveGlyphDocumentIds?.()?.length ?? -1,
+                    bridge?._depsVersion ?? 0,
+                    bridge?._glyphRevisionArrivals ?? 0,
+                    bridge?._glyphRevisionClock ?? 0,
+                    currentFont?.glyphs?.length ?? 0,
+                    currentFont?.stations?.length ?? 0,
+                    w.fontManager?.currentFont?.compileRequestVersion ?? 0,
+                    pendingTargets.length,
+                    pendingChecks.length,
+                    hasCatchUpInFlight ? 1 : 0,
+                    adapterLogIds
+                ].join('|');
+                if (
+                    (digestOnly || skipSnapshotIfHash !== null) &&
+                    digestCache.revisionStamp === revisionStamp &&
+                    digestCache.snapshotHash !== null &&
+                    (digestOnly ||
+                        digestCache.snapshotHash === skipSnapshotIfHash)
+                ) {
+                    return {
+                        snapshot: null,
+                        snapshotHash: digestCache.snapshotHash,
+                        broken,
+                        pendingTargets,
+                        pendingChecks,
+                        hasCatchUpInFlight,
+                        roomMeta
+                    };
+                }
+                const round = (value: unknown) =>
+                    typeof value === 'number'
+                        ? Math.round(value * 1000) / 1000
+                        : value;
+                const nodeOf = (node: any) => [
+                    round(node.x),
+                    round(node.y),
+                    String(node.nodetype ?? node.type ?? '').charAt(0),
+                    node.smooth ? 1 : 0
+                ];
+                const componentOf = (
+                    reference: string,
+                    transform: any,
+                    automatic: boolean
+                ) => {
+                    const scale = (transform?.scale ?? [1, 1]).map(round);
+                    const rotation = round(transform?.rotation ?? 0);
+                    const skew = (transform?.skew ?? [0, 0]).map(round);
+                    return {
+                        reference,
+                        translation: (transform?.translation ?? [0, 0]).map(
+                            round
+                        ),
+                        automatic,
+                        ...(scale[0] !== 1 || scale[1] !== 1 ? { scale } : {}),
+                        ...(rotation !== 0 ? { rotation } : {}),
+                        ...(skew[0] !== 0 || skew[1] !== 0 ? { skew } : {})
+                    };
+                };
+                // Model shapes, for drawings the model reaches.
+                const shape = (item: any) => {
+                    if (item.isComponent?.()) {
+                        const component = item.asComponent();
+                        return componentOf(
+                            component.reference,
+                            component.transform,
+                            component.automaticAlignment === true
+                        );
+                    }
+                    const path = item.asPath();
+                    return {
+                        nodes: (path?.nodes ?? []).map(nodeOf),
+                        closed: path?.closed !== false
+                    };
+                };
+                // Stored shapes, for layers outside glyph.drawings.
+                const rawShape = (item: any) =>
+                    typeof item?.reference === 'string'
+                        ? componentOf(
+                              item.reference,
+                              item.transform,
+                              item.format_specific?.[
+                                  'com.schriftgestalt.Glyphs.alignment'
+                              ] === 1
+                          )
+                        : {
+                              nodes: (item?.nodes ?? []).map(nodeOf),
+                              closed: item?.closed !== false
+                          };
+                const anchorsOf = (anchors: any[]) =>
+                    (anchors ?? [])
+                        .map((anchor: any) => [
+                            anchor.name,
+                            round(anchor.x),
+                            round(anchor.y)
+                        ])
+                        .sort((left: any, right: any) =>
+                            String(left[0]).localeCompare(String(right[0]))
+                        );
+                const guidesOf = (guides: any[]) =>
+                    (guides ?? [])
+                        .map((guide: any) => [
+                            String(guide?.name ?? ''),
+                            round(guide?.pos?.x ?? 0),
+                            round(guide?.pos?.y ?? 0),
+                            round(guide?.pos?.angle ?? 0)
+                        ])
+                        .sort((left: any, right: any) =>
+                            JSON.stringify(left).localeCompare(
+                                JSON.stringify(right)
+                            )
+                        );
+                const glyphs: Record<string, unknown> = {};
+                const props: Record<string, unknown> = {};
+                const kerning: Record<string, Record<string, number>> = {};
+                const kerningRtl: Record<string, Record<string, number>> = {};
+                const catalog: Record<string, number[]> = {};
+                const font = w.currentFontModel;
+                const allNames = [
+                    ...names,
+                    ...(font?.glyphs ?? [])
+                        .map((glyph: any) => glyph.name)
+                        .filter(
+                            (name: string) =>
+                                name.startsWith(newPrefix) &&
+                                !names.includes(name)
+                        )
+                        .sort()
+                ];
+                const featureList = font?.features?.features ?? [];
+                const feature = featureList.find(
+                    (entry: any) => entry?.[0] === featureTag
+                );
+                const features: string | null = feature?.[1]?.code ?? null;
+                const featureSet = {
+                    tags: featureList.map((entry: any) => entry?.[0]),
+                    code: Object.fromEntries(
+                        featureList
+                            .filter((entry: any) => entry?.[0] !== featureTag)
+                            .map((entry: any) => [
+                                entry[0],
+                                entry[1]?.code ?? ''
+                            ])
+                    ),
+                    automatic: Object.fromEntries(
+                        featureList.map((entry: any) => [
+                            entry?.[0],
+                            Boolean(entry?.[1]?.automatic)
+                        ])
+                    ),
+                    prefixes: Object.fromEntries(
+                        Object.entries(font?.features?.prefixes ?? {}).map(
+                            ([name, value]: [string, any]) => [
+                                name,
+                                value?.code
+                            ]
+                        )
+                    ),
+                    classes: Object.fromEntries(
+                        Object.entries(font?.features?.classes ?? {}).map(
+                            ([name, value]: [string, any]) => [
+                                name,
+                                value?.code
+                            ]
+                        )
+                    )
+                };
+                const sortedGroups = (
+                    groups: Record<string, string[]> | undefined
+                ) =>
+                    Object.fromEntries(
+                        Object.entries(groups ?? {})
+                            .filter(([, members]) => members?.length)
+                            .sort(([left], [right]) =>
+                                left.localeCompare(right)
+                            )
+                            .map(([name, members]) => [
+                                name,
+                                [...members].sort()
+                            ])
+                    );
+                const groups = {
+                    first: sortedGroups(font?.first_kern_groups),
+                    second: sortedGroups(font?.second_kern_groups)
+                };
+                for (const name of allNames) {
+                    const glyph = font?.findGlyph?.(name);
+                    catalog[name] = [...(glyph?.codepoints ?? [])].sort(
+                        (left: number, right: number) => left - right
+                    );
+                    if (!glyph) {
+                        glyphs[name] = null;
+                        props[name] = null;
+                        continue;
+                    }
+                    const docId = bridge?.glyphDocumentIdForName?.(name);
+                    // On a glyph rename, `catalog:0` can update the model ahead of
+                    // the resident `glyph:<id>` shard's HTTP catch-up. Include the
+                    // resident shard's stored Y.Doc name so `converge()` waits for
+                    // the shard catch-up before compiling the worker document set.
+                    const shardName =
+                        docId &&
+                        bridge?.hasResidentGlyphDocument?.(docId) === true
+                            ? (bridge
+                                  .getDocumentInstance?.(docId)
+                                  ?.getMap?.('glyph')
+                                  ?.get?.('name') ?? null)
+                            : name;
+                    const layers: any[] =
+                        glyph.data?.layers ?? glyph.toJSON?.()?.layers ?? [];
+                    const drawingById = new Map<string, any>();
+                    for (const item of glyph.drawings ?? []) {
+                        if (item?.id) {
+                            drawingById.set(item.id, item);
+                        }
+                    }
+                    glyphs[name] = Object.fromEntries(
+                        layers.map((layer) => {
+                            const drawing = drawingById.get(layer.id);
+                            return [
+                                layer.id,
+                                {
+                                    width: round(drawing?.width ?? layer.width),
+                                    shapes: drawing
+                                        ? (drawing.shapes ?? []).map(shape)
+                                        : (layer.shapes ?? []).map(rawShape),
+                                    anchors: anchorsOf(
+                                        drawing
+                                            ? drawing.anchors
+                                            : layer.anchors
+                                    ),
+                                    guides: guidesOf(
+                                        drawing ? drawing.guides : layer.guides
+                                    )
+                                }
+                            ];
+                        })
+                    );
+                    props[name] = {
+                        shardName,
+                        category: glyph.category ?? null,
+                        production_name: glyph.production_name ?? null,
+                        exported: glyph.exported !== false,
+                        leftMetricsKey: glyph.leftMetricsKey ?? null,
+                        rightMetricsKey: glyph.rightMetricsKey ?? null,
+                        variations: (glyph.featureVariations ?? [])
+                            .map((variation: any) =>
+                                JSON.stringify(variation.axisRules ?? null)
+                            )
+                            .sort(),
+                        layers: Object.fromEntries(
+                            layers.map((layer) => {
+                                const drawing = drawingById.get(layer.id);
+                                return [
+                                    layer.id,
+                                    [
+                                        layer.is_background === true
+                                            ? 'background'
+                                            : (layer.master?.type ?? 'none'),
+                                        layer.master?.master ?? null,
+                                        layer.location ?? null,
+                                        layer.background_layer_id ?? null,
+                                        drawing?.leftMetricsKey ??
+                                            layer.format_specific?.[
+                                                'com.schriftgestalt.Glyphs.metricLeft'
+                                            ] ??
+                                            null,
+                                        drawing?.rightMetricsKey ??
+                                            layer.format_specific?.[
+                                                'com.schriftgestalt.Glyphs.metricRight'
+                                            ] ??
+                                            null
+                                    ]
+                                ];
+                            })
+                        )
+                    };
+                }
+                for (const station of font?.stations ?? []) {
+                    kerning[station.id] = { ...(station.kerning ?? {}) };
+                    kerningRtl[station.id] = { ...(station.kerning_rtl ?? {}) };
+                }
+                const sortedPairs = (pairs: Record<string, number>) =>
+                    Object.fromEntries(
+                        Object.entries(pairs)
+                            .filter(([, value]) => value != null)
+                            .sort(([left], [right]) =>
+                                left.localeCompare(right)
+                            )
+                            .map(([pair, value]) => [
+                                pair,
+                                round(value) as number
+                            ])
+                    );
+                for (const stationId of Object.keys(kerning)) {
+                    kerning[stationId] = sortedPairs(kerning[stationId]);
+                    kerningRtl[stationId] = sortedPairs(kerningRtl[stationId]);
+                }
+                const plainDefined = (value: unknown): unknown => {
+                    if (value === undefined || value === null) {
+                        return null;
+                    }
+                    if (typeof value !== 'object') {
+                        return value;
+                    }
+                    if (Array.isArray(value)) {
+                        return value.map((item) =>
+                            item === undefined ? null : plainDefined(item)
+                        );
+                    }
+                    const out: Record<string, unknown> = {};
+                    for (const [key, item] of Object.entries(
+                        value as Record<string, unknown>
+                    )) {
+                        if (item !== undefined) {
+                            out[key] = plainDefined(item);
+                        }
+                    }
+                    return out;
+                };
+                const fontRaw = font?.data ?? font;
+                const fontData = {
+                    axes: (font?.axes ?? []).map((axis: any) => [
+                        axis.tag ?? null,
+                        axis.min ?? null,
+                        axis.default ?? null,
+                        axis.max ?? null,
+                        Boolean(axis.hidden),
+                        plainDefined(
+                            Array.isArray(axis.map) && axis.map.length > 0
+                                ? axis.map
+                                : null
+                        )
+                    ]),
+                    stations: (font?.stations ?? []).map((station: any) => {
+                        const raw = station.data ?? station;
+                        return {
+                            id: raw.id ?? null,
+                            name: plainDefined(raw.name),
+                            location: plainDefined(raw.location),
+                            metrics: plainDefined(raw.metrics),
+                            guides: guidesOf(raw.guides)
+                        };
+                    }),
+                    instances: (font?.instances ?? []).map((instance: any) => {
+                        const raw = instance.data ?? instance;
+                        return {
+                            id: raw.id ?? null,
+                            name: plainDefined(raw.name),
+                            location: plainDefined(raw.location),
+                            linked_style: raw.linked_style ?? null,
+                            variable: Boolean(raw.variable)
+                        };
+                    }),
+                    info: {
+                        version: plainDefined(fontRaw?.version),
+                        designer: plainDefined(fontRaw?.names?.designer),
+                        vendor:
+                            fontRaw?.custom_ot_values?.os2_vendor_id ?? null,
+                        note: fontRaw?.note ?? null,
+                        custom_ot_values: (() => {
+                            const rawOt = plainDefined(
+                                fontRaw?.custom_ot_values
+                            ) as Record<string, unknown> | null;
+                            if (!rawOt || typeof rawOt !== 'object') {
+                                return null;
+                            }
+                            const keys = Object.keys(rawOt).sort();
+                            if (!keys.length) {
+                                return null;
+                            }
+                            return Object.fromEntries(
+                                keys.map((k) => [k, rawOt[k]])
+                            );
+                        })()
+                    }
+                };
+                const depsEdges: Record<string, Record<string, string>> = {};
+                const depsMap = bridge?.depsDoc?.getMap?.('deps');
+                const rawEdgesMap = depsMap?.get?.('edges');
+                if (rawEdgesMap && typeof rawEdgesMap.forEach === 'function') {
+                    const nameById: Map<string, string> =
+                        w.changeBridge?._glyphNameById ?? new Map();
+                    const labelOf = (glyphId: string) =>
+                        nameById.get(glyphId) ?? `id:${glyphId}`;
+                    const unsorted: Array<[string, Record<string, string>]> =
+                        [];
+                    rawEdgesMap.forEach((value: any, sourceId: string) => {
+                        if (!value || typeof value.forEach !== 'function') {
+                            return;
+                        }
+                        const targetEntries: Array<[string, string]> = [];
+                        value.forEach((kind: unknown, targetId: string) => {
+                            if (
+                                kind === 'component' ||
+                                kind === 'metrics-key' ||
+                                kind === 'both'
+                            ) {
+                                targetEntries.push([labelOf(targetId), kind]);
+                            }
+                        });
+                        if (targetEntries.length) {
+                            targetEntries.sort(([a], [b]) =>
+                                a.localeCompare(b)
+                            );
+                            unsorted.push([
+                                labelOf(sourceId),
+                                Object.fromEntries(targetEntries)
+                            ]);
+                        }
+                    });
+                    unsorted.sort(([a], [b]) => a.localeCompare(b));
+                    for (const [source, targets] of unsorted) {
+                        depsEdges[source] = targets;
+                    }
+                }
+                const snapshot = {
+                    glyphs,
+                    props,
+                    kerning,
+                    kerningRtl,
+                    features,
+                    featureSet,
+                    groups,
+                    catalog,
+                    font: fontData,
+                    deps: depsEdges
+                };
+                // Canonical flattened key→value map matching Node's `flatten()`
+                // bit-for-bit, sorted by key and SHA-256 hashed so peer windows
+                // can prove exact convergence without transferring full snapshots
+                // over CDP on every poll.
+                const flattened: Record<string, string> = {};
+                for (const [name, layers] of Object.entries(snapshot.glyphs)) {
+                    flattened[`glyph:${name}`] = JSON.stringify(
+                        layers !== null
+                    );
+                    for (const [id, drawing] of Object.entries(
+                        (layers ?? {}) as Record<string, unknown>
+                    )) {
+                        flattened[`${name}/${id}`] = JSON.stringify(drawing);
+                    }
+                    const glyphProps = snapshot.props[name] as
+                        { layers?: Record<string, unknown> } | null | undefined;
+                    flattened[`props:${name}`] = JSON.stringify(
+                        glyphProps
+                            ? {
+                                  ...glyphProps,
+                                  layers: Object.fromEntries(
+                                      Object.entries(
+                                          glyphProps.layers ?? {}
+                                      ).sort(([left], [right]) =>
+                                          left.localeCompare(right)
+                                      )
+                                  )
+                              }
+                            : null
+                    );
+                }
+                for (const id of Object.keys(snapshot.kerning)) {
+                    flattened[`kern:${id}`] = JSON.stringify(
+                        snapshot.kerning[id] ?? {}
+                    );
+                    flattened[`kernrtl:${id}`] = JSON.stringify(
+                        snapshot.kerningRtl[id] ?? {}
+                    );
+                }
+                for (const [name, codepoints] of Object.entries(
+                    snapshot.catalog
+                )) {
+                    flattened[`cp:${name}`] = JSON.stringify(codepoints ?? []);
+                }
+                flattened.groups = JSON.stringify(snapshot.groups);
+                flattened.features = JSON.stringify(snapshot.features);
+                flattened.featureset = JSON.stringify(snapshot.featureSet);
+                flattened.deps = JSON.stringify(snapshot.deps);
+                for (const [part, value] of Object.entries(snapshot.font)) {
+                    flattened[`font:${part}`] = JSON.stringify(value);
+                }
+                const canonical = Object.keys(flattened)
+                    .sort()
+                    .map((k) => `${k}\0${flattened[k]}`)
+                    .join('\u0001');
+                const encoded = new TextEncoder().encode(canonical);
+                let snapshotHash: string;
+                const mutBeforeHash = digestCache.mut;
+                if (crypto?.subtle?.digest) {
+                    const digest = await crypto.subtle.digest(
+                        'SHA-256',
+                        encoded
+                    );
+                    snapshotHash = Array.from(new Uint8Array(digest))
+                        .map((b) => b.toString(16).padStart(2, '0'))
+                        .join('');
+                } else {
+                    let hash = 2166136261;
+                    for (let i = 0; i < encoded.length; i += 1) {
+                        hash ^= encoded[i];
+                        hash = Math.imul(hash, 16777619);
+                    }
+                    snapshotHash = `fnv32:${encoded.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+                }
+                if (digestCache.mut === mutBeforeHash) {
+                    digestCache.revisionStamp = revisionStamp;
+                    digestCache.snapshotHash = snapshotHash;
+                }
                 return {
-                    snapshot: null,
-                    snapshotHash: digestCache.snapshotHash,
+                    snapshot:
+                        digestOnly ||
+                        (skipSnapshotIfHash !== null &&
+                            snapshotHash === skipSnapshotIfHash)
+                            ? null
+                            : snapshot,
+                    snapshotHash,
                     broken,
                     pendingTargets,
                     pendingChecks,
                     hasCatchUpInFlight,
                     roomMeta
                 };
-            }
-            const round = (value: unknown) =>
-                typeof value === 'number'
-                    ? Math.round(value * 1000) / 1000
-                    : value;
-            const nodeOf = (node: any) => [
-                round(node.x),
-                round(node.y),
-                String(node.nodetype ?? node.type ?? '').charAt(0),
-                node.smooth ? 1 : 0
-            ];
-            const componentOf = (
-                reference: string,
-                transform: any,
-                automatic: boolean
-            ) => {
-                const scale = (transform?.scale ?? [1, 1]).map(round);
-                const rotation = round(transform?.rotation ?? 0);
-                const skew = (transform?.skew ?? [0, 0]).map(round);
-                return {
-                    reference,
-                    translation: (transform?.translation ?? [0, 0]).map(round),
-                    automatic,
-                    ...(scale[0] !== 1 || scale[1] !== 1 ? { scale } : {}),
-                    ...(rotation !== 0 ? { rotation } : {}),
-                    ...(skew[0] !== 0 || skew[1] !== 0 ? { skew } : {})
-                };
             };
-            // Model shapes, for drawings the model reaches.
-            const shape = (item: any) => {
-                if (item.isComponent?.()) {
-                    const component = item.asComponent();
-                    return componentOf(
-                        component.reference,
-                        component.transform,
-                        component.automaticAlignment === true
-                    );
-                }
-                const path = item.asPath();
-                return {
-                    nodes: (path?.nodes ?? []).map(nodeOf),
-                    closed: path?.closed !== false
-                };
-            };
-            // Stored shapes, for layers outside glyph.drawings.
-            const rawShape = (item: any) =>
-                typeof item?.reference === 'string'
-                    ? componentOf(
-                          item.reference,
-                          item.transform,
-                          item.format_specific?.[
-                              'com.schriftgestalt.Glyphs.alignment'
-                          ] === 1
-                      )
-                    : {
-                          nodes: (item?.nodes ?? []).map(nodeOf),
-                          closed: item?.closed !== false
-                      };
-            const anchorsOf = (anchors: any[]) =>
-                (anchors ?? [])
-                    .map((anchor: any) => [
-                        anchor.name,
-                        round(anchor.x),
-                        round(anchor.y)
-                    ])
-                    .sort((left: any, right: any) =>
-                        String(left[0]).localeCompare(String(right[0]))
-                    );
-            const guidesOf = (guides: any[]) =>
-                (guides ?? [])
-                    .map((guide: any) => [
-                        String(guide?.name ?? ''),
-                        round(guide?.pos?.x ?? 0),
-                        round(guide?.pos?.y ?? 0),
-                        round(guide?.pos?.angle ?? 0)
-                    ])
-                    .sort((left: any, right: any) =>
-                        JSON.stringify(left).localeCompare(
-                            JSON.stringify(right)
-                        )
-                    );
-            const glyphs: Record<string, unknown> = {};
-            const props: Record<string, unknown> = {};
-            const kerning: Record<string, Record<string, number>> = {};
-            const kerningRtl: Record<string, Record<string, number>> = {};
-            const catalog: Record<string, number[]> = {};
-            const font = w.currentFontModel;
-            const allNames = [
-                ...names,
-                ...(font?.glyphs ?? [])
-                    .map((glyph: any) => glyph.name)
-                    .filter(
-                        (name: string) =>
-                            name.startsWith(newPrefix) && !names.includes(name)
-                    )
-                    .sort()
-            ];
-            const featureList = font?.features?.features ?? [];
-            const feature = featureList.find(
-                (entry: any) => entry?.[0] === featureTag
-            );
-            const features: string | null = feature?.[1]?.code ?? null;
-            const featureSet = {
-                tags: featureList.map((entry: any) => entry?.[0]),
-                code: Object.fromEntries(
-                    featureList
-                        .filter((entry: any) => entry?.[0] !== featureTag)
-                        .map((entry: any) => [entry[0], entry[1]?.code ?? ''])
-                ),
-                automatic: Object.fromEntries(
-                    featureList.map((entry: any) => [
-                        entry?.[0],
-                        Boolean(entry?.[1]?.automatic)
-                    ])
-                ),
-                prefixes: Object.fromEntries(
-                    Object.entries(font?.features?.prefixes ?? {}).map(
-                        ([name, value]: [string, any]) => [name, value?.code]
-                    )
-                ),
-                classes: Object.fromEntries(
-                    Object.entries(font?.features?.classes ?? {}).map(
-                        ([name, value]: [string, any]) => [name, value?.code]
-                    )
-                )
-            };
-            const sortedGroups = (
-                groups: Record<string, string[]> | undefined
-            ) =>
-                Object.fromEntries(
-                    Object.entries(groups ?? {})
-                        .filter(([, members]) => members?.length)
-                        .sort(([left], [right]) => left.localeCompare(right))
-                        .map(([name, members]) => [name, [...members].sort()])
-                );
-            const groups = {
-                first: sortedGroups(font?.first_kern_groups),
-                second: sortedGroups(font?.second_kern_groups)
-            };
-            for (const name of allNames) {
-                const glyph = font?.findGlyph?.(name);
-                catalog[name] = [...(glyph?.codepoints ?? [])].sort(
-                    (left: number, right: number) => left - right
-                );
-                if (!glyph) {
-                    glyphs[name] = null;
-                    props[name] = null;
-                    continue;
-                }
-                const docId = bridge?.glyphDocumentIdForName?.(name);
-                // On a glyph rename, `catalog:0` can update the model ahead of
-                // the resident `glyph:<id>` shard's HTTP catch-up. Include the
-                // resident shard's stored Y.Doc name so `converge()` waits for
-                // the shard catch-up before compiling the worker document set.
-                const shardName =
-                    docId && bridge?.hasResidentGlyphDocument?.(docId) === true
-                        ? (bridge
-                              .getDocumentInstance?.(docId)
-                              ?.getMap?.('glyph')
-                              ?.get?.('name') ?? null)
-                        : name;
-                const layers: any[] =
-                    glyph.data?.layers ?? glyph.toJSON?.()?.layers ?? [];
-                const drawingById = new Map<string, any>();
-                for (const item of glyph.drawings ?? []) {
-                    if (item?.id) {
-                        drawingById.set(item.id, item);
+            let result = await readOnce();
+            if (awaitHashChange && awaitHashChange.timeoutMs > 0) {
+                const isSatisfied = (r: typeof result): boolean => {
+                    if (r.broken.length > 0) {
+                        return true;
                     }
-                }
-                glyphs[name] = Object.fromEntries(
-                    layers.map((layer) => {
-                        const drawing = drawingById.get(layer.id);
-                        return [
-                            layer.id,
-                            {
-                                width: round(drawing?.width ?? layer.width),
-                                shapes: drawing
-                                    ? (drawing.shapes ?? []).map(shape)
-                                    : (layer.shapes ?? []).map(rawShape),
-                                anchors: anchorsOf(
-                                    drawing ? drawing.anchors : layer.anchors
-                                ),
-                                guides: guidesOf(
-                                    drawing ? drawing.guides : layer.guides
-                                )
-                            }
-                        ];
-                    })
-                );
-                props[name] = {
-                    shardName,
-                    category: glyph.category ?? null,
-                    production_name: glyph.production_name ?? null,
-                    exported: glyph.exported !== false,
-                    leftMetricsKey: glyph.leftMetricsKey ?? null,
-                    rightMetricsKey: glyph.rightMetricsKey ?? null,
-                    variations: (glyph.featureVariations ?? [])
-                        .map((variation: any) =>
-                            JSON.stringify(variation.axisRules ?? null)
-                        )
-                        .sort(),
-                    layers: Object.fromEntries(
-                        layers.map((layer) => {
-                            const drawing = drawingById.get(layer.id);
-                            return [
-                                layer.id,
-                                [
-                                    layer.is_background === true
-                                        ? 'background'
-                                        : (layer.master?.type ?? 'none'),
-                                    layer.master?.master ?? null,
-                                    layer.location ?? null,
-                                    layer.background_layer_id ?? null,
-                                    drawing?.leftMetricsKey ??
-                                        layer.format_specific?.[
-                                            'com.schriftgestalt.Glyphs.metricLeft'
-                                        ] ??
-                                        null,
-                                    drawing?.rightMetricsKey ??
-                                        layer.format_specific?.[
-                                            'com.schriftgestalt.Glyphs.metricRight'
-                                        ] ??
-                                        null
-                                ]
-                            ];
-                        })
-                    )
-                };
-            }
-            for (const station of font?.stations ?? []) {
-                kerning[station.id] = { ...(station.kerning ?? {}) };
-                kerningRtl[station.id] = { ...(station.kerning_rtl ?? {}) };
-            }
-            const sortedPairs = (pairs: Record<string, number>) =>
-                Object.fromEntries(
-                    Object.entries(pairs)
-                        .filter(([, value]) => value != null)
-                        .sort(([left], [right]) => left.localeCompare(right))
-                        .map(([pair, value]) => [pair, round(value) as number])
-                );
-            for (const stationId of Object.keys(kerning)) {
-                kerning[stationId] = sortedPairs(kerning[stationId]);
-                kerningRtl[stationId] = sortedPairs(kerningRtl[stationId]);
-            }
-            const plainDefined = (value: unknown): unknown => {
-                if (value === undefined || value === null) {
-                    return null;
-                }
-                if (typeof value !== 'object') {
-                    return value;
-                }
-                if (Array.isArray(value)) {
-                    return value.map((item) =>
-                        item === undefined ? null : plainDefined(item)
-                    );
-                }
-                const out: Record<string, unknown> = {};
-                for (const [key, item] of Object.entries(
-                    value as Record<string, unknown>
-                )) {
-                    if (item !== undefined) {
-                        out[key] = plainDefined(item);
+                    if (r.pendingTargets.length > 0) {
+                        return false;
                     }
-                }
-                return out;
-            };
-            const fontRaw = font?.data ?? font;
-            const fontData = {
-                axes: (font?.axes ?? []).map((axis: any) => [
-                    axis.tag ?? null,
-                    axis.min ?? null,
-                    axis.default ?? null,
-                    axis.max ?? null,
-                    Boolean(axis.hidden),
-                    plainDefined(
-                        Array.isArray(axis.map) && axis.map.length > 0
-                            ? axis.map
-                            : null
-                    )
-                ]),
-                stations: (font?.stations ?? []).map((station: any) => {
-                    const raw = station.data ?? station;
-                    return {
-                        id: raw.id ?? null,
-                        name: plainDefined(raw.name),
-                        location: plainDefined(raw.location),
-                        metrics: plainDefined(raw.metrics),
-                        guides: guidesOf(raw.guides)
-                    };
-                }),
-                instances: (font?.instances ?? []).map((instance: any) => {
-                    const raw = instance.data ?? instance;
-                    return {
-                        id: raw.id ?? null,
-                        name: plainDefined(raw.name),
-                        location: plainDefined(raw.location),
-                        linked_style: raw.linked_style ?? null,
-                        variable: Boolean(raw.variable)
-                    };
-                }),
-                info: {
-                    version: plainDefined(fontRaw?.version),
-                    designer: plainDefined(fontRaw?.names?.designer),
-                    vendor: fontRaw?.custom_ot_values?.os2_vendor_id ?? null,
-                    note: fontRaw?.note ?? null,
-                    custom_ot_values: (() => {
-                        const rawOt = plainDefined(
-                            fontRaw?.custom_ot_values
-                        ) as Record<string, unknown> | null;
-                        if (!rawOt || typeof rawOt !== 'object') {
-                            return null;
-                        }
-                        const keys = Object.keys(rawOt).sort();
-                        if (!keys.length) {
-                            return null;
-                        }
-                        return Object.fromEntries(
-                            keys.map((k) => [k, rawOt[k]])
+                    if (awaitHashChange.expectedHash) {
+                        return r.snapshotHash === awaitHashChange.expectedHash;
+                    }
+                    if (awaitHashChange.fromHash) {
+                        return (
+                            r.snapshotHash !== null &&
+                            r.snapshotHash !== awaitHashChange.fromHash
                         );
-                    })()
-                }
-            };
-            const depsEdges: Record<string, Record<string, string>> = {};
-            const depsMap = bridge?.depsDoc?.getMap?.('deps');
-            const rawEdgesMap = depsMap?.get?.('edges');
-            if (rawEdgesMap && typeof rawEdgesMap.forEach === 'function') {
-                const nameById: Map<string, string> =
-                    w.changeBridge?._glyphNameById ?? new Map();
-                const labelOf = (glyphId: string) =>
-                    nameById.get(glyphId) ?? `id:${glyphId}`;
-                const unsorted: Array<[string, Record<string, string>]> = [];
-                rawEdgesMap.forEach((value: any, sourceId: string) => {
-                    if (!value || typeof value.forEach !== 'function') {
-                        return;
                     }
-                    const targetEntries: Array<[string, string]> = [];
-                    value.forEach((kind: unknown, targetId: string) => {
-                        if (
-                            kind === 'component' ||
-                            kind === 'metrics-key' ||
-                            kind === 'both'
-                        ) {
-                            targetEntries.push([labelOf(targetId), kind]);
-                        }
+                    return true;
+                };
+                const deadline = performance.now() + awaitHashChange.timeoutMs;
+                while (!isSatisfied(result)) {
+                    const remaining = deadline - performance.now();
+                    if (remaining <= 0) {
+                        break;
+                    }
+                    const tickMs = Math.min(40, Math.max(1, remaining));
+                    await new Promise<void>((resolve) => {
+                        let done = false;
+                        const finish = () => {
+                            if (done) return;
+                            done = true;
+                            clearTimeout(timer);
+                            digestCache!.waiters.delete(finish);
+                            resolve();
+                        };
+                        digestCache!.waiters.add(finish);
+                        const timer = setTimeout(finish, tickMs);
                     });
-                    if (targetEntries.length) {
-                        targetEntries.sort(([a], [b]) => a.localeCompare(b));
-                        unsorted.push([
-                            labelOf(sourceId),
-                            Object.fromEntries(targetEntries)
-                        ]);
-                    }
-                });
-                unsorted.sort(([a], [b]) => a.localeCompare(b));
-                for (const [source, targets] of unsorted) {
-                    depsEdges[source] = targets;
+                    result = await readOnce();
                 }
             }
-            const snapshot = {
-                glyphs,
-                props,
-                kerning,
-                kerningRtl,
-                features,
-                featureSet,
-                groups,
-                catalog,
-                font: fontData,
-                deps: depsEdges
-            };
-            // Canonical flattened key→value map matching Node's `flatten()`
-            // bit-for-bit, sorted by key and SHA-256 hashed so peer windows
-            // can prove exact convergence without transferring full snapshots
-            // over CDP on every poll.
-            const flattened: Record<string, string> = {};
-            for (const [name, layers] of Object.entries(snapshot.glyphs)) {
-                flattened[`glyph:${name}`] = JSON.stringify(layers !== null);
-                for (const [id, drawing] of Object.entries(
-                    (layers ?? {}) as Record<string, unknown>
-                )) {
-                    flattened[`${name}/${id}`] = JSON.stringify(drawing);
-                }
-                const glyphProps = snapshot.props[name] as
-                    { layers?: Record<string, unknown> } | null | undefined;
-                flattened[`props:${name}`] = JSON.stringify(
-                    glyphProps
-                        ? {
-                              ...glyphProps,
-                              layers: Object.fromEntries(
-                                  Object.entries(glyphProps.layers ?? {}).sort(
-                                      ([left], [right]) =>
-                                          left.localeCompare(right)
-                                  )
-                              )
-                          }
-                        : null
-                );
-            }
-            for (const id of Object.keys(snapshot.kerning)) {
-                flattened[`kern:${id}`] = JSON.stringify(
-                    snapshot.kerning[id] ?? {}
-                );
-                flattened[`kernrtl:${id}`] = JSON.stringify(
-                    snapshot.kerningRtl[id] ?? {}
-                );
-            }
-            for (const [name, codepoints] of Object.entries(snapshot.catalog)) {
-                flattened[`cp:${name}`] = JSON.stringify(codepoints ?? []);
-            }
-            flattened.groups = JSON.stringify(snapshot.groups);
-            flattened.features = JSON.stringify(snapshot.features);
-            flattened.featureset = JSON.stringify(snapshot.featureSet);
-            flattened.deps = JSON.stringify(snapshot.deps);
-            for (const [part, value] of Object.entries(snapshot.font)) {
-                flattened[`font:${part}`] = JSON.stringify(value);
-            }
-            const canonical = Object.keys(flattened)
-                .sort()
-                .map((k) => `${k}\0${flattened[k]}`)
-                .join('\u0001');
-            const encoded = new TextEncoder().encode(canonical);
-            let snapshotHash: string;
-            const mutBeforeHash = digestCache.mut;
-            if (crypto?.subtle?.digest) {
-                const digest = await crypto.subtle.digest('SHA-256', encoded);
-                snapshotHash = Array.from(new Uint8Array(digest))
-                    .map((b) => b.toString(16).padStart(2, '0'))
-                    .join('');
-            } else {
-                let hash = 2166136261;
-                for (let i = 0; i < encoded.length; i += 1) {
-                    hash ^= encoded[i];
-                    hash = Math.imul(hash, 16777619);
-                }
-                snapshotHash = `fnv32:${encoded.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
-            }
-            if (digestCache.mut === mutBeforeHash) {
-                digestCache.revisionStamp = revisionStamp;
-                digestCache.snapshotHash = snapshotHash;
-            }
-            return {
-                snapshot:
-                    digestOnly ||
-                    (skipSnapshotIfHash !== null &&
-                        snapshotHash === skipSnapshotIfHash)
-                        ? null
-                        : snapshot,
-                snapshotHash,
-                broken,
-                pendingTargets,
-                pendingChecks,
-                hasCatchUpInFlight,
-                roomMeta
-            };
+            return result;
         },
         {
             names: FUZZ_GLYPHS,
@@ -1486,7 +1612,8 @@ export async function readFuzzConvergeState(
             includeRoomMeta: options?.includeRoomMeta === true,
             digestOnly: options?.digestOnly === true,
             skipSnapshotIfHash: options?.skipSnapshotIfHash ?? null,
-            skipSnapshotWhenPending: options?.skipSnapshotWhenPending === true
+            skipSnapshotWhenPending: options?.skipSnapshotWhenPending === true,
+            awaitHashChange: options?.awaitHashChange ?? null
         }
     );
 }

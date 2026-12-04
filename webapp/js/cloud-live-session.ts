@@ -3139,6 +3139,9 @@ export class CloudLiveSession {
             const previousRole = this._currentTokenRole();
             this._token = next.token;
             this._roomUrl = next.roomUrl;
+            for (const adapter of this._allAdapters()) {
+                adapter.updateDirectToken?.(next.token);
+            }
             this._credentialRefreshState.fetchedAt = Date.now();
             this._notifyHttpFlushWaiters();
             if (
