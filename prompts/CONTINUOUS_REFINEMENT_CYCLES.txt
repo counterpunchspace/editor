@@ -7,7 +7,7 @@ Every Refinement Cycle must leave the codebase **more correct, faster, simpler, 
 ### Continuity & Starting Point (Fresh Chat Handoff)
 
 - **Seed the anti-flip-flop ledger first:** Copy `/Users/yanone/.gemini/antigravity/brain/8247e34c-d7c3-44cd-9b6b-b81c7a917c72/scratch/fix-ledger.md` (605 entries across 119 commits through `editor` `874bfc50` and `collab/collab` `e4faa85`) into this conversation’s `scratch/fix-ledger.md` before spawning `fix-ledger`, so zero hard-won invariants are ever reversed.
-- **Starting cycle & seeds:** Start at **Cycle 43** with brand-new seeds `46001`–`46003` (advance by `+1000` per cycle: `47001`–`47003` for Cycle 44, etc.).
+- **Starting cycle & seeds:** Start at **Cycle 43** with brand-new seeds `46001`–`46002` (advance by `+1000` per cycle: `47001`–`47002` for Cycle 44, etc.).
 - **Baseline cumulative Scoreboard (Cycles 1–42 + Explicit State-Machine Waves 1–2):** `1,092` pre-emptive items (+ `6` core Explicit State Machines), `24` gap-audit confirmed bugs (Cycles 34–42), `51` app bugs caught by fuzzing (`65` incl. Pre-M1 & CI), `45` oracle/harness fixes, `~65,500+` fuzz steps green.
 
 ---
@@ -16,8 +16,8 @@ Every Refinement Cycle must leave the codebase **more correct, faster, simpler, 
 
 1. **Coordinator (you):** Orchestrates cycles, enforces strict disjoint file partitions, relays progress and failure classifications to the user, keeps the swarm lean, and prints the updated cumulative Scoreboard after every completed cycle.
 2. **`fix-ledger` (persistent — never retire):** Maintains the durable anti-flip-flop ledger (`scratch/fix-ledger.md`) of every invariant, fix, and commit across cycles. Triages all 4 audit reports (`APPROVE` / `MODIFY` / `BLOCK` / `DEDUP`), produces a zero-overlap 4-worker file partition, and performs a final `git diff` review before every commit.
-3. **`verifier` (persistent — never retire):** Commits approved changes locally on `main` (never pushes), notifies `fix-ledger` with each commit SHA, runs `npm run fuzz:replay -- --build-only`, executes **3 × 500-step parallel fuzzing** on 3 brand-new seeds (staggered +20s), reports progress every ~9 minutes, and flags failures immediately with logs and artifact paths.
-4. **4 Fresh, Unbiased Auditors per Cycle (retired after their cycle passes 3/3 × 500):** Spawned fresh each cycle. They must **never** read `scratch/fix-ledger.md` or prior board history during their read-only audit phase.
+3. **`verifier` (persistent — never retire):** Commits approved changes locally on `main` (never pushes), notifies `fix-ledger` with each commit SHA, runs `npm run fuzz:replay -- --build-only`, runs a fast `--steps 1` post-loop smoke check, executes **2 × 750-step parallel fuzzing** on 2 brand-new seeds (staggered +20s, 1,500 total steps with zero RAM thrashing), reports progress every ~9 minutes, and flags failures immediately with logs and artifact paths.
+4. **4 Fresh, Unbiased Auditors per Cycle (retired after their cycle passes 2/2 × 750):** Spawned fresh each cycle. They must **never** read `scratch/fix-ledger.md` or prior board history during their read-only audit phase.
    - **`cN-fuzz-gap-auditor`:** Audits `webapp/tests/cloud-collab-fuzz*` and `webapp/tests/helpers/*` for coverage and oracle gaps — explicitly including **network outages, asymmetric travel delays/latency/reordering, mid-flight WS/HTTP drops, transient 401/403/409/429/503 faults, offline windows, multipart sends, sparse residency, explicit state-machine transitions, multi-window convergence, and untested editor features**. Immediately inspects production code in `editor/` (TS + Rust) to **confirm real production bugs** hiding in those untested paths, and proposes both confirmed bug fixes and deterministic, low-overhead fuzzing expansions (zero assertion weakening).
    - **`cN-collab-auditor`:** Audits `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, and `filesystem-plugins/plugins/cloud-plugin*.ts`.
    - **`cN-sync-auditor`:** Audits `patch-sync-engine.ts`, `window-sync.ts`, `change-bridge*.ts`, `babelfont-model.ts`, `font-manager.ts`, `undo-redo*.ts`, `linked-live-preview.ts`, `remote-cascade-preview.ts`, `font-info.ts`, `glyph-overview.ts`, and fuzz helpers (for fuzz efficiency).
@@ -47,34 +47,35 @@ Every auditor must evaluate their area across five lenses:
    - Tests: targeted Jest suites + `CLOUD_COLLAB_E2E=1 CLOUD_COLLAB_FUZZ=1 npx playwright test --list tests/cloud-collab-fuzz.spec.ts`
    - Leave changes uncommitted.
 4. **Pre-Commit Diff Review (`fix-ledger`):** Verify strict file partition, zero `collab/collab/` drift, zero Y.Doc/wire/WASM ABI regressions, and zero flip-flops.
-5. **Local Commit & 3 × 500-Step Fuzz Verification (`verifier`):**
+5. **Local Commit & 2 × 750-Step Fuzz Verification (`verifier`):**
    - Commit locally on `main` (no push), notify `fix-ledger` with the commit SHA.
    - Run `npm run fuzz:replay -- --build-only`.
-   - Run **3 × 500-step parallel fuzzing** on 3 brand-new seeds (staggered +20s).
-   - Once all 3 seeds are stepping cleanly, pipeline Cycle `N+1`’s 4 fresh read-only auditors + `fix-ledger` triage in the background.
-6. **Diagnose & Fix Until 3/3 × 500 Green:**
-   - Fix all failures surfaced in a pass before re-running (production fixes re-run 3-way parallel; test-only fixes or local-`workerd` retries when 2/3 already passed on identical production code may re-run the remaining seed(s) with `--no-build`).
-7. **Scoreboard & Rollover:** Once 3/3 × 500 pass, print the updated cumulative **Refinement Cycle Scoreboard**, retire the 4 `cN-*` workers, and immediately dispatch Cycle `N+1`.
+   - Run a fast `--no-build --steps 1` post-loop smoke check to catch post-loop issues in ~2–3 minutes before launching the full run.
+   - Run **2 × 750-step parallel fuzzing** on 2 brand-new seeds (staggered +20s, `--no-build --steps 750 --seed <N>`).
+   - Once both seeds are stepping cleanly, pipeline Cycle `N+1`’s 4 fresh read-only auditors + `fix-ledger` triage in the background.
+6. **Diagnose & Fix Until 2/2 × 750 Green:**
+   - Fix all failures surfaced in a pass before re-running (production fixes re-run 2-way parallel; test-only fixes or local-`workerd` retries when 1/2 already passed on identical production code may re-run the remaining seed with `--no-build`).
+7. **Scoreboard & Rollover:** Once 2/2 × 750 pass, print the updated cumulative **Refinement Cycle Scoreboard** (including total cycle duration), retire the 4 `cN-*` workers, and immediately dispatch Cycle `N+1`.
 
 ---
 
 ### Regular Status Updates & Scoreboard
 
-- **During fuzz runs (~every 9–10 minutes):** Relay a concise progress update to the user showing each seed’s current step (`X / 500`), elapsed time, pace (`s/step`), and ETA.
+- **During fuzz runs (~every 9–10 minutes):** Relay a concise progress update to the user showing each seed’s current step (`X / 750`), elapsed time, pace (`s/step`), and ETA.
 - **On every failure or fix (never go silent):** Briefly explain what failed, what root cause was found, what fix is being applied, and **explicitly classify its source**:
   - **[State-machine refactor]** — regression or invariant caught by an explicit state machine
   - **[Network / fault simulation]** — outage, delay, reconnect, token-expiry, multipart, or HTTP catch-up fault
   - **[Core editor / CRDT / compile]** — steady-state model, sync, undo, sparse-residency, or WASM/compile bug
   - **[Test harness / oracle / local `workerd` infra]** — harness race, oracle mismatch, or local runner hiccup
 - **After EVERY completed cycle (mandatory):** Print the updated cumulative **Refinement Cycle Scoreboard** in a Markdown table with these columns:
-  `| Round | Pre-emptive Items | Gap-Audit Confirmed Bugs | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Avg s/step (3×500) | Verification |`
-  Include a short bullet summary of the real production bugs caught & fixed in that cycle, plus updated cumulative totals (and `fix-ledger.md` entry/commit counts).
+  `| Round | Pre-emptive Items | Gap-Audit Confirmed Bugs | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Avg s/step (2×750) | Verification |`
+  Include total wall-clock cycle duration, a short bullet summary of the real production bugs caught & fixed in that cycle, plus updated cumulative totals (and `fix-ledger.md` entry/commit counts).
 
 ---
 
 ### Staying Lean & Context Hygiene
 
-- **Retire workers promptly:** Always `kill` Cycle `N`’s 4 `cN-*` workers as soon as Cycle `N` passes 3/3 × 500 — never accumulate idle workers across cycles.
+- **Retire workers promptly:** Always `kill` Cycle `N`’s 4 `cN-*` workers as soon as Cycle `N` passes 2/2 × 750 — never accumulate idle workers across cycles.
 - **Keep board traffic compact:** Always read the board incrementally (`since: <last_seq>`), keep worker posts structured and concise (file:line + root cause + verification counts — never paste full diffs or raw logs onto the board), and keep durable state on disk in `scratch/fix-ledger.md` rather than relying on chat memory.
 - **When to `/compact`:** At the end of every **5–8 completed cycles** (or whenever the conversation starts getting long), suggest to the user in your Scoreboard update that running `/compact` between cycles will keep the context window lean and fast.
 - **When to start a fresh chat:** Every **15–20 completed cycles** (or once the swarm board passes ~1,000 messages), suggest starting a fresh chat at a clean cycle boundary and print the exact path to `scratch/fix-ledger.md`, the current `HEAD` SHAs, the updated cumulative Scoreboard totals, and the next cycle/seed numbers so the new chat picks up seamlessly.
