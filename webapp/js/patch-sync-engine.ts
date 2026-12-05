@@ -5528,7 +5528,8 @@ export class PatchSyncEngine {
             this._recordAppliedGlyphRevisionsFromMessages(
                 documentId,
                 _collaborationMessages,
-                this._liveGlyphDoc(glyphIdBefore!)
+                this._liveGlyphDoc(glyphIdBefore!),
+                update
             );
         }
         // Rely on `_applyDocumentCheckpoint`'s `afterTransaction` observer
@@ -7614,27 +7615,43 @@ export class PatchSyncEngine {
     private _recordAppliedGlyphRevisionsFromMessages(
         documentId: string,
         collaborationMessages?: CollaborationMessageEnvelope[] | null,
-        doc?: Y.Doc | null
+        doc?: Y.Doc | null,
+        update?: Uint8Array | null
     ): void {
         const glyphId = glyphIdFromDocumentId(documentId);
         if (!glyphId) {
             return;
         }
+        const recordToken = (token: unknown): void => {
+            if (typeof token === 'string' && token) {
+                this._recordAppliedGlyphRevision(glyphId, token);
+            }
+        };
         if (collaborationMessages?.length) {
             for (const message of collaborationMessages) {
-                if (message?.glyphRevision) {
-                    this._recordAppliedGlyphRevision(
-                        glyphId,
-                        message.glyphRevision
-                    );
-                }
+                recordToken(message?.glyphRevision);
             }
         }
-        const liveToken = doc
-            ?.getMap(GLYPH_SYNC_MAP_KEY)
-            .get(GLYPH_SYNC_REVISION_KEY);
-        if (typeof liveToken === 'string' && liveToken) {
-            this._recordAppliedGlyphRevision(glyphId, liveToken);
+        recordToken(
+            doc?.getMap(GLYPH_SYNC_MAP_KEY).get(GLYPH_SYNC_REVISION_KEY)
+        );
+        if (update && update.byteLength > 0) {
+            try {
+                const decoded = Y.decodeUpdate(update);
+                for (const struct of decoded.structs) {
+                    if (
+                        struct instanceof Y.Item &&
+                        struct.parentSub === GLYPH_SYNC_REVISION_KEY &&
+                        struct.content instanceof Y.ContentAny
+                    ) {
+                        for (const value of struct.content.arr) {
+                            recordToken(value);
+                        }
+                    }
+                }
+            } catch {
+                // Non-standard or mock update bytes in unit tests.
+            }
         }
     }
     private _retiredGlyphIdByName = new Map<string, string>();
@@ -13102,7 +13119,8 @@ export class PatchSyncEngine {
                 this._recordAppliedGlyphRevisionsFromMessages(
                     resolvedDocumentId,
                     remoteCollaborationMessages,
-                    targetDoc
+                    targetDoc,
+                    update
                 );
             }
             if (!didChange) {
