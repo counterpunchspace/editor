@@ -12211,7 +12211,7 @@ test.describe('cloud collaboration fuzz', () => {
                 const pGlyph = font.findGlyph('p');
                 if (pGlyph) {
                     const freeDrawing = (pGlyph.drawings ?? []).find(
-                        (d: any) => d.master?.type === 'FreeFloating'
+                        (d: any) => d.station?.type === 'FreeFloating'
                     );
                     if (
                         freeDrawing &&
@@ -12365,31 +12365,29 @@ test.describe('cloud collaboration fuzz', () => {
                     const bridge = w.patchSyncEngine;
                     const pGlyph = font.findGlyph('p');
                     if (pGlyph) {
-                        let freeDrawing = (pGlyph.drawings ?? []).find(
-                            (d: any) => d.master?.type === 'FreeFloating'
+                        const freeDrawing = (pGlyph.drawings ?? []).find(
+                            (d: any) => d.station?.type === 'FreeFloating'
                         );
                         if (!freeDrawing) {
-                            freeDrawing = pGlyph.addFreeDrawing?.({
-                                wght: 500,
-                                slnt: -6
-                            });
-                        } else {
-                            bridge.beginTransaction(
-                                'Set FG-2 free drawing slnt location',
-                                null,
-                                {
-                                    compileChangeSource: 'font-info',
-                                    compileEditType: null
-                                }
+                            throw new Error(
+                                'FG-2: expected a FreeFloating drawing on p'
                             );
-                            try {
-                                freeDrawing.location = {
-                                    ...(freeDrawing.location ?? { wght: 500 }),
-                                    slnt: -6
-                                };
-                            } finally {
-                                bridge.endTransaction();
+                        }
+                        bridge.beginTransaction(
+                            'Set FG-2 free drawing slnt location',
+                            null,
+                            {
+                                compileChangeSource: 'font-info',
+                                compileEditType: null
                             }
+                        );
+                        try {
+                            freeDrawing.location = {
+                                ...(freeDrawing.location ?? { wght: 500 }),
+                                slnt: -6
+                            };
+                        } finally {
+                            bridge.endTransaction();
                         }
                         for (const existing of [
                             ...(pGlyph.featureVariations ?? [])
@@ -12422,6 +12420,15 @@ test.describe('cloud collaboration fuzz', () => {
                     ),
                     'FG-2: font has wght + slnt before removal'
                 ).toEqual(['wght', 'slnt']);
+                const fg2BeforeFreeLayers = Object.values(
+                    (snapshot.props[P] as any)?.layers ?? {}
+                ).filter((layer: any) => layer[0] === 'FreeFloating');
+                expect(
+                    fg2BeforeFreeLayers.some(
+                        (layer: any) => layer[2]?.slnt === -6
+                    ),
+                    'FG-2: free drawing has slnt === -6 before removal'
+                ).toBe(true);
 
                 await reopenedSecond.evaluate(async () => {
                     const w = window as any;
