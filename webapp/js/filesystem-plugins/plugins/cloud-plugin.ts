@@ -4519,6 +4519,7 @@ export class CloudPlugin extends FilesystemPlugin {
         // the next session decides again.
         if (window.windowRole?.isLinkedWindow?.() !== true) {
             this._readOnlyEngine?.setReadOnly?.(null);
+            this._sparsePreviewOnly = false;
         }
         this._readOnlyEngine = null;
         this._offlineEditLimit.reset();

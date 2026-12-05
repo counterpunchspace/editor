@@ -4742,11 +4742,16 @@ function ensureModelFormatSpecific(
 
     if (!data.format_specific) {
         data.format_specific = {};
-        recordPathChangeAndMarkDirty(
-            [...modelObj.getPath(), 'format_specific'],
-            undefined,
-            data.format_specific
-        );
+        try {
+            recordPathChangeAndMarkDirty(
+                [...modelObj.getPath(), 'format_specific'],
+                undefined,
+                data.format_specific
+            );
+        } catch (error) {
+            delete data.format_specific;
+            throw error;
+        }
     }
 
     return data.format_specific;
@@ -4770,25 +4775,44 @@ function setFormatSpecificKey(
         const oldValue = cloneForHistory(data.format_specific[key]);
         delete data.format_specific[key];
 
-        const bridge = getPatchSyncEngine();
-        if (bridge && typeof (bridge as any).recordRemove === 'function') {
-            (bridge as any).recordRemove(
-                [...modelObj.getPath(), 'format_specific', key],
-                oldValue
-            );
+        try {
+            const bridge = getPatchSyncEngine();
+            if (bridge && typeof (bridge as any).recordRemove === 'function') {
+                (bridge as any).recordRemove(
+                    [...modelObj.getPath(), 'format_specific', key],
+                    oldValue
+                );
+            }
+            markFontDirty();
+        } catch (error) {
+            data.format_specific[key] = oldValue;
+            throw error;
         }
-        markFontDirty();
         return;
     }
 
+    const hadFormatSpecific = Boolean(data.format_specific);
     const formatSpecific = ensureModelFormatSpecific(modelObj);
+    const hadKey = Object.prototype.hasOwnProperty.call(formatSpecific, key);
     const oldValue = cloneForHistory(formatSpecific[key]);
     formatSpecific[key] = value;
-    recordPathChangeAndMarkDirty(
-        [...modelObj.getPath(), 'format_specific', key],
-        oldValue,
-        value
-    );
+    try {
+        recordPathChangeAndMarkDirty(
+            [...modelObj.getPath(), 'format_specific', key],
+            oldValue,
+            value
+        );
+    } catch (error) {
+        if (hadKey) {
+            formatSpecific[key] = oldValue;
+        } else {
+            delete formatSpecific[key];
+        }
+        if (!hadFormatSpecific) {
+            delete data.format_specific;
+        }
+        throw error;
+    }
 }
 
 /**
@@ -5039,6 +5063,38 @@ function getPreciseLiveMutableValue<T>(
 
     const localProxyCache = new WeakMap<object, object>();
 
+    const restoreArrayContents = (
+        target: unknown[],
+        snapshot: unknown[]
+    ): void => {
+        target.length = 0;
+        for (let i = 0; i < snapshot.length; i++) {
+            if (i in snapshot) {
+                target[i] = snapshot[i];
+            }
+        }
+        target.length = snapshot.length;
+    };
+
+    const restoreCollectionContents = (
+        target: object,
+        snapshot: unknown
+    ): void => {
+        if (Array.isArray(target) && Array.isArray(snapshot)) {
+            restoreArrayContents(target, snapshot);
+        } else if (target instanceof Map && snapshot instanceof Map) {
+            target.clear();
+            for (const [k, v] of snapshot) {
+                target.set(k, v);
+            }
+        } else if (target instanceof Set && snapshot instanceof Set) {
+            target.clear();
+            for (const v of snapshot) {
+                target.add(v);
+            }
+        }
+    };
+
     const wrap = (
         currentValue: unknown,
         currentPath: (string | number)[]
@@ -5080,11 +5136,16 @@ function getPreciseLiveMutableValue<T>(
                                     target,
                                     nextArgs
                                 );
-                                recordPathChangeAndMarkDirty(
-                                    currentPath,
-                                    oldValue,
-                                    cloneForHistory(target)
-                                );
+                                try {
+                                    recordPathChangeAndMarkDirty(
+                                        currentPath,
+                                        oldValue,
+                                        cloneForHistory(target)
+                                    );
+                                } catch (error) {
+                                    restoreCollectionContents(target, oldValue);
+                                    throw error;
+                                }
                                 return operationResult;
                             }
                         );
@@ -5122,16 +5183,23 @@ function getPreciseLiveMutableValue<T>(
                             unwrappedValue,
                             receiver
                         );
-                        recordPathChangeAndMarkDirty(
-                            currentPath,
-                            oldArray,
-                            cloneForHistory(target)
-                        );
+                        try {
+                            recordPathChangeAndMarkDirty(
+                                currentPath,
+                                oldArray,
+                                cloneForHistory(target)
+                            );
+                        } catch (error) {
+                            restoreArrayContents(target, oldArray);
+                            throw error;
+                        }
                         return success;
                     }
 
                     if (isArrayIndexKey(key)) {
                         const index = Number(key);
+                        const oldLength = target.length;
+                        const hadIndex = index in target;
                         const oldElement = cloneForHistory(
                             (target as unknown[])[index]
                         );
@@ -5141,14 +5209,28 @@ function getPreciseLiveMutableValue<T>(
                             unwrappedValue,
                             receiver
                         );
-                        recordPathChangeAndMarkDirty(
-                            currentPath.concat(index),
-                            oldElement,
-                            cloneForHistory((target as unknown[])[index])
-                        );
+                        try {
+                            recordPathChangeAndMarkDirty(
+                                currentPath.concat(index),
+                                oldElement,
+                                cloneForHistory((target as unknown[])[index])
+                            );
+                        } catch (error) {
+                            if (hadIndex) {
+                                (target as unknown[])[index] = oldElement;
+                            } else {
+                                delete (target as unknown[])[index];
+                            }
+                            target.length = oldLength;
+                            throw error;
+                        }
                         return success;
                     }
 
+                    const hadProp = Object.prototype.hasOwnProperty.call(
+                        target,
+                        key
+                    );
                     const oldProp = cloneForHistory((target as Unsafe)[key]);
                     const success = Reflect.set(
                         target,
@@ -5156,15 +5238,28 @@ function getPreciseLiveMutableValue<T>(
                         unwrappedValue,
                         receiver
                     );
-                    recordPathChangeAndMarkDirty(
-                        currentPath.concat(String(key)),
-                        oldProp,
-                        cloneForHistory((target as Unsafe)[key])
-                    );
+                    try {
+                        recordPathChangeAndMarkDirty(
+                            currentPath.concat(String(key)),
+                            oldProp,
+                            cloneForHistory((target as Unsafe)[key])
+                        );
+                    } catch (error) {
+                        if (hadProp) {
+                            Reflect.set(target, key, oldProp, receiver);
+                        } else {
+                            Reflect.deleteProperty(target, key);
+                        }
+                        throw error;
+                    }
                     return success;
                 }
 
                 const propPath = currentPath.concat(String(key));
+                const hadKey = Object.prototype.hasOwnProperty.call(
+                    target,
+                    key
+                );
                 const oldValue = cloneForHistory(
                     Reflect.get(target, key, receiver)
                 );
@@ -5174,11 +5269,20 @@ function getPreciseLiveMutableValue<T>(
                     unwrappedValue,
                     receiver
                 );
-                recordPathChangeAndMarkDirty(
-                    propPath,
-                    oldValue,
-                    cloneForHistory(Reflect.get(target, key, receiver))
-                );
+                try {
+                    recordPathChangeAndMarkDirty(
+                        propPath,
+                        oldValue,
+                        cloneForHistory(Reflect.get(target, key, receiver))
+                    );
+                } catch (error) {
+                    if (hadKey) {
+                        Reflect.set(target, key, oldValue, receiver);
+                    } else {
+                        Reflect.deleteProperty(target, key);
+                    }
+                    throw error;
+                }
                 return success;
             },
 
@@ -5187,18 +5291,34 @@ function getPreciseLiveMutableValue<T>(
                 if (Array.isArray(target)) {
                     const oldValue = cloneForHistory(target);
                     const success = Reflect.deleteProperty(target, key);
-                    recordPathChangeAndMarkDirty(
-                        currentPath,
-                        oldValue,
-                        cloneForHistory(target)
-                    );
+                    try {
+                        recordPathChangeAndMarkDirty(
+                            currentPath,
+                            oldValue,
+                            cloneForHistory(target)
+                        );
+                    } catch (error) {
+                        restoreArrayContents(target, oldValue);
+                        throw error;
+                    }
                     return success;
                 }
 
                 const propPath = currentPath.concat(String(key));
+                const hadKey = Object.prototype.hasOwnProperty.call(
+                    target,
+                    key
+                );
                 const oldValue = cloneForHistory(Reflect.get(target, key));
                 const success = Reflect.deleteProperty(target, key);
-                recordRemoveAndMarkDirty(propPath, oldValue);
+                try {
+                    recordRemoveAndMarkDirty(propPath, oldValue);
+                } catch (error) {
+                    if (hadKey) {
+                        Reflect.set(target, key, oldValue);
+                    }
+                    throw error;
+                }
                 return success;
             }
         });

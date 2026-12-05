@@ -9,6 +9,7 @@ import {
     type KerningContainer
 } from './kerning-utils';
 import { Logger } from './logger';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { escapeHtml } from './ui/escape-html';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 
@@ -735,24 +736,33 @@ export class KerningEditorDialog {
             return;
         }
 
-        window.patchSyncEngine?.beginTransaction('Edit kerning pair', null, {
-            compileChangeSource: 'keyboard-kerning-value',
-            compileEditType: 'kerning-value'
-        });
         try {
-            setKerningPairValueOnStation(
-                station,
-                first,
-                second,
-                nextValue,
-                isRTL
+            window.patchSyncEngine?.beginTransaction(
+                'Edit kerning pair',
+                null,
+                {
+                    compileChangeSource: 'keyboard-kerning-value',
+                    compileEditType: 'kerning-value'
+                }
             );
-        } finally {
-            window.patchSyncEngine?.endTransaction();
+            try {
+                setKerningPairValueOnStation(
+                    station,
+                    first,
+                    second,
+                    nextValue,
+                    isRTL
+                );
+            } finally {
+                window.patchSyncEngine?.endTransaction();
+            }
+            this.selectedFirst = first;
+            this.selectedSecond = second;
+        } catch (error) {
+            delete input.dataset.skipNextCommit;
+            reportRefusedEdit(error);
         }
 
-        this.selectedFirst = first;
-        this.selectedSecond = second;
         this.renderTable({ preserveScroll: true });
     }
 
@@ -772,22 +782,30 @@ export class KerningEditorDialog {
         }
 
         const isRTL = this.direction === 'rtl';
-        window.patchSyncEngine?.beginTransaction('Delete kerning pair', null, {
-            compileChangeSource: 'keyboard-kerning-value',
-            compileEditType: 'kerning-value'
-        });
         try {
-            for (const station of stations) {
-                setKerningPairValueOnStation(
-                    station,
-                    first,
-                    second,
-                    null,
-                    isRTL
-                );
+            window.patchSyncEngine?.beginTransaction(
+                'Delete kerning pair',
+                null,
+                {
+                    compileChangeSource: 'keyboard-kerning-value',
+                    compileEditType: 'kerning-value'
+                }
+            );
+            try {
+                for (const station of stations) {
+                    setKerningPairValueOnStation(
+                        station,
+                        first,
+                        second,
+                        null,
+                        isRTL
+                    );
+                }
+            } finally {
+                window.patchSyncEngine?.endTransaction();
             }
-        } finally {
-            window.patchSyncEngine?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
         }
 
         this.renderTable({ preserveScroll: true });

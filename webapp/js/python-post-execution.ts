@@ -204,6 +204,43 @@ function createCanonicalSerializedFontSnapshot(
     return JSON.parse(currentFont.babelfontJson) as Record<string, unknown>;
 }
 
+function restoreCurrentFontFromYDocOrSnapshot(
+    currentFont: PythonExecutionCommitFont,
+    bridge: PythonExecutionCommitBridge,
+    historyContext: PythonExecutionCommitContext | null | undefined
+): void {
+    let restored: Record<string, unknown> | null = null;
+    try {
+        if (typeof bridge.captureYDocFontJson === 'function') {
+            restored = bridge.captureYDocFontJson();
+        } else if (historyContext?.beforeFontDataJson) {
+            restored = JSON.parse(historyContext.beforeFontDataJson) as Record<
+                string,
+                unknown
+            >;
+        }
+    } catch {
+        restored = null;
+    }
+    if (
+        restored &&
+        typeof restored === 'object' &&
+        currentFont.babelfontData &&
+        typeof currentFont.babelfontData === 'object'
+    ) {
+        const target = currentFont.babelfontData as Record<string, unknown>;
+        for (const key of Object.keys(target)) {
+            if (!Object.prototype.hasOwnProperty.call(restored, key)) {
+                delete target[key];
+            }
+        }
+        Object.assign(target, restored);
+        currentFont.fontModel?.invalidateReverseComponentIndex?.();
+        currentFont.syncJsonFromModel();
+        window.dispatchEvent(new CustomEvent('fontModelSync'));
+    }
+}
+
 export function commitPythonExecutionSyntheticChanges(
     currentFont: PythonExecutionCommitFont | null | undefined,
     historyContext: PythonExecutionCommitContext | null | undefined,
@@ -211,12 +248,24 @@ export function commitPythonExecutionSyntheticChanges(
     outcome: PythonExecutionOutcome = { succeeded: true }
 ): void {
     let didApplyOperations = false;
+    let revertedCurrentFont = false;
     const releaseRecordingSuppression = () => {
         if (historyContext?.releaseRecordingSuppression) {
             historyContext.releaseRecordingSuppression();
         } else {
             bridge?.setRecordingSuppressed?.(false);
         }
+    };
+    const revertCurrentFontOnce = () => {
+        if (revertedCurrentFont || !currentFont || !bridge) {
+            return;
+        }
+        revertedCurrentFont = true;
+        restoreCurrentFontFromYDocOrSnapshot(
+            currentFont,
+            bridge,
+            historyContext
+        );
     };
     try {
         if (!currentFont) {
@@ -277,40 +326,7 @@ export function commitPythonExecutionSyntheticChanges(
             // wait. A remote update in that gap is not a script edit. A real
             // script on a read-only font is reverted and told it was not saved.
             if (!hostPython) {
-                let restored: Record<string, unknown> | null = null;
-                try {
-                    if (typeof bridge.captureYDocFontJson === 'function') {
-                        restored = bridge.captureYDocFontJson();
-                    } else if (historyContext?.beforeFontDataJson) {
-                        restored = JSON.parse(
-                            historyContext.beforeFontDataJson
-                        ) as Record<string, unknown>;
-                    }
-                } catch {
-                    restored = null;
-                }
-                if (
-                    restored &&
-                    typeof restored === 'object' &&
-                    currentFont.babelfontData &&
-                    typeof currentFont.babelfontData === 'object'
-                ) {
-                    const target = currentFont.babelfontData as Record<
-                        string,
-                        unknown
-                    >;
-                    for (const key of Object.keys(target)) {
-                        if (
-                            !Object.prototype.hasOwnProperty.call(restored, key)
-                        ) {
-                            delete target[key];
-                        }
-                    }
-                    Object.assign(target, restored);
-                    currentFont.fontModel?.invalidateReverseComponentIndex?.();
-                    currentFont.syncJsonFromModel();
-                    window.dispatchEvent(new CustomEvent('fontModelSync'));
-                }
+                revertCurrentFontOnce();
                 window.alert(
                     'This cloud font is read-only. The Python edit was not saved.'
                 );
@@ -322,24 +338,37 @@ export function commitPythonExecutionSyntheticChanges(
             const editSource = isAssistantPythonExecutionActive()
                 ? 'assistant'
                 : 'python';
-            bridge.applySyntheticChangeSet(
-                historyContext?.label ?? 'Python script',
-                directOperations.map((operation) => ({
-                    ...operation,
-                    editSource
-                })),
-                {
-                    ignoreRecordingSuppression: true,
-                    compileChangeSource: editSource,
-                    compileEditType: null
-                }
-            );
+            try {
+                bridge.applySyntheticChangeSet(
+                    historyContext?.label ?? 'Python script',
+                    directOperations.map((operation) => ({
+                        ...operation,
+                        editSource
+                    })),
+                    {
+                        ignoreRecordingSuppression: true,
+                        compileChangeSource: editSource,
+                        compileEditType: null
+                    }
+                );
+            } catch (error) {
+                revertCurrentFontOnce();
+                throw error;
+            }
             didApplyOperations = true;
         }
     } finally {
         if (historyContext?.transactionStarted) {
             releaseRecordingSuppression();
-            const commitResult = bridge?.endTransaction();
+            let commitResult: { changeLogEntries: unknown[] } | null = null;
+            try {
+                commitResult = bridge?.endTransaction() ?? null;
+            } catch (error) {
+                if (didApplyOperations) {
+                    revertCurrentFontOnce();
+                }
+                throw error;
+            }
             if (didApplyOperations && commitResult) {
                 window.dispatchEvent(new CustomEvent('fontModelSync'));
             }

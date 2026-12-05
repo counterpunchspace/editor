@@ -1,9 +1,10 @@
 import { collectGlyphRenameReferences } from './babelfont-model';
 import { showNotice } from './font-windows/dialogs';
 import {
-    loadSparseRenameDependents,
+    loadSparseGlyphsAndDependents,
     sparseRenameBlockedMessage
 } from './sparse-rename';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { Logger } from './logger';
 import { getGlyphRenamePreflightErrors } from './rename-glyphs-preflight';
 import { planRenameRewires } from './rename-glyphs-rewire';
@@ -427,31 +428,41 @@ export class RenameGlyphsDialog {
     }
 
     private async rename(): Promise<void> {
+        const fontBefore = window.currentFontModel;
         const renames = this.getRenames();
         const errors = this.getPreflightErrors(renames);
-        if (!this.canConfirm(renames, errors) || !window.currentFontModel)
-            return;
-        // A partially loaded font loads every glyph that uses the renamed
-        // ones first, so all their references are rewritten.
-        const blockers = await loadSparseRenameDependents([...renames.keys()]);
-        if (blockers.length) {
-            showNotice(sparseRenameBlockedMessage(blockers));
+        if (!this.canConfirm(renames, errors) || !fontBefore) return;
+        // A partially loaded font loads the renamed glyphs and every glyph
+        // that uses them first, so all their references are rewritten.
+        const { missingTargets, blockers } =
+            await loadSparseGlyphsAndDependents([...renames.keys()]);
+        if (window.currentFontModel !== fontBefore) return;
+        if (missingTargets.length || blockers.length) {
+            if (blockers.length) {
+                showNotice(sparseRenameBlockedMessage(blockers));
+            } else {
+                const shown = missingTargets.slice(0, 5).join(', ');
+                const more = missingTargets.length > 5 ? ', …' : '';
+                showNotice(
+                    `Renaming has to wait until the selected glyphs are loaded (${shown}${more}).`
+                );
+            }
             return;
         }
-        if (!window.currentFontModel) return;
         const rewires = this.getReferenceRewires(renames);
         const applyRewires =
             this.rewireRow?.hidden === false &&
             this.rewireInput?.checked === true &&
             this.showReferenceColumn(rewires, errors);
         try {
-            window.currentFontModel.renameGlyphs(
+            fontBefore.renameGlyphs(
                 renames,
                 applyRewires ? { referenceRewires: rewires } : undefined
             );
             this.close();
         } catch (error) {
             console.error('Could not rename glyphs', error);
+            reportRefusedEdit(error);
         }
     }
 }

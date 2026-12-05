@@ -5945,6 +5945,105 @@ test.describe('cloud collaboration fuzz', () => {
                     ),
                     'only the fixture stations are left'
                 ).toEqual(FUZZ_STATIONS.map((station) => station.id));
+                // FG-1 (Cycle 60): multi-document removeStationsByIds undo + redo
+                // across all 5 cloud windows (font-core + all glyph shards).
+                record('station lifecycle: O2 undoes station removal');
+                const undoneStationRemoval = await ownerSecondPage.evaluate(
+                    async () => {
+                        const w = window as any;
+                        const ok = Boolean(
+                            w.patchSyncEngine.undo(
+                                undefined,
+                                undefined,
+                                undefined,
+                                'font'
+                            )
+                        );
+                        if (ok) {
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        }
+                        return ok;
+                    }
+                );
+                expect(
+                    undoneStationRemoval,
+                    'station lifecycle (FG-1): O2 undid removeStationsByIds on font surface'
+                ).toBe(true);
+                snapshot = await checkAll('station lifecycle: removal undone');
+                {
+                    const restoredStations =
+                        (snapshot.font as any).stations ?? [];
+                    const restored = restoredStations[0];
+                    expect(
+                        restored?.id,
+                        'station lifecycle (FG-1): undone removal restored station at index 0'
+                    ).toBe(stationId);
+                    expect(
+                        restored?.location?.wght,
+                        'station lifecycle (FG-1): undone removal restored wght 550'
+                    ).toBe(550);
+                    expect(
+                        restored?.metrics?.['XHeight overshoot'],
+                        'station lifecycle (FG-1): undone removal restored XHeight overshoot 16'
+                    ).toBe(16);
+                    expect(
+                        restored?.metrics?.['arabic xHeight'],
+                        'station lifecycle (FG-1): undone removal restored arabic xHeight 460'
+                    ).toBe(460);
+                    expect(
+                        restored?.metrics?.['CapHeight overshoot'],
+                        'station lifecycle (FG-1): undone removal kept CapHeight overshoot deleted'
+                    ).toBeUndefined();
+                    const missingAfterUndo = FUZZ_GLYPHS.filter(
+                        (name) =>
+                            snapshot.glyphs[name] &&
+                            !(snapshot.glyphs[name] as any)[stationId!]
+                    );
+                    expect(
+                        missingAfterUndo,
+                        'station lifecycle (FG-1): every glyph restored its drawing at the undone station'
+                    ).toEqual([]);
+                }
+                record('station lifecycle: O2 redoes station removal');
+                const redoneStationRemoval = await ownerSecondPage.evaluate(
+                    async () => {
+                        const w = window as any;
+                        const ok = Boolean(
+                            w.patchSyncEngine.redo(
+                                undefined,
+                                undefined,
+                                undefined,
+                                'font'
+                            )
+                        );
+                        if (ok) {
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        }
+                        return ok;
+                    }
+                );
+                expect(
+                    redoneStationRemoval,
+                    'station lifecycle (FG-1): O2 redid removeStationsByIds on font surface'
+                ).toBe(true);
+                snapshot = await checkAll('station lifecycle: removal redone');
+                expect(
+                    ((snapshot.font as any).stations ?? []).map(
+                        (station: any) => station.id
+                    ),
+                    'station lifecycle (FG-1): redone removal left only the fixture stations'
+                ).toEqual(FUZZ_STATIONS.map((station) => station.id));
+                {
+                    const lingeringAfterRedo = FUZZ_GLYPHS.filter(
+                        (name) =>
+                            snapshot.glyphs[name] &&
+                            Boolean((snapshot.glyphs[name] as any)[stationId!])
+                    );
+                    expect(
+                        lingeringAfterRedo,
+                        'station lifecycle (FG-1): no glyph retained a drawing for the re-removed station'
+                    ).toEqual([]);
+                }
             }
 
             // ── Phase 2e: 5 windows edit the same glyph concurrently ─────

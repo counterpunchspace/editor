@@ -1287,7 +1287,6 @@ export class CloudAdapter {
         this._clearInitialSyncTimeout();
         this._clearOutboundAckTimeout();
         this._clearTransientHold();
-        this._clearPartedOutbound();
         const ws = this._ws;
         if (ws) {
             this._markVisibleRebaselineNeeded();
@@ -1301,6 +1300,8 @@ export class CloudAdapter {
             this._ws = null;
             this._clientId = null;
             this._requestSocketClose(ws, CLIENT_RECONNECT_CLOSE_CODE, reason);
+        } else {
+            this._requeueUnackedOutboxPackets();
         }
         if (clearRole) {
             this.cacheAssetRole(this._assetId, null);
@@ -2142,18 +2143,15 @@ export class CloudAdapter {
         const records = this._wal.replayableRecords({
             documentId: this._documentId
         });
-        const createdAtById = new Map(
-            records.map((record) => [
-                record.clientTransactionId,
-                record.createdAt
-            ])
-        );
+        const walIndexById = new Map<string, number>();
         const toInsert: Array<{
             packet: CloudOutboundUpdatePacket;
-            createdAt: number;
+            walIndex: number;
         }> = [];
-        for (const record of records) {
+        for (let i = 0; i < records.length; i += 1) {
+            const record = records[i];
             const clientTransactionId = record.clientTransactionId;
+            walIndexById.set(clientTransactionId, i);
             if (queuedIds.has(clientTransactionId)) {
                 continue;
             }
@@ -2168,7 +2166,7 @@ export class CloudAdapter {
                     collaborationMessage: record.collaborationMessage,
                     clientTransactionId
                 },
-                createdAt: record.createdAt
+                walIndex: i
             });
             queuedIds.add(clientTransactionId);
         }
@@ -2180,52 +2178,27 @@ export class CloudAdapter {
             this._setOutboundPackets(toInsert.map((item) => item.packet));
             return;
         }
-        let monotonic = true;
-        for (let i = 1; i < toInsert.length; i += 1) {
-            if (toInsert[i].createdAt < toInsert[i - 1].createdAt) {
-                monotonic = false;
-                break;
-            }
-        }
-        if (monotonic) {
-            const merged: CloudOutboundUpdatePacket[] = [];
-            let insertIndex = 0;
-            for (const queued of ordered) {
-                const queuedCreatedAt = queued.clientTransactionId
-                    ? createdAtById.get(queued.clientTransactionId)
-                    : undefined;
-                if (queuedCreatedAt !== undefined) {
-                    while (
-                        insertIndex < toInsert.length &&
-                        toInsert[insertIndex].createdAt < queuedCreatedAt
-                    ) {
-                        merged.push(toInsert[insertIndex].packet);
-                        insertIndex += 1;
-                    }
-                }
-                merged.push(queued);
-            }
-            while (insertIndex < toInsert.length) {
+        const merged: CloudOutboundUpdatePacket[] = [];
+        let insertIndex = 0;
+        for (const queued of ordered) {
+            const queuedWalIndex =
+                (queued.clientTransactionId
+                    ? walIndexById.get(queued.clientTransactionId)
+                    : undefined) ?? Number.POSITIVE_INFINITY;
+            while (
+                insertIndex < toInsert.length &&
+                toInsert[insertIndex].walIndex < queuedWalIndex
+            ) {
                 merged.push(toInsert[insertIndex].packet);
                 insertIndex += 1;
             }
-            this._setOutboundPackets(merged);
-            return;
+            merged.push(queued);
         }
-        for (const item of toInsert) {
-            const before = ordered.findIndex((queued) => {
-                const createdAt = queued.clientTransactionId
-                    ? createdAtById.get(queued.clientTransactionId)
-                    : undefined;
-                return createdAt !== undefined && createdAt > item.createdAt;
-            });
-            if (before >= 0) {
-                ordered.splice(before, 0, item.packet);
-            } else {
-                ordered.push(item.packet);
-            }
+        while (insertIndex < toInsert.length) {
+            merged.push(toInsert[insertIndex].packet);
+            insertIndex += 1;
         }
-        this._setOutboundPackets(ordered);
+        this._setOutboundPackets(merged);
     }
 
     /**
