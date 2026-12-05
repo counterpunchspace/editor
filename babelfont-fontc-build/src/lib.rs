@@ -12150,12 +12150,43 @@ pub fn save_font_as_glyphs(babelfont_json: &str) -> Result<String, JsValue> {
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
 }
 
+const GLYPHS_SAVE_FORMAT_VERSION_KEY: &str = "com.schriftgestalt.Glyphs.saveFormatVersion";
+
+fn font_with_glyphs_save_version<'a>(
+    font: &'a babelfont::Font,
+    version: Option<u8>,
+) -> std::borrow::Cow<'a, babelfont::Font> {
+    match version {
+        Some(v) if v > 0 => {
+            let mut cloned = font.clone();
+            cloned
+                .format_specific
+                .insert(GLYPHS_SAVE_FORMAT_VERSION_KEY.to_string(), serde_json::json!(v));
+            std::borrow::Cow::Owned(cloned)
+        }
+        _ => std::borrow::Cow::Borrowed(font),
+    }
+}
+
 /// Serialize the worker's complete cached `FONT_CACHE` directly as a Glyphs 3
 /// source file (zero JS→Rust monolithic JSON round-trip).
 #[wasm_bindgen]
 pub fn save_cached_font_as_glyphs() -> Result<String, JsValue> {
     let font = get_or_rebuild_font_cache()?;
     font.as_glyphslib()
+        .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
+        .to_string()
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
+}
+
+/// Serialize the worker's complete cached `FONT_CACHE` as a Glyphs source file
+/// in the requested format version (`3` or `4`), without mutating `FONT_CACHE`.
+#[wasm_bindgen]
+pub fn save_cached_font_as_glyphs_with_version(version: u8) -> Result<String, JsValue> {
+    let font = get_or_rebuild_font_cache()?;
+    let versioned = font_with_glyphs_save_version(&font, Some(version));
+    versioned
+        .as_glyphslib()
         .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
         .to_string()
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
@@ -12186,6 +12217,9 @@ struct SourceSaveRequest {
     /// Designspace only: the document's file name in the project folder.
     #[serde(default)]
     document: String,
+    /// Glyphs package only: optional target Glyphs format version (`3` or `4`).
+    #[serde(default)]
+    glyphs_save_version: Option<u8>,
 }
 
 fn js_error(context: &str) -> impl Fn(babelfont::BabelfontError) -> JsValue + '_ {
@@ -12263,16 +12297,19 @@ fn save_font_source_entries_for_font(
             .map_err(js_error("Failed to save designspace"))?;
             serialize_ufo_save(save)
         }
-        "glyphspackage" => serde_json::to_string(
-            &babelfont::convertors::glyphs3::save_package_entries(
-                font,
-                babelfont::convertors::glyphs3::PackageSaveRequest {
-                    glyphs: request.glyphs.as_deref(),
-                    font_level: request.font_level,
-                },
+        "glyphspackage" => {
+            let versioned = font_with_glyphs_save_version(font, request.glyphs_save_version);
+            serde_json::to_string(
+                &babelfont::convertors::glyphs3::save_package_entries(
+                    &versioned,
+                    babelfont::convertors::glyphs3::PackageSaveRequest {
+                        glyphs: request.glyphs.as_deref(),
+                        font_level: request.font_level,
+                    },
+                )
+                .map_err(js_error("Failed to save .glyphspackage"))?,
             )
-            .map_err(js_error("Failed to save .glyphspackage"))?,
-        ),
+        }
         other => {
             return Err(JsValue::from_str(&format!(
                 "Unsupported folder source format: {other}"
@@ -28181,6 +28218,57 @@ mod tests {
         let a_gid = read_fonts::types::GlyphId::new(1);
         assert_eq!(patched_hmtx.advance(a_gid), full_hmtx.advance(a_gid));
         assert_eq!(patched_hmtx.advance(a_gid), Some(650));
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn cm2_cached_glyphs_and_package_saves_honor_glyphs_save_version_without_mutating_cache() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let mut font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        font_json["format_specific"] = serde_json::json!({
+            "com.schriftgestalt.Glyphs.formatVersion": 3
+        });
+        store_font(&font_json.to_string()).expect("store font");
+
+        // 1. Single-file cached .glyphs save with version 4 emits `.formatVersion = 4`.
+        let glyphs_v4 = save_cached_font_as_glyphs_with_version(4)
+            .expect("save_cached_font_as_glyphs_with_version(4)");
+        assert!(
+            glyphs_v4.contains(".formatVersion = 4;"),
+            "CM-2: save_cached_font_as_glyphs_with_version(4) must emit .formatVersion = 4"
+        );
+
+        // 2. Folder .glyphspackage cached save with glyphsSaveVersion: 4 emits `.formatVersion = 4`.
+        let pkg_json = save_cached_font_source_entries(
+            "glyphspackage",
+            &serde_json::json!({
+                "glyphs": null,
+                "fontLevel": true,
+                "layoutEntries": {},
+                "glyphsSaveVersion": 4
+            })
+            .to_string(),
+        )
+        .expect("save_cached_font_source_entries glyphspackage v4");
+        let pkg: serde_json::Value = serde_json::from_str(&pkg_json).unwrap();
+        let fontinfo = pkg["files"]["fontinfo.plist"]
+            .as_str()
+            .expect("fontinfo.plist present");
+        assert!(
+            fontinfo.contains(".formatVersion = 4;"),
+            "CM-2: save_cached_font_source_entries must honor glyphsSaveVersion=4 in fontinfo.plist"
+        );
+
+        // 3. Default 0-arg save still writes the original cached version (3) — FONT_CACHE untouched.
+        let glyphs_default = save_cached_font_as_glyphs().expect("save_cached_font_as_glyphs");
+        assert!(
+            glyphs_default.contains(".formatVersion = 3;"),
+            "CM-2: FONT_CACHE must not be mutated by versioned save"
+        );
 
         clear_font_cache();
         reset_ydoc_set();

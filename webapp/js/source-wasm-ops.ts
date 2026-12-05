@@ -10,6 +10,7 @@ export type SourceWasmOpName =
     | 'save_font_as_glyphs'
     | 'save_font_source_entries'
     | 'save_cached_font_as_glyphs'
+    | 'save_cached_font_as_glyphs_with_version'
     | 'save_cached_font_source_entries'
     | 'export_cached_font_as_babelfont_json'
     | 'designspace_source_files'
@@ -69,5 +70,12 @@ export async function callSourceWasmOp(
     await ensureWasmInitialized();
     const mod =
         (await import('../wasm-dist/babelfont_fontc_web')) as unknown as SourceWasmModule;
+    if (op === 'save_cached_font_as_glyphs_with_version') {
+        return (
+            mod as unknown as {
+                save_cached_font_as_glyphs_with_version: (v: number) => string;
+            }
+        ).save_cached_font_as_glyphs_with_version(Number(args[0]));
+    }
     return mod[op](...args);
 }

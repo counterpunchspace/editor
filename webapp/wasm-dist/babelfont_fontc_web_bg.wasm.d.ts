@@ -48,6 +48,7 @@ export const rebuild_caches_from_ydoc_set: () => [number, number];
 export const reset_ydoc_set: () => void;
 export const reset_ydoc_set_preserving_font_cache: () => void;
 export const save_cached_font_as_glyphs: () => [number, number, number, number];
+export const save_cached_font_as_glyphs_with_version: (a: number) => [number, number, number, number];
 export const save_cached_font_source_entries: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const save_font_as_glyphs: (a: number, b: number) => [number, number, number, number];
 export const save_font_source_entries: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];

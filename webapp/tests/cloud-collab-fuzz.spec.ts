@@ -9721,6 +9721,125 @@ test.describe('cloud collaboration fuzz', () => {
                             'sparse eviction (FG-5): zero broken documents after sparse write-blocker refusals'
                         ).toEqual([]);
                     }
+                    // FG-1 (Cycle 57): while `idieresis` is evicted on O2,
+                    // renaming a resident glyph (`reh-ar`) to the evicted
+                    // catalog glyph's name must throw a preflight collision
+                    // error and leave `glyphOrder`, `catalogDoc`, and `reh-ar`
+                    // untouched (with zero broken documents and zero undo-stack
+                    // side effects for `sparseUndoState` below).
+                    record(
+                        'sparse eviction (FG-1): O2 refuses renaming resident reh-ar to evicted catalog glyph idieresis'
+                    );
+                    const sparseCollisionRefusal = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const font = w.currentFontModel;
+                        const sourceName = 'reh-ar';
+                        const evictedName = 'idieresis';
+                        if (!bridge || !font) {
+                            return { skipped: true as const };
+                        }
+                        const readOrder = (): string[] =>
+                            (
+                                bridge.fontMap
+                                    ?.get?.('glyphOrder')
+                                    ?.toArray?.() ?? []
+                            ).map(String);
+                        const readLiveCatalog = (): string[] => {
+                            const ids: string[] =
+                                bridge.listLiveCatalogGlyphIds?.() ?? [];
+                            return ids
+                                .map(
+                                    (id) =>
+                                        `${id}:${String(bridge._catalogGlyphName?.(id) ?? '')}`
+                                )
+                                .sort();
+                        };
+                        const sourceResidentBefore = Boolean(
+                            font.findGlyph?.(sourceName)
+                        );
+                        const evictedDocId =
+                            bridge.glyphDocumentIdForName?.(evictedName) ??
+                            null;
+                        const evictedResidentBefore =
+                            evictedDocId !== null &&
+                            bridge.hasResidentGlyphDocument?.(evictedDocId) ===
+                                true;
+                        const orderBefore = readOrder();
+                        const catalogBefore = readLiveCatalog();
+                        let collisionError = '';
+                        try {
+                            font.renameGlyphs?.(
+                                new Map([[sourceName, evictedName]])
+                            );
+                        } catch (err) {
+                            collisionError =
+                                err instanceof Error
+                                    ? err.message
+                                    : String(err);
+                        }
+                        const orderAfter = readOrder();
+                        const catalogAfter = readLiveCatalog();
+                        const sourceStillPresent = Boolean(
+                            font.findGlyph?.(sourceName)
+                        );
+                        const evictedStillNonResident =
+                            !font.findGlyph?.(evictedName);
+                        const brokenAfterCollision: string[] = (
+                            w.__collabBrokenDocuments?.() ?? []
+                        ).map((d: any) => String(d.documentId));
+                        return {
+                            skipped: false as const,
+                            sourceResidentBefore,
+                            evictedResidentBefore,
+                            collisionError,
+                            orderBefore,
+                            orderAfter,
+                            catalogBefore,
+                            catalogAfter,
+                            sourceStillPresent,
+                            evictedStillNonResident,
+                            brokenAfterCollision
+                        };
+                    });
+                    expect(
+                        sparseCollisionRefusal.skipped,
+                        'sparse eviction (FG-1): ran sparse catalog collision refusal check on O2'
+                    ).toBe(false);
+                    if (!sparseCollisionRefusal.skipped) {
+                        expect(
+                            sparseCollisionRefusal.sourceResidentBefore,
+                            'sparse eviction (FG-1): reh-ar is resident on O2 before collision rename'
+                        ).toBe(true);
+                        expect(
+                            sparseCollisionRefusal.evictedResidentBefore,
+                            'sparse eviction (FG-1): idieresis is evicted on O2 before collision rename'
+                        ).toBe(false);
+                        expect(
+                            sparseCollisionRefusal.collisionError,
+                            'sparse eviction (FG-1): renaming resident glyph to evicted catalog glyph throws preflight collision'
+                        ).toMatch(/already exists/i);
+                        expect(
+                            sparseCollisionRefusal.orderAfter,
+                            'sparse eviction (FG-1): refused collision rename left glyphOrder untouched'
+                        ).toEqual(sparseCollisionRefusal.orderBefore);
+                        expect(
+                            sparseCollisionRefusal.catalogAfter,
+                            'sparse eviction (FG-1): refused collision rename left catalogDoc untouched'
+                        ).toEqual(sparseCollisionRefusal.catalogBefore);
+                        expect(
+                            sparseCollisionRefusal.sourceStillPresent,
+                            'sparse eviction (FG-1): refused collision rename kept reh-ar intact'
+                        ).toBe(true);
+                        expect(
+                            sparseCollisionRefusal.evictedStillNonResident,
+                            'sparse eviction (FG-1): idieresis remains non-resident after refused collision rename'
+                        ).toBe(true);
+                        expect(
+                            sparseCollisionRefusal.brokenAfterCollision,
+                            'sparse eviction (FG-1): zero broken documents after sparse catalog collision refusal'
+                        ).toEqual([]);
+                    }
                     // dependent hydration while O2 stays in sparse mode:
                     // `idieresis` depends on `dieresiscomb` and is evicted, so
                     // `listSparseWriteBlockers(['dieresiscomb'])` reports it

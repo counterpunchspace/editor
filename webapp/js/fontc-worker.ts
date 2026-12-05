@@ -51,6 +51,7 @@ import init, {
     boolean_op_paths,
     save_font_as_glyphs,
     save_cached_font_as_glyphs,
+    save_cached_font_as_glyphs_with_version,
     export_cached_font_as_babelfont_json,
     save_font_source_entries,
     save_cached_font_source_entries,
@@ -230,6 +231,8 @@ function setPrimedClosure(
 const SOURCE_WASM_OPS: Record<string, (...opArgs: string[]) => string> = {
     save_font_as_glyphs: (a) => save_font_as_glyphs(a),
     save_cached_font_as_glyphs: () => save_cached_font_as_glyphs(),
+    save_cached_font_as_glyphs_with_version: (v) =>
+        save_cached_font_as_glyphs_with_version(Number(v)),
     export_cached_font_as_babelfont_json: () =>
         export_cached_font_as_babelfont_json(),
     save_font_source_entries: (a, b, c) => save_font_source_entries(a, b, c),

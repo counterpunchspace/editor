@@ -257,8 +257,10 @@ export class RenameGlyphsDialog {
     private getPreflightErrors(
         renames: Map<string, string>
     ): Map<string, string> {
-        const existingNames =
-            window.currentFontModel?.glyphs.map((glyph) => glyph.name) || [];
+        const font = window.currentFontModel;
+        const existingNames = font?._allKnownGlyphNames
+            ? [...font._allKnownGlyphNames()]
+            : font?.glyphs.map((glyph) => glyph.name) || [];
         const errors = getGlyphRenamePreflightErrors(renames, existingNames);
         if (!this.searchInput?.value) {
             for (const name of this.selectedNames) {
@@ -284,7 +286,9 @@ export class RenameGlyphsDialog {
         if (!font || !search || renames.size === 0) {
             return new Map();
         }
-        const postRenameNames = new Set(font.glyphs.map((glyph) => glyph.name));
+        const postRenameNames = font._allKnownGlyphNames
+            ? font._allKnownGlyphNames()
+            : new Set(font.glyphs.map((glyph) => glyph.name));
         for (const [oldName, newName] of renames) {
             postRenameNames.delete(oldName);
             postRenameNames.add(newName);

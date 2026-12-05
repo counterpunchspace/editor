@@ -747,7 +747,14 @@ export class FeaturesManager {
     }
 
     resetFeaturesToDefaults() {
-        // Reset all features to their default states
+        // Drop any non-default/unknown feature tags (e.g. URL restore or
+        // assistant requests) so Reset truly returns to font defaults.
+        for (const tag of Object.keys(this.featureSettings)) {
+            if (!(tag in this.defaultFeatureSettings)) {
+                delete this.featureSettings[tag];
+            }
+        }
+        // Reset all known features to their default states
         Object.keys(this.defaultFeatureSettings).forEach((tag) => {
             this.featureSettings[tag] = this.defaultFeatureSettings[tag];
         });

@@ -319,6 +319,47 @@ export class GlyphCanvasRenderer {
     private _themeCacheKey: string | null = null;
     private _themePalette: RendererThemePalette | null = null;
     private _frameThemePalette: RendererThemePalette | null = null;
+    private _inRenderFrame = false;
+    private _frameCanvasRect: DOMRect | null | undefined = undefined;
+    private _frameContentFrame:
+        | {
+              left: number;
+              top: number;
+              right: number;
+              bottom: number;
+              width: number;
+              height: number;
+          }
+        | null
+        | undefined = undefined;
+
+    private getFrameCanvasRect(): DOMRect {
+        if (!this._inRenderFrame) {
+            return this.canvas.getBoundingClientRect();
+        }
+        if (this._frameCanvasRect === undefined) {
+            this._frameCanvasRect = this.canvas.getBoundingClientRect();
+        }
+        return this._frameCanvasRect!;
+    }
+
+    private getFrameContentFrame(): {
+        left: number;
+        top: number;
+        right: number;
+        bottom: number;
+        width: number;
+        height: number;
+    } | null {
+        if (!this._inRenderFrame) {
+            return this.glyphCanvas.getCanvasContentFrame?.() ?? null;
+        }
+        if (this._frameContentFrame === undefined) {
+            this._frameContentFrame =
+                this.glyphCanvas.getCanvasContentFrame?.() ?? null;
+        }
+        return this._frameContentFrame;
+    }
 
     getThemePalette(): RendererThemePalette {
         const themeKey =
@@ -402,109 +443,122 @@ export class GlyphCanvasRenderer {
         }
 
         // Clear canvas
-        this.ctx.save();
-        this.ctx.setTransform(1, 0, 0, 1, 0, 0);
-        this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-
-        // Fill background (different color based on focus state)
-        const palette = this.getThemePalette();
-        this._frameThemePalette = palette;
-
-        // Check if the editor view has the 'focused' class
-        const isEditorViewFocused = isViewFocused('view-editor');
-
-        const advertisingBackground = advertisingCanvasBackground();
-        if (advertisingBackground) {
-            this.ctx.fillStyle = advertisingBackground;
-        } else if (isEditorViewFocused) {
-            // Active/focused background (same as .view.focused)
-            this.ctx.fillStyle = palette.backgroundPrimary;
-        } else {
-            // Inactive background (same as editor sidebar)
-            this.ctx.fillStyle = palette.backgroundEditorSidebar;
-        }
-        this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
-        this.ctx.restore();
-
-        // Apply transformation
-        const transform = this.viewportManager.getTransformMatrix();
-        this.ctx.save();
-        this.ctx.transform(
-            transform.a,
-            transform.b,
-            transform.c,
-            transform.d,
-            transform.e,
-            transform.f
-        );
-
-        // Apply rotation if stack preview mode is active
-        if (this.glyphCanvas.stackPreviewAnimator.shouldRenderStackPreview()) {
-            // Apply 30° slant to the left (horizontal skew)
-            const slantAngle = this.getStackPreviewSlantAngleRadians();
-            this.ctx.transform(1, 0, Math.tan(slantAngle), 1, 0, 0);
-        }
-
-        const editOverlayFade =
-            this.getFeatureChangeOutlineFadeAlpha() *
-            this.glyphCanvas.previewChromeOpacity;
-
-        // Check if stack preview mode is active
-        if (this.glyphCanvas.stackPreviewAnimator.shouldRenderStackPreview()) {
-            // In stack preview mode, render other glyphs normally but replace selected glyph with stack preview
-            this.drawSelection();
-            this.drawShapedGlyphsWithStackPreview();
-            if (editOverlayFade > 0) {
-                this.ctx.save();
-                this.ctx.globalAlpha *= editOverlayFade;
-                this.drawBackgroundEditingTint();
-                this.drawEditingMetricsUnderlay();
-                this.drawCanvasPluginsBelow();
-                this.drawCanvasPluginsAbove();
-                this.ctx.restore();
-            }
-        } else {
-            // Normal rendering
-            this.drawSelection();
-
-            // Draw shaped glyphs
-            this.drawShapedGlyphs();
-            this.drawTextModeKerningOverlay();
-
-            if (editOverlayFade > 0) {
-                this.ctx.save();
-                this.ctx.globalAlpha *= editOverlayFade;
-                this.drawBackgroundEditingTint();
-                this.drawEditingMetricsUnderlay();
-                this.drawCanvasPluginsBelow();
-                this.drawOutlineEditor();
-                this.drawSnapVisualization();
-                this.drawCanvasPluginsAbove();
-                this.ctx.restore();
-            }
-        }
-
-        if (editOverlayFade > 0) {
+        this._inRenderFrame = true;
+        this._frameCanvasRect = undefined;
+        this._frameContentFrame = undefined;
+        try {
             this.ctx.save();
-            this.ctx.globalAlpha *= editOverlayFade;
-            this.drawMeasurementIntersections();
-            this.drawGlyphTooltip();
-            this.drawStackPreviewHoverLabel();
+            this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+            this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+            // Fill background (different color based on focus state)
+            const palette = this.getThemePalette();
+            this._frameThemePalette = palette;
+
+            // Check if the editor view has the 'focused' class
+            const isEditorViewFocused = isViewFocused('view-editor');
+
+            const advertisingBackground = advertisingCanvasBackground();
+            if (advertisingBackground) {
+                this.ctx.fillStyle = advertisingBackground;
+            } else if (isEditorViewFocused) {
+                // Active/focused background (same as .view.focused)
+                this.ctx.fillStyle = palette.backgroundPrimary;
+            } else {
+                // Inactive background (same as editor sidebar)
+                this.ctx.fillStyle = palette.backgroundEditorSidebar;
+            }
+            this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
             this.ctx.restore();
+
+            // Apply transformation
+            const transform = this.viewportManager.getTransformMatrix();
+            this.ctx.save();
+            this.ctx.transform(
+                transform.a,
+                transform.b,
+                transform.c,
+                transform.d,
+                transform.e,
+                transform.f
+            );
+
+            // Apply rotation if stack preview mode is active
+            if (
+                this.glyphCanvas.stackPreviewAnimator.shouldRenderStackPreview()
+            ) {
+                // Apply 30° slant to the left (horizontal skew)
+                const slantAngle = this.getStackPreviewSlantAngleRadians();
+                this.ctx.transform(1, 0, Math.tan(slantAngle), 1, 0, 0);
+            }
+
+            const editOverlayFade =
+                this.getFeatureChangeOutlineFadeAlpha() *
+                this.glyphCanvas.previewChromeOpacity;
+
+            // Check if stack preview mode is active
+            if (
+                this.glyphCanvas.stackPreviewAnimator.shouldRenderStackPreview()
+            ) {
+                // In stack preview mode, render other glyphs normally but replace selected glyph with stack preview
+                this.drawSelection();
+                this.drawShapedGlyphsWithStackPreview();
+                if (editOverlayFade > 0) {
+                    this.ctx.save();
+                    this.ctx.globalAlpha *= editOverlayFade;
+                    this.drawBackgroundEditingTint();
+                    this.drawEditingMetricsUnderlay();
+                    this.drawCanvasPluginsBelow();
+                    this.drawCanvasPluginsAbove();
+                    this.ctx.restore();
+                }
+            } else {
+                // Normal rendering
+                this.drawSelection();
+
+                // Draw shaped glyphs
+                this.drawShapedGlyphs();
+                this.drawTextModeKerningOverlay();
+
+                if (editOverlayFade > 0) {
+                    this.ctx.save();
+                    this.ctx.globalAlpha *= editOverlayFade;
+                    this.drawBackgroundEditingTint();
+                    this.drawEditingMetricsUnderlay();
+                    this.drawCanvasPluginsBelow();
+                    this.drawOutlineEditor();
+                    this.drawSnapVisualization();
+                    this.drawCanvasPluginsAbove();
+                    this.ctx.restore();
+                }
+            }
+
+            if (editOverlayFade > 0) {
+                this.ctx.save();
+                this.ctx.globalAlpha *= editOverlayFade;
+                this.drawMeasurementIntersections();
+                this.drawGlyphTooltip();
+                this.drawStackPreviewHoverLabel();
+                this.ctx.restore();
+            }
+
+            // Draw text mode measurement tool
+            this.drawTextModeMeasurements();
+
+            // Draw cursor
+            this.drawCursor();
+            this.drawTextModeKerningHandle();
+
+            this.ctx.restore();
+
+            // Draw UI overlay (zoom level, etc.)
+            this.drawUIOverlay();
+        } finally {
+            this._inRenderFrame = false;
+            this._frameCanvasRect = undefined;
+            this._frameContentFrame = undefined;
+            this._frameThemePalette = null;
         }
-
-        // Draw text mode measurement tool
-        this.drawTextModeMeasurements();
-
-        // Draw cursor
-        this.drawCursor();
-        this.drawTextModeKerningHandle();
-
-        this.ctx.restore();
-
-        // Draw UI overlay (zoom level, etc.)
-        this.drawUIOverlay();
-        this._frameThemePalette = null;
     }
 
     private getStackPreviewEasedProgress(): number {
@@ -2311,14 +2365,14 @@ export class GlyphCanvasRenderer {
      * glyph-origin translate used by outline drawing.
      */
     private withContentFrameClip(draw: () => void): void {
-        const frame = this.glyphCanvas.getCanvasContentFrame?.();
+        const frame = this.getFrameContentFrame();
         const canvas = this.canvas;
         if (!frame || frame.width <= 0 || frame.height <= 0 || !canvas) {
             draw();
             return;
         }
 
-        const rect = canvas.getBoundingClientRect();
+        const rect = this.getFrameCanvasRect();
         if (rect.width <= 0 || rect.height <= 0) {
             draw();
             return;
@@ -4742,11 +4796,27 @@ export class GlyphCanvasRenderer {
     }
 
     drawUIOverlay() {
+        const showDebugHud = Boolean(
+            window.isDevelopment?.() && !window.isTestMode?.()
+        );
+        const previewGuide = this.glyphCanvas.previewViewportGuide;
+        const showPreviewGuide = Boolean(
+            previewGuide && this.glyphCanvas.previewChromeOpacity < 1
+        );
+        const showMeasurement =
+            this.glyphCanvas.measurementTool.shouldDrawVisuals();
+        if (!showDebugHud && !showPreviewGuide && !showMeasurement) {
+            return;
+        }
+
         this.ctx.save();
         this.ctx.setTransform(1, 0, 0, 1, 0, 0);
 
-        const rect = this.canvas.getBoundingClientRect();
-        const contentFrame = this.glyphCanvas.getCanvasContentFrame?.();
+        const rect = this.getFrameCanvasRect();
+        const contentFrame =
+            showDebugHud || showMeasurement
+                ? this.getFrameContentFrame()
+                : null;
         const cssToCanvasX =
             rect.width > 0 ? this.canvas.width / rect.width : 1;
         const cssToCanvasY =
@@ -4756,7 +4826,7 @@ export class GlyphCanvasRenderer {
 
         // Debug HUD (top left of the drawing slot) — development only;
         // skip in test mode for screenshot diffs
-        if (window.isDevelopment?.() && !window.isTestMode?.()) {
+        if (showDebugHud) {
             const isDarkTheme = this.isDarkTheme();
             this.ctx.fillStyle = isDarkTheme
                 ? 'rgba(255, 255, 255, 0.7)'
@@ -4783,10 +4853,9 @@ export class GlyphCanvasRenderer {
             }
         }
 
-        const previewGuide = this.glyphCanvas.previewViewportGuide;
         if (
+            showPreviewGuide &&
             previewGuide &&
-            this.glyphCanvas.previewChromeOpacity < 1 &&
             rect.width > 0 &&
             rect.height > 0
         ) {
@@ -4806,7 +4875,7 @@ export class GlyphCanvasRenderer {
         }
 
         // Draw crosshair or a user-defined line when the measurement key is pressed in editing mode
-        if (this.glyphCanvas.measurementTool.shouldDrawVisuals()) {
+        if (showMeasurement) {
             const isDarkTheme = this.isDarkTheme();
             const colors = isDarkTheme
                 ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK

@@ -389,6 +389,12 @@ export function reset_ydoc_set_preserving_font_cache(): void;
 export function save_cached_font_as_glyphs(): string;
 
 /**
+ * Serialize the worker's complete cached `FONT_CACHE` as a Glyphs source file
+ * in the requested format version (`3` or `4`), without mutating `FONT_CACHE`.
+ */
+export function save_cached_font_as_glyphs_with_version(version: number): string;
+
+/**
  * Serialize the worker's complete cached `FONT_CACHE` as folder source entries
  * (`"ufo"`, `"glyphspackage"`, or `"designspace"`) without JS→Rust JSON transfer.
  */
@@ -519,6 +525,7 @@ export interface InitOutput {
     readonly reset_ydoc_set: () => void;
     readonly reset_ydoc_set_preserving_font_cache: () => void;
     readonly save_cached_font_as_glyphs: () => [number, number, number, number];
+    readonly save_cached_font_as_glyphs_with_version: (a: number) => [number, number, number, number];
     readonly save_cached_font_source_entries: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly save_font_as_glyphs: (a: number, b: number) => [number, number, number, number];
     readonly save_font_source_entries: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];

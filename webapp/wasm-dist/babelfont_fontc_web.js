@@ -1340,6 +1340,31 @@ export function save_cached_font_as_glyphs() {
 }
 
 /**
+ * Serialize the worker's complete cached `FONT_CACHE` as a Glyphs source file
+ * in the requested format version (`3` or `4`), without mutating `FONT_CACHE`.
+ * @param {number} version
+ * @returns {string}
+ */
+export function save_cached_font_as_glyphs_with_version(version) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.save_cached_font_as_glyphs_with_version(version);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * Serialize the worker's complete cached `FONT_CACHE` as folder source entries
  * (`"ufo"`, `"glyphspackage"`, or `"designspace"`) without JS→Rust JSON transfer.
  * @param {string} format

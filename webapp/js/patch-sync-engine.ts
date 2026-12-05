@@ -6026,6 +6026,60 @@ export class PatchSyncEngine {
         return ids;
     }
 
+    /** Non-deleted catalog glyph names, read from font-core without building font JSON. */
+    listLiveCatalogGlyphNames(): string[] {
+        const maps = this.roomLayout
+            ? this._catalogBucketMaps()
+            : [this.fontMap.get(CORE_GLYPH_CATALOG_KEY)].filter(
+                  (map): map is Y.Map<unknown> => map instanceof Y.Map
+              );
+        const names: string[] = [];
+        const seen = new Set<string>();
+        for (const yCatalog of maps) {
+            yCatalog.forEach((entry, glyphId) => {
+                if (!glyphId) {
+                    return;
+                }
+                const deleted =
+                    entry instanceof Y.Map
+                        ? entry.get('deleted')
+                        : (entry as { deleted?: unknown } | null)?.deleted;
+                if (deleted === true) {
+                    return;
+                }
+                const rawName =
+                    entry instanceof Y.Map
+                        ? entry.get('name')
+                        : (entry as { name?: unknown } | null)?.name;
+                const name =
+                    typeof rawName === 'string' && rawName.length > 0
+                        ? rawName
+                        : this._glyphNameById.get(glyphId) || '';
+                if (name && !seen.has(name)) {
+                    seen.add(name);
+                    names.push(name);
+                }
+            });
+        }
+        if (names.length === 0) {
+            for (const name of this._glyphIdByName.keys()) {
+                if (name && !seen.has(name)) {
+                    seen.add(name);
+                    names.push(name);
+                }
+            }
+        }
+        return names;
+    }
+
+    /** True when any non-deleted catalog glyph currently holds `name`. */
+    hasLiveCatalogGlyphName(name: string): boolean {
+        if (!name) {
+            return false;
+        }
+        return this.listLiveCatalogGlyphNames().includes(name);
+    }
+
     listGlyphRevisionTokens(): Array<{ glyphId: string; revision: string }> {
         return [...this._glyphRevisionFeed].map(([glyphId, revision]) => ({
             glyphId,
@@ -10136,11 +10190,48 @@ export class PatchSyncEngine {
             this._assertSparseWriteClosureResident(['glyphs', oldName]);
             if (!this.hasGlyphInYDoc(oldName)) {
                 throw new Error(
-                    `Cannot rename glyph "${oldName}": absent from Y.Doc`
+                    `Cannot rename glyph “${oldName}”: absent from Y.Doc`
                 );
             }
             return { oldName, newName };
         });
+
+        const oldNamesBeingRenamed = new Set(
+            prepared.map(({ oldName }) => oldName)
+        );
+        const oldGlyphIdsBeingRenamed = new Set<string>();
+        for (const { oldName } of prepared) {
+            const glyphId = this._glyphIdByName.get(oldName);
+            if (glyphId) {
+                oldGlyphIdsBeingRenamed.add(glyphId);
+            }
+        }
+        const occupiedCatalogNames = new Set<string>();
+        for (const glyphId of this.listLiveCatalogGlyphIds()) {
+            if (oldGlyphIdsBeingRenamed.has(glyphId)) {
+                continue;
+            }
+            const catalogName = this._catalogGlyphName(glyphId);
+            if (catalogName && !oldNamesBeingRenamed.has(catalogName)) {
+                occupiedCatalogNames.add(catalogName);
+            }
+        }
+        for (const [existingName, existingId] of this._glyphIdByName) {
+            if (
+                existingName &&
+                !oldGlyphIdsBeingRenamed.has(existingId) &&
+                !oldNamesBeingRenamed.has(existingName)
+            ) {
+                occupiedCatalogNames.add(existingName);
+            }
+        }
+        for (const { oldName, newName } of prepared) {
+            if (occupiedCatalogNames.has(newName)) {
+                throw new Error(
+                    `Cannot rename glyph “${oldName}” to “${newName}”: another glyph already has that name.`
+                );
+            }
+        }
 
         const fontJson = this._fontJson as {
             glyphs?: Array<{ name?: string }>;
@@ -14012,6 +14103,11 @@ export class PatchSyncEngine {
             }
         }
         return orderedGlyphNames;
+    }
+
+    /** Build a canonical font JSON snapshot from the current Y.Doc state. */
+    captureYDocFontJson(): Record<string, unknown> {
+        return this._captureYDocFontJson();
     }
 
     private _captureYDocFontJson(): Record<string, unknown> {

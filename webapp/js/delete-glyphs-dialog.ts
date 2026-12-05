@@ -13,7 +13,7 @@ import type { GlyphDeletePreflight } from './delete-glyphs-preflight';
 import { mountModalOverlay } from './ui/confirm-dialog';
 import { escapeHtml } from './ui/escape-html';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
-import { loadSparseRenameDependents } from './sparse-rename';
+import { loadSparseGlyphsAndDependents } from './sparse-rename';
 
 const console = new Logger('DeleteGlyphsDialog');
 
@@ -290,7 +290,18 @@ export class DeleteGlyphsDialog {
 
         const uniqueNames = [...new Set(selectedNames)];
         void (async () => {
-            const blockers = await loadSparseRenameDependents(uniqueNames);
+            const { missingTargets, blockers } =
+                await loadSparseGlyphsAndDependents(uniqueNames);
+            if (missingTargets.length > 0) {
+                const shown = missingTargets.slice(0, 5).join(', ');
+                const more = missingTargets.length > 5 ? ', …' : '';
+                reportRefusedEdit(
+                    new Error(
+                        `Deleting has to wait until the selected glyphs are loaded (${shown}${more}).`
+                    )
+                );
+                return;
+            }
             if (blockers.length > 0) {
                 const shown = blockers.slice(0, 5).join(', ');
                 const more = blockers.length > 5 ? ', …' : '';

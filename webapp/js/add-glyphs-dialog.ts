@@ -1155,7 +1155,11 @@ export class AddGlyphsDialog {
         if (typeof record.codepoint === 'number' && record.codepoint >= 0) {
             return Boolean(font?.findGlyphByCodepoint(record.codepoint));
         }
-        return Boolean(font?.findGlyph(record.glyph_name));
+        return Boolean(
+            font?._hasKnownGlyphName
+                ? font._hasKnownGlyphName(record.glyph_name)
+                : font?.findGlyph(record.glyph_name)
+        );
     }
 
     private matchesPresence(record: ListedGlyph): boolean {
@@ -1337,11 +1341,16 @@ export class AddGlyphsDialog {
         index: number,
         font: Font | null | undefined
     ): HTMLButtonElement {
+        const hasKnownName = Boolean(
+            font?._hasKnownGlyphName
+                ? font._hasKnownGlyphName(record.glyph_name)
+                : font?.findGlyph(record.glyph_name)
+        );
         const existing =
             typeof record.codepoint === 'number' && record.codepoint >= 0
                 ? font?.findGlyphByCodepoint(record.codepoint)
-                : font?.findGlyph(record.glyph_name);
-        const nameCollision = font?.findGlyph(record.glyph_name);
+                : hasKnownName;
+        const nameCollision = hasKnownName;
         const row = document.createElement('button');
         row.type = 'button';
         row.className = 'add-glyph-row';
@@ -1614,7 +1623,9 @@ export class AddGlyphsDialog {
         const selected = this.results.filter((record) =>
             this.selectedKeys.has(resultKey(record))
         );
-        const existingNames = new Set(font.glyphs.map((glyph) => glyph.name));
+        const existingNames = font._allKnownGlyphNames
+            ? font._allKnownGlyphNames()
+            : new Set(font.glyphs.map((glyph) => glyph.name));
         const additions = selected.filter((record) => {
             const encoded =
                 typeof record.codepoint === 'number' &&
@@ -1666,7 +1677,12 @@ export class AddGlyphsDialog {
                 {
                     glyphNameForCodepoint: (codepoint) =>
                         font.findGlyphByCodepoint(codepoint)?.name,
-                    hasGlyph: (name) => Boolean(font.findGlyph(name)),
+                    hasGlyph: (name) =>
+                        Boolean(
+                            font._hasKnownGlyphName
+                                ? font._hasKnownGlyphName(name)
+                                : font.findGlyph(name)
+                        ),
                     stations: (font.stations || []).map((station) => ({
                         id: station.id,
                         metrics: {
@@ -1679,7 +1695,9 @@ export class AddGlyphsDialog {
                         }
                     })),
                     glyphNames: () =>
-                        (font.glyphs || []).map((glyph) => glyph.name),
+                        font._allKnownGlyphNames
+                            ? [...font._allKnownGlyphNames()]
+                            : (font.glyphs || []).map((glyph) => glyph.name),
                     composition: (name: string) => glyphComposition(font, name)
                 },
                 skillManager,

@@ -20,6 +20,64 @@ export function sparseRenameBlockedMessage(blockers: string[]): string {
     return `Renaming has to wait until the glyphs that use it are loaded (${shown}${more}).`;
 }
 
+/** Target glyphs in `names` that are not yet resident in a sparse session. */
+export function sparseUnhydratedTargets(names: Iterable<string>): string[] {
+    const engine = window.patchSyncEngine;
+    if (!engine?.hasSparseWorkingSet?.()) {
+        return [];
+    }
+    const font = window.currentFontModel;
+    const missing: string[] = [];
+    for (const name of new Set(names)) {
+        if (!name) {
+            continue;
+        }
+        const resident =
+            typeof font?.findGlyph === 'function'
+                ? Boolean(font.findGlyph(name))
+                : typeof engine.hasGlyphInYDoc === 'function'
+                  ? engine.hasGlyphInYDoc(name)
+                  : true;
+        if (!resident) {
+            missing.push(name);
+        }
+    }
+    return missing;
+}
+
+/**
+ * Load any non-resident target glyphs and every glyph that uses `names`, then
+ * return any targets or dependents that remained unloaded.
+ */
+export async function loadSparseGlyphsAndDependents(
+    names: string[]
+): Promise<{ missingTargets: string[]; blockers: string[] }> {
+    const initialMissing = sparseUnhydratedTargets(names);
+    const initialBlockers = sparseRenameBlockers(names);
+    if (!initialMissing.length && !initialBlockers.length) {
+        return { missingTargets: [], blockers: [] };
+    }
+    try {
+        if (typeof window.fontManager?.ensureSparseHydration === 'function') {
+            await window.fontManager.ensureSparseHydration({
+                glyphNames: names,
+                purpose: 'ui'
+            });
+        } else {
+            await window.cloudPlugin?.ensureSparseHydration?.({
+                glyphNames: names,
+                purpose: 'ui'
+            });
+        }
+    } catch (error) {
+        console.warn('Could not load the glyphs this edit touches', error);
+    }
+    return {
+        missingTargets: sparseUnhydratedTargets(names),
+        blockers: sparseRenameBlockers(names)
+    };
+}
+
 /**
  * Load every glyph that uses `oldNames`, then return the ones still missing
  * (empty when the rename can go ahead).
@@ -30,20 +88,6 @@ export async function loadSparseRenameDependents(
     if (!sparseRenameBlockers(oldNames).length) {
         return [];
     }
-    try {
-        if (typeof window.fontManager?.ensureSparseHydration === 'function') {
-            await window.fontManager.ensureSparseHydration({
-                glyphNames: oldNames,
-                purpose: 'ui'
-            });
-        } else {
-            await window.cloudPlugin?.ensureSparseHydration?.({
-                glyphNames: oldNames,
-                purpose: 'ui'
-            });
-        }
-    } catch (error) {
-        console.warn('Could not load the glyphs a rename touches', error);
-    }
-    return sparseRenameBlockers(oldNames);
+    const { blockers } = await loadSparseGlyphsAndDependents(oldNames);
+    return blockers;
 }

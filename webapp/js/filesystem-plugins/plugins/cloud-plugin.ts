@@ -2934,31 +2934,6 @@ export class CloudPlugin extends FilesystemPlugin {
             return current.promise;
         }
         const queued: OverviewHydrationRequest[] = [request];
-        const hydrate = (async () => {
-            const loaded: string[] = [];
-            while (queued.length) {
-                const purpose = queued[0].purpose || 'ui';
-                const batch: OverviewHydrationRequest[] = [];
-                while (
-                    queued.length &&
-                    (queued[0].purpose || 'ui') === purpose
-                ) {
-                    batch.push(queued.shift()!);
-                }
-                const glyphNames = [
-                    ...new Set(batch.flatMap((entry) => entry.glyphNames || []))
-                ];
-                const text = batch.map((entry) => entry.text || '').join('');
-                loaded.push(
-                    ...(await this._hydrateOverviewGlyphs({
-                        text,
-                        glyphNames,
-                        purpose
-                    }))
-                );
-            }
-            return [...new Set(loaded)];
-        })();
         const abortController = new AbortController();
         const hydratingState: Extract<
             OverviewHydrationState,
@@ -2966,25 +2941,60 @@ export class CloudPlugin extends FilesystemPlugin {
         > = {
             kind: 'hydrating',
             generation,
-            promise: hydrate,
+            promise: null as unknown as Promise<string[]>,
             queued,
             abortController
         };
         this._overviewHydrationState = hydratingState;
+        const hydrate = (async () => {
+            const loaded: string[] = [];
+            try {
+                while (queued.length) {
+                    const purpose = queued[0].purpose || 'ui';
+                    const batch: OverviewHydrationRequest[] = [];
+                    while (
+                        queued.length &&
+                        (queued[0].purpose || 'ui') === purpose
+                    ) {
+                        batch.push(queued.shift()!);
+                    }
+                    const glyphNames = [
+                        ...new Set(
+                            batch.flatMap((entry) => entry.glyphNames || [])
+                        )
+                    ];
+                    const text = batch
+                        .map((entry) => entry.text || '')
+                        .join('');
+                    loaded.push(
+                        ...(await this._hydrateOverviewGlyphs({
+                            text,
+                            glyphNames,
+                            purpose
+                        }))
+                    );
+                }
+                return [...new Set(loaded)];
+            } finally {
+                // Reset synchronously before `hydrate` settles so a caller
+                // arriving in the next microtask cannot push into a drained
+                // or failed `queued` array and inherit the already-settled
+                // promise.
+                if (this._overviewHydrationState === hydratingState) {
+                    hydratingState.queued.length = 0;
+                    this._overviewHydrationState = { kind: 'idle' };
+                }
+            }
+        })();
+        hydratingState.promise = hydrate;
         window.dispatchEvent(
             new CustomEvent(CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT)
         );
         try {
             return await hydrate;
-        } catch (error) {
-            // Drop any remaining queued entries that shared this failed batch
-            // so they do not silently run on a later unrelated hydration call.
-            if (this._overviewHydrationState === hydratingState) {
-                hydratingState.queued.length = 0;
-            }
-            throw error;
         } finally {
             if (this._overviewHydrationState === hydratingState) {
+                hydratingState.queued.length = 0;
                 this._overviewHydrationState = { kind: 'idle' };
             }
             if (generation === this._hydrationGeneration) {

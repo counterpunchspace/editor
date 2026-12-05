@@ -51,6 +51,7 @@ type PythonExecutionCommitFont = {
 
 type PythonExecutionCommitBridge = {
     setRecordingSuppressed?: (suppressed: boolean) => void;
+    captureYDocFontJson?: () => Record<string, unknown>;
     applySyntheticChangeSet: (
         label: string,
         operations: SyntheticChangeOperation[],
@@ -273,8 +274,41 @@ export function commitPythonExecutionSyntheticChanges(
         if (directOperations.length && readOnly) {
             // Host calls such as compile filters snapshot the font and then
             // wait. A remote update in that gap is not a script edit. A real
-            // script on a read-only font is told it was not saved.
+            // script on a read-only font is reverted and told it was not saved.
             if (!hostPython) {
+                let restored: Record<string, unknown> | null = null;
+                try {
+                    if (typeof bridge.captureYDocFontJson === 'function') {
+                        restored = bridge.captureYDocFontJson();
+                    } else if (historyContext?.beforeFontDataJson) {
+                        restored = JSON.parse(
+                            historyContext.beforeFontDataJson
+                        ) as Record<string, unknown>;
+                    }
+                } catch {
+                    restored = null;
+                }
+                if (
+                    restored &&
+                    typeof restored === 'object' &&
+                    currentFont.babelfontData &&
+                    typeof currentFont.babelfontData === 'object'
+                ) {
+                    const target = currentFont.babelfontData as Record<
+                        string,
+                        unknown
+                    >;
+                    for (const key of Object.keys(target)) {
+                        if (
+                            !Object.prototype.hasOwnProperty.call(restored, key)
+                        ) {
+                            delete target[key];
+                        }
+                    }
+                    Object.assign(target, restored);
+                    currentFont.syncJsonFromModel();
+                    window.dispatchEvent(new CustomEvent('fontModelSync'));
+                }
                 window.alert(
                     'This cloud font is read-only. The Python edit was not saved.'
                 );

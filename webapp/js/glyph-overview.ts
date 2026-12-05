@@ -52,6 +52,7 @@ import {
     getSidebearingTransactionLabel,
     type SidebearingSide
 } from './sidebearing-utils';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 
 const console = new Logger('GlyphOverview');
 
@@ -500,12 +501,25 @@ class GlyphOverview extends GlyphOverviewView {
                     ) {
                         return;
                     }
+                    const selectedNames = this.getSelectedGlyphNames();
                     if (
-                        this.getSelectedGlyphNames().length > 0 &&
+                        selectedNames.length > 0 &&
                         window.fontManager?.currentFont
                     ) {
                         e.preventDefault();
-                        this.duplicateSelectedGlyphs();
+                        const hasUnhydrated =
+                            selectedNames.some(
+                                (name) => !this.isGlyphHydrated(name)
+                            ) || !this.canEditSparseGlyphs(selectedNames);
+                        if (hasUnhydrated) {
+                            reportRefusedEdit(
+                                new Error(
+                                    'Duplicating has to wait until the selected glyphs are loaded.'
+                                )
+                            );
+                        } else {
+                            this.duplicateSelectedGlyphs();
+                        }
                     }
                 } else if (
                     [

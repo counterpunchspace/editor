@@ -15564,6 +15564,71 @@ export class Font extends ModelBase {
     }
 
     /**
+     * All known glyph names across resident glyphs, sparse `glyphOrder`,
+     * `glyphCatalog`, and the active `PatchSyncEngine` catalog (when this font
+     * is the active font model).
+     */
+    _allKnownGlyphNames(): Set<string> {
+        const names = new Set<string>();
+        const data = this._data as Unsafe;
+        for (const glyph of data.glyphs || []) {
+            if (typeof glyph?.name === 'string' && glyph.name.length > 0) {
+                names.add(glyph.name);
+            }
+        }
+        if (Array.isArray(data.glyphOrder)) {
+            for (const name of data.glyphOrder) {
+                if (typeof name === 'string' && name.length > 0) {
+                    names.add(name);
+                }
+            }
+        }
+        if (data.glyphCatalog && typeof data.glyphCatalog === 'object') {
+            for (const entry of Object.values(
+                data.glyphCatalog as Record<string, Unsafe>
+            )) {
+                if (
+                    entry &&
+                    typeof entry === 'object' &&
+                    entry.deleted !== true &&
+                    typeof entry.name === 'string' &&
+                    entry.name.length > 0
+                ) {
+                    names.add(entry.name);
+                }
+            }
+        }
+        const activeFontModel =
+            typeof window !== 'undefined'
+                ? (window as unknown as { currentFontModel?: unknown })
+                      .currentFontModel
+                : undefined;
+        if (!activeFontModel || activeFontModel === this) {
+            const bridge = getPatchSyncEngine();
+            const liveCatalogNames = bridge?.listLiveCatalogGlyphNames?.();
+            if (Array.isArray(liveCatalogNames)) {
+                for (const name of liveCatalogNames) {
+                    if (typeof name === 'string' && name.length > 0) {
+                        names.add(name);
+                    }
+                }
+            }
+        }
+        return names;
+    }
+
+    /** True if `name` is held by any resident or unhydrated catalog glyph. */
+    _hasKnownGlyphName(name: string): boolean {
+        if (!name) {
+            return false;
+        }
+        if (this.findGlyphIndex(name) >= 0) {
+            return true;
+        }
+        return this._allKnownGlyphNames().has(name);
+    }
+
+    /**
      * Rename glyphs and every font-owned reference to them in one undoable
      * transaction. The mapping is simultaneous, so swaps are safe.
      * `referenceRewires` is the Rename Glyph(s) dialog's optional plan:
@@ -15582,9 +15647,7 @@ export class Font extends ModelBase {
         );
         if (renames.size === 0) return;
 
-        const existingNames = this._data.glyphs.map(
-            (glyph: Unsafe) => glyph.name as string
-        );
+        const existingNames = [...this._allKnownGlyphNames()];
         assertGlyphRenamePreflight(renames, existingNames);
         // Only loaded glyphs get their references rewritten: a rename in a
         // partially loaded font waits until every glyph using it is loaded.
@@ -16162,9 +16225,9 @@ export class Font extends ModelBase {
     ): Glyph {
         assertModelMutationAllowed();
         assertCanAddGlyphs(1);
-        // Check if glyph with newName already exists
-        if (this.findGlyph(newName)) {
-            throw new Error(`Glyph "${newName}" already exists in the font`);
+        // Check if glyph with newName already exists (resident or unhydrated)
+        if (this._hasKnownGlyphName(newName)) {
+            throw new Error(`Glyph “${newName}” already exists in the font`);
         }
 
         // Get the source glyph data - access through the internal _data array
@@ -16222,6 +16285,7 @@ export class Font extends ModelBase {
         this.invalidateGlyphNameIndex();
         this.invalidateReverseComponentIndex();
         recordAddAndMarkDirty(['glyphs', newName], clonedData);
+        notifyCatalogGlyphCount();
 
         // Return the newly created glyph
         return new Glyph(this._data.glyphs, insertIndex, this);
@@ -16236,18 +16300,19 @@ export class Font extends ModelBase {
         if (!name) {
             throw new Error('Glyph name must be non-empty');
         }
-        if (!this.findGlyph(name)) {
+        const knownNames = this._allKnownGlyphNames();
+        if (!knownNames.has(name)) {
             return name;
         }
         let index = 1;
         while (index < 10000) {
             const candidate = `${name}.${String(index).padStart(3, '0')}`;
-            if (!this.findGlyph(candidate)) {
+            if (!knownNames.has(candidate)) {
                 return candidate;
             }
             index += 1;
         }
-        throw new Error(`Could not allocate a unique name for "${name}"`);
+        throw new Error(`Could not allocate a unique name for “${name}”`);
     }
 
     /**

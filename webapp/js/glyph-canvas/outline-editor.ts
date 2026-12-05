@@ -2671,13 +2671,8 @@ export class OutlineEditor {
         }
 
         const targetDrawing = sourceDrawing.backgroundDrawing;
-        const selectedShapeIndexes = new Set(
-            this.selectedPoints.map((point) => point.contourIndex)
-        );
-        this.selectedComponents.forEach((index) =>
-            selectedShapeIndexes.add(index)
-        );
-        if (selectedShapeIndexes.size === 0) {
+        const selectedShapeIndexes = this.getSelectedShapeIndexes();
+        if (selectedShapeIndexes.length === 0) {
             return false;
         }
 
@@ -2705,28 +2700,40 @@ export class OutlineEditor {
                 });
             }
         });
-
-        pathData.forEach((copiedPath) => {
-            const path = targetDrawing.addPath(Boolean(copiedPath.closed));
-            path.nodes = JSON.parse(JSON.stringify(copiedPath.nodes || []));
-        });
-        componentShapes.forEach((componentShape) => {
-            const added = targetDrawing.addComponent(
-                componentShape.reference,
-                componentShape.transform
-            );
-            if (componentShape.anchor) {
-                added.anchor = componentShape.anchor;
-            }
-            if (
-                !targetDrawing.is_background &&
-                componentShape.automaticAlignment
-            ) {
-                added.automaticAlignment = true;
-            }
-        });
         if (pathData.length === 0 && componentShapes.length === 0) {
             return false;
+        }
+
+        const bridge = window.patchSyncEngine;
+        const label = targetDrawing.is_background
+            ? 'Copy to background'
+            : 'Copy to foreground';
+        bridge?.beginTransaction(label, null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        try {
+            pathData.forEach((copiedPath) => {
+                const path = targetDrawing.addPath(Boolean(copiedPath.closed));
+                path.nodes = JSON.parse(JSON.stringify(copiedPath.nodes || []));
+            });
+            componentShapes.forEach((componentShape) => {
+                const added = targetDrawing.addComponent(
+                    componentShape.reference,
+                    componentShape.transform
+                );
+                if (componentShape.anchor) {
+                    added.anchor = componentShape.anchor;
+                }
+                if (
+                    !targetDrawing.is_background &&
+                    componentShape.automaticAlignment
+                ) {
+                    added.automaticAlignment = true;
+                }
+            });
+        } finally {
+            bridge?.endTransaction();
         }
 
         this.glyphCanvas.render();

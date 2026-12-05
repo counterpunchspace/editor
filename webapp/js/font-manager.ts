@@ -402,7 +402,8 @@ function normalizeComponentTransformForRust(
  * resident `FONT_CACHE`, avoiding any main-thread full-font JSON build.
  */
 export async function serializeCachedLocalFontForSourceSave(
-    path: string
+    path: string,
+    glyphsVersion: GlyphsFormatVersion | null = null
 ): Promise<string> {
     const extension = path.split('.').pop()?.toLowerCase();
     await fontCompilation.awaitWorkerDocumentReadyForCompile();
@@ -410,7 +411,11 @@ export async function serializeCachedLocalFontForSourceSave(
         return callSourceWasmOp('export_cached_font_as_babelfont_json', []);
     }
     if (extension === 'glyphs') {
-        return callSourceWasmOp('save_cached_font_as_glyphs', []);
+        return glyphsVersion != null
+            ? callSourceWasmOp('save_cached_font_as_glyphs_with_version', [
+                  String(glyphsVersion)
+              ])
+            : callSourceWasmOp('save_cached_font_as_glyphs', []);
     }
     throw unsupportedSourceSaveError(path);
 }
@@ -777,7 +782,7 @@ function applySourceSnapshot(font: OpenedFont, snapshot: SourceSnapshot): void {
     }
 }
 
-class OpenedFont {
+export class OpenedFont {
     /** Serialized model; null until read after import or a sync. */
     private _babelfontJson: string | null = null;
     /** Goes up whenever the serialization may have changed. */
@@ -1025,7 +1030,8 @@ class OpenedFont {
         let serializedFont: string | Uint8Array<ArrayBuffer>;
         if (window.fontManager?.isLocalSparseFont?.()) {
             serializedFont = await serializeCachedLocalFontForSourceSave(
-                this.path
+                this.path,
+                this.glyphsSaveVersion
             );
         } else {
             this.syncJsonFromModel();
@@ -1119,6 +1125,13 @@ class OpenedFont {
         let entries: FolderSourceEntries | null = null;
         const useCachedLocalSparse =
             window.fontManager?.isLocalSparseFont?.() === true;
+        const glyphsSaveVersionField =
+            format === 'glyphspackage' && this.glyphsSaveVersion != null
+                ? { glyphsSaveVersion: this.glyphsSaveVersion }
+                : {};
+        if (useCachedLocalSparse) {
+            await fontCompilation.awaitWorkerDocumentReadyForCompile();
+        }
         if (!plan.full) {
             if (useCachedLocalSparse) {
                 const parsed = JSON.parse(
@@ -1128,7 +1141,8 @@ class OpenedFont {
                             glyphs: plan.glyphs,
                             fontLevel: plan.fontLevel,
                             layoutEntries,
-                            document
+                            document,
+                            ...glyphsSaveVersionField
                         })
                     ])
                 ) as FolderSourceEntries | { needsFullSave: string };
@@ -1174,7 +1188,8 @@ class OpenedFont {
                             glyphs: null,
                             fontLevel: true,
                             layoutEntries,
-                            document
+                            document,
+                            ...glyphsSaveVersionField
                         })
                     ])
                 ) as FolderSourceEntries;
