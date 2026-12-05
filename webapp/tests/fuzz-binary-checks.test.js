@@ -2193,6 +2193,7 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
             'fontCompilation',
             'autoCompileManager',
             'glyphCanvas',
+            'glyphOverviewInstance',
             'patchSyncEngine',
             'windowSync',
             'remoteCascadePreview',
@@ -2709,5 +2710,113 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
                 'adapter[glyph:g2].partedHeldFromLogId=42'
             ])
         );
+    });
+
+    it('reports FG-3 state machines (workerCacheSync, liveKerningPreview, glyphOverview) and CO-2 adapter state in readStateMachineIssuesNow', async () => {
+        const dirtyWindow = {
+            fontManager: {
+                workerCacheSyncState: { kind: 'syncing' }
+            },
+            glyphCanvas: {
+                liveKerningPreviewState: { kind: 'awaiting-commit' }
+            },
+            glyphOverviewInstance: {
+                fontModelSyncScheduleState: { kind: 'raf', id: 1 },
+                changedGlyphRefreshState: { kind: 'scheduled', timerId: 2 },
+                highlightScrollSyncState: { kind: 'retrying', rafId: 3 }
+            },
+            cloudPlugin: {
+                _liveSession: {
+                    _transportStates: new Map([
+                        [
+                            'glyph:co2',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    heldUntilLoadedState: {
+                                        kind: 'holding',
+                                        messages: [{}, {}, {}]
+                                    },
+                                    _outboundInFlightAcks: new Map([
+                                        [10, {}],
+                                        [11, {}]
+                                    ])
+                                }
+                            }
+                        ]
+                    ])
+                }
+            }
+        };
+        const dirtyResult = await withWindowState(dirtyWindow, (page) =>
+            collectBinaryFacts(page, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            })
+        );
+        expect(dirtyResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'fontManager.workerCacheSync=syncing',
+                'glyphCanvas.liveKerningPreview=awaiting-commit',
+                'glyphOverview.fontModelSyncSchedule=raf',
+                'glyphOverview.changedGlyphRefresh=scheduled',
+                'glyphOverview.highlightScrollSync=retrying',
+                'adapter[glyph:co2].heldUntilLoaded=3',
+                'adapter[glyph:co2].outboundAckPending=2'
+            ])
+        );
+
+        const cleanWindow = {
+            fontManager: {
+                workerCacheSyncState: { kind: 'idle' }
+            },
+            glyphCanvas: {
+                liveKerningPreviewState: { kind: 'idle' }
+            },
+            glyphOverviewInstance: {
+                fontModelSyncScheduleState: { kind: 'idle' },
+                changedGlyphRefreshState: { kind: 'idle' },
+                highlightScrollSyncState: { kind: 'idle' }
+            },
+            cloudPlugin: {
+                _liveSession: {
+                    _transportStates: new Map([
+                        [
+                            'glyph:co2',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    heldUntilLoadedState: { kind: 'idle' },
+                                    _outboundInFlightAcks: new Map()
+                                }
+                            }
+                        ]
+                    ])
+                }
+            }
+        };
+        const cleanResult = await withWindowState(cleanWindow, (page) =>
+            collectBinaryFacts(page, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            })
+        );
+        expect(cleanResult.stateMachineIssues).toEqual([]);
     });
 });

@@ -13,25 +13,19 @@ import type { PatchSyncEngine } from '../../patch-sync-engine';
 import type { EncodedShard } from '../cloud-document-set';
 import { seedDocumentSetWithProgress } from '../cancellable-shard-transfer';
 import {
-    captureCloudSaveSeedState,
-    createPendingCloudAsset,
     estimateCloudTransferTimeoutMs,
     formatCloudByteCount,
+    prepareAndCreatePendingCloudAsset,
     recaptureCloudSaveSeedIfBridgeChanged,
-    type CloudPreparedSeedShards,
+    type CloudPendingAssetHost,
     type CloudSaveSeedCapture
 } from './cloud-plugin-support';
 import { Logger } from '../../logger';
 
 const console = new Logger('CloudPlugin');
 
-interface CloudPluginSaveAsHost {
-    _websiteBaseUrl: string;
-    _eligibility: unknown;
+interface CloudPluginSaveAsHost extends CloudPendingAssetHost {
     _activeAssetId: string | null;
-    _ensureCloudUser(options: { allowSignInPrompt: boolean }): Promise<unknown>;
-    prepareToSeed(): Promise<void>;
-    _consumePreparedSeed?(): CloudPreparedSeedShards | null;
     _ensureCloudSizePolicy(): Promise<{ maxCloudAssetBytes: number } | null>;
     _warnBeforeNearLimitCloudSave(seed: CloudSaveSeedCapture): void;
     _fetchRoomToken(
@@ -63,33 +57,25 @@ interface CloudPluginSaveAsHost {
 
 export const cloudPluginSaveAsMethods = {
     async saveAs(this: CloudPluginSaveAsHost, name: string): Promise<string> {
-        const user = await this._ensureCloudUser({
-            allowSignInPrompt: true
-        });
-        if (!user) {
-            throw new Error('Authentication required');
-        }
-
-        await this.prepareToSeed();
-        const preEncoded = this._consumePreparedSeed?.() ?? null;
-        let seed = await captureCloudSaveSeedState(undefined, preEncoded);
-        const sizePolicy = await this._ensureCloudSizePolicy();
-        if (sizePolicy && seed.byteLength > sizePolicy.maxCloudAssetBytes) {
-            throw new Error(
-                `Cloud save blocked: font is ${formatCloudByteCount(seed.byteLength)} but the current cloud tier only supports up to ${formatCloudByteCount(sizePolicy.maxCloudAssetBytes)}.`
-            );
-        }
-        this._warnBeforeNearLimitCloudSave(seed);
-
-        const asset = await createPendingCloudAsset({
-            websiteBaseUrl: this._websiteBaseUrl,
+        const prepared = await prepareAndCreatePendingCloudAsset(
+            this,
             name,
-            estimatedSeedBytes: seed.byteLength,
-            estimatedGlyphCount: seed.glyphCount
-        });
+            async (captured) => {
+                const sizePolicy = await this._ensureCloudSizePolicy();
+                if (
+                    sizePolicy &&
+                    captured.byteLength > sizePolicy.maxCloudAssetBytes
+                ) {
+                    throw new Error(
+                        `Cloud save blocked: font is ${formatCloudByteCount(captured.byteLength)} but the current cloud tier only supports up to ${formatCloudByteCount(sizePolicy.maxCloudAssetBytes)}.`
+                    );
+                }
+                this._warnBeforeNearLimitCloudSave(captured);
+            }
+        );
+        const { asset } = prepared;
+        let { seed } = prepared;
         const assetId = asset.id;
-        // The account now owns one more font.
-        this._eligibility = null;
 
         let token: string;
         let roomUrl: string;

@@ -580,112 +580,139 @@ function collectOtherRows(): MemoryRow[] {
     ];
 }
 
-const unavailableWorkerDomains: MemoryDomain[] = [
-    {
-        id: 'worker-js',
-        label: 'Worker JS',
-        usedBytes: null,
-        usedLabel: 'Used heap',
-        rows: [
-            {
-                id: 'worker-js-unavailable',
-                label: 'Worker JS caches',
-                bytes: 0,
-                method: 'exact',
-                inSum: false,
-                note: 'compilation worker not ready'
-            }
-        ]
-    },
-    {
-        id: 'worker-wasm',
-        label: 'Worker WASM / Rust',
-        usedBytes: null,
-        usedLabel: 'Linear memory',
-        rows: [
-            {
-                id: 'worker-wasm-unavailable',
-                label: 'Rust caches',
-                bytes: 0,
-                method: 'est.',
-                inSum: false,
-                note: 'compilation worker not ready'
-            }
-        ]
-    }
-];
+function makePlaceholderWorkerDomains(
+    suffix: string,
+    note: string,
+    error?: string
+): MemoryDomain[] {
+    const errorField = error !== undefined ? { error } : {};
+    return [
+        {
+            id: 'worker-js',
+            label: 'Worker JS',
+            usedBytes: null,
+            usedLabel: 'Used heap',
+            rows: [
+                {
+                    id: `worker-js-${suffix}`,
+                    label: 'Worker JS caches',
+                    bytes: 0,
+                    method: 'exact',
+                    inSum: false,
+                    note
+                }
+            ],
+            ...errorField
+        },
+        {
+            id: 'worker-wasm',
+            label: 'Worker WASM / Rust',
+            usedBytes: null,
+            usedLabel: 'Linear memory',
+            rows: [
+                {
+                    id: `worker-wasm-${suffix}`,
+                    label: 'Rust caches',
+                    bytes: 0,
+                    method: 'est.',
+                    inSum: false,
+                    note
+                }
+            ],
+            ...errorField
+        }
+    ];
+}
 
-let lastWorkerDomains: MemoryDomain[] = unavailableWorkerDomains;
-let workerStatsInFlight: Promise<MemoryDomain[]> | null = null;
+const unavailableWorkerDomains: MemoryDomain[] = makePlaceholderWorkerDomains(
+    'unavailable',
+    'compilation worker not ready'
+);
+
+export type WorkerMemoryStatsState =
+    | { kind: 'unavailable'; domains: MemoryDomain[] }
+    | {
+          kind: 'loading';
+          domains: MemoryDomain[];
+          promise: Promise<MemoryDomain[]>;
+      }
+    | { kind: 'ready'; domains: MemoryDomain[] }
+    | { kind: 'error'; domains: MemoryDomain[]; error: string };
+
+let workerMemoryStatsState: WorkerMemoryStatsState = {
+    kind: 'unavailable',
+    domains: unavailableWorkerDomains
+};
+
+export function getWorkerMemoryStatsState(): Readonly<WorkerMemoryStatsState> {
+    return workerMemoryStatsState;
+}
+
+export function resetWorkerMemoryStatsState(): void {
+    workerMemoryStatsState = {
+        kind: 'unavailable',
+        domains: unavailableWorkerDomains
+    };
+}
 
 export function collectLocalMemoryBreakdown(
     heap: BrowserHeapSnapshot = readBrowserHeapSnapshot()
 ): MemoryBreakdown {
     return finishBreakdown(
-        [collectMainJsDomain(), ...lastWorkerDomains],
+        [collectMainJsDomain(), ...workerMemoryStatsState.domains],
         collectOtherRows(),
         heap
     );
 }
 
 export async function refreshWorkerMemoryDomains(): Promise<MemoryDomain[]> {
-    if (workerStatsInFlight) {
-        return workerStatsInFlight;
+    if (workerMemoryStatsState.kind === 'loading') {
+        return workerMemoryStatsState.promise;
     }
-    workerStatsInFlight = (async () => {
+    const previousDomains = workerMemoryStatsState.domains;
+    let run!: Promise<MemoryDomain[]>;
+    run = (async () => {
         try {
             if (!window.fontCompilation?.getWorkerMemoryStats) {
-                lastWorkerDomains = unavailableWorkerDomains;
-                return lastWorkerDomains;
+                workerMemoryStatsState = {
+                    kind: 'unavailable',
+                    domains: unavailableWorkerDomains
+                };
+                return unavailableWorkerDomains;
             }
             const workerStats =
                 await window.fontCompilation.getWorkerMemoryStats();
-            lastWorkerDomains = mapWorkerStats(workerStats);
-            return lastWorkerDomains;
+            const domains = mapWorkerStats(workerStats);
+            const current = getWorkerMemoryStatsState();
+            if (current.kind === 'loading' && current.promise === run) {
+                workerMemoryStatsState = { kind: 'ready', domains };
+            }
+            return domains;
         } catch (error) {
             console.warn('Failed to read worker memory stats:', error);
-            lastWorkerDomains = [
-                {
-                    id: 'worker-js',
-                    label: 'Worker JS',
-                    usedBytes: null,
-                    usedLabel: 'Used heap',
-                    rows: [
-                        {
-                            id: 'worker-js-error',
-                            label: 'Worker JS caches',
-                            bytes: 0,
-                            method: 'exact',
-                            inSum: false,
-                            note: String(error)
-                        }
-                    ],
-                    error: String(error)
-                },
-                {
-                    id: 'worker-wasm',
-                    label: 'Worker WASM / Rust',
-                    usedBytes: null,
-                    usedLabel: 'Linear memory',
-                    rows: [
-                        {
-                            id: 'worker-wasm-error',
-                            label: 'Rust caches',
-                            bytes: 0,
-                            method: 'est.',
-                            inSum: false,
-                            note: String(error)
-                        }
-                    ],
-                    error: String(error)
-                }
-            ];
-            return lastWorkerDomains;
-        } finally {
-            workerStatsInFlight = null;
+            const message = String(error);
+            const domains = makePlaceholderWorkerDomains(
+                'error',
+                message,
+                message
+            );
+            const current = getWorkerMemoryStatsState();
+            if (current.kind === 'loading' && current.promise === run) {
+                workerMemoryStatsState = {
+                    kind: 'error',
+                    domains,
+                    error: message
+                };
+            }
+            return domains;
         }
     })();
-    return workerStatsInFlight;
+    workerMemoryStatsState = {
+        kind: 'loading',
+        domains: previousDomains,
+        promise: run
+    };
+    return run;
 }
 
 export async function collectMemoryBreakdown(): Promise<MemoryBreakdown> {

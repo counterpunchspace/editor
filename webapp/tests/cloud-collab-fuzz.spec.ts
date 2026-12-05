@@ -739,7 +739,11 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     )
                     .catch(() => []);
-            const converge = async (label: string, timeout = 90000) => {
+            const converge = async (
+                label: string,
+                timeout = 90000,
+                convergeOptions?: { expectChange?: boolean }
+            ) => {
                 const convergeStarted = performance.now();
                 const reference = windows[0];
                 const deadline = Date.now() + timeout;
@@ -756,6 +760,7 @@ test.describe('cloud collaboration fuzz', () => {
                 for (;;) {
                     const isPartialPoll =
                         attempt > 0 &&
+                        !needFinalFullVerify &&
                         states.length === windows.length &&
                         laggingIndices !== null &&
                         laggingIndices.length > 0 &&
@@ -770,7 +775,8 @@ test.describe('cloud collaboration fuzz', () => {
                             fromHash?: string;
                             expectedHash?: string;
                             timeoutMs: number;
-                        }
+                        },
+                        flushChecksHash?: string | null
                     ) => {
                         const window = windows[index];
                         return withinTime(
@@ -785,12 +791,24 @@ test.describe('cloud collaboration fuzz', () => {
                                           : {}),
                                       ...(awaitChange
                                           ? { awaitHashChange: awaitChange }
+                                          : {}),
+                                      ...(flushChecksHash
+                                          ? {
+                                                flushPendingChecksIfHash:
+                                                    flushChecksHash
+                                            }
                                           : {})
                                   })
                                 : readFuzzConvergeState(window.page, {
                                       digestOnly: true,
                                       ...(awaitChange
                                           ? { awaitHashChange: awaitChange }
+                                          : {}),
+                                      ...(flushChecksHash
+                                          ? {
+                                                flushPendingChecksIfHash:
+                                                    flushChecksHash
+                                            }
                                           : {})
                                   }),
                             60000,
@@ -813,7 +831,11 @@ test.describe('cloud collaboration fuzz', () => {
                               : undefined;
                         const updated = await Promise.all(
                             laggingIndices.map((idx) =>
-                                readWindowState(idx, awaitOpt)
+                                readWindowState(
+                                    idx,
+                                    awaitOpt,
+                                    targetHashForLagging
+                                )
                             )
                         );
                         for (let i = 0; i < laggingIndices.length; i += 1) {
@@ -822,7 +844,11 @@ test.describe('cloud collaboration fuzz', () => {
                         needFinalFullVerify = true;
                     } else {
                         const awaitOpt =
-                            attempt > 0 && !needFinalFullVerify
+                            !needFinalFullVerify &&
+                            (attempt > 0 ||
+                                (attempt === 0 &&
+                                    convergeOptions?.expectChange === true &&
+                                    Boolean(lastMainHash)))
                                 ? targetHashForLagging
                                     ? {
                                           expectedHash: targetHashForLagging,
@@ -836,9 +862,14 @@ test.describe('cloud collaboration fuzz', () => {
                                       : undefined
                                 : undefined;
                         usedEventWait = Boolean(awaitOpt);
+                        const flushHash =
+                            targetHashForLagging ??
+                            (needFinalFullVerify
+                                ? states[0]?.snapshotHash
+                                : null);
                         states = await Promise.all(
                             windows.map((_, index) =>
-                                readWindowState(index, awaitOpt)
+                                readWindowState(index, awaitOpt, flushHash)
                             )
                         );
                         needFinalFullVerify = false;
@@ -1214,11 +1245,14 @@ test.describe('cloud collaboration fuzz', () => {
                 options?: {
                     convergeTimeout?: number;
                     convergedSnapshot?: FuzzSnapshot;
+                    expectChange?: boolean;
                 }
             ) => {
                 const snapshot =
                     options?.convergedSnapshot ??
-                    (await converge(label, options?.convergeTimeout));
+                    (await converge(label, options?.convergeTimeout, {
+                        expectChange: options?.expectChange
+                    }));
                 for (const window of windows) {
                     if (window.errors.length) {
                         // Is a layer without a width still in the shared
@@ -2018,7 +2052,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -4346,7 +4380,9 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCheck = performance.now();
-                snapshot = await checkAll(`step ${step} (${description})`);
+                snapshot = await checkAll(`step ${step} (${description})`, {
+                    expectChange: edit.kind !== 'undo' && edit.kind !== 'redo'
+                });
                 if (prof)
                     prof.checkAllMs = Math.round(performance.now() - tCheck);
                 // Run pure snapshot/digest checks before `expectMinimalStepTraffic`
@@ -6604,20 +6640,19 @@ test.describe('cloud collaboration fuzz', () => {
                                     typeof adapter._handleOutboundAckTimeout ===
                                         'function'
                                 ) {
-                                    const pendingSeq =
-                                        adapter._outboundAckSentAtBySeq
-                                            ?.keys?.()
-                                            ?.next?.().value;
+                                    const ackMap =
+                                        adapter._outboundInFlightAcks;
+                                    const pendingSeq = ackMap
+                                        ?.keys?.()
+                                        ?.next?.().value;
                                     if (typeof pendingSeq === 'number') {
-                                        const prevSentAt =
-                                            adapter._outboundAckSentAtBySeq.get(
-                                                pendingSeq
-                                            );
+                                        const entry = ackMap.get(pendingSeq);
+                                        const prevSentAt = entry?.sentAt;
                                         try {
-                                            adapter._outboundAckSentAtBySeq.set(
-                                                pendingSeq,
-                                                Date.now() - 10 * 60 * 1000
-                                            );
+                                            if (entry) {
+                                                entry.sentAt =
+                                                    Date.now() - 10 * 60 * 1000;
+                                            }
                                             adapter._handleOutboundAckTimeout(
                                                 pendingSeq
                                             );
@@ -6626,14 +6661,13 @@ test.describe('cloud collaboration fuzz', () => {
                                             if (
                                                 typeof prevSentAt ===
                                                     'number' &&
-                                                adapter._outboundAckSentAtBySeq.has(
-                                                    pendingSeq
-                                                )
+                                                ackMap.has(pendingSeq)
                                             ) {
-                                                adapter._outboundAckSentAtBySeq.set(
-                                                    pendingSeq,
-                                                    prevSentAt
-                                                );
+                                                const cur =
+                                                    ackMap.get(pendingSeq);
+                                                if (cur) {
+                                                    cur.sentAt = prevSentAt;
+                                                }
                                             }
                                         }
                                     }
@@ -11356,10 +11390,20 @@ test.describe('cloud collaboration fuzz', () => {
                     const why = await inviteeLinkedPage.evaluate(() => {
                         const w = window as any;
                         const plugin = w.cloudPlugin;
+                        const relayed = plugin?.relayedCloudState;
                         return {
-                            relayedCanMutate: plugin?._relayedCanMutate,
-                            relayedStatus: plugin?._relayedConnectionStatus,
-                            relayedAssetId: plugin?._relayedAssetId,
+                            relayedCanMutate:
+                                relayed?.kind === 'active'
+                                    ? relayed.canMutate
+                                    : null,
+                            relayedStatus:
+                                relayed?.kind === 'active'
+                                    ? relayed.connectionStatus
+                                    : null,
+                            relayedAssetId:
+                                relayed?.kind === 'active'
+                                    ? relayed.assetId
+                                    : null,
                             connectionStatus: plugin?.connectionStatus,
                             linkedReadOnly: w.windowSync?.linkedReadOnly,
                             role: plugin?.getCurrentAssetRole?.(),
@@ -12189,6 +12233,159 @@ test.describe('cloud collaboration fuzz', () => {
                         { convergeTimeout: 90000 }
                     );
                     step++;
+                }
+            }
+
+            // ── Phase 4d-kerning (FG-4): live kerning preview no-op revert & commit parity ─
+            // Verifies FG-1: a live kerning preview burst (+20 then -20 back to
+            // the stored value) clears both JS fusedPreviewOverlayState and
+            // Rust PREVIEW_KERNING_OVERLAY so editingFont reverts to
+            // authoritative kerning, and a real +30 commit converges across all
+            // 5 windows with full GPOS binary parity.
+            {
+                const initialAO = Number(snapshot.kerning.M1?.['a:o'] ?? 0);
+                record(
+                    `live kerning preview: M no-op revert (${initialAO} -> ${initialAO + 20} -> ${initialAO}) then commit (${initialAO + 30})`
+                );
+                try {
+                    const noopSupported = await mainPage.evaluate((baseVal) => {
+                        const w = window as any;
+                        const canvas = w.glyphCanvas;
+                        const station = (
+                            w.currentFontModel?.stations ?? []
+                        ).find((s: any) => s.id === 'M1');
+                        if (
+                            !canvas ||
+                            !station ||
+                            typeof canvas.pushLiveKerningPreview !==
+                                'function' ||
+                            typeof canvas.flushLiveKerningPreview !== 'function'
+                        ) {
+                            return false;
+                        }
+                        const writeKey = 'M1:ltr:a:o';
+                        const ctx = {
+                            station,
+                            selectedFirstKey: 'a',
+                            selectedSecondKey: 'o',
+                            isRTL: false,
+                            selectedValue: baseVal
+                        };
+                        canvas.pushLiveKerningPreview(
+                            writeKey,
+                            baseVal + 20,
+                            ctx,
+                            { isDrag: true, focusCanvas: false }
+                        );
+                        return true;
+                    }, initialAO);
+                    if (noopSupported) {
+                        await waitForEditingCompile(mainPage);
+                        await mainPage.evaluate(async (baseVal) => {
+                            const w = window as any;
+                            const canvas = w.glyphCanvas;
+                            const station = (
+                                w.currentFontModel?.stations ?? []
+                            ).find((s: any) => s.id === 'M1');
+                            const writeKey = 'M1:ltr:a:o';
+                            const ctx = {
+                                station,
+                                selectedFirstKey: 'a',
+                                selectedSecondKey: 'o',
+                                isRTL: false,
+                                selectedValue: baseVal
+                            };
+                            canvas.pushLiveKerningPreview(
+                                writeKey,
+                                baseVal,
+                                ctx,
+                                { isDrag: true, focusCanvas: false }
+                            );
+                            canvas.flushLiveKerningPreview();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        }, initialAO);
+                        await waitForEditingCompile(mainPage);
+                        const noopState = await mainPage.evaluate(() => {
+                            const w = window as any;
+                            return {
+                                overlayKind:
+                                    w.fontManager?.fusedPreviewOverlayState
+                                        ?.kind ?? null,
+                                liveKerningKind:
+                                    (
+                                        w.glyphCanvas
+                                            ?.liveKerningPreviewState ??
+                                        w.glyphCanvas?._liveKerningPreview
+                                    )?.kind ?? null
+                            };
+                        });
+                        expect(
+                            noopState.overlayKind,
+                            'live kerning preview no-op revert cleared fusedPreviewOverlayState'
+                        ).toBe('empty');
+                        expect(
+                            noopState.liveKerningKind,
+                            'live kerning preview no-op revert returned liveKerningPreviewState to idle'
+                        ).toBe('idle');
+                        const noopCompiled =
+                            await readCompiledOutlines(mainPage);
+                        expect(noopCompiled.error).toBeUndefined();
+                        expect(
+                            JSON.stringify(noopCompiled.editing),
+                            'live kerning preview no-op revert: editingFont matches fresh authoritative compile'
+                        ).toBe(JSON.stringify(noopCompiled.fresh));
+                        snapshot = await checkAll(
+                            'after live kerning preview no-op revert',
+                            { convergeTimeout: 90000 }
+                        );
+
+                        // Now preview +30 and commit: all 5 windows must
+                        // converge with matching GPOS kerning in the binary.
+                        await mainPage.evaluate((baseVal) => {
+                            const w = window as any;
+                            const canvas = w.glyphCanvas;
+                            const station = (
+                                w.currentFontModel?.stations ?? []
+                            ).find((s: any) => s.id === 'M1');
+                            const writeKey = 'M1:ltr:a:o';
+                            const ctx = {
+                                station,
+                                selectedFirstKey: 'a',
+                                selectedSecondKey: 'o',
+                                isRTL: false,
+                                selectedValue: baseVal
+                            };
+                            canvas.pushLiveKerningPreview(
+                                writeKey,
+                                baseVal + 30,
+                                ctx,
+                                { isDrag: true, focusCanvas: false }
+                            );
+                        }, initialAO);
+                        await waitForEditingCompile(mainPage);
+                        await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            w.glyphCanvas.flushLiveKerningPreview();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        });
+                        snapshot = await checkAll(
+                            'after live kerning preview commit',
+                            { convergeTimeout: 90000, expectChange: true }
+                        );
+                        expect(
+                            snapshot.kerning.M1?.['a:o'],
+                            'live kerning preview commit persisted a:o = initial + 30'
+                        ).toBe(initialAO + 30);
+                        step++;
+                    }
+                } finally {
+                    await mainPage
+                        .evaluate(() => {
+                            (
+                                window as any
+                            ).glyphCanvas?.cancelLiveKerningPreview?.();
+                        })
+                        .catch(() => {});
                 }
             }
 

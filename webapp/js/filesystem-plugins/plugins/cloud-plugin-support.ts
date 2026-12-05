@@ -359,6 +359,38 @@ export async function createPendingCloudAsset(options: {
     return asset;
 }
 
+export interface CloudPendingAssetHost {
+    _websiteBaseUrl: string;
+    _eligibility: unknown;
+    _ensureCloudUser(options: { allowSignInPrompt: boolean }): Promise<unknown>;
+    prepareToSeed(): Promise<void>;
+    _consumePreparedSeed?(): CloudPreparedSeedShards | null;
+}
+
+export async function prepareAndCreatePendingCloudAsset(
+    host: CloudPendingAssetHost,
+    name: string,
+    beforeCreate?: (seed: CloudSaveSeedCapture) => Promise<void> | void
+): Promise<{ asset: CloudAsset; seed: CloudSaveSeedCapture }> {
+    const user = await host._ensureCloudUser({ allowSignInPrompt: true });
+    if (!user) {
+        throw new Error('Authentication required');
+    }
+    await host.prepareToSeed();
+    const preEncoded = host._consumePreparedSeed?.() ?? null;
+    const seed = await captureCloudSaveSeedState(undefined, preEncoded);
+    await beforeCreate?.(seed);
+    const asset = await createPendingCloudAsset({
+        websiteBaseUrl: host._websiteBaseUrl,
+        name,
+        estimatedSeedBytes: seed.byteLength,
+        estimatedGlyphCount: seed.glyphCount
+    });
+    // The account now owns one more font.
+    host._eligibility = null;
+    return { asset, seed };
+}
+
 export function normalizeCloudComponentTransform(
     transform: unknown
 ): Record<string, unknown> {

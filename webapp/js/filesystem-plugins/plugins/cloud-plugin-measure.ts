@@ -9,17 +9,11 @@ import {
 } from '../../cloud-adapter';
 import type { EncodedShard } from '../cloud-document-set';
 import {
-    captureCloudSaveSeedState,
-    createPendingCloudAsset,
-    type CloudPreparedSeedShards
+    prepareAndCreatePendingCloudAsset,
+    type CloudPendingAssetHost
 } from './cloud-plugin-support';
 
-interface CloudPluginMeasureHost {
-    _websiteBaseUrl: string;
-    _eligibility: unknown;
-    _ensureCloudUser(options: { allowSignInPrompt: boolean }): Promise<unknown>;
-    prepareToSeed(): Promise<void>;
-    _consumePreparedSeed?(): CloudPreparedSeedShards | null;
+interface CloudPluginMeasureHost extends CloudPendingAssetHost {
     _fetchRoomToken(
         assetId: string
     ): Promise<{ token: string; roomUrl: string }>;
@@ -48,29 +42,15 @@ export const cloudPluginMeasureMethods = {
         documentIds: string[];
         glyphCount: number;
     }> {
-        const user = await this._ensureCloudUser({
-            allowSignInPrompt: true
-        });
-        if (!user) {
-            throw new Error('Authentication required');
-        }
-
-        await this.prepareToSeed();
-        const preEncoded = this._consumePreparedSeed?.() ?? null;
-        const seed = await captureCloudSaveSeedState(undefined, preEncoded);
+        const { asset, seed } = await prepareAndCreatePendingCloudAsset(
+            this,
+            assetName
+        );
         const ioOptions: CloudShardIoOptions = {
             concurrency,
             transport: options?.transport
         };
-
-        const asset = await createPendingCloudAsset({
-            websiteBaseUrl: this._websiteBaseUrl,
-            name: assetName,
-            estimatedSeedBytes: seed.byteLength,
-            estimatedGlyphCount: seed.glyphCount
-        });
         const assetId = asset.id;
-        this._eligibility = null;
         let seeder: CloudAdapter | null = null;
         try {
             const { token, roomUrl } = await this._fetchRoomToken(assetId);

@@ -283,6 +283,21 @@ function adjustGlyphRestingColor(color: string, deltaPercent: number): string {
     return `rgba(${r}, ${g}, ${b}, ${a})`;
 }
 
+export interface RendererThemePalette {
+    isDark: boolean;
+    backgroundPrimary: string;
+    backgroundEditorSidebar: string;
+    textPrimary: string;
+    textSecondary: string;
+    textMuted: string;
+    accentYellow: string;
+    accentGreen: string;
+    accentRed: string;
+    accentMagenta: string;
+    kerningAccentFirst: string;
+    kerningAccentSecond: string;
+}
+
 export class GlyphCanvasRenderer {
     canvas: HTMLCanvasElement;
     ctx: CanvasRenderingContext2D;
@@ -301,6 +316,44 @@ export class GlyphCanvasRenderer {
         string,
         Array<{ name: string; x: number; y: number }>
     >();
+    private _themeCacheKey: string | null = null;
+    private _themePalette: RendererThemePalette | null = null;
+    private _frameThemePalette: RendererThemePalette | null = null;
+
+    getThemePalette(): RendererThemePalette {
+        const themeKey =
+            document.documentElement.getAttribute('data-theme') ?? 'dark';
+        if (this._themePalette && this._themeCacheKey === themeKey) {
+            return this._themePalette;
+        }
+        const style = getComputedStyle(document.documentElement);
+        const read = (name: string): string =>
+            style.getPropertyValue(name).trim();
+        this._themeCacheKey = themeKey;
+        this._themePalette = {
+            isDark: themeKey !== 'light',
+            backgroundPrimary: read('--background-primary'),
+            backgroundEditorSidebar: read('--background-editor-sidebar'),
+            textPrimary: read('--text-primary'),
+            textSecondary: read('--text-secondary'),
+            textMuted: read('--text-muted'),
+            accentYellow: read('--accent-yellow'),
+            accentGreen: read('--accent-green'),
+            accentRed: read('--accent-red'),
+            accentMagenta: read('--accent-magenta'),
+            kerningAccentFirst: read('--kerning-accent-first'),
+            kerningAccentSecond: read('--kerning-accent-second')
+        };
+        return this._themePalette;
+    }
+
+    private getActiveThemePalette(): RendererThemePalette {
+        return this._frameThemePalette ?? this.getThemePalette();
+    }
+
+    private isDarkTheme(): boolean {
+        return this.getActiveThemePalette().isDark;
+    }
 
     /**
      *
@@ -354,8 +407,8 @@ export class GlyphCanvasRenderer {
         this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 
         // Fill background (different color based on focus state)
-        // Get computed CSS variable values
-        const computedStyle = getComputedStyle(document.documentElement);
+        const palette = this.getThemePalette();
+        this._frameThemePalette = palette;
 
         // Check if the editor view has the 'focused' class
         const isEditorViewFocused = isViewFocused('view-editor');
@@ -365,14 +418,10 @@ export class GlyphCanvasRenderer {
             this.ctx.fillStyle = advertisingBackground;
         } else if (isEditorViewFocused) {
             // Active/focused background (same as .view.focused)
-            this.ctx.fillStyle = computedStyle
-                .getPropertyValue('--background-primary')
-                .trim();
+            this.ctx.fillStyle = palette.backgroundPrimary;
         } else {
             // Inactive background (same as editor sidebar)
-            this.ctx.fillStyle = computedStyle
-                .getPropertyValue('--background-editor-sidebar')
-                .trim();
+            this.ctx.fillStyle = palette.backgroundEditorSidebar;
         }
         this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
         this.ctx.restore();
@@ -455,6 +504,7 @@ export class GlyphCanvasRenderer {
 
         // Draw UI overlay (zoom level, etc.)
         this.drawUIOverlay();
+        this._frameThemePalette = null;
     }
 
     private getStackPreviewEasedProgress(): number {
@@ -783,8 +833,7 @@ export class GlyphCanvasRenderer {
         this.glyphCanvas.glyphBounds = [];
 
         // Use black on white or white on black based on theme
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const colors = isDarkTheme
             ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
             : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -1018,9 +1067,8 @@ export class GlyphCanvasRenderer {
         const centerX = glyphX + Math.max(advance, 1) / 2;
         const centerY = glyphY + (band.lowest + band.highest) / 2;
         const color =
-            getComputedStyle(document.documentElement)
-                .getPropertyValue('--text-muted')
-                .trim() || 'rgba(128, 128, 128, 0.9)';
+            this.getActiveThemePalette().textMuted ||
+            'rgba(128, 128, 128, 0.9)';
 
         this.ctx.save();
         this.ctx.translate(centerX, centerY);
@@ -1048,8 +1096,7 @@ export class GlyphCanvasRenderer {
         drawState: FeatureChangeDrawState,
         colors: any
     ): void {
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const inEditMode =
             this.glyphCanvas.outlineEditor.active &&
             !this.glyphCanvas.outlineEditor.isPreviewMode;
@@ -1278,9 +1325,7 @@ export class GlyphCanvasRenderer {
         const topY = Math.max(...metricValues) + this.getActiveLineBaselineY();
         const bottomY =
             Math.min(...metricValues) + this.getActiveLineBaselineY();
-        const accentYellow = getComputedStyle(document.documentElement)
-            .getPropertyValue('--accent-yellow')
-            .trim();
+        const accentYellow = this.getActiveThemePalette().accentYellow;
 
         this.ctx.save();
         this.ctx.fillStyle = accentYellow;
@@ -1345,8 +1390,7 @@ export class GlyphCanvasRenderer {
         const topY = Math.max(...extentValues) + baselineY;
         const bottomY = Math.min(...extentValues) + baselineY;
 
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const colors = isDarkTheme
             ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
             : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -1608,13 +1652,9 @@ export class GlyphCanvasRenderer {
             return;
         }
 
-        const computedStyle = getComputedStyle(document.documentElement);
-        const positiveColor = computedStyle
-            .getPropertyValue('--accent-green')
-            .trim();
-        const negativeColor = computedStyle
-            .getPropertyValue('--accent-red')
-            .trim();
+        const palette = this.getActiveThemePalette();
+        const positiveColor = palette.accentGreen;
+        const negativeColor = palette.accentRed;
         const markerHeight = 20;
 
         this.ctx.save();
@@ -1693,8 +1733,7 @@ export class GlyphCanvasRenderer {
         offsetX: number = 0,
         offsetY: number = 0
     ): void {
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const colors = isDarkTheme
             ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
             : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -2026,20 +2065,13 @@ export class GlyphCanvasRenderer {
      * (second = orange/left, first = blue/right).
      */
     private getSidebearingAccentColors(): { left: string; right: string } {
-        const computed = getComputedStyle(document.documentElement);
-        const left = computed
-            .getPropertyValue('--kerning-accent-second')
-            .trim();
-        const right = computed
-            .getPropertyValue('--kerning-accent-first')
-            .trim();
-        const fallback =
-            document.documentElement.getAttribute('data-theme') === 'light'
-                ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT.SIDEBEARING_SELECTED
-                : APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK.SIDEBEARING_SELECTED;
+        const palette = this.getActiveThemePalette();
+        const fallback = !palette.isDark
+            ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT.SIDEBEARING_SELECTED
+            : APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK.SIDEBEARING_SELECTED;
         return {
-            left: left || fallback,
-            right: right || fallback
+            left: palette.kerningAccentSecond || fallback,
+            right: palette.kerningAccentFirst || fallback
         };
     }
 
@@ -2423,17 +2455,14 @@ export class GlyphCanvasRenderer {
     }
 
     private getSubtractionStrokeColor(): string {
-        const accent = getComputedStyle(document.documentElement)
-            .getPropertyValue('--accent-magenta')
-            .trim();
-        return withColorAlpha(accent, 0.85);
+        return withColorAlpha(this.getActiveThemePalette().accentMagenta, 0.85);
     }
 
     private getSubtractionFillColor(): string {
-        const accent = getComputedStyle(document.documentElement)
-            .getPropertyValue('--accent-magenta')
-            .trim();
-        return withColorAlpha(accent, getPathFillOpacity());
+        return withColorAlpha(
+            this.getActiveThemePalette().accentMagenta,
+            getPathFillOpacity()
+        );
     }
 
     private subtractionOutlineDash(invScale: number): number[] {
@@ -3187,8 +3216,7 @@ export class GlyphCanvasRenderer {
         const x = xPosition + xOffset;
         const y = layout.yOffset;
         const invScale = this.chromeInvScale();
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
 
         this.ctx.save();
         this.ctx.translate(x, y);
@@ -3817,9 +3845,7 @@ export class GlyphCanvasRenderer {
 
         this.ctx.save();
         this.ctx.globalAlpha *= 0.35;
-        this.ctx.strokeStyle = getComputedStyle(
-            document.documentElement
-        ).getPropertyValue('--accent-yellow');
+        this.ctx.strokeStyle = this.getActiveThemePalette().accentYellow;
         this.ctx.lineWidth = 1.5 * invScale;
         ghostPaths.forEach((path) => {
             if (path.nodes.length === 0) {
@@ -3843,8 +3869,7 @@ export class GlyphCanvasRenderer {
         drawnDuplicateNodeWarningKeys: Set<string> | null = null
     ) {
         const invScale = this.chromeInvScale();
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         console.log(
             '[Renderer]',
             'Drawing shape',
@@ -4684,8 +4709,7 @@ export class GlyphCanvasRenderer {
         }
 
         const invScale = this.chromeInvScale();
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
 
         this.ctx.save();
         this.ctx.fillStyle = isDarkTheme
@@ -4717,8 +4741,7 @@ export class GlyphCanvasRenderer {
         // Debug HUD (top left of the drawing slot) — development only;
         // skip in test mode for screenshot diffs
         if (window.isDevelopment?.() && !window.isTestMode?.()) {
-            const isDarkTheme =
-                document.documentElement.getAttribute('data-theme') !== 'light';
+            const isDarkTheme = this.isDarkTheme();
             this.ctx.fillStyle = isDarkTheme
                 ? 'rgba(255, 255, 255, 0.7)'
                 : 'rgba(0, 0, 0, 0.7)';
@@ -4751,12 +4774,9 @@ export class GlyphCanvasRenderer {
             rect.width > 0 &&
             rect.height > 0
         ) {
-            const computedStyle = getComputedStyle(document.documentElement);
             const cssToCanvas = this.canvas.width / rect.width;
             this.ctx.save();
-            this.ctx.strokeStyle = computedStyle
-                .getPropertyValue('--text-muted')
-                .trim();
+            this.ctx.strokeStyle = this.getActiveThemePalette().textMuted;
             this.ctx.globalAlpha = 0.35;
             this.ctx.lineWidth = 1 * cssToCanvas;
             this.ctx.setLineDash([8 * cssToCanvas, 5 * cssToCanvas]);
@@ -4771,8 +4791,7 @@ export class GlyphCanvasRenderer {
 
         // Draw crosshair or a user-defined line when the measurement key is pressed in editing mode
         if (this.glyphCanvas.measurementTool.shouldDrawVisuals()) {
-            const isDarkTheme =
-                document.documentElement.getAttribute('data-theme') !== 'light';
+            const isDarkTheme = this.isDarkTheme();
             const colors = isDarkTheme
                 ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
                 : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -4856,13 +4875,9 @@ export class GlyphCanvasRenderer {
 
                 this.ctx.save();
                 this.ctx.globalAlpha = this.glyphCanvas.previewChromeOpacity;
-                const labelStyle = getComputedStyle(document.documentElement);
-                const labelBackground = labelStyle
-                    .getPropertyValue('--background-primary')
-                    .trim();
-                const labelText = labelStyle
-                    .getPropertyValue('--text-primary')
-                    .trim();
+                const labelPalette = this.getActiveThemePalette();
+                const labelBackground = labelPalette.backgroundPrimary;
+                const labelText = labelPalette.textPrimary;
                 const dragLabelFont =
                     '18px system-ui, -apple-system, sans-serif';
                 const drawDragDistanceLabel = (
@@ -5241,8 +5256,7 @@ export class GlyphCanvasRenderer {
             return;
         }
 
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const colors = isDarkTheme
             ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
             : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -5577,8 +5591,7 @@ export class GlyphCanvasRenderer {
         }
 
         // Get color from settings
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const colors = isDarkTheme
             ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
             : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -5747,8 +5760,7 @@ export class GlyphCanvasRenderer {
         orientation: 'horizontal' | 'vertical',
         placeBelow: boolean = false
     ) {
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const colors = isDarkTheme
             ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
             : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -6000,16 +6012,13 @@ export class GlyphCanvasRenderer {
             isDragging || this.glyphCanvas.textModeKerningHandleHovered;
         // Same colours as the kerning overlay: green for positive, red for
         // negative values, neutral without kerning.
-        const computedStyle = getComputedStyle(document.documentElement);
-        const accent = computedStyle
-            .getPropertyValue(
-                handle.value > 0
-                    ? '--accent-green'
-                    : handle.value < 0
-                      ? '--accent-red'
-                      : '--text-secondary'
-            )
-            .trim();
+        const palette = this.getActiveThemePalette();
+        const accent =
+            handle.value > 0
+                ? palette.accentGreen
+                : handle.value < 0
+                  ? palette.accentRed
+                  : palette.textSecondary;
         const fillAlpha =
             APP_SETTINGS.OUTLINE_EDITOR.SIDEBEARING_HANDLE_FILL_ALPHA;
         const fillColor = isDragging
@@ -6050,8 +6059,7 @@ export class GlyphCanvasRenderer {
         const opacity = this.glyphCanvas.isFocused ? 0.8 : 0.3;
 
         // Use dark cursor for light theme, white cursor for dark theme
-        const isLightTheme =
-            document.documentElement.getAttribute('data-theme') === 'light';
+        const isLightTheme = !this.isDarkTheme();
         const cursorColor = isLightTheme
             ? `rgba(0, 0, 0, ${opacity})`
             : `rgba(255, 255, 255, ${opacity})`;
@@ -6086,8 +6094,7 @@ export class GlyphCanvasRenderer {
         // Clear glyph bounds for hit testing
         this.glyphCanvas.glyphBounds = [];
 
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const colors = isDarkTheme
             ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
             : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -6316,8 +6323,7 @@ export class GlyphCanvasRenderer {
             this.glyphCanvas.mouseY
         );
 
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const colors = isDarkTheme
             ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
             : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
@@ -6777,8 +6783,7 @@ export class GlyphCanvasRenderer {
 
         if (guideLines.length > 0) {
             const invScale = this.chromeInvScale();
-            const isDarkTheme =
-                document.documentElement.getAttribute('data-theme') !== 'light';
+            const isDarkTheme = this.isDarkTheme();
 
             this.ctx.save();
             this.ctx.strokeStyle = isDarkTheme
@@ -6954,8 +6959,7 @@ export class GlyphCanvasRenderer {
     }
 
     private drawStackPreviewDrawingHighlight(node: any): void {
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const animator = this.glyphCanvas.stackPreviewAnimator;
         const highlightFade =
             animator.isAnimating && animator.isReversing
@@ -7069,8 +7073,7 @@ export class GlyphCanvasRenderer {
         if (!drawingData || !drawingData.shapes) return;
 
         const invScale = this.chromeInvScale();
-        const isDarkTheme =
-            document.documentElement.getAttribute('data-theme') !== 'light';
+        const isDarkTheme = this.isDarkTheme();
         const isAutomaticComponentDrawing =
             isAutomaticallyAlignedComponentDrawing(drawingData);
 
@@ -7252,10 +7255,9 @@ export class GlyphCanvasRenderer {
 
         // Stroke all explicit component paths so manual and automatic components
         // stay visually distinct from neighboring inactive glyph fills.
-        const placeholderStroke =
-            document.documentElement.getAttribute('data-theme') !== 'light'
-                ? 'rgba(230, 230, 230, 0.95)'
-                : 'rgba(60, 60, 60, 0.95)';
+        const placeholderStroke = this.isDarkTheme()
+            ? 'rgba(230, 230, 230, 0.95)'
+            : 'rgba(60, 60, 60, 0.95)';
         outlineShapes.forEach(
             ({ nodes, transform, closed, subtract, placeholder }) => {
                 this.ctx.save();

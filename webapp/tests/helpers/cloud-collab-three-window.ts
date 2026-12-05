@@ -61,7 +61,9 @@ export async function dumpCloudGlyphSync(
                         queuedOutbound:
                             adapter?._pendingOutboundPackets?.length ?? null,
                         pendingAcks:
-                            adapter?._outboundAckSentAtBySeq?.size ?? null,
+                            adapter?.outboundInFlightAckCount ??
+                            adapter?._outboundInFlightAcks?.size ??
+                            0,
                         appliedLogId: adapter?._appliedLogId ?? null,
                         lastInboundAt: adapter?._lastInboundMessageAt ?? null,
                         terminalError:

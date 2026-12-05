@@ -2722,24 +2722,27 @@ export class FontCompilation {
             }
         };
 
-        const wrappedResolve = (value: any) => {
-            clearRequestTimeout();
-            const isCurrentEpoch =
-                mutationEpoch === this._workerDocCacheState.epoch &&
-                mutationReplaceEpoch === this._workerDocCacheState.replaceEpoch;
+        const settleStoreFontJsonState = (succeeded: boolean) => {
             if (
-                isCurrentEpoch &&
+                mutationEpoch === this._workerDocCacheState.epoch &&
+                mutationReplaceEpoch ===
+                    this._workerDocCacheState.replaceEpoch &&
                 messageType === 'storeFontJson' &&
                 this._storeFontJsonState.kind === 'storing' &&
                 this._storeFontJsonState.requestId === requestId
             ) {
-                this._storeFontJsonState = storeFontJsonFingerprint
-                    ? {
-                          kind: 'stored',
-                          fingerprint: storeFontJsonFingerprint
-                      }
+                const nextFp = succeeded
+                    ? storeFontJsonFingerprint
+                    : this._storeFontJsonState.lastStoredFingerprint;
+                this._storeFontJsonState = nextFp
+                    ? { kind: 'stored', fingerprint: nextFp }
                     : { kind: 'idle' };
             }
+        };
+
+        const wrappedResolve = (value: any) => {
+            clearRequestTimeout();
+            settleStoreFontJsonState(true);
             if (documentMutationType) {
                 this.completeWorkerDocumentMutation(
                     documentMutationType,
@@ -2750,7 +2753,9 @@ export class FontCompilation {
                 );
             } else if (
                 messageType === 'clearCache' &&
-                isCurrentEpoch &&
+                mutationEpoch === this._workerDocCacheState.epoch &&
+                mutationReplaceEpoch ===
+                    this._workerDocCacheState.replaceEpoch &&
                 this._workerDocCacheState.kind === 'poisoned'
             ) {
                 this._workerDocCacheState = {
@@ -2764,20 +2769,7 @@ export class FontCompilation {
 
         const wrappedReject = (reason?: any) => {
             clearRequestTimeout();
-            const isCurrentEpoch =
-                mutationEpoch === this._workerDocCacheState.epoch &&
-                mutationReplaceEpoch === this._workerDocCacheState.replaceEpoch;
-            if (
-                isCurrentEpoch &&
-                messageType === 'storeFontJson' &&
-                this._storeFontJsonState.kind === 'storing' &&
-                this._storeFontJsonState.requestId === requestId
-            ) {
-                const prev = this._storeFontJsonState.lastStoredFingerprint;
-                this._storeFontJsonState = prev
-                    ? { kind: 'stored', fingerprint: prev }
-                    : { kind: 'idle' };
-            }
+            settleStoreFontJsonState(false);
             if (documentMutationType) {
                 this.failWorkerDocumentMutation(
                     mutationEpoch,

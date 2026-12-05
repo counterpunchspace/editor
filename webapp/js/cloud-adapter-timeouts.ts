@@ -31,7 +31,10 @@ export interface CloudAdapterTimeoutHost {
     _lastInboundMessageAt: number;
     _lastReconnectReason: string | null;
     _outboundAckTimer: ReturnType<typeof setTimeout> | null;
-    _outboundAckSentAtBySeq: Map<number, number>;
+    _outboundInFlightAcks: Map<
+        number,
+        { transactionIds: string[]; sentAt: number }
+    >;
     _clearReconnectTimer?(): void;
     _stopLiveness(): void;
     _clearAuthenticationTimeout(): void;
@@ -201,21 +204,25 @@ export const cloudAdapterTimeoutMethods = {
         delayOverrideMs?: number
     ): void {
         this._clearOutboundAckTimeout();
-        const oldestPendingEntry = this._outboundAckSentAtBySeq
+        const oldestPendingEntry = this._outboundInFlightAcks
             .entries()
             .next().value;
         if (!oldestPendingEntry) {
             return;
         }
 
-        const [seq, sentAt] = oldestPendingEntry as [number, number];
+        const [seq, entry] = oldestPendingEntry as [
+            number,
+            { transactionIds: string[]; sentAt: number }
+        ];
         const delayMs = Math.max(
             0,
-            delayOverrideMs ?? OUTBOUND_ACK_TIMEOUT_MS - (Date.now() - sentAt)
+            delayOverrideMs ??
+                OUTBOUND_ACK_TIMEOUT_MS - (Date.now() - entry.sentAt)
         );
         this._outboundAckTimer = setTimeout(() => {
             this._outboundAckTimer = null;
-            if (!this._outboundAckSentAtBySeq.has(seq)) {
+            if (!this._outboundInFlightAcks.has(seq)) {
                 this._armOutboundAckTimeout();
                 return;
             }
@@ -255,16 +262,12 @@ export const cloudAdapterTimeoutMethods = {
         ) {
             return;
         }
-        if (!this._outboundAckSentAtBySeq.has(seq)) {
+        const entry = this._outboundInFlightAcks.get(seq);
+        if (!entry || typeof entry.sentAt !== 'number') {
             this._armOutboundAckTimeout();
             return;
         }
-
-        const sentAt = this._outboundAckSentAtBySeq.get(seq);
-        if (typeof sentAt !== 'number') {
-            this._armOutboundAckTimeout();
-            return;
-        }
+        const sentAt = entry.sentAt;
 
         const ackAgeMs = Date.now() - sentAt;
         const inboundActivitySeen = this._lastInboundMessageAt > sentAt;

@@ -1546,97 +1546,81 @@ describe('FontManager editing subset inclusion', () => {
         );
     }
 
-    test('validateBabelfontDataForRust preserves DefaultForMaster layer ids instead of rewriting them', () => {
-        const fontData = cloneJson(fontManager.currentFont.babelfontData);
-        fontData.glyphs[0].name = 'a';
-        fontData.glyphs[0].layers[0].id = 'temp-layer-id';
-        const stationId = fontData.masters[0].id;
-        fontData.glyphs[0].layers[0].master = {
-            type: 'DefaultForMaster',
-            master: stationId
-        };
-
-        const validatedData = cloneJson(fontData);
-        // Validation reads a parsed copy; it never repairs the font.
-        expect(() =>
-            fontManager['validateBabelfontDataForRust'](validatedData, true)
-        ).not.toThrow();
-
-        expect(fontData.glyphs[0].layers[0].id).toBe('temp-layer-id');
-        expect(fontData.glyphs[0].layers[0].master).toEqual({
-            type: 'DefaultForMaster',
-            master: stationId
+    test('FG-2: stageLinkedLivePreviewOverlay clears fused preview state and drains pending worker cache updates', async () => {
+        const order = [];
+        let releaseCacheUpdate;
+        const pendingCacheUpdate = new Promise((resolve) => {
+            releaseCacheUpdate = () => {
+                order.push('cache-update-settled');
+                resolve();
+            };
         });
-    });
-
-    test('validateBabelfontDataForRust rejects missing layer widths instead of synthesizing zero', () => {
-        const fontData = cloneJson(fontManager.currentFont.babelfontData);
-        delete fontData.glyphs[0].layers[0].width;
-
-        expect(() =>
-            fontManager['validateBabelfontDataForRust'](fontData, true)
-        ).toThrow(/invalid width/);
-    });
-
-    test('validateBabelfontDataForRust rejects legacy string path nodes', () => {
-        const fontData = cloneJson(fontManager.currentFont.babelfontData);
-        fontData.glyphs[0].layers[0].shapes = [
-            { nodes: '12345 67890 m', closed: false }
-        ];
-
-        expect(() =>
-            fontManager['validateBabelfontDataForRust'](fontData, true)
-        ).toThrow(
-            /Path shape nodes must be an array before compile validation/
-        );
-    });
-
-    test('validateBabelfontDataForRust accepts object-shaped master kerning', () => {
-        const fontData = cloneJson(fontManager.currentFont.babelfontData);
-        fontData.masters[0].kerning = {
-            'A:V': -80,
-            'A:@RightGroup': -60
-        };
-
-        const validatedData = cloneJson(fontData);
-        fontManager['validateBabelfontDataForRust'](validatedData, true);
-
-        expect(validatedData.masters[0].kerning).toEqual({
-            'A:V': -80,
-            'A:@RightGroup': -60
-        });
-    });
-
-    test('validateBabelfontDataForRust accepts cloud catalog codepoint sets', () => {
-        const fontData = cloneJson(fontManager.currentFont.babelfontData);
-        fontData.glyphCatalog = {
-            'glyph-a': {
-                glyphId: 'glyph-a',
-                name: 'A',
-                codepoints: { 65: true },
-                latestGlyphRevision: '0',
-                exported: true,
-                deleted: false,
-                generation: 0
+        fontManager.workerCacheUpdatePromise = pendingCacheUpdate;
+        fontManager._fusedPreviewOverlayState = {
+            kind: 'staged',
+            overlay: {
+                layerUpdates: [],
+                changedGlyphs: ['a'],
+                nonGlyphChangeHints: [],
+                layerTargets: [],
+                invalidateLayoutClosure: false
             }
         };
+        const submitSpy = jest
+            .spyOn(fontManager, 'submitDrawingUpdatesToWorkerPreview')
+            .mockImplementation(async () => {
+                order.push('submit-linked-preview');
+                return true;
+            });
 
-        const validatedData = cloneJson(fontData);
-        fontManager['validateBabelfontDataForRust'](validatedData, true);
-
-        expect(validatedData.glyphCatalog['glyph-a'].codepoints).toEqual({
-            65: true
+        const stagePromise = fontManager.stageLinkedLivePreviewOverlay([
+            {
+                glyphName: 'a',
+                layerId: 'layer-1',
+                layerData: { width: 500, shapes: [] }
+            }
+        ]);
+        expect(fontManager._fusedPreviewOverlayState).toEqual({
+            kind: 'empty'
         });
+        expect(submitSpy).not.toHaveBeenCalled();
+
+        releaseCacheUpdate();
+        fontManager.workerCacheUpdatePromise = null;
+        await expect(stagePromise).resolves.toBe(true);
+        expect(order).toEqual([
+            'cache-update-settled',
+            'submit-linked-preview'
+        ]);
+        submitSpy.mockRestore();
     });
 
-    test('validateFontDataForRust does not read the font when needsValidation is false', () => {
-        const font = fontManager.currentFont;
-        const serializedFontData = jest.spyOn(font, 'serializedFontData');
+    test('CM-2: stagedLinkedPreviewState transitions cleanly on stage, consume, and clear', () => {
+        expect(fontManager.stagedLinkedPreviewState).toEqual({ kind: 'empty' });
+        fontManager._stagedLinkedPreviewState = {
+            kind: 'staged',
+            updates: [
+                {
+                    glyphName: 'a',
+                    layerId: 'layer-1',
+                    layerData: { width: 500, shapes: [] }
+                }
+            ],
+            stagedAt: performance.now()
+        };
+        expect(fontManager.stagedLinkedPreviewState.kind).toBe('staged');
+        fontManager.broadcastLinkedLivePreview(null);
+        expect(fontManager.stagedLinkedPreviewState).toEqual({ kind: 'empty' });
+    });
 
-        fontManager['validateFontDataForRust'](font, false);
-
-        expect(serializedFontData).not.toHaveBeenCalled();
-        serializedFontData.mockRestore();
+    test('CM-2: newFontCreationState guards concurrent handleNewFont invocations', async () => {
+        expect(fontManager.newFontCreationState).toEqual({ kind: 'idle' });
+        fontManager._newFontCreationState = { kind: 'creating' };
+        const dispatchSpy = jest.spyOn(window, 'dispatchEvent');
+        await fontManager.handleNewFont();
+        expect(dispatchSpy).not.toHaveBeenCalled();
+        fontManager._newFontCreationState = { kind: 'idle' };
+        dispatchSpy.mockRestore();
     });
 
     test('startup compile does not call toJSONString when the worker document is ready', async () => {
@@ -3277,28 +3261,20 @@ describe('FontManager loadFont', () => {
         expect(save_font_as_glyphs.mock.calls[0][0]).toBe(expected);
     });
 
-    test('syncs and validates the model for a compile without a whole-font string', async () => {
+    test('syncs the model for a compile without a whole-font string', async () => {
         await fontManager.loadFont(
             JSON.stringify(cloneJson(freeDrawingData)),
             '/user/intermediate_layer_on_a.glyphs',
             {}
-        );
-        const currentFont = fontManager.currentFont;
-        const serializedFontData = jest.spyOn(
-            currentFont,
-            'serializedFontData'
         );
         const toJSONString = throwOnWholeFontJson();
         try {
             expect(fontManager['syncBabelfontJsonFromCurrentModel']()).toBe(
                 true
             );
-            fontManager['validateFontDataForRust'](currentFont, true);
-            expect(serializedFontData).toHaveBeenCalledTimes(1);
             expect(toJSONString).not.toHaveBeenCalled();
         } finally {
             toJSONString.mockRestore();
-            serializedFontData.mockRestore();
         }
     });
 
@@ -5711,7 +5687,7 @@ describe('FontCompilation worker cache readiness', () => {
             expect.objectContaining({
                 type: 'compileEditingCached',
                 subsetKey: 'alef\u001fbeh',
-                layoutClosureKey: 'alef\u001fbeh\u001ekern\u001fliga'
+                layoutClosureKey: 'alef\u001fbeh\u001e'
             })
         );
     });
@@ -5732,7 +5708,7 @@ describe('FontCompilation worker cache readiness', () => {
             expect.objectContaining({
                 type: 'compileEditingCached',
                 subsetGlyphs: ['o', 'odieresis'],
-                layoutClosureKey: 'o\u001fodieresis\u001ekern',
+                layoutClosureKey: 'o\u001fodieresis\u001e',
                 _compileSource: 'keyboard-outline'
             })
         );

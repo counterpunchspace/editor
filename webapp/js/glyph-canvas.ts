@@ -119,12 +119,7 @@ import {
     type ParsedClipboard,
     type PasteGlyphsDocument
 } from './clipboard';
-import {
-    addTippyBackdropSupport,
-    getOrCreateBackdrop,
-    getTheme,
-    setupMenuKeyboardNav
-} from './tippy-utils';
+import { attachCursorContextMenu, getTheme } from './tippy-utils';
 import { syncModelSidebearingEditToCanvas } from './sidebearing-utils';
 import { getUndoRedoContext } from './undo-redo-context';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
@@ -380,7 +375,7 @@ type LiveKerningPreviewSession = {
     lastPropertyPanelUpdateAt: number;
 };
 
-type LiveKerningPreviewState =
+export type LiveKerningPreviewState =
     | { kind: 'idle' }
     | {
           kind: 'awaiting-commit';
@@ -394,6 +389,43 @@ type LiveKerningPreviewState =
           commitTimer: number | null;
           fallbackTimer: number;
       };
+
+function buildTextModeKerningOperandKeys(
+    fontModel: Parameters<typeof collectOperandKerningGroupMemberships>[0],
+    firstGlyphName: string,
+    secondGlyphName: string,
+    isRTL: boolean
+): {
+    firstGroupNames: string[];
+    secondGroupNames: string[];
+    firstKeys: string[];
+    secondKeys: string[];
+} {
+    const firstGroupNames = collectOperandKerningGroupMemberships(
+        fontModel,
+        firstGlyphName,
+        'first',
+        isRTL
+    );
+    const secondGroupNames = collectOperandKerningGroupMemberships(
+        fontModel,
+        secondGlyphName,
+        'second',
+        isRTL
+    );
+    return {
+        firstGroupNames,
+        secondGroupNames,
+        firstKeys: [
+            firstGlyphName,
+            ...firstGroupNames.map((name) => `@${name}`)
+        ],
+        secondKeys: [
+            secondGlyphName,
+            ...secondGroupNames.map((name) => `@${name}`)
+        ]
+    };
+}
 
 function getTextModeKerningPairKey(
     firstKey: string,
@@ -5519,82 +5551,20 @@ class GlyphCanvas {
                 item: HTMLDivElement,
                 featureVariation: FeatureVariationGlyph
             ): void => {
-                const backdrop = getOrCreateBackdrop(
-                    'editor-feature-variation-context-menu-backdrop'
-                );
-                const tippyInstance = tippy(item, {
-                    content: buildFeatureVariationContextMenuHtml(),
-                    allowHTML: true,
-                    trigger: 'manual',
-                    interactive: true,
-                    appendTo: () => document.body,
-                    placement: 'right-start',
-                    theme: getTheme(),
-                    arrow: false,
-                    offset: [0, 4],
-                    hideOnClick: false,
-                    getReferenceClientRect: () => item.getBoundingClientRect(),
-                    onShown: (instance) => {
-                        const menu =
-                            instance.popper.querySelector('.plugin-menu');
-                        if (!menu) {
-                            return;
+                attachCursorContextMenu(item, {
+                    backdropClass:
+                        'editor-feature-variation-context-menu-backdrop',
+                    buildHtml: buildFeatureVariationContextMenuHtml,
+                    deferActionToFrame: true,
+                    onAction: async (action) => {
+                        if (action === 'edit') {
+                            await openFeatureVariationSettings(
+                                featureVariation
+                            );
+                        } else if (action === 'remove') {
+                            await removeFeatureVariation(featureVariation);
                         }
-
-                        setupMenuKeyboardNav(menu);
-                        menu.querySelectorAll('.plugin-menu-item').forEach(
-                            (menuItem) => {
-                                (menuItem as HTMLElement).onclick =
-                                    async () => {
-                                        const action =
-                                            menuItem.getAttribute(
-                                                'data-action'
-                                            );
-                                        instance.hide();
-                                        await new Promise((resolve) =>
-                                            requestAnimationFrame(resolve)
-                                        );
-                                        if (action === 'edit') {
-                                            await openFeatureVariationSettings(
-                                                featureVariation
-                                            );
-                                        } else if (action === 'remove') {
-                                            await removeFeatureVariation(
-                                                featureVariation
-                                            );
-                                        }
-                                    };
-                            }
-                        );
                     }
-                });
-
-                addTippyBackdropSupport(tippyInstance, backdrop, {
-                    targetElement: item,
-                    activeClass: 'context-menu-active'
-                });
-
-                item.addEventListener('contextmenu', (event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const mouseX = event.clientX;
-                    const mouseY = event.clientY;
-                    tippyInstance.setProps({
-                        content: buildFeatureVariationContextMenuHtml(),
-                        getReferenceClientRect: () => ({
-                            width: 0,
-                            height: 0,
-                            top: mouseY,
-                            bottom: mouseY,
-                            left: mouseX,
-                            right: mouseX,
-                            x: mouseX,
-                            y: mouseY,
-                            toJSON: () => ({})
-                        }),
-                        theme: getTheme()
-                    });
-                    tippyInstance.show();
                 });
             };
 
@@ -5806,78 +5776,16 @@ class GlyphCanvas {
             if (!isEditMode || !target.layerId) {
                 return;
             }
-
-            const backdrop = getOrCreateBackdrop(
-                'editor-drawing-list-context-menu-backdrop'
-            );
-            const tippyInstance = tippy(item, {
-                content: buildDrawingContextMenuHtml(target),
-                allowHTML: true,
-                trigger: 'manual',
-                interactive: true,
-                appendTo: () => document.body,
-                placement: 'right-start',
-                theme: getTheme(),
-                arrow: false,
-                offset: [0, 4],
-                hideOnClick: false,
-                getReferenceClientRect: () => item.getBoundingClientRect(),
-                onShown: (instance) => {
-                    const menu = instance.popper.querySelector('.plugin-menu');
-                    if (!menu) {
-                        return;
-                    }
-
-                    setupMenuKeyboardNav(menu);
-                    menu.querySelectorAll('.plugin-menu-item').forEach(
-                        (menuItem) => {
-                            (menuItem as HTMLElement).onclick = async () => {
-                                const action =
-                                    menuItem.getAttribute('data-action');
-                                const liveTarget = resolveLiveRowActionTarget(
-                                    item,
-                                    target
-                                );
-                                instance.hide();
-                                await new Promise((resolve) =>
-                                    requestAnimationFrame(resolve)
-                                );
-                                await runDrawingContextAction(
-                                    liveTarget,
-                                    action
-                                );
-                            };
-                        }
+            attachCursorContextMenu(item, {
+                backdropClass: 'editor-drawing-list-context-menu-backdrop',
+                buildHtml: () => buildDrawingContextMenuHtml(target),
+                deferActionToFrame: true,
+                onAction: async (action) => {
+                    await runDrawingContextAction(
+                        resolveLiveRowActionTarget(item, target),
+                        action
                     );
                 }
-            });
-
-            addTippyBackdropSupport(tippyInstance, backdrop, {
-                targetElement: item,
-                activeClass: 'context-menu-active'
-            });
-
-            item.addEventListener('contextmenu', (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                const mouseX = event.clientX;
-                const mouseY = event.clientY;
-                tippyInstance.setProps({
-                    content: buildDrawingContextMenuHtml(target),
-                    getReferenceClientRect: () => ({
-                        width: 0,
-                        height: 0,
-                        top: mouseY,
-                        bottom: mouseY,
-                        left: mouseX,
-                        right: mouseX,
-                        x: mouseX,
-                        y: mouseY,
-                        toJSON: () => ({})
-                    }),
-                    theme: getTheme()
-                });
-                tippyInstance.show();
             });
         };
 
@@ -8783,26 +8691,13 @@ class GlyphCanvas {
         const fontModel = fontManager.currentFont.fontModel;
         // In a right-to-left pair the first glyph kerns with its left group
         // and the second with its right group, as the LKG / RKG labels say.
-        const firstGroupNames = collectOperandKerningGroupMemberships(
-            fontModel,
-            firstGlyphName,
-            'first',
-            firstCluster.isRTL
-        );
-        const secondGroupNames = collectOperandKerningGroupMemberships(
-            fontModel,
-            secondGlyphName,
-            'second',
-            firstCluster.isRTL
-        );
-        const firstKeys = [
-            firstGlyphName,
-            ...firstGroupNames.map((name) => `@${name}`)
-        ];
-        const secondKeys = [
-            secondGlyphName,
-            ...secondGroupNames.map((name) => `@${name}`)
-        ];
+        const { firstGroupNames, secondGroupNames, firstKeys, secondKeys } =
+            buildTextModeKerningOperandKeys(
+                fontModel,
+                firstGlyphName,
+                secondGlyphName,
+                firstCluster.isRTL
+            );
         const selection = this.syncTextModeKerningSelection(
             firstKeys,
             secondKeys
@@ -9022,26 +8917,12 @@ class GlyphCanvas {
                 continue;
             }
 
-            const firstGroupNames = collectOperandKerningGroupMemberships(
+            const { firstKeys, secondKeys } = buildTextModeKerningOperandKeys(
                 fontModel,
                 firstGlyphName,
-                'first',
+                secondGlyphName,
                 firstCluster.isRTL
             );
-            const secondGroupNames = collectOperandKerningGroupMemberships(
-                fontModel,
-                secondGlyphName,
-                'second',
-                firstCluster.isRTL
-            );
-            const firstKeys = [
-                firstGlyphName,
-                ...firstGroupNames.map((name) => `@${name}`)
-            ];
-            const secondKeys = [
-                secondGlyphName,
-                ...secondGroupNames.map((name) => `@${name}`)
-            ];
             const adjacencyKey = getTextModeKerningAdjacencyKey(
                 firstCluster,
                 secondCluster
@@ -9645,6 +9526,10 @@ class GlyphCanvas {
         this.scheduleCoalescedLiveKerningPreview(session);
     }
 
+    get liveKerningPreviewState(): LiveKerningPreviewState {
+        return this._liveKerningPreview;
+    }
+
     hasActiveLiveKerningPreview(): boolean {
         return (
             this._liveKerningPreview.kind !== 'idle' ||
@@ -9656,7 +9541,7 @@ class GlyphCanvas {
         this.commitLiveKerningPreview();
     }
 
-    cancelLiveKerningPreview(): void {
+    cancelLiveKerningPreview(options?: { clearOverlay?: boolean }): void {
         const state = this._liveKerningPreview;
         if (state.kind === 'idle') {
             return;
@@ -9668,6 +9553,9 @@ class GlyphCanvas {
             window.clearTimeout(state.fallbackTimer);
         }
         this._liveKerningPreview = { kind: 'idle' };
+        if (options?.clearOverlay !== false) {
+            fontManager.clearLiveDragPreview?.({ notifyPeers: false });
+        }
     }
 
     private commitLiveKerningPreview(): void {
@@ -9676,29 +9564,61 @@ class GlyphCanvas {
             return;
         }
         const { session } = state;
-        this.cancelLiveKerningPreview();
+        this.cancelLiveKerningPreview({ clearOverlay: false });
 
         const finalValue = session.targetValue;
-        // Commit one authoritative Yjs transaction + full subsetted fontc
-        // catch-up compile (compileEditType: null) so the worker clears its
-        // transient kerning overlay and verifies 100% full-compile parity.
-        this.writeTextModeKerningPairValue(
-            session.station,
+        const storedKerning = (
+            session.isRTL
+                ? session.station.kerning_rtl
+                : session.station.kerning
+        ) as KerningContainer | undefined;
+        const storedValue = getKerningPairValue(
+            storedKerning,
             session.firstKey,
-            session.secondKey,
-            finalValue,
-            session.isRTL,
-            { fullCatchUpCompile: true }
+            session.secondKey
         );
-        if (session.focusCanvas) {
-            const active = document.activeElement as HTMLElement | null;
-            if (active && this.propertyPanel?.contains(active)) {
-                active.blur();
+        const revertOverlayToAuthoritative = (): void => {
+            fontManager.clearLiveDragPreview?.({ notifyPeers: false });
+            fontManager.currentFont?.requestRecompileWithoutDataChange?.({
+                compileContext: {
+                    changeSource: 'kerning-preview-revert',
+                    editType: null,
+                    dataFreshnessMode: 'authoritative-worker-yjs'
+                }
+            });
+            window.autoCompileManager?.checkAndSchedule?.();
+        };
+
+        try {
+            if (storedValue === finalValue) {
+                revertOverlayToAuthoritative();
+            } else {
+                // Commit one authoritative Yjs transaction + full subsetted fontc
+                // catch-up compile (compileEditType: null) so the worker clears its
+                // transient kerning overlay and verifies 100% full-compile parity.
+                this.writeTextModeKerningPairValue(
+                    session.station,
+                    session.firstKey,
+                    session.secondKey,
+                    finalValue,
+                    session.isRTL,
+                    { fullCatchUpCompile: true }
+                );
             }
-        }
-        this.updatePropertyPanel();
-        if (session.focusCanvas) {
-            this.focusCanvasForTextModeKerning();
+        } catch (error) {
+            revertOverlayToAuthoritative();
+            throw error;
+        } finally {
+            if (session.focusCanvas) {
+                const active = document.activeElement as HTMLElement | null;
+                if (active && this.propertyPanel?.contains(active)) {
+                    active.blur();
+                }
+            }
+            this.updatePropertyPanel();
+            if (session.focusCanvas) {
+                this.focusCanvasForTextModeKerning();
+            }
         }
     }
 

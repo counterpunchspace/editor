@@ -1937,28 +1937,27 @@ const PRE_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
     unloadYdocDocuments: handleUnloadYdocDocumentsMessage,
     applyYjsUpdate: handleApplyYjsUpdateMessage,
     applyPreviewDrawingOverlay: handleApplyPreviewDrawingOverlayMessage,
-    clearPreviewDrawingOverlay: (ctx) => {
-        const { id } = ctx.data;
-        try {
-            if (isWasmInitialized()) {
-                clear_preview_layer_overlay();
+    clearPreviewDrawingOverlay: (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName: 'font.worker.clearPreviewDrawingOverlay',
+                errorMode: 'typed',
+                errorExtra: { success: false },
+                errorLogLabel: 'clearPreviewDrawingOverlay error'
+            },
+            () => {
+                if (isWasmInitialized()) {
+                    clear_preview_layer_overlay();
+                }
+                resetPreviewOverlaySentinels();
+                self.postMessage({
+                    id: ctx.data.id,
+                    type: 'clearPreviewDrawingOverlay',
+                    success: true
+                });
             }
-            resetPreviewOverlaySentinels();
-            self.postMessage({
-                id,
-                type: 'clearPreviewDrawingOverlay',
-                success: true
-            });
-        } catch (e: any) {
-            console.error(
-                '[Fontc Worker] clearPreviewDrawingOverlay error:',
-                e
-            );
-            postTypedWorkerError(id, 'clearPreviewDrawingOverlay', e, {
-                success: false
-            });
-        }
-    },
+        ),
     clearCache: (ctx) =>
         runWorkerHandler(
             ctx,

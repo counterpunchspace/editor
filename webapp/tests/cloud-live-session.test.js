@@ -2146,6 +2146,10 @@ describe('CloudLiveSession', () => {
         ];
         session._ensureWalLoaded = async () => {};
         session._wal.replayableRecords = () => rows;
+        Object.defineProperty(session._wal, 'unacknowledgedCount', {
+            get: () => rows.length,
+            configurable: true
+        });
         const acknowledgeMany = jest.fn();
         session._wal.acknowledgeMany = acknowledgeMany;
         session._wal.acknowledge = acknowledgeMany;

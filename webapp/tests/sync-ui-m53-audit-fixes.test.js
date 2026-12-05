@@ -1,0 +1,426 @@
+/**
+ * Cycle 53 Sync, Model & UI audit tests (`SY-1`..`SY-5` + `FG-1`):
+ * - SY-1: shape-index vs path-index resolution in `closeOpenPathByMerge` and
+ *   `slideSmoothPointAlongCurve`; loud missing-shard error in `syncDrawingsFromJson`.
+ * - SY-2: `InterpolationRequestState` discriminated union & `runDeterministicRefresh`
+ *   clearing queued follow-up requests.
+ * - SY-3: unified `FontInfoManager` record-tab selection/removal with typographic quotes.
+ * - SY-4: unified `PatchSyncEngine` drawing-sync & history-overlap helpers.
+ * - SY-5: `GlyphCanvasRenderer` per-theme CSS palette cache & invalidation.
+ * - FG-1: `liveKerningPreviewState`, `cancelLiveKerningPreview({ clearOverlay })`,
+ *   and `commitLiveKerningPreview()` no-op/error authoritative overlay revert.
+ */
+
+const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
+const { GlyphCanvasRenderer } = require('../js/glyph-canvas/renderer');
+const { GlyphCanvas } = require('../js/glyph-canvas');
+const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const fontManagerModule = require('../js/font-manager');
+const fontManager = fontManagerModule.default ?? fontManagerModule.fontManager;
+const fontInterpolationModule = require('../js/font-interpolation');
+const fontInterpolation =
+    fontInterpolationModule.default ??
+    fontInterpolationModule.fontInterpolation;
+
+describe('SY-1: OutlineEditor mixed component+path shapeIndex→pathIndex & sharded syncDrawingsFromJson', () => {
+    test('closeOpenPathByMerge closes pathIndex 0 (not pathIndex 1) when shapeIndex 0 is a component', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        const path0 = {
+            closed: false,
+            _closeOpenPathByMerge: jest.fn(() => {
+                path0.closed = true;
+                return true;
+            }),
+            toJSON: () => ({
+                closed: true,
+                nodes: [{ x: 0, y: 0, nodetype: 'Line' }]
+            })
+        };
+        const path1 = {
+            closed: false,
+            _closeOpenPathByMerge: jest.fn(() => true),
+            toJSON: () => ({
+                closed: false,
+                nodes: [{ x: 10, y: 10, nodetype: 'Line' }]
+            })
+        };
+        const linkedPath0 = {
+            closed: false,
+            _closeOpenPathByMerge: jest.fn(() => {
+                linkedPath0.closed = true;
+                return true;
+            })
+        };
+        const linkedPath1 = {
+            closed: false,
+            _closeOpenPathByMerge: jest.fn(() => true)
+        };
+        const currentDrawingModel = {
+            id: 'm1',
+            shapes: [
+                { isComponent: () => true, isPath: () => false },
+                {
+                    isComponent: () => false,
+                    isPath: () => true,
+                    asPath: () => path0
+                },
+                {
+                    isComponent: () => false,
+                    isPath: () => true,
+                    asPath: () => path1
+                }
+            ],
+            paths: [path0, path1],
+            _getLinkedDrawings: () => [
+                { id: 'm2', paths: [linkedPath0, linkedPath1] }
+            ]
+        };
+        const syncCalls = [];
+        editor.getCurrentDrawingModel = () => currentDrawingModel;
+        editor.getCurrentGlyphModel = () => ({ name: 'A' });
+        editor.getPathIndexForShapeIndex = (shapeIndex) =>
+            shapeIndex === 1 ? 0 : shapeIndex === 2 ? 1 : null;
+        editor.syncCurrentContourDataFromModel = jest.fn((pIdx, sIdx) => {
+            syncCalls.push([pIdx, sIdx]);
+        });
+        editor.getBoundingBoxCenterScreenPosition = () => null;
+        editor.recomputeMetricsKeysForGlyph = () => new Set();
+        editor.commitStructuralOutlineChange = jest.fn();
+        editor.refreshKeyedMetricsAfterStructuralEdit = jest.fn();
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.clearNonPointSelection = jest.fn();
+        editor.performHitDetection = jest.fn();
+        editor.dispatchStandaloneGlyphChanged = jest.fn();
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+
+        // shapeIndex 1 corresponds to path0 (because shapeIndex 0 is a component).
+        const ok = editor.closeOpenPathByMerge(1, true);
+        expect(ok).toBe(true);
+        expect(path0._closeOpenPathByMerge).toHaveBeenCalledTimes(1);
+        expect(linkedPath0._closeOpenPathByMerge).toHaveBeenCalledTimes(1);
+        expect(path1._closeOpenPathByMerge).not.toHaveBeenCalled();
+        expect(linkedPath1._closeOpenPathByMerge).not.toHaveBeenCalled();
+        expect(syncCalls).toEqual([[0, 1]]);
+        expect(editor.selectedPoints).toEqual([
+            { contourIndex: 1, nodeIndex: 0 }
+        ]);
+    });
+
+    test('slideSelectedSmoothPointAlongCurve syncs (pathIndex, shapeIndex) in mixed component+path drawings', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        const path0 = {
+            _slideSmoothOnCurve: jest.fn(() => ({
+                insertedNodeIndex: 2,
+                changed: true,
+                t: 0.5
+            }))
+        };
+        const currentDrawingModel = {
+            id: 'm1',
+            shapes: [
+                { isComponent: () => true, isPath: () => false },
+                {
+                    isComponent: () => false,
+                    isPath: () => true,
+                    asPath: () => path0
+                }
+            ],
+            paths: [path0],
+            _getLinkedDrawings: () => []
+        };
+        editor.selectedPoints = [{ contourIndex: 1, nodeIndex: 1 }];
+        editor.getCurrentDrawingModel = () => currentDrawingModel;
+        editor.getPathModelForContour = (shapeIndex) =>
+            shapeIndex === 1 ? path0 : null;
+        editor.getPathIndexForShapeIndex = (shapeIndex) =>
+            shapeIndex === 1 ? 0 : null;
+        editor.syncCurrentContourDataFromModel = jest.fn();
+
+        const changed = editor.slideSelectedSmoothPointAlongCurve(100, 200);
+        expect(changed).toBe(true);
+        expect(editor.syncCurrentContourDataFromModel).toHaveBeenCalledWith(
+            0,
+            1
+        );
+    });
+
+    test('PatchSyncEngine.syncDrawingsFromJson throws loudly on unloaded shard in sharded font', () => {
+        const engine = Object.create(PatchSyncEngine.prototype);
+        engine._fontJson = {
+            glyphs: [
+                { name: 'A', layers: [{ id: 'm1', width: 500, shapes: [] }] }
+            ]
+        };
+        engine._applyKind = 'local';
+        engine._isSyncing = false;
+        engine._fontHasGlyphDocuments = () => true;
+        engine._findFontJsonGlyphByName = (glyphs, name) =>
+            glyphs.find((g) => g.name === name);
+        engine._glyphMapForName = () => null;
+
+        expect(() =>
+            engine.syncDrawingsFromJson(
+                [{ glyphName: 'A', layerId: 'm1' }],
+                'Edit outline',
+                undefined,
+                undefined,
+                null,
+                undefined,
+                'keyboard-outline',
+                'keyboard-outline',
+                null
+            )
+        ).toThrow(/not loaded in this window/);
+    });
+});
+
+describe('SY-2: OutlineEditor InterpolationRequestState discriminated union', () => {
+    test('runDeterministicRefresh invalidates in-flight request AND clears queued follow-up', async () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor._interpolationRequestState = {
+            kind: 'idle',
+            generation: 0,
+            bboxCenterAnchorScreen: null
+        };
+        editor.currentGlyphName = 'A';
+        editor.isInterpolating = true;
+        editor.isDrawingSwitchAnimating = false;
+        editor.isDeterministicRefreshActive = false;
+        editor.glyphCanvas = {
+            axesManager: {
+                variationSettings: { wght: 500 },
+                isSliderActive: false,
+                isAnimating: false,
+                isLoopAnimating: false
+            },
+            textRunEditor: null,
+            render: jest.fn()
+        };
+        editor.findMatchingDrawingForActiveEdit = () => null;
+        editor.getAuthoringRootGlyphName = () => 'A';
+        editor.getRootFeatureVariationDrawingIds = () => undefined;
+        editor.hasPendingKeyboardPreviewCommit = () => false;
+        editor.applyRustDrawingData = jest.fn();
+        editor.applyBoundingBoxCenterScreenAnchor = jest.fn();
+
+        let resolveFirst;
+        const interpSpy = jest
+            .spyOn(fontInterpolation, 'interpolateGlyph')
+            .mockImplementation(
+                () =>
+                    new Promise((resolve) => {
+                        resolveFirst = resolve;
+                    })
+            );
+
+        try {
+            const firstPromise = editor.interpolateCurrentGlyph(false);
+            expect(editor.interpolationRequestState.kind).toBe('in-flight');
+            expect(editor.currentInterpolationId).toBe(1);
+
+            // Queue a follow-up while first is in flight.
+            await editor.interpolateCurrentGlyph(true);
+            expect(editor.interpolationRequestState).toMatchObject({
+                kind: 'in-flight',
+                generation: 1,
+                queued: { force: true }
+            });
+
+            // Deterministic refresh bumps generation AND clears the queued follow-up.
+            await editor.runDeterministicRefresh(async () => {
+                expect(editor.interpolationRequestState).toMatchObject({
+                    kind: 'in-flight',
+                    generation: 2,
+                    queued: null
+                });
+            });
+
+            // Resolving the stale first request must NOT launch a second interpolateGlyph call.
+            resolveFirst({ width: 500, shapes: [] });
+            await firstPromise;
+
+            expect(interpSpy).toHaveBeenCalledTimes(1);
+            expect(editor.interpolationRequestState.kind).toBe('idle');
+            expect(editor.applyRustDrawingData).not.toHaveBeenCalled();
+        } finally {
+            interpSpy.mockRestore();
+        }
+    });
+});
+
+describe('SY-5: GlyphCanvasRenderer CSS theme palette caching', () => {
+    test('caches getComputedStyle across calls and invalidates on data-theme switch', () => {
+        const renderer = Object.create(GlyphCanvasRenderer.prototype);
+        renderer._themeCacheKey = null;
+        renderer._themePalette = null;
+        renderer._frameThemePalette = null;
+
+        document.documentElement.setAttribute('data-theme', 'dark');
+        const styleSpy = jest
+            .spyOn(window, 'getComputedStyle')
+            .mockReturnValue({
+                getPropertyValue: (prop) =>
+                    document.documentElement.getAttribute('data-theme') ===
+                    'light'
+                        ? `light:${prop}`
+                        : `dark:${prop}`
+            });
+
+        try {
+            const p1 = renderer.getThemePalette();
+            const p2 = renderer.getThemePalette();
+            expect(p1).toBe(p2);
+            expect(p1.isDark).toBe(true);
+            expect(p1.backgroundPrimary).toBe('dark:--background-primary');
+            expect(styleSpy).toHaveBeenCalledTimes(1);
+
+            document.documentElement.setAttribute('data-theme', 'light');
+            const p3 = renderer.getThemePalette();
+            expect(p3).not.toBe(p1);
+            expect(p3.isDark).toBe(false);
+            expect(p3.backgroundPrimary).toBe('light:--background-primary');
+            expect(styleSpy).toHaveBeenCalledTimes(2);
+        } finally {
+            styleSpy.mockRestore();
+            document.documentElement.removeAttribute('data-theme');
+        }
+    });
+});
+
+describe('FG-1: GlyphCanvas live kerning preview overlay cleanup & no-op/error revert', () => {
+    function createHarness({
+        storedKerning = { 'A:V': -20 },
+        throwOnWrite = false
+    } = {}) {
+        const requestRecompile = jest.fn();
+        const canvas = Object.create(GlyphCanvas.prototype);
+        canvas._liveKerningPreview = { kind: 'idle' };
+        canvas.textModeKerningHandleDrag = null;
+        canvas.propertyPanel = null;
+        canvas.getTextModeKerningDraftScopeKey = () => 'm1:ltr';
+        canvas.writeTextModeKerningPairValue = jest.fn(() => {
+            if (throwOnWrite) {
+                throw new Error('read-only');
+            }
+        });
+        canvas.updatePropertyPanel = jest.fn();
+        canvas.focusCanvasForTextModeKerning = jest.fn();
+        canvas.render = jest.fn();
+
+        const currentFontSpy = jest
+            .spyOn(fontManager, 'currentFont', 'get')
+            .mockReturnValue({
+                requestRecompileWithoutDataChange: requestRecompile
+            });
+        const stageSpy = jest
+            .spyOn(fontManager, 'stageLiveKerningPreview')
+            .mockReturnValue(true);
+        const clearSpy = jest
+            .spyOn(fontManager, 'clearLiveDragPreview')
+            .mockImplementation(() => {});
+        const setContextSpy = jest
+            .spyOn(fontManager, 'setEditingCompileContext')
+            .mockImplementation(() => {});
+
+        const context = {
+            status: 'ready',
+            station: { id: 'm1', kerning: storedKerning },
+            selectedFirstKey: 'A',
+            selectedSecondKey: 'V',
+            selectedValue: -20,
+            isRTL: false
+        };
+
+        const cleanup = () => {
+            canvas.cancelLiveKerningPreview({ clearOverlay: false });
+            currentFontSpy.mockRestore();
+            stageSpy.mockRestore();
+            clearSpy.mockRestore();
+            setContextSpy.mockRestore();
+        };
+
+        return { canvas, context, clearSpy, requestRecompile, cleanup };
+    }
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    test('liveKerningPreviewState exposes current state and cancelLiveKerningPreview clears overlay by default', () => {
+        const { canvas, context, clearSpy, cleanup } = createHarness();
+        try {
+            expect(canvas.liveKerningPreviewState).toEqual({ kind: 'idle' });
+            canvas.pushLiveKerningPreview('m1:ltr:A|V', -30, context, {
+                isDrag: false,
+                focusCanvas: false
+            });
+            expect(canvas.liveKerningPreviewState.kind).toBe('compiling');
+
+            canvas.cancelLiveKerningPreview();
+            expect(canvas.liveKerningPreviewState).toEqual({ kind: 'idle' });
+            expect(clearSpy).toHaveBeenCalledWith({ notifyPeers: false });
+        } finally {
+            cleanup();
+        }
+    });
+
+    test('commitLiveKerningPreview reverts overlay on no-op commit (finalValue === storedValue)', () => {
+        const { canvas, context, clearSpy, requestRecompile, cleanup } =
+            createHarness({ storedKerning: { 'A:V': -20 } });
+        try {
+            canvas.pushLiveKerningPreview('m1:ltr:A|V', -30, context, {
+                isDrag: false,
+                focusCanvas: false
+            });
+            // Nudge back to the original stored value (-20).
+            canvas.pushLiveKerningPreview('m1:ltr:A|V', -20, context, {
+                isDrag: false,
+                focusCanvas: false
+            });
+            requestRecompile.mockClear();
+
+            canvas.flushLiveKerningPreview();
+
+            expect(canvas.writeTextModeKerningPairValue).not.toHaveBeenCalled();
+            expect(clearSpy).toHaveBeenCalledWith({ notifyPeers: false });
+            expect(requestRecompile).toHaveBeenCalledWith({
+                compileContext: {
+                    changeSource: 'kerning-preview-revert',
+                    editType: null,
+                    dataFreshnessMode: 'authoritative-worker-yjs'
+                }
+            });
+        } finally {
+            cleanup();
+        }
+    });
+
+    test('commitLiveKerningPreview reverts overlay when writeTextModeKerningPairValue throws', () => {
+        const { canvas, context, clearSpy, requestRecompile, cleanup } =
+            createHarness({
+                storedKerning: { 'A:V': -20 },
+                throwOnWrite: true
+            });
+        try {
+            canvas.pushLiveKerningPreview('m1:ltr:A|V', -35, context, {
+                isDrag: false,
+                focusCanvas: false
+            });
+            requestRecompile.mockClear();
+
+            expect(() => canvas.flushLiveKerningPreview()).toThrow('read-only');
+            expect(clearSpy).toHaveBeenCalledWith({ notifyPeers: false });
+            expect(requestRecompile).toHaveBeenCalledWith({
+                compileContext: {
+                    changeSource: 'kerning-preview-revert',
+                    editType: null,
+                    dataFreshnessMode: 'authoritative-worker-yjs'
+                }
+            });
+        } finally {
+            cleanup();
+        }
+    });
+});

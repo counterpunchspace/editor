@@ -336,6 +336,20 @@ export type CatalogSyncState =
           orphanState: GlyphOrphanSyncState | null;
       };
 
+export type RelayedCloudState =
+    | { kind: 'none' }
+    | {
+          kind: 'active';
+          assetId: string;
+          status: CloudConnectionStatus;
+          detail?: string;
+          pendingSyncCount: number;
+          transferActivity: CloudTransferActivity;
+          walHealth: 'ready' | 'unavailable' | null;
+          canMutate: boolean | null;
+          offlineLevel: OfflineLevel;
+      };
+
 export class CloudPlugin extends FilesystemPlugin {
     private _cloudAdapter: CloudAdapter | null = null;
     private _liveSession: CloudLiveSession | null = null;
@@ -377,22 +391,19 @@ export class CloudPlugin extends FilesystemPlugin {
     get openAssetState(): OpenAssetState {
         return this._openAssetState;
     }
-    private _relayedAssetId: string | null = null;
-    private _relayedConnectionStatus: CloudConnectionStatus = 'disconnected';
-    private _relayedConnectionDetail: string | undefined;
-    private _relayedPendingSyncCount = 0;
-    private _relayedTransferActivity: CloudTransferActivity = 'idle';
-    private _relayedWalHealth: 'ready' | 'unavailable' | null = null;
-    /** Main's own verdict; null until main has relayed one. */
-    private _relayedCanMutate: boolean | null = null;
+    private _relayedState: RelayedCloudState = { kind: 'none' };
+
+    /** Read-only view of main’s relayed cloud state in a linked window. */
+    get relayedCloudState(): RelayedCloudState {
+        return this._relayedState;
+    }
+
     /** Pauses editing after a long disconnect; see offline-edit-limit.ts. */
     _offlineEditLimit = new OfflineEditLimit({
         limitMs: OFFLINE_EDIT_LIMIT_MS,
         onReconnectAfterPause: () => this._reloadAfterOfflinePause(),
         onLevelChange: (level) => this._onOfflineLevelChange(level)
     });
-    /** A linked window shows the level its main window relays. */
-    private _relayedOfflineLevel: OfflineLevel = 'none';
     _reloadWindow: () => void = () => window.location.reload();
     /**
      * Lasting messages per font, shown in the cloud warning badge until the
@@ -894,7 +905,8 @@ export class CloudPlugin extends FilesystemPlugin {
         const matchesActiveAsset =
             !!assetId &&
             (this._activeAssetId === assetId ||
-                this._relayedAssetId === assetId);
+                (this._relayedState.kind === 'active' &&
+                    this._relayedState.assetId === assetId));
         const bridge = matchesActiveAsset ? this._activeAssetSizeBridge : null;
         const sizeBridge =
             bridge ??
@@ -1046,7 +1058,8 @@ export class CloudPlugin extends FilesystemPlugin {
     ): T {
         if (
             window.windowRole?.isLinkedWindow() &&
-            assetId === this._relayedAssetId
+            this._relayedState.kind === 'active' &&
+            assetId === this._relayedState.assetId
         ) {
             return relayed;
         }
@@ -1062,7 +1075,9 @@ export class CloudPlugin extends FilesystemPlugin {
     getAssetPendingSyncCount(assetId: string): number {
         return this._resolveAssetMetric(
             assetId,
-            this._relayedPendingSyncCount,
+            this._relayedState.kind === 'active'
+                ? this._relayedState.pendingSyncCount
+                : 0,
             (source) => source.pendingSyncCount,
             (record) => record?.pendingSyncCount ?? 0
         );
@@ -1071,7 +1086,9 @@ export class CloudPlugin extends FilesystemPlugin {
     getAssetWalHealth(assetId: string): 'ready' | 'unavailable' | null {
         return this._resolveAssetMetric(
             assetId,
-            this._relayedWalHealth,
+            this._relayedState.kind === 'active'
+                ? this._relayedState.walHealth
+                : null,
             (source) =>
                 source.walHealth === 'ready' ||
                 source.walHealth === 'unavailable'
@@ -1084,7 +1101,9 @@ export class CloudPlugin extends FilesystemPlugin {
     getAssetTransferActivity(assetId: string): CloudTransferActivity {
         return this._resolveAssetMetric(
             assetId,
-            this._relayedTransferActivity,
+            this._relayedState.kind === 'active'
+                ? this._relayedState.transferActivity
+                : 'idle',
             (source) => source.transferActivity,
             (record) => record?.transferActivity ?? 'idle'
         );
@@ -1192,12 +1211,16 @@ export class CloudPlugin extends FilesystemPlugin {
             return true;
         }
         const linked = window.windowRole?.isLinkedWindow?.() === true;
+        const relayedCanMutate =
+            this._relayedState.kind === 'active'
+                ? this._relayedState.canMutate
+                : null;
         if (linked) {
             // Main owns the cloud session: its role, access, sign-in and
             // outbox health decide, and an edit made while main is gone
             // would never reach the cloud.
             if (
-                this._relayedCanMutate === false ||
+                relayedCanMutate === false ||
                 window.windowSync?.linkedReadOnly === true
             ) {
                 return false;
@@ -1207,8 +1230,8 @@ export class CloudPlugin extends FilesystemPlugin {
         // main's, relayed, and main keeps editing through a reconnect (a room
         // token renews every 15 minutes) while its outbox holds the edits.
         const sessionAllows =
-            linked && this._relayedCanMutate !== null
-                ? this._relayedCanMutate
+            linked && relayedCanMutate !== null
+                ? relayedCanMutate
                 : this._sessionAllowsMutation();
         if (!sessionAllows) {
             return false;
@@ -1242,7 +1265,9 @@ export class CloudPlugin extends FilesystemPlugin {
     /** The offline strip’s level in this window. */
     getOfflineLevel(): OfflineLevel {
         return window.windowRole?.isLinkedWindow?.()
-            ? this._relayedOfflineLevel
+            ? this._relayedState.kind === 'active'
+                ? this._relayedState.offlineLevel
+                : 'none'
             : this._offlineEditLimit.level;
     }
 
@@ -1460,6 +1485,16 @@ export class CloudPlugin extends FilesystemPlugin {
         );
     }
 
+    private _routeOutboxWrite<T>(
+        documentId: string,
+        write: (session: CloudLiveSession) => Promise<T>
+    ): Promise<T> {
+        const route = this._outboxRowRoute();
+        return route.kind !== 'direct'
+            ? this._keepOutboxRow(route, documentId, write)
+            : write(route.session);
+    }
+
     /**
      * Write a cloud packet's device outbox row. The engine calls this only
      * for a cloud-backed font. While a reconnect leaves no session (live or
@@ -1473,22 +1508,13 @@ export class CloudPlugin extends FilesystemPlugin {
         documentId: string,
         dependsOn?: string[]
     ): Promise<boolean> {
-        const route = this._outboxRowRoute();
-        if (route.kind !== 'direct') {
-            return this._keepOutboxRow(route, documentId, (next) =>
-                next.persistOutgoingUpdate(
-                    update,
-                    collaborationMessage,
-                    documentId,
-                    dependsOn
-                )
-            );
-        }
-        return route.session.persistOutgoingUpdate(
-            update,
-            collaborationMessage,
-            documentId,
-            dependsOn
+        return this._routeOutboxWrite(documentId, (session) =>
+            session.persistOutgoingUpdate(
+                update,
+                collaborationMessage,
+                documentId,
+                dependsOn
+            )
         );
     }
 
@@ -1499,22 +1525,13 @@ export class CloudPlugin extends FilesystemPlugin {
         documentId: string,
         replaceId?: string | null
     ): Promise<boolean> {
-        const route = this._outboxRowRoute();
-        if (route.kind !== 'direct') {
-            return this._keepOutboxRow(route, documentId, (next) =>
-                next.stageHeldUpdate(
-                    update,
-                    collaborationMessage,
-                    documentId,
-                    replaceId
-                )
-            );
-        }
-        return route.session.stageHeldUpdate(
-            update,
-            collaborationMessage,
-            documentId,
-            replaceId
+        return this._routeOutboxWrite(documentId, (session) =>
+            session.stageHeldUpdate(
+                update,
+                collaborationMessage,
+                documentId,
+                replaceId
+            )
         );
     }
 
@@ -2096,79 +2113,98 @@ export class CloudPlugin extends FilesystemPlugin {
         if (state.readOnlyReason !== undefined) {
             window.patchSyncEngine?.setReadOnly?.(state.readOnlyReason);
         }
-        if (state.offlineLevel !== undefined) {
-            const offlineLevel: OfflineLevel =
-                state.offlineLevel === 'offline' ||
-                state.offlineLevel === 'paused'
-                    ? state.offlineLevel
-                    : 'none';
-            if (offlineLevel !== this._relayedOfflineLevel) {
-                this._relayedOfflineLevel = offlineLevel;
-                window.dispatchEvent(
-                    new CustomEvent(OFFLINE_LEVEL_EVENT, {
-                        detail: { assetId: state.assetId, level: offlineLevel }
-                    })
-                );
-            }
-        }
-        if (state.assetId) {
-            this.setAssetNotice(state.assetId, state.notice ?? null);
-        }
-
-        this._relayedAssetId = state.assetId;
-        this._relayedCanMutate =
-            typeof state.canMutate === 'boolean' ? state.canMutate : null;
-        this._relayedConnectionStatus = state.status as CloudConnectionStatus;
-        this._relayedConnectionDetail = state.detail;
-        this._relayedPendingSyncCount = Math.max(
+        const prev = this._relayedState;
+        const prevOfflineLevel: OfflineLevel =
+            prev.kind === 'active' ? prev.offlineLevel : 'none';
+        const sameAsset =
+            prev.kind === 'active' && prev.assetId === state.assetId;
+        const nextStatus = state.status as CloudConnectionStatus;
+        const nextPendingSyncCount = Math.max(
             0,
             Number(state.pendingSyncCount ?? 0)
         );
-        this._relayedTransferActivity =
+        const nextTransferActivity: CloudTransferActivity =
             state.transferActivity === 'sending' ||
             state.transferActivity === 'receiving'
                 ? state.transferActivity
                 : 'idle';
-        if (state.walHealth !== undefined) {
-            this._relayedWalHealth =
-                state.walHealth === 'ready' || state.walHealth === 'unavailable'
-                    ? state.walHealth
-                    : null;
-        }
+        const nextOfflineLevel: OfflineLevel = !state.assetId
+            ? 'none'
+            : state.offlineLevel !== undefined
+              ? state.offlineLevel === 'offline' ||
+                state.offlineLevel === 'paused'
+                  ? state.offlineLevel
+                  : 'none'
+              : prevOfflineLevel;
+        const nextWalHealth: 'ready' | 'unavailable' | null = !state.assetId
+            ? null
+            : state.walHealth !== undefined
+              ? state.walHealth === 'ready' || state.walHealth === 'unavailable'
+                  ? state.walHealth
+                  : null
+              : sameAsset
+                ? prev.walHealth
+                : null;
 
-        if (state.assetId) {
+        if (!state.assetId) {
+            this._relayedState = { kind: 'none' };
+        } else {
+            this.setAssetNotice(state.assetId, state.notice ?? null);
+            this._relayedState = {
+                kind: 'active',
+                assetId: state.assetId,
+                status: nextStatus,
+                ...(state.detail !== undefined ? { detail: state.detail } : {}),
+                pendingSyncCount: nextPendingSyncCount,
+                transferActivity: nextTransferActivity,
+                walHealth: nextWalHealth,
+                canMutate:
+                    typeof state.canMutate === 'boolean'
+                        ? state.canMutate
+                        : null,
+                offlineLevel: nextOfflineLevel
+            };
             const record = this._getOrCreateAssetConnectionRecord(
                 state.assetId
             );
-            record.status = this._relayedConnectionStatus;
+            record.status = nextStatus;
             if (state.detail) {
                 record.detail = state.detail;
             } else {
                 delete record.detail;
             }
-            record.pendingSyncCount = this._relayedPendingSyncCount;
-            record.transferActivity = this._relayedTransferActivity;
+            record.pendingSyncCount = nextPendingSyncCount;
+            record.transferActivity = nextTransferActivity;
             if (state.walHealth !== undefined) {
-                record.walHealth = this._relayedWalHealth;
+                record.walHealth = nextWalHealth;
+            }
+            if (
+                nextStatus === 'error' &&
+                state.detail === CLOUD_ASSET_DELETED_MESSAGE
+            ) {
+                this.handleDeletedAsset(state.assetId, state.detail);
             }
         }
 
-        if (
-            state.assetId &&
-            this._relayedConnectionStatus === 'error' &&
-            state.detail === CLOUD_ASSET_DELETED_MESSAGE
-        ) {
-            this.handleDeletedAsset(state.assetId, state.detail);
+        if (nextOfflineLevel !== prevOfflineLevel) {
+            window.dispatchEvent(
+                new CustomEvent(OFFLINE_LEVEL_EVENT, {
+                    detail: {
+                        assetId: state.assetId,
+                        level: nextOfflineLevel
+                    }
+                })
+            );
         }
 
         window.dispatchEvent(
             new CustomEvent('cloudConnectionStatusChanged', {
                 detail: {
                     assetId: state.assetId,
-                    status: this._relayedConnectionStatus,
+                    status: nextStatus,
                     detail: state.detail,
-                    pendingSyncCount: this._relayedPendingSyncCount,
-                    transferActivity: this._relayedTransferActivity
+                    pendingSyncCount: nextPendingSyncCount,
+                    transferActivity: nextTransferActivity
                 }
             })
         );
@@ -3821,6 +3857,16 @@ export class CloudPlugin extends FilesystemPlugin {
                     // modified in the same deferred batch) still need their
                     // catalog entries updated.
                     const added = Object.keys(pending.addedGlyphIds);
+                    const toPatchEntry = (name: string) => {
+                        const addedId = pending.addedGlyphIds[name];
+                        return {
+                            glyphName: name,
+                            addedGlyphId: addedId,
+                            fallbackAddedGlyph: addedId
+                                ? pending.addedGlyphRecords[addedId]
+                                : undefined
+                        };
+                    };
                     if (!owned) {
                         if (
                             pending.catalogFullRebuild ||
@@ -3830,26 +3876,14 @@ export class CloudPlugin extends FilesystemPlugin {
                                 deletedGlyphIds
                             });
                             const missingAdded = added
-                                .map((name) => {
+                                .filter((name) => {
                                     const addedId = pending.addedGlyphIds[name];
-                                    return addedId &&
+                                    return (
+                                        Boolean(addedId) &&
                                         !owned!.glyphCatalog[addedId]
-                                        ? {
-                                              glyphName: name,
-                                              addedGlyphId: addedId,
-                                              fallbackAddedGlyph:
-                                                  pending.addedGlyphRecords[
-                                                      addedId
-                                                  ]
-                                          }
-                                        : null;
+                                    );
                                 })
-                                .filter(
-                                    (
-                                        entry
-                                    ): entry is NonNullable<typeof entry> =>
-                                        Boolean(entry)
-                                );
+                                .map(toPatchEntry);
                             if (missingAdded.length) {
                                 owned = patchCloudOwnedGlyphs(
                                     fontJson,
@@ -3857,29 +3891,17 @@ export class CloudPlugin extends FilesystemPlugin {
                                 );
                             }
                         } else if (catalogGlyphs.length === 1) {
-                            const [only] = catalogGlyphs;
-                            const addedId = pending.addedGlyphIds[only];
+                            const entry = toPatchEntry(catalogGlyphs[0]);
                             owned = patchCloudOwnedGlyph(
                                 fontJson,
-                                only,
-                                addedId,
-                                addedId
-                                    ? pending.addedGlyphRecords[addedId]
-                                    : undefined
+                                entry.glyphName,
+                                entry.addedGlyphId,
+                                entry.fallbackAddedGlyph
                             );
                         } else {
                             owned = patchCloudOwnedGlyphs(
                                 fontJson,
-                                catalogGlyphs.map((name) => {
-                                    const addedId = pending.addedGlyphIds[name];
-                                    return {
-                                        glyphName: name,
-                                        addedGlyphId: addedId,
-                                        fallbackAddedGlyph: addedId
-                                            ? pending.addedGlyphRecords[addedId]
-                                            : undefined
-                                    };
-                                })
+                                catalogGlyphs.map(toPatchEntry)
                             );
                         }
                     } else {
@@ -3894,18 +3916,11 @@ export class CloudPlugin extends FilesystemPlugin {
                                 toPatch.add(name);
                             }
                         }
-                        const patchBatch = [...toPatch].map((name) => {
-                            const addedId = pending.addedGlyphIds[name];
-                            return {
-                                glyphName: name,
-                                addedGlyphId: addedId,
-                                fallbackAddedGlyph: addedId
-                                    ? pending.addedGlyphRecords[addedId]
-                                    : undefined
-                            };
-                        });
-                        if (patchBatch.length) {
-                            owned = patchCloudOwnedGlyphs(fontJson, patchBatch);
+                        if (toPatch.size) {
+                            owned = patchCloudOwnedGlyphs(
+                                fontJson,
+                                [...toPatch].map(toPatchEntry)
+                            );
                         }
                     }
                     window.patchSyncEngine?.syncCloudOwnedProjection?.(owned);
@@ -5268,7 +5283,9 @@ export class CloudPlugin extends FilesystemPlugin {
 
     get connectionStatus(): CloudConnectionStatus {
         if (window.windowRole?.isLinkedWindow()) {
-            return this._relayedConnectionStatus;
+            return this._relayedState.kind === 'active'
+                ? this._relayedState.status
+                : 'disconnected';
         }
         if (this._activeAssetId) {
             return this.getAssetConnectionStatus(this._activeAssetId);
@@ -5278,7 +5295,9 @@ export class CloudPlugin extends FilesystemPlugin {
 
     get activeAssetId(): string | null {
         if (window.windowRole?.isLinkedWindow()) {
-            return this._relayedAssetId;
+            return this._relayedState.kind === 'active'
+                ? this._relayedState.assetId
+                : null;
         }
         return this._activeAssetId;
     }

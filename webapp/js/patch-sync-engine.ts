@@ -10738,6 +10738,114 @@ export class PatchSyncEngine {
      * Each target stays on the drawing fast path so linked windows only
      * receive the minimum changed drawing snapshots.
      */
+    private _collectDrawingSyncOperations(
+        glyphName: string,
+        drawingId: string,
+        drawingJson: Record<string, unknown>,
+        label: string,
+        oldValue: string | undefined,
+        newValue: string | undefined,
+        options: {
+            editSource?: string | null;
+            compileChangeSource?: string | null;
+            compileEditType?: string | null;
+            visualAnchorSide?: 'left' | 'right' | null;
+            workerReplayTargets?: WorkerReplayTarget[];
+            preserveOmittedFields?: boolean;
+            authoritativeOptionalDrawingFields?: readonly OptionalDrawingField[];
+            throwOnMissingShard?: boolean;
+        }
+    ): TransactionBufferedOperation[] | null {
+        const shardedFont =
+            options.throwOnMissingShard === true &&
+            this._fontHasGlyphDocuments();
+        const glyphMap = this._glyphMapForName(glyphName);
+        if (!glyphMap) {
+            if (shardedFont) {
+                // The edit would go nowhere: refuse it loudly before
+                // anything is recorded, instead of dropping it.
+                throw new Error(
+                    `[PatchSyncEngine] Cannot save the edit “${label}” to ${glyphName}/${drawingId}: the glyph’s document is not loaded in this window`
+                );
+            }
+            return null;
+        }
+
+        const drawingsMap = glyphMap.get('layers') as
+            Y.Map<unknown> | undefined;
+        if (!drawingsMap) {
+            if (shardedFont) {
+                throw new Error(
+                    `[PatchSyncEngine] Cannot save the edit “${label}” to ${glyphName}/${drawingId}: the glyph’s document holds no drawings`
+                );
+            }
+            return null;
+        }
+
+        const yDrawingMap = drawingsMap.get(drawingId);
+        const yDrawingJson =
+            yDrawingMap instanceof Y.Map ? fromYDrawing(yDrawingMap) : null;
+        const storageDrawingJson = this._prepareDrawingSnapshotForHistory(
+            drawingId,
+            drawingJson,
+            yDrawingJson,
+            yDrawingMap instanceof Y.Map ? yDrawingMap : null
+        );
+        if (
+            options.authoritativeOptionalDrawingFields !== undefined &&
+            yDrawingJson &&
+            typeof yDrawingJson === 'object' &&
+            !Array.isArray(yDrawingJson)
+        ) {
+            const existingDrawing = yDrawingJson as Record<string, unknown>;
+            const authoritativeFields = new Set(
+                options.authoritativeOptionalDrawingFields
+            );
+            for (const key of [
+                'anchors',
+                'guides',
+                'format_specific'
+            ] as OptionalDrawingField[]) {
+                if (authoritativeFields.has(key)) {
+                    if (
+                        !Object.prototype.hasOwnProperty.call(drawingJson, key)
+                    ) {
+                        delete storageDrawingJson[key];
+                    }
+                    continue;
+                }
+                if (
+                    Object.prototype.hasOwnProperty.call(existingDrawing, key)
+                ) {
+                    storageDrawingJson[key] = cloneHistoryValue(
+                        existingDrawing[key]
+                    );
+                } else {
+                    delete storageDrawingJson[key];
+                }
+            }
+        }
+        return this._buildDrawingSyncOperations(
+            glyphName,
+            drawingId,
+            drawingsMap,
+            storageDrawingJson,
+            label,
+            oldValue,
+            newValue,
+            {
+                editSource:
+                    options.editSource ?? options.compileChangeSource ?? null,
+                compileChangeSource: options.compileChangeSource,
+                compileEditType: options.compileEditType,
+                visualAnchorSide: options.visualAnchorSide,
+                workerReplayTargets: options.workerReplayTargets,
+                preserveOmittedFields: options.preserveOmittedFields
+            },
+            yDrawingJson
+        );
+    }
+
     syncDrawingsFromJson(
         drawingTargets: WorkerReplayTarget[],
         label: string,
@@ -10761,31 +10869,12 @@ export class PatchSyncEngine {
             return;
         }
 
-        if (uniqueTargets.length === 1) {
-            const [target] = uniqueTargets;
-            this._trySyncSingleDrawing(
-                target.glyphName,
-                target.layerId,
-                label,
-                oldValue,
-                newValue,
-                visualAnchorSide,
-                workerReplayTargets,
-                editSource,
-                compileChangeSource,
-                compileEditType,
-                true
-            );
-            return;
-        }
-
         const glyphs = (this._fontJson as Unsafe).glyphs;
         if (!Array.isArray(glyphs)) {
             return;
         }
 
         const operations: TransactionBufferedOperation[] = [];
-
         for (const { glyphName, layerId: drawingId } of uniqueTargets) {
             const glyphJson = this._findFontJsonGlyphByName(
                 glyphs,
@@ -10794,18 +10883,6 @@ export class PatchSyncEngine {
             if (!glyphJson) {
                 continue;
             }
-
-            const glyphMap = this._glyphMapForName(glyphName);
-            if (!glyphMap) {
-                continue;
-            }
-
-            const drawingsMap = glyphMap.get('layers') as
-                Y.Map<unknown> | undefined;
-            if (!drawingsMap) {
-                continue;
-            }
-
             const glyphDrawings = (glyphJson.layers ?? []) as Array<
                 Record<string, unknown>
             >;
@@ -10815,37 +10892,26 @@ export class PatchSyncEngine {
             if (!drawingJson) {
                 continue;
             }
-            const yDrawingForHistory = drawingsMap.get(drawingId);
-            const yDrawingJson =
-                yDrawingForHistory instanceof Y.Map
-                    ? fromYDrawing(yDrawingForHistory)
-                    : null;
-            const storageDrawingJson = this._prepareDrawingSnapshotForHistory(
+            const collected = this._collectDrawingSyncOperations(
+                glyphName,
                 drawingId,
-                drawingJson,
-                yDrawingJson,
-                yDrawingForHistory instanceof Y.Map ? yDrawingForHistory : null
+                drawingJson as Record<string, unknown>,
+                label,
+                oldValue,
+                newValue,
+                {
+                    editSource,
+                    compileChangeSource,
+                    compileEditType,
+                    visualAnchorSide,
+                    workerReplayTargets,
+                    preserveOmittedFields: true,
+                    throwOnMissingShard: true
+                }
             );
-            operations.push(
-                ...this._buildDrawingSyncOperations(
-                    glyphName,
-                    drawingId,
-                    drawingsMap,
-                    storageDrawingJson,
-                    label,
-                    oldValue,
-                    newValue,
-                    {
-                        editSource: editSource ?? compileChangeSource ?? null,
-                        compileChangeSource,
-                        compileEditType,
-                        visualAnchorSide,
-                        workerReplayTargets,
-                        preserveOmittedFields: true
-                    },
-                    yDrawingJson
-                )
-            );
+            if (collected?.length) {
+                operations.push(...collected);
+            }
         }
 
         if (!operations.length) {
@@ -10904,107 +10970,32 @@ export class PatchSyncEngine {
         }
 
         const operations: TransactionBufferedOperation[] = [];
-        const shardedFont = this._fontHasGlyphDocuments();
         for (const {
             glyphName,
             layerId: drawingId,
             drawingJson,
             authoritativeOptionalDrawingFields
         } of uniqueTargets) {
-            const glyphMap = this._glyphMapForName(glyphName);
-            if (!glyphMap) {
-                if (shardedFont) {
-                    // The edit would go nowhere: refuse it loudly before
-                    // anything is recorded, instead of dropping it.
-                    throw new Error(
-                        `[PatchSyncEngine] Cannot save the edit “${label}” to ${glyphName}/${drawingId}: the glyph’s document is not loaded in this window`
-                    );
-                }
-                continue;
-            }
-
-            const drawingsMap = glyphMap.get('layers') as
-                Y.Map<unknown> | undefined;
-            if (!drawingsMap) {
-                if (shardedFont) {
-                    throw new Error(
-                        `[PatchSyncEngine] Cannot save the edit “${label}” to ${glyphName}/${drawingId}: the glyph’s document holds no drawings`
-                    );
-                }
-                continue;
-            }
-
-            const yDrawingMap = drawingsMap.get(drawingId);
-            const yDrawingJson = yDrawingMap ? fromYDrawing(yDrawingMap) : null;
-            const storageDrawingJson = this._prepareDrawingSnapshotForHistory(
+            const collected = this._collectDrawingSyncOperations(
+                glyphName,
                 drawingId,
-                drawingJson,
-                yDrawingJson,
-                yDrawingMap instanceof Y.Map ? yDrawingMap : null
-            );
-            if (authoritativeOptionalDrawingFields !== undefined) {
-                if (
-                    yDrawingJson &&
-                    typeof yDrawingJson === 'object' &&
-                    !Array.isArray(yDrawingJson)
-                ) {
-                    const existingDrawing = yDrawingJson as Record<
-                        string,
-                        unknown
-                    >;
-                    const authoritativeFields = new Set(
-                        authoritativeOptionalDrawingFields
-                    );
-                    for (const key of [
-                        'anchors',
-                        'guides',
-                        'format_specific'
-                    ] as OptionalDrawingField[]) {
-                        if (authoritativeFields.has(key)) {
-                            if (
-                                !Object.prototype.hasOwnProperty.call(
-                                    drawingJson,
-                                    key
-                                )
-                            ) {
-                                delete storageDrawingJson[key];
-                            }
-                            continue;
-                        }
-                        if (
-                            Object.prototype.hasOwnProperty.call(
-                                existingDrawing,
-                                key
-                            )
-                        ) {
-                            storageDrawingJson[key] = cloneHistoryValue(
-                                existingDrawing[key]
-                            );
-                        } else {
-                            delete storageDrawingJson[key];
-                        }
-                    }
+                drawingJson as Record<string, unknown>,
+                label,
+                oldValue,
+                newValue,
+                {
+                    editSource,
+                    compileChangeSource,
+                    compileEditType,
+                    visualAnchorSide,
+                    workerReplayTargets,
+                    authoritativeOptionalDrawingFields,
+                    throwOnMissingShard: true
                 }
-            }
-            operations.push(
-                ...this._buildDrawingSyncOperations(
-                    glyphName,
-                    drawingId,
-                    drawingsMap,
-                    storageDrawingJson,
-                    label,
-                    oldValue,
-                    newValue,
-                    {
-                        editSource: editSource ?? compileChangeSource ?? null,
-                        compileChangeSource,
-                        compileEditType,
-                        visualAnchorSide,
-                        workerReplayTargets
-                    },
-                    yDrawingJson
-                )
             );
+            if (collected?.length) {
+                operations.push(...collected);
+            }
         }
 
         if (!operations.length) {
@@ -12297,14 +12288,6 @@ export class PatchSyncEngine {
             Record<string, unknown> | undefined;
         if (!glyphJson) return false;
 
-        const glyphMap = this._glyphMapForName(glyphName);
-        if (!glyphMap) return false;
-
-        const drawingsMap = glyphMap.get('layers') as
-            Y.Map<unknown> | undefined;
-        if (!drawingsMap) return false;
-
-        // Find the drawing in the in-memory model
         const glyphDrawings = (glyphJson.layers ?? []) as Array<
             Record<string, unknown>
         >;
@@ -12312,35 +12295,25 @@ export class PatchSyncEngine {
             (l: Record<string, unknown>) => l.id === drawingId
         );
         if (!drawingJson) return false;
-        const existingYDrawing = drawingsMap.get(drawingId);
-        const yDrawingJson =
-            existingYDrawing instanceof Y.Map
-                ? fromYDrawing(existingYDrawing)
-                : null;
-        const storageDrawingJson = this._prepareDrawingSnapshotForHistory(
-            drawingId,
-            drawingJson,
-            yDrawingJson,
-            existingYDrawing instanceof Y.Map ? existingYDrawing : null
-        );
-        const operations = this._buildDrawingSyncOperations(
+
+        const operations = this._collectDrawingSyncOperations(
             glyphName,
             drawingId,
-            drawingsMap,
-            storageDrawingJson,
+            drawingJson,
             label,
             oldValue,
             newValue,
             {
-                editSource: editSource ?? compileChangeSource ?? null,
+                editSource,
                 compileChangeSource,
                 compileEditType,
                 visualAnchorSide,
                 workerReplayTargets,
-                preserveOmittedFields
-            },
-            yDrawingJson
+                preserveOmittedFields,
+                throwOnMissingShard: false
+            }
         );
+        if (!operations) return false;
         if (!operations.length) {
             return true;
         }
@@ -19195,6 +19168,34 @@ export class PatchSyncEngine {
         return { structurallyChangedGlyphs, drawingSetChangedGlyphs };
     }
 
+    private _createHistoryPathOverlapMatcher(
+        paths: string[]
+    ): (otherPath: string, otherSegs?: string[]) => boolean {
+        const pathSet = new Set(paths);
+        const pathSegmentsList = paths.map(historyPathSegments);
+        return (otherPath: string, otherSegs?: string[]): boolean => {
+            if (pathSet.has(otherPath)) {
+                return true;
+            }
+            const segs = otherSegs ?? historyPathSegments(otherPath);
+            return pathSegmentsList.some((leftSegs) =>
+                historyPathSegmentsOverlap(leftSegs, segs)
+            );
+        };
+    }
+
+    private _isDrawingPathInGlyphSet(
+        segs: string[],
+        glyphSet: Set<string>
+    ): boolean {
+        return (
+            segs.length >= 3 &&
+            segs[0] === 'glyphs' &&
+            segs[2] === 'layers' &&
+            glyphSet.has(segs[1])
+        );
+    }
+
     private _historyItemOverlapsLaterCollaboratorEdit(
         item: HistoryStackItem
     ): boolean {
@@ -19228,25 +19229,18 @@ export class PatchSyncEngine {
             );
             return true;
         }
-        const paths = item.entries.flatMap(conflictTouchPathsForEntry);
-        const pathSet = new Set(paths);
-        const pathSegmentsList = paths.map(historyPathSegments);
+        const matchesPath = this._createHistoryPathOverlapMatcher(
+            item.entries.flatMap(conflictTouchPathsForEntry)
+        );
         for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
             const touch = this._collaboratorTouches[i];
             if (touch.seq <= item.transitionSeq) {
                 break;
             }
-            if (pathSet.has(touch.path)) {
-                return true;
-            }
             const touchSegs = (touch.segments ??= historyPathSegments(
                 touch.path
             ));
-            if (
-                pathSegmentsList.some((leftSegs) =>
-                    historyPathSegmentsOverlap(leftSegs, touchSegs)
-                )
-            ) {
+            if (matchesPath(touch.path, touchSegs)) {
                 return true;
             }
         }
@@ -19290,10 +19284,10 @@ export class PatchSyncEngine {
                     touch.path
                 ));
                 if (
-                    segs.length < 3 ||
-                    segs[0] !== 'glyphs' ||
-                    segs[2] !== 'layers' ||
-                    !drawingSetChangedGlyphs.has(segs[1])
+                    !this._isDrawingPathInGlyphSet(
+                        segs,
+                        drawingSetChangedGlyphs
+                    )
                 ) {
                     continue;
                 }
@@ -19356,66 +19350,42 @@ export class PatchSyncEngine {
         if (!laterActiveItems.length) {
             return false;
         }
-        const pathSet = new Set(paths);
-        const pathSegmentsList = paths.map(historyPathSegments);
+        const matchesPath = this._createHistoryPathOverlapMatcher(paths);
         for (const other of laterActiveItems) {
-            const otherPaths = other.entries.flatMap(
-                conflictTouchPathsForEntry
-            );
             if (
-                otherPaths.some((otherPath) => {
-                    if (pathSet.has(otherPath)) {
-                        return true;
+                other.entries
+                    .flatMap(conflictTouchPathsForEntry)
+                    .some((otherPath) => matchesPath(otherPath))
+            ) {
+                return true;
+            }
+            if (
+                structurallyChangedGlyphs.size > 0 &&
+                other.entries.some((otherEntry) => {
+                    if (this._isEntryOnBackgroundDrawing(otherEntry, other)) {
+                        return false;
                     }
-                    const otherSegs = historyPathSegments(otherPath);
-                    return pathSegmentsList.some((leftSegs) =>
-                        historyPathSegmentsOverlap(leftSegs, otherSegs)
+                    const glyphName = entryChangesDrawingSet(otherEntry);
+                    return Boolean(
+                        glyphName && structurallyChangedGlyphs.has(glyphName)
                     );
                 })
             ) {
                 return true;
             }
-            if (structurallyChangedGlyphs.size > 0) {
-                const otherAddsOrRemovesDrawing = other.entries.some(
-                    (otherEntry) => {
-                        if (
-                            this._isEntryOnBackgroundDrawing(otherEntry, other)
-                        ) {
-                            return false;
-                        }
-                        const glyphName = entryChangesDrawingSet(otherEntry);
-                        return Boolean(
-                            glyphName &&
-                            structurallyChangedGlyphs.has(glyphName)
-                        );
+            if (
+                drawingSetChangedGlyphs.size > 0 &&
+                other.entries.some((otherEntry) => {
+                    if (this._isEntryOnBackgroundDrawing(otherEntry, other)) {
+                        return false;
                     }
-                );
-                if (otherAddsOrRemovesDrawing) {
-                    return true;
-                }
-            }
-            if (drawingSetChangedGlyphs.size > 0) {
-                const otherEditsInterpolatingDrawing = other.entries.some(
-                    (otherEntry) => {
-                        if (
-                            this._isEntryOnBackgroundDrawing(otherEntry, other)
-                        ) {
-                            return false;
-                        }
-                        const segs = historyPathSegments(
-                            String(otherEntry.path || '')
-                        );
-                        return (
-                            segs.length >= 3 &&
-                            segs[0] === 'glyphs' &&
-                            segs[2] === 'layers' &&
-                            drawingSetChangedGlyphs.has(segs[1])
-                        );
-                    }
-                );
-                if (otherEditsInterpolatingDrawing) {
-                    return true;
-                }
+                    return this._isDrawingPathInGlyphSet(
+                        historyPathSegments(String(otherEntry.path || '')),
+                        drawingSetChangedGlyphs
+                    );
+                })
+            ) {
+                return true;
             }
         }
         return false;

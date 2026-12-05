@@ -28,46 +28,61 @@ interface CloudPluginLiveHost {
     }): Promise<void>;
 }
 
+async function attachBridgeToRoom(
+    host: CloudPluginLiveHost,
+    assetId: string,
+    options: {
+        syncReadOnlyAndLimits?: boolean;
+        resolveCredentials: () => Promise<{ token: string; roomUrl: string }>;
+        logMessage: string;
+    }
+): Promise<void> {
+    const bridge = window.patchSyncEngine;
+    host._disconnectCurrent();
+    host._activeAssetId = assetId;
+    if (options.syncReadOnlyAndLimits) {
+        // Reconnecting the open font: it stays read-only through the token
+        // fetch when this user was a viewer (the fetched role decides next).
+        if (bridge) {
+            host._readOnlyEngine = bridge;
+            host._syncEngineReadOnly();
+        }
+        void host._fetchAssetLimits(assetId);
+    }
+
+    if (!bridge) {
+        console.error('No patchSyncEngine available — load a font first');
+        host._updateConnectionStatus(
+            assetId,
+            'error',
+            'Cloud bridge not ready'
+        );
+        return;
+    }
+
+    const { token, roomUrl } = await options.resolveCredentials();
+    if (host._activeAssetId !== assetId || window.patchSyncEngine !== bridge) {
+        return;
+    }
+    console.log(options.logMessage);
+    await host._attachLiveSession({
+        assetId,
+        token,
+        roomUrl,
+        bridge,
+        bootstrapMode: 'required'
+    });
+}
+
 export const cloudPluginLiveMethods = {
     async connectToRoom(
         this: CloudPluginLiveHost,
         assetId: string
     ): Promise<void> {
-        const bridge = window.patchSyncEngine;
-        this._disconnectCurrent();
-        this._activeAssetId = assetId;
-        // Reconnecting the open font: it stays read-only through the token
-        // fetch when this user was a viewer (the fetched role decides next).
-        if (bridge) {
-            this._readOnlyEngine = bridge;
-            this._syncEngineReadOnly();
-        }
-        void this._fetchAssetLimits(assetId);
-
-        if (!bridge) {
-            console.error('No patchSyncEngine available — load a font first');
-            this._updateConnectionStatus(
-                assetId,
-                'error',
-                'Cloud bridge not ready'
-            );
-            return;
-        }
-
-        const { token, roomUrl } = await this._fetchRoomToken(assetId);
-        if (
-            this._activeAssetId !== assetId ||
-            window.patchSyncEngine !== bridge
-        ) {
-            return;
-        }
-        console.log(`Connecting to room: ${assetId}`);
-        await this._attachLiveSession({
-            assetId,
-            token,
-            roomUrl,
-            bridge,
-            bootstrapMode: 'required'
+        await attachBridgeToRoom(this, assetId, {
+            syncReadOnlyAndLimits: true,
+            resolveCredentials: () => this._fetchRoomToken(assetId),
+            logMessage: `Connecting to room: ${assetId}`
         });
     },
 
@@ -86,27 +101,9 @@ export const cloudPluginLiveMethods = {
         if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
             throw new Error('Direct room-token connections are disabled');
         }
-        const bridge = window.patchSyncEngine;
-        this._disconnectCurrent();
-        this._activeAssetId = assetId;
-
-        if (!bridge) {
-            console.error('No patchSyncEngine available — load a font first');
-            this._updateConnectionStatus(
-                assetId,
-                'error',
-                'Cloud bridge not ready'
-            );
-            return;
-        }
-
-        console.log(`Connecting directly to room: ${assetId}`);
-        await this._attachLiveSession({
-            assetId,
-            token,
-            roomUrl,
-            bridge,
-            bootstrapMode: 'required'
+        await attachBridgeToRoom(this, assetId, {
+            resolveCredentials: async () => ({ token, roomUrl }),
+            logMessage: `Connecting directly to room: ${assetId}`
         });
     },
 

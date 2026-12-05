@@ -1842,7 +1842,11 @@ describe('CloudPlugin.openAsset', () => {
         // the linked window’s own; main’s state must survive it.
         plugin._disconnectCurrent();
 
-        expect(plugin._relayedAssetId).toBe('asset-1');
+        expect(plugin.activeAssetId).toBe('asset-1');
+        expect(plugin.relayedCloudState).toMatchObject({
+            kind: 'active',
+            assetId: 'asset-1'
+        });
         expect(plugin.connectionStatus).toBe('connected');
     });
 

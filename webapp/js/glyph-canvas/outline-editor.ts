@@ -1376,6 +1376,72 @@ export type PreviewEditGuard = {
     editorExpected: string | null;
 };
 
+export type InterpolationRequestState =
+    | {
+          kind: 'idle';
+          generation: number;
+          bboxCenterAnchorScreen: { x: number; y: number } | null;
+      }
+    | {
+          kind: 'in-flight';
+          generation: number;
+          bboxCenterAnchorScreen: { x: number; y: number } | null;
+          queued: { force: boolean } | null;
+      };
+
+function createContourLookup(
+    shapes: Babelfont.Shape[] | undefined
+): (contourIndex: number) => EditableContour | null {
+    const contourCache = new Map<number, EditableContour | null>();
+    return (contourIndex: number): EditableContour | null => {
+        if (!contourCache.has(contourIndex)) {
+            contourCache.set(
+                contourIndex,
+                getEditableContour(shapes?.[contourIndex])
+            );
+        }
+        return contourCache.get(contourIndex) || null;
+    };
+}
+
+function projectAltDragDelta(
+    node: Babelfont.Node,
+    targetX: number,
+    targetY: number,
+    originX: number,
+    originY: number,
+    directionX: number,
+    directionY: number,
+    constrainWithAltModifier: boolean,
+    allowPointerFallback: boolean,
+    pointerX: number | undefined,
+    pointerY: number | undefined,
+    currentDelta: { deltaX: number; deltaY: number }
+): { deltaX: number; deltaY: number } {
+    if (constrainWithAltModifier) {
+        const projected = projectDeltaOntoDirection(
+            targetX - originX,
+            targetY - originY,
+            directionX,
+            directionY
+        );
+        return {
+            deltaX: originX + projected.deltaX - node.x,
+            deltaY: originY + projected.deltaY - node.y
+        };
+    }
+    if (
+        allowPointerFallback &&
+        pointerX !== undefined &&
+        pointerY !== undefined &&
+        currentDelta.deltaX === 0 &&
+        currentDelta.deltaY === 0
+    ) {
+        return { deltaX: pointerX - node.x, deltaY: pointerY - node.y };
+    }
+    return currentDelta;
+}
+
 export type KeyboardPreviewCommitState =
     | {
           kind: 'idle';
@@ -1726,14 +1792,20 @@ export class OutlineEditor {
         );
     }
     suppressAutoDrawingMatching: boolean = false;
-    currentInterpolationId: number = 0;
-    private interpolationRequestInFlight: boolean = false;
-    private interpolationNeeded: boolean = false;
-    private interpolationNeededForce: boolean = false;
-    private interpolationBboxCenterAnchorScreen: {
-        x: number;
-        y: number;
-    } | null = null;
+    private _interpolationRequestState: InterpolationRequestState = {
+        kind: 'idle',
+        generation: 0,
+        bboxCenterAnchorScreen: null
+    };
+    get interpolationRequestState(): InterpolationRequestState {
+        return this._interpolationRequestState;
+    }
+    get currentInterpolationId(): number {
+        return this._interpolationRequestState.generation;
+    }
+    get interpolationBboxCenterAnchorScreen(): { x: number; y: number } | null {
+        return this._interpolationRequestState.bboxCenterAnchorScreen;
+    }
     isDeterministicRefreshActive: boolean = false;
     lastGlyphX: number | null = null;
     lastGlyphY: number | null = null;
@@ -1753,24 +1825,106 @@ export class OutlineEditor {
     marqueeToggleMode: boolean = false;
 
     private clearQueuedInterpolationRequest(): void {
-        this.currentInterpolationId++;
-        this.interpolationNeeded = false;
-        this.interpolationNeededForce = false;
+        const nextGeneration = this._interpolationRequestState.generation + 1;
+        this._interpolationRequestState =
+            this._interpolationRequestState.kind === 'in-flight'
+                ? {
+                      kind: 'in-flight',
+                      generation: nextGeneration,
+                      bboxCenterAnchorScreen:
+                          this._interpolationRequestState
+                              .bboxCenterAnchorScreen,
+                      queued: null
+                  }
+                : {
+                      kind: 'idle',
+                      generation: nextGeneration,
+                      bboxCenterAnchorScreen:
+                          this._interpolationRequestState.bboxCenterAnchorScreen
+                  };
     }
 
     private captureInterpolationBboxCenterAnchor(): void {
-        this.interpolationBboxCenterAnchorScreen =
+        this._interpolationRequestState.bboxCenterAnchorScreen =
             this.getBoundingBoxCenterScreenPosition();
     }
 
     private reapplyInterpolationBboxCenterAnchor(): void {
         this.applyBoundingBoxCenterScreenAnchor(
-            this.interpolationBboxCenterAnchorScreen
+            this._interpolationRequestState.bboxCenterAnchorScreen
         );
     }
 
     private clearInterpolationBboxCenterAnchor(): void {
-        this.interpolationBboxCenterAnchorScreen = null;
+        this._interpolationRequestState.bboxCenterAnchorScreen = null;
+    }
+
+    private getSyncTransactionBridge(): any {
+        return (window as any).patchSyncEngine ?? (window as any).changeBridge;
+    }
+
+    private withSyncTransaction<T>(
+        label: string,
+        fn: (bridge: any) => T,
+        options?: {
+            reuseTransaction?: boolean;
+            onlyIfNotInTransaction?: boolean;
+            compileChangeSource?: string | null;
+            compileEditType?: string | null;
+        }
+    ): T {
+        const bridge = this.getSyncTransactionBridge();
+        const shouldStart = Boolean(
+            bridge &&
+            !options?.reuseTransaction &&
+            (!options?.onlyIfNotInTransaction || !bridge.inTransaction)
+        );
+        if (shouldStart) {
+            bridge.beginTransaction(label, null, {
+                compileChangeSource:
+                    options?.compileChangeSource ?? 'keyboard-outline',
+                compileEditType: options?.compileEditType ?? null
+            });
+        }
+        try {
+            return fn(bridge);
+        } finally {
+            if (shouldStart) {
+                bridge.endTransaction();
+            }
+        }
+    }
+
+    private async withSyncTransactionAsync<T>(
+        label: string,
+        fn: (bridge: any) => Promise<T>,
+        options?: {
+            reuseTransaction?: boolean;
+            onlyIfNotInTransaction?: boolean;
+            compileChangeSource?: string | null;
+            compileEditType?: string | null;
+        }
+    ): Promise<T> {
+        const bridge = this.getSyncTransactionBridge();
+        const shouldStart = Boolean(
+            bridge &&
+            !options?.reuseTransaction &&
+            (!options?.onlyIfNotInTransaction || !bridge.inTransaction)
+        );
+        if (shouldStart) {
+            bridge.beginTransaction(label, null, {
+                compileChangeSource:
+                    options?.compileChangeSource ?? 'keyboard-outline',
+                compileEditType: options?.compileEditType ?? null
+            });
+        }
+        try {
+            return await fn(bridge);
+        } finally {
+            if (shouldStart) {
+                bridge.endTransaction();
+            }
+        }
     }
     marqueeInitialPoints: Point[] = [];
     private drawingSelectionStateByKey = new Map<
@@ -2592,13 +2746,8 @@ export class OutlineEditor {
                 layerId: String(drawing?.id || '')
             }))
         );
-        const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction(label, null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
         let mapping: Map<number, number> = new Map();
-        try {
+        const moved = this.withSyncTransaction(label, () => {
             withSuppressedModelRecording(() => {
                 mapping = currentDrawing.moveShapes(indexes, command);
             });
@@ -2614,8 +2763,10 @@ export class OutlineEditor {
                 reuseTransaction: true,
                 layerTargets: drawingTargets.length ? drawingTargets : undefined
             });
-        } finally {
-            bridge?.endTransaction();
+            return true;
+        });
+        if (!moved) {
+            return false;
         }
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
@@ -2646,13 +2797,8 @@ export class OutlineEditor {
         const linkedDrawings = currentDrawing._getLinkedDrawings?.() || [];
         const drawings = [currentDrawing, ...linkedDrawings];
         const label = enabled ? 'Subtract paths' : 'Clear path subtraction';
-        const bridge = window.patchSyncEngine;
-        let changed = false;
-        bridge?.beginTransaction(label, null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
-        try {
+        const changed = this.withSyncTransaction(label, () => {
+            let didChange = false;
             for (const drawing of drawings) {
                 for (const shapeIndex of pathShapeIndexes) {
                     const shape = drawing.shapes?.[shapeIndex];
@@ -2664,10 +2810,10 @@ export class OutlineEditor {
                         continue;
                     }
                     path.isSubtraction = enabled;
-                    changed = true;
+                    didChange = true;
                 }
             }
-            if (!changed) {
+            if (!didChange) {
                 return false;
             }
             this.syncCurrentExactDrawingDataFromModel();
@@ -2680,8 +2826,10 @@ export class OutlineEditor {
                     }))
                 )
             });
-        } finally {
-            bridge?.endTransaction();
+            return true;
+        });
+        if (!changed) {
+            return false;
         }
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
@@ -16639,62 +16787,52 @@ export class OutlineEditor {
                 glyphName: currentGlyphModel.name,
                 layerId: drawingModel.id!
             }));
-        const bridge = window.patchSyncEngine;
         let insertedNodeIndex: number | null = null;
+        this.withSyncTransaction(
+            'Add point',
+            () => {
+                withSuppressedModelRecording(() => {
+                    insertedNodeIndex = activePath._addPoint(
+                        preview.segmentId,
+                        preview.t,
+                        true
+                    );
 
-        const _addPtBridge =
-            (window as any).patchSyncEngine ?? (window as any).changeBridge;
-        const startedAddPointTx = Boolean(
-            _addPtBridge && !_addPtBridge.inTransaction
-        );
-        if (startedAddPointTx)
-            _addPtBridge.beginTransaction('Add point', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        try {
-            withSuppressedModelRecording(() => {
-                insertedNodeIndex = activePath._addPoint(
-                    preview.segmentId,
-                    preview.t,
-                    true
-                );
+                    if (insertedNodeIndex !== null) {
+                        for (const linkedDrawing of linkedDrawings) {
+                            const linkedPath =
+                                linkedDrawing.paths?.[preview.pathIndex];
+                            if (!linkedPath) {
+                                continue;
+                            }
+                            linkedPath._addPoint(
+                                preview.segmentId,
+                                preview.t,
+                                true
+                            );
+                        }
+                    }
+                });
 
                 if (insertedNodeIndex !== null) {
-                    for (const linkedDrawing of linkedDrawings) {
-                        const linkedPath =
-                            linkedDrawing.paths?.[preview.pathIndex];
-                        if (!linkedPath) {
-                            continue;
-                        }
-                        linkedPath._addPoint(
-                            preview.segmentId,
-                            preview.t,
-                            true
+                    const activePathData = activePath.toJSON();
+                    const activeShape =
+                        currentDrawingData.shapes?.[preview.shapeIndex];
+                    const activeContour = getPathShapeData(activeShape);
+                    if (activeContour && typeof activeContour === 'object') {
+                        activeContour.nodes = activePathData.nodes.map(
+                            (node: Babelfont.Node) => ({ ...node })
                         );
+                        activeContour.closed = Boolean(activePathData.closed);
                     }
+                    this.commitStructuralOutlineChange('Add point', {
+                        reuseTransaction: true,
+                        layerTargets: structuralDrawingTargets
+                    });
                 }
-            });
-
-            if (insertedNodeIndex !== null) {
-                const activePathData = activePath.toJSON();
-                const activeShape =
-                    currentDrawingData.shapes?.[preview.shapeIndex];
-                const activeContour = getPathShapeData(activeShape);
-                if (activeContour && typeof activeContour === 'object') {
-                    activeContour.nodes = activePathData.nodes.map(
-                        (node: Babelfont.Node) => ({ ...node })
-                    );
-                    activeContour.closed = Boolean(activePathData.closed);
-                }
-                this.commitStructuralOutlineChange('Add point', {
-                    reuseTransaction: true,
-                    layerTargets: structuralDrawingTargets
-                });
-            }
-        } finally {
-            if (startedAddPointTx) _addPtBridge.endTransaction();
-        }
+            },
+            { onlyIfNotInTransaction: true }
+        );
 
         if (insertedNodeIndex === null) {
             return null;
@@ -16754,27 +16892,17 @@ export class OutlineEditor {
         if (!this.hoveredAddPointPreview) {
             return false;
         }
-
-        const bridge =
-            (window as any).patchSyncEngine ?? (window as any).changeBridge;
-        const startedTx = Boolean(bridge && !bridge.inTransaction);
-        if (startedTx) {
-            bridge.beginTransaction('Cut path', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        }
-        try {
-            const insertedPoint = await this.commitHoveredAddPointPreview();
-            if (!insertedPoint) {
-                return false;
-            }
-            return this.cutPathAtNode(insertedPoint);
-        } finally {
-            if (startedTx) {
-                bridge.endTransaction();
-            }
-        }
+        return this.withSyncTransactionAsync(
+            'Cut path',
+            async () => {
+                const insertedPoint = await this.commitHoveredAddPointPreview();
+                if (!insertedPoint) {
+                    return false;
+                }
+                return this.cutPathAtNode(insertedPoint);
+            },
+            { onlyIfNotInTransaction: true }
+        );
     }
 
     /**
@@ -17631,15 +17759,10 @@ export class OutlineEditor {
                 layerId: drawing.id!
             }));
 
-        let changed = false;
         let insertedShapeIndices: number[] = [];
         const label = 'Decompose component';
-        const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction(label, null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
-        try {
+        const changed = this.withSyncTransaction(label, () => {
+            let didChange = false;
             withSuppressedModelRecording(() => {
                 for (const shapeIndex of shapeIndices) {
                     for (const drawing of drawings) {
@@ -17651,7 +17774,7 @@ export class OutlineEditor {
                         if (inserted === null) {
                             continue;
                         }
-                        changed = true;
+                        didChange = true;
                         if (drawing !== currentDrawingModel) {
                             continue;
                         }
@@ -17672,7 +17795,7 @@ export class OutlineEditor {
                 }
             });
 
-            if (!changed) {
+            if (!didChange) {
                 return false;
             }
 
@@ -17692,8 +17815,10 @@ export class OutlineEditor {
                 affectedGlyphNames,
                 bboxCenterAnchorScreen
             );
-        } finally {
-            bridge?.endTransaction();
+            return true;
+        });
+        if (!changed) {
+            return false;
         }
 
         this.selectedPoints = [];
@@ -17757,27 +17882,17 @@ export class OutlineEditor {
         }
 
         const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
-        let changed = false;
         const drawingTargets = normalizeWorkerReplayTargets(
             [currentDrawingModel, ...linkedDrawings].map((drawing) => ({
                 glyphName: currentGlyphModel.name,
                 layerId: String(drawing?.id || '')
             }))
         );
-
-        const bridge =
-            (window as any).patchSyncEngine ?? (window as any).changeBridge;
-
-        if (bridge) {
-            bridge.beginTransaction(label, null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        }
-        try {
+        const changed = this.withSyncTransaction(label, (bridge) => {
+            let didChange = false;
             withSuppressedModelRecording(() => {
-                changed = mutate(activePath, 0);
-                if (!changed) return;
+                didChange = mutate(activePath, 0);
+                if (!didChange) return;
                 for (
                     let drawingIndex = 0;
                     drawingIndex < linkedDrawings.length;
@@ -17790,7 +17905,7 @@ export class OutlineEditor {
                 }
             });
 
-            if (changed) {
+            if (didChange) {
                 this.syncCurrentExactDrawingDataFromModel();
                 this.commitStructuralOutlineChange(label, {
                     reuseTransaction: Boolean(bridge),
@@ -17799,9 +17914,8 @@ export class OutlineEditor {
                         : undefined
                 });
             }
-        } finally {
-            bridge?.endTransaction();
-        }
+            return didChange;
+        });
         if (!changed) return false;
 
         this.performHitDetection(null);
@@ -18683,48 +18797,42 @@ export class OutlineEditor {
                 layerId: drawing.id!
             }));
         let changed = false;
+        this.withSyncTransaction(
+            'Open path',
+            () => {
+                withSuppressedModelRecording(() => {
+                    changed = activePath._openClosedPathAtNode(point.nodeIndex);
+                    if (!changed) {
+                        return;
+                    }
 
-        const _openBridge =
-            (window as any).patchSyncEngine ?? (window as any).changeBridge;
-        const startedOpenTx = Boolean(
-            _openBridge && !_openBridge.inTransaction
-        );
-        if (startedOpenTx)
-            _openBridge.beginTransaction('Open path', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        try {
-            withSuppressedModelRecording(() => {
-                changed = activePath._openClosedPathAtNode(point.nodeIndex);
+                    for (const linkedDrawing of linkedDrawings) {
+                        const linkedPath = linkedDrawing.paths?.[pathIndex];
+                        linkedPath?._openClosedPathAtNode(point.nodeIndex);
+                    }
+                });
+
                 if (!changed) {
                     return;
                 }
 
-                for (const linkedDrawing of linkedDrawings) {
-                    const linkedPath = linkedDrawing.paths?.[pathIndex];
-                    linkedPath?._openClosedPathAtNode(point.nodeIndex);
-                }
-            });
-
-            if (!changed) {
-                return false;
-            }
-
-            this.syncCurrentContourDataFromModel(pathIndex, point.contourIndex);
-            this.commitStructuralOutlineChange('Open path', {
-                reuseTransaction: true,
-                layerTargets: structuralDrawingTargets
-            });
-        } finally {
-            if (startedOpenTx) _openBridge.endTransaction();
-        }
+                this.syncCurrentContourDataFromModel(
+                    pathIndex,
+                    point.contourIndex
+                );
+                this.commitStructuralOutlineChange('Open path', {
+                    reuseTransaction: true,
+                    layerTargets: structuralDrawingTargets
+                });
+            },
+            { onlyIfNotInTransaction: true }
+        );
 
         if (!changed) {
             return false;
         }
 
-        const newPath = currentDrawingModel.paths?.[point.contourIndex];
+        const newPath = currentDrawingModel.paths?.[pathIndex];
         const lastNodeIndex = newPath ? newPath.nodes.length - 1 : 0;
         this._finalizePathCutOrSplitEdit(currentGlyphModel, {
             contourIndex: point.contourIndex,
@@ -18765,45 +18873,37 @@ export class OutlineEditor {
             insertedShapeIndex: number;
         } | null = null;
 
-        const _splitBridge =
-            (window as any).patchSyncEngine ?? (window as any).changeBridge;
-        const startedSplitTx = Boolean(
-            _splitBridge && !_splitBridge.inTransaction
-        );
-        if (startedSplitTx)
-            _splitBridge.beginTransaction('Split path', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        try {
-            withSuppressedModelRecording(() => {
-                splitResult = currentDrawingModel.splitOpenPathAtNode(
-                    pathIndex,
-                    point.nodeIndex
-                );
+        this.withSyncTransaction(
+            'Split path',
+            () => {
+                withSuppressedModelRecording(() => {
+                    splitResult = currentDrawingModel.splitOpenPathAtNode(
+                        pathIndex,
+                        point.nodeIndex
+                    );
+                    if (!splitResult) {
+                        return;
+                    }
+
+                    for (const linkedDrawing of linkedDrawings) {
+                        linkedDrawing.splitOpenPathAtNode(
+                            pathIndex,
+                            point.nodeIndex
+                        );
+                    }
+                });
+
                 if (!splitResult) {
                     return;
                 }
 
-                for (const linkedDrawing of linkedDrawings) {
-                    linkedDrawing.splitOpenPathAtNode(
-                        pathIndex,
-                        point.nodeIndex
-                    );
-                }
-            });
-
-            if (!splitResult) {
-                return false;
-            }
-
-            this.commitStructuralOutlineChange('Split path', {
-                reuseTransaction: true,
-                layerTargets: structuralDrawingTargets
-            });
-        } finally {
-            if (startedSplitTx) _splitBridge.endTransaction();
-        }
+                this.commitStructuralOutlineChange('Split path', {
+                    reuseTransaction: true,
+                    layerTargets: structuralDrawingTargets
+                });
+            },
+            { onlyIfNotInTransaction: true }
+        );
 
         if (!splitResult) {
             return false;
@@ -18889,40 +18989,37 @@ export class OutlineEditor {
             runConnectLoop();
         } else {
             // Granular path: transaction + skipGlyphSnapshot
-            const _closeBridge =
-                (window as any).patchSyncEngine ?? (window as any).changeBridge;
-            const _closeLabel = options.changeLabel || 'Close path';
-            if (_closeBridge && !options.reuseTransaction)
-                _closeBridge.beginTransaction(_closeLabel, null, {
-                    compileChangeSource: 'keyboard-outline',
-                    compileEditType: null
-                });
-            try {
-                runConnectLoop();
-
-                if (!result) {
-                    return false;
-                }
-                const completedConnection = result as {
-                    shapeIndex: number;
-                    boundaryNodeIndex: number;
-                    closed: boolean;
-                };
-
-                this.commitStructuralOutlineChange(
-                    options.changeLabel ||
-                        (completedConnection.closed
-                            ? 'Close path'
-                            : 'Connect path'),
-                    {
-                        reuseTransaction: true,
-                        layerTargets:
-                            this.getCurrentGlyphStructuralDrawingTargets()
+            const closeLabel = options.changeLabel || 'Close path';
+            let connected = false;
+            this.withSyncTransaction(
+                closeLabel,
+                () => {
+                    runConnectLoop();
+                    if (!result) {
+                        return;
                     }
-                );
-            } finally {
-                if (_closeBridge && !options.reuseTransaction)
-                    _closeBridge.endTransaction();
+                    connected = true;
+                    const completedConnection = result as {
+                        shapeIndex: number;
+                        boundaryNodeIndex: number;
+                        closed: boolean;
+                    };
+                    this.commitStructuralOutlineChange(
+                        options.changeLabel ||
+                            (completedConnection.closed
+                                ? 'Close path'
+                                : 'Connect path'),
+                        {
+                            reuseTransaction: true,
+                            layerTargets:
+                                this.getCurrentGlyphStructuralDrawingTargets()
+                        }
+                    );
+                },
+                { reuseTransaction: options.reuseTransaction }
+            );
+            if (!connected) {
+                return false;
             }
         }
 
@@ -19000,7 +19097,12 @@ export class OutlineEditor {
             return false;
         }
 
-        const activePath = currentDrawingModel.paths?.[contourIndex];
+        const pathIndex = this.getPathIndexForShapeIndex(contourIndex);
+        if (pathIndex === null) {
+            return false;
+        }
+
+        const activePath = currentDrawingModel.paths?.[pathIndex];
         if (!activePath || activePath.closed) {
             return false;
         }
@@ -19017,50 +19119,44 @@ export class OutlineEditor {
             }));
         let changed = false;
 
-        const _mergeBridge =
-            (window as any).patchSyncEngine ?? (window as any).changeBridge;
-        if (_mergeBridge && !reuseTransaction)
-            _mergeBridge.beginTransaction('Close path', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        try {
-            withSuppressedModelRecording(() => {
-                changed = activePath._closeOpenPathByMerge();
+        this.withSyncTransaction(
+            'Close path',
+            () => {
+                withSuppressedModelRecording(() => {
+                    changed = activePath._closeOpenPathByMerge();
+                    if (!changed) {
+                        return;
+                    }
+
+                    for (const linkedDrawing of linkedDrawings) {
+                        const linkedPath = linkedDrawing.paths?.[pathIndex];
+                        linkedPath?._closeOpenPathByMerge();
+                    }
+                });
+
                 if (!changed) {
                     return;
                 }
 
-                for (const linkedDrawing of linkedDrawings) {
-                    const linkedPath = linkedDrawing.paths?.[contourIndex];
-                    linkedPath?._closeOpenPathByMerge();
-                }
-            });
+                this.syncCurrentContourDataFromModel(pathIndex, contourIndex);
+                const bboxCenterAnchorScreen =
+                    this.getBoundingBoxCenterScreenPosition();
+                const affectedGlyphNames = this.recomputeMetricsKeysForGlyph(
+                    currentGlyphModel.name
+                );
 
-            if (!changed) {
-                return false;
-            }
+                this.commitStructuralOutlineChange('Close path', {
+                    reuseTransaction: true,
+                    layerTargets: structuralDrawingTargets
+                });
 
-            this.syncCurrentContourDataFromModel(contourIndex);
-            const bboxCenterAnchorScreen =
-                this.getBoundingBoxCenterScreenPosition();
-            const affectedGlyphNames = this.recomputeMetricsKeysForGlyph(
-                currentGlyphModel.name
-            );
-
-            this.commitStructuralOutlineChange('Close path', {
-                reuseTransaction: true,
-                layerTargets: structuralDrawingTargets
-            });
-
-            this.refreshKeyedMetricsAfterStructuralEdit(
-                affectedGlyphNames,
-                bboxCenterAnchorScreen
-            );
-        } finally {
-            if (_mergeBridge && !reuseTransaction)
-                _mergeBridge.endTransaction();
-        }
+                this.refreshKeyedMetricsAfterStructuralEdit(
+                    affectedGlyphNames,
+                    bboxCenterAnchorScreen
+                );
+            },
+            { reuseTransaction }
+        );
 
         if (!changed) {
             return false;
@@ -19421,7 +19517,15 @@ export class OutlineEditor {
             return false;
         }
 
-        this.syncCurrentContourDataFromModel(currentPoint.contourIndex);
+        const pathIndex = this.getPathIndexForShapeIndex(
+            currentPoint.contourIndex
+        );
+        if (pathIndex !== null) {
+            this.syncCurrentContourDataFromModel(
+                pathIndex,
+                currentPoint.contourIndex
+            );
+        }
         this.selectedPoints = [
             {
                 contourIndex: currentPoint.contourIndex,
@@ -20047,20 +20151,7 @@ export class OutlineEditor {
         constrainWithAltModifier: boolean = false,
         allowPointerFallback: boolean = false
     ): void {
-        const contourCache = new Map<number, EditableContour | null>();
-        const getContourData = (
-            contourIndex: number
-        ): EditableContour | null => {
-            if (!contourCache.has(contourIndex)) {
-                contourCache.set(
-                    contourIndex,
-                    getEditableContour(
-                        currentDrawingData.shapes?.[contourIndex]
-                    )
-                );
-            }
-            return contourCache.get(contourIndex) || null;
-        };
+        const getContourData = createContourLookup(currentDrawingData.shapes);
 
         const selectedPointKeys = new Set(
             this.selectedPoints.map(
@@ -20137,39 +20228,20 @@ export class OutlineEditor {
                     this._smoothOnCurveAltDragConstraint.contourIndex &&
                 nodeIndex === this._smoothOnCurveAltDragConstraint.nodeIndex
             ) {
-                if (constrainWithAltModifier) {
-                    const snappedTargetX = node.x + adjustedDelta.deltaX;
-                    const snappedTargetY = node.y + adjustedDelta.deltaY;
-                    const projectedPointerDelta = projectDeltaOntoDirection(
-                        snappedTargetX -
-                            this._smoothOnCurveAltDragConstraint.linePointX,
-                        snappedTargetY -
-                            this._smoothOnCurveAltDragConstraint.linePointY,
-                        this._smoothOnCurveAltDragConstraint.directionX,
-                        this._smoothOnCurveAltDragConstraint.directionY
-                    );
-                    adjustedDelta = {
-                        deltaX:
-                            this._smoothOnCurveAltDragConstraint.linePointX +
-                            projectedPointerDelta.deltaX -
-                            node.x,
-                        deltaY:
-                            this._smoothOnCurveAltDragConstraint.linePointY +
-                            projectedPointerDelta.deltaY -
-                            node.y
-                    };
-                } else if (
-                    allowPointerFallback &&
-                    pointerX !== undefined &&
-                    pointerY !== undefined &&
-                    adjustedDelta.deltaX === 0 &&
-                    adjustedDelta.deltaY === 0
-                ) {
-                    adjustedDelta = {
-                        deltaX: pointerX - node.x,
-                        deltaY: pointerY - node.y
-                    };
-                }
+                adjustedDelta = projectAltDragDelta(
+                    node,
+                    node.x + adjustedDelta.deltaX,
+                    node.y + adjustedDelta.deltaY,
+                    this._smoothOnCurveAltDragConstraint.linePointX,
+                    this._smoothOnCurveAltDragConstraint.linePointY,
+                    this._smoothOnCurveAltDragConstraint.directionX,
+                    this._smoothOnCurveAltDragConstraint.directionY,
+                    constrainWithAltModifier,
+                    allowPointerFallback,
+                    pointerX,
+                    pointerY,
+                    adjustedDelta
+                );
             }
 
             if (
@@ -20180,35 +20252,20 @@ export class OutlineEditor {
                 contourIndex === this._offCurveAltDragConstraint.contourIndex &&
                 nodeIndex === this._offCurveAltDragConstraint.nodeIndex
             ) {
-                if (constrainWithAltModifier) {
-                    const projectedPointerDelta = projectDeltaOntoDirection(
-                        pointerX - this._offCurveAltDragConstraint.anchorX,
-                        pointerY - this._offCurveAltDragConstraint.anchorY,
-                        this._offCurveAltDragConstraint.directionX,
-                        this._offCurveAltDragConstraint.directionY
-                    );
-                    adjustedDelta = {
-                        deltaX:
-                            this._offCurveAltDragConstraint.anchorX +
-                            projectedPointerDelta.deltaX -
-                            node.x,
-                        deltaY:
-                            this._offCurveAltDragConstraint.anchorY +
-                            projectedPointerDelta.deltaY -
-                            node.y
-                    };
-                } else if (
-                    allowPointerFallback &&
-                    pointerX !== undefined &&
-                    pointerY !== undefined &&
-                    adjustedDelta.deltaX === 0 &&
-                    adjustedDelta.deltaY === 0
-                ) {
-                    adjustedDelta = {
-                        deltaX: pointerX - node.x,
-                        deltaY: pointerY - node.y
-                    };
-                }
+                adjustedDelta = projectAltDragDelta(
+                    node,
+                    pointerX,
+                    pointerY,
+                    this._offCurveAltDragConstraint.anchorX,
+                    this._offCurveAltDragConstraint.anchorY,
+                    this._offCurveAltDragConstraint.directionX,
+                    this._offCurveAltDragConstraint.directionY,
+                    constrainWithAltModifier,
+                    allowPointerFallback,
+                    pointerX,
+                    pointerY,
+                    adjustedDelta
+                );
             }
 
             if (adjustedDelta.deltaX === 0 && adjustedDelta.deltaY === 0) {
@@ -20341,20 +20398,7 @@ export class OutlineEditor {
             return;
         }
 
-        const contourCache = new Map<number, EditableContour | null>();
-        const getContourData = (
-            contourIndex: number
-        ): EditableContour | null => {
-            if (!contourCache.has(contourIndex)) {
-                contourCache.set(
-                    contourIndex,
-                    getEditableContour(
-                        currentDrawingData.shapes?.[contourIndex]
-                    )
-                );
-            }
-            return contourCache.get(contourIndex) || null;
-        };
+        const getContourData = createContourLookup(currentDrawingData.shapes);
 
         let changed = false;
         for (const point of points) {
@@ -20828,17 +20872,25 @@ export class OutlineEditor {
         // Coalesce to one follow-up request while allowing the in-flight frame
         // to paint at its own location. This keeps the outline and text run
         // synchronized without starving visible interpolation during dragging.
-        if (this.interpolationRequestInFlight) {
-            this.interpolationNeeded = true;
-            this.interpolationNeededForce =
-                this.interpolationNeededForce || force;
+        if (this._interpolationRequestState.kind === 'in-flight') {
+            this._interpolationRequestState.queued = {
+                force:
+                    (this._interpolationRequestState.queued?.force ?? false) ||
+                    force
+            };
             return;
         }
 
-        this.interpolationRequestInFlight = true;
-
-        // Capture the current Id and location snapshot for staleness check
-        const myInterpolationId = ++this.currentInterpolationId;
+        // Capture the current generation and location snapshot for staleness check
+        const myInterpolationId =
+            this._interpolationRequestState.generation + 1;
+        this._interpolationRequestState = {
+            kind: 'in-flight',
+            generation: myInterpolationId,
+            bboxCenterAnchorScreen:
+                this._interpolationRequestState.bboxCenterAnchorScreen,
+            queued: null
+        };
         const requestLocation = {
             ...this.glyphCanvas.axesManager!.variationSettings
         };
@@ -20960,16 +21012,22 @@ export class OutlineEditor {
             );
             // On error, keep showing whatever data we have
         } finally {
-            this.interpolationRequestInFlight = false;
+            const queuedFollowUp =
+                this._interpolationRequestState.kind === 'in-flight'
+                    ? this._interpolationRequestState.queued
+                    : null;
+            this._interpolationRequestState = {
+                kind: 'idle',
+                generation: this._interpolationRequestState.generation,
+                bboxCenterAnchorScreen:
+                    this._interpolationRequestState.bboxCenterAnchorScreen
+            };
 
             // If another interpolation was requested while we were busy,
             // start a new one with the latest current location.
             // This is "latest-request-wins" — at most one follow-up per completion.
-            if (this.interpolationNeeded) {
-                this.interpolationNeeded = false;
-                const neededForce = this.interpolationNeededForce;
-                this.interpolationNeededForce = false;
-                void this.interpolateCurrentGlyph(neededForce);
+            if (queuedFollowUp) {
+                void this.interpolateCurrentGlyph(queuedFollowUp.force);
             } else if (
                 this.isInterpolating &&
                 !this.glyphCanvas.axesManager?.isSliderActive &&
@@ -21008,7 +21066,7 @@ export class OutlineEditor {
     }
 
     async runDeterministicRefresh<T>(task: () => Promise<T>): Promise<T> {
-        this.currentInterpolationId++;
+        this.clearQueuedInterpolationRequest();
         this.isDeterministicRefreshActive = true;
         try {
             return await task();

@@ -56,7 +56,6 @@ import {
 import { compilationPlan, type CompileEditStamp } from './edit-intent';
 import { jsonToYDoc, fromYDrawing, getYPath } from './change-bridge-ydoc';
 import {
-    describeDrawingStationViolation,
     describeRestingDrawingViolation,
     omitRestingDrawingRuntimeKeys,
     toRestingDrawingJson,
@@ -905,12 +904,6 @@ class OpenedFont {
         return opened;
     }
 
-    private normalizeComponentTransformForRust(
-        transform: unknown
-    ): Babelfont.DecomposedAffine {
-        return normalizeComponentTransformForRust(transform);
-    }
-
     /**
      * Mark font as changed:
      * - needsRecompile: auto-compile pipeline should rebuild editing font
@@ -1005,7 +998,7 @@ class OpenedFont {
 
                     if (componentCandidate) {
                         componentCandidate.transform =
-                            this.normalizeComponentTransformForRust(
+                            normalizeComponentTransformForRust(
                                 componentCandidate.transform
                             );
                     }
@@ -1337,6 +1330,12 @@ type FusedPreviewOverlay = {
 export type FusedPreviewOverlayState =
     { kind: 'empty' } | { kind: 'staged'; overlay: FusedPreviewOverlay };
 
+export type StagedLinkedPreviewState =
+    | { kind: 'empty' }
+    | { kind: 'staged'; updates: DrawingCacheUpdate[]; stagedAt: number };
+
+export type NewFontCreationState = { kind: 'idle' } | { kind: 'creating' };
+
 type QueuedEditingCompile = {
     text: string;
     features: string[];
@@ -1545,10 +1544,13 @@ class FontManager {
      * Drawings the last live stage sent to the worker, for the live compile
      * request that follows it; linked windows get the same.
      */
-    private _stagedLinkedPreview: {
-        updates: DrawingCacheUpdate[];
-        stagedAt: number;
-    } | null = null;
+    private _stagedLinkedPreviewState: StagedLinkedPreviewState = {
+        kind: 'empty'
+    };
+
+    get stagedLinkedPreviewState(): Readonly<StagedLinkedPreviewState> {
+        return this._stagedLinkedPreviewState;
+    }
     forceFullEditingCacheRefresh: boolean;
     /**
      * Explicit worker Y.Doc mirror health state machine:
@@ -1716,17 +1718,6 @@ class FontManager {
     get cloudBadgeDelayState(): CloudBadgeDelayState {
         return this._cloudBadgeDelayState;
     }
-
-    /**
-     * The font serialization `validateFontDataForRust` last saw. The
-     * validator walks the whole serialized font, so it skips a font whose
-     * serialization has not changed since (same font, same
-     * `serializationEpoch`).
-     */
-    private _validatedFontSerialization: {
-        font: OpenedFont;
-        epoch: number;
-    } | null = null;
 
     /**
      * Running counters for traffic across the JS \u2194 Rust/worker boundary.
@@ -2919,11 +2910,10 @@ class FontManager {
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
         this._fusedPreviewOverlayState = { kind: 'empty' };
-        this._stagedLinkedPreview = null;
+        this._stagedLinkedPreviewState = { kind: 'empty' };
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
         this.editingCompileContextsByRevision.clear();
-        this._validatedFontSerialization = null;
         fontCompilation.resetStoreFontJsonState();
         this.resetWorkerMirrorState();
         window.currentFontModel = null;
@@ -3912,7 +3902,11 @@ class FontManager {
         return JSON.stringify(fontData);
     }
 
-    private _newFontInProgress = false;
+    private _newFontCreationState: NewFontCreationState = { kind: 'idle' };
+
+    get newFontCreationState(): Readonly<NewFontCreationState> {
+        return this._newFontCreationState;
+    }
 
     /**
      * Handle the "New" file action.
@@ -3929,10 +3923,10 @@ class FontManager {
      */
     async handleNewFont(): Promise<void> {
         console.log('[FontManager] handleNewFont ENTER', {
-            newFontInProgress: this._newFontInProgress
+            newFontCreationState: this._newFontCreationState.kind
         });
-        if (this._newFontInProgress) return;
-        this._newFontInProgress = true;
+        if (this._newFontCreationState.kind === 'creating') return;
+        this._newFontCreationState = { kind: 'creating' };
         try {
             const currentFont = this.currentFont;
             console.log('[FontManager] handleNewFont', {
@@ -4039,7 +4033,7 @@ class FontManager {
                 })
             );
         } finally {
-            this._newFontInProgress = false;
+            this._newFontCreationState = { kind: 'idle' };
         }
     }
 
@@ -4833,12 +4827,6 @@ class FontManager {
         return storedDrawing;
     }
 
-    private normalizeComponentTransformForRust(
-        transform: unknown
-    ): Babelfont.DecomposedAffine {
-        return normalizeComponentTransformForRust(transform);
-    }
-
     private normalizeShapeForRust(shape: any): any {
         if (!shape || typeof shape !== 'object' || Array.isArray(shape)) {
             return shape;
@@ -4890,7 +4878,7 @@ class FontManager {
             return {
                 ...(componentCandidate.id && { id: componentCandidate.id }),
                 reference: componentCandidate.reference,
-                transform: this.normalizeComponentTransformForRust(
+                transform: normalizeComponentTransformForRust(
                     componentCandidate.transform
                 ),
                 ...(normalizedLocation && {
@@ -5192,29 +5180,46 @@ class FontManager {
             this.resolveEditingFeaturesForCompile(features);
         this.selectedFeatures = resolvedFeatures;
 
+        const readCompileRequestContext = (revisionKey: string) => {
+            const context =
+                this.getEditingCompileContextForRequest(revisionKey);
+            const changeSource = context.changeSource;
+            const compileSource = changeSource || 'unknown';
+            const isMouseDragSource = compileSource.startsWith('mouse-drag');
+            const isKeyboardSource = compileSource.startsWith('keyboard');
+            const isIncrementalEditingCompile =
+                isMouseDragSource ||
+                isKeyboardSource ||
+                compileSource.startsWith('remote-') ||
+                compileSource === 'station-reinterpolate-batch';
+            return {
+                context,
+                changeSource,
+                editType: context.editType,
+                dataFreshnessMode: context.dataFreshnessMode,
+                compileSource,
+                isMouseDragSource,
+                isKeyboardSource,
+                isIncrementalEditingCompile
+            };
+        };
+
         let responseRevisionKey = String(
             this.currentFont.compileRequestVersion
         );
         let requestedRevisionKey = responseRevisionKey;
-        let compileContextAtRequest =
-            this.getEditingCompileContextForRequest(requestedRevisionKey);
-        let incrementalChangeSource = compileContextAtRequest.changeSource;
-        let editTypeAtRequest: typeof this.lastEditType =
-            compileContextAtRequest.editType;
-        let dataFreshnessModeAtRequest =
-            compileContextAtRequest.dataFreshnessMode;
+        let {
+            changeSource: incrementalChangeSource,
+            editType: editTypeAtRequest,
+            dataFreshnessMode: dataFreshnessModeAtRequest,
+            isIncrementalEditingCompile,
+            isMouseDragSource,
+            isKeyboardSource
+        } = readCompileRequestContext(requestedRevisionKey);
 
         const hasExplicitWorkerFreshnessAtRequest = () =>
             dataFreshnessModeAtRequest === 'authoritative-worker-yjs' ||
             dataFreshnessModeAtRequest === 'live-drag-worker-preview';
-        let compileSource = incrementalChangeSource || 'unknown';
-        let isIncrementalEditingCompile =
-            compileSource.startsWith('mouse-drag') ||
-            compileSource.startsWith('keyboard') ||
-            compileSource.startsWith('remote-') ||
-            compileSource === 'station-reinterpolate-batch';
-        let isMouseDragSource = compileSource.startsWith('mouse-drag');
-        let isKeyboardSource = compileSource.startsWith('keyboard');
         const forceFullWorkerCompileAtStart = this.forceFullEditingCacheRefresh;
         const shouldPrepareIncrementalDrawingUpdate =
             (isMouseDragSource || isKeyboardSource) &&
@@ -5472,22 +5477,14 @@ class FontManager {
                 requestedRevisionKey = String(
                     this.currentFont.compileRequestVersion
                 );
-                compileContextAtRequest =
-                    this.getEditingCompileContextForRequest(
-                        requestedRevisionKey
-                    );
-                incrementalChangeSource = compileContextAtRequest.changeSource;
-                editTypeAtRequest = compileContextAtRequest.editType;
-                dataFreshnessModeAtRequest =
-                    compileContextAtRequest.dataFreshnessMode;
-                compileSource = incrementalChangeSource || 'unknown';
-                isIncrementalEditingCompile =
-                    compileSource.startsWith('mouse-drag') ||
-                    compileSource.startsWith('keyboard') ||
-                    compileSource.startsWith('remote-') ||
-                    compileSource === 'station-reinterpolate-batch';
-                isMouseDragSource = compileSource.startsWith('mouse-drag');
-                isKeyboardSource = compileSource.startsWith('keyboard');
+                ({
+                    changeSource: incrementalChangeSource,
+                    editType: editTypeAtRequest,
+                    dataFreshnessMode: dataFreshnessModeAtRequest,
+                    isIncrementalEditingCompile,
+                    isMouseDragSource,
+                    isKeyboardSource
+                } = readCompileRequestContext(requestedRevisionKey));
                 dragActiveAtRequest =
                     isMouseDragSource ||
                     !!window.glyphCanvas?.outlineEditor?.draggingSomething;
@@ -5505,23 +5502,6 @@ class FontManager {
                     ? 'full'
                     : plan.compilationMode;
                 const optionOverrides = plan.optionOverrides;
-
-                // Pre-compilation validation: assert canonical shape/array
-                // structure before any compile path that still consumes the
-                // local babelfont JSON string. Request-scoped worker freshness
-                // means compileEditingCached will compile from the worker Y.Doc
-                // instead, including feature-code commits once the worker cache
-                // is proven fresh for this request.
-                if (
-                    !hasExplicitWorkerFreshnessAtRequest() &&
-                    !canSkipCanonicalJsonSyncForStartupCompile &&
-                    !canSkipCanonicalJsonSyncForTextInput
-                ) {
-                    this.validateFontDataForRust(
-                        this.currentFont,
-                        wasJsonStale || this.pendingBabelfontJsonSyncAfterDrag
-                    );
-                }
 
                 const compileFilters = optionOverrides?.skip_features
                     ? {
@@ -5808,50 +5788,6 @@ class FontManager {
             }
             console.error('❌ Failed to compile editing font:', error);
             window.glyphCanvas?.releaseDeferredPaintAfterFailedCompile?.();
-            // Log the problematic JSON area when Rust reports a line/column
-            if (
-                errorMsg.includes('expected a sequence') ||
-                errorMsg.includes('expected a map') ||
-                errorMsg.includes('did not match any variant')
-            ) {
-                const lineMatch = errorMsg.match(/line (\d+)/);
-                const colMatch = errorMsg.match(/column (\d+)/);
-                if (lineMatch && colMatch) {
-                    const lineNum = parseInt(lineMatch[1]);
-                    const colNum = parseInt(colMatch[1]);
-                    const jsonStr = this.currentFont?.builtBabelfontJson || '';
-                    const lines = jsonStr.split('\n');
-                    if (lineNum > 0 && lineNum <= lines.length) {
-                        const problemLine = lines[lineNum - 1];
-                        const start = Math.max(0, colNum - 40);
-                        const end = Math.min(problemLine.length, colNum + 40);
-                        // Also scan backwards to find the enclosing shape object
-                        let shapeStart = lineNum - 1;
-                        while (
-                            shapeStart > 0 &&
-                            !lines[shapeStart - 1].match(/"shapes"/)
-                        ) {
-                            shapeStart--;
-                            if (lineNum - shapeStart > 50) break;
-                        }
-                        console.error(
-                            `[FontManager] Rust parse error context at line ${lineNum}, col ${colNum}:\n` +
-                                `  ...${problemLine.substring(start, end)}...\n` +
-                                `  Surrounding lines (${shapeStart + 1}-${Math.min(lineNum + 2, lines.length)}):\n` +
-                                lines
-                                    .slice(
-                                        Math.max(shapeStart - 2, 0),
-                                        Math.min(lineNum + 2, lines.length)
-                                    )
-                                    .map(
-                                        (l: string, i: number) =>
-                                            `  ${shapeStart - 1 + i}: ${l.substring(0, 300)}`
-                                    )
-                                    .join('\n')
-                        );
-                    }
-                }
-            }
             sidebarErrorDisplay.showError(error, 'editing');
             throw error;
         } finally {
@@ -6199,193 +6135,6 @@ class FontManager {
         await waitForFullCompile;
     }
 
-    /**
-     * Validate the font's canonical serialization before Rust compilation.
-     * It is read glyph by glyph (`OpenedFont.serializedFontData`), so no
-     * string holds the whole font.
-     */
-    private validateFontDataForRust(
-        font: OpenedFont,
-        forceValidation: boolean = false
-    ): void {
-        // Only run full validation when needed.
-        // `pendingBabelfontJsonSyncAfterDrag` is set after undo/redo/remote-sync
-        // to catch Y.Doc roundtrip corruption that toJSONString's replacer misses.
-        const needsValidation =
-            forceValidation || this.pendingBabelfontJsonSyncAfterDrag;
-
-        // During a stream of interactive edits the serialization is not
-        // re-synced from the model (sync is deferred to the debounced full
-        // compile), so the same serialization would otherwise be validated
-        // again on every keystroke.
-        const cached = this._validatedFontSerialization;
-        if (
-            cached &&
-            cached.font === font &&
-            cached.epoch === font.serializationEpoch
-        ) {
-            return;
-        }
-        this._validatedFontSerialization = {
-            font,
-            epoch: font.serializationEpoch
-        };
-
-        if (!needsValidation) {
-            return;
-        }
-        this.validateBabelfontDataForRust(
-            font.serializedFontData(),
-            forceValidation
-        );
-    }
-
-    /**
-     * Validate canonical babelfont data, as parsed from its JSON.
-     * Rejects wrapped shapes, invalid path node values, and object-for-array drift.
-     */
-    private validateBabelfontDataForRust(
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        data: any,
-        forceValidation: boolean
-    ): void {
-        try {
-            // Fields that must always be arrays in babelfont format
-            const arrayFields = new Set([
-                'shapes',
-                'anchors',
-                'guides',
-                'layers',
-                'glyphs',
-                'masters',
-                'instances',
-                'axes',
-                'map',
-                'codepoints'
-            ]);
-
-            // A drawing's station link is checked, never rewritten: a
-            // drawing without a valid one is refused.
-            if (Array.isArray(data?.glyphs)) {
-                data.glyphs.forEach((glyph: any, glyphIndex: number) => {
-                    if (!glyph || !Array.isArray(glyph.layers)) {
-                        return;
-                    }
-                    glyph.layers.forEach(
-                        (drawing: any, drawingIndex: number) => {
-                            if (!drawing || typeof drawing !== 'object') {
-                                return;
-                            }
-                            const violation = describeDrawingStationViolation(
-                                drawing.master,
-                                { isBackground: drawing.is_background === true }
-                            );
-                            if (violation) {
-                                throw new TypeError(
-                                    `Glyph “${glyph.name}” drawing ${drawing.id ?? `glyphs[${glyphIndex}].layers[${drawingIndex}]`}: ${violation}.`
-                                );
-                            }
-                        }
-                    );
-                });
-            }
-
-            assertBabelfontDrawingWidths(data, 'validateBabelfontDataForRust');
-
-            const fixValue = (val: any, path: string = ''): void => {
-                if (!val || typeof val !== 'object') return;
-
-                if (Array.isArray(val)) {
-                    // Recurse into array items (e.g. shapes inside a glyphs array)
-                    for (let i = 0; i < val.length; i++) {
-                        fixValue(val[i], `${path}[${i}]`);
-                    }
-                    return;
-                }
-
-                if ('nodes' in val) {
-                    if (!Array.isArray(val.nodes)) {
-                        throw new TypeError(
-                            `Path shape nodes must be an array before compile validation at ${path || 'root'}.`
-                        );
-                    }
-                    if (!('closed' in val)) {
-                        throw new TypeError(
-                            `Path shape closed flag must be explicit before compile validation at ${path || 'root'}.`
-                        );
-                    }
-                }
-
-                if ('Path' in val || 'Component' in val) {
-                    throw new TypeError(
-                        `Wrapped shapes are not allowed before compile validation at ${path || 'root'}.`
-                    );
-                }
-
-                if ('reference' in val) {
-                    if (!('transform' in val)) {
-                        throw new TypeError(
-                            `Component shapes must carry an explicit transform before compile validation at ${path || 'root'}.`
-                        );
-                    }
-                    if (Array.isArray(val.transform)) {
-                        throw new TypeError(
-                            `Component transforms must be decomposed objects before compile validation at ${path || 'root'}.`
-                        );
-                    }
-                }
-
-                for (const field of arrayFields) {
-                    // Cloud catalog entries encode codepoints as a compact
-                    // membership map (for example {"65": true}); glyph
-                    // records still require their codepoints to be arrays.
-                    const isCloudCatalogCodepoints =
-                        field === 'codepoints' &&
-                        path.startsWith('.glyphCatalog.');
-                    if (
-                        field in val &&
-                        val[field] !== null &&
-                        typeof val[field] === 'object' &&
-                        !Array.isArray(val[field]) &&
-                        !isCloudCatalogCodepoints
-                    ) {
-                        throw new TypeError(
-                            `Field "${field}" must remain an array before compile validation at ${path || 'root'}.`
-                        );
-                    }
-                }
-                if (
-                    (path.includes('.shapes[') || path.includes('[shapes][')) &&
-                    !('nodes' in val) &&
-                    !('reference' in val)
-                ) {
-                    console.error(
-                        `[FontManager] Malformed shape at ${path}: keys=[${Object.keys(val).join(',')}]`
-                    );
-                }
-
-                // Recurse into all object values
-                for (const key of Object.keys(val)) {
-                    fixValue(val[key], `${path}.${key}`);
-                }
-            };
-
-            if (data && typeof data === 'object') {
-                fixValue(data);
-            }
-
-            if (forceValidation) {
-                console.log(
-                    `[FontManager] Validation ran (forceValidation=${forceValidation}), no issues found`
-                );
-            }
-        } catch (e) {
-            // Every validation failure stops the compile; none is skipped.
-            console.error('[FontManager] Font data failed validation:', e);
-            throw e;
-        }
-    }
-
     private syncBabelfontJsonFromCurrentModel(): boolean {
         const currentFont = this.currentFont;
         if (!currentFont) {
@@ -6678,24 +6427,28 @@ class FontManager {
         ) as unknown as Babelfont.Layer;
     }
 
+    private findStoredDrawingSlot(
+        glyphName: string,
+        drawingId: string
+    ): { layers: Babelfont.Layer[]; index: number } | null {
+        const layers = this.getGlyph(glyphName)?.layers;
+        if (!layers) {
+            return null;
+        }
+        const index = layers.findIndex((drawing) => drawing.id === drawingId);
+        return index === -1 ? null : { layers, index };
+    }
+
     private updateStoredDrawingData(
         glyphName: string,
         drawingId: string,
         drawingData: Babelfont.Layer
     ): boolean {
-        const glyph = this.getGlyph(glyphName);
-        if (!glyph?.layers) {
+        const slot = this.findStoredDrawingSlot(glyphName, drawingId);
+        if (!slot) {
             return false;
         }
-
-        const drawingIndex = glyph.layers.findIndex(
-            (drawing) => drawing.id === drawingId
-        );
-        if (drawingIndex === -1) {
-            return false;
-        }
-
-        glyph.layers[drawingIndex] = drawingData;
+        slot.layers[slot.index] = drawingData;
         return true;
     }
 
@@ -6726,19 +6479,11 @@ class FontManager {
     }
 
     removeStoredDrawingData(glyphName: string, drawingId: string): boolean {
-        const glyph = this.getGlyph(glyphName);
-        if (!glyph?.layers) {
+        const slot = this.findStoredDrawingSlot(glyphName, drawingId);
+        if (!slot) {
             return false;
         }
-
-        const drawingIndex = glyph.layers.findIndex(
-            (drawing) => drawing.id === drawingId
-        );
-        if (drawingIndex === -1) {
-            return false;
-        }
-
-        glyph.layers.splice(drawingIndex, 1);
+        slot.layers.splice(slot.index, 1);
         return true;
     }
 
@@ -7425,20 +7170,6 @@ class FontManager {
             options?.layerTargets || []
         );
 
-        if (
-            !normalizedChangedGlyphs.length &&
-            !normalizedDrawingTargets.length
-        ) {
-            return this.sendWorkerYjsUpdate(
-                update,
-                [],
-                options?.invalidateLayoutClosure !== false,
-                normalizedNonGlyphChangeHints,
-                normalizedDrawingTargets,
-                options?.glyphRenames || [],
-                options?.documentId
-            );
-        }
         const sent = await this.sendWorkerYjsUpdate(
             update,
             normalizedChangedGlyphs,
@@ -7548,8 +7279,6 @@ class FontManager {
     private collectChangedDrawingUpdatesFromTargets(
         targets: Iterable<WorkerReplayTarget>,
         options?: {
-            skipFingerprintBaseline?: boolean;
-            compileFacing?: boolean;
             explicitDrawingData?: Iterable<ExplicitDrawingCacheInput>;
         }
     ): DrawingCacheUpdate[] | null {
@@ -7597,8 +7326,6 @@ class FontManager {
         glyphNames: Iterable<string>,
         preferredDrawingId?: string | null,
         options?: {
-            skipFingerprintBaseline?: boolean;
-            compileFacing?: boolean;
             explicitDrawingData?: Iterable<ExplicitDrawingCacheInput>;
         }
     ): DrawingCacheUpdate[] | null {
@@ -8168,34 +7895,19 @@ class FontManager {
         }
 
         const previewPromise = (async () => {
+            const collectOptions = options?.explicitDrawingData
+                ? { explicitDrawingData: options.explicitDrawingData }
+                : undefined;
             const pendingDrawingUpdates =
                 explicitTargets.length > 0
                     ? this.collectChangedDrawingUpdatesFromTargets(
                           explicitTargets,
-                          {
-                              skipFingerprintBaseline: true,
-                              compileFacing: true,
-                              ...(options?.explicitDrawingData
-                                  ? {
-                                        explicitDrawingData:
-                                            options.explicitDrawingData
-                                    }
-                                  : undefined)
-                          }
+                          collectOptions
                       )
                     : this.collectChangedDrawingUpdatesFromModel(
                           uniqueGlyphNames,
                           drawingId,
-                          {
-                              skipFingerprintBaseline: true,
-                              compileFacing: true,
-                              ...(options?.explicitDrawingData
-                                  ? {
-                                        explicitDrawingData:
-                                            options.explicitDrawingData
-                                    }
-                                  : undefined)
-                          }
+                          collectOptions
                       );
 
             if (
@@ -8240,7 +7952,8 @@ class FontManager {
                     );
                 }
             }
-            this._stagedLinkedPreview = {
+            this._stagedLinkedPreviewState = {
+                kind: 'staged',
                 updates: pendingDrawingUpdates,
                 stagedAt: performance.now()
             };
@@ -8281,6 +7994,20 @@ class FontManager {
         );
     }
 
+    private consumeStagedLinkedPreview(
+        maxAgeMs: number
+    ): DrawingCacheUpdate[] | null {
+        const current = this._stagedLinkedPreviewState;
+        this._stagedLinkedPreviewState = { kind: 'empty' };
+        if (
+            current.kind !== 'staged' ||
+            performance.now() - current.stagedAt >= maxAgeMs
+        ) {
+            return null;
+        }
+        return current.updates;
+    }
+
     /**
      * Post the drawings staged last to the linked windows, so they follow the
      * gesture before it commits (see linked-live-preview.ts).
@@ -8289,13 +8016,9 @@ class FontManager {
         const sync = window.windowSync;
         // Each stage is posted once, by the compile request right after it;
         // a stage left over from an earlier gesture is never posted.
-        const staged =
-            this._stagedLinkedPreview &&
-            performance.now() - this._stagedLinkedPreview.stagedAt <
-                LINKED_PREVIEW_STAGE_MAX_AGE_MS
-                ? this._stagedLinkedPreview.updates
-                : null;
-        this._stagedLinkedPreview = null;
+        const staged = this.consumeStagedLinkedPreview(
+            LINKED_PREVIEW_STAGE_MAX_AGE_MS
+        );
         if (!staged?.length) {
             return;
         }
@@ -8341,6 +8064,22 @@ class FontManager {
         });
     }
 
+    private async drainPendingWorkerCacheUpdates(
+        shouldContinue?: () => boolean
+    ): Promise<boolean> {
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+            const pending = this.workerCacheUpdatePromise;
+            if (!pending) {
+                break;
+            }
+            await pending.catch(() => undefined);
+            if (shouldContinue && !shouldContinue()) {
+                return false;
+            }
+        }
+        return !shouldContinue || shouldContinue();
+    }
+
     /**
      * Stage a collaborator’s cascade, recomposed here ahead of its documents
      * (see remote-cascade-preview.ts), as the worker’s preview overlay. It
@@ -8358,23 +8097,12 @@ class FontManager {
         // and triggers a live-drag-worker-preview compile; never let it sweep
         // up a stale local fused preview overlay.
         this._fusedPreviewOverlayState = { kind: 'empty' };
-        for (let attempt = 0; attempt < 5; attempt += 1) {
-            const pending = this.workerCacheUpdatePromise;
-            if (!pending) {
-                break;
-            }
-            await pending.catch(() => undefined);
-            if (options?.shouldCommit && !options.shouldCommit()) {
-                return false;
-            }
-        }
-        if (options?.shouldCommit && !options.shouldCommit()) {
+        if (
+            !(await this.drainPendingWorkerCacheUpdates(options?.shouldCommit))
+        ) {
             return false;
         }
-        const updates = this.collectChangedDrawingUpdatesFromTargets(targets, {
-            skipFingerprintBaseline: true,
-            compileFacing: true
-        });
+        const updates = this.collectChangedDrawingUpdatesFromTargets(targets);
         if (!updates?.length) {
             return false;
         }
@@ -8385,9 +8113,11 @@ class FontManager {
     }
 
     /** A linked window stages what the editing window posted. */
-    stageLinkedLivePreviewOverlay(
+    async stageLinkedLivePreviewOverlay(
         records: LivePreviewDrawingRecord[]
     ): Promise<boolean> {
+        this._fusedPreviewOverlayState = { kind: 'empty' };
+        await this.drainPendingWorkerCacheUpdates();
         return this.submitDrawingUpdatesToWorkerPreview(records);
     }
 
@@ -8435,36 +8165,7 @@ class FontManager {
         this._fusedPreviewOverlayState = { kind: 'empty' };
     }
 
-    clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
-        this._stagedLinkedPreview = null;
-        this._fusedPreviewOverlayState = { kind: 'empty' };
-        if (options?.notifyPeers !== false) {
-            window.windowSync?.endLivePreview?.();
-        }
-        if (!fontCompilation?.isInitialized) {
-            return;
-        }
-
-        this.enqueueWorkerPreviewSend(async () => {
-            try {
-                await fontCompilation.sendMessage({
-                    type: 'clearPreviewDrawingOverlay'
-                });
-            } catch (error) {
-                console.warn(
-                    '[FontManager] Failed to clear worker preview drawing overlay:',
-                    error
-                );
-            }
-        });
-    }
-
-    /**
-     * Drop a collaborator cascade's preview overlay. Only an update the
-     * worker takes drops it otherwise, and a preview reverted to drawings
-     * the documents already hold sends none.
-     */
-    clearRemoteCascadePreviewOverlay(): Promise<void> {
+    private enqueueClearPreviewOverlay(warnMessage: string): Promise<void> {
         if (!fontCompilation?.isInitialized) {
             return Promise.resolve();
         }
@@ -8474,12 +8175,31 @@ class FontManager {
                     type: 'clearPreviewDrawingOverlay'
                 });
             } catch (error) {
-                console.warn(
-                    '[FontManager] Failed to clear the cascade preview overlay:',
-                    error
-                );
+                console.warn(warnMessage, error);
             }
         });
+    }
+
+    clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
+        this._stagedLinkedPreviewState = { kind: 'empty' };
+        this._fusedPreviewOverlayState = { kind: 'empty' };
+        if (options?.notifyPeers !== false) {
+            window.windowSync?.endLivePreview?.();
+        }
+        void this.enqueueClearPreviewOverlay(
+            '[FontManager] Failed to clear worker preview drawing overlay:'
+        );
+    }
+
+    /**
+     * Drop a collaborator cascade's preview overlay. Only an update the
+     * worker takes drops it otherwise, and a preview reverted to drawings
+     * the documents already hold sends none.
+     */
+    clearRemoteCascadePreviewOverlay(): Promise<void> {
+        return this.enqueueClearPreviewOverlay(
+            '[FontManager] Failed to clear the cascade preview overlay:'
+        );
     }
 }
 

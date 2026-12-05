@@ -1072,8 +1072,13 @@ export async function collectBinaryFacts(
                                     `adapter[${docId}].unsentRowsAwaitingRoomState=${unsentAwaiting}`
                                 );
                             }
+                            const heldState =
+                                adapter?.heldUntilLoadedState ??
+                                adapter?._heldUntilLoadedState;
                             const adapterHeldUntilLoaded: number =
-                                adapter?._heldUntilLoaded?.length ?? 0;
+                                heldState?.kind === 'holding'
+                                    ? (heldState.messages?.length ?? 1)
+                                    : (adapter?._heldUntilLoaded?.length ?? 0);
                             if (adapterHeldUntilLoaded > 0) {
                                 problems.push(
                                     `adapter[${docId}].heldUntilLoaded=${adapterHeldUntilLoaded}`
@@ -1087,7 +1092,9 @@ export async function collectBinaryFacts(
                                 );
                             }
                             const outboundAckPending: number =
-                                adapter?._outboundAckSentAtBySeq?.size ?? 0;
+                                adapter?._outboundInFlightAcks?.size ??
+                                adapter?._outboundAckSentAtBySeq?.size ??
+                                0;
                             if (outboundAckPending > 0) {
                                 problems.push(
                                     `adapter[${docId}].outboundAckPending=${outboundAckPending}`
@@ -1242,6 +1249,21 @@ export async function collectBinaryFacts(
                             `fontManager.openSession=${openSession.kind}`
                         );
                     }
+                    const workerCacheSync =
+                        fm.workerCacheSyncState ?? fm._workerCacheSyncState;
+                    if (workerCacheSync && workerCacheSync.kind !== 'idle') {
+                        problems.push(
+                            `fontManager.workerCacheSync=${workerCacheSync.kind}`
+                        );
+                    }
+                }
+                const liveKernPreview =
+                    w.glyphCanvas?.liveKerningPreviewState ??
+                    w.glyphCanvas?._liveKerningPreview;
+                if (liveKernPreview && liveKernPreview.kind !== 'idle') {
+                    problems.push(
+                        `glyphCanvas.liveKerningPreview=${liveKernPreview.kind}`
+                    );
                 }
                 const oe = w.glyphCanvas?.outlineEditor;
                 if (oe) {
@@ -1291,6 +1313,37 @@ export async function collectBinaryFacts(
                     if (tabRefresh && tabRefresh.kind !== 'idle') {
                         problems.push(
                             `fontInfoManager.tabRefreshSchedule=${tabRefresh.kind}`
+                        );
+                    }
+                }
+                const ov = w.glyphOverviewInstance;
+                if (ov) {
+                    const fontModelSync =
+                        ov.fontModelSyncScheduleState ??
+                        ov.fontModelSyncSchedule;
+                    if (fontModelSync && fontModelSync.kind !== 'idle') {
+                        problems.push(
+                            `glyphOverview.fontModelSyncSchedule=${fontModelSync.kind}`
+                        );
+                    }
+                    const changedGlyphRefresh =
+                        ov.changedGlyphRefreshState ?? ov.changedGlyphRefresh;
+                    if (
+                        changedGlyphRefresh &&
+                        changedGlyphRefresh.kind !== 'idle'
+                    ) {
+                        problems.push(
+                            `glyphOverview.changedGlyphRefresh=${changedGlyphRefresh.kind}`
+                        );
+                    }
+                    const highlightScrollSync =
+                        ov.highlightScrollSyncState ?? ov.highlightScrollSync;
+                    if (
+                        highlightScrollSync &&
+                        highlightScrollSync.kind !== 'idle'
+                    ) {
+                        problems.push(
+                            `glyphOverview.highlightScrollSync=${highlightScrollSync.kind}`
                         );
                     }
                 }
@@ -3393,36 +3446,65 @@ export async function collectBinaryFacts(
                 }
                 return map;
             })();
-            const sfntHashEncoder = new TextEncoder();
-            const tableSliceHashByTag = new Map<string, Promise<string>>();
-            const getTableSliceHash = (tag: string): Promise<string> | null => {
+            // FG-6: synchronous 64-bit dual-FNV-1a hashing for internal
+            // per-page SFNT LRU cache keys (eliminating 7 serial SubtleCrypto
+            // crypto-thread round-trips per step; `binaryHash` and `seedHash`
+            // still use SHA-256 via `hashBytes`).
+            const fnvSlice = (slice: Uint8Array | null): string => {
+                if (!slice || slice.byteLength === 0) {
+                    return '0:0';
+                }
+                let h1 = 2166136261;
+                let h2 = 0x811c9dc5 ^ slice.byteLength;
+                for (let i = 0; i < slice.byteLength; i += 1) {
+                    const b = slice[i];
+                    h1 ^= b;
+                    h1 = Math.imul(h1, 16777619);
+                    h2 ^= b + (i & 0xff);
+                    h2 = Math.imul(h2, 16777619);
+                }
+                return `${slice.byteLength}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+            };
+            const fnvString = (text: string): string => {
+                let h1 = 2166136261;
+                let h2 = 0x811c9dc5 ^ text.length;
+                for (let i = 0; i < text.length; i += 1) {
+                    const c = text.charCodeAt(i);
+                    h1 ^= c;
+                    h1 = Math.imul(h1, 16777619);
+                    h2 ^= c + (i & 0xff);
+                    h2 = Math.imul(h2, 16777619);
+                }
+                return `${text.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+            };
+            const tableSliceHashByTag = new Map<string, string>();
+            const getTableSliceHash = (tag: string): string | null => {
                 if (!sfntTableSlices) {
                     return null;
                 }
                 const cached = tableSliceHashByTag.get(tag);
-                if (cached) {
+                if (cached !== undefined) {
                     return cached;
                 }
                 const data = sfntTableSlices.get(tag) ?? null;
-                const promise = data ? hashBytes(data) : Promise.resolve('');
-                tableSliceHashByTag.set(tag, promise);
-                return promise;
+                const digest = data ? fnvSlice(data) : '';
+                tableSliceHashByTag.set(tag, digest);
+                return digest;
             };
-            const hashSfntInputs = async (
+            const hashSfntInputs = (
                 tags: string[],
                 metaJson: string
-            ): Promise<string | null> => {
+            ): string | null => {
                 if (!sfntTableSlices) {
                     return null;
                 }
-                const digests = await Promise.all(
-                    tags.map((tag) => getTableSliceHash(tag))
-                );
                 const parts: string[] = [metaJson];
                 for (let i = 0; i < tags.length; i += 1) {
-                    parts.push(`${tags[i]}:${digests[i] ?? ''}`);
+                    parts.push(
+                        `${tags[i]}:${getTableSliceHash(tags[i]) ?? ''}`
+                    );
                 }
-                return hashBytes(sfntHashEncoder.encode(parts.join('\u0000')));
+                return fnvString(parts.join('\u0000'));
             };
             const TABLE_CACHE_LRU_MAX = 16;
             const GLYPH_OUTLINE_CACHE_MAX = 2048;
@@ -3598,7 +3680,7 @@ export async function collectBinaryFacts(
                         hv.getInt16(50, false) // indexToLocFormat
                     ];
                 }
-                const outlinesCacheKey = await hashSfntInputs(
+                const outlinesCacheKey = hashSfntInputs(
                     headOutlineFields
                         ? [
                               'glyf',
@@ -3660,34 +3742,7 @@ export async function collectBinaryFacts(
                     // transitive component glyf/loca/gvar/hmtx slices; fails
                     // safe to full extraction on CFF/CFF2, cyclic, or
                     // malformed tables.
-                    const fnvSlice = (slice: Uint8Array | null): string => {
-                        if (!slice || slice.byteLength === 0) {
-                            return '0:0';
-                        }
-                        let h1 = 2166136261;
-                        let h2 = 0x811c9dc5 ^ slice.byteLength;
-                        for (let i = 0; i < slice.byteLength; i += 1) {
-                            const b = slice[i];
-                            h1 ^= b;
-                            h1 = Math.imul(h1, 16777619);
-                            h2 ^= b + (i & 0xff);
-                            h2 = Math.imul(h2, 16777619);
-                        }
-                        return `${slice.byteLength}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
-                    };
-                    const fnvString = (text: string): string => {
-                        let h1 = 2166136261;
-                        let h2 = 0x811c9dc5 ^ text.length;
-                        for (let i = 0; i < text.length; i += 1) {
-                            const c = text.charCodeAt(i);
-                            h1 ^= c;
-                            h1 = Math.imul(h1, 16777619);
-                            h2 ^= c + (i & 0xff);
-                            h2 = Math.imul(h2, 16777619);
-                        }
-                        return `${text.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
-                    };
-                    const perGlyphCache = await (async () => {
+                    const perGlyphCache = (() => {
                         if (
                             !sfntTableSlices ||
                             !headOutlineFields ||
@@ -3809,7 +3864,7 @@ export async function collectBinaryFacts(
                                 dataArrayOffset
                             };
                         }
-                        const baseKey = await hashSfntInputs(
+                        const baseKey = hashSfntInputs(
                             ['fvar', 'avar', 'HVAR', 'hhea'],
                             JSON.stringify({
                                 headOutlineFields,
@@ -4199,7 +4254,7 @@ export async function collectBinaryFacts(
                 const sortedCodepoints = [...allCodepoints].sort(
                     (a, b) => a - b
                 );
-                const cmapCacheKey = await hashSfntInputs(
+                const cmapCacheKey = hashSfntInputs(
                     ['cmap', 'GSUB', 'fvar', 'avar', 'maxp'],
                     JSON.stringify({ defaults, codepoints: sortedCodepoints })
                 );
@@ -4248,7 +4303,7 @@ export async function collectBinaryFacts(
                     }
                 }
                 const substitutionsCacheKey = subQueries.length
-                    ? await hashSfntInputs(
+                    ? hashSfntInputs(
                           ['cmap', 'GSUB', 'fvar', 'avar', 'maxp'],
                           JSON.stringify({ defaults, queries: subQueries })
                       )
@@ -4370,7 +4425,7 @@ export async function collectBinaryFacts(
                             }
                         }
                     } else {
-                        const variationCacheKey = await hashSfntInputs(
+                        const variationCacheKey = hashSfntInputs(
                             ['cmap', 'GSUB', 'fvar', 'avar', 'maxp'],
                             JSON.stringify({
                                 points: variationSamplePoints.map((point) => [
@@ -4434,7 +4489,7 @@ export async function collectBinaryFacts(
                         !glyph.hasComponents &&
                         !isArabic(glyph.codepoints[0])
                 );
-                const marksCacheKey = await hashSfntInputs(
+                const marksCacheKey = hashSfntInputs(
                     [
                         'GPOS',
                         'GSUB',
@@ -4552,7 +4607,7 @@ export async function collectBinaryFacts(
                         char: String.fromCodePoint(glyph.codepoints[0]),
                         arabic: isArabic(glyph.codepoints[0])
                     }));
-                const kerningCacheKey = await hashSfntInputs(
+                const kerningCacheKey = hashSfntInputs(
                     ['GPOS', 'GSUB', 'GDEF', 'cmap', 'fvar', 'avar', 'maxp'],
                     JSON.stringify({
                         stations: stationLocKeys,

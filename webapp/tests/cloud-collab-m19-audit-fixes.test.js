@@ -121,8 +121,10 @@ describe('Mega-Round 19 cloud collab audit fixes', () => {
                 retryTimer: null
             }
         });
-        adapter._outboundPendingTransactionIds.set(10, ['base-tx#part-1/2']);
-        adapter._outboundAckSentAtBySeq.set(10, Date.now());
+        adapter._outboundInFlightAcks.set(10, {
+            transactionIds: ['base-tx#part-1/2'],
+            sentAt: Date.now()
+        });
 
         adapter._recordDurableAck(10);
         expect(wal.acknowledgeMany).not.toHaveBeenCalled();
@@ -137,8 +139,10 @@ describe('Mega-Round 19 cloud collab audit fixes', () => {
             ? adapter.outboundQueueState.parted
             : null
         ).inFlightSeq = 11;
-        adapter._outboundPendingTransactionIds.set(11, ['base-tx']);
-        adapter._outboundAckSentAtBySeq.set(11, Date.now());
+        adapter._outboundInFlightAcks.set(11, {
+            transactionIds: ['base-tx'],
+            sentAt: Date.now()
+        });
 
         adapter._recordDurableAck(11);
         expect(wal.acknowledgeMany).toHaveBeenCalledWith(
@@ -253,14 +257,19 @@ describe('Mega-Round 19 cloud collab audit fixes', () => {
             assetId: 'asset-1',
             documentId: 'font-core'
         });
-        adapter._outboundPendingTransactionIds.set(1, ['tx-1']);
-        adapter._outboundAckSentAtBySeq.set(1, Date.now());
-        adapter._outboundAckSentAtBySeq.set(2, Date.now());
+        adapter._outboundInFlightAcks.set(1, {
+            transactionIds: ['tx-1'],
+            sentAt: Date.now()
+        });
+        adapter._outboundInFlightAcks.set(2, {
+            transactionIds: [],
+            sentAt: Date.now()
+        });
 
         adapter.keepUnsentEditsWhileReadOnly();
 
-        expect(adapter._outboundPendingTransactionIds.size).toBe(0);
-        expect(adapter._outboundAckSentAtBySeq.size).toBe(0);
+        expect(adapter._outboundInFlightAcks.size).toBe(0);
+        expect(adapter.outboundInFlightAckCount).toBe(0);
         adapter.disconnect();
     });
 

@@ -579,15 +579,14 @@ const SUBST_CLOSURE_TAGS = new Set([
     'rlig'
 ]);
 
-type ParsedSubstRule = { input: string; outputs: string[] };
 let cachedSubstRules: {
     entries: Array<[string, string]>;
-    rules: ParsedSubstRule[];
+    adjacency: Map<string, string[]>;
 } | null = null;
 
 function parsedSubstRulesForFeatures(
     features: { features?: Array<[string, { code?: string }]> } | undefined
-): ParsedSubstRule[] {
+): Map<string, string[]> {
     const entries: Array<[string, string]> = [];
     for (const feature of features?.features || []) {
         if (!Array.isArray(feature)) {
@@ -607,9 +606,9 @@ function parsedSubstRulesForFeatures(
                 tag === entries[idx][0] && code === entries[idx][1]
         )
     ) {
-        return cachedSubstRules.rules;
+        return cachedSubstRules.adjacency;
     }
-    const rules: ParsedSubstRule[] = [];
+    const adjacency = new Map<string, string[]>();
     for (const [, code] of entries) {
         for (const line of code.split('\n')) {
             const stripped = line.trim();
@@ -620,38 +619,46 @@ function parsedSubstRulesForFeatures(
             if (!match) {
                 continue;
             }
-            rules.push({
-                input: match[1],
-                outputs: match[2]
-                    .replace(/;$/, '')
-                    .split(/\s+/)
-                    .filter((part) => part.length > 0)
-            });
+            const input = match[1];
+            const outputs = match[2]
+                .replace(/;$/, '')
+                .split(/\s+/)
+                .filter((part) => part.length > 0);
+            if (outputs.length === 0) {
+                continue;
+            }
+            const existing = adjacency.get(input);
+            if (existing) {
+                existing.push(...outputs);
+            } else {
+                adjacency.set(input, outputs);
+            }
         }
     }
-    cachedSubstRules = { entries, rules };
-    return rules;
+    cachedSubstRules = { entries, adjacency };
+    return adjacency;
 }
 
-function glyphNamesClosedBySubstitutions(
+export function glyphNamesClosedBySubstitutions(
     features: { features?: Array<[string, { code?: string }]> } | undefined,
     roots: Set<string>,
     known: { has(name: string): boolean }
 ): Set<string> {
     const closed = new Set(roots);
-    const rules = parsedSubstRulesForFeatures(features);
-    let grew = true;
-    while (grew) {
-        grew = false;
-        for (const rule of rules) {
-            if (!closed.has(rule.input)) {
-                continue;
-            }
-            for (const output of rule.outputs) {
-                if (known.has(output) && !closed.has(output)) {
-                    closed.add(output);
-                    grew = true;
-                }
+    const adjacency = parsedSubstRulesForFeatures(features);
+    if (adjacency.size === 0) {
+        return closed;
+    }
+    const queue = Array.from(roots);
+    for (let idx = 0; idx < queue.length; idx += 1) {
+        const outputs = adjacency.get(queue[idx]);
+        if (!outputs) {
+            continue;
+        }
+        for (const output of outputs) {
+            if (known.has(output) && !closed.has(output)) {
+                closed.add(output);
+                queue.push(output);
             }
         }
     }

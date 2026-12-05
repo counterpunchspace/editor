@@ -35,15 +35,18 @@ struct BatchLayerOperation {
 }
 
 #[derive(Clone, Debug)]
-struct BatchMastersOperation {
+struct BatchValueOperation {
     old_value: Option<JsonValue>,
     new_value: JsonValue,
 }
 
-#[derive(Clone, Debug)]
-struct BatchAxesOperation {
-    old_value: Option<JsonValue>,
-    new_value: JsonValue,
+impl BatchValueOperation {
+    fn to_json(&self) -> JsonValue {
+        serde_json::json!({
+            "oldValue": self.old_value,
+            "newValue": self.new_value,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,9 +54,9 @@ struct BatchMetadata {
     changed_glyphs: Vec<String>,
     layer_targets: Vec<BatchLayerTarget>,
     layer_operations: Vec<BatchLayerOperation>,
-    masters_operation: Option<BatchMastersOperation>,
-    axes_operation: Option<BatchAxesOperation>,
-    instances_operation: Option<BatchAxesOperation>,
+    masters_operation: Option<BatchValueOperation>,
+    axes_operation: Option<BatchValueOperation>,
+    instances_operation: Option<BatchValueOperation>,
 }
 
 #[derive(Clone, Debug)]
@@ -2002,24 +2005,9 @@ fn encode_result_packets(
                 "newValue": operation.new_value,
             }))
             .collect::<Vec<JsonValue>>(),
-        "mastersOperation": metadata.masters_operation.as_ref().map(|operation| {
-            serde_json::json!({
-                "oldValue": operation.old_value,
-                "newValue": operation.new_value,
-            })
-        }),
-        "axesOperation": metadata.axes_operation.as_ref().map(|operation| {
-            serde_json::json!({
-                "oldValue": operation.old_value,
-                "newValue": operation.new_value,
-            })
-        }),
-        "instancesOperation": metadata.instances_operation.as_ref().map(|operation| {
-            serde_json::json!({
-                "oldValue": operation.old_value,
-                "newValue": operation.new_value,
-            })
-        }),
+        "mastersOperation": metadata.masters_operation.as_ref().map(BatchValueOperation::to_json),
+        "axesOperation": metadata.axes_operation.as_ref().map(BatchValueOperation::to_json),
+        "instancesOperation": metadata.instances_operation.as_ref().map(BatchValueOperation::to_json),
     });
     let first_update = packets
         .first()
@@ -2085,9 +2073,9 @@ impl BatchChangeRecorder {
 
     fn into_metadata(
         self,
-        masters_operation: Option<BatchMastersOperation>,
-        axes_operation: Option<BatchAxesOperation>,
-        instances_operation: Option<BatchAxesOperation>,
+        masters_operation: Option<BatchValueOperation>,
+        axes_operation: Option<BatchValueOperation>,
+        instances_operation: Option<BatchValueOperation>,
     ) -> BatchMetadata {
         BatchMetadata {
             changed_glyphs: self.changed_glyphs.into_iter().collect(),
@@ -2492,7 +2480,7 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
         if old_axes.as_ref() == Some(axes_json) {
             return None;
         }
-        Some(BatchAxesOperation {
+        Some(BatchValueOperation {
             old_value: old_axes.clone(),
             new_value: axes_json.clone(),
         })
@@ -2561,7 +2549,7 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
 
     let shard_clones = store.into_shard_clones();
     let metadata = recorder.into_metadata(
-        Some(BatchMastersOperation {
+        Some(BatchValueOperation {
             old_value: old_masters,
             new_value: next_masters_json,
         }),
@@ -3059,17 +3047,7 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
         .into_iter()
         .collect();
     if normalized_master_ids.is_empty() {
-        return encode_result(
-            Vec::new(),
-            &BatchMetadata {
-                changed_glyphs: Vec::new(),
-                layer_targets: Vec::new(),
-                layer_operations: Vec::new(),
-                masters_operation: None,
-                axes_operation: None,
-                instances_operation: None,
-            },
-        );
+        return encode_empty_batch(Vec::new());
     }
 
     let font = get_or_rebuild_font_cache()?;
@@ -3085,17 +3063,7 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
         (JsonValue::Array(stations), next)
     };
     let Some(next_masters_json) = next_masters_json else {
-        return encode_result(
-            Vec::new(),
-            &BatchMetadata {
-                changed_glyphs: Vec::new(),
-                layer_targets: Vec::new(),
-                layer_operations: Vec::new(),
-                masters_operation: None,
-                axes_operation: None,
-                instances_operation: None,
-            },
-        );
+        return encode_empty_batch(Vec::new());
     };
     let old_masters = Some(old_masters);
 
@@ -3202,7 +3170,7 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
 
     let shard_clones = store.into_shard_clones();
     let metadata = recorder.into_metadata(
-        Some(BatchMastersOperation {
+        Some(BatchValueOperation {
             old_value: old_masters,
             new_value: next_masters_json,
         }),
@@ -3506,15 +3474,15 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
     let shard_clones = store.into_shard_clones();
 
     let metadata = recorder.into_metadata(
-        Some(BatchMastersOperation {
+        Some(BatchValueOperation {
             old_value: old_masters,
             new_value: plan.masters,
         }),
-        Some(BatchAxesOperation {
+        Some(BatchValueOperation {
             old_value: old_axes,
             new_value: plan.axes,
         }),
-        plan.instances.map(|instances| BatchAxesOperation {
+        plan.instances.map(|instances| BatchValueOperation {
             old_value: old_instances,
             new_value: instances,
         }),

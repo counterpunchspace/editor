@@ -803,6 +803,7 @@ export async function readFuzzConvergeState(
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: false;
         awaitHashChange?: FuzzConvergeAwaitHashChange;
+        flushPendingChecksIfHash?: string;
     }
 ): Promise<FuzzConvergeState>;
 export async function readFuzzConvergeState(
@@ -813,6 +814,7 @@ export async function readFuzzConvergeState(
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: boolean;
         awaitHashChange?: FuzzConvergeAwaitHashChange;
+        flushPendingChecksIfHash?: string;
     }
 ): Promise<FuzzConvergeDigestState>;
 export async function readFuzzConvergeState(
@@ -823,6 +825,7 @@ export async function readFuzzConvergeState(
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending: true;
         awaitHashChange?: FuzzConvergeAwaitHashChange;
+        flushPendingChecksIfHash?: string;
     }
 ): Promise<FuzzConvergeDigestState>;
 export async function readFuzzConvergeState(
@@ -833,6 +836,7 @@ export async function readFuzzConvergeState(
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: boolean;
         awaitHashChange?: FuzzConvergeAwaitHashChange;
+        flushPendingChecksIfHash?: string;
     }
 ): Promise<FuzzConvergeDigestState> {
     return page.evaluate(
@@ -844,7 +848,8 @@ export async function readFuzzConvergeState(
             digestOnly,
             skipSnapshotIfHash,
             skipSnapshotWhenPending,
-            awaitHashChange
+            awaitHashChange,
+            flushPendingChecksIfHash
         }) => {
             const w = window as any;
             const bridge = w.patchSyncEngine;
@@ -1603,6 +1608,39 @@ export async function readFuzzConvergeState(
                     result = await readOnce();
                 }
             }
+            // FG-5: once this window matches the authoritative target hash and
+            // has no in-flight catch-ups or cascade previews, flush debounced
+            // stored-composite repair checks in-page to avoid an extra 5-window
+            // CDP round-trip. Never flushes before `flushPendingChecksIfHash`
+            // matches so a half-arrived edit cannot trigger premature repair.
+            if (
+                flushPendingChecksIfHash &&
+                result.broken.length === 0 &&
+                result.pendingTargets.length === 0 &&
+                !result.hasCatchUpInFlight &&
+                result.pendingChecks.length > 0 &&
+                result.snapshotHash === flushPendingChecksIfHash &&
+                typeof w.remoteCascadePreview?.flushPendingChecks === 'function'
+            ) {
+                const repaired = w.remoteCascadePreview.flushPendingChecks();
+                if (repaired === 0) {
+                    const remainingChecks =
+                        w.remoteCascadePreview?.pendingChecks ?? [];
+                    const remainingTargets =
+                        w.remoteCascadePreview?.pendingTargets ?? [];
+                    if (
+                        remainingChecks.length === 0 &&
+                        remainingTargets.length === 0
+                    ) {
+                        result = { ...result, pendingChecks: [] };
+                    }
+                } else if (typeof repaired === 'number' && repaired > 0) {
+                    digestCache!.mut += 1;
+                    digestCache!.revisionStamp = null;
+                    digestCache!.snapshotHash = null;
+                    result = await readOnce();
+                }
+            }
             return result;
         },
         {
@@ -1613,7 +1651,8 @@ export async function readFuzzConvergeState(
             digestOnly: options?.digestOnly === true,
             skipSnapshotIfHash: options?.skipSnapshotIfHash ?? null,
             skipSnapshotWhenPending: options?.skipSnapshotWhenPending === true,
-            awaitHashChange: options?.awaitHashChange ?? null
+            awaitHashChange: options?.awaitHashChange ?? null,
+            flushPendingChecksIfHash: options?.flushPendingChecksIfHash ?? null
         }
     );
 }
@@ -2402,10 +2441,15 @@ export async function applyFuzzEdit(
             .evaluate(() => {
                 const w = window as any;
                 const plugin = w.cloudPlugin;
+                const relayed = plugin?.relayedCloudState;
                 return JSON.stringify({
                     linked: w.windowRole?.isLinkedWindow?.() === true,
-                    relayedCanMutate: plugin?._relayedCanMutate ?? null,
-                    relayedStatus: plugin?._relayedConnectionStatus ?? null,
+                    relayedCanMutate:
+                        relayed?.kind === 'active' ? relayed.canMutate : null,
+                    relayedStatus:
+                        relayed?.kind === 'active'
+                            ? relayed.connectionStatus
+                            : null,
                     linkedReadOnly: w.windowSync?.linkedReadOnly ?? null,
                     mainMissing: w.windowSync?.mainMissingLatched ?? null,
                     sessionAllows: plugin?._sessionAllowsMutation?.() ?? null,

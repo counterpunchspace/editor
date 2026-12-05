@@ -332,8 +332,10 @@ describe('Mega-Round 7 cloud collab audit fixes', () => {
         const dropSpy = jest
             .spyOn(adapter, '_dropDurableTransactions')
             .mockImplementation(() => {});
-        adapter._outboundPendingTransactionIds.set(7, ['tx-matched']);
-        adapter._outboundAckSentAtBySeq.set(7, Date.now());
+        adapter._outboundInFlightAcks.set(7, {
+            transactionIds: ['tx-matched'],
+            sentAt: Date.now()
+        });
 
         adapter._handleMessage(
             JSON.stringify({

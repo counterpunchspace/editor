@@ -3421,6 +3421,25 @@ export class WindowSync {
      * Without Web Locks a linked window pings main, which answers from its
      * message handler.
      */
+    private _enterLinkedAlive(existing?: {
+        lockWatch: AbortController | null;
+        pingTimer: ReturnType<typeof setInterval> | null;
+        startPingsIfNoLocks?: boolean;
+    }): void {
+        this._mainLiveness = {
+            kind: 'linked-alive',
+            misses: 0,
+            awaitingReply: false,
+            lockWatch: existing?.lockWatch ?? null,
+            pingTimer: existing?.pingTimer ?? null
+        };
+        if (lockManager()) {
+            this._watchMainLock();
+        } else if (existing?.startPingsIfNoLocks !== false) {
+            this._startMainPings();
+        }
+    }
+
     private _startMainLiveness(): void {
         if (window.windowRole?.isMainWindow?.() === true) {
             this._mainLiveness = { kind: 'main', lockRelease: null };
@@ -3431,18 +3450,7 @@ export class WindowSync {
             this._mainLiveness = { kind: 'main', lockRelease: null };
             return;
         }
-        this._mainLiveness = {
-            kind: 'linked-alive',
-            misses: 0,
-            awaitingReply: false,
-            lockWatch: null,
-            pingTimer: null
-        };
-        if (lockManager()) {
-            this._watchMainLock();
-            return;
-        }
-        this._startMainPings();
+        this._enterLinkedAlive();
     }
 
     private _releaseMainLivenessTimersAndWatch(): void {
@@ -3593,15 +3601,12 @@ export class WindowSync {
             return;
         }
         if (prev.kind === 'linked-missing') {
-            this._mainLiveness = {
-                kind: 'linked-alive',
-                misses: 0,
-                awaitingReply: false,
-                lockWatch: prev.lockWatch,
-                pingTimer: prev.pingTimer
-            };
             this._setLinkedReadOnly(false);
-            this._watchMainLock();
+            this._enterLinkedAlive({
+                lockWatch: prev.lockWatch,
+                pingTimer: prev.pingTimer,
+                startPingsIfNoLocks: false
+            });
             this._wakeMissingGlyphHydrationRetry();
             return;
         }
@@ -3609,19 +3614,8 @@ export class WindowSync {
         if (prev.probeTimer !== null) {
             clearTimeout(prev.probeTimer);
         }
-        this._mainLiveness = {
-            kind: 'linked-alive',
-            misses: 0,
-            awaitingReply: false,
-            lockWatch: null,
-            pingTimer: null
-        };
         this._setLinkedReadOnly(false);
-        if (lockManager()) {
-            this._watchMainLock();
-        } else {
-            this._startMainPings();
-        }
+        this._enterLinkedAlive();
         this._wakeMissingGlyphHydrationRetry();
     }
 

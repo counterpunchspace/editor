@@ -312,13 +312,13 @@ describe('Mega-Round 44 compile-pipeline audit fixes', () => {
             };
             window.currentFontModel = { format_specific: {}, glyphs: [] };
             window.patchSyncEngine = undefined;
-            const recompileEditingFont = jest.fn(async () => false);
+            const requestRecompileWithoutDataChange = jest.fn();
             window.fontManager = {
                 currentFont: {
                     needsRecompile: false,
-                    requestRecompileWithoutDataChange: jest.fn()
-                },
-                recompileEditingFont
+                    compileRequestVersion: 1,
+                    requestRecompileWithoutDataChange
+                }
             };
 
             const ok = await commitTransientAnchor({
@@ -333,7 +333,14 @@ describe('Mega-Round 44 compile-pipeline audit fixes', () => {
             });
 
             expect(ok).toBe(true);
-            expect(recompileEditingFont).toHaveBeenCalledTimes(1);
+            expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
+            expect(requestRecompileWithoutDataChange).toHaveBeenCalledWith({
+                compileContext: {
+                    changeSource: 'compile-filter',
+                    editType: null,
+                    dataFreshnessMode: 'authoritative-worker-yjs'
+                }
+            });
         });
     });
 

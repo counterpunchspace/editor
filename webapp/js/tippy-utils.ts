@@ -318,3 +318,95 @@ export function setupMenuKeyboardNav(
     }
     (menu as HTMLElement).focus();
 }
+
+export interface CursorContextMenuOptions {
+    backdropClass: string;
+    buildHtml: () => string;
+    onAction: (
+        action: string | null,
+        item: HTMLElement
+    ) => void | Promise<void>;
+    onMenuShown?: (menu: HTMLElement) => void;
+    deferActionToFrame?: boolean;
+}
+
+/**
+ * Attach a cursor-positioned Tippy context menu with shared backdrop and
+ * keyboard navigation to a trigger element.
+ */
+export function attachCursorContextMenu(
+    target: HTMLElement,
+    options: CursorContextMenuOptions
+): TippyInstance {
+    const backdrop = getOrCreateBackdrop(options.backdropClass);
+    const tippyInstance = tippy(target, {
+        content: options.buildHtml(),
+        allowHTML: true,
+        trigger: 'manual',
+        interactive: true,
+        appendTo: () => document.body,
+        placement: 'right-start',
+        theme: getTheme(),
+        arrow: false,
+        offset: [0, 4],
+        hideOnClick: false,
+        getReferenceClientRect: () => target.getBoundingClientRect(),
+        onShown: (instance) => {
+            const menu = instance.popper.querySelector(
+                '.plugin-menu'
+            ) as HTMLElement | null;
+            if (!menu) {
+                return;
+            }
+            setupMenuKeyboardNav(menu);
+            options.onMenuShown?.(menu);
+            menu.querySelectorAll('.plugin-menu-item').forEach((menuItem) => {
+                (menuItem as HTMLElement).onclick = async () => {
+                    if (
+                        menuItem.classList.contains('plugin-menu-item-disabled')
+                    ) {
+                        return;
+                    }
+                    const action = menuItem.getAttribute('data-action');
+                    instance.hide();
+                    if (options.deferActionToFrame) {
+                        await new Promise((resolve) =>
+                            requestAnimationFrame(resolve)
+                        );
+                    }
+                    await options.onAction(action, menuItem as HTMLElement);
+                };
+            });
+        }
+    });
+
+    addTippyBackdropSupport(tippyInstance, backdrop, {
+        targetElement: target,
+        activeClass: 'context-menu-active'
+    });
+
+    target.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const mouseX = event.clientX;
+        const mouseY = event.clientY;
+        tippyInstance.setProps({
+            content: options.buildHtml(),
+            getReferenceClientRect: () => ({
+                width: 0,
+                height: 0,
+                top: mouseY,
+                bottom: mouseY,
+                left: mouseX,
+                right: mouseX,
+                x: mouseX,
+                y: mouseY,
+                toJSON: () => ({})
+            }),
+            theme: getTheme()
+        });
+        tippyInstance.show();
+    });
+
+    return tippyInstance;
+}

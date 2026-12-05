@@ -448,7 +448,8 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                     invalidateLayoutClosure: false
                 }
             };
-            fontManager._stagedLinkedPreview = {
+            fontManager._stagedLinkedPreviewState = {
+                kind: 'staged',
                 updates: [],
                 stagedAt: 12345
             };
@@ -460,7 +461,9 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
             expect(fontManager.fusedPreviewOverlayState).toEqual({
                 kind: 'empty'
             });
-            expect(fontManager._stagedLinkedPreview).toBeNull();
+            expect(fontManager.stagedLinkedPreviewState).toEqual({
+                kind: 'empty'
+            });
         });
     });
 });

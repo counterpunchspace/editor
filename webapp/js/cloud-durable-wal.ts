@@ -238,6 +238,7 @@ export class CloudDurableWal {
     /** Lazily built pending counts (total + per documentId); nulled alongside `_pendingTxIds`. */
     private _pendingSummary: {
         total: number;
+        unacknowledged: number;
         byDoc: Map<string, number>;
     } | null = null;
     private _dbState: WalDbState = { kind: 'closed', generation: 0 };
@@ -369,27 +370,42 @@ export class CloudDurableWal {
 
     private _getPendingSummary(): {
         total: number;
+        unacknowledged: number;
         byDoc: Map<string, number>;
     } {
         if (!this._pendingSummary) {
             let total = 0;
+            let unacknowledged = 0;
             const byDoc = new Map<string, number>();
             for (const record of this._records.values()) {
-                if (this._isPending(record)) {
-                    total += 1;
-                    byDoc.set(
-                        record.documentId,
-                        (byDoc.get(record.documentId) ?? 0) + 1
-                    );
+                if (record.state !== 'acknowledged') {
+                    unacknowledged += 1;
+                    if (walUpdateByteLength(record) > 0) {
+                        total += 1;
+                        byDoc.set(
+                            record.documentId,
+                            (byDoc.get(record.documentId) ?? 0) + 1
+                        );
+                    }
                 }
             }
-            this._pendingSummary = { total, byDoc };
+            this._pendingSummary = { total, unacknowledged, byDoc };
         }
         return this._pendingSummary;
     }
 
     get pendingCount(): number {
         return this._getPendingSummary().total;
+    }
+
+    /** Count of unacknowledged WAL rows (including held staged rows), in O(1). */
+    get unacknowledgedCount(): number {
+        return this._getPendingSummary().unacknowledged;
+    }
+
+    /** Distinct document ids with at least one pending non-empty WAL row, in O(1). */
+    pendingDocumentIds(): Iterable<string> {
+        return this._getPendingSummary().byDoc.keys();
     }
 
     /** Unacked rows for one room. Adapters share this log, so a glyph row must not count as font-deps work. */
@@ -840,18 +856,15 @@ export class CloudDurableWal {
         this._dbState = { kind: 'closed', generation: nextGeneration };
     }
 
-    private async _putRows(
-        rows: Array<CloudWalRecord & { key: string }>
+    private async _runDbStoreWrite(
+        mutate: (store: IDBObjectStore) => void
     ): Promise<void> {
         this._activeDbOps += 1;
         try {
             const db = await this._ensureDb({ allowWhenClosed: true });
             await new Promise<void>((resolve, reject) => {
                 const tx = db.transaction(STORE, 'readwrite');
-                const store = tx.objectStore(STORE);
-                for (const row of rows) {
-                    store.put(row);
-                }
+                mutate(tx.objectStore(STORE));
                 tx.oncomplete = () => resolve();
                 tx.onerror = () => reject(tx.error);
                 tx.onabort = () => reject(tx.error);
@@ -864,14 +877,18 @@ export class CloudDurableWal {
         }
     }
 
-    private async _putRowsWithRetry(
-        rows: Array<CloudWalRecord & { key: string }>,
-        maxAttempts = WRITE_ATTEMPTS
+    private async _runDbStoreWriteWithRetry(
+        run: () => Promise<void>,
+        options: {
+            maxAttempts: number;
+            stopOnQuota?: boolean;
+            delayMs?: number;
+        }
     ): Promise<void> {
-        const limit = Math.max(1, maxAttempts);
+        const limit = Math.max(1, options.maxAttempts);
         for (let attempt = 1; ; attempt += 1) {
             try {
-                await this._putRows(rows);
+                await run();
                 return;
             } catch (error) {
                 if (this._activeDbOps === 0) {
@@ -880,15 +897,38 @@ export class CloudDurableWal {
                 if (
                     attempt >= limit ||
                     this._isClosed() ||
-                    isQuotaExceededError(error)
+                    (options.stopOnQuota && isQuotaExceededError(error))
                 ) {
                     throw error;
                 }
-                await new Promise((resolve) =>
-                    setTimeout(resolve, WRITE_RETRY_DELAY_MS * attempt)
-                );
+                if (options.delayMs) {
+                    await new Promise((resolve) =>
+                        setTimeout(resolve, options.delayMs! * attempt)
+                    );
+                }
             }
         }
+    }
+
+    private async _putRows(
+        rows: Array<CloudWalRecord & { key: string }>
+    ): Promise<void> {
+        await this._runDbStoreWrite((store) => {
+            for (const row of rows) {
+                store.put(row);
+            }
+        });
+    }
+
+    private async _putRowsWithRetry(
+        rows: Array<CloudWalRecord & { key: string }>,
+        maxAttempts = WRITE_ATTEMPTS
+    ): Promise<void> {
+        await this._runDbStoreWriteWithRetry(() => this._putRows(rows), {
+            maxAttempts,
+            stopOnQuota: true,
+            delayMs: WRITE_RETRY_DELAY_MS
+        });
     }
 
     private _unpersistedRows(): Array<CloudWalRecord & { key: string }> {
@@ -1136,41 +1176,17 @@ export class CloudDurableWal {
     }
 
     private async _deleteKeys(keys: string[]): Promise<void> {
-        this._activeDbOps += 1;
-        try {
-            const db = await this._ensureDb({ allowWhenClosed: true });
-            await new Promise<void>((resolve, reject) => {
-                const tx = db.transaction(STORE, 'readwrite');
-                const store = tx.objectStore(STORE);
-                for (const key of keys) {
-                    store.delete(key);
-                }
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-                tx.onabort = () => reject(tx.error);
-            });
-        } finally {
-            this._activeDbOps -= 1;
-            if (this._isClosed() && this._activeDbOps === 0) {
-                this._resetDb();
+        await this._runDbStoreWrite((store) => {
+            for (const key of keys) {
+                store.delete(key);
             }
-        }
+        });
     }
 
     private async _deleteKeysWithRetry(keys: string[]): Promise<void> {
-        for (let attempt = 1; ; attempt += 1) {
-            try {
-                await this._deleteKeys(keys);
-                return;
-            } catch (error) {
-                if (this._activeDbOps === 0) {
-                    this._resetDb();
-                }
-                if (attempt >= 2 || this._isClosed()) {
-                    throw error;
-                }
-            }
-        }
+        await this._runDbStoreWriteWithRetry(() => this._deleteKeys(keys), {
+            maxAttempts: 2
+        });
     }
 
     async acknowledge(record: CloudWalRecord): Promise<void> {

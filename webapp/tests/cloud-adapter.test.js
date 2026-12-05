@@ -1996,7 +1996,7 @@ describe('CloudAdapter outbound updates', () => {
         );
 
         adapter._pendingOutboundPackets = [];
-        adapter._outboundPendingTransactionIds.clear();
+        adapter._outboundInFlightAcks.clear();
         adapter._requeueUnackedOutboxPackets();
 
         expect(adapter._pendingOutboundPackets).toHaveLength(1);
@@ -2496,8 +2496,8 @@ describe('CloudAdapter outbound updates', () => {
             });
             expect(socket.close).toHaveBeenCalledWith(4000, 'ack-timeout');
             expect(scheduleReconnect).toHaveBeenCalledTimes(1);
-            expect(adapter._outboundPendingTransactionIds.size).toBe(0);
-            expect(adapter._outboundAckSentAtBySeq.size).toBe(0);
+            expect(adapter._outboundInFlightAcks.size).toBe(0);
+            expect(adapter.outboundInFlightAckCount).toBe(0);
             expect(adapter._ws).toBeNull();
             expect(adapter.initialSyncState.kind === 'synced').toBe(false);
         } finally {
@@ -6055,7 +6055,7 @@ describe('large updates sent as several room transactions', () => {
                 seq: first.seq
             })
         );
-        expect(adapter._outboundAckSentAtBySeq.has(first.seq)).toBe(false);
+        expect(adapter._outboundInFlightAcks.has(first.seq)).toBe(false);
         expect(send).toHaveBeenCalledTimes(1);
         jest.advanceTimersByTime(1_000);
         expect(send).toHaveBeenCalledTimes(2);
@@ -6546,7 +6546,7 @@ describe('one ordered outbound queue per document', () => {
             adapter._pendingOutboundPackets.map((p) => p.clientTransactionId)
         ).toEqual(ids);
         expect(adapter._currentInFlightPackets()).toEqual([]);
-        expect(adapter._outboundPendingTransactionIds.size).toBe(0);
+        expect(adapter._outboundInFlightAcks.size).toBe(0);
         adapter._transitionLifecycle({
             kind: 'stopped',
             reason: 'destroyed',

@@ -52,6 +52,7 @@ import { beginLoadingCursor, endLoadingCursor } from './loading-cursor';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import {
     addTippyBackdropSupport,
+    attachCursorContextMenu,
     getOrCreateBackdrop,
     getTheme,
     setupMenuKeyboardNav
@@ -5949,6 +5950,170 @@ class FontInfoManager {
         }
     }
 
+    private createIdentityNameSection(options: {
+        description?: string;
+        value: Babelfont.I18NDictionary | undefined;
+        dataField: string;
+        onCommit: (nextValue: Babelfont.I18NDictionary) => void;
+    }): { section: HTMLElement; fields: HTMLElement } {
+        const identity = this.createFontInfoSection(
+            'Identity',
+            options.description
+        );
+        const nameEditor = createLocalizedStringEditor({
+            label: 'Name',
+            value: options.value,
+            onCommit: options.onCommit
+        });
+        nameEditor.element.setAttribute('data-font-field', options.dataField);
+        identity.fields.appendChild(nameEditor.element);
+        return identity;
+    }
+
+    private renderRecordsTab<T>(options: {
+        container: HTMLElement | null;
+        title: string;
+        emptyMessage: string;
+        records: readonly T[];
+        getSelectedIndex: () => number;
+        setSelectedIndex: (index: number) => void;
+        getSelectedIndices: () => Set<number>;
+        setSelectedIndices: (indices: Set<number>) => void;
+        getSummary: (index: number) => {
+            primary: string;
+            secondary: string | string[];
+        };
+        dragController: RecordListDragController;
+        onAdd: () => void;
+        onRemove: () => void;
+        onRerender: () => void;
+        disabledReason?: string;
+        beforeList?: (sidebar: HTMLElement) => void;
+        decorateButton?: (
+            btn: HTMLButtonElement,
+            record: T,
+            index: number
+        ) => void;
+        renderDetail: (
+            detail: HTMLDivElement,
+            selected: T,
+            selectedIndex: number
+        ) => void;
+    }): void {
+        if (!options.container) {
+            return;
+        }
+        options.container.innerHTML = '';
+
+        const { records } = options;
+        let selectedIndex = options.getSelectedIndex();
+        let selectedIndices = options.getSelectedIndices();
+        if (records.length === 0) {
+            selectedIndex = 0;
+            selectedIndices = new Set();
+        } else {
+            selectedIndex = Math.min(selectedIndex, records.length - 1);
+            const clamped = new Set(
+                [...selectedIndices].filter((i) => i < records.length)
+            );
+            selectedIndices =
+                clamped.size > 0 ? clamped : new Set([selectedIndex]);
+        }
+        options.setSelectedIndex(selectedIndex);
+        options.setSelectedIndices(selectedIndices);
+
+        const layout = document.createElement('div');
+        layout.className = 'fontinfo-records-layout';
+
+        const sidebar = document.createElement('aside');
+        sidebar.className =
+            'view-sidebar view-sidebar-left fontinfo-records-sidebar';
+        sidebar.appendChild(
+            this.createRecordsSidebarHeader({
+                title: options.title,
+                canRemove: records.length > 0 && selectedIndices.size > 0,
+                onAdd: options.onAdd,
+                onRemove: options.onRemove,
+                disabledReason: options.disabledReason
+            })
+        );
+        options.beforeList?.(sidebar);
+
+        const list = document.createElement('div');
+        list.className =
+            'sidebar-list editor-drawings-list fontinfo-records-list';
+
+        records.forEach((record, index) => {
+            const summary = options.getSummary(index);
+            const btn = this.createRecordListButton({
+                primary: summary.primary,
+                secondary: summary.secondary,
+                selected: selectedIndices.has(index),
+                draggable: records.length > 1,
+                onClick: (event: MouseEvent) => {
+                    const currentIndices = options.getSelectedIndices();
+                    const currentPrimary = options.getSelectedIndex();
+                    if (event.ctrlKey || event.metaKey) {
+                        if (currentIndices.has(index)) {
+                            if (currentIndices.size > 1) {
+                                options.setSelectedIndices(
+                                    new Set(
+                                        [...currentIndices].filter(
+                                            (i) => i !== index
+                                        )
+                                    )
+                                );
+                            }
+                        } else {
+                            options.setSelectedIndices(
+                                new Set([...currentIndices, index])
+                            );
+                            options.setSelectedIndex(index);
+                        }
+                    } else if (event.shiftKey) {
+                        const lo = Math.min(currentPrimary, index);
+                        const hi = Math.max(currentPrimary, index);
+                        const newSet = new Set(currentIndices);
+                        for (let i = lo; i <= hi; i++) {
+                            newSet.add(i);
+                        }
+                        options.setSelectedIndices(newSet);
+                        options.setSelectedIndex(index);
+                    } else {
+                        options.setSelectedIndices(new Set([index]));
+                        options.setSelectedIndex(index);
+                    }
+                    options.onRerender();
+                },
+                onDragStart: (event) =>
+                    options.dragController.onDragStart(event, index),
+                onDragOver: (event) =>
+                    options.dragController.onDragOver(event, index),
+                onDrop: (event) => options.dragController.onDrop(event, index),
+                onDragEnd: () => options.dragController.onDragEnd()
+            });
+            options.decorateButton?.(btn, record, index);
+            list.appendChild(btn);
+        });
+        sidebar.appendChild(list);
+
+        const detail = document.createElement('div');
+        detail.className = 'fontinfo-records-detail';
+        const selected = records[selectedIndex];
+        if (!selected) {
+            const helper = document.createElement('div');
+            helper.className = 'localized-string-helper';
+            helper.textContent = options.emptyMessage;
+            detail.appendChild(helper);
+        } else {
+            options.renderDetail(detail, selected, selectedIndex);
+        }
+
+        layout.appendChild(sidebar);
+        layout.appendChild(detail);
+        options.container.appendChild(layout);
+    }
+
     private renderStationsContent() {
         if (!this.stationsFieldsContainer) {
             return;
@@ -5959,31 +6124,6 @@ class FontInfoManager {
         this.renderedStationListSignature =
             this.getStationListStructureSignature(stations);
 
-        this.stationsFieldsContainer.innerHTML = '';
-
-        if (stations.length === 0) {
-            this.selectedStationIndex = 0;
-            this.selectedStationIndices = new Set();
-        } else {
-            this.selectedStationIndex = Math.min(
-                this.selectedStationIndex,
-                stations.length - 1
-            );
-            const clamped = new Set(
-                [...this.selectedStationIndices].filter(
-                    (i) => i < stations.length
-                )
-            );
-            this.selectedStationIndices =
-                clamped.size > 0
-                    ? clamped
-                    : new Set([this.selectedStationIndex]);
-        }
-        const selectedStation = stations[this.selectedStationIndex];
-
-        const layout = document.createElement('div');
-        layout.className = 'fontinfo-records-layout';
-
         const topologyGate = this.getStationTopologyGate();
         this.renderedStationTopologyGateSignature =
             this.stationTopologyGateSignature(topologyGate);
@@ -5991,88 +6131,40 @@ class FontInfoManager {
             ? undefined
             : topologyGate.reason || 'Stations cannot be changed right now.';
 
-        const sidebar = document.createElement('aside');
-        sidebar.className =
-            'view-sidebar view-sidebar-left fontinfo-records-sidebar';
-        sidebar.appendChild(
-            this.createRecordsSidebarHeader({
-                title: 'Stations',
-                canRemove:
-                    stations.length > 0 && this.selectedStationIndices.size > 0,
-                onAdd: () => this.addStationRecord(),
-                onRemove: () => this.removeSelectedStationRecord(),
-                disabledReason: topologyBlockedReason
-            })
-        );
-        if (topologyBlockedReason) {
-            sidebar.appendChild(
-                this.createStationTopologyBlockedNotice(
-                    topologyBlockedReason,
-                    topologyGate.canReopenWithAllGlyphs === true
-                )
-            );
-        }
-        const list = document.createElement('div');
-        list.className =
-            'sidebar-list editor-drawings-list fontinfo-records-list';
-
-        const stationContextMenuBackdrop = getOrCreateBackdrop(
-            'fontinfo-station-context-menu-backdrop'
-        );
-
-        stations.forEach((station, index) => {
-            const stationId = (station as any).id as string | undefined;
-            const summary = this.getStationListSummary(index);
-            const btn = this.createRecordListButton({
-                primary: summary.primary,
-                secondary: summary.secondary,
-                selected: this.selectedStationIndices.has(index),
-                draggable: stations.length > 1,
-                onClick: (event: MouseEvent) => {
-                    const isMulti = event.ctrlKey || event.metaKey;
-                    const isRange = event.shiftKey;
-                    if (isMulti) {
-                        if (this.selectedStationIndices.has(index)) {
-                            if (this.selectedStationIndices.size > 1) {
-                                this.selectedStationIndices = new Set(
-                                    [...this.selectedStationIndices].filter(
-                                        (i) => i !== index
-                                    )
-                                );
-                            }
-                        } else {
-                            this.selectedStationIndices = new Set([
-                                ...this.selectedStationIndices,
-                                index
-                            ]);
-                            this.selectedStationIndex = index;
-                        }
-                    } else if (isRange) {
-                        const lo = Math.min(this.selectedStationIndex, index);
-                        const hi = Math.max(this.selectedStationIndex, index);
-                        const newSet = new Set(this.selectedStationIndices);
-                        for (let i = lo; i <= hi; i++) {
-                            newSet.add(i);
-                        }
-                        this.selectedStationIndices = newSet;
-                        this.selectedStationIndex = index;
-                    } else {
-                        this.selectedStationIndices = new Set([index]);
-                        this.selectedStationIndex = index;
-                    }
-                    this.renderStationsContent();
-                },
-                onDragStart: (event) =>
-                    this.stationDragController.onDragStart(event, index),
-                onDragOver: (event) =>
-                    this.stationDragController.onDragOver(event, index),
-                onDrop: (event) =>
-                    this.stationDragController.onDrop(event, index),
-                onDragEnd: () => this.stationDragController.onDragEnd()
-            });
-
-            // Context menu — appears on right-click.
-            if (stationId) {
+        this.renderRecordsTab({
+            container: this.stationsFieldsContainer,
+            title: 'Stations',
+            emptyMessage: 'No stations defined.',
+            records: stations,
+            getSelectedIndex: () => this.selectedStationIndex,
+            setSelectedIndex: (i) => {
+                this.selectedStationIndex = i;
+            },
+            getSelectedIndices: () => this.selectedStationIndices,
+            setSelectedIndices: (s) => {
+                this.selectedStationIndices = s;
+            },
+            getSummary: (index) => this.getStationListSummary(index),
+            dragController: this.stationDragController,
+            onAdd: () => this.addStationRecord(),
+            onRemove: () => this.removeSelectedStationRecord(),
+            onRerender: () => this.renderStationsContent(),
+            disabledReason: topologyBlockedReason,
+            beforeList: (sidebar) => {
+                if (topologyBlockedReason) {
+                    sidebar.appendChild(
+                        this.createStationTopologyBlockedNotice(
+                            topologyBlockedReason,
+                            topologyGate.canReopenWithAllGlyphs === true
+                        )
+                    );
+                }
+            },
+            decorateButton: (btn, station) => {
+                const stationId = (station as any).id as string | undefined;
+                if (!stationId) {
+                    return;
+                }
                 const reinterpolateDisabled = topologyBlockedReason
                     ? ' disabled plugin-menu-item-disabled" aria-disabled="true'
                     : '';
@@ -6082,159 +6174,72 @@ class FontInfoManager {
                         <span>Reinterpolate all drawings</span>
                     </div>
                 </div>`;
-                const tippyInstance = tippy(btn, {
-                    content: menuHtml,
-                    allowHTML: true,
-                    trigger: 'manual',
-                    interactive: true,
-                    placement: 'right-start',
-                    theme: getTheme(),
-                    arrow: false,
-                    offset: [0, 4],
-                    hideOnClick: false,
-                    onShown: (instance) => {
-                        const menu =
-                            instance.popper.querySelector('.plugin-menu');
-                        if (menu) {
-                            setupMenuKeyboardNav(menu as HTMLElement);
-                            (menu as HTMLElement)
-                                .querySelectorAll('.plugin-menu-item')
-                                .forEach((item) => {
-                                    if (topologyBlockedReason) {
-                                        (item as HTMLElement).title =
-                                            topologyBlockedReason;
-                                    }
-                                    (item as HTMLElement).onclick = () => {
-                                        if (
-                                            item.classList.contains(
-                                                'plugin-menu-item-disabled'
-                                            )
-                                        ) {
-                                            return;
-                                        }
-                                        instance.hide();
-                                        if (
-                                            item.getAttribute('data-action') ===
-                                            'reinterpolate'
-                                        ) {
-                                            beginLoadingCursor();
-                                            this.reinterpolateDrawingsForStation(
-                                                stationId
-                                            )
-                                                .catch((err) => {
-                                                    // The station’s drawings
-                                                    // are as they were.
-                                                    reportRefusedEdit(err);
-                                                })
-                                                .finally(() => {
-                                                    endLoadingCursor();
-                                                });
-                                        }
-                                    };
+                attachCursorContextMenu(btn, {
+                    backdropClass: 'fontinfo-station-context-menu-backdrop',
+                    buildHtml: () => menuHtml,
+                    onMenuShown: (menu) => {
+                        if (topologyBlockedReason) {
+                            menu.querySelectorAll('.plugin-menu-item').forEach(
+                                (item) => {
+                                    (item as HTMLElement).title =
+                                        topologyBlockedReason;
+                                }
+                            );
+                        }
+                    },
+                    onAction: (action) => {
+                        if (action === 'reinterpolate') {
+                            beginLoadingCursor();
+                            this.reinterpolateDrawingsForStation(stationId)
+                                .catch((err) => {
+                                    // The station’s drawings are as they were.
+                                    reportRefusedEdit(err);
+                                })
+                                .finally(() => {
+                                    endLoadingCursor();
                                 });
                         }
                     }
                 });
-                addTippyBackdropSupport(
-                    tippyInstance,
-                    stationContextMenuBackdrop,
-                    {
-                        targetElement: btn,
-                        activeClass: 'context-menu-active'
-                    }
-                );
-                btn.addEventListener('contextmenu', (event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const mouseX = event.clientX;
-                    const mouseY = event.clientY;
-                    tippyInstance.setProps({
-                        getReferenceClientRect: () => ({
-                            width: 0,
-                            height: 0,
-                            top: mouseY,
-                            bottom: mouseY,
-                            left: mouseX,
-                            right: mouseX,
-                            x: mouseX,
-                            y: mouseY,
-                            toJSON: () => ({})
-                        })
-                    });
-                    tippyInstance.show();
+            },
+            renderDetail: (detail, selectedStation, selectedIndex) => {
+                const identity = this.createIdentityNameSection({
+                    value: selectedStation.name,
+                    dataField: `masters.${selectedIndex}.name`,
+                    onCommit: (nextValue) =>
+                        this.commitStationNameFieldValue(
+                            selectedIndex,
+                            nextValue
+                        )
                 });
+                detail.appendChild(identity.section);
+
+                this.appendLocationSection({
+                    container: detail,
+                    title: 'Location',
+                    dataFieldPrefix: `masters.${selectedIndex}.location`,
+                    location: cloneNumericRecord(
+                        selectedStation.location as
+                            Record<string, number> | undefined
+                    ),
+                    onCommit: (axisTag, nextValue) =>
+                        this.commitStationLocationValue(
+                            selectedIndex,
+                            axisTag,
+                            nextValue
+                        )
+                });
+
+                this.appendStationMetricsSections(
+                    detail,
+                    selectedIndex,
+                    cloneNumericRecord(
+                        selectedStation.metrics as
+                            Record<string, number> | undefined
+                    ) ?? {}
+                );
             }
-
-            list.appendChild(btn);
         });
-        sidebar.appendChild(list);
-
-        const detail = document.createElement('div');
-        detail.className = 'fontinfo-records-detail';
-
-        if (!selectedStation) {
-            const helper = document.createElement('div');
-            helper.className = 'localized-string-helper';
-            helper.textContent = 'No stations defined.';
-            detail.appendChild(helper);
-            layout.appendChild(sidebar);
-            layout.appendChild(detail);
-            this.stationsFieldsContainer.appendChild(layout);
-            return;
-        }
-
-        const identitySection = document.createElement('section');
-        identitySection.className = 'fontinfo-name-group';
-        const identityTitle = document.createElement('h3');
-        identityTitle.className = 'sidebar-section-title';
-        identityTitle.textContent = 'Identity';
-        identitySection.appendChild(identityTitle);
-        const identityFields = document.createElement('div');
-        identityFields.className = 'fontinfo-name-group-fields';
-
-        const nameEditor = createLocalizedStringEditor({
-            label: 'Name',
-            value: selectedStation.name,
-            onCommit: (nextValue) =>
-                this.commitStationNameFieldValue(
-                    this.selectedStationIndex,
-                    nextValue
-                )
-        });
-        nameEditor.element.setAttribute(
-            'data-font-field',
-            `masters.${this.selectedStationIndex}.name`
-        );
-        identityFields.appendChild(nameEditor.element);
-        identitySection.appendChild(identityFields);
-        detail.appendChild(identitySection);
-
-        this.appendLocationSection({
-            container: detail,
-            title: 'Location',
-            dataFieldPrefix: `masters.${this.selectedStationIndex}.location`,
-            location: cloneNumericRecord(
-                selectedStation.location as Record<string, number> | undefined
-            ),
-            onCommit: (axisTag, nextValue) =>
-                this.commitStationLocationValue(
-                    this.selectedStationIndex,
-                    axisTag,
-                    nextValue
-                )
-        });
-
-        this.appendStationMetricsSections(
-            detail,
-            this.selectedStationIndex,
-            cloneNumericRecord(
-                selectedStation.metrics as Record<string, number> | undefined
-            ) ?? {}
-        );
-
-        layout.appendChild(sidebar);
-        layout.appendChild(detail);
-        this.stationsFieldsContainer.appendChild(layout);
     }
 
     private renderInstancesContent() {
@@ -6247,204 +6252,82 @@ class FontInfoManager {
         this.renderedInstanceListSignature =
             this.getInstanceListStructureSignature(instances);
 
-        this.instancesFieldsContainer.innerHTML = '';
+        this.renderRecordsTab({
+            container: this.instancesFieldsContainer,
+            title: 'Instances',
+            emptyMessage: 'No instances defined.',
+            records: instances,
+            getSelectedIndex: () => this.selectedInstanceIndex,
+            setSelectedIndex: (i) => {
+                this.selectedInstanceIndex = i;
+            },
+            getSelectedIndices: () => this.selectedInstanceIndices,
+            setSelectedIndices: (s) => {
+                this.selectedInstanceIndices = s;
+            },
+            getSummary: (index) => this.getInstanceListSummary(index),
+            dragController: this.instanceDragController,
+            onAdd: () => this.addInstanceRecord(),
+            onRemove: () => this.removeSelectedInstanceRecord(),
+            onRerender: () => this.renderInstancesContent(),
+            renderDetail: (detail, selectedInstance, selectedIndex) => {
+                const identity = this.createIdentityNameSection({
+                    description:
+                        'The variable font lists each instance as a named instance under this name, in one language.',
+                    value: selectedInstance.name,
+                    dataField: `instances.${selectedIndex}.name`,
+                    onCommit: (nextValue) =>
+                        this.commitInstanceNameFieldValue(
+                            selectedIndex,
+                            nextValue
+                        )
+                });
+                detail.appendChild(identity.section);
 
-        if (instances.length === 0) {
-            this.selectedInstanceIndex = 0;
-            this.selectedInstanceIndices = new Set();
-        } else {
-            this.selectedInstanceIndex = Math.min(
-                this.selectedInstanceIndex,
-                instances.length - 1
-            );
-            const clamped = new Set(
-                [...this.selectedInstanceIndices].filter(
-                    (i) => i < instances.length
-                )
-            );
-            this.selectedInstanceIndices =
-                clamped.size > 0
-                    ? clamped
-                    : new Set([this.selectedInstanceIndex]);
-        }
-        const selectedInstance = instances[this.selectedInstanceIndex];
+                this.appendLocationSection({
+                    container: detail,
+                    title: 'Location',
+                    dataFieldPrefix: `instances.${selectedIndex}.location`,
+                    location: cloneNumericRecord(
+                        selectedInstance.location as
+                            Record<string, number> | undefined
+                    ),
+                    onCommit: (axisTag, nextValue) =>
+                        this.commitInstanceLocationValue(
+                            selectedIndex,
+                            axisTag,
+                            nextValue
+                        )
+                });
 
-        const layout = document.createElement('div');
-        layout.className = 'fontinfo-records-layout';
-
-        const sidebar = document.createElement('aside');
-        sidebar.className =
-            'view-sidebar view-sidebar-left fontinfo-records-sidebar';
-        sidebar.appendChild(
-            this.createRecordsSidebarHeader({
-                title: 'Instances',
-                canRemove:
-                    instances.length > 0 &&
-                    this.selectedInstanceIndices.size > 0,
-                onAdd: () => this.addInstanceRecord(),
-                onRemove: () => this.removeSelectedInstanceRecord()
-            })
-        );
-        const list = document.createElement('div');
-        list.className =
-            'sidebar-list editor-drawings-list fontinfo-records-list';
-
-        instances.forEach((instance, index) => {
-            const summary = this.getInstanceListSummary(index);
-            list.appendChild(
-                this.createRecordListButton({
-                    primary: summary.primary,
-                    secondary: summary.secondary,
-                    selected: this.selectedInstanceIndices.has(index),
-                    draggable: instances.length > 1,
-                    onClick: (event: MouseEvent) => {
-                        const isMulti = event.ctrlKey || event.metaKey;
-                        const isRange = event.shiftKey;
-                        if (isMulti) {
-                            if (this.selectedInstanceIndices.has(index)) {
-                                if (this.selectedInstanceIndices.size > 1) {
-                                    this.selectedInstanceIndices = new Set(
-                                        [
-                                            ...this.selectedInstanceIndices
-                                        ].filter((i) => i !== index)
-                                    );
-                                }
-                            } else {
-                                this.selectedInstanceIndices = new Set([
-                                    ...this.selectedInstanceIndices,
-                                    index
-                                ]);
-                                this.selectedInstanceIndex = index;
-                            }
-                        } else if (isRange) {
-                            const lo = Math.min(
-                                this.selectedInstanceIndex,
-                                index
+                const linking = this.createFontInfoSection(
+                    'Style linking',
+                    'Kept in the source and in Glyphs files. The compiler does not use it: compiled names and style flags come from the default station.'
+                );
+                linking.fields.appendChild(
+                    this.createSimpleFieldEditor({
+                        label: 'Linked style',
+                        value: selectedInstance.linked_style ?? '',
+                        dataField: `instances.${selectedIndex}.linked_style`,
+                        helperText:
+                            'The instance this one is the bold or italic of, such as Regular.',
+                        onCommit: (rawValue) => {
+                            const nextValue =
+                                rawValue.trim().length > 0
+                                    ? rawValue.trim()
+                                    : undefined;
+                            this.commitInstanceFieldValue(
+                                selectedIndex,
+                                'linked_style',
+                                nextValue
                             );
-                            const hi = Math.max(
-                                this.selectedInstanceIndex,
-                                index
-                            );
-                            const newSet = new Set(
-                                this.selectedInstanceIndices
-                            );
-                            for (let i = lo; i <= hi; i++) {
-                                newSet.add(i);
-                            }
-                            this.selectedInstanceIndices = newSet;
-                            this.selectedInstanceIndex = index;
-                        } else {
-                            this.selectedInstanceIndices = new Set([index]);
-                            this.selectedInstanceIndex = index;
+                            return nextValue ?? '';
                         }
-                        this.renderInstancesContent();
-                    },
-                    onDragStart: (event) =>
-                        this.instanceDragController.onDragStart(event, index),
-                    onDragOver: (event) =>
-                        this.instanceDragController.onDragOver(event, index),
-                    onDrop: (event) =>
-                        this.instanceDragController.onDrop(event, index),
-                    onDragEnd: () => this.instanceDragController.onDragEnd()
-                })
-            );
+                    })
+                );
+                detail.appendChild(linking.section);
+            }
         });
-        sidebar.appendChild(list);
-
-        const detail = document.createElement('div');
-        detail.className = 'fontinfo-records-detail';
-
-        if (!selectedInstance) {
-            const helper = document.createElement('div');
-            helper.className = 'localized-string-helper';
-            helper.textContent = 'No instances defined.';
-            detail.appendChild(helper);
-            layout.appendChild(sidebar);
-            layout.appendChild(detail);
-            this.instancesFieldsContainer.appendChild(layout);
-            return;
-        }
-
-        const identitySection = document.createElement('section');
-        identitySection.className = 'fontinfo-name-group';
-        const identityTitle = document.createElement('h3');
-        identityTitle.className = 'sidebar-section-title';
-        identityTitle.textContent = 'Identity';
-        identitySection.appendChild(identityTitle);
-        const identityDescription = document.createElement('p');
-        identityDescription.className = 'fontinfo-section-description';
-        identityDescription.textContent =
-            'The variable font lists each instance as a named instance under this name, in one language.';
-        identitySection.appendChild(identityDescription);
-        const identityFields = document.createElement('div');
-        identityFields.className = 'fontinfo-name-group-fields';
-
-        const nameEditor = createLocalizedStringEditor({
-            label: 'Name',
-            value: selectedInstance.name,
-            onCommit: (nextValue) =>
-                this.commitInstanceNameFieldValue(
-                    this.selectedInstanceIndex,
-                    nextValue
-                )
-        });
-        nameEditor.element.setAttribute(
-            'data-font-field',
-            `instances.${this.selectedInstanceIndex}.name`
-        );
-        identityFields.appendChild(nameEditor.element);
-        identitySection.appendChild(identityFields);
-        detail.appendChild(identitySection);
-
-        this.appendLocationSection({
-            container: detail,
-            title: 'Location',
-            dataFieldPrefix: `instances.${this.selectedInstanceIndex}.location`,
-            location: cloneNumericRecord(
-                selectedInstance.location as Record<string, number> | undefined
-            ),
-            onCommit: (axisTag, nextValue) =>
-                this.commitInstanceLocationValue(
-                    this.selectedInstanceIndex,
-                    axisTag,
-                    nextValue
-                )
-        });
-
-        const linking = this.createFontInfoSection(
-            'Style linking',
-            'Kept in the source and in Glyphs files. The compiler does not use it: compiled names and style flags come from the default station.'
-        );
-        const exportSection = linking.section;
-        const exportFields = linking.fields;
-
-        exportFields.appendChild(
-            this.createSimpleFieldEditor({
-                label: 'Linked style',
-                value: selectedInstance.linked_style ?? '',
-                dataField: `instances.${this.selectedInstanceIndex}.linked_style`,
-                helperText:
-                    'The instance this one is the bold or italic of, such as Regular.',
-                onCommit: (rawValue) => {
-                    const nextValue =
-                        rawValue.trim().length > 0
-                            ? rawValue.trim()
-                            : undefined;
-                    this.commitInstanceFieldValue(
-                        this.selectedInstanceIndex,
-                        'linked_style',
-                        nextValue
-                    );
-                    return nextValue ?? '';
-                }
-            })
-        );
-
-        detail.appendChild(exportSection);
-
-        layout.appendChild(sidebar);
-        layout.appendChild(detail);
-        this.instancesFieldsContainer.appendChild(layout);
     }
 
     private renderAxesContent() {
@@ -6457,271 +6340,156 @@ class FontInfoManager {
         this.renderedAxisListSignature =
             this.getAxisListStructureSignature(axes);
 
-        this.axesFieldsContainer.innerHTML = '';
-
-        if (axes.length === 0) {
-            this.selectedAxisIndex = 0;
-            this.selectedAxisIndices = new Set();
-        } else {
-            this.selectedAxisIndex = Math.min(
-                this.selectedAxisIndex,
-                axes.length - 1
-            );
-            const clamped = new Set(
-                [...this.selectedAxisIndices].filter((i) => i < axes.length)
-            );
-            this.selectedAxisIndices =
-                clamped.size > 0 ? clamped : new Set([this.selectedAxisIndex]);
-        }
-        const selectedAxis = axes[this.selectedAxisIndex];
-
-        const layout = document.createElement('div');
-        layout.className = 'fontinfo-records-layout';
-
-        const sidebar = document.createElement('aside');
-        sidebar.className =
-            'view-sidebar view-sidebar-left fontinfo-records-sidebar';
-        sidebar.appendChild(
-            this.createRecordsSidebarHeader({
-                title: 'Axes',
-                canRemove: axes.length > 0 && this.selectedAxisIndices.size > 0,
-                onAdd: () => this.addAxisRecord(),
-                onRemove: () => this.removeSelectedAxisRecord()
-            })
-        );
-        const list = document.createElement('div');
-        list.className =
-            'sidebar-list editor-drawings-list fontinfo-records-list';
-
-        axes.forEach((axis, index) => {
-            const summary = this.getAxisListSummary(index);
-            list.appendChild(
-                this.createRecordListButton({
-                    primary: summary.primary,
-                    secondary: summary.secondary,
-                    selected: this.selectedAxisIndices.has(index),
-                    draggable: axes.length > 1,
-                    onClick: (event: MouseEvent) => {
-                        const isMulti = event.ctrlKey || event.metaKey;
-                        const isRange = event.shiftKey;
-                        if (isMulti) {
-                            if (this.selectedAxisIndices.has(index)) {
-                                if (this.selectedAxisIndices.size > 1) {
-                                    this.selectedAxisIndices = new Set(
-                                        [...this.selectedAxisIndices].filter(
-                                            (i) => i !== index
-                                        )
-                                    );
-                                }
-                            } else {
-                                this.selectedAxisIndices = new Set([
-                                    ...this.selectedAxisIndices,
-                                    index
-                                ]);
-                                this.selectedAxisIndex = index;
-                            }
-                        } else if (isRange) {
-                            const lo = Math.min(this.selectedAxisIndex, index);
-                            const hi = Math.max(this.selectedAxisIndex, index);
-                            const newSet = new Set(this.selectedAxisIndices);
-                            for (let i = lo; i <= hi; i++) {
-                                newSet.add(i);
-                            }
-                            this.selectedAxisIndices = newSet;
-                            this.selectedAxisIndex = index;
-                        } else {
-                            this.selectedAxisIndices = new Set([index]);
-                            this.selectedAxisIndex = index;
-                        }
-                        this.renderAxesContent();
-                    },
-                    onDragStart: (event) =>
-                        this.axisDragController.onDragStart(event, index),
-                    onDragOver: (event) =>
-                        this.axisDragController.onDragOver(event, index),
-                    onDrop: (event) =>
-                        this.axisDragController.onDrop(event, index),
-                    onDragEnd: () => this.axisDragController.onDragEnd()
-                })
-            );
-        });
-        sidebar.appendChild(list);
-
-        const detail = document.createElement('div');
-        detail.className = 'fontinfo-records-detail';
-
-        if (!selectedAxis) {
-            const helper = document.createElement('div');
-            helper.className = 'localized-string-helper';
-            helper.textContent = 'No axes defined.';
-            detail.appendChild(helper);
-            layout.appendChild(sidebar);
-            layout.appendChild(detail);
-            this.axesFieldsContainer.appendChild(layout);
-            return;
-        }
-
-        // Identity section
-        const identitySection = document.createElement('section');
-        identitySection.className = 'fontinfo-name-group';
-        const identityTitle = document.createElement('h3');
-        identityTitle.className = 'sidebar-section-title';
-        identityTitle.textContent = 'Identity';
-        identitySection.appendChild(identityTitle);
-        const identityFields = document.createElement('div');
-        identityFields.className = 'fontinfo-name-group-fields';
-
-        const nameEditor = createLocalizedStringEditor({
-            label: 'Name',
-            value: selectedAxis.name,
-            onCommit: (nextValue) =>
-                this.commitAxisNameFieldValue(this.selectedAxisIndex, nextValue)
-        });
-        nameEditor.element.setAttribute(
-            'data-font-field',
-            `axes.${this.selectedAxisIndex}.name`
-        );
-        identityFields.appendChild(nameEditor.element);
-
-        identityFields.appendChild(
-            this.createSimpleFieldEditor({
-                label: 'Tag',
-                value: selectedAxis.tag ?? '',
-                dataField: `axes.${this.selectedAxisIndex}.tag`,
-                helperText: 'Four-character OpenType axis tag, e.g. wght.',
-                onCommit: (rawValue) => {
-                    const trimmed = rawValue.trim().slice(0, 4);
-                    this.commitAxisTagFieldValue(
-                        this.selectedAxisIndex,
-                        trimmed
-                    );
-                    return trimmed;
-                }
-            })
-        );
-
-        identitySection.appendChild(identityFields);
-        detail.appendChild(identitySection);
-
-        // Range: user values (fvar) and the design values they map to.
-        const range = this.createFontInfoSection(
-            'Range',
-            'User values are what people pick in apps, such as 400 for Regular; they go into the fvar table. Design values are the coordinates your stations and instances sit at. Each design value is stored as a point of the axis mapping below.'
-        );
-        const rangeTable = document.createElement('table');
-        rangeTable.className = 'fontinfo-range-table';
-        const rangeHead = document.createElement('tr');
-        for (const title of ['', 'Minimum', 'Default', 'Maximum']) {
-            const cell = document.createElement('th');
-            cell.scope = 'col';
-            cell.textContent = title;
-            rangeHead.appendChild(cell);
-        }
-        const rangeHeadGroup = document.createElement('thead');
-        rangeHeadGroup.appendChild(rangeHead);
-        rangeTable.appendChild(rangeHeadGroup);
-        const rangeBody = document.createElement('tbody');
-        const rangeFields = ['min', 'default', 'max'] as const;
-        const axisIndex = this.selectedAxisIndex;
-        for (const space of ['user', 'design'] as const) {
-            const row = document.createElement('tr');
-            const header = document.createElement('th');
-            header.scope = 'row';
-            header.textContent =
-                space === 'user' ? 'User value' : 'Design value';
-            row.appendChild(header);
-            for (const field of rangeFields) {
-                const cell = document.createElement('td');
-                const userValue = selectedAxis[field] as number | undefined;
-                const value =
-                    space === 'user'
-                        ? userValue
-                        : this.getAxisDesignspaceValue(selectedAxis, userValue);
-                const fieldLabel =
-                    field === 'min'
-                        ? 'minimum'
-                        : field === 'max'
-                          ? 'maximum'
-                          : 'default';
-                cell.appendChild(
-                    this.createMetricNumberInput({
-                        value,
-                        placeholder:
-                            space === 'design' &&
-                            userValue !== undefined &&
-                            !selectedAxis.map?.length
-                                ? `Same as ${formatAxisValue(userValue)}`
-                                : undefined,
-                        ariaLabel: `${space === 'user' ? 'User' : 'Design'} ${fieldLabel}`,
-                        dataField:
-                            space === 'user'
-                                ? `axes.${axisIndex}.${field}`
-                                : `axes.${axisIndex}.map.${field}`,
-                        onCommit: (nextValue) => {
-                            if (space === 'design') {
-                                this.commitAxisDesignspaceMapValue(
-                                    axisIndex,
-                                    field,
-                                    nextValue
-                                );
-                            } else if (nextValue !== undefined) {
-                                this.commitAxisRangeValue(
-                                    axisIndex,
-                                    field,
-                                    nextValue
-                                );
-                            }
+        this.renderRecordsTab({
+            container: this.axesFieldsContainer,
+            title: 'Axes',
+            emptyMessage: 'No axes defined.',
+            records: axes,
+            getSelectedIndex: () => this.selectedAxisIndex,
+            setSelectedIndex: (i) => {
+                this.selectedAxisIndex = i;
+            },
+            getSelectedIndices: () => this.selectedAxisIndices,
+            setSelectedIndices: (s) => {
+                this.selectedAxisIndices = s;
+            },
+            getSummary: (index) => this.getAxisListSummary(index),
+            dragController: this.axisDragController,
+            onAdd: () => this.addAxisRecord(),
+            onRemove: () => this.removeSelectedAxisRecord(),
+            onRerender: () => this.renderAxesContent(),
+            renderDetail: (detail, selectedAxis, axisIndex) => {
+                const identity = this.createIdentityNameSection({
+                    value: selectedAxis.name,
+                    dataField: `axes.${axisIndex}.name`,
+                    onCommit: (nextValue) =>
+                        this.commitAxisNameFieldValue(axisIndex, nextValue)
+                });
+                identity.fields.appendChild(
+                    this.createSimpleFieldEditor({
+                        label: 'Tag',
+                        value: selectedAxis.tag ?? '',
+                        dataField: `axes.${axisIndex}.tag`,
+                        helperText:
+                            'Four-character OpenType axis tag, e.g. wght.',
+                        onCommit: (rawValue) => {
+                            const trimmed = rawValue.trim().slice(0, 4);
+                            this.commitAxisTagFieldValue(axisIndex, trimmed);
+                            return trimmed;
                         }
                     })
                 );
-                row.appendChild(cell);
+                detail.appendChild(identity.section);
+
+                // Range: user values (fvar) and the design values they map to.
+                const range = this.createFontInfoSection(
+                    'Range',
+                    'User values are what people pick in apps, such as 400 for Regular; they go into the fvar table. Design values are the coordinates your stations and instances sit at. Each design value is stored as a point of the axis mapping below.'
+                );
+                const rangeTable = document.createElement('table');
+                rangeTable.className = 'fontinfo-range-table';
+                const rangeHead = document.createElement('tr');
+                for (const title of ['', 'Minimum', 'Default', 'Maximum']) {
+                    const cell = document.createElement('th');
+                    cell.scope = 'col';
+                    cell.textContent = title;
+                    rangeHead.appendChild(cell);
+                }
+                const rangeHeadGroup = document.createElement('thead');
+                rangeHeadGroup.appendChild(rangeHead);
+                rangeTable.appendChild(rangeHeadGroup);
+                const rangeBody = document.createElement('tbody');
+                const rangeFields = ['min', 'default', 'max'] as const;
+                for (const space of ['user', 'design'] as const) {
+                    const row = document.createElement('tr');
+                    const header = document.createElement('th');
+                    header.scope = 'row';
+                    header.textContent =
+                        space === 'user' ? 'User value' : 'Design value';
+                    row.appendChild(header);
+                    for (const field of rangeFields) {
+                        const cell = document.createElement('td');
+                        const userValue = selectedAxis[field] as
+                            number | undefined;
+                        const value =
+                            space === 'user'
+                                ? userValue
+                                : this.getAxisDesignspaceValue(
+                                      selectedAxis,
+                                      userValue
+                                  );
+                        const fieldLabel =
+                            field === 'min'
+                                ? 'minimum'
+                                : field === 'max'
+                                  ? 'maximum'
+                                  : 'default';
+                        cell.appendChild(
+                            this.createMetricNumberInput({
+                                value,
+                                placeholder:
+                                    space === 'design' &&
+                                    userValue !== undefined &&
+                                    !selectedAxis.map?.length
+                                        ? `Same as ${formatAxisValue(userValue)}`
+                                        : undefined,
+                                ariaLabel: `${space === 'user' ? 'User' : 'Design'} ${fieldLabel}`,
+                                dataField:
+                                    space === 'user'
+                                        ? `axes.${axisIndex}.${field}`
+                                        : `axes.${axisIndex}.map.${field}`,
+                                onCommit: (nextValue) => {
+                                    if (space === 'design') {
+                                        this.commitAxisDesignspaceMapValue(
+                                            axisIndex,
+                                            field,
+                                            nextValue
+                                        );
+                                    } else if (nextValue !== undefined) {
+                                        this.commitAxisRangeValue(
+                                            axisIndex,
+                                            field,
+                                            nextValue
+                                        );
+                                    }
+                                }
+                            })
+                        );
+                        row.appendChild(cell);
+                    }
+                    rangeBody.appendChild(row);
+                }
+                rangeTable.appendChild(rangeBody);
+                range.fields.appendChild(rangeTable);
+                const rangeHelp = document.createElement('div');
+                rangeHelp.className = 'localized-string-helper';
+                rangeHelp.textContent =
+                    'Without a mapping, design values equal user values. With a mapping, the default user value must be one of its points, or the font does not compile. An axis whose minimum equals its maximum is left out of the variable font.';
+                range.fields.appendChild(rangeHelp);
+                detail.appendChild(range.section);
+
+                const optionsSection = this.createFontInfoSection('Options');
+                optionsSection.fields.appendChild(
+                    this.createCheckboxFieldEditor({
+                        label: 'Hidden',
+                        checked: Boolean(selectedAxis.hidden),
+                        dataField: `axes.${axisIndex}.hidden`,
+                        helperText:
+                            'Sets the hidden flag in the fvar table, so apps don’t show a slider for this axis.',
+                        onCommit: (checked) =>
+                            this.commitAxisHiddenValue(axisIndex, checked)
+                    })
+                );
+                detail.appendChild(optionsSection.section);
+
+                const mapEditor = new AxisMapEditor({
+                    axis: selectedAxis,
+                    onCommit: (nextMap) =>
+                        this.commitAxisMapValue(axisIndex, nextMap)
+                });
+                detail.appendChild(mapEditor.element);
             }
-            rangeBody.appendChild(row);
-        }
-        rangeTable.appendChild(rangeBody);
-        range.fields.appendChild(rangeTable);
-        const rangeHelp = document.createElement('div');
-        rangeHelp.className = 'localized-string-helper';
-        rangeHelp.textContent =
-            'Without a mapping, design values equal user values. With a mapping, the default user value must be one of its points, or the font does not compile. An axis whose minimum equals its maximum is left out of the variable font.';
-        range.fields.appendChild(rangeHelp);
-        detail.appendChild(range.section);
-
-        // Options section
-        const optionsSection = document.createElement('section');
-        optionsSection.className = 'fontinfo-name-group';
-        const optionsTitle = document.createElement('h3');
-        optionsTitle.className = 'sidebar-section-title';
-        optionsTitle.textContent = 'Options';
-        optionsSection.appendChild(optionsTitle);
-        const optionsFields = document.createElement('div');
-        optionsFields.className = 'fontinfo-name-group-fields';
-
-        optionsFields.appendChild(
-            this.createCheckboxFieldEditor({
-                label: 'Hidden',
-                checked: Boolean(selectedAxis.hidden),
-                dataField: `axes.${this.selectedAxisIndex}.hidden`,
-                helperText:
-                    'Sets the hidden flag in the fvar table, so apps don’t show a slider for this axis.',
-                onCommit: (checked) =>
-                    this.commitAxisHiddenValue(this.selectedAxisIndex, checked)
-            })
-        );
-
-        optionsSection.appendChild(optionsFields);
-        detail.appendChild(optionsSection);
-
-        const mapEditor = new AxisMapEditor({
-            axis: selectedAxis,
-            onCommit: (nextMap) =>
-                this.commitAxisMapValue(this.selectedAxisIndex, nextMap)
         });
-        detail.appendChild(mapEditor.element);
-
-        layout.appendChild(sidebar);
-        layout.appendChild(detail);
-        this.axesFieldsContainer.appendChild(layout);
     }
 
     private renderCustomOTValuesContent() {
@@ -7691,81 +7459,110 @@ class FontInfoManager {
         }
     }
 
-    private removeSelectedStationRecord() {
-        const font =
-            window.currentFontModel as unknown as BabelfontModelFont | null;
-        const stations = font?.stations ?? [];
-        if (stations.length === 0) {
+    private formatRecordRemovalDisplayName(
+        record: { name?: unknown; tag?: string } | undefined,
+        fallbackLabel: string
+    ): string {
+        const n = record?.name;
+        if (typeof n === 'string') return n;
+        if (n && typeof n === 'object' && 'dflt' in n) {
+            return (n as { dflt: string }).dflt;
+        }
+        return record?.tag ?? fallbackLabel;
+    }
+
+    private confirmRemoveSelectedRecords<
+        T extends { name?: unknown; tag?: string }
+    >(options: {
+        records: readonly T[];
+        selectedIndices: Set<number>;
+        singularLabel: string;
+        pluralLabel: string;
+        fallbackPrefix: string;
+        suffix?: string;
+        onConfirm: (
+            indicesToRemove: Set<number>,
+            nextSelection: { primary: number; indices: Set<number> }
+        ) => void | Promise<void>;
+    }): void {
+        const { records } = options;
+        if (records.length === 0) {
             return;
         }
-
         const indicesToRemove = new Set(
-            [...this.selectedStationIndices].filter((i) => i < stations.length)
+            [...options.selectedIndices].filter((i) => i < records.length)
         );
         if (indicesToRemove.size === 0) {
             return;
         }
-
-        const stationNames = [...indicesToRemove]
+        const names = [...indicesToRemove]
             .sort((a, b) => a - b)
-            .map((i) => {
-                const m = stations[i];
-                const n = m?.name;
-                if (typeof n === 'string') return n;
-                if (n && typeof n === 'object' && 'dflt' in n)
-                    return (n as { dflt: string }).dflt;
-                return `Station ${i + 1}`;
-            })
+            .map((i) =>
+                this.formatRecordRemovalDisplayName(
+                    records[i],
+                    `${options.fallbackPrefix} ${i + 1}`
+                )
+            )
             .join(', ');
         const count = indicesToRemove.size;
+        const suffix = options.suffix ? ` ${options.suffix}` : '';
         const message =
             count === 1
-                ? `Delete station “${stationNames}”? This will also remove its drawings from all glyphs.`
-                : `Delete ${count} stations (${stationNames})? This will also remove their drawings from all glyphs.`;
+                ? `Delete ${options.singularLabel} “${names}”?${suffix}`
+                : `Delete ${count} ${options.pluralLabel} (${names})?${suffix}`;
 
-        this.showDeleteConfirmDialog(message, async (confirmed) => {
+        const remainingCount = Math.max(0, records.length - count);
+        const firstRemaining = [...Array(records.length).keys()].find(
+            (i) => !indicesToRemove.has(i)
+        );
+        const primary =
+            firstRemaining !== undefined
+                ? firstRemaining
+                : Math.max(0, remainingCount - 1);
+        const nextSelection = {
+            primary,
+            indices: remainingCount > 0 ? new Set([primary]) : new Set<number>()
+        };
+
+        this.showDeleteConfirmDialog(message, (confirmed) => {
             if (!confirmed) {
                 return;
             }
+            void options.onConfirm(indicesToRemove, nextSelection);
+        });
+    }
 
-            const stationIds = [...indicesToRemove]
-                .map((i) => (stations[i] as any)?.id as string | undefined)
-                .filter((id): id is string => typeof id === 'string');
-            const nextStationCount = Math.max(
-                0,
-                stations.length - indicesToRemove.size
-            );
-
-            // New primary selection: the first remaining index, worked out
-            // before the removal changes the station list.
-            const firstRemaining = [...Array(stations.length).keys()].find(
-                (i) => !indicesToRemove.has(i)
-            );
-
-            if (typeof font?.removeStationsByIds !== 'function') {
-                return;
-            }
-
-            try {
-                await font.removeStationsByIds(stationIds);
-            } catch (error) {
-                // A refused removal changed nothing, so the selection stays
-                // where it was; show why.
-                reportRefusedEdit(error);
+    private removeSelectedStationRecord() {
+        const font =
+            window.currentFontModel as unknown as BabelfontModelFont | null;
+        const stations = font?.stations ?? [];
+        this.confirmRemoveSelectedRecords({
+            records: stations,
+            selectedIndices: this.selectedStationIndices,
+            singularLabel: 'station',
+            pluralLabel: 'stations',
+            fallbackPrefix: 'Station',
+            suffix: 'This will also remove its drawings from all glyphs.',
+            onConfirm: async (indicesToRemove, nextSelection) => {
+                const stationIds = [...indicesToRemove]
+                    .map((i) => (stations[i] as any)?.id as string | undefined)
+                    .filter((id): id is string => typeof id === 'string');
+                if (typeof font?.removeStationsByIds !== 'function') {
+                    return;
+                }
+                try {
+                    await font.removeStationsByIds(stationIds);
+                } catch (error) {
+                    // A refused removal changed nothing, so the selection stays
+                    // where it was; show why.
+                    reportRefusedEdit(error);
+                    this.forceRefreshVisibleStationsContent();
+                    return;
+                }
+                this.selectedStationIndex = nextSelection.primary;
+                this.selectedStationIndices = nextSelection.indices;
                 this.forceRefreshVisibleStationsContent();
-                return;
             }
-
-            this.selectedStationIndex =
-                firstRemaining !== undefined
-                    ? firstRemaining
-                    : Math.max(0, nextStationCount - 1);
-            this.selectedStationIndices =
-                nextStationCount > 0
-                    ? new Set([this.selectedStationIndex])
-                    : new Set();
-
-            this.forceRefreshVisibleStationsContent();
         });
     }
 
@@ -7795,21 +7592,39 @@ class FontInfoManager {
         return adjustedTargetIndex;
     }
 
-    private reorderStationsList(fromIndex: number, insertionIndex: number) {
-        const font = window.currentFontModel ?? undefined;
-        const stations = plainRecords<Babelfont.Master>(font?.stations).map(
-            cloneStationRecord
-        );
+    private reorderClonedRecords<T>(
+        source: readonly object[] | undefined,
+        clone: (item: T) => T,
+        fromIndex: number,
+        insertionIndex: number,
+        setSelectedIndex: (index: number) => void,
+        commit: (nextItems: T[]) => void
+    ): void {
+        const items = plainRecords<T>(source).map(clone);
         const adjustedTargetIndex = this.reorderRecordList(
-            stations,
+            items,
             fromIndex,
             insertionIndex
         );
         if (adjustedTargetIndex === null) {
             return;
         }
-        this.selectedStationIndex = adjustedTargetIndex;
-        this.commitStationsListChange('Reorder stations', stations);
+        setSelectedIndex(adjustedTargetIndex);
+        commit(items);
+    }
+
+    private reorderStationsList(fromIndex: number, insertionIndex: number) {
+        this.reorderClonedRecords(
+            window.currentFontModel?.stations,
+            cloneStationRecord,
+            fromIndex,
+            insertionIndex,
+            (index) => {
+                this.selectedStationIndex = index;
+            },
+            (stations) =>
+                this.commitStationsListChange('Reorder stations', stations)
+        );
     }
 
     private applyLocalInstancesList(nextInstances: Babelfont.Instance[]) {
@@ -7868,78 +7683,41 @@ class FontInfoManager {
     }
 
     private removeSelectedInstanceRecord() {
-        const font = window.currentFontModel ?? undefined;
-        const instances = font?.instances ?? [];
-        if (instances.length === 0) {
-            return;
-        }
-
-        const indicesToRemove = new Set(
-            [...this.selectedInstanceIndices].filter(
-                (i) => i < instances.length
-            )
-        );
-        if (indicesToRemove.size === 0) {
-            return;
-        }
-
-        const instanceNames = [...indicesToRemove]
-            .sort((a, b) => a - b)
-            .map((i) => {
-                const inst = instances[i];
-                const n = inst?.name;
-                if (typeof n === 'string') return n;
-                if (n && typeof n === 'object' && 'dflt' in n)
-                    return (n as { dflt: string }).dflt;
-                return `Instance ${i + 1}`;
-            })
-            .join(', ');
-        const count = indicesToRemove.size;
-        const message =
-            count === 1
-                ? `Delete instance "${instanceNames}"?`
-                : `Delete ${count} instances (${instanceNames})?`;
-
-        this.showDeleteConfirmDialog(message, (confirmed) => {
-            if (!confirmed) {
-                return;
+        const instances = window.currentFontModel?.instances ?? [];
+        this.confirmRemoveSelectedRecords({
+            records: instances,
+            selectedIndices: this.selectedInstanceIndices,
+            singularLabel: 'instance',
+            pluralLabel: 'instances',
+            fallbackPrefix: 'Instance',
+            onConfirm: (indicesToRemove, nextSelection) => {
+                const nextInstances = plainRecords<Babelfont.Instance>(
+                    instances
+                )
+                    .map(cloneInstanceRecord)
+                    .filter((_, i) => !indicesToRemove.has(i));
+                this.selectedInstanceIndex = nextSelection.primary;
+                this.selectedInstanceIndices = nextSelection.indices;
+                this.commitInstancesListChange(
+                    'Remove instance',
+                    nextInstances
+                );
             }
-
-            const nextInstances = plainRecords<Babelfont.Instance>(instances)
-                .map(cloneInstanceRecord)
-                .filter((_, i) => !indicesToRemove.has(i));
-
-            const firstRemaining = [...Array(instances.length).keys()].find(
-                (i) => !indicesToRemove.has(i)
-            );
-            this.selectedInstanceIndex =
-                firstRemaining !== undefined
-                    ? firstRemaining
-                    : Math.max(0, nextInstances.length - 1);
-            this.selectedInstanceIndices =
-                nextInstances.length > 0
-                    ? new Set([this.selectedInstanceIndex])
-                    : new Set();
-
-            this.commitInstancesListChange('Remove instance', nextInstances);
         });
     }
 
     private reorderInstancesList(fromIndex: number, insertionIndex: number) {
-        const font = window.currentFontModel ?? undefined;
-        const instances = plainRecords<Babelfont.Instance>(font?.instances).map(
-            cloneInstanceRecord
-        );
-        const adjustedTargetIndex = this.reorderRecordList(
-            instances,
+        this.reorderClonedRecords(
+            window.currentFontModel?.instances,
+            cloneInstanceRecord,
             fromIndex,
-            insertionIndex
+            insertionIndex,
+            (index) => {
+                this.selectedInstanceIndex = index;
+            },
+            (instances) =>
+                this.commitInstancesListChange('Reorder instances', instances)
         );
-        if (adjustedTargetIndex === null) {
-            return;
-        }
-        this.selectedInstanceIndex = adjustedTargetIndex;
-        this.commitInstancesListChange('Reorder instances', instances);
     }
 
     // ── Axes list operations ──────────────────────────────────────────────────
@@ -8362,132 +8140,92 @@ class FontInfoManager {
     private removeSelectedAxisRecord() {
         const font = window.currentFontModel ?? undefined;
         const axes = font?.axes ?? [];
-        if (axes.length === 0) {
+        if (axes.length === 0 || !this.assertAxisTopologyAllowed()) {
             return;
         }
-        if (!this.assertAxisTopologyAllowed()) {
-            return;
-        }
-
-        const indicesToRemove = new Set(
-            [...this.selectedAxisIndices].filter((i) => i < axes.length)
-        );
-        if (indicesToRemove.size === 0) {
-            return;
-        }
-
-        const axisNames = [...indicesToRemove]
-            .sort((a, b) => a - b)
-            .map((i) => {
-                const ax = axes[i];
-                const n = ax?.name;
-                if (typeof n === 'string') return n;
-                if (n && typeof n === 'object' && 'dflt' in n)
-                    return (n as { dflt: string }).dflt;
-                return ax?.tag ?? `Axis ${i + 1}`;
-            })
-            .join(', ');
-        const count = indicesToRemove.size;
-        const message =
-            count === 1
-                ? `Delete axis "${axisNames}"?`
-                : `Delete ${count} axes (${axisNames})?`;
-
-        this.showDeleteConfirmDialog(message, (confirmed) => {
-            if (!confirmed) {
-                return;
-            }
-            if (!this.assertAxisTopologyAllowed()) {
-                return;
-            }
-
-            // Collect tags of removed axes for location cleanup
-            const removedTags = [...indicesToRemove]
-                .map((i) => axes[i]?.tag)
-                .filter((t): t is string => typeof t === 'string');
-
-            const nextAxes = plainRecords<Babelfont.Axis>(axes)
-                .map(cloneAxisRecord)
-                .filter((_, i) => !indicesToRemove.has(i));
-
-            const firstRemaining = [...Array(axes.length).keys()].find(
-                (i) => !indicesToRemove.has(i)
-            );
-            this.selectedAxisIndex =
-                firstRemaining !== undefined
-                    ? firstRemaining
-                    : Math.max(0, nextAxes.length - 1);
-            this.selectedAxisIndices =
-                nextAxes.length > 0
-                    ? new Set([this.selectedAxisIndex])
-                    : new Set();
-
-            const previousAxes =
-                plainRecords<Babelfont.Axis>(axes).map(cloneAxisRecord);
-            const clonedNextAxes =
-                plainRecords<Babelfont.Axis>(nextAxes).map(cloneAxisRecord);
-
-            const removedTagSet = new Set(removedTags);
-            const changes: Array<{
-                op?: 'set' | 'remove';
-                path: (string | number)[];
-                oldValue: unknown;
-                newValue: unknown;
-            }> = [
-                {
-                    path: ['axes'],
-                    oldValue:
-                        previousAxes.length > 0 ? previousAxes : undefined,
-                    newValue: clonedNextAxes
+        this.confirmRemoveSelectedRecords({
+            records: axes,
+            selectedIndices: this.selectedAxisIndices,
+            singularLabel: 'axis',
+            pluralLabel: 'axes',
+            fallbackPrefix: 'Axis',
+            onConfirm: (indicesToRemove, nextSelection) => {
+                if (!this.assertAxisTopologyAllowed()) {
+                    return;
                 }
-            ];
-            const locationMutations: Array<() => void> = [];
+                const removedTags = [...indicesToRemove]
+                    .map((i) => axes[i]?.tag)
+                    .filter((t): t is string => typeof t === 'string');
+                const previousAxes =
+                    plainRecords<Babelfont.Axis>(axes).map(cloneAxisRecord);
+                const clonedNextAxes = previousAxes.filter(
+                    (_, i) => !indicesToRemove.has(i)
+                );
+                this.selectedAxisIndex = nextSelection.primary;
+                this.selectedAxisIndices = nextSelection.indices;
 
-            this.collectAxisLocationRewrites(
-                font,
-                (oldLoc) => {
-                    if (!removedTags.some((tag) => tag in oldLoc)) {
-                        return null;
+                const removedTagSet = new Set(removedTags);
+                const changes: Array<{
+                    op?: 'set' | 'remove';
+                    path: (string | number)[];
+                    oldValue: unknown;
+                    newValue: unknown;
+                }> = [
+                    {
+                        path: ['axes'],
+                        oldValue:
+                            previousAxes.length > 0 ? previousAxes : undefined,
+                        newValue: clonedNextAxes
                     }
-                    const restLoc: Record<string, number> = {};
-                    for (const [k, v] of Object.entries(oldLoc)) {
-                        if (!removedTagSet.has(k)) {
-                            restLoc[k] = v;
+                ];
+                const locationMutations: Array<() => void> = [];
+
+                this.collectAxisLocationRewrites(
+                    font,
+                    (oldLoc) => {
+                        if (!removedTags.some((tag) => tag in oldLoc)) {
+                            return null;
                         }
-                    }
-                    return Object.keys(restLoc).length > 0
-                        ? restLoc
-                        : undefined;
-                },
-                changes,
-                locationMutations
-            );
+                        const restLoc: Record<string, number> = {};
+                        for (const [k, v] of Object.entries(oldLoc)) {
+                            if (!removedTagSet.has(k)) {
+                                restLoc[k] = v;
+                            }
+                        }
+                        return Object.keys(restLoc).length > 0
+                            ? restLoc
+                            : undefined;
+                    },
+                    changes,
+                    locationMutations
+                );
 
-            const axisRuleRemap = font
-                ? collectAxisRulesRemapChanges(
-                      font,
-                      previousAxes,
-                      clonedNextAxes
-                  )
-                : { changes: [], applyLocal: () => {} };
-            changes.push(...axisRuleRemap.changes);
+                const axisRuleRemap = font
+                    ? collectAxisRulesRemapChanges(
+                          font,
+                          previousAxes,
+                          clonedNextAxes
+                      )
+                    : { changes: [], applyLocal: () => {} };
+                changes.push(...axisRuleRemap.changes);
 
-            this.commitMultipleFontPathChanges({
-                label: 'Remove axis',
-                changes,
-                applyLocal: () => {
-                    this.applyLocalAxesList(clonedNextAxes);
-                    axisRuleRemap.applyLocal();
-                    for (const mutate of locationMutations) {
-                        mutate();
+                this.commitMultipleFontPathChanges({
+                    label: 'Remove axis',
+                    changes,
+                    applyLocal: () => {
+                        this.applyLocalAxesList(clonedNextAxes);
+                        axisRuleRemap.applyLocal();
+                        for (const mutate of locationMutations) {
+                            mutate();
+                        }
+                    },
+                    markDirtyKey: 'font-info-axes-list',
+                    refresh: () => {
+                        this.forceRefreshVisibleAxesContent();
+                        void window.glyphCanvas?.axesManager?.updateAxesUI?.();
                     }
-                },
-                markDirtyKey: 'font-info-axes-list',
-                refresh: () => {
-                    this.forceRefreshVisibleAxesContent();
-                    void window.glyphCanvas?.axesManager?.updateAxesUI?.();
-                }
-            });
+                });
+            }
         });
     }
 
@@ -8495,20 +8233,16 @@ class FontInfoManager {
         if (!this.assertAxisTopologyAllowed()) {
             return;
         }
-        const font = window.currentFontModel ?? undefined;
-        const axes = plainRecords<Babelfont.Axis>(font?.axes).map(
-            cloneAxisRecord
-        );
-        const adjustedTargetIndex = this.reorderRecordList(
-            axes,
+        this.reorderClonedRecords(
+            window.currentFontModel?.axes,
+            cloneAxisRecord,
             fromIndex,
-            insertionIndex
+            insertionIndex,
+            (index) => {
+                this.selectedAxisIndex = index;
+            },
+            (axes) => this.commitAxesListChange('Reorder axes', axes)
         );
-        if (adjustedTargetIndex === null) {
-            return;
-        }
-        this.selectedAxisIndex = adjustedTargetIndex;
-        this.commitAxesListChange('Reorder axes', axes);
     }
 
     // ── Axes individual field commits ────────────────────────────────────────
@@ -9163,53 +8897,59 @@ class FontInfoManager {
         this.loadFeaturesList();
     }
 
-    private loadPrefixesList() {
-        const listContainer = document.getElementById('prefixes-list');
-        console.log('[FontInfo] loadPrefixesList - container:', listContainer);
+    private loadKeyedFeatureList(options: {
+        containerId: string;
+        type: 'prefix' | 'class';
+        emptyText: string;
+        entries: Record<string, any> | undefined;
+        listItems: Map<string, HTMLElement>;
+        codeData: Map<string, string>;
+        beforePopulate?: () => void;
+        onItem?: (key: string, code: string) => void;
+    }): void {
+        const listContainer = document.getElementById(options.containerId);
         if (!listContainer) return;
 
-        const font = window.currentFontModel;
-        const previousPrefixKeys = [...this.prefixListItems.keys()];
-        if (!font || !font.features || !font.features.prefixes) {
-            listContainer.innerHTML =
-                '<div class="features-empty">No prefixes</div>';
-            this.prefixListItems.clear();
-            this.settleRemovedKeyedSelection('prefix', previousPrefixKeys, []);
+        const previousKeys = [...options.listItems.keys()];
+        const entries = options.entries;
+        const keys = entries ? Object.keys(entries) : [];
+        if (!entries || keys.length === 0) {
+            listContainer.innerHTML = `<div class="features-empty">${options.emptyText}</div>`;
+            options.listItems.clear();
+            this.settleRemovedKeyedSelection(options.type, previousKeys, []);
             return;
         }
 
-        const prefixes = font.features.prefixes;
-        const prefixKeys = Object.keys(prefixes);
-        console.log('[FontInfo] Found', prefixKeys.length, 'prefixes');
-
-        if (prefixKeys.length === 0) {
-            listContainer.innerHTML =
-                '<div class="features-empty">No prefixes</div>';
-            this.prefixListItems.clear();
-            this.settleRemovedKeyedSelection('prefix', previousPrefixKeys, []);
-            return;
-        }
-
-        this.prefixListItems.clear();
-        this.prefixCodeData.clear();
+        options.listItems.clear();
+        options.codeData.clear();
+        options.beforePopulate?.();
         listContainer.innerHTML = '';
 
-        prefixKeys.forEach((key) => {
-            const item = this.createListItem('prefix', key, prefixes[key]);
-            this.prefixListItems.set(key, item);
-            this.prefixCodeData.set(key, prefixes[key].code || '');
+        keys.forEach((key) => {
+            const entry = entries[key];
+            const code = entry.code || '';
+            const item = this.createListItem(options.type, key, entry);
+            options.listItems.set(key, item);
+            options.codeData.set(key, code);
+            options.onItem?.(key, code);
             listContainer.appendChild(item);
         });
 
-        // Apply search filter if there are active search terms
         if (this.searchTerms.length > 0) {
             this.applyFeaturesSearch();
         }
-        this.settleRemovedKeyedSelection(
-            'prefix',
-            previousPrefixKeys,
-            prefixKeys
-        );
+        this.settleRemovedKeyedSelection(options.type, previousKeys, keys);
+    }
+
+    private loadPrefixesList() {
+        this.loadKeyedFeatureList({
+            containerId: 'prefixes-list',
+            type: 'prefix',
+            emptyText: 'No prefixes',
+            entries: window.currentFontModel?.features?.prefixes,
+            listItems: this.prefixListItems,
+            codeData: this.prefixCodeData
+        });
     }
 
     private parseClassGlyphMembers(classCode: string): Set<string> {
@@ -9228,52 +8968,21 @@ class FontInfoManager {
     }
 
     private loadClassesList() {
-        const listContainer = document.getElementById('classes-list');
-        if (!listContainer) return;
-
-        const font = window.currentFontModel;
-        const previousClassKeys = [...this.classListItems.keys()];
-        if (!font || !font.features || !font.features.classes) {
-            listContainer.innerHTML =
-                '<div class="features-empty">No classes</div>';
-            this.classListItems.clear();
-            this.settleRemovedKeyedSelection('class', previousClassKeys, []);
-            return;
-        }
-
-        const classes = font.features.classes;
-        const classKeys = Object.keys(classes);
-
-        if (classKeys.length === 0) {
-            listContainer.innerHTML =
-                '<div class="features-empty">No classes</div>';
-            this.classListItems.clear();
-            this.settleRemovedKeyedSelection('class', previousClassKeys, []);
-            return;
-        }
-
-        this.classListItems.clear();
-        this.classCodeData.clear();
-        this.classGlyphMembers.clear();
-        listContainer.innerHTML = '';
-
-        classKeys.forEach((key) => {
-            const item = this.createListItem('class', key, classes[key]);
-            this.classListItems.set(key, item);
-            this.classCodeData.set(key, classes[key].code || '');
-            // Parse and store glyph members for this class
-            const members = this.parseClassGlyphMembers(
-                classes[key].code || ''
-            );
-            this.classGlyphMembers.set(key, members);
-            listContainer.appendChild(item);
+        this.loadKeyedFeatureList({
+            containerId: 'classes-list',
+            type: 'class',
+            emptyText: 'No classes',
+            entries: window.currentFontModel?.features?.classes,
+            listItems: this.classListItems,
+            codeData: this.classCodeData,
+            beforePopulate: () => this.classGlyphMembers.clear(),
+            onItem: (key, code) => {
+                this.classGlyphMembers.set(
+                    key,
+                    this.parseClassGlyphMembers(code)
+                );
+            }
         });
-
-        // Apply search filter if there are active search terms
-        if (this.searchTerms.length > 0) {
-            this.applyFeaturesSearch();
-        }
-        this.settleRemovedKeyedSelection('class', previousClassKeys, classKeys);
     }
 
     private extractLanguageSystems(): string[] {

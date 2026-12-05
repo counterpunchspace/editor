@@ -497,6 +497,19 @@ export type WorkerRebaselineState =
           promise: Promise<void>;
       };
 
+export type OutboundInFlightAck = {
+    transactionIds: string[];
+    sentAt: number;
+};
+
+export type HeldUntilLoadedState =
+    | { kind: 'idle' }
+    | {
+          kind: 'holding';
+          messages: CloudLiveUpdateMessage[];
+          fullLoadRequested: boolean;
+      };
+
 export class CloudAdapter implements FileSystemAdapter {
     private _assetId: string;
     private _websiteBaseUrl: string;
@@ -568,8 +581,7 @@ export class CloudAdapter implements FileSystemAdapter {
      * room replays them.
      */
     private _partedHeldFromLogId: number | null = null;
-    private _outboundPendingTransactionIds = new Map<number, string[]>();
-    private _outboundAckSentAtBySeq = new Map<number, number>();
+    private _outboundInFlightAcks = new Map<number, OutboundInFlightAck>();
     private _pendingDurabilityMessages: CollaborationMessageEnvelope[] = [];
     private _pendingDurabilityMessageKeys = new Set<string>();
     /**
@@ -605,9 +617,17 @@ export class CloudAdapter implements FileSystemAdapter {
      * load and then apply in order (rows the full load already carried are
      * skipped by log id). A socket close keeps them.
      */
-    private _heldUntilLoaded: CloudLiveUpdateMessage[] = [];
-    /** A full load was asked for after a row was held; once per hold. */
-    private _fullLoadRequested = false;
+    private _heldUntilLoadedState: HeldUntilLoadedState = { kind: 'idle' };
+
+    /** Read-only view of the unloaded-document live-row hold state. */
+    get heldUntilLoadedState(): HeldUntilLoadedState {
+        return this._heldUntilLoadedState;
+    }
+
+    /** Count of outbound wire frames currently awaiting a durable ack. */
+    get outboundInFlightAckCount(): number {
+        return this._outboundInFlightAcks.size;
+    }
     /**
      * The seq each transaction (or part) was first sent with. A resend uses
      * the same seq: the room lifts a refusal block only when that seq lands.
@@ -1357,7 +1377,7 @@ export class CloudAdapter implements FileSystemAdapter {
             });
             this._setStatus('connected');
             this._startLiveness();
-            if (this._outboundAckSentAtBySeq.size > 0) {
+            if (this._outboundInFlightAcks.size > 0) {
                 this._armOutboundAckTimeout();
             }
         } else {
@@ -1626,7 +1646,7 @@ export class CloudAdapter implements FileSystemAdapter {
         this._directConnection = null;
         this._pendingOutboundPackets = [];
         this._outboundFlushScheduled = false;
-        this._outboundPendingTransactionIds.clear();
+        this._outboundInFlightAcks.clear();
         this._pendingDurabilityMessages = [];
         this._pendingDurabilityMessageKeys.clear();
         this._partedOutboundProgress.clear();
@@ -1640,8 +1660,7 @@ export class CloudAdapter implements FileSystemAdapter {
         // They stay in the write-ahead log for the next connect.
         this._unsentRowsAwaitingRoomState = [];
         this._pendingInboundUpdates = [];
-        this._heldUntilLoaded = [];
-        this._fullLoadRequested = false;
+        this._heldUntilLoadedState = { kind: 'idle' };
         this._partedInbound.clear();
         this._partedHeldFromLogId = null;
         this._transitionInitialSync({ kind: 'idle' });
@@ -2280,7 +2299,9 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         this._outboundFlushScheduled = false;
         this._glyphRevisionFeedState.requestInFlight = false;
-        this._fullLoadRequested = false;
+        if (this._heldUntilLoadedState.kind === 'holding') {
+            this._heldUntilLoadedState.fullLoadRequested = false;
+        }
         // Held leading parts are not in the document: the cursor goes back
         // to the row before them, so the next sync replays them in order.
         // A cursor already cleared (rebaseline, unloaded document) stays
@@ -2318,14 +2339,10 @@ export class CloudAdapter implements FileSystemAdapter {
      * row that does not continue that edit. Returns false when the document
      * failed.
      */
-    private _flushHeldParts(): boolean {
-        const held = this._partedInbound.takeAll();
-        this._partedHeldFromLogId = null;
-        if (!held) {
-            return true;
-        }
+    private _applyHeldPartOrFail(bytes: Uint8Array): boolean {
         try {
-            this._applyServerStateToBridge(held);
+            this._applyServerStateToBridge(bytes);
+            return true;
         } catch (err) {
             this._failDocument(
                 err instanceof Error ? err : new Error(String(err)),
@@ -2333,7 +2350,12 @@ export class CloudAdapter implements FileSystemAdapter {
             );
             return false;
         }
-        return true;
+    }
+
+    private _flushHeldParts(): boolean {
+        const held = this._partedInbound.takeAll();
+        this._partedHeldFromLogId = null;
+        return held ? this._applyHeldPartOrFail(held) : true;
     }
 
     /**
@@ -2422,7 +2444,7 @@ export class CloudAdapter implements FileSystemAdapter {
         const sending =
             this._pendingOutboundPackets.length > 0 ||
             this._outboundFlushScheduled ||
-            this._outboundPendingTransactionIds.size > 0 ||
+            this._outboundInFlightAcks.size > 0 ||
             (active !== null && active.sendingUntil > now);
         const receiving =
             this._pendingInboundUpdates.length > 0 ||
@@ -2737,7 +2759,7 @@ export class CloudAdapter implements FileSystemAdapter {
         // pages already covered are skipped, the rest apply in log order.
         if (
             (this._pendingInboundUpdates.length ||
-                this._heldUntilLoaded.length) &&
+                this._heldUntilLoadedState.kind === 'holding') &&
             !this._inboundFlushScheduled
         ) {
             this._inboundFlushScheduled = true;
@@ -3789,15 +3811,7 @@ export class CloudAdapter implements FileSystemAdapter {
                 if (held && mergedUpdates[0] === held) {
                     // Could not merge `held` with synthetic/unmergeable page
                     // rows; apply `held` as room state first, then the page.
-                    try {
-                        this._applyServerStateToBridge(held);
-                    } catch (err) {
-                        this._failDocument(
-                            err instanceof Error ? err : new Error(String(err)),
-                            'parted-update-rejected'
-                        );
-                        applied = false;
-                    }
+                    applied = this._applyHeldPartOrFail(held);
                     updatesToApply = mergedUpdates.slice(1);
                 }
                 if (
@@ -3869,16 +3883,16 @@ export class CloudAdapter implements FileSystemAdapter {
                     const mappedSeq = this._seqByTransactionId.get(txId);
                     if (
                         mappedSeq !== undefined &&
-                        this._outboundPendingTransactionIds
+                        this._outboundInFlightAcks
                             .get(mappedSeq)
-                            ?.includes(txId)
+                            ?.transactionIds.includes(txId)
                     ) {
                         matchedSeq = true;
                         this._recordDurableAck(mappedSeq);
                     } else {
-                        for (const [seq, ids] of this
-                            ._outboundPendingTransactionIds) {
-                            if (ids.includes(txId)) {
+                        for (const [seq, ackEntry] of this
+                            ._outboundInFlightAcks) {
+                            if (ackEntry.transactionIds.includes(txId)) {
                                 matchedSeq = true;
                                 this._recordDurableAck(seq);
                             }
@@ -3893,7 +3907,8 @@ export class CloudAdapter implements FileSystemAdapter {
 
                 if (typeof msg.seq === 'number') {
                     const pendingIds =
-                        this._outboundPendingTransactionIds.get(msg.seq) ?? [];
+                        this._outboundInFlightAcks.get(msg.seq)
+                            ?.transactionIds ?? [];
                     if (!this._ackIsDurable(msg, pendingIds, msg.seq)) {
                         const detail = `Cloud update seq ${String(msg.seq ?? '?')} was not durable`;
                         console.warn(`CloudAdapter: ${detail}`);
@@ -4790,13 +4805,13 @@ export class CloudAdapter implements FileSystemAdapter {
             return false;
         }
         const seq = this._seqFor(item.clientTransactionId);
-        if (item.clientTransactionId) {
-            this._outboundPendingTransactionIds.set(seq, [
-                item.clientTransactionId
-            ]);
-        }
         if (item.clientTransactionId || options.alwaysTrackAckTimestamp) {
-            this._outboundAckSentAtBySeq.set(seq, Date.now());
+            this._outboundInFlightAcks.set(seq, {
+                transactionIds: item.clientTransactionId
+                    ? [item.clientTransactionId]
+                    : [],
+                sentAt: Date.now()
+            });
         }
         options.onBeforeSend?.(seq);
         try {
@@ -4815,8 +4830,7 @@ export class CloudAdapter implements FileSystemAdapter {
             return true;
         } catch (error) {
             console.warn(options.warnMessage, error);
-            this._outboundPendingTransactionIds.delete(seq);
-            this._outboundAckSentAtBySeq.delete(seq);
+            this._outboundInFlightAcks.delete(seq);
             options.onSendError();
             if (typeof ws?.close === 'function') {
                 reconnectAfterTimeout(this._asLivenessHost(), {
@@ -4990,9 +5004,8 @@ export class CloudAdapter implements FileSystemAdapter {
         }
         this._transientRefusedSeqs.delete(seq);
         const pendingTransactionIds =
-            this._outboundPendingTransactionIds.get(seq) ?? [];
-        this._outboundPendingTransactionIds.delete(seq);
-        this._outboundAckSentAtBySeq.delete(seq);
+            this._outboundInFlightAcks.get(seq)?.transactionIds ?? [];
+        this._outboundInFlightAcks.delete(seq);
         for (const id of pendingTransactionIds) {
             this._seqByTransactionId.delete(id);
         }
@@ -5172,8 +5185,7 @@ export class CloudAdapter implements FileSystemAdapter {
             return;
         }
         const seq = state.inFlightSeq;
-        this._outboundPendingTransactionIds.delete(seq);
-        this._outboundAckSentAtBySeq.delete(seq);
+        this._outboundInFlightAcks.delete(seq);
         this._armOutboundAckTimeout();
         state.inFlightSeq = null;
         const delayMs = Math.min(15_000, 1_000 * 2 ** state.tailFullRetries);
@@ -5252,13 +5264,21 @@ export class CloudAdapter implements FileSystemAdapter {
         if (!messages.length) {
             return;
         }
-        this._heldUntilLoaded.push(...messages);
+        if (this._heldUntilLoadedState.kind === 'idle') {
+            this._heldUntilLoadedState = {
+                kind: 'holding',
+                messages: [...messages],
+                fullLoadRequested: false
+            };
+        } else {
+            this._heldUntilLoadedState.messages.push(...messages);
+        }
         pushCollabIntegrityEvent('delta-held-until-loaded', {
             documentId: this._documentId,
-            held: this._heldUntilLoaded.length
+            held: this._heldUntilLoadedState.messages.length
         });
-        if (!this._fullLoadRequested) {
-            this._fullLoadRequested = true;
+        if (!this._heldUntilLoadedState.fullLoadRequested) {
+            this._heldUntilLoadedState.fullLoadRequested = true;
             this._requestSocketClose(
                 this._ws,
                 CLIENT_RECONNECT_CLOSE_CODE,
@@ -5273,7 +5293,7 @@ export class CloudAdapter implements FileSystemAdapter {
      */
     drainDeltasHeldUntilLoaded(): void {
         if (
-            !this._heldUntilLoaded.length ||
+            this._heldUntilLoadedState.kind !== 'holding' ||
             !documentIsLoaded(this._bridge, this._documentId)
         ) {
             return;
@@ -5286,7 +5306,9 @@ export class CloudAdapter implements FileSystemAdapter {
 
     /** How many live rows wait for this document’s full load. */
     get heldUntilLoadedCount(): number {
-        return this._heldUntilLoaded.length;
+        return this._heldUntilLoadedState.kind === 'holding'
+            ? this._heldUntilLoadedState.messages.length
+            : 0;
     }
 
     private _queueInboundUpdate(msg: CloudLiveUpdateMessage): void {
@@ -5323,11 +5345,10 @@ export class CloudAdapter implements FileSystemAdapter {
             this._holdUntilLoaded(messages);
             return;
         }
-        if (this._heldUntilLoaded.length) {
+        if (this._heldUntilLoadedState.kind === 'holding') {
             // Loaded now: what waited goes first, in log order.
-            messages = [...this._heldUntilLoaded, ...messages];
-            this._heldUntilLoaded = [];
-            this._fullLoadRequested = false;
+            messages = [...this._heldUntilLoadedState.messages, ...messages];
+            this._heldUntilLoadedState = { kind: 'idle' };
         }
         if (!messages.length) {
             return;
@@ -5336,13 +5357,7 @@ export class CloudAdapter implements FileSystemAdapter {
         // Parts of a peer’s large edit whose last part never came are room
         // state like any tail row: apply them without their envelope.
         for (const expired of this._partedInbound.takeExpired()) {
-            try {
-                this._applyServerStateToBridge(expired);
-            } catch (err) {
-                this._failDocument(
-                    err instanceof Error ? err : new Error(String(err)),
-                    'parted-update-rejected'
-                );
+            if (!this._applyHeldPartOrFail(expired)) {
                 return;
             }
         }
@@ -5438,7 +5453,7 @@ export class CloudAdapter implements FileSystemAdapter {
             this._isInboundHalted() ||
             this._isStopped() ||
             this._pendingTerminalCloseDetail !== null ||
-            this._heldUntilLoaded.length > 0 ||
+            this._heldUntilLoadedState.kind === 'holding' ||
             !documentIsLoaded(this._bridge, this._documentId)
         ) {
             return;
@@ -5583,10 +5598,9 @@ export class CloudAdapter implements FileSystemAdapter {
             // Its acknowledged parts are remembered; it resumes after them.
             this._clearPartedOutbound();
         }
-        for (const trackedSeq of [...this._outboundAckSentAtBySeq.keys()]) {
+        for (const trackedSeq of [...this._outboundInFlightAcks.keys()]) {
             if (seq === null || trackedSeq >= seq) {
-                this._outboundPendingTransactionIds.delete(trackedSeq);
-                this._outboundAckSentAtBySeq.delete(trackedSeq);
+                this._outboundInFlightAcks.delete(trackedSeq);
             }
         }
         this._armOutboundAckTimeout();
@@ -5728,8 +5742,7 @@ export class CloudAdapter implements FileSystemAdapter {
 
     private _resetLiveAckTracking(): void {
         this._clearOutboundAckTimeout();
-        this._outboundPendingTransactionIds.clear();
-        this._outboundAckSentAtBySeq.clear();
+        this._outboundInFlightAcks.clear();
         this._transientRefusedSeqs.clear();
     }
 

@@ -335,7 +335,7 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
 
             adapter._sendNextOutboundPart();
             expect(adapter._outboundAckTimer).toBeNull();
-            expect(adapter._outboundAckSentAtBySeq.size).toBe(0);
+            expect(adapter._outboundInFlightAcks.size).toBe(0);
             expect(adapter._pendingOutboundPackets).toEqual([packet]);
             adapter.disconnect();
         });
@@ -461,7 +461,10 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
                 .spyOn(adapter, '_recordDurableAck')
                 .mockImplementation(() => {});
             adapter._seqByTransactionId.set('tx-fast', 7);
-            adapter._outboundPendingTransactionIds.set(7, ['tx-fast']);
+            adapter._outboundInFlightAcks.set(7, {
+                transactionIds: ['tx-fast'],
+                sentAt: Date.now()
+            });
 
             adapter._handleMessage(
                 JSON.stringify({
