@@ -6079,14 +6079,10 @@ export class PatchSyncEngine {
                         : this._glyphNameById.get(glyphId) || '';
                 // When `font-core` holds a non-empty `glyphOrder` (which keeps
                 // both resident and evicted live glyphs), a catalog name absent
-                // from both `glyphOrder` and `_glyphIdByName` is a stale
-                // pre-projection entry for a glyph already deleted or renamed.
-                if (
-                    glyphOrderSet &&
-                    name &&
-                    !glyphOrderSet.has(name) &&
-                    !this._glyphIdByName.has(name)
-                ) {
+                // from `glyphOrder` is a stale pre-projection entry for a glyph
+                // already deleted or renamed away (even if `_glyphIdByName` has
+                // not yet been pruned by the async catalog projection).
+                if (glyphOrderSet && name && !glyphOrderSet.has(name)) {
                     return;
                 }
                 if (name && !seen.has(name)) {
