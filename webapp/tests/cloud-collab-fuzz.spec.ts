@@ -13844,9 +13844,12 @@ test.describe('cloud collaboration fuzz', () => {
                 const beforeBehWidth = Number(
                     (snapshot.glyphs[burstGlyph] as any)?.M1?.width ?? 0
                 );
-                const beforeLA = Number(snapshot.kerning.M1?.['l:a'] ?? 0);
+                const flushGlyph = 'o';
+                const beforeFlushWidth = Number(
+                    (snapshot.glyphs[flushGlyph] as any)?.M1?.width ?? 0
+                );
                 record(
-                    `edit burst (FG-1): L1 3-tick width burst on ${burstGlyph}/M1 (${beforeBehWidth} -> ${beforeBehWidth + 15}) + M l:a flush (${beforeLA} -> ${beforeLA + 15}) + 1-step undo`
+                    `edit burst (FG-1): L1 3-tick width burst on ${burstGlyph}/M1 (${beforeBehWidth} -> ${beforeBehWidth + 15}) + M ${flushGlyph}/M1 flush (${beforeFlushWidth} -> ${beforeFlushWidth + 7}) + 1-step undo`
                 );
                 await Promise.all([
                     waitForCloudLiveIdle(mainPage),
@@ -13939,34 +13942,33 @@ test.describe('cloud collaboration fuzz', () => {
                     )
                     .toEqual({ matchedWidth: true, holdPending: true });
 
-                // 3. M commits an unrelated non-burst edit (`l:a` kerning +15),
-                //    flushing L1's held burst ahead of M's edit in arrival order.
+                // 3. M commits an unrelated non-burst edit on a different glyph
+                //    (`o/M1` width +7), flushing L1's held burst ahead of M's
+                //    edit in arrival order without shadowing L1's `beh-ar/M1`
+                //    canvas undo stack.
                 await mainPage.evaluate(
-                    async ({ nextLA }) => {
+                    async ({ glyphName, nextWidth }) => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
-                        const station = (
-                            w.currentFontModel?.stations ?? []
-                        ).find((s: any) => s.id === 'M1');
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.(glyphName)
+                            ?.findDrawingById?.('M1');
                         bridge.beginTransaction(
-                            'Fuzz burst flush kerning',
+                            'Fuzz burst flush glyph width',
                             null,
                             {
-                                compileChangeSource: 'keyboard-kerning-value',
-                                compileEditType: 'kerning-value'
+                                compileChangeSource: 'sidebearing',
+                                compileEditType: 'sidebearing'
                             }
                         );
                         try {
-                            station.kerning = {
-                                ...station.kerning,
-                                ['l:a']: nextLA
-                            };
+                            drawing.width = nextWidth;
                         } finally {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
                     },
-                    { nextLA: beforeLA + 15 }
+                    { glyphName: flushGlyph, nextWidth: beforeFlushWidth + 7 }
                 );
 
                 snapshot = await checkAll(
@@ -13978,9 +13980,9 @@ test.describe('cloud collaboration fuzz', () => {
                     `edit burst (FG-1): all 3 relayed burst ticks persisted on ${burstGlyph}/M1`
                 ).toBe(beforeBehWidth + 15);
                 expect(
-                    snapshot.kerning.M1?.['l:a'],
-                    'edit burst (FG-1): M unrelated kerning edit persisted after burst flush'
-                ).toBe(beforeLA + 15);
+                    Number((snapshot.glyphs[flushGlyph] as any)?.M1?.width),
+                    `edit burst (FG-1): M unrelated ${flushGlyph}/M1 edit persisted after burst flush`
+                ).toBe(beforeFlushWidth + 7);
 
                 const afterRooms = await readRoomCounters(
                     mainPage,
@@ -13999,11 +14001,11 @@ test.describe('cloud collaboration fuzz', () => {
                 ).toBe(1);
                 expect(
                     coreUpdatesDelta,
-                    'edit burst (FG-1): font-core received at most 2 updates (1 merged relay revision + 1 M kerning, not 4)'
+                    'edit burst (FG-1): font-core received at most 2 updates (1 merged relay revision + 1 M glyph revision, not 4)'
                 ).toBeLessThanOrEqual(2);
 
                 // 4. Single canvas undo on L1 reverts all 3 ticks in one step
-                //    while preserving M's unrelated l:a kerning edit.
+                //    while preserving M's unrelated `o/M1` edit.
                 const undoneBurst = await linkedPage.evaluate((glyphName) => {
                     const w = window as any;
                     return Boolean(
@@ -14028,9 +14030,9 @@ test.describe('cloud collaboration fuzz', () => {
                     `edit burst (FG-1): single undo reverted all 3 burst ticks on ${burstGlyph}/M1`
                 ).toBe(beforeBehWidth);
                 expect(
-                    snapshot.kerning.M1?.['l:a'],
-                    'edit burst (FG-1): M unrelated kerning edit stayed intact after L1 burst undo'
-                ).toBe(beforeLA + 15);
+                    Number((snapshot.glyphs[flushGlyph] as any)?.M1?.width),
+                    `edit burst (FG-1): M unrelated ${flushGlyph}/M1 edit stayed intact after L1 burst undo`
+                ).toBe(beforeFlushWidth + 7);
                 step++;
             }
 
