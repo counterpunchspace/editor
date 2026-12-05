@@ -9324,7 +9324,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 null,
                                 {
                                     compileChangeSource: 'outline-drag',
-                                    compileEditType: 'outline-only'
+                                    compileEditType: null
                                 }
                             );
                             try {
@@ -9707,7 +9707,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 null,
                                 {
                                     compileChangeSource: 'outline-drag',
-                                    compileEditType: 'outline-only'
+                                    compileEditType: null
                                 }
                             );
                             try {
