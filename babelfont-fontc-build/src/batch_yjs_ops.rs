@@ -3294,9 +3294,10 @@ fn layer_copy_edits(
         let new_ids: HashMap<&str, String> = selected
             .iter()
             .map(|&old_id| {
-                let is_default = layer_master_link(by_id[old_id]).is_some_and(|(kind, master)| {
-                    kind == "DefaultForMaster" && master == copy.source_master_id
-                });
+                let is_default = by_id[old_id].get("is_background") != Some(&JsonValue::Bool(true))
+                    && layer_master_link(by_id[old_id]).is_some_and(|(kind, master)| {
+                        kind == "DefaultForMaster" && master == copy.source_master_id
+                    });
                 let new_id = if is_default {
                     copy.new_master_id.clone()
                 } else {
@@ -4804,6 +4805,37 @@ mod tests {
             json!({ "type": "AssociatedWithMaster", "master": "M1w" })
         );
         // The background points back at its foreground copy, not the original.
+        assert_eq!(background.new_value["background_layer_id"], json!("M1w"));
+    }
+
+    #[test]
+    fn copies_default_and_default_master_background_layers_with_distinct_ids() {
+        let mut layers = copy_test_layers();
+        // Real editor background drawings of a default station carry
+        // `is_background: true` AND `master: { type: "DefaultForMaster", master: "M1" }`.
+        layers[2].1["master"] = json!({ "type": "DefaultForMaster", "master": "M1" });
+
+        let edits = layer_copy_edits(&layers, &copy_plan(false)).unwrap();
+        let created: Vec<&LayerEdit> = edits
+            .iter()
+            .filter(|edit| edit.old_value.is_none())
+            .collect();
+        assert_eq!(created.len(), 2);
+
+        let default = created
+            .iter()
+            .find(|edit| edit.layer_id == "M1w")
+            .expect("copied foreground default drawing must have id M1w");
+        assert_ne!(default.new_value.get("is_background"), Some(&json!(true)));
+        assert_eq!(default.new_value["id"], json!("M1w"));
+        assert_eq!(default.new_value["background_layer_id"], json!("M1w-bg1"));
+
+        let background = created
+            .iter()
+            .find(|edit| edit.layer_id == "M1w-bg1")
+            .expect("copied background drawing must have distinct id M1w-bg1");
+        assert_eq!(background.new_value["is_background"], json!(true));
+        assert_eq!(background.new_value["id"], json!("M1w-bg1"));
         assert_eq!(background.new_value["background_layer_id"], json!("M1w"));
     }
 
