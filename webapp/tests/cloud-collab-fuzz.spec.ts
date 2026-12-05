@@ -5994,28 +5994,100 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toEqual([]);
                 }
                 record('station lifecycle: O2 redoes station removal');
-                const redoneStationRemoval = await ownerSecondPage.evaluate(
-                    async () => {
+                const redoOutcome = await ownerSecondPage.evaluate(
+                    async (id) => {
                         const w = window as any;
-                        const ok = Boolean(
-                            w.patchSyncEngine.redo(
+                        const canRedoFont = Boolean(
+                            w.patchSyncEngine.canRedo?.(
                                 undefined,
                                 undefined,
                                 undefined,
                                 'font'
                             )
                         );
-                        if (ok) {
-                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        let blockedProblem: {
+                            kind?: string;
+                            reason?: string;
+                            historyAction?: string;
+                            historyItemId?: string;
+                        } | null = null;
+                        const unsubscribe =
+                            w.patchSyncEngine.onHistoryReplayProblem?.(
+                                (problem: any) => {
+                                    blockedProblem = {
+                                        kind: problem?.kind,
+                                        reason: problem?.reason,
+                                        historyAction: problem?.historyAction,
+                                        historyItemId: problem?.historyItemId
+                                    };
+                                }
+                            );
+                        let redone: unknown;
+                        try {
+                            redone = w.patchSyncEngine.redo(
+                                undefined,
+                                undefined,
+                                undefined,
+                                'font'
+                            );
+                        } finally {
+                            unsubscribe?.();
                         }
-                        return ok;
-                    }
+                        if (redone) {
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            return {
+                                mode: 'redo' as const,
+                                canRedoFont,
+                                blockedProblem,
+                                intactBeforeCleanup: null
+                            };
+                        }
+                        // FH-162 (mirrors FH-159): a collaborator cascade
+                        // repair (e.g. M settling a restored drawing) can
+                        // legitimately block O2's author-only redo; `canRedo`
+                        // stays `true` so redo announces `HistoryReplayProblem`
+                        // (`collaborator-edit`) and leaves the station intact
+                        // before manual cleanup.
+                        const font = w.currentFontModel;
+                        const intactBeforeCleanup = {
+                            hasStation: (font?.stations ?? []).some(
+                                (s: any) => s.id === id
+                            )
+                        };
+                        await font.removeStationsByIds?.([id]);
+                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        return {
+                            mode: 'collaborator-blocked-removed' as const,
+                            canRedoFont,
+                            blockedProblem,
+                            intactBeforeCleanup
+                        };
+                    },
+                    stationId
                 );
-                expect(
-                    redoneStationRemoval,
-                    'station lifecycle (FG-1): O2 redid removeStationsByIds on font surface'
-                ).toBe(true);
-                snapshot = await checkAll('station lifecycle: removal redone');
+                if (redoOutcome.mode === 'collaborator-blocked-removed') {
+                    expect(
+                        redoOutcome.canRedoFont,
+                        'station lifecycle (FG-1 / FH-162): canRedo(font) stays true for collaborator-blocked station-topology item so redo announces HistoryReplayProblem'
+                    ).toBe(true);
+                    expect(
+                        redoOutcome.blockedProblem,
+                        'station lifecycle (FG-1 / FH-162): refused redo announced collaborator-edit HistoryReplayProblem'
+                    ).toMatchObject({
+                        kind: 'blocked',
+                        reason: 'collaborator-edit',
+                        historyAction: 'redo'
+                    });
+                    expect(
+                        redoOutcome.intactBeforeCleanup,
+                        'station lifecycle (FG-1 / FH-162): refused redo left station intact before manual cleanup'
+                    ).toEqual({ hasStation: true });
+                }
+                snapshot = await checkAll(
+                    redoOutcome.mode === 'redo'
+                        ? 'station lifecycle: removal redone'
+                        : 'station lifecycle: removed after collaborator-blocked redo'
+                );
                 expect(
                     ((snapshot.font as any).stations ?? []).map(
                         (station: any) => station.id
