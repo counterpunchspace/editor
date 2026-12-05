@@ -13513,22 +13513,66 @@ test.describe('cloud collaboration fuzz', () => {
                                     'font'
                                 )
                             );
-                            const undone = w.patchSyncEngine.undo(
-                                undefined,
-                                undefined,
-                                undefined,
-                                'font'
-                            );
+                            let blockedProblem: {
+                                kind?: string;
+                                reason?: string;
+                                historyAction?: string;
+                                historyItemId?: string;
+                            } | null = null;
+                            const unsubscribe =
+                                w.patchSyncEngine.onHistoryReplayProblem?.(
+                                    (problem: any) => {
+                                        blockedProblem = {
+                                            kind: problem?.kind,
+                                            reason: problem?.reason,
+                                            historyAction:
+                                                problem?.historyAction,
+                                            historyItemId:
+                                                problem?.historyItemId
+                                        };
+                                    }
+                                );
+                            let undone: unknown;
+                            try {
+                                undone = w.patchSyncEngine.undo(
+                                    undefined,
+                                    undefined,
+                                    undefined,
+                                    'font'
+                                );
+                            } finally {
+                                unsubscribe?.();
+                            }
                             if (undone) {
                                 await w.patchSyncEngine.waitForPendingCloudCommits?.();
-                                return { mode: 'undo' as const, canUndoFont };
+                                return {
+                                    mode: 'undo' as const,
+                                    canUndoFont,
+                                    blockedProblem,
+                                    intactBeforeCleanup: null
+                                };
                             }
                             // Collaborator cascade repair (e.g. `I` settling
                             // `a_o/M1_slnt_copy`) legitimately blocks O2's
-                            // author-only undo; verify canUndo matched and
-                            // remove the copied stations + slnt axis cleanly.
+                            // author-only undo: `canUndo('font')` intentionally
+                            // stays `true` so invoking undo announces
+                            // `HistoryReplayProblem` (`collaborator-edit`) and
+                            // leaves `slnt` + copied stations untouched before
+                            // manual cleanup.
                             const font = w.currentFontModel;
                             const mgr = w.fontInfoManager;
+                            const stationIdsBeforeCleanup = (
+                                font?.stations ?? []
+                            ).map((s: any) => s.id);
+                            const intactBeforeCleanup = {
+                                hasSlnt: (font?.axes ?? []).some(
+                                    (ax: any) => ax.tag === 'slnt'
+                                ),
+                                hasCopyM1:
+                                    stationIdsBeforeCleanup.includes(newM1Id),
+                                hasCopyM2:
+                                    stationIdsBeforeCleanup.includes(newM2Id)
+                            };
                             await font.removeStationsByIds?.([
                                 newM1Id,
                                 newM2Id
@@ -13554,7 +13598,9 @@ test.describe('cloud collaboration fuzz', () => {
                             await w.patchSyncEngine.waitForPendingCloudCommits?.();
                             return {
                                 mode: 'collaborator-blocked-removed' as const,
-                                canUndoFont
+                                canUndoFont,
+                                blockedProblem,
+                                intactBeforeCleanup
                             };
                         },
                         { newM1Id: copyM1Id, newM2Id: copyM2Id }
@@ -13562,8 +13608,24 @@ test.describe('cloud collaboration fuzz', () => {
                     if (undoOutcome.mode === 'collaborator-blocked-removed') {
                         expect(
                             undoOutcome.canUndoFont,
-                            'FG-2: canUndo(font) matches author-only undo refusal when collaborator settled cascade'
-                        ).toBe(false);
+                            'FG-2 (FH-159): canUndo(font) stays true for collaborator-blocked station-topology item so undo announces HistoryReplayProblem'
+                        ).toBe(true);
+                        expect(
+                            undoOutcome.blockedProblem,
+                            'FG-2 (FH-159): refused undo announced collaborator-edit HistoryReplayProblem'
+                        ).toMatchObject({
+                            kind: 'blocked',
+                            reason: 'collaborator-edit',
+                            historyAction: 'undo'
+                        });
+                        expect(
+                            undoOutcome.intactBeforeCleanup,
+                            'FG-2 (FH-159): refused undo left slnt axis and copied stations intact before manual cleanup'
+                        ).toEqual({
+                            hasSlnt: true,
+                            hasCopyM1: true,
+                            hasCopyM2: true
+                        });
                     }
                     snapshot = await checkAll(
                         undoOutcome.mode === 'undo'
