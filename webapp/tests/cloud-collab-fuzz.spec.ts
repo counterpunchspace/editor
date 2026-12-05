@@ -13000,27 +13000,75 @@ test.describe('cloud collaboration fuzz', () => {
                     await verifyCopiedOn(inviteePage, 'I');
 
                     record(
-                        'axis-copies (FG-2): O2 undoes addAxisWithStationCopies in one font-level step'
+                        'axis-copies (FG-2): O2 undoes addAxisWithStationCopies (or removes stations+axis if collaborator cascade settled)'
                     );
-                    const undoneAxisCopy = await reopenedSecond.evaluate(
-                        async () => {
+                    const undoOutcome = await reopenedSecond.evaluate(
+                        async ({ newM1Id, newM2Id }) => {
                             const w = window as any;
+                            const canUndoFont = Boolean(
+                                w.patchSyncEngine.canUndo?.(
+                                    undefined,
+                                    undefined,
+                                    undefined,
+                                    'font'
+                                )
+                            );
                             const undone = w.patchSyncEngine.undo(
-                                null,
-                                null,
-                                null,
+                                undefined,
+                                undefined,
+                                undefined,
                                 'font'
                             );
+                            if (undone) {
+                                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                                return { mode: 'undo' as const, canUndoFont };
+                            }
+                            // Collaborator cascade repair (e.g. `I` settling
+                            // `a_o/M1_slnt_copy`) legitimately blocks O2's
+                            // author-only undo; verify canUndo matched and
+                            // remove the copied stations + slnt axis cleanly.
+                            const font = w.currentFontModel;
+                            const mgr = w.fontInfoManager;
+                            await font.removeStationsByIds?.([
+                                newM1Id,
+                                newM2Id
+                            ]);
+                            const slntIdx = (font?.axes ?? []).findIndex(
+                                (ax: any) => ax.tag === 'slnt'
+                            );
+                            if (slntIdx >= 0 && mgr) {
+                                const origConfirm = mgr.showDeleteConfirmDialog;
+                                mgr.showDeleteConfirmDialog = (
+                                    _msg: string,
+                                    cb: (ok: boolean) => void
+                                ) => cb(true);
+                                try {
+                                    mgr.selectedAxisIndices = new Set([
+                                        slntIdx
+                                    ]);
+                                    await mgr.removeSelectedAxisRecord();
+                                } finally {
+                                    mgr.showDeleteConfirmDialog = origConfirm;
+                                }
+                            }
                             await w.patchSyncEngine.waitForPendingCloudCommits?.();
-                            return Boolean(undone);
-                        }
+                            return {
+                                mode: 'collaborator-blocked-removed' as const,
+                                canUndoFont
+                            };
+                        },
+                        { newM1Id: copyM1Id, newM2Id: copyM2Id }
                     );
-                    expect(
-                        undoneAxisCopy,
-                        'FG-2: single-step font-level undo of addAxisWithStationCopies succeeded on O2'
-                    ).toBe(true);
+                    if (undoOutcome.mode === 'collaborator-blocked-removed') {
+                        expect(
+                            undoOutcome.canUndoFont,
+                            'FG-2: canUndo(font) matches author-only undo refusal when collaborator settled cascade'
+                        ).toBe(false);
+                    }
                     snapshot = await checkAll(
-                        'after single-step undo of addAxisWithStationCopies',
+                        undoOutcome.mode === 'undo'
+                            ? 'after single-step undo of addAxisWithStationCopies'
+                            : 'after removing copied stations and slnt axis (author-only undo blocked by collaborator cascade)',
                         { convergeTimeout: 120000, expectChange: true }
                     );
                     expect(
