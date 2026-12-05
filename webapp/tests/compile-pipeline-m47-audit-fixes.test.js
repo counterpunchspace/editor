@@ -34,12 +34,8 @@ describe('Cycle 47 compile-pipeline audit fixes', () => {
             fc.trackWorkerDocumentSync(p1.promise);
             fc.trackWorkerDocumentSync(p2.promise);
 
-            expect(fc.docSyncChainState.kind).toBe('syncing');
-            expect(
-                fc.docSyncChainState.kind === 'syncing'
-                    ? fc.docSyncChainState.pendingCount
-                    : 0
-            ).toBe(2);
+            expect(fc.hasPendingWorkerDocumentSync()).toBe(true);
+            expect(fc._docSyncPendingCount).toBe(2);
 
             // P2 rejects BEFORE P1 resolves.
             const boom = new Error('P2 sync failed');
@@ -51,15 +47,15 @@ describe('Cycle 47 compile-pipeline audit fixes', () => {
             await Promise.resolve();
 
             // Chain is still syncing because P1 hasn't settled yet.
-            expect(fc.docSyncChainState.kind).toBe('syncing');
+            expect(fc.hasPendingWorkerDocumentSync()).toBe(true);
 
             // Now P1 resolves; awaiting the sync chain must surface P2's rejection
-            // and leave docSyncChainState latched in 'failed' (never erased to 'idle').
+            // and leave the sync chain latched in failure (never erased to idle).
             p1.resolve(undefined);
             await expect(fc.awaitWorkerDocumentSync()).rejects.toThrow(
                 'P2 sync failed'
             );
-            expect(fc.docSyncChainState.kind).toBe('failed');
+            expect(fc.hasFailedWorkerDocumentSync()).toBe(true);
             await expect(fc.awaitWorkerDocumentSync()).rejects.toThrow(
                 'P2 sync failed'
             );
@@ -78,12 +74,14 @@ describe('Cycle 47 compile-pipeline audit fixes', () => {
             await Promise.resolve();
             await Promise.resolve();
 
-            expect(fc.docSyncChainState.kind).toBe('syncing');
+            expect(fc.hasPendingWorkerDocumentSync()).toBe(true);
 
             p1.reject(new Error('P1 transient failure'));
             await p1.promise.catch(() => undefined);
             await expect(fc.awaitWorkerDocumentSync()).resolves.toBeUndefined();
-            expect(fc.docSyncChainState.kind).toBe('idle');
+            expect(fc.hasPendingWorkerDocumentSync()).toBe(false);
+            expect(fc.hasFailedWorkerDocumentSync()).toBe(false);
+            expect(fc._docSyncTail).toBeNull();
         });
     });
 
@@ -307,14 +305,12 @@ describe('Cycle 47 compile-pipeline audit fixes', () => {
                     host = require('../js/compile-filter-host.ts');
                 });
 
-                expect(host.getCompileFilterDiscoveryState().kind).toBe('idle');
+                expect(host.isCompileFilterDiscoveryInFlight()).toBe(false);
 
                 // Fire two concurrent ensureCompileFiltersDiscovered calls before ready.
                 const first = host.ensureCompileFiltersDiscovered();
                 const second = host.ensureCompileFiltersDiscovered();
-                expect(host.getCompileFilterDiscoveryState().kind).toBe(
-                    'discovering'
-                );
+                expect(host.isCompileFilterDiscoveryInFlight()).toBe(true);
 
                 // Resolve with zero plugins installed.
                 gate.resolve(JSON.stringify([]));
@@ -323,10 +319,8 @@ describe('Cycle 47 compile-pipeline audit fixes', () => {
                 expect(r2).toEqual([]);
                 expect(discoverCalls).toBe(1);
                 expect(registeredEvents).toBe(1);
-                expect(host.getCompileFilterDiscoveryState()).toEqual({
-                    kind: 'ready',
-                    filters: []
-                });
+                expect(host.isCompileFilterDiscoveryInFlight()).toBe(false);
+                expect(host.discoveredCompileFilters()).toEqual([]);
 
                 // Subsequent ensureCompileFiltersDiscovered and prepareCompileFilters must NOT re-run Python discovery.
                 const third = await host.ensureCompileFiltersDiscovered();

@@ -10,7 +10,7 @@ const {
     setLinkedCompileFilters
 } = require('../js/compile-filter-host.ts');
 const {
-    getDeferredFullCompileState,
+    isDeferredFullCompileArmed,
     processCommittedEdit,
     reset: resetCompiledEditFunnel
 } = require('../js/compiled-edit-funnel.ts');
@@ -579,7 +579,7 @@ describe('compile filter links', () => {
             await discoverCompileFilters();
             // Arm a deferred full-compile timer from a prior kerning burst.
             await processCommittedEdit('keyboard-kerning', 'kerning-value');
-            expect(getDeferredFullCompileState().kind).toBe('armed');
+            expect(isDeferredFullCompileArmed()).toBe(true);
 
             const wrote = await onCompileFilterGuideChange({
                 kind: 'position',
@@ -590,7 +590,7 @@ describe('compile filter links', () => {
             });
             expect(wrote).toBe(true);
             // Deferred timer must be cancelled by CompiledEditFunnel.
-            expect(getDeferredFullCompileState().kind).toBe('idle');
+            expect(isDeferredFullCompileArmed()).toBe(false);
             // Must go through autoCompileManager.forceTrigger, NOT direct recompileEditingFont.
             expect(forceTrigger).toHaveBeenCalledTimes(1);
             expect(directRecompile).not.toHaveBeenCalled();

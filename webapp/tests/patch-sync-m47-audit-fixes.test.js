@@ -82,12 +82,13 @@ function flushMicrotasks() {
 }
 
 describe('Cycle 47 sync audit fixes', () => {
-    describe('SY-1: RetiredLayoutForwardState explicit state machine', () => {
+    describe('SY-1: retired-layout forwarding lifecycle', () => {
         test('transitions idle -> holding -> forwarding -> idle and blocks stale microtask after rebase', async () => {
             const engine = new PatchSyncEngine('win-sy1');
             try {
                 engine.initFromJson(makeFontJson());
-                expect(engine.retiredLayoutForwardState.kind).toBe('idle');
+                expect(engine._retiredLayoutDocs).toBeNull();
+                expect(engine._retiredLayoutForwarding).toBe(false);
 
                 // Install a minimal v2 room layout and a moved-from catalog room.
                 engine.yDoc.transact(() => {
@@ -99,41 +100,40 @@ describe('Cycle 47 sync audit fixes', () => {
                     movedFrom.set('catalog:0', { snapshot: '' });
                 });
 
-                // Simulate retiring an old catalog room into `holding`.
+                // Simulate retiring an old catalog room into holding.
                 const oldDoc = new Y.Doc({ gc: false });
                 engine._holdRetiredLayoutDoc('catalog:99', oldDoc);
-                expect(engine.retiredLayoutForwardState.kind).toBe('holding');
+                expect(engine._retiredLayoutForwarding).toBe(false);
                 expect(engine.retiredLayoutDocumentIds()).toEqual([
                     'catalog:99'
                 ]);
 
-                // Enabling forwarding transitions `holding` -> `forwarding`.
+                // Enabling forwarding transitions holding -> forwarding.
                 engine.forwardRetiredLayoutEdits();
-                expect(engine.retiredLayoutForwardState.kind).toBe(
-                    'forwarding'
-                );
+                expect(engine._retiredLayoutForwarding).toBe(true);
 
-                // Queue a microtask while `forwarding`, then immediately start a new
-                // rebase (`holding`) before the microtask fires.
+                // Queue a microtask while forwarding, then immediately start a new
+                // rebase (holding) before the microtask fires.
                 const forwardSpy = jest.spyOn(
                     engine,
                     'forwardRetiredLayoutEdits'
                 );
                 engine._scheduleRetiredForward();
-                expect(engine.retiredLayoutForwardState.scheduled).toBe(true);
+                expect(engine._retiredLayoutForwardScheduled).toBe(true);
 
                 const secondOldDoc = new Y.Doc({ gc: false });
                 engine._holdRetiredLayoutDoc('catalog:100', secondOldDoc);
-                expect(engine.retiredLayoutForwardState.kind).toBe('holding');
+                expect(engine._retiredLayoutForwarding).toBe(false);
 
                 await flushMicrotasks();
 
-                // Stale microtask must NOT have fired or flipped `holding` -> `forwarding`.
+                // Stale microtask must NOT have fired or flipped holding -> forwarding.
                 expect(forwardSpy).not.toHaveBeenCalled();
-                expect(engine.retiredLayoutForwardState.kind).toBe('holding');
+                expect(engine._retiredLayoutForwarding).toBe(false);
 
                 engine.dropRetiredLayoutDocs();
-                expect(engine.retiredLayoutForwardState.kind).toBe('idle');
+                expect(engine._retiredLayoutDocs).toBeNull();
+                expect(engine._retiredLayoutForwarding).toBe(false);
                 expect(engine.retiredLayoutDocumentIds()).toEqual([]);
                 forwardSpy.mockRestore();
             } finally {
@@ -141,16 +141,14 @@ describe('Cycle 47 sync audit fixes', () => {
             }
         });
 
-        test('lifting read-only re-schedules retired-layout forwarding when in forwarding state', async () => {
+        test('lifting read-only re-schedules retired-layout forwarding when forwarding', async () => {
             const engine = new PatchSyncEngine('win-sy1-ro');
             try {
                 engine.initFromJson(makeFontJson());
                 const oldDoc = new Y.Doc({ gc: false });
                 engine._holdRetiredLayoutDoc('catalog:99', oldDoc);
                 engine.forwardRetiredLayoutEdits();
-                expect(engine.retiredLayoutForwardState.kind).toBe(
-                    'forwarding'
-                );
+                expect(engine._retiredLayoutForwarding).toBe(true);
 
                 const forwardSpy = jest.spyOn(
                     engine,

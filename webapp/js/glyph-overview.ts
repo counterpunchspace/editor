@@ -197,33 +197,6 @@ export type DragSelectionState =
       }
     | { kind: 'suppress-next-click' };
 
-export type FontModelSyncScheduleState =
-    | { kind: 'idle' }
-    | { kind: 'raf'; id: number }
-    | { kind: 'timeout'; id: ReturnType<typeof setTimeout> };
-
-export type HighlightScrollSyncState =
-    { kind: 'idle' } | { kind: 'retrying'; rafId: number; attempts: number };
-
-export type ChangedGlyphRefreshState =
-    | { kind: 'idle' }
-    | { kind: 'queued'; glyphNames: Set<string> }
-    | {
-          kind: 'scheduled';
-          glyphNames: Set<string>;
-          timerId: number;
-          forceImmediate: boolean;
-      };
-
-export type TypeaheadState =
-    | { kind: 'idle' }
-    | {
-          kind: 'active';
-          buffer: string;
-          lastKeyAtMs: number;
-          timerId: number;
-      };
-
 class GlyphOverview extends GlyphOverviewView {
     private propertyPanel: HTMLElement | null = null;
     private glyphDataPopup: TippyInstance | null = null;
@@ -238,25 +211,20 @@ class GlyphOverview extends GlyphOverviewView {
     private tileContextMenu: TippyInstance | null = null;
     private contextMenuRequest = 0;
     private listenerAbortController = new AbortController();
-    private fontModelSyncSchedule: FontModelSyncScheduleState = {
-        kind: 'idle'
-    };
-
-    /** Current font-model sync frame schedule state. */
-    get fontModelSyncScheduleState(): FontModelSyncScheduleState {
-        return this.fontModelSyncSchedule;
-    }
+    private fontModelSyncRafId: number | null = null;
+    private fontModelSyncTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
     private cancelFontModelSyncSchedule(): void {
-        const current = this.fontModelSyncSchedule;
-        this.fontModelSyncSchedule = { kind: 'idle' };
         if (
-            current.kind === 'raf' &&
+            this.fontModelSyncRafId !== null &&
             typeof cancelAnimationFrame === 'function'
         ) {
-            cancelAnimationFrame(current.id);
-        } else if (current.kind === 'timeout') {
-            clearTimeout(current.id);
+            cancelAnimationFrame(this.fontModelSyncRafId);
+        }
+        this.fontModelSyncRafId = null;
+        if (this.fontModelSyncTimeoutId !== null) {
+            clearTimeout(this.fontModelSyncTimeoutId);
+            this.fontModelSyncTimeoutId = null;
         }
     }
 
@@ -264,11 +232,15 @@ class GlyphOverview extends GlyphOverviewView {
     // each one fires fontModelSync. Every refresh walks all tiles, so
     // refresh once per frame instead of once per shard.
     private onFontModelSyncBound = (): void => {
-        if (this.fontModelSyncSchedule.kind !== 'idle') {
+        if (
+            this.fontModelSyncRafId !== null ||
+            this.fontModelSyncTimeoutId !== null
+        ) {
             return;
         }
         const runSync = (): void => {
-            this.fontModelSyncSchedule = { kind: 'idle' };
+            this.fontModelSyncRafId = null;
+            this.fontModelSyncTimeoutId = null;
             if (window.cloudPlugin?.isHydratingOverviewGlyphs?.()) {
                 return;
             }
@@ -277,45 +249,35 @@ class GlyphOverview extends GlyphOverviewView {
             this.updatePropertyPanel();
         };
         if (typeof requestAnimationFrame === 'function') {
-            this.fontModelSyncSchedule = {
-                kind: 'raf',
-                id: requestAnimationFrame(runSync)
-            };
+            this.fontModelSyncRafId = requestAnimationFrame(runSync);
         } else {
-            this.fontModelSyncSchedule = {
-                kind: 'timeout',
-                id: setTimeout(runSync, 16)
-            };
+            this.fontModelSyncTimeoutId = setTimeout(runSync, 16);
         }
     };
     // Currently highlighted editing glyph
     private highlightedGlyphName: string | null = null;
-    private highlightScrollSync: HighlightScrollSyncState = { kind: 'idle' };
-
-    /** Current highlighted-glyph visibility scroll-sync state. */
-    get highlightScrollSyncState(): HighlightScrollSyncState {
-        return this.highlightScrollSync;
-    }
+    private highlightScrollRafId: number | null = null;
+    private highlightScrollAttempts = 0;
 
     private cancelHighlightScrollSync(): void {
-        if (this.highlightScrollSync.kind === 'retrying') {
-            cancelAnimationFrame(this.highlightScrollSync.rafId);
-            this.highlightScrollSync = { kind: 'idle' };
+        if (this.highlightScrollRafId !== null) {
+            cancelAnimationFrame(this.highlightScrollRafId);
+            this.highlightScrollRafId = null;
         }
+        this.highlightScrollAttempts = 0;
     }
     private readonly maxHighlightScrollSyncAttempts = 8;
-    private changedGlyphRefresh: ChangedGlyphRefreshState = { kind: 'idle' };
-
-    /** Current deferred changed-glyph tile refresh lifecycle state. */
-    get changedGlyphRefreshState(): ChangedGlyphRefreshState {
-        return this.changedGlyphRefresh;
-    }
+    private pendingChangedGlyphs = new Set<string>();
+    private changedGlyphRefreshTimer: number | null = null;
+    private changedGlyphRefreshForceImmediate = false;
 
     private cancelChangedGlyphRefresh(): void {
-        if (this.changedGlyphRefresh.kind === 'scheduled') {
-            clearTimeout(this.changedGlyphRefresh.timerId);
+        if (this.changedGlyphRefreshTimer !== null) {
+            clearTimeout(this.changedGlyphRefreshTimer);
+            this.changedGlyphRefreshTimer = null;
         }
-        this.changedGlyphRefresh = { kind: 'idle' };
+        this.pendingChangedGlyphs.clear();
+        this.changedGlyphRefreshForceImmediate = false;
     }
 
     private readonly deferredGlyphRefreshDelayMs = 16;
@@ -336,13 +298,10 @@ class GlyphOverview extends GlyphOverviewView {
     private selectionRevealGeneration = 0;
     /** Bumps only when a new paste/duplicate force-reveal supersedes another. */
     private forceRevealGeneration = 0;
-    /** Type-to-select buffer lifecycle (codepoint when length 1; name prefix when longer). */
-    private typeahead: TypeaheadState = { kind: 'idle' };
-
-    /** Current typeahead selection buffer lifecycle state. */
-    get typeaheadState(): TypeaheadState {
-        return this.typeahead;
-    }
+    /** Type-to-select buffer (codepoint when length 1; name prefix when longer). */
+    private typeaheadBuffer = '';
+    private typeaheadLastKeyAtMs = 0;
+    private typeaheadTimerId: number | null = null;
 
     constructor(parentElement: HTMLElement) {
         // The Overview title bar holds the view's mode switch, search and size.
@@ -513,7 +472,7 @@ class GlyphOverview extends GlyphOverviewView {
                     ) {
                         return;
                     }
-                    if (this.typeahead.kind === 'active') {
+                    if (this.typeaheadBuffer.length > 0) {
                         e.preventDefault();
                         this.clearTypeaheadBuffer();
                         return;
@@ -601,11 +560,10 @@ class GlyphOverview extends GlyphOverviewView {
         }
 
         const now = performance.now();
-        const previousBuffer =
-            this.typeahead.kind === 'active' ? this.typeahead.buffer : '';
+        const previousBuffer = this.typeaheadBuffer;
         const elapsed =
-            this.typeahead.kind === 'active'
-                ? now - this.typeahead.lastKeyAtMs
+            this.typeaheadBuffer.length > 0
+                ? now - this.typeaheadLastKeyAtMs
                 : Number.POSITIVE_INFINITY;
         const nextBuffer = appendGlyphOverviewTypeaheadBuffer(
             previousBuffer,
@@ -653,25 +611,28 @@ class GlyphOverview extends GlyphOverviewView {
     }
 
     private activateTypeahead(buffer: string, now: number): void {
-        if (this.typeahead.kind === 'active') {
-            window.clearTimeout(this.typeahead.timerId);
+        if (this.typeaheadTimerId !== null) {
+            window.clearTimeout(this.typeaheadTimerId);
         }
+        this.typeaheadBuffer = buffer;
+        this.typeaheadLastKeyAtMs = now;
         const timerId = window.setTimeout(() => {
-            if (
-                this.typeahead.kind === 'active' &&
-                this.typeahead.timerId === timerId
-            ) {
-                this.typeahead = { kind: 'idle' };
+            if (this.typeaheadTimerId === timerId) {
+                this.typeaheadTimerId = null;
+                this.typeaheadBuffer = '';
+                this.typeaheadLastKeyAtMs = 0;
             }
         }, GLYPH_OVERVIEW_TYPEAHEAD_TIMEOUT_MS);
-        this.typeahead = { kind: 'active', buffer, lastKeyAtMs: now, timerId };
+        this.typeaheadTimerId = timerId;
     }
 
     private clearTypeaheadBuffer(): void {
-        if (this.typeahead.kind === 'active') {
-            window.clearTimeout(this.typeahead.timerId);
-            this.typeahead = { kind: 'idle' };
+        if (this.typeaheadTimerId !== null) {
+            window.clearTimeout(this.typeaheadTimerId);
+            this.typeaheadTimerId = null;
         }
+        this.typeaheadBuffer = '';
+        this.typeaheadLastKeyAtMs = 0;
     }
 
     protected override getCurrentActiveGlyphName(): string | null {
@@ -828,19 +789,12 @@ class GlyphOverview extends GlyphOverviewView {
             // a blank-frame flash during the async worker round-trip.
             if (forceImmediateRefresh) {
                 immediateGlyphNames.add(glyphName);
-                if (this.changedGlyphRefresh.kind !== 'idle') {
-                    this.changedGlyphRefresh.glyphNames.delete(glyphName);
-                    if (this.changedGlyphRefresh.glyphNames.size === 0) {
-                        this.cancelChangedGlyphRefresh();
-                    }
+                this.pendingChangedGlyphs.delete(glyphName);
+                if (this.pendingChangedGlyphs.size === 0) {
+                    this.cancelChangedGlyphRefresh();
                 }
-            } else if (this.changedGlyphRefresh.kind === 'idle') {
-                this.changedGlyphRefresh = {
-                    kind: 'queued',
-                    glyphNames: new Set([glyphName])
-                };
             } else {
-                this.changedGlyphRefresh.glyphNames.add(glyphName);
+                this.pendingChangedGlyphs.add(glyphName);
             }
             queuedAnyGlyph = true;
         }
@@ -923,13 +877,14 @@ class GlyphOverview extends GlyphOverviewView {
     }
 
     private schedulePendingChangedGlyphRefresh(forceImmediate = false): void {
-        if (this.changedGlyphRefresh.kind === 'idle') {
+        if (this.pendingChangedGlyphs.size === 0) {
             return;
         }
-        const glyphNames = this.changedGlyphRefresh.glyphNames;
-        if (this.changedGlyphRefresh.kind === 'scheduled') {
-            clearTimeout(this.changedGlyphRefresh.timerId);
+        if (this.changedGlyphRefreshTimer !== null) {
+            clearTimeout(this.changedGlyphRefreshTimer);
+            this.changedGlyphRefreshTimer = null;
         }
+        this.changedGlyphRefreshForceImmediate = forceImmediate;
 
         const delay = forceImmediate
             ? 0
@@ -938,13 +893,14 @@ class GlyphOverview extends GlyphOverviewView {
               : this.deferredGlyphRefreshDelayMs;
 
         const timerId = window.setTimeout(() => {
-            if (
-                this.changedGlyphRefresh.kind !== 'scheduled' ||
-                this.changedGlyphRefresh.timerId !== timerId
-            ) {
+            if (this.changedGlyphRefreshTimer !== timerId) {
                 return;
             }
-            if (!forceImmediate && this.isOutlineDragActive()) {
+            this.changedGlyphRefreshTimer = null;
+            if (
+                !this.changedGlyphRefreshForceImmediate &&
+                this.isOutlineDragActive()
+            ) {
                 this.schedulePendingChangedGlyphRefresh();
                 return;
             }
@@ -952,23 +908,15 @@ class GlyphOverview extends GlyphOverviewView {
             void this.flushPendingChangedGlyphRefreshes();
         }, delay);
 
-        this.changedGlyphRefresh = {
-            kind: 'scheduled',
-            glyphNames,
-            timerId,
-            forceImmediate
-        };
+        this.changedGlyphRefreshTimer = timerId;
     }
 
     private async flushPendingChangedGlyphRefreshes(): Promise<void> {
-        if (this.changedGlyphRefresh.kind === 'idle') {
+        if (this.pendingChangedGlyphs.size === 0) {
             return;
         }
-        const glyphNames = Array.from(this.changedGlyphRefresh.glyphNames);
+        const glyphNames = Array.from(this.pendingChangedGlyphs);
         this.cancelChangedGlyphRefresh();
-        if (!glyphNames.length) {
-            return;
-        }
         await this.refreshChangedGlyphTiles(glyphNames);
     }
 
@@ -1035,11 +983,12 @@ class GlyphOverview extends GlyphOverviewView {
 
         const syncStep = () => {
             if (
-                this.highlightScrollSync.kind !== 'retrying' ||
+                this.highlightScrollRafId === null ||
                 !this.highlightedGlyphName ||
                 !this.container
             ) {
-                this.highlightScrollSync = { kind: 'idle' };
+                this.highlightScrollRafId = null;
+                this.highlightScrollAttempts = 0;
                 return;
             }
 
@@ -1047,7 +996,8 @@ class GlyphOverview extends GlyphOverviewView {
                 this.getTileByGlyphName(this.highlightedGlyphName) ?? null;
 
             if (!highlightedTile) {
-                this.highlightScrollSync = { kind: 'idle' };
+                this.highlightScrollRafId = null;
+                this.highlightScrollAttempts = 0;
                 return;
             }
 
@@ -1055,24 +1005,21 @@ class GlyphOverview extends GlyphOverviewView {
                 this.scrollToTile(highlightedTile.element);
             }
 
-            const nextAttempts = this.highlightScrollSync.attempts + 1;
-            if (nextAttempts < this.maxHighlightScrollSyncAttempts) {
-                this.highlightScrollSync = {
-                    kind: 'retrying',
-                    rafId: requestAnimationFrame(syncStep),
-                    attempts: nextAttempts
-                };
+            this.highlightScrollAttempts += 1;
+            if (
+                this.highlightScrollAttempts <
+                this.maxHighlightScrollSyncAttempts
+            ) {
+                this.highlightScrollRafId = requestAnimationFrame(syncStep);
                 return;
             }
 
-            this.highlightScrollSync = { kind: 'idle' };
+            this.highlightScrollRafId = null;
+            this.highlightScrollAttempts = 0;
         };
 
-        this.highlightScrollSync = {
-            kind: 'retrying',
-            rafId: requestAnimationFrame(syncStep),
-            attempts: 0
-        };
+        this.highlightScrollAttempts = 0;
+        this.highlightScrollRafId = requestAnimationFrame(syncStep);
     }
 
     private needsSparseDownload(glyphName: string): boolean {

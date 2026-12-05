@@ -62,23 +62,15 @@ export type CompileFilterCacheState =
           subsetKey?: string;
       };
 
-export type CompileFilterDiscoveryState =
-    | { kind: 'idle' }
-    | {
-          kind: 'discovering';
-          promise: Promise<CompileFilterInfo[]>;
-          previousFilters: CompileFilterInfo[];
-      }
-    | { kind: 'ready'; filters: CompileFilterInfo[] };
-
-let discoveryState: CompileFilterDiscoveryState = { kind: 'idle' };
+let discoveredFilters: CompileFilterInfo[] | null = null;
+let discoveryPromise: Promise<CompileFilterInfo[]> | null = null;
 let compileFilterCacheState: CompileFilterCacheState = {
     kind: 'empty',
     epoch: 0
 };
 
-export function getCompileFilterDiscoveryState(): Readonly<CompileFilterDiscoveryState> {
-    return Object.freeze({ ...discoveryState });
+export function isCompileFilterDiscoveryInFlight(): boolean {
+    return discoveryPromise !== null;
 }
 
 export function getCompileFilterCacheState(): Readonly<CompileFilterCacheState> {
@@ -324,33 +316,18 @@ export function setLinkedCompileFilters(
     }));
 }
 
-function currentDiscoveredFilters(): CompileFilterInfo[] {
-    if (discoveryState.kind === 'ready') {
-        return discoveryState.filters;
-    }
-    if (discoveryState.kind === 'discovering') {
-        return discoveryState.previousFilters;
-    }
-    return [];
-}
-
 export function discoveredCompileFilters(): CompileFilterInfo[] {
-    return currentDiscoveredFilters().slice();
-}
-
-function getCurrentDiscoveryState(): CompileFilterDiscoveryState {
-    return discoveryState;
+    return discoveredFilters ? discoveredFilters.slice() : [];
 }
 
 export async function discoverCompileFilters(): Promise<CompileFilterInfo[]> {
-    if (discoveryState.kind === 'discovering') {
-        return discoveryState.promise;
+    if (discoveryPromise) {
+        return discoveryPromise;
     }
     const python = pyodide();
     if (!python || !hasPythonGlobal(python, '_cp_compile_filters_discover')) {
         return discoveredCompileFilters();
     }
-    const previousFilters = currentDiscoveredFilters();
     let run!: Promise<CompileFilterInfo[]>;
     run = (async (): Promise<CompileFilterInfo[]> => {
         try {
@@ -359,10 +336,6 @@ export async function discoverCompileFilters(): Promise<CompileFilterInfo[]> {
             );
             const parsed = JSON.parse(String(raw)) as CompileFilterInfo[];
             if (!Array.isArray(parsed)) {
-                discoveryState =
-                    previousFilters.length > 0
-                        ? { kind: 'ready', filters: previousFilters }
-                        : { kind: 'idle' };
                 return discoveredCompileFilters();
             }
             const nextFilters = parsed.map((item) => ({
@@ -376,36 +349,27 @@ export async function discoverCompileFilters(): Promise<CompileFilterInfo[]> {
                         ? item.description.trim()
                         : ''
             }));
-            discoveryState = { kind: 'ready', filters: nextFilters };
+            discoveredFilters = nextFilters;
             window.dispatchEvent(new CustomEvent('compilefiltersregistered'));
             return nextFilters.slice();
-        } catch (error) {
-            const current = getCurrentDiscoveryState();
-            if (current.kind === 'discovering' && current.promise === run) {
-                discoveryState =
-                    previousFilters.length > 0
-                        ? { kind: 'ready', filters: previousFilters }
-                        : { kind: 'idle' };
+        } finally {
+            if (discoveryPromise === run) {
+                discoveryPromise = null;
             }
-            throw error;
         }
     })();
-    discoveryState = {
-        kind: 'discovering',
-        promise: run,
-        previousFilters
-    };
+    discoveryPromise = run;
     return run;
 }
 
 export async function ensureCompileFiltersDiscovered(): Promise<
     CompileFilterInfo[]
 > {
-    if (discoveryState.kind === 'ready') {
-        return discoveryState.filters.slice();
+    if (discoveredFilters !== null) {
+        return discoveredFilters.slice();
     }
-    if (discoveryState.kind === 'discovering') {
-        return discoveryState.promise;
+    if (discoveryPromise) {
+        return discoveryPromise;
     }
     return discoverCompileFilters();
 }

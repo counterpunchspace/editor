@@ -176,10 +176,7 @@ describe('Mega-Round 7 compile-pipeline hardening regressions', () => {
                     { fuseWithNextCompile: true, dispatchGlyphChanged: false }
                 );
 
-                const stagedOverlay =
-                    fontManager.fusedPreviewOverlayState.kind === 'staged'
-                        ? fontManager.fusedPreviewOverlayState.overlay
-                        : null;
+                const stagedOverlay = fontManager._fusedPreviewOverlay;
                 expect(stagedOverlay.layerUpdates).toHaveLength(1);
                 expect(stagedOverlay.kerningUpdates).toEqual([
                     {

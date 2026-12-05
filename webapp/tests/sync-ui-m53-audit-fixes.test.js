@@ -525,13 +525,12 @@ describe('PM-236 / PM-240: losing LWW __sync.revision token in incremental Yjs u
         }
     });
 
-    test('PM-241: late-released revision already applied via live socket is not pinned in _lateGlyphRevisionsAwaitingFetch', () => {
+    test('PM-241: late-released revision already applied via live socket is not pinned in _glyphRevisionsAwaitingFetch', () => {
         const engine = Object.create(PatchSyncEngine.prototype);
         engine._appliedGlyphRevisions = new Map([
             ['id-a', new Set(['rev-late-applied', 'rev-newer'])]
         ]);
         engine._glyphRevisionsAwaitingFetch = new Map();
-        engine._lateGlyphRevisionsAwaitingFetch = new Map();
         engine._glyphRevisionFeed = new Map([['id-a', 'rev-newer']]);
         engine._glyphRevisionFeedArrival = new Map([['id-a', 10]]);
         engine._glyphRevisionFeedListeners = new Set();
@@ -546,7 +545,7 @@ describe('PM-236 / PM-240: losing LWW __sync.revision token in incremental Yjs u
             false,
             true
         );
-        expect(engine._lateGlyphRevisionsAwaitingFetch.has('id-a')).toBe(false);
+        expect(engine._glyphRevisionsAwaitingFetch.has('id-a')).toBe(false);
         expect(engine.glyphHasCatchUpRevision('glyph:id-a', 'rev-newer')).toBe(
             true
         );
@@ -558,8 +557,10 @@ describe('PM-236 / PM-240: losing LWW __sync.revision token in incremental Yjs u
             false,
             true
         );
-        expect(engine._lateGlyphRevisionsAwaitingFetch.get('id-a')).toBe(
-            'rev-late-missing'
-        );
+        expect(
+            engine._glyphRevisionsAwaitingFetch
+                .get('id-a')
+                ?.has('rev-late-missing')
+        ).toBe(true);
     });
 });

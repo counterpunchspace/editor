@@ -150,12 +150,13 @@ describe('Cycle 53 cloud/collab audit fixes', () => {
         }
     });
 
-    test('CO-2: CloudAdapter exposes heldUntilLoadedState and outboundInFlightAckCount cleanly across transitions', () => {
+    test('CO-2: CloudAdapter tracks held-until-loaded rows and outboundInFlightAckCount cleanly across transitions', () => {
         const adapter = new CloudAdapter({
             assetId: 'asset-c53',
             documentId: 'glyph:g1'
         });
-        expect(adapter.heldUntilLoadedState).toEqual({ kind: 'idle' });
+        expect(adapter.heldUntilLoadedCount).toBe(0);
+        expect(adapter._heldFullLoadRequested).toBe(false);
         expect(adapter.outboundInFlightAckCount).toBe(0);
 
         adapter._outboundInFlightAcks.set(4, {
@@ -170,24 +171,16 @@ describe('Cycle 53 cloud/collab audit fixes', () => {
                 logId: 9
             }
         ]);
-        expect(adapter.heldUntilLoadedState).toEqual(
-            expect.objectContaining({
-                kind: 'holding',
-                fullLoadRequested: true
-            })
-        );
+        expect(adapter._heldFullLoadRequested).toBe(true);
         expect(adapter.heldUntilLoadedCount).toBe(1);
 
         adapter._abandonSocketState();
-        expect(adapter.heldUntilLoadedState).toEqual(
-            expect.objectContaining({
-                kind: 'holding',
-                fullLoadRequested: false
-            })
-        );
+        expect(adapter._heldFullLoadRequested).toBe(false);
+        expect(adapter.heldUntilLoadedCount).toBe(1);
 
         adapter.disconnect();
-        expect(adapter.heldUntilLoadedState).toEqual({ kind: 'idle' });
+        expect(adapter._heldFullLoadRequested).toBe(false);
+        expect(adapter.heldUntilLoadedCount).toBe(0);
         expect(adapter.outboundInFlightAckCount).toBe(0);
     });
 

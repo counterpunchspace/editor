@@ -30,27 +30,12 @@ const COMMITTED_DATA_FRESHNESS_MODE: EditingCompileContext['dataFreshnessMode'] 
 /** Edit types that should NOT trigger font recompilation. */
 const NON_COMPILING_EDIT_TYPES = new Set<string>(['guide']);
 
-export type DeferredFullCompileState =
-    { kind: 'idle' } | { kind: 'armed'; timerId: number; font: unknown };
+let deferredTimerId: number | null = null;
+let deferredFontRef: WeakRef<object> | null = null;
 
-type InternalDeferredFullCompileState =
-    | { kind: 'idle' }
-    | { kind: 'armed'; timerId: number; fontRef: WeakRef<object> | null };
-
-let deferredState: InternalDeferredFullCompileState = { kind: 'idle' };
-
-/**
- * Return a read-only snapshot of the deferred full-compile timer state.
- */
-export function getDeferredFullCompileState(): Readonly<DeferredFullCompileState> {
-    if (deferredState.kind === 'armed') {
-        return Object.freeze({
-            kind: 'armed' as const,
-            timerId: deferredState.timerId,
-            font: deferredState.fontRef?.deref() ?? null
-        });
-    }
-    return Object.freeze({ kind: 'idle' as const });
+/** Whether a trailing deferred full-compile timer is currently armed. */
+export function isDeferredFullCompileArmed(): boolean {
+    return deferredTimerId !== null;
 }
 
 type CommittedCompilingEditType = EditingCompileContext['editType'];
@@ -317,20 +302,13 @@ function armDeferredFullCompile(targetFont: unknown): void {
         targetFont !== null && typeof targetFont === 'object'
             ? new WeakRef(targetFont)
             : null;
-    const armedState: Extract<
-        InternalDeferredFullCompileState,
-        { kind: 'armed' }
-    > = {
-        kind: 'armed',
-        timerId: 0,
-        fontRef
-    };
-    deferredState = armedState;
-    armedState.timerId = window.setTimeout(() => {
-        if (deferredState !== armedState) {
+    deferredFontRef = fontRef;
+    const timerId = window.setTimeout(() => {
+        if (deferredTimerId !== timerId) {
             return;
         }
-        deferredState = { kind: 'idle' };
+        deferredTimerId = null;
+        deferredFontRef = null;
 
         const fm = window.fontManager;
         const armedFont = fontRef?.deref() ?? null;
@@ -366,16 +344,18 @@ function armDeferredFullCompile(targetFont: unknown): void {
         // Passing editType = null signals 'full' compilation mode.
         void processCommittedEdit('deferred-full', null);
     }, DEFERRED_FULL_MS);
+    deferredTimerId = timerId;
 }
 
 /**
  * Cancel the deferred full-compile timer.
  */
 export function cancelDeferredFullCompile(): void {
-    if (deferredState.kind === 'armed') {
-        clearTimeout(deferredState.timerId);
-        deferredState = { kind: 'idle' };
+    if (deferredTimerId !== null) {
+        clearTimeout(deferredTimerId);
+        deferredTimerId = null;
     }
+    deferredFontRef = null;
 }
 
 /**

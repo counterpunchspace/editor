@@ -57,7 +57,7 @@ describe('Cycle 43 compile pipeline audit fixes', () => {
             await fc.seedWorkerDocumentSet([
                 { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) }
             ]);
-            expect(fc.replaceFlushState.kind).toBe('idle');
+            expect(fc.isReplaceFlushing).toBe(false);
 
             // Schedule a replace in epoch 1 and let its microtask chain post to worker.
             fc.scheduleReplaceWorkerDocument(
@@ -67,25 +67,22 @@ describe('Cycle 43 compile pipeline audit fixes', () => {
             for (let i = 0; i < 10 && rejectFirstReplace === null; i += 1) {
                 await Promise.resolve();
             }
-            expect(fc.replaceFlushState.kind).toBe('flushing');
+            expect(fc.isReplaceFlushing).toBe(true);
             expect(rejectFirstReplace).not.toBeNull();
 
             // Re-seed in a new replaceEpoch while the old flush is still in flight.
             await fc.seedWorkerDocumentSet([
                 { documentId: 'font-core', bytes: new Uint8Array([7, 8, 9]) }
             ]);
-            expect(fc.replaceFlushState.kind).toBe('idle');
+            expect(fc.isReplaceFlushing).toBe(false);
 
             // Schedule a new-epoch replace while the old flush is STILL unresolved.
             fc.scheduleReplaceWorkerDocument(
                 'glyph:fresh',
                 new Uint8Array([10, 11, 12])
             );
-            expect(fc.replaceFlushState.kind).toBe('flushing');
-            const freshFlushPromise =
-                fc.replaceFlushState.kind === 'flushing'
-                    ? fc.replaceFlushState.promise
-                    : null;
+            expect(fc.isReplaceFlushing).toBe(true);
+            const freshFlushPromise = fc._replaceFlush?.promise ?? null;
 
             // Fail the stale pre-seed replace now; it must NOT poison the new epoch
             // or clobber the fresh flush state.

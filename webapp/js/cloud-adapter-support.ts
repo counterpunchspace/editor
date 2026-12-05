@@ -27,7 +27,6 @@ import {
     createLinkedWindowCatchUpEnvelope,
     type CollaborationMessageEnvelope
 } from './collaboration-message';
-import { isProduction } from './settings';
 import { resolveWebsiteURL } from './website-url';
 import {
     allocateClientTransactionId,
@@ -487,9 +486,6 @@ export function isTerminalDocumentError(error: unknown): boolean {
 
 export { assertEncodableDocumentState };
 
-const DEFAULT_PRODUCTION_ROOM_WORKER_URL =
-    'https://room.fonteditor.workers.dev';
-const DEFAULT_LOCAL_ROOM_WORKER_URL = 'ws://localhost:8787';
 export const CLOUD_ASSET_DELETED_MESSAGE = 'Cloud asset was deleted';
 export const CLOUD_GLYPH_CATCH_UP_MAX_ATTEMPTS = 8;
 export const CLOUD_GLYPH_CATCH_UP_RETRY_MS = 50;
@@ -742,12 +738,6 @@ export const CLOUD_COLLAB_FORMAT_CHANGED_MESSAGE =
     'The collaboration format changed. Please reload the editor to continue collaborating.';
 export const CLOUD_COLLAB_SERVICE_UPDATING_MESSAGE =
     'The collaboration service is updating. Please try again in a moment.';
-
-export function getDefaultRoomWorkerUrl(): string {
-    return isProduction()
-        ? DEFAULT_PRODUCTION_ROOM_WORKER_URL
-        : DEFAULT_LOCAL_ROOM_WORKER_URL;
-}
 
 /** Default website base URL for the room-token endpoint. */
 export const DEFAULT_WEBSITE_BASE_URL = resolveWebsiteURL();
@@ -2411,7 +2401,6 @@ export type CloudTransferActivity = 'idle' | 'sending' | 'receiving';
 export type CloudAdapterOptions = {
     assetId: string;
     websiteBaseUrl?: string;
-    roomWorkerBaseUrl?: string;
     documentId?: string;
     onConnectionStatus?: (
         status: CloudConnectionStatus,

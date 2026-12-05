@@ -1953,11 +1953,9 @@ describe('Cycle 48 state machine oracle expansion (SY-6 / FG-3)', () => {
                     historyReplaySessionState: { kind: 'replaying' },
                     _heldGlyphRevisions: new Map([['k1', {}]]),
                     _glyphRevisionsAwaitingFetch: new Map([
-                        ['res-1', 'rev-1'],
-                        ['sparse-1', 'rev-2']
-                    ]),
-                    _lateGlyphRevisionsAwaitingFetch: new Map([
-                        ['res-2', 'rev-3']
+                        ['res-1', new Set(['rev-1'])],
+                        ['res-2', new Set(['rev-3'])],
+                        ['sparse-1', new Set(['rev-2'])]
                     ]),
                     hasResidentGlyphDocument: (docId) =>
                         docId === 'glyph:res-1' || docId === 'glyph:res-2',
@@ -1999,8 +1997,7 @@ describe('Cycle 48 state machine oracle expansion (SY-6 / FG-3)', () => {
                         'patchSync.retiredLayoutForward=holding',
                         'patchSync.historyReplay=replaying',
                         'patchSync.heldGlyphRevisions=1',
-                        'patchSync.revisionsAwaitingFetch=1(res-1)',
-                        'patchSync.lateRevisionsAwaitingFetch=1(res-2)',
+                        'patchSync.revisionsAwaitingFetch=2(res-1,res-2)',
                         'patchSync.catchUpGuards=2',
                         'patchSync.cloudDeliveryGates=1',
                         'patchSync.heldStageChains=1',
@@ -2201,6 +2198,7 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
             'remoteCascadePreview',
             'currentFontModel',
             'fontInfoManager',
+            'compiledEditFunnel',
             'getDeferredFullCompileState',
             'getFontOpenSessionState'
         ];
@@ -2866,10 +2864,8 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
                                         kind: 'idle',
                                         needsVisibleRebaseline: false
                                     },
-                                    outboundFlushState: {
-                                        kind: 'scheduled',
-                                        items: [{}, {}]
-                                    }
+                                    _outboundFlushScheduled: true,
+                                    _pendingOutboundPackets: [{}, {}]
                                 }
                             }
                         ]
@@ -3184,6 +3180,227 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
                                         earliestHeldLogId: () => null
                                     },
                                     _partedOutboundProgress: new Map()
+                                }
+                            }
+                        ]
+                    ])
+                }
+            }
+        };
+
+        const cleanResult = await withWindowState(cleanWindow, (page) =>
+            collectBinaryFacts(page, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            })
+        );
+        expect(cleanResult.stateMachineIssues).toEqual([]);
+    });
+
+    it('reads Cycle 56 collapsed plain fields and unified _glyphRevisionsAwaitingFetch (CO-3, SY-3/7/8/9, CM-2)', async () => {
+        const dirtyWindow = {
+            fontCompilation: {
+                _docSyncPendingCount: 1,
+                _docSyncTail: Promise.resolve(),
+                _storeFontJsonInFlight: Promise.resolve(),
+                _replaceFlush: Promise.resolve()
+            },
+            compiledEditFunnel: {
+                deferredTimerId: 42
+            },
+            fontManager: {
+                _cloudPersistFailure: { reason: 'quota' },
+                _fusedPreviewOverlay: { glyph: 'a' }
+            },
+            patchSyncEngine: {
+                _retiredLayoutForwarding: true,
+                _glyphRevisionsAwaitingFetch: new Map([
+                    ['res-1', new Set(['rev-1', 'rev-2'])],
+                    ['res-empty', new Set()],
+                    ['sparse-1', new Set(['rev-3'])]
+                ]),
+                hasResidentGlyphDocument: (docId) =>
+                    docId === 'glyph:res-1' || docId === 'glyph:res-empty',
+                _glyphCatchUpInFlight: new Set(['g1']),
+                _glyphCatchUpPending: new Set(['g2', 'g3'])
+            },
+            windowSync: {
+                _cloudBootstrapPendingRequests: [{ id: 1 }],
+                _snapshotSendTail: Promise.resolve(),
+                _outboundQueue: [{ a: 1 }, { a: 2 }],
+                _outboundFlushScheduled: true,
+                _inboundQueue: [{ b: 1 }],
+                _inboundFlushScheduled: false
+            },
+            glyphCanvas: {
+                textRunEditor: {
+                    _shapingDeferredSince: 1234,
+                    _shapingDeferralTimer: null
+                }
+            },
+            glyphOverviewInstance: {
+                fontModelSyncRafId: 7,
+                changedGlyphRefreshTimer: 8,
+                pendingChangedGlyphs: new Set(['a']),
+                highlightScrollRafId: 9
+            },
+            cloudPlugin: {
+                _liveSession: {
+                    _transportStates: new Map([
+                        [
+                            'glyph:c56',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    _heldUntilLoaded: [{ seq: 1 }, { seq: 2 }]
+                                }
+                            }
+                        ]
+                    ])
+                }
+            }
+        };
+
+        const dirtyResult = await withWindowState(dirtyWindow, (page) =>
+            collectBinaryFacts(page, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            })
+        );
+        expect(dirtyResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'docSyncChainState=syncing',
+                'storeFontJsonState=storing',
+                'replaceFlushState=flushing',
+                'deferredFullCompile=armed',
+                'fontManager.cloudPersistFailure=failed',
+                'fontManager.fusedPreviewOverlay=staged',
+                'patchSync.retiredLayoutForward=forwarding',
+                'patchSync.revisionsAwaitingFetch=1(res-1)',
+                'patchSync.catchUpsInFlight=1',
+                'patchSync.catchUpsPending=2',
+                'cloudBootstrapGate=buffering',
+                'windowSync.snapshotSend=sending',
+                'windowSync.outboundFlush=scheduled(2)',
+                'windowSync.inboundFlush=idle(1)',
+                'textRunEditor.shapingDeferral=deferred',
+                'glyphOverview.fontModelSyncSchedule=raf',
+                'glyphOverview.changedGlyphRefresh=scheduled',
+                'glyphOverview.highlightScrollSync=retrying',
+                'adapter[glyph:c56].heldUntilLoaded=2'
+            ])
+        );
+
+        const secondaryDirtyResult = await withWindowState(
+            {
+                fontCompilation: {
+                    _docSyncFailedReason: 'worker-crashed'
+                },
+                patchSyncEngine: {
+                    _retiredLayoutForwardScheduled: true
+                },
+                glyphCanvas: {
+                    textRunEditor: {
+                        _shapingDeferredSince: null,
+                        _shapingDeferralTimer: 99
+                    }
+                },
+                glyphOverviewInstance: {
+                    fontModelSyncRafId: null,
+                    fontModelSyncTimeoutId: 12,
+                    changedGlyphRefreshTimer: null,
+                    pendingChangedGlyphs: new Set(['b'])
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(secondaryDirtyResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'docSyncChainState=failed',
+                'patchSync.retiredLayoutForward=scheduled',
+                'textRunEditor.shapingDeferral=deferred',
+                'glyphOverview.fontModelSyncSchedule=timeout',
+                'glyphOverview.changedGlyphRefresh=scheduled'
+            ])
+        );
+
+        const cleanWindow = {
+            fontCompilation: {
+                _docSyncPendingCount: 0,
+                _docSyncTail: null,
+                _docSyncFailedReason: undefined,
+                _storeFontJsonInFlight: null,
+                _replaceFlush: null
+            },
+            compiledEditFunnel: {
+                deferredTimerId: null
+            },
+            fontManager: {
+                _cloudPersistFailure: null,
+                _fusedPreviewOverlay: null
+            },
+            patchSyncEngine: {
+                _retiredLayoutForwarding: false,
+                _retiredLayoutForwardScheduled: false,
+                _glyphRevisionsAwaitingFetch: new Map([
+                    ['res-empty', new Set()],
+                    ['sparse-1', new Set(['rev-3'])]
+                ]),
+                hasResidentGlyphDocument: (docId) =>
+                    docId === 'glyph:res-empty',
+                _glyphCatchUpInFlight: new Set(),
+                _glyphCatchUpPending: new Set()
+            },
+            windowSync: {
+                _cloudBootstrapPendingRequests: null,
+                _snapshotSendTail: null,
+                _outboundQueue: [],
+                _outboundFlushScheduled: false,
+                _inboundQueue: [],
+                _inboundFlushScheduled: false
+            },
+            glyphCanvas: {
+                textRunEditor: {
+                    _shapingDeferredSince: null,
+                    _shapingDeferralTimer: null
+                }
+            },
+            glyphOverviewInstance: {
+                fontModelSyncRafId: null,
+                fontModelSyncTimeoutId: null,
+                changedGlyphRefreshTimer: null,
+                pendingChangedGlyphs: new Set(),
+                highlightScrollRafId: null
+            },
+            cloudPlugin: {
+                _liveSession: {
+                    _transportStates: new Map([
+                        [
+                            'glyph:c56-clean',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    _heldUntilLoaded: []
                                 }
                             }
                         ]

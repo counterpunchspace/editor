@@ -118,12 +118,7 @@ describe('glyph catch-up settle', () => {
         });
         host._glyphCatchUpStates.set('glyph:c', {
             kind: 'in-flight',
-            rerunAfter: false,
-            attempts: 0,
-            forceBody: false
-        });
-        host._glyphCatchUpStates.set('glyph:d', {
-            kind: 'rerun-queued',
+            rerunAfter: true,
             attempts: 0,
             forceBody: false
         });
@@ -166,17 +161,7 @@ describe('glyph catch-up settle', () => {
             kind: 'pending-retry',
             forceBody: true
         });
-        expect(
-            [...host._glyphCatchUpStates.values()].filter(
-                (s) =>
-                    s.kind === 'rerun-queued' ||
-                    (s.kind === 'in-flight' && s.rerunAfter)
-            )
-        ).toEqual([]);
-        expect(host._scheduleGlyphCatchUpRetry).toHaveBeenCalledWith([
-            'a',
-            'd'
-        ]);
+        expect(host._scheduleGlyphCatchUpRetry).toHaveBeenCalledWith(['a']);
     });
 
     test('a glyph at the room’s tail that cannot be modelled is marked broken', () => {

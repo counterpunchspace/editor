@@ -564,8 +564,7 @@ describe('Cycle 45 sync audit fixes', () => {
                     })
                 );
 
-                expect(fontManager.cloudPersistFailureState).toEqual({
-                    kind: 'failed',
+                expect(fontManager._cloudPersistFailure).toEqual({
                     assetId: 'asset-A',
                     storageFullMessage: 'IndexedDB quota exceeded'
                 });
@@ -583,7 +582,7 @@ describe('Cycle 45 sync audit fixes', () => {
                 );
                 expect(stateB.tone).not.toBe('error');
 
-                // Recovery for asset-A resets state to { kind: 'ok' } and drops storageFullMessage.
+                // Recovery for asset-A resets _cloudPersistFailure to null and drops storageFullMessage.
                 pendingCount = 0;
                 connStatus = 'connected';
                 fontManager.openedFonts.set('font-A', makeCloudFont('asset-A'));
@@ -591,9 +590,7 @@ describe('Cycle 45 sync audit fixes', () => {
                 window.dispatchEvent(
                     new CustomEvent('cloudConnectionStatusChanged')
                 );
-                expect(fontManager.cloudPersistFailureState).toEqual({
-                    kind: 'ok'
-                });
+                expect(fontManager._cloudPersistFailure).toBeNull();
             } finally {
                 window.cloudPlugin = origPlugin;
                 fontManager.openedFonts.delete('font-A');
@@ -710,9 +707,11 @@ describe('Cycle 45 sync audit fixes', () => {
                 [{ glyphId, revision: losingRevision }],
                 { hold: false }
             );
-            expect(receiver2._glyphRevisionsAwaitingFetch.get(glyphId)).toBe(
-                losingRevision
-            );
+            expect(
+                receiver2._glyphRevisionsAwaitingFetch
+                    .get(glyphId)
+                    ?.has(losingRevision)
+            ).toBe(true);
             for (const { update, envelope } of losingPackets) {
                 receiver2.applyRemoteUpdate(
                     update,

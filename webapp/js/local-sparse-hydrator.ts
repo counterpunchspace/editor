@@ -360,9 +360,11 @@ export class LocalSparseHydrator {
             const missing = closureNames.filter((name) => {
                 const glyphId = this.bootstrap.glyphIdByName.get(name);
                 if (!glyphId) return false;
-                return !bridge?.hasResidentGlyphDocument?.(
-                    glyphDocumentId(glyphId)
-                );
+                const docId = glyphDocumentId(glyphId);
+                if (bridge?.isTombstonedGlyphDocument?.(docId)) {
+                    return false;
+                }
+                return !bridge?.hasResidentGlyphDocument?.(docId);
             });
             if (!missing.length) {
                 return;
@@ -386,10 +388,10 @@ export class LocalSparseHydrator {
             const bridge = window.patchSyncEngine;
             const missing: string[] = [];
             for (const [name, glyphId] of this.bootstrap.glyphIdByName) {
+                const docId = glyphDocumentId(glyphId);
                 if (
-                    !bridge?.hasResidentGlyphDocument?.(
-                        glyphDocumentId(glyphId)
-                    )
+                    !bridge?.isTombstonedGlyphDocument?.(docId) &&
+                    !bridge?.hasResidentGlyphDocument?.(docId)
                 ) {
                     missing.push(name);
                 }

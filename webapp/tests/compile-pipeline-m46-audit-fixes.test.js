@@ -145,7 +145,9 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
     describe('CM-2: WorkerDocSyncChainState epoch fencing and reset', () => {
         test('resetWorkerDocumentTracking clears failed sync chain and fences stale-epoch settlements', async () => {
             const fc = new FontCompilation({ connectInterpolation: false });
-            expect(fc.docSyncChainState).toEqual({ kind: 'idle', epoch: 0 });
+            expect(fc._docSyncEpoch).toBe(0);
+            expect(fc._docSyncPendingCount).toBe(0);
+            expect(fc._docSyncTail).toBeNull();
             expect(fc.hasPendingWorkerDocumentSync()).toBe(false);
 
             // Track a sync that rejects in epoch 0.
@@ -154,27 +156,22 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
                 rejectStale = reject;
             });
             fc.trackWorkerDocumentSync(stalePromise);
-            expect(fc.docSyncChainState.kind).toBe('syncing');
-            expect(
-                fc.docSyncChainState.kind === 'syncing'
-                    ? fc.docSyncChainState.pendingCount
-                    : 0
-            ).toBe(1);
+            expect(fc.hasPendingWorkerDocumentSync()).toBe(true);
+            expect(fc._docSyncPendingCount).toBe(1);
 
             rejectStale(new Error('epoch-0 failure'));
             await expect(fc.awaitWorkerDocumentSync()).rejects.toThrow(
                 'epoch-0 failure'
             );
-            expect(fc.docSyncChainState.kind).toBe('failed');
-            expect(
-                fc.docSyncChainState.kind === 'syncing'
-                    ? fc.docSyncChainState.pendingCount
-                    : 0
-            ).toBe(0);
+            expect(fc.hasFailedWorkerDocumentSync()).toBe(true);
+            expect(fc._docSyncPendingCount).toBe(0);
 
             // Resetting worker tracking advances epoch and returns sync chain to idle.
             fc.resetWorkerDocumentTracking();
-            expect(fc.docSyncChainState).toEqual({ kind: 'idle', epoch: 1 });
+            expect(fc._docSyncEpoch).toBe(1);
+            expect(fc._docSyncPendingCount).toBe(0);
+            expect(fc._docSyncTail).toBeNull();
+            expect(fc.hasFailedWorkerDocumentSync()).toBe(false);
             await expect(fc.awaitWorkerDocumentSync()).resolves.toBeUndefined();
 
             // A stale in-flight sync from epoch 1 settling after epoch 2 reset
@@ -184,45 +181,31 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
                 resolveEpoch1 = resolve;
             });
             fc.trackWorkerDocumentSync(epoch1Promise);
-            expect(
-                fc.docSyncChainState.kind === 'syncing'
-                    ? fc.docSyncChainState.pendingCount
-                    : 0
-            ).toBe(1);
+            expect(fc._docSyncPendingCount).toBe(1);
 
             fc.resetWorkerDocumentTracking();
-            expect(fc.docSyncChainState).toEqual({ kind: 'idle', epoch: 2 });
+            expect(fc._docSyncEpoch).toBe(2);
+            expect(fc._docSyncPendingCount).toBe(0);
 
             let resolveEpoch2;
             const epoch2Promise = new Promise((resolve) => {
                 resolveEpoch2 = resolve;
             });
             fc.trackWorkerDocumentSync(epoch2Promise);
-            expect(
-                fc.docSyncChainState.kind === 'syncing'
-                    ? fc.docSyncChainState.pendingCount
-                    : 0
-            ).toBe(1);
+            expect(fc._docSyncPendingCount).toBe(1);
 
             resolveEpoch1();
             await Promise.resolve();
             await Promise.resolve();
             // Epoch 2 still has 1 pending sync.
-            expect(
-                fc.docSyncChainState.kind === 'syncing'
-                    ? fc.docSyncChainState.pendingCount
-                    : 0
-            ).toBe(1);
-            expect(fc.docSyncChainState.kind).toBe('syncing');
+            expect(fc._docSyncPendingCount).toBe(1);
+            expect(fc.hasPendingWorkerDocumentSync()).toBe(true);
 
             resolveEpoch2();
             await fc.awaitWorkerDocumentSync();
-            expect(
-                fc.docSyncChainState.kind === 'syncing'
-                    ? fc.docSyncChainState.pendingCount
-                    : 0
-            ).toBe(0);
-            expect(fc.docSyncChainState).toEqual({ kind: 'idle', epoch: 2 });
+            expect(fc._docSyncPendingCount).toBe(0);
+            expect(fc._docSyncTail).toBeNull();
+            expect(fc._docSyncEpoch).toBe(2);
         });
     });
 
@@ -422,14 +405,12 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
     describe('CM-5: resetStoreFontJsonState', () => {
         test('resetStoreFontJsonState resets storing/stored states to idle', () => {
             const fc = new FontCompilation({ connectInterpolation: false });
-            fc._storeFontJsonState = {
-                kind: 'stored',
-                fingerprint: 'fp:12:abc'
-            };
-            expect(fc.storeFontJsonState.kind).toBe('stored');
+            fc._lastStoredFontFingerprint = 'fp:12:abc';
+            expect(fc._lastStoredFontFingerprint).toBe('fp:12:abc');
 
             fc.resetStoreFontJsonState();
-            expect(fc.storeFontJsonState).toEqual({ kind: 'idle' });
+            expect(fc._lastStoredFontFingerprint).toBeNull();
+            expect(fc._storeFontJsonInFlight).toBeNull();
         });
     });
 });

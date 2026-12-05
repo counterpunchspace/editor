@@ -268,25 +268,15 @@ describe('Cycle 46 cloud-collab audit fixes', () => {
         expect(adapter._bridge.markDocumentBroken).not.toHaveBeenCalled();
         expect(adapter.heldUntilLoadedCount).toBe(1);
         expect(adapter._appliedLogId).toBe(5);
-        expect(adapter.heldUntilLoadedState).toEqual(
-            expect.objectContaining({
-                kind: 'holding',
-                fullLoadRequested: true
-            })
-        );
+        expect(adapter._heldFullLoadRequested).toBe(true);
 
         // Abandoning socket state clears fullLoadRequested while preserving held deltas.
         adapter._abandonSocketState();
-        expect(adapter.heldUntilLoadedState).toEqual(
-            expect.objectContaining({
-                kind: 'holding',
-                fullLoadRequested: false
-            })
-        );
+        expect(adapter._heldFullLoadRequested).toBe(false);
         expect(adapter.heldUntilLoadedCount).toBe(1);
 
         adapter.disconnect();
-        expect(adapter.heldUntilLoadedState).toEqual({ kind: 'idle' });
+        expect(adapter._heldFullLoadRequested).toBe(false);
         expect(adapter.heldUntilLoadedCount).toBe(0);
     });
 

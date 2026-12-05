@@ -328,7 +328,7 @@ describe('Mega-Round 28 collab audit fixes (#1374)', () => {
         );
     });
 
-    test('#1374.8: _finishGlyphCatchUpSettle deduplicates retryIds and _clearPartedOutbound clears retry timer', () => {
+    test('#1374.8: _finishGlyphCatchUpSettle deduplicates retryIds and _clearPartedOutbound clears retry timer', async () => {
         jest.useFakeTimers();
         const timerSpy = jest.fn();
         const adapter = new CloudAdapter({
@@ -356,29 +356,30 @@ describe('Mega-Round 28 collab audit fixes (#1374)', () => {
         ).toBeNull();
         jest.advanceTimersByTime(2000);
         expect(timerSpy).not.toHaveBeenCalled();
+        jest.useRealTimers();
 
         const scheduled = [];
+        const enqueued = [];
+        const liveSession = { id: 'live' };
         const host = {
-            _glyphCatchUpStates: new Map([
-                [
-                    'glyph:g1',
-                    { kind: 'rerun-queued', attempts: 0, forceBody: false }
-                ],
-                [
-                    'glyph:g2',
-                    { kind: 'rerun-queued', attempts: 0, forceBody: false }
-                ]
-            ]),
+            _liveSession: liveSession,
+            _glyphCatchUpStates: new Map(),
             _scheduleResidentClosureHydration: jest.fn(),
-            _scheduleGlyphCatchUpRetry: (ids) => scheduled.push(...ids)
+            _scheduleGlyphCatchUpRetry: (ids) => scheduled.push(...ids),
+            _enqueueGlyphCatchUp: (ids) => enqueued.push(...ids)
         };
         const bridge = {
             noteGlyphCatchUpPending: jest.fn(),
             hasSparseWorkingSet: () => false
         };
-        cloudPluginCatchUpMethods._finishGlyphCatchUpSettle.call(host, bridge, [
-            'g1'
-        ]);
-        expect(scheduled).toEqual(['g1', 'g2']);
+        cloudPluginCatchUpMethods._finishGlyphCatchUpSettle.call(
+            host,
+            bridge,
+            ['g1'],
+            ['g1', 'g2']
+        );
+        expect(scheduled).toEqual(['g1']);
+        await Promise.resolve();
+        expect(enqueued).toEqual(['g2']);
     });
 });

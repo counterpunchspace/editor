@@ -3660,15 +3660,16 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
         const plugin = new CloudPlugin();
         const gap = new ClockGapError('glyph:id-a', 'gap', 7, 4, 2);
         const transient = new Error('Live glyph catch-up failed (503)');
-        const catchUpDocuments = jest.fn(async () => {
-            // A collaborator wrote glyph c again while the batch ran.
-            plugin._glyphCatchUpStates.set('glyph:id-c', {
-                kind: 'rerun-queued',
-                attempts: 0,
-                forceBody: false
+        const catchUpDocuments = jest
+            .fn(async (targets) => targets.map((t) => t.documentId))
+            .mockImplementationOnce(async () => {
+                // A collaborator wrote glyph b again while the batch ran.
+                const stateB = plugin._glyphCatchUpStates.get('glyph:id-b');
+                if (stateB?.kind === 'in-flight') {
+                    stateB.rerunAfter = true;
+                }
+                throw gap;
             });
-            throw gap;
-        });
         // The real session attaches each target's outcome to the error.
         const sessionModule = require('../js/cloud-live-session');
         const outcomeSpy = jest
@@ -3715,7 +3716,7 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
             plugin._enqueueGlyphCatchUp(['id-a', 'id-b', 'id-d'], {
                 includeUnloaded: true
             });
-            for (let i = 0; i < 5; i += 1) {
+            for (let i = 0; i < 12; i += 1) {
                 await Promise.resolve();
             }
             // Only the glyph with the gap is marked and surfaced.
@@ -3737,11 +3738,11 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
             );
             // The transient failure is retried, and the again-list drains.
             const retried = retry.mock.calls.flatMap(([ids]) => ids);
-            expect(retried).toEqual(expect.arrayContaining(['id-d', 'id-c']));
+            expect(retried).toEqual(expect.arrayContaining(['id-d']));
             expect(retried).not.toContain('id-a');
             expect(
                 [...plugin._glyphCatchUpStates.values()].filter(
-                    (s) => s.kind === 'in-flight' || s.kind === 'rerun-queued'
+                    (s) => s.kind === 'in-flight'
                 )
             ).toEqual([]);
         } finally {
@@ -5229,7 +5230,8 @@ describe('CloudPlugin Phase B hardening', () => {
             forceBody: false
         });
         plugin._glyphCatchUpStates.set('glyph:id-again', {
-            kind: 'rerun-queued',
+            kind: 'in-flight',
+            rerunAfter: true,
             attempts: 0,
             forceBody: false
         });

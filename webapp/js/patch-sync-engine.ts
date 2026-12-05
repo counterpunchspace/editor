@@ -1731,21 +1731,6 @@ export type HistoryReplaySessionState =
           dependentRollbacks: HistoryReplayDependentRollback[];
       };
 
-export type GlyphCatchUpGuardState =
-    | { kind: 'in-flight' }
-    | { kind: 'pending' }
-    | { kind: 'in-flight-and-pending' };
-
-export type RetiredLayoutForwardState =
-    | { kind: 'idle' }
-    | { kind: 'holding'; docs: Map<string, Y.Doc>; generation: number }
-    | {
-          kind: 'forwarding';
-          docs: Map<string, Y.Doc>;
-          generation: number;
-          scheduled: boolean;
-      };
-
 export class PatchSyncEngine {
     /** Font-core Yjs document (non-glyph fields + glyphOrder). */
     readonly yDoc: Y.Doc;
@@ -1914,10 +1899,8 @@ export class PatchSyncEngine {
      * after it, or both. Their catch-up rows apply to the instance the cursor
      * was read from, so they are never unloaded meanwhile.
      */
-    private readonly _glyphCatchUpGuards = new Map<
-        string,
-        GlyphCatchUpGuardState
-    >();
+    private readonly _glyphCatchUpInFlight = new Set<string>();
+    private readonly _glyphCatchUpPending = new Set<string>();
 
     private _cloudHold = new CloudSendHold({
         minGapMs: APP_SETTINGS.CLOUD_SEND_MIN_GAP_MS,
@@ -2647,35 +2630,27 @@ export class PatchSyncEngine {
      *   `generation` so a concurrent rebase never flips `holding` back to
      *   `forwarding`).
      */
-    private _retiredLayoutForward: RetiredLayoutForwardState = { kind: 'idle' };
-    private _retiredLayoutGeneration = 0;
-
-    /** Public read-only query over the retired-layout forwarding lifecycle. */
-    get retiredLayoutForwardState(): RetiredLayoutForwardState {
-        return this._retiredLayoutForward;
-    }
+    private _retiredLayoutDocs: Map<string, Y.Doc> | null = null;
+    private _retiredLayoutForwarding = false;
+    private _retiredLayoutForwardGeneration = 0;
+    private _retiredLayoutForwardScheduled = false;
 
     private _getRetiredLayoutDocs(): Map<string, Y.Doc> | null {
-        return this._retiredLayoutForward.kind === 'idle'
-            ? null
-            : this._retiredLayoutForward.docs;
+        return this._retiredLayoutDocs;
     }
 
     private _holdRetiredLayoutDoc(documentId: string, doc: Y.Doc): void {
-        const docs =
-            this._retiredLayoutForward.kind === 'idle'
-                ? new Map<string, Y.Doc>()
-                : this._retiredLayoutForward.docs;
-        docs.set(documentId, doc);
-        this._retiredLayoutForward = {
-            kind: 'holding',
-            docs,
-            generation: ++this._retiredLayoutGeneration
-        };
+        if (!this._retiredLayoutDocs) {
+            this._retiredLayoutDocs = new Map<string, Y.Doc>();
+        }
+        this._retiredLayoutDocs.set(documentId, doc);
+        this._retiredLayoutForwarding = false;
+        this._retiredLayoutForwardScheduled = false;
+        this._retiredLayoutForwardGeneration += 1;
     }
 
     private _dropRetiredLayoutDoc(documentId: string): void {
-        const docs = this._getRetiredLayoutDocs();
+        const docs = this._retiredLayoutDocs;
         const doc = docs?.get(documentId);
         if (!docs || !doc) return;
         this._docUpdateUnsubById.get(documentId)?.();
@@ -2684,8 +2659,10 @@ export class PatchSyncEngine {
         this._deleteResidencyToken(documentId);
         doc.destroy();
         if (docs.size === 0) {
-            this._retiredLayoutGeneration += 1;
-            this._retiredLayoutForward = { kind: 'idle' };
+            this._retiredLayoutDocs = null;
+            this._retiredLayoutForwarding = false;
+            this._retiredLayoutForwardScheduled = false;
+            this._retiredLayoutForwardGeneration += 1;
         }
     }
 
@@ -2729,14 +2706,16 @@ export class PatchSyncEngine {
 
     /** Stop holding the old rooms (their late edits were carried over). */
     dropRetiredLayoutDocs(): void {
-        const docs = this._getRetiredLayoutDocs();
+        const docs = this._retiredLayoutDocs;
         if (docs) {
             for (const documentId of [...docs.keys()]) {
                 this._dropRetiredLayoutDoc(documentId);
             }
         }
-        this._retiredLayoutGeneration += 1;
-        this._retiredLayoutForward = { kind: 'idle' };
+        this._retiredLayoutDocs = null;
+        this._retiredLayoutForwarding = false;
+        this._retiredLayoutForwardScheduled = false;
+        this._retiredLayoutForwardGeneration += 1;
     }
 
     /** A room update for an old room: kept there, carried over later. */
@@ -2780,21 +2759,21 @@ export class PatchSyncEngine {
         if (
             this._destroyed ||
             this._readOnlyReason !== null ||
-            this._retiredLayoutForward.kind !== 'forwarding' ||
-            this._retiredLayoutForward.scheduled
+            !this._retiredLayoutForwarding ||
+            this._retiredLayoutForwardScheduled
         ) {
             return;
         }
-        const capturedGen = this._retiredLayoutForward.generation;
-        this._retiredLayoutForward.scheduled = true;
+        const capturedGen = this._retiredLayoutForwardGeneration;
+        this._retiredLayoutForwardScheduled = true;
         queueMicrotask(() => {
             if (
-                this._retiredLayoutForward.kind !== 'forwarding' ||
-                this._retiredLayoutForward.generation !== capturedGen
+                !this._retiredLayoutForwarding ||
+                this._retiredLayoutForwardGeneration !== capturedGen
             ) {
                 return;
             }
-            this._retiredLayoutForward.scheduled = false;
+            this._retiredLayoutForwardScheduled = false;
             if (this._destroyed || this._readOnlyReason !== null) {
                 return;
             }
@@ -2817,18 +2796,15 @@ export class PatchSyncEngine {
         if (this._destroyed || this._readOnlyReason !== null) {
             return 0;
         }
-        if (this._retiredLayoutForward.kind === 'idle') {
+        const retiredDocs = this._retiredLayoutDocs;
+        if (!retiredDocs) {
             return 0;
         }
-        if (this._retiredLayoutForward.kind === 'holding') {
-            this._retiredLayoutForward = {
-                kind: 'forwarding',
-                docs: this._retiredLayoutForward.docs,
-                generation: ++this._retiredLayoutGeneration,
-                scheduled: false
-            };
+        if (!this._retiredLayoutForwarding) {
+            this._retiredLayoutForwarding = true;
+            this._retiredLayoutForwardScheduled = false;
+            this._retiredLayoutForwardGeneration += 1;
         }
-        const retiredDocs = this._retiredLayoutForward.docs;
         const layout = this.roomLayout;
         if (!layout || !retiredDocs.size) {
             return 0;
@@ -4425,7 +4401,6 @@ export class PatchSyncEngine {
         this._deleteResidencyToken(documentId);
         this._appliedGlyphRevisions.delete(glyphId);
         this._glyphRevisionsAwaitingFetch.delete(glyphId);
-        this._lateGlyphRevisionsAwaitingFetch.delete(glyphId);
         this._lastEncodedShardBytes.delete(documentId);
         this._stateLoadedDocumentIds.delete(documentId);
         this._documentsLoadedPendingNotice.delete(documentId);
@@ -4917,6 +4892,7 @@ export class PatchSyncEngine {
                 }
             }
             const blockers = new Set<string>();
+            const isRtl = path[2] === 'kerning_rtl';
             for (const pairKey of changedPairs) {
                 const sep = pairKey.indexOf(':');
                 if (sep <= 0 || sep >= pairKey.length - 1) {
@@ -4924,11 +4900,11 @@ export class PatchSyncEngine {
                 }
                 const firstGlyphs = this._expandKerningOperandGlyphNames(
                     pairKey.slice(0, sep),
-                    'first'
+                    isRtl ? 'second' : 'first'
                 );
                 const secondGlyphs = this._expandKerningOperandGlyphNames(
                     pairKey.slice(sep + 1),
-                    'second'
+                    isRtl ? 'first' : 'second'
                 );
                 if (!firstGlyphs.length || !secondGlyphs.length) {
                     continue;
@@ -5875,20 +5851,75 @@ export class PatchSyncEngine {
         return isCatalogTombstone(catalog, documentId.slice('glyph:'.length));
     }
 
+    isTombstonedGlyphDocument(documentId: string): boolean {
+        return this._isTombstonedGlyphDocument(documentId);
+    }
+
+    private _hasAppliedGlyphRevision(
+        glyphId: string,
+        revision: string
+    ): boolean {
+        if (this._appliedGlyphRevisions.get(glyphId)?.has(revision) === true) {
+            return true;
+        }
+        return this._readGlyphSyncRevision(glyphId) === revision;
+    }
+
+    private _addAwaitingGlyphRevision(glyphId: string, revision: string): void {
+        let awaiting = this._glyphRevisionsAwaitingFetch.get(glyphId);
+        if (!awaiting) {
+            awaiting = new Set<string>();
+            this._glyphRevisionsAwaitingFetch.set(glyphId, awaiting);
+        }
+        awaiting.add(revision);
+    }
+
+    private _deleteAwaitingGlyphRevision(
+        glyphId: string,
+        revision?: string
+    ): void {
+        if (!revision) {
+            this._glyphRevisionsAwaitingFetch.delete(glyphId);
+            return;
+        }
+        const awaiting = this._glyphRevisionsAwaitingFetch.get(glyphId);
+        if (!awaiting) {
+            return;
+        }
+        awaiting.delete(revision);
+        if (awaiting.size === 0) {
+            this._glyphRevisionsAwaitingFetch.delete(glyphId);
+        }
+    }
+
+    private _trackGlyphRevisionAwaitingFetch(
+        glyphId: string,
+        revision: string,
+        skipDeletedFetch: boolean
+    ): void {
+        if (
+            skipDeletedFetch ||
+            (this._hasHeldGlyphDoc(glyphId) &&
+                this._hasAppliedGlyphRevision(glyphId, revision))
+        ) {
+            this._deleteAwaitingGlyphRevision(glyphId, revision);
+        } else {
+            this._addAwaitingGlyphRevision(glyphId, revision);
+        }
+    }
+
     glyphHasCatchUpRevision(documentId: string, revision: string): boolean {
         const glyphId = glyphIdFromDocumentId(documentId);
         if (!glyphId) {
             return false;
         }
-        // A collaborator's write released after a newer one is not here
-        // until a catch-up has brought it, whatever the stamp says.
-        if (this._lateGlyphRevisionsAwaitingFetch.has(glyphId)) {
+        // Any collaborator revision still awaiting fetch (including a late
+        // write released after a newer one or an in-flight multi-part HTTP
+        // publish) is not here until catch-up or live socket delivers it.
+        if (this._glyphRevisionsAwaitingFetch.has(glyphId)) {
             return false;
         }
-        if (this._appliedGlyphRevisions.get(glyphId)?.has(revision) === true) {
-            return true;
-        }
-        return this._readGlyphSyncRevision(glyphId) === revision;
+        return this._hasAppliedGlyphRevision(glyphId, revision);
     }
 
     /** True when this window already has the glyph shard, even if it is not on screen. */
@@ -6083,15 +6114,13 @@ export class PatchSyncEngine {
         if (revision && options?.applied !== false) {
             this._recordAppliedGlyphRevision(glyphId, revision);
         }
-        if (
-            !revision ||
-            this._glyphRevisionsAwaitingFetch.get(glyphId) === revision
-        ) {
+        // A catch-up to the room's tail (current feed head or full socket
+        // sync) brings every row after the cursor, late older writes included.
+        if (!revision || this._glyphRevisionFeed.get(glyphId) === revision) {
             this._glyphRevisionsAwaitingFetch.delete(glyphId);
+        } else {
+            this._deleteAwaitingGlyphRevision(glyphId, revision);
         }
-        // A catch-up to the room's tail, or the glyph's live socket, brings
-        // every row after the cursor, a late older write's included.
-        this._lateGlyphRevisionsAwaitingFetch.delete(glyphId);
     }
 
     private _applyReadyGlyphRevisions(
@@ -6133,23 +6162,11 @@ export class PatchSyncEngine {
                             item.revision
                     ) {
                         if (trackAwaitingFetch) {
-                            if (
-                                skipDeletedFetch ||
-                                (this._hasHeldGlyphDoc(item.glyphId) &&
-                                    this.glyphHasCatchUpRevision(
-                                        documentId,
-                                        item.revision
-                                    ))
-                            ) {
-                                this._lateGlyphRevisionsAwaitingFetch.delete(
-                                    item.glyphId
-                                );
-                            } else {
-                                this._lateGlyphRevisionsAwaitingFetch.set(
-                                    item.glyphId,
-                                    item.revision
-                                );
-                            }
+                            this._trackGlyphRevisionAwaitingFetch(
+                                item.glyphId,
+                                item.revision,
+                                skipDeletedFetch
+                            );
                         }
                         if (!changed.includes(item.glyphId)) {
                             changed.push(item.glyphId);
@@ -6159,7 +6176,10 @@ export class PatchSyncEngine {
                 }
                 this._glyphRevisionFeedArrival.set(item.glyphId, item.arrival);
             }
-            if (this._glyphRevisionFeed.get(item.glyphId) !== item.revision) {
+            const previousFeedRevision = this._glyphRevisionFeed.get(
+                item.glyphId
+            );
+            if (previousFeedRevision !== item.revision) {
                 this._glyphRevisionFeed.set(item.glyphId, item.revision);
                 if (!changed.includes(item.glyphId)) {
                     changed.push(item.glyphId);
@@ -6168,14 +6188,23 @@ export class PatchSyncEngine {
                     if (
                         skipDeletedFetch ||
                         (this._hasHeldGlyphDoc(item.glyphId) &&
-                            this.glyphHasCatchUpRevision(
-                                documentId,
+                            this._hasAppliedGlyphRevision(
+                                item.glyphId,
                                 item.revision
                             ))
                     ) {
-                        this._glyphRevisionsAwaitingFetch.delete(item.glyphId);
+                        if (previousFeedRevision) {
+                            this._deleteAwaitingGlyphRevision(
+                                item.glyphId,
+                                previousFeedRevision
+                            );
+                        }
+                        this._deleteAwaitingGlyphRevision(
+                            item.glyphId,
+                            item.revision
+                        );
                     } else {
-                        this._glyphRevisionsAwaitingFetch.set(
+                        this._addAwaitingGlyphRevision(
                             item.glyphId,
                             item.revision
                         );
@@ -6187,7 +6216,7 @@ export class PatchSyncEngine {
                 trackAwaitingFetch &&
                 !skipDeletedFetch &&
                 this._hasHeldGlyphDoc(item.glyphId) &&
-                !this.glyphHasCatchUpRevision(documentId, item.revision)
+                !this._hasAppliedGlyphRevision(item.glyphId, item.revision)
             ) {
                 // Multi-part HTTP publishes emit the same revision per part;
                 // if an earlier catch-up only saw leading parts before the
@@ -6196,10 +6225,7 @@ export class PatchSyncEngine {
                 if (!changed.includes(item.glyphId)) {
                     changed.push(item.glyphId);
                 }
-                this._glyphRevisionsAwaitingFetch.set(
-                    item.glyphId,
-                    item.revision
-                );
+                this._addAwaitingGlyphRevision(item.glyphId, item.revision);
             }
         }
         if (changed.length || initial) {
@@ -6267,7 +6293,6 @@ export class PatchSyncEngine {
         this._glyphRevisionFeed.clear();
         this._glyphRevisionFeedArrival.clear();
         this._glyphRevisionsAwaitingFetch.clear();
-        this._lateGlyphRevisionsAwaitingFetch.clear();
         this._appliedGlyphRevisions.clear();
         this._ownGlyphRevisions.clear();
         this._clearHeldGlyphRevisions();
@@ -6788,21 +6813,10 @@ export class PatchSyncEngine {
      * whoever asks: its rows apply to the instance the cursor came from.
      */
     noteGlyphCatchUpInFlight(documentId: string, active: boolean): void {
-        const current = this._glyphCatchUpGuards.get(documentId);
         if (active) {
-            if (!current || current.kind === 'in-flight') {
-                this._glyphCatchUpGuards.set(documentId, { kind: 'in-flight' });
-            } else {
-                this._glyphCatchUpGuards.set(documentId, {
-                    kind: 'in-flight-and-pending'
-                });
-            }
-            return;
-        }
-        if (current?.kind === 'in-flight-and-pending') {
-            this._glyphCatchUpGuards.set(documentId, { kind: 'pending' });
-        } else if (current?.kind === 'in-flight') {
-            this._glyphCatchUpGuards.delete(documentId);
+            this._glyphCatchUpInFlight.add(documentId);
+        } else {
+            this._glyphCatchUpInFlight.delete(documentId);
         }
     }
 
@@ -6812,44 +6826,36 @@ export class PatchSyncEngine {
      * unloaded either.
      */
     noteGlyphCatchUpPending(documentId: string, pending: boolean): void {
-        const current = this._glyphCatchUpGuards.get(documentId);
         if (pending) {
-            if (!current || current.kind === 'pending') {
-                this._glyphCatchUpGuards.set(documentId, { kind: 'pending' });
-            } else {
-                this._glyphCatchUpGuards.set(documentId, {
-                    kind: 'in-flight-and-pending'
-                });
-            }
-            return;
+            this._glyphCatchUpPending.add(documentId);
+        } else {
+            this._glyphCatchUpPending.delete(documentId);
         }
-        if (current?.kind === 'in-flight-and-pending') {
-            this._glyphCatchUpGuards.set(documentId, { kind: 'in-flight' });
-        } else if (current?.kind === 'pending') {
-            this._glyphCatchUpGuards.delete(documentId);
-        }
-    }
-
-    /** Current catch-up unload-guard state for `documentId`, or undefined when idle. */
-    getGlyphCatchUpGuardState(
-        documentId: string
-    ): GlyphCatchUpGuardState | undefined {
-        return this._glyphCatchUpGuards.get(documentId);
     }
 
     /** Number of glyph documents currently guarded from unload by catch-ups. */
     get glyphCatchUpGuardCount(): number {
-        return this._glyphCatchUpGuards.size;
+        let count = this._glyphCatchUpInFlight.size;
+        for (const id of this._glyphCatchUpPending) {
+            if (!this._glyphCatchUpInFlight.has(id)) {
+                count += 1;
+            }
+        }
+        return count;
     }
 
     /** True while the glyph document has a catch-up running or queued. */
     hasGlyphCatchUp(documentId: string): boolean {
-        return this._glyphCatchUpGuards.has(documentId);
+        return (
+            this._glyphCatchUpInFlight.has(documentId) ||
+            this._glyphCatchUpPending.has(documentId)
+        );
     }
 
     /** The cloud session ended: no catch-up runs or waits any more. */
     clearGlyphCatchUps(): void {
-        this._glyphCatchUpGuards.clear();
+        this._glyphCatchUpInFlight.clear();
+        this._glyphCatchUpPending.clear();
     }
 
     /**
@@ -7608,14 +7614,8 @@ export class PatchSyncEngine {
     }
 
     private _pendingDestroyedGlyphIds = new Set<string>();
-    /** Collaborator revisions per glyph id that no catch-up has confirmed yet. */
-    private _glyphRevisionsAwaitingFetch = new Map<string, string>();
-    /**
-     * Collaborator revisions released after a newer one of the same glyph
-     * (held for their commit's siblings): the feed keeps the newer token,
-     * but the write still has to be fetched.
-     */
-    private _lateGlyphRevisionsAwaitingFetch = new Map<string, string>();
+    /** Collaborator revisions per glyph id (latest or late) awaiting fetch. */
+    private _glyphRevisionsAwaitingFetch = new Map<string, Set<string>>();
     /**
      * Bounded per-glyph set of revision tokens already applied to this
      * window's glyph Y.Doc (via live socket or catch-up envelopes).
@@ -7651,12 +7651,7 @@ export class PatchSyncEngine {
                 applied.delete(oldest);
             }
         }
-        if (this._glyphRevisionsAwaitingFetch.get(glyphId) === revision) {
-            this._glyphRevisionsAwaitingFetch.delete(glyphId);
-        }
-        if (this._lateGlyphRevisionsAwaitingFetch.get(glyphId) === revision) {
-            this._lateGlyphRevisionsAwaitingFetch.delete(glyphId);
-        }
+        this._deleteAwaitingGlyphRevision(glyphId, revision);
     }
 
     private _recordAppliedGlyphRevisionsFromMessages(
@@ -7705,7 +7700,6 @@ export class PatchSyncEngine {
         this._retiredGlyphIdByName.set(glyphName, glyphId);
         this._pendingDestroyedGlyphIds.add(glyphId);
         this._glyphRevisionsAwaitingFetch.delete(glyphId);
-        this._lateGlyphRevisionsAwaitingFetch.delete(glyphId);
     }
 
     private _flushDestroyedGlyphDocs(): void {
@@ -8689,7 +8683,10 @@ export class PatchSyncEngine {
             try {
                 for (const { glyphId, glyphName, glyphJson } of items) {
                     const documentId = glyphDocumentId(glyphId);
-                    if (this._hasHeldGlyphDoc(glyphId)) {
+                    if (
+                        this._hasHeldGlyphDoc(glyphId) ||
+                        this._isTombstonedGlyphDocument(documentId)
+                    ) {
                         continue;
                     }
                     sanitizeGlyphEmptyReferenceComponents(glyphJson);
@@ -9926,7 +9923,8 @@ export class PatchSyncEngine {
         this._readOnlyChangedListeners.clear();
         this._stateLoadedDocumentIds.clear();
         this._documentResidencyTokens.clear();
-        this._glyphCatchUpGuards.clear();
+        this._glyphCatchUpInFlight.clear();
+        this._glyphCatchUpPending.clear();
         this._fontJson = null;
         this._changeLog = [];
         this._stationIdByHistoryEntryId.clear();
@@ -12945,7 +12943,7 @@ export class PatchSyncEngine {
         if (
             this._readOnlyReason === null &&
             !this._destroyed &&
-            this._retiredLayoutForward.kind === 'forwarding'
+            this._retiredLayoutForwarding
         ) {
             this._scheduleRetiredForward();
         }

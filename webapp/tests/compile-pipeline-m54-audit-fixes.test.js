@@ -219,7 +219,8 @@ describe('Cycle 54 compile-pipeline fixes (CM-1, CM-2, FG-3)', () => {
             resolveSecond();
             await waiter;
             expect(done).toBe(true);
-            expect(fc.docSyncChainState.kind).toBe('idle');
+            expect(fc.hasPendingWorkerDocumentSync()).toBe(false);
+            expect(fc._docSyncTail).toBeNull();
         });
 
         test('awaitWorkerCacheUpdate drains a second cache update chained while awaiting the first', async () => {

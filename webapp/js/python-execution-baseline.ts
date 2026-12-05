@@ -8,20 +8,38 @@ function segmentsOf(path: string): string[] {
     return path.split('/').filter((segment) => segment.length > 0);
 }
 
+function findKeyedArrayIndex(items: unknown[], segment: string): number {
+    return items.findIndex(
+        (item) =>
+            !!item &&
+            typeof item === 'object' &&
+            ((item as { name?: unknown }).name === segment ||
+                (item as { id?: unknown }).id === segment)
+    );
+}
+
+function parseArrayIndex(segment: string, length: number): number {
+    const index = Number(segment);
+    if (
+        Number.isInteger(index) &&
+        String(index) === segment &&
+        index >= 0 &&
+        index < length
+    ) {
+        return index;
+    }
+    return -1;
+}
+
 function child(
     current: unknown,
     segment: string
 ): { found: boolean; value: unknown } {
     if (Array.isArray(current)) {
-        const named = current.find(
-            (item) =>
-                !!item &&
-                typeof item === 'object' &&
-                (item as { name?: unknown }).name === segment
-        );
-        if (named) return { found: true, value: named };
-        const index = Number(segment);
-        if (Number.isInteger(index) && index >= 0 && index < current.length) {
+        const keyedIndex = findKeyedArrayIndex(current, segment);
+        if (keyedIndex >= 0) return { found: true, value: current[keyedIndex] };
+        const index = parseArrayIndex(segment, current.length);
+        if (index >= 0) {
             return { found: true, value: current[index] };
         }
         return { found: false, value: undefined };
@@ -66,24 +84,23 @@ function writePath(root: unknown, segments: string[], value: unknown): boolean {
     }
     const leaf = segments[segments.length - 1];
     if (Array.isArray(current)) {
-        const index = Number(leaf);
-        if (
-            Number.isInteger(index) &&
-            String(index) === leaf &&
-            index >= 0 &&
-            index < current.length
-        ) {
+        const keyedIndex = findKeyedArrayIndex(current, leaf);
+        if (keyedIndex >= 0) {
+            current[keyedIndex] = value;
+            return true;
+        }
+        const index = parseArrayIndex(leaf, current.length);
+        if (index >= 0) {
             current[index] = value;
             return true;
         }
-        const namedIndex = current.findIndex(
-            (item) =>
-                !!item &&
-                typeof item === 'object' &&
-                (item as { name?: unknown }).name === leaf
-        );
-        if (namedIndex >= 0) {
-            current[namedIndex] = value;
+        if (
+            value &&
+            typeof value === 'object' &&
+            ((value as { name?: unknown }).name === leaf ||
+                (value as { id?: unknown }).id === leaf)
+        ) {
+            current.push(value);
             return true;
         }
         return false;
@@ -102,7 +119,14 @@ function deletePath(root: unknown, segments: string[]): boolean {
         current = next.value;
     }
     const leaf = segments[segments.length - 1];
-    if (Array.isArray(current)) return false;
+    if (Array.isArray(current)) {
+        const keyedIndex = findKeyedArrayIndex(current, leaf);
+        if (keyedIndex >= 0) {
+            current.splice(keyedIndex, 1);
+            return true;
+        }
+        return false;
+    }
     if (!current || typeof current !== 'object') return false;
     if (!Object.prototype.hasOwnProperty.call(current, leaf)) return false;
     delete (current as Record<string, unknown>)[leaf];

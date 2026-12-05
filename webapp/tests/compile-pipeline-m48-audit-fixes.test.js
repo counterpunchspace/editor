@@ -198,7 +198,7 @@ describe('Cycle 48 compile-pipeline audit fixes', () => {
                 seedReplaceEpoch + 1
             );
             expect(fc.hasQueuedWorkerDocumentReplace('glyph:g1')).toBe(false);
-            expect(fc.replaceFlushState.kind).toBe('idle');
+            expect(fc.isReplaceFlushing).toBe(false);
 
             // Stale seedYdoc fails — must NOT poison the fenced storeFontJson!
             fc.handleWorkerMessage({
@@ -266,25 +266,19 @@ describe('Cycle 48 compile-pipeline audit fixes', () => {
                 checkAndSchedule: jest.fn()
             };
 
-            expect(compiledEditFunnel.getDeferredFullCompileState().kind).toBe(
-                'idle'
-            );
+            expect(compiledEditFunnel.isDeferredFullCompileArmed()).toBe(false);
 
             await compiledEditFunnel.processCommittedEdit(
                 'keyboard-kerning',
                 'kerning-value'
             );
-            const armed = compiledEditFunnel.getDeferredFullCompileState();
-            expect(armed.kind).toBe('armed');
-            expect(armed.font).toBe(fontA);
+            expect(compiledEditFunnel.isDeferredFullCompileArmed()).toBe(true);
 
             // Switch to fontB before the 500ms timer fires.
             window.fontManager.currentFont = fontB;
             jest.advanceTimersByTime(600);
 
-            expect(compiledEditFunnel.getDeferredFullCompileState().kind).toBe(
-                'idle'
-            );
+            expect(compiledEditFunnel.isDeferredFullCompileArmed()).toBe(false);
             expect(
                 fontB.requestRecompileWithoutDataChange
             ).not.toHaveBeenCalled();
@@ -313,15 +307,11 @@ describe('Cycle 48 compile-pipeline audit fixes', () => {
                 'keyboard-kerning',
                 'kerning-value'
             );
-            expect(compiledEditFunnel.getDeferredFullCompileState().kind).toBe(
-                'armed'
-            );
+            expect(compiledEditFunnel.isDeferredFullCompileArmed()).toBe(true);
 
             jest.advanceTimersByTime(550);
             // Still armed (postponed) and did not fire deferred-full yet.
-            expect(compiledEditFunnel.getDeferredFullCompileState().kind).toBe(
-                'armed'
-            );
+            expect(compiledEditFunnel.isDeferredFullCompileArmed()).toBe(true);
             expect(
                 fontA.requestRecompileWithoutDataChange
             ).toHaveBeenCalledTimes(1);
@@ -329,9 +319,7 @@ describe('Cycle 48 compile-pipeline audit fixes', () => {
             // Settle interaction; next timer fires deferred-full.
             window.glyphCanvas.hasActiveLiveKerningPreview = () => false;
             jest.advanceTimersByTime(550);
-            expect(compiledEditFunnel.getDeferredFullCompileState().kind).toBe(
-                'idle'
-            );
+            expect(compiledEditFunnel.isDeferredFullCompileArmed()).toBe(false);
             expect(
                 fontA.requestRecompileWithoutDataChange
             ).toHaveBeenCalledTimes(2);

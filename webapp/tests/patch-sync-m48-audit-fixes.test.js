@@ -73,14 +73,16 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
     });
 
     describe('SY-1: revision awaiting-fetch cleanup & held-revision timer cancellation', () => {
-        test('unloading a clean glyph clears awaiting-fetch and late-awaiting-fetch maps', () => {
+        test('unloading a clean glyph clears awaiting-fetch map', () => {
             const engine = makeEngine(['A', 'B']);
             try {
                 const glyphIdB = engine._glyphIdByName.get('B');
                 expect(glyphIdB).toBeTruthy();
 
-                engine._glyphRevisionsAwaitingFetch.set(glyphIdB, 'rev-2');
-                engine._lateGlyphRevisionsAwaitingFetch.set(glyphIdB, 'rev-1');
+                engine._glyphRevisionsAwaitingFetch.set(
+                    glyphIdB,
+                    new Set(['rev-2', 'rev-1'])
+                );
                 engine._documentsLoadedPendingNotice.add(`glyph:${glyphIdB}`);
 
                 const unloaded = engine.unloadCleanGlyphDocuments(
@@ -92,9 +94,6 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                     false
                 );
                 expect(
-                    engine._lateGlyphRevisionsAwaitingFetch.has(glyphIdB)
-                ).toBe(false);
-                expect(
                     engine._documentsLoadedPendingNotice.has(
                         `glyph:${glyphIdB}`
                     )
@@ -104,23 +103,23 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
             }
         });
 
-        test('_recordAppliedGlyphRevision clears matching late-awaiting-fetch revision', () => {
+        test('_recordAppliedGlyphRevision clears matching awaiting-fetch revision', () => {
             const engine = makeEngine(['A']);
             try {
                 const glyphIdA = engine._glyphIdByName.get('A');
                 const docIdA = `glyph:${glyphIdA}`;
-                engine._lateGlyphRevisionsAwaitingFetch.set(
+                engine._glyphRevisionsAwaitingFetch.set(
                     glyphIdA,
-                    'rev-late'
+                    new Set(['rev-late'])
                 );
                 expect(engine.glyphHasCatchUpRevision(docIdA, 'rev-late')).toBe(
                     false
                 );
 
                 engine._recordAppliedGlyphRevision(glyphIdA, 'rev-late');
-                expect(
-                    engine._lateGlyphRevisionsAwaitingFetch.has(glyphIdA)
-                ).toBe(false);
+                expect(engine._glyphRevisionsAwaitingFetch.has(glyphIdA)).toBe(
+                    false
+                );
                 expect(engine.glyphHasCatchUpRevision(docIdA, 'rev-late')).toBe(
                     true
                 );
@@ -129,13 +128,15 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
             }
         });
 
-        test('initFromJson and reset clear awaiting-fetch maps and cancel held revision timers', () => {
+        test('initFromJson and reset clear awaiting-fetch map and cancel held revision timers', () => {
             jest.useFakeTimers();
             const engine = makeEngine(['A', 'B']);
             try {
                 const glyphIdA = engine._glyphIdByName.get('A');
-                engine._glyphRevisionsAwaitingFetch.set(glyphIdA, 'rev-1');
-                engine._lateGlyphRevisionsAwaitingFetch.set(glyphIdA, 'rev-0');
+                engine._glyphRevisionsAwaitingFetch.set(
+                    glyphIdA,
+                    new Set(['rev-1', 'rev-0'])
+                );
                 // Enqueue part 1 of a 2-glyph commit so a hold timer is armed.
                 engine.applyGlyphRevisionFeed(
                     [{ glyphId: glyphIdA, revision: 'win1:1/1-2' }],
@@ -145,7 +146,6 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
 
                 engine.initFromJson(makeFontJson(['A']));
                 expect(engine._glyphRevisionsAwaitingFetch.size).toBe(0);
-                expect(engine._lateGlyphRevisionsAwaitingFetch.size).toBe(0);
                 expect(engine._heldGlyphRevisions.size).toBe(0);
 
                 // Advancing timers must not replay the cancelled commit hold.
@@ -154,8 +154,10 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
 
                 // Repeat check for reset().
                 const nextIdA = engine._glyphIdByName.get('A');
-                engine._glyphRevisionsAwaitingFetch.set(nextIdA, 'rev-9');
-                engine._lateGlyphRevisionsAwaitingFetch.set(nextIdA, 'rev-8');
+                engine._glyphRevisionsAwaitingFetch.set(
+                    nextIdA,
+                    new Set(['rev-9', 'rev-8'])
+                );
                 engine.applyGlyphRevisionFeed(
                     [{ glyphId: nextIdA, revision: 'win2:1/1-2' }],
                     { initial: false }
@@ -164,7 +166,6 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
 
                 engine.reset();
                 expect(engine._glyphRevisionsAwaitingFetch.size).toBe(0);
-                expect(engine._lateGlyphRevisionsAwaitingFetch.size).toBe(0);
                 expect(engine._heldGlyphRevisions.size).toBe(0);
                 jest.advanceTimersByTime(5000);
                 expect(engine._glyphRevisionFeed.size).toBe(0);
@@ -184,9 +185,11 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                     [{ glyphId: glyphIdA, revision: 'collab:1' }],
                     { initial: false, hold: false }
                 );
-                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)).toBe(
-                    'collab:1'
-                );
+                expect(
+                    engine._glyphRevisionsAwaitingFetch
+                        .get(glyphIdA)
+                        ?.has('collab:1')
+                ).toBe(true);
 
                 // 2. Relayed catch-up advances the glyph Y.Doc straight to R2.
                 docA.transact(() => {
@@ -197,9 +200,11 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 }, 'system-remote');
                 engine._recordAppliedGlyphRevision(glyphIdA, 'collab:2');
                 // R1 is still pinned because liveToken is R2 !== R1.
-                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)).toBe(
-                    'collab:1'
-                );
+                expect(
+                    engine._glyphRevisionsAwaitingFetch
+                        .get(glyphIdA)
+                        ?.has('collab:1')
+                ).toBe(true);
 
                 // 3. When R2 arrives in the revision feed and is already in the doc,
                 //    the superseded R1 entry is cleared.
@@ -213,9 +218,9 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
 
                 // 4. If a late older revision is still pending fetch, a newer feed
                 //    revision must NOT clear awaiting-fetch prematurely.
-                engine._lateGlyphRevisionsAwaitingFetch.set(
+                engine._glyphRevisionsAwaitingFetch.set(
                     glyphIdA,
-                    'collab:0'
+                    new Set(['collab:0'])
                 );
                 docA.transact(() => {
                     docA.getMap(GLYPH_SYNC_MAP_KEY).set(
@@ -227,9 +232,11 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                     [{ glyphId: glyphIdA, revision: 'collab:3' }],
                     { initial: false, hold: false }
                 );
-                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)).toBe(
-                    'collab:3'
-                );
+                expect(
+                    engine._glyphRevisionsAwaitingFetch
+                        .get(glyphIdA)
+                        ?.has('collab:0')
+                ).toBe(true);
             } finally {
                 engine.destroy();
             }
@@ -274,16 +281,17 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 );
                 expect(observed).toContain(glyphIdA);
                 expect(engine._glyphRevisionsAwaitingFetch.size).toBe(0);
-                expect(engine._lateGlyphRevisionsAwaitingFetch.size).toBe(0);
 
                 // Main window default (`trackAwaitingFetch: true`) still tracks it.
                 engine.applyGlyphRevisionFeed(
                     [{ glyphId: glyphIdA, revision: 'collab:22/22-24' }],
                     { initial: false, hold: false }
                 );
-                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)).toBe(
-                    'collab:22/22-24'
-                );
+                expect(
+                    engine._glyphRevisionsAwaitingFetch
+                        .get(glyphIdA)
+                        ?.has('collab:22/22-24')
+                ).toBe(true);
             } finally {
                 window.windowRole = prevWindowRole;
                 ws.destroy();
@@ -303,7 +311,10 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 };
 
                 // Empty A's glyph map (simulating local deletion on M) via _removeGlyphDoc.
-                engine._glyphRevisionsAwaitingFetch.set(glyphIdA, 'old:1');
+                engine._glyphRevisionsAwaitingFetch.set(
+                    glyphIdA,
+                    new Set(['old:1'])
+                );
                 engine._removeGlyphDoc('A');
                 expect(engine._glyphRevisionsAwaitingFetch.has(glyphIdA)).toBe(
                     false
@@ -325,9 +336,11 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                     [{ glyphId: glyphIdB, revision: 'collab-del:2' }],
                     { initial: false, hold: false }
                 );
-                expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdB)).toBe(
-                    'collab-del:2'
-                );
+                expect(
+                    engine._glyphRevisionsAwaitingFetch
+                        .get(glyphIdB)
+                        ?.has('collab-del:2')
+                ).toBe(true);
             } finally {
                 engine.destroy();
             }
@@ -338,13 +351,10 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
             try {
                 const glyphIdA = engine._glyphIdByName.get('A');
                 const docIdA = `glyph:${glyphIdA}`;
+                engine._glyphRevisionFeed.set(glyphIdA, 'resurrect:60');
                 engine._glyphRevisionsAwaitingFetch.set(
                     glyphIdA,
-                    'resurrect:60'
-                );
-                engine._lateGlyphRevisionsAwaitingFetch.set(
-                    glyphIdA,
-                    'resurrect:59'
+                    new Set(['resurrect:60', 'resurrect:59'])
                 );
 
                 // Skipped as 'deleted' before catalog gen 2 clears tombstone:
@@ -355,9 +365,6 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 expect(engine._glyphRevisionsAwaitingFetch.has(glyphIdA)).toBe(
                     false
                 );
-                expect(
-                    engine._lateGlyphRevisionsAwaitingFetch.has(glyphIdA)
-                ).toBe(false);
                 expect(
                     engine.glyphHasCatchUpRevision(docIdA, 'resurrect:60')
                 ).toBe(false);
@@ -487,34 +494,26 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
             }
         });
 
-        test('unified GlyphCatchUpGuardState transitions cleanly across in-flight and pending', () => {
+        test('catch-up unload guards transition cleanly across in-flight and pending', () => {
             const engine = makeEngine(['A']);
             try {
                 const docId = 'glyph:g1';
                 expect(engine.hasGlyphCatchUp(docId)).toBe(false);
-                expect(engine.getGlyphCatchUpGuardState(docId)).toBeUndefined();
                 expect(engine.glyphCatchUpGuardCount).toBe(0);
 
                 engine.noteGlyphCatchUpInFlight(docId, true);
-                expect(engine.getGlyphCatchUpGuardState(docId)).toEqual({
-                    kind: 'in-flight'
-                });
                 expect(engine.hasGlyphCatchUp(docId)).toBe(true);
                 expect(engine.glyphCatchUpGuardCount).toBe(1);
 
                 engine.noteGlyphCatchUpPending(docId, true);
-                expect(engine.getGlyphCatchUpGuardState(docId)).toEqual({
-                    kind: 'in-flight-and-pending'
-                });
+                expect(engine.hasGlyphCatchUp(docId)).toBe(true);
+                expect(engine.glyphCatchUpGuardCount).toBe(1);
 
                 engine.noteGlyphCatchUpInFlight(docId, false);
-                expect(engine.getGlyphCatchUpGuardState(docId)).toEqual({
-                    kind: 'pending'
-                });
                 expect(engine.hasGlyphCatchUp(docId)).toBe(true);
+                expect(engine.glyphCatchUpGuardCount).toBe(1);
 
                 engine.noteGlyphCatchUpPending(docId, false);
-                expect(engine.getGlyphCatchUpGuardState(docId)).toBeUndefined();
                 expect(engine.hasGlyphCatchUp(docId)).toBe(false);
                 expect(engine.glyphCatchUpGuardCount).toBe(0);
 
@@ -528,7 +527,7 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
     });
 
     describe('SY-4: WindowSync explicit snapshot-send & flush states + _stopDocument take-back drain', () => {
-        test('snapshotSendState transitions idle -> sending -> idle across serialized sends', async () => {
+        test('_snapshotSendTail tracks active serialized sends and clears to null on idle', async () => {
             const engine = makeEngine(['A']);
             const ws = new WindowSync(engine, 'test-m48-channel');
             let releaseFirst;
@@ -540,18 +539,18 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 .mockImplementationOnce(() => firstGate)
                 .mockImplementationOnce(() => Promise.resolve());
             try {
-                expect(ws.snapshotSendState.kind).toBe('idle');
+                expect(ws._snapshotSendTail).toBeNull();
                 const p1 = ws.sendFullStateSnapshot();
-                expect(ws.snapshotSendState.kind).toBe('sending');
+                expect(ws._snapshotSendTail).not.toBeNull();
 
                 const p2 = ws.sendFullStateSnapshot();
-                expect(ws.snapshotSendState.kind).toBe('sending');
+                expect(ws._snapshotSendTail).not.toBeNull();
 
                 releaseFirst();
                 await Promise.all([p1, p2]);
-                // Allow trailing `.then` microtask to transition to idle.
+                // Allow trailing `.then` microtask to clear _snapshotSendTail.
                 await Promise.resolve();
-                expect(ws.snapshotSendState.kind).toBe('idle');
+                expect(ws._snapshotSendTail).toBeNull();
                 expect(emitSpy).toHaveBeenCalledTimes(2);
             } finally {
                 emitSpy.mockRestore();
@@ -560,41 +559,33 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
             }
         });
 
-        test('outboundFlushState and inboundFlushState expose explicit unions and compatibility projections', () => {
+        test('_outboundQueue/_outboundFlushScheduled and _inboundQueue/_inboundFlushScheduled track flush state', () => {
             const engine = makeEngine(['A']);
             const ws = new WindowSync(engine, 'test-m48-flush');
             try {
-                expect(ws.outboundFlushState).toEqual({
-                    kind: 'idle',
-                    queue: []
-                });
-                expect(ws.inboundFlushState).toEqual({
-                    kind: 'idle',
-                    queue: []
-                });
+                expect(ws._outboundFlushScheduled).toBe(false);
+                expect(ws._outboundQueue).toEqual([]);
+                expect(ws._inboundFlushScheduled).toBe(false);
+                expect(ws._inboundQueue).toEqual([]);
 
-                ws._outboundFlush = {
-                    kind: 'scheduled',
-                    queue: [
-                        { update: new Uint8Array([1]), documentId: 'font-core' }
-                    ]
-                };
-                expect(ws.outboundFlushState.kind).toBe('scheduled');
-                expect(ws.outboundFlushState.queue).toHaveLength(1);
+                ws._outboundFlushScheduled = true;
+                ws._outboundQueue = [
+                    { update: new Uint8Array([1]), documentId: 'font-core' }
+                ];
+                expect(ws._outboundFlushScheduled).toBe(true);
+                expect(ws._outboundQueue).toHaveLength(1);
 
-                ws._inboundFlush = {
-                    kind: 'scheduled',
-                    queue: [
-                        {
-                            type: 'yjs-update',
-                            updates: [],
-                            windowId: 'other',
-                            sessionId: 's1'
-                        }
-                    ]
-                };
-                expect(ws.inboundFlushState.kind).toBe('scheduled');
-                expect(ws.inboundFlushState.queue).toHaveLength(1);
+                ws._inboundFlushScheduled = true;
+                ws._inboundQueue = [
+                    {
+                        type: 'yjs-update',
+                        updates: [],
+                        windowId: 'other',
+                        sessionId: 's1'
+                    }
+                ];
+                expect(ws._inboundFlushScheduled).toBe(true);
+                expect(ws._inboundQueue).toHaveLength(1);
             } finally {
                 ws.destroy();
                 engine.destroy();
@@ -635,8 +626,10 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 const glyphIdB = engine._glyphIdByName.get('B');
                 const docIdB = `glyph:${glyphIdB}`;
                 engine._lastEncodedShardBytes.set(docIdB, 123);
-                engine._glyphRevisionsAwaitingFetch.set(glyphIdB, 'rev-1');
-                engine._lateGlyphRevisionsAwaitingFetch.set(glyphIdB, 'rev-0');
+                engine._glyphRevisionsAwaitingFetch.set(
+                    glyphIdB,
+                    new Set(['rev-1', 'rev-0'])
+                );
 
                 engine._rollbackCreatedGlyphDoc(glyphIdB, 'B');
                 expect(engine.getGlyphShardState(glyphIdB)).toBeUndefined();
@@ -644,9 +637,6 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 expect(engine._glyphRevisionsAwaitingFetch.has(glyphIdB)).toBe(
                     false
                 );
-                expect(
-                    engine._lateGlyphRevisionsAwaitingFetch.has(glyphIdB)
-                ).toBe(false);
             } finally {
                 engine.destroy();
             }

@@ -249,7 +249,7 @@ describe('FontManager saveDrawingData', () => {
         };
 
         originalFontCompilationInitialized = fontCompilation.isInitialized;
-        originalLastStoredFontJson = fontCompilation._storeFontJsonState;
+        originalLastStoredFontJson = fontCompilation._lastStoredFontFingerprint;
         fontCompilation.isInitialized = true;
         sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
@@ -270,7 +270,8 @@ describe('FontManager saveDrawingData', () => {
         fontManager.scheduleFullCompileDebounce =
             originalScheduleFullCompileDebounce;
         fontCompilation.isInitialized = originalFontCompilationInitialized;
-        fontCompilation._storeFontJsonState = originalLastStoredFontJson;
+        fontCompilation._lastStoredFontFingerprint = originalLastStoredFontJson;
+        fontCompilation._storeFontJsonInFlight = null;
         delete window.autoCompileManager;
     });
 
@@ -357,7 +358,8 @@ describe('FontManager saveDrawingData', () => {
 
         expect(freeDrawing).toBeDefined();
         expect(freeDrawing.location).toEqual({ wght: 155, KSHD: 0, SWSH: 0 });
-        expect(fontCompilation.storeFontJsonState.kind).toBe('idle');
+        expect(fontCompilation._lastStoredFontFingerprint).toBeNull();
+        expect(fontCompilation._storeFontJsonInFlight).toBeNull();
         const editedDrawingData = {
             ...cloneJson(freeDrawing),
             location: undefined,
@@ -1205,14 +1207,9 @@ describe('FontManager saveDrawingData', () => {
         const glyphChangedHandler = jest.fn();
         const drawingId = '1FA54028-AD2E-4209-AA7B-72DF2DF16264';
 
-        fontCompilation._storeFontJsonState = {
-            kind: 'stored',
-            fingerprint: 'test-fingerprint'
-        };
+        fontCompilation._lastStoredFontFingerprint = 'test-fingerprint';
         const storedFingerprintBefore =
-            fontCompilation.storeFontJsonState.kind === 'stored'
-                ? fontCompilation.storeFontJsonState.fingerprint
-                : null;
+            fontCompilation._lastStoredFontFingerprint;
         window.addEventListener('glyphChanged', glyphChangedHandler);
 
         try {
@@ -1225,11 +1222,9 @@ describe('FontManager saveDrawingData', () => {
         expect(syncSpy).not.toHaveBeenCalled();
         expect(sendMessageSpy).not.toHaveBeenCalled();
         expect(storedFingerprintBefore).not.toBeNull();
-        expect(
-            fontCompilation.storeFontJsonState.kind === 'stored'
-                ? fontCompilation.storeFontJsonState.fingerprint
-                : null
-        ).toBe(storedFingerprintBefore);
+        expect(fontCompilation._lastStoredFontFingerprint).toBe(
+            storedFingerprintBefore
+        );
         expect(glyphChangedHandler).toHaveBeenCalledTimes(1);
         expect(glyphChangedHandler.mock.calls[0][0].detail).toEqual({
             glyphName: 'a',
@@ -1363,10 +1358,7 @@ describe('FontManager saveDrawingData', () => {
             .slice(0, 2)
             .map((glyph) => glyph.name);
 
-        fontCompilation._storeFontJsonState = {
-            kind: 'stored',
-            fingerprint: 'test-fingerprint'
-        };
+        fontCompilation._lastStoredFontFingerprint = 'test-fingerprint';
         window.addEventListener('glyphChanged', glyphChangedHandler);
 
         try {
@@ -1548,15 +1540,12 @@ describe('FontManager editing subset inclusion', () => {
             };
         });
         fontManager.workerCacheUpdatePromise = pendingCacheUpdate;
-        fontManager._fusedPreviewOverlayState = {
-            kind: 'staged',
-            overlay: {
-                layerUpdates: [],
-                changedGlyphs: ['a'],
-                nonGlyphChangeHints: [],
-                layerTargets: [],
-                invalidateLayoutClosure: false
-            }
+        fontManager._fusedPreviewOverlay = {
+            layerUpdates: [],
+            changedGlyphs: ['a'],
+            nonGlyphChangeHints: [],
+            layerTargets: [],
+            invalidateLayoutClosure: false
         };
         const submitSpy = jest
             .spyOn(fontManager, 'submitDrawingUpdatesToWorkerPreview')
@@ -1572,9 +1561,7 @@ describe('FontManager editing subset inclusion', () => {
                 layerData: { width: 500, shapes: [] }
             }
         ]);
-        expect(fontManager._fusedPreviewOverlayState).toEqual({
-            kind: 'empty'
-        });
+        expect(fontManager._fusedPreviewOverlay).toBeNull();
         expect(submitSpy).not.toHaveBeenCalled();
 
         releaseCacheUpdate();
@@ -3433,7 +3420,7 @@ describe('FontManager boundary-crossing budget', () => {
     beforeEach(() => {
         originalOpenedFonts = fontManager.openedFonts;
         originalCurrentFontId = fontManager.currentFontId;
-        originalLastStoredFontJson = fontCompilation._storeFontJsonState;
+        originalLastStoredFontJson = fontCompilation._lastStoredFontFingerprint;
 
         const fontData = cloneJson(intermediateFontData);
         const fakeCurrentFont = {
@@ -3463,7 +3450,10 @@ describe('FontManager boundary-crossing budget', () => {
         window.autoCompileManager = { checkAndSchedule: jest.fn() };
 
         fontCompilation.isInitialized = true;
-        fontCompilation._docSyncChainState = { kind: 'idle', epoch: 0 };
+        fontCompilation._docSyncEpoch = 0;
+        fontCompilation._docSyncPendingCount = 0;
+        fontCompilation._docSyncTail = null;
+        fontCompilation._docSyncFailedReason = undefined;
         fontCompilation.setWorkerCacheDocumentReady(true);
         sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
@@ -3501,10 +3491,14 @@ describe('FontManager boundary-crossing budget', () => {
         fontManager.openedFonts = originalOpenedFonts;
         fontManager.currentFontId = originalCurrentFontId;
         fontCompilation.isInitialized = true;
-        fontCompilation._storeFontJsonState = originalLastStoredFontJson;
+        fontCompilation._lastStoredFontFingerprint = originalLastStoredFontJson;
+        fontCompilation._storeFontJsonInFlight = null;
         fontManager.resetWorkerMirrorState();
         fontCompilation.setWorkerCacheDocumentReady(true);
-        fontCompilation._docSyncChainState = { kind: 'idle', epoch: 0 };
+        fontCompilation._docSyncEpoch = 0;
+        fontCompilation._docSyncPendingCount = 0;
+        fontCompilation._docSyncTail = null;
+        fontCompilation._docSyncFailedReason = undefined;
         delete window.autoCompileManager;
     });
 
@@ -3827,7 +3821,10 @@ describe('FontManager boundary-crossing budget', () => {
         delete window.patchSyncEngine;
         fontManager.resetWorkerMirrorState();
         fontCompilation.isInitialized = true;
-        fontCompilation._docSyncChainState = { kind: 'idle', epoch: 0 };
+        fontCompilation._docSyncEpoch = 0;
+        fontCompilation._docSyncPendingCount = 0;
+        fontCompilation._docSyncTail = null;
+        fontCompilation._docSyncFailedReason = undefined;
         seedWorkerYDocFromStateSpy.mockClear();
 
         let resolveSend;
@@ -5057,7 +5054,7 @@ describe('FontManager handleNewFont', () => {
         originalCurrentFontModel = window.currentFontModel;
         originalPluginRegistry = window.pluginRegistry;
         originalFontCompilationInitialized = fontCompilation.isInitialized;
-        originalLastStoredFontJson = fontCompilation._storeFontJsonState;
+        originalLastStoredFontJson = fontCompilation._lastStoredFontFingerprint;
         originalCloudPlugin = window.cloudPlugin;
 
         // Provide a mock pluginRegistry so the disk plugin lookup works
@@ -5111,7 +5108,8 @@ describe('FontManager handleNewFont', () => {
         window.currentFontModel = originalCurrentFontModel;
         window.pluginRegistry = originalPluginRegistry;
         fontCompilation.isInitialized = originalFontCompilationInitialized;
-        fontCompilation._storeFontJsonState = originalLastStoredFontJson;
+        fontCompilation._lastStoredFontFingerprint = originalLastStoredFontJson;
+        fontCompilation._storeFontJsonInFlight = null;
         window.cloudPlugin = originalCloudPlugin;
         delete window.patchSyncEngine;
     });
@@ -6313,19 +6311,13 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
     });
 
     test('clearPendingFusedPreviewOverlay drops staged overlay without touching worker', () => {
-        fontManager._fusedPreviewOverlayState = {
-            kind: 'staged',
-            overlay: staleOverlay()
-        };
+        fontManager._fusedPreviewOverlay = staleOverlay();
         fontManager.clearPendingFusedPreviewOverlay();
-        expect(fontManager.fusedPreviewOverlayState).toEqual({ kind: 'empty' });
+        expect(fontManager.hasFusedPreviewOverlay).toBe(false);
     });
 
     test('forwardWorkerYjsUpdate clears stale pendingFusedPreviewOverlay', async () => {
-        fontManager._fusedPreviewOverlayState = {
-            kind: 'staged',
-            overlay: staleOverlay()
-        };
+        fontManager._fusedPreviewOverlay = staleOverlay();
         const sendSpy = jest
             .spyOn(fontManager, 'sendWorkerYjsUpdate')
             .mockResolvedValue(true);
@@ -6339,14 +6331,11 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
         );
 
         expect(sendSpy).toHaveBeenCalled();
-        expect(fontManager.fusedPreviewOverlayState).toEqual({ kind: 'empty' });
+        expect(fontManager.hasFusedPreviewOverlay).toBe(false);
     });
 
     test('reseedWorkerFromBridge clears stale pendingFusedPreviewOverlay', async () => {
-        fontManager._fusedPreviewOverlayState = {
-            kind: 'staged',
-            overlay: staleOverlay()
-        };
+        fontManager._fusedPreviewOverlay = staleOverlay();
         const recoverSpy = jest
             .spyOn(fontManager, 'recoverWorkerCacheFromAuthoritativeState')
             .mockResolvedValue(true);
@@ -6354,14 +6343,11 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
         await fontManager.reseedWorkerFromBridge('test-reseed');
 
         expect(recoverSpy).toHaveBeenCalled();
-        expect(fontManager.fusedPreviewOverlayState).toEqual({ kind: 'empty' });
+        expect(fontManager.hasFusedPreviewOverlay).toBe(false);
     });
 
     test('stageRemoteCascadePreview clears stale pendingFusedPreviewOverlay before staging', async () => {
-        fontManager._fusedPreviewOverlayState = {
-            kind: 'staged',
-            overlay: staleOverlay()
-        };
+        fontManager._fusedPreviewOverlay = staleOverlay();
         const prevInit = fontCompilation.isInitialized;
         jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue({});
         fontCompilation.isInitialized = true;
@@ -6374,9 +6360,7 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
             await fontManager.stageRemoteCascadePreview([
                 { glyphName: 'adieresis.ss01', layerId: 'M1' }
             ]);
-            expect(fontManager.fusedPreviewOverlayState).toEqual({
-                kind: 'empty'
-            });
+            expect(fontManager.hasFusedPreviewOverlay).toBe(false);
         } finally {
             fontCompilation.isInitialized = prevInit;
         }
@@ -6466,17 +6450,14 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
             editType: 'anchor',
             dataFreshnessMode: 'live-drag-worker-preview'
         });
-        fontManager._fusedPreviewOverlayState = {
-            kind: 'staged',
-            overlay: {
-                layerUpdates: [
-                    { glyphName: 'a', layerId: 'M1', layerData: dragDrawing }
-                ],
-                changedGlyphs: ['a'],
-                nonGlyphChangeHints: [],
-                layerTargets: [{ glyphName: 'a', layerId: 'M1' }],
-                invalidateLayoutClosure: false
-            }
+        fontManager._fusedPreviewOverlay = {
+            layerUpdates: [
+                { glyphName: 'a', layerId: 'M1', layerData: dragDrawing }
+            ],
+            changedGlyphs: ['a'],
+            nonGlyphChangeHints: [],
+            layerTargets: [{ glyphName: 'a', layerId: 'M1' }],
+            invalidateLayoutClosure: false
         };
 
         try {

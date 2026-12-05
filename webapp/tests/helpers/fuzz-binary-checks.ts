@@ -517,29 +517,46 @@ export async function collectBinaryFacts(
                 }
                 const { expectLinked } = spec;
                 const problems: string[] = [];
-                const cacheState = w.fontCompilation?.workerDocCacheState;
+                const fc = w.fontCompilation;
+                const cacheState = fc?.workerDocCacheState;
                 if (cacheState && cacheState.kind !== 'ready') {
                     problems.push(`workerDocCacheState=${cacheState.kind}`);
                 }
-                const docSyncChain = w.fontCompilation?.docSyncChainState;
-                if (docSyncChain && docSyncChain.kind !== 'idle') {
-                    problems.push(`docSyncChainState=${docSyncChain.kind}`);
+                if (fc?._docSyncFailedReason !== undefined) {
+                    problems.push('docSyncChainState=failed');
+                } else if (
+                    (fc?._docSyncPendingCount ?? 0) > 0 ||
+                    fc?._docSyncTail != null
+                ) {
+                    problems.push('docSyncChainState=syncing');
+                } else {
+                    const docSyncChain = fc?.docSyncChainState;
+                    if (docSyncChain && docSyncChain.kind !== 'idle') {
+                        problems.push(`docSyncChainState=${docSyncChain.kind}`);
+                    }
                 }
-                const storeFontJson =
-                    w.fontCompilation?.storeFontJsonState ??
-                    w.fontCompilation?._storeFontJsonState;
-                if (storeFontJson && storeFontJson.kind === 'storing') {
-                    problems.push(`storeFontJsonState=${storeFontJson.kind}`);
+                if (fc?._storeFontJsonInFlight != null) {
+                    problems.push('storeFontJsonState=storing');
+                } else {
+                    const storeFontJson =
+                        fc?.storeFontJsonState ?? fc?._storeFontJsonState;
+                    if (storeFontJson && storeFontJson.kind === 'storing') {
+                        problems.push(
+                            `storeFontJsonState=${storeFontJson.kind}`
+                        );
+                    }
                 }
-                const replaceFlush =
-                    w.fontCompilation?.replaceFlushState ??
-                    w.fontCompilation?._replaceFlushState;
-                if (replaceFlush && replaceFlush.kind !== 'idle') {
-                    problems.push(`replaceFlushState=${replaceFlush.kind}`);
+                if (fc?._replaceFlush != null) {
+                    problems.push('replaceFlushState=flushing');
+                } else {
+                    const replaceFlush =
+                        fc?.replaceFlushState ?? fc?._replaceFlushState;
+                    if (replaceFlush && replaceFlush.kind !== 'idle') {
+                        problems.push(`replaceFlushState=${replaceFlush.kind}`);
+                    }
                 }
                 const workerRuntime =
-                    w.fontCompilation?.workerRuntimeState ??
-                    w.fontCompilation?._workerRuntimeState;
+                    fc?.workerRuntimeState ?? fc?._workerRuntimeState;
                 if (workerRuntime && workerRuntime.kind === 'failed') {
                     problems.push(`workerRuntimeState=${workerRuntime.kind}`);
                 }
@@ -560,7 +577,14 @@ export async function collectBinaryFacts(
                                 ?.getDeferredFullCompileState === 'function'
                           ? w.compiledEditFunnel.getDeferredFullCompileState()
                           : null;
-                if (deferredFull && deferredFull.kind !== 'idle') {
+                if (
+                    w.isDeferredFullCompileArmed?.() === true ||
+                    w.compiledEditFunnel?.isDeferredFullCompileArmed?.() ===
+                        true ||
+                    w.compiledEditFunnel?.deferredTimerId != null
+                ) {
+                    problems.push('deferredFullCompile=armed');
+                } else if (deferredFull && deferredFull.kind !== 'idle') {
                     problems.push(`deferredFullCompile=${deferredFull.kind}`);
                 }
                 const bridge = w.patchSyncEngine;
@@ -569,11 +593,21 @@ export async function collectBinaryFacts(
                     if (tx && tx.kind !== 'idle') {
                         problems.push(`patchSync.tx=${tx.kind}`);
                     }
-                    const retired = bridge.retiredLayoutForwardState;
-                    if (retired && retired.kind !== 'idle') {
+                    if (bridge._retiredLayoutForwarding === true) {
                         problems.push(
-                            `patchSync.retiredLayoutForward=${retired.kind}`
+                            'patchSync.retiredLayoutForward=forwarding'
                         );
+                    } else if (bridge._retiredLayoutForwardScheduled === true) {
+                        problems.push(
+                            'patchSync.retiredLayoutForward=scheduled'
+                        );
+                    } else {
+                        const retired = bridge.retiredLayoutForwardState;
+                        if (retired && retired.kind !== 'idle') {
+                            problems.push(
+                                `patchSync.retiredLayoutForward=${retired.kind}`
+                            );
+                        }
                     }
                     const historyReplay = bridge.historyReplaySessionState;
                     if (historyReplay && historyReplay.kind !== 'idle') {
@@ -594,27 +628,19 @@ export async function collectBinaryFacts(
                                   `glyph:${glyphId}`
                               )
                             : true;
-                    const awaitingMap: Map<string, string> | undefined =
+                    const awaitingMap: Map<string, unknown> | undefined =
                         bridge._glyphRevisionsAwaitingFetch;
                     if (awaitingMap && awaitingMap.size > 0) {
-                        const residentAwaiting = [...awaitingMap.keys()].filter(
-                            isResidentGlyph
-                        );
+                        const residentAwaiting = [...awaitingMap.entries()]
+                            .filter(([glyphId, revs]) => {
+                                if (!isResidentGlyph(glyphId)) return false;
+                                if (revs instanceof Set) return revs.size > 0;
+                                return true;
+                            })
+                            .map(([glyphId]) => glyphId);
                         if (residentAwaiting.length > 0) {
                             problems.push(
                                 `patchSync.revisionsAwaitingFetch=${residentAwaiting.length}(${residentAwaiting.slice(0, 3).join(',')})`
-                            );
-                        }
-                    }
-                    const lateAwaitingMap: Map<string, string> | undefined =
-                        bridge._lateGlyphRevisionsAwaitingFetch;
-                    if (lateAwaitingMap && lateAwaitingMap.size > 0) {
-                        const residentLate = [...lateAwaitingMap.keys()].filter(
-                            isResidentGlyph
-                        );
-                        if (residentLate.length > 0) {
-                            problems.push(
-                                `patchSync.lateRevisionsAwaitingFetch=${residentLate.length}(${residentLate.slice(0, 3).join(',')})`
                             );
                         }
                     }
@@ -626,14 +652,18 @@ export async function collectBinaryFacts(
                         }
                     } else {
                         const catchUpsInFlight: number =
-                            bridge._glyphCatchUpsInFlight?.size ?? 0;
+                            bridge._glyphCatchUpInFlight?.size ??
+                            bridge._glyphCatchUpsInFlight?.size ??
+                            0;
                         if (catchUpsInFlight > 0) {
                             problems.push(
                                 `patchSync.catchUpsInFlight=${catchUpsInFlight}`
                             );
                         }
                         const catchUpsPending: number =
-                            bridge._glyphCatchUpsPending?.size ?? 0;
+                            bridge._glyphCatchUpPending?.size ??
+                            bridge._glyphCatchUpsPending?.size ??
+                            0;
                         if (catchUpsPending > 0) {
                             problems.push(
                                 `patchSync.catchUpsPending=${catchUpsPending}`
@@ -707,9 +737,17 @@ export async function collectBinaryFacts(
                             `mainLivenessState=${liveness.kind} (expected ${expectedLiveness})`
                         );
                     }
-                    const gate = ws.cloudBootstrapGateState;
-                    if (!expectLinked && gate && gate.kind !== 'ready') {
-                        problems.push(`cloudBootstrapGate=${gate.kind}`);
+                    if (!expectLinked) {
+                        if (ws._cloudBootstrapPendingRequests != null) {
+                            problems.push('cloudBootstrapGate=buffering');
+                        } else {
+                            const gate = ws.cloudBootstrapGateState;
+                            if (gate && gate.kind !== 'ready') {
+                                problems.push(
+                                    `cloudBootstrapGate=${gate.kind}`
+                                );
+                            }
+                        }
                     }
                     const heldDocIds: string[] =
                         ws._heldUntilLoaded?.documentIds?.() ?? [];
@@ -777,32 +815,53 @@ export async function collectBinaryFacts(
                             `windowSync.hydrationRequests=${hydrationReqs}`
                         );
                     }
-                    const snapshotSend = ws.snapshotSendState;
-                    if (snapshotSend && snapshotSend.kind !== 'idle') {
+                    if (ws._snapshotSendTail != null) {
+                        problems.push('windowSync.snapshotSend=sending');
+                    } else {
+                        const snapshotSend = ws.snapshotSendState;
+                        if (snapshotSend && snapshotSend.kind !== 'idle') {
+                            problems.push(
+                                `windowSync.snapshotSend=${snapshotSend.kind}`
+                            );
+                        }
+                    }
+                    const wsOutboundQueueLen: number = Array.isArray(
+                        ws._outboundQueue
+                    )
+                        ? ws._outboundQueue.length
+                        : Array.isArray(ws._outboundFlush?.queue)
+                          ? ws._outboundFlush.queue.length
+                          : 0;
+                    const wsOutboundScheduled =
+                        ws._outboundFlushScheduled === true ||
+                        (ws._outboundFlush &&
+                            ws._outboundFlush.kind !== 'idle');
+                    if (wsOutboundScheduled || wsOutboundQueueLen > 0) {
+                        const kind =
+                            ws._outboundFlushScheduled === true
+                                ? 'scheduled'
+                                : (ws._outboundFlush?.kind ?? 'idle');
                         problems.push(
-                            `windowSync.snapshotSend=${snapshotSend.kind}`
+                            `windowSync.outboundFlush=${kind}(${wsOutboundQueueLen})`
                         );
                     }
-                    const outboundFlush = ws._outboundFlush;
-                    if (
-                        outboundFlush &&
-                        (outboundFlush.kind !== 'idle' ||
-                            (Array.isArray(outboundFlush.queue) &&
-                                outboundFlush.queue.length > 0))
-                    ) {
+                    const wsInboundQueueLen: number = Array.isArray(
+                        ws._inboundQueue
+                    )
+                        ? ws._inboundQueue.length
+                        : Array.isArray(ws._inboundFlush?.queue)
+                          ? ws._inboundFlush.queue.length
+                          : 0;
+                    const wsInboundScheduled =
+                        ws._inboundFlushScheduled === true ||
+                        (ws._inboundFlush && ws._inboundFlush.kind !== 'idle');
+                    if (wsInboundScheduled || wsInboundQueueLen > 0) {
+                        const kind =
+                            ws._inboundFlushScheduled === true
+                                ? 'scheduled'
+                                : (ws._inboundFlush?.kind ?? 'idle');
                         problems.push(
-                            `windowSync.outboundFlush=${outboundFlush.kind}(${outboundFlush.queue?.length ?? 0})`
-                        );
-                    }
-                    const inboundFlush = ws._inboundFlush;
-                    if (
-                        inboundFlush &&
-                        (inboundFlush.kind !== 'idle' ||
-                            (Array.isArray(inboundFlush.queue) &&
-                                inboundFlush.queue.length > 0))
-                    ) {
-                        problems.push(
-                            `windowSync.inboundFlush=${inboundFlush.kind}(${inboundFlush.queue?.length ?? 0})`
+                            `windowSync.inboundFlush=${kind}(${wsInboundQueueLen})`
                         );
                     }
                 }
@@ -1147,22 +1206,20 @@ export async function collectBinaryFacts(
                                 adapter?.heldUntilLoadedState ??
                                 adapter?._heldUntilLoadedState;
                             const adapterHeldUntilLoaded: number =
-                                heldState?.kind === 'holding'
-                                    ? (heldState.messages?.length ?? 1)
-                                    : (adapter?._heldUntilLoaded?.length ?? 0);
+                                Array.isArray(adapter?._heldUntilLoaded)
+                                    ? adapter._heldUntilLoaded.length
+                                    : heldState?.kind === 'holding'
+                                      ? (heldState.messages?.length ?? 1)
+                                      : 0;
                             if (adapterHeldUntilLoaded > 0) {
                                 problems.push(
                                     `adapter[${docId}].heldUntilLoaded=${adapterHeldUntilLoaded}`
                                 );
                             }
                             const pendingOutbound: number =
-                                adapter?._pendingOutboundPackets?.length ??
-                                adapter?.outboundFlushState?.items?.length ??
-                                0;
+                                adapter?._pendingOutboundPackets?.length ?? 0;
                             const outboundFlushScheduled: boolean =
-                                adapter?._outboundFlushScheduled === true ||
-                                adapter?.outboundFlushState?.kind ===
-                                    'scheduled';
+                                adapter?._outboundFlushScheduled === true;
                             if (pendingOutbound > 0) {
                                 problems.push(
                                     `adapter[${docId}].pendingOutboundPackets=${pendingOutbound}`
@@ -1174,13 +1231,9 @@ export async function collectBinaryFacts(
                                 );
                             }
                             const pendingInbound: number =
-                                adapter?._pendingInboundUpdates?.length ??
-                                adapter?.inboundFlushState?.items?.length ??
-                                0;
+                                adapter?._pendingInboundUpdates?.length ?? 0;
                             const inboundFlushScheduled: boolean =
-                                adapter?._inboundFlushScheduled === true ||
-                                adapter?.inboundFlushState?.kind ===
-                                    'scheduled';
+                                adapter?._inboundFlushScheduled === true;
                             if (pendingInbound > 0 || inboundFlushScheduled) {
                                 problems.push(
                                     `adapter[${docId}].inboundFlush=${inboundFlushScheduled ? 'scheduled' : 'idle'}(${pendingInbound})`
@@ -1277,13 +1330,17 @@ export async function collectBinaryFacts(
                             `fontManager.workerMirror=${workerMirror.kind}`
                         );
                     }
-                    const persistFailure =
-                        fm.cloudPersistFailureState ??
-                        fm._cloudPersistFailureState;
-                    if (persistFailure && persistFailure.kind !== 'ok') {
-                        problems.push(
-                            `fontManager.cloudPersistFailure=${persistFailure.kind}`
-                        );
+                    if (fm._cloudPersistFailure != null) {
+                        problems.push('fontManager.cloudPersistFailure=failed');
+                    } else {
+                        const persistFailure =
+                            fm.cloudPersistFailureState ??
+                            fm._cloudPersistFailureState;
+                        if (persistFailure && persistFailure.kind !== 'ok') {
+                            problems.push(
+                                `fontManager.cloudPersistFailure=${persistFailure.kind}`
+                            );
+                        }
                     }
                     const badgeDelay =
                         fm.cloudBadgeDelayState ?? fm._cloudBadgeDelayState;
@@ -1294,13 +1351,17 @@ export async function collectBinaryFacts(
                             `fontManager.cloudBadgeDelay=${badgeDelay.kind}`
                         );
                     }
-                    const fusedPreview =
-                        fm.fusedPreviewOverlayState ??
-                        fm._fusedPreviewOverlayState;
-                    if (fusedPreview && fusedPreview.kind !== 'empty') {
-                        problems.push(
-                            `fontManager.fusedPreviewOverlay=${fusedPreview.kind}`
-                        );
+                    if (fm._fusedPreviewOverlay != null) {
+                        problems.push('fontManager.fusedPreviewOverlay=staged');
+                    } else {
+                        const fusedPreview =
+                            fm.fusedPreviewOverlayState ??
+                            fm._fusedPreviewOverlayState;
+                        if (fusedPreview && fusedPreview.kind !== 'empty') {
+                            problems.push(
+                                `fontManager.fusedPreviewOverlay=${fusedPreview.kind}`
+                            );
+                        }
                     }
                     const compileRunner =
                         fm.editingCompileRunnerState ??
@@ -1391,12 +1452,22 @@ export async function collectBinaryFacts(
                 }
                 const tre = w.glyphCanvas?.textRunEditor;
                 if (tre) {
-                    const shapingDeferral =
-                        tre.shapingDeferralState ?? tre._shapingDeferral;
-                    if (shapingDeferral && shapingDeferral.kind !== 'idle') {
-                        problems.push(
-                            `textRunEditor.shapingDeferral=${shapingDeferral.kind}`
-                        );
+                    if (
+                        tre._shapingDeferredSince != null ||
+                        tre._shapingDeferralTimer != null
+                    ) {
+                        problems.push('textRunEditor.shapingDeferral=deferred');
+                    } else {
+                        const shapingDeferral =
+                            tre.shapingDeferralState ?? tre._shapingDeferral;
+                        if (
+                            shapingDeferral &&
+                            shapingDeferral.kind !== 'idle'
+                        ) {
+                            problems.push(
+                                `textRunEditor.shapingDeferral=${shapingDeferral.kind}`
+                            );
+                        }
                     }
                     const spaceKeyPreview =
                         tre.spaceKeyPreviewState ?? tre._spaceKeyPreview;
@@ -1475,33 +1546,60 @@ export async function collectBinaryFacts(
                 }
                 const ov = w.glyphOverviewInstance;
                 if (ov) {
-                    const fontModelSync =
-                        ov.fontModelSyncScheduleState ??
-                        ov.fontModelSyncSchedule;
-                    if (fontModelSync && fontModelSync.kind !== 'idle') {
+                    if (ov.fontModelSyncRafId != null) {
                         problems.push(
-                            `glyphOverview.fontModelSyncSchedule=${fontModelSync.kind}`
+                            'glyphOverview.fontModelSyncSchedule=raf'
                         );
+                    } else if (ov.fontModelSyncTimeoutId != null) {
+                        problems.push(
+                            'glyphOverview.fontModelSyncSchedule=timeout'
+                        );
+                    } else {
+                        const fontModelSync =
+                            ov.fontModelSyncScheduleState ??
+                            ov.fontModelSyncSchedule;
+                        if (fontModelSync && fontModelSync.kind !== 'idle') {
+                            problems.push(
+                                `glyphOverview.fontModelSyncSchedule=${fontModelSync.kind}`
+                            );
+                        }
                     }
-                    const changedGlyphRefresh =
-                        ov.changedGlyphRefreshState ?? ov.changedGlyphRefresh;
                     if (
-                        changedGlyphRefresh &&
-                        changedGlyphRefresh.kind !== 'idle'
+                        ov.changedGlyphRefreshTimer != null ||
+                        (ov.pendingChangedGlyphs?.size ?? 0) > 0
                     ) {
                         problems.push(
-                            `glyphOverview.changedGlyphRefresh=${changedGlyphRefresh.kind}`
+                            'glyphOverview.changedGlyphRefresh=scheduled'
                         );
+                    } else {
+                        const changedGlyphRefresh =
+                            ov.changedGlyphRefreshState ??
+                            ov.changedGlyphRefresh;
+                        if (
+                            changedGlyphRefresh &&
+                            changedGlyphRefresh.kind !== 'idle'
+                        ) {
+                            problems.push(
+                                `glyphOverview.changedGlyphRefresh=${changedGlyphRefresh.kind}`
+                            );
+                        }
                     }
-                    const highlightScrollSync =
-                        ov.highlightScrollSyncState ?? ov.highlightScrollSync;
-                    if (
-                        highlightScrollSync &&
-                        highlightScrollSync.kind !== 'idle'
-                    ) {
+                    if (ov.highlightScrollRafId != null) {
                         problems.push(
-                            `glyphOverview.highlightScrollSync=${highlightScrollSync.kind}`
+                            'glyphOverview.highlightScrollSync=retrying'
                         );
+                    } else {
+                        const highlightScrollSync =
+                            ov.highlightScrollSyncState ??
+                            ov.highlightScrollSync;
+                        if (
+                            highlightScrollSync &&
+                            highlightScrollSync.kind !== 'idle'
+                        ) {
+                            problems.push(
+                                `glyphOverview.highlightScrollSync=${highlightScrollSync.kind}`
+                            );
+                        }
                     }
                 }
                 return problems;

@@ -4,6 +4,7 @@ import { forEachKerningPair } from './delete-glyphs-preflight';
 import {
     getKerningPairValue,
     getStationDisplayLabel,
+    kerningGroupListSide,
     setKerningPairValueOnStation,
     type KerningContainer
 } from './kerning-utils';
@@ -390,9 +391,18 @@ export class KerningEditorDialog {
             return true;
         }
         const font = window.currentFontModel;
+        const isRTL = this.direction === 'rtl';
+        const firstGroups =
+            kerningGroupListSide('first', isRTL) === 'first'
+                ? font?.first_kern_groups
+                : font?.second_kern_groups;
+        const secondGroups =
+            kerningGroupListSide('second', isRTL) === 'first'
+                ? font?.first_kern_groups
+                : font?.second_kern_groups;
         return (
-            this.sideMatchesSearch(first, query, font?.first_kern_groups) ||
-            this.sideMatchesSearch(second, query, font?.second_kern_groups)
+            this.sideMatchesSearch(first, query, firstGroups) ||
+            this.sideMatchesSearch(second, query, secondGroups)
         );
     }
 

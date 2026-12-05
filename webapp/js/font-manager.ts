@@ -1275,14 +1275,6 @@ export type SparseHydrationState =
       }
     | { kind: 'covered'; covered: SparseHydrationCoverage };
 
-export type CloudPersistFailureState =
-    | { kind: 'ok' }
-    | {
-          kind: 'failed';
-          assetId: string | null;
-          storageFullMessage: string | null;
-      };
-
 type FusedPreviewLayerUpdate = {
     glyphName: string;
     layerId: string;
@@ -1305,9 +1297,6 @@ type FusedPreviewOverlay = {
     invalidateLayoutClosure: boolean;
     kerningUpdates?: FusedPreviewKerningUpdate[];
 };
-
-export type FusedPreviewOverlayState =
-    { kind: 'empty' } | { kind: 'staged'; overlay: FusedPreviewOverlay };
 
 type QueuedEditingCompile = {
     text: string;
@@ -1576,22 +1565,21 @@ class FontManager {
         EditingCompileContext
     >;
     private stickyTypingSubsetGlyphs: Set<string> = new Set();
-    private _fusedPreviewOverlayState: FusedPreviewOverlayState = {
-        kind: 'empty'
-    };
+    private _fusedPreviewOverlay: FusedPreviewOverlay | null = null;
     private workerYjsSendQueue: Promise<unknown>;
     private workerPreviewSendQueue: Promise<unknown>;
     private pendingCloudBadgeVisibleAtByAssetId: Map<string, number>;
-    private _cloudPersistFailureState: CloudPersistFailureState = {
-        kind: 'ok'
-    };
+    private _cloudPersistFailure: {
+        assetId: string | null;
+        storageFullMessage: string | null;
+    } | null = null;
     private _cloudBadgeDelayTimer: number | null = null;
     private _cloudBadgeDelayAssetId: string | null = null;
     private cloudStatusTippy: TippyInstance | null;
 
-    /** Current cloud persist-failure state (scoped to the failing asset). */
-    get cloudPersistFailureState(): CloudPersistFailureState {
-        return this._cloudPersistFailureState;
+    /** Whether a cloud persist failure is currently latched. */
+    get hasCloudPersistFailure(): boolean {
+        return this._cloudPersistFailure !== null;
     }
 
     /**
@@ -1641,7 +1629,7 @@ class FontManager {
         this.workerYjsSendQueue = Promise.resolve();
         this.workerPreviewSendQueue = Promise.resolve();
         this.pendingCloudBadgeVisibleAtByAssetId = new Map();
-        this._cloudPersistFailureState = { kind: 'ok' };
+        this._cloudPersistFailure = null;
         this._cloudBadgeDelayTimer = null;
         this._cloudBadgeDelayAssetId = null;
         this.cloudStatusTippy = null;
@@ -1688,8 +1676,7 @@ class FontManager {
                 typeof detail?.assetId === 'string' && detail.assetId
                     ? detail.assetId
                     : this.normalizeCloudAssetId(font);
-            this._cloudPersistFailureState = {
-                kind: 'failed',
+            this._cloudPersistFailure = {
                 assetId,
                 storageFullMessage:
                     detail?.storageFull === true &&
@@ -1705,10 +1692,10 @@ class FontManager {
                 : null;
             const assetId = this.normalizeCloudAssetId(font);
             if (
-                this._cloudPersistFailureState.kind === 'failed' &&
+                this._cloudPersistFailure !== null &&
                 assetId &&
-                (this._cloudPersistFailureState.assetId === null ||
-                    this._cloudPersistFailureState.assetId === assetId) &&
+                (this._cloudPersistFailure.assetId === null ||
+                    this._cloudPersistFailure.assetId === assetId) &&
                 (window.cloudPlugin?.getAssetPendingSyncCount?.(assetId) ??
                     -1) === 0 &&
                 window.cloudPlugin?.getAssetConnectionStatus?.(assetId) ===
@@ -1716,7 +1703,7 @@ class FontManager {
                 window.cloudPlugin?.getAssetWalHealth?.(assetId) !==
                     'unavailable'
             ) {
-                this._cloudPersistFailureState = { kind: 'ok' };
+                this._cloudPersistFailure = null;
             }
             if (this.dirtyIndicator || this.fontDisplay) {
                 this.updateFontDisplay();
@@ -1956,14 +1943,14 @@ class FontManager {
         }
 
         if (
-            this._cloudPersistFailureState.kind === 'failed' &&
-            (this._cloudPersistFailureState.assetId === null ||
-                this._cloudPersistFailureState.assetId === assetId)
+            this._cloudPersistFailure !== null &&
+            (this._cloudPersistFailure.assetId === null ||
+                this._cloudPersistFailure.assetId === assetId)
         ) {
             return {
                 visible: true,
                 title: `Cloud status: Not saving — ${
-                    this._cloudPersistFailureState.storageFullMessage ??
+                    this._cloudPersistFailure.storageFullMessage ??
                     'local durability persist failed'
                 }`,
                 icon: 'cloud_off',
@@ -2782,7 +2769,7 @@ class FontManager {
         this.lastCompilationMode = 'full';
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
-        this._fusedPreviewOverlayState = { kind: 'empty' };
+        this._fusedPreviewOverlay = null;
         this._stagedLinkedPreview = null;
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
@@ -4836,9 +4823,9 @@ class FontManager {
         return Object.freeze({ ...this._editingCompileRunnerState });
     }
 
-    /** Current explicit fused-preview overlay state. */
-    get fusedPreviewOverlayState(): Readonly<FusedPreviewOverlayState> {
-        return Object.freeze({ ...this._fusedPreviewOverlayState });
+    /** Whether a fused live-preview overlay is currently staged. */
+    get hasFusedPreviewOverlay(): boolean {
+        return this._fusedPreviewOverlay !== null;
     }
 
     async compileEditingFont(
@@ -5339,15 +5326,14 @@ class FontManager {
                 }
 
                 if (dataFreshnessModeAtRequest === 'authoritative-worker-yjs') {
-                    this._fusedPreviewOverlayState = { kind: 'empty' };
+                    this._fusedPreviewOverlay = null;
                 }
                 let fusedPreviewOverlay: FusedPreviewOverlay | null =
-                    dataFreshnessModeAtRequest === 'live-drag-worker-preview' &&
-                    this._fusedPreviewOverlayState.kind === 'staged'
-                        ? this._fusedPreviewOverlayState.overlay
+                    dataFreshnessModeAtRequest === 'live-drag-worker-preview'
+                        ? this._fusedPreviewOverlay
                         : null;
                 if (fusedPreviewOverlay) {
-                    this._fusedPreviewOverlayState = { kind: 'empty' };
+                    this._fusedPreviewOverlay = null;
                 }
 
                 const hasFilterDrawingUpdates =
@@ -6748,7 +6734,7 @@ class FontManager {
      * after any incremental packets already queued.
      */
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
-        this._fusedPreviewOverlayState = { kind: 'empty' };
+        this._fusedPreviewOverlay = null;
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const queuedReseed = this.workerYjsSendQueue
             .catch(() => undefined)
@@ -6759,7 +6745,7 @@ class FontManager {
                 await fontCompilation
                     ?.awaitWorkerDocumentSync()
                     .catch(() => undefined);
-                this._fusedPreviewOverlayState = { kind: 'empty' };
+                this._fusedPreviewOverlay = null;
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
                     quiet: true
                 });
@@ -6944,7 +6930,7 @@ class FontManager {
         // Keep JS-side fused preview staging in lockstep with Rust's
         // apply_yjs_update, which clears PREVIEW_OVERLAY on every committed
         // document mutation.
-        this._fusedPreviewOverlayState = { kind: 'empty' };
+        this._fusedPreviewOverlay = null;
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
             update,
             changedGlyphs,
@@ -7720,19 +7706,15 @@ class FontManager {
                         )
                     })
                 );
-                const existingOverlay =
-                    this._fusedPreviewOverlayState.kind === 'staged'
-                        ? this._fusedPreviewOverlayState.overlay
-                        : null;
-                this._fusedPreviewOverlayState = {
-                    kind: 'staged',
-                    overlay: mergeFusedPreviewOverlay(existingOverlay, {
+                this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
+                    this._fusedPreviewOverlay,
+                    {
                         layerUpdates: normalizedUpdates,
                         invalidateLayoutClosure: false
-                    })
-                };
+                    }
+                );
             } else {
-                this._fusedPreviewOverlayState = { kind: 'empty' };
+                this._fusedPreviewOverlay = null;
                 const updatedIncrementally =
                     !!pendingDrawingUpdates &&
                     pendingDrawingUpdates.length > 0 &&
@@ -7886,7 +7868,7 @@ class FontManager {
         // A remote cascade preview uses applyPreviewDrawingOverlay directly
         // and triggers a live-drag-worker-preview compile; never let it sweep
         // up a stale local fused preview overlay.
-        this._fusedPreviewOverlayState = { kind: 'empty' };
+        this._fusedPreviewOverlay = null;
         if (
             !(await this.drainPendingWorkerCacheUpdates(options?.shouldCommit))
         ) {
@@ -7906,7 +7888,7 @@ class FontManager {
     async stageLinkedLivePreviewOverlay(
         records: LivePreviewDrawingRecord[]
     ): Promise<boolean> {
-        this._fusedPreviewOverlayState = { kind: 'empty' };
+        this._fusedPreviewOverlay = null;
         await this.drainPendingWorkerCacheUpdates();
         return this.submitDrawingUpdatesToWorkerPreview(records);
     }
@@ -7931,18 +7913,14 @@ class FontManager {
         ) {
             return false;
         }
-        const existingOverlay =
-            this._fusedPreviewOverlayState.kind === 'staged'
-                ? this._fusedPreviewOverlayState.overlay
-                : null;
-        this._fusedPreviewOverlayState = {
-            kind: 'staged',
-            overlay: mergeFusedPreviewOverlay(existingOverlay, {
+        this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
+            this._fusedPreviewOverlay,
+            {
                 kerningUpdates: updates,
                 nonGlyphChangeHints: ['kerning'],
                 invalidateLayoutClosure: false
-            })
-        };
+            }
+        );
         return true;
     }
 
@@ -7952,7 +7930,7 @@ class FontManager {
      * Rust's PREVIEW_OVERLAY).
      */
     clearPendingFusedPreviewOverlay(): void {
-        this._fusedPreviewOverlayState = { kind: 'empty' };
+        this._fusedPreviewOverlay = null;
     }
 
     private enqueueClearPreviewOverlay(warnMessage: string): Promise<void> {
@@ -7972,7 +7950,7 @@ class FontManager {
 
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
         this._stagedLinkedPreview = null;
-        this._fusedPreviewOverlayState = { kind: 'empty' };
+        this._fusedPreviewOverlay = null;
         if (options?.notifyPeers !== false) {
             window.windowSync?.endLivePreview?.();
         }

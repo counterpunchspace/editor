@@ -103,6 +103,86 @@ static SUBSET_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static GSUB_CLOSURE_GRAPH_CACHE: Mutex<Option<Arc<gsub_closure::GsubClosureGraph>>> =
     Mutex::new(None);
 
+/// Overlay state baked into a cached `LAST_COMPILED_TTF_CACHE` entry.
+enum CompiledTtfOverlayKind {
+    /// Clean committed compile with no overlay.
+    Clean,
+    /// Transient live-preview kerning overlay (authoritative outlines, transient `GPOS`).
+    PreviewKerning,
+    /// Transient live-preview outline overlay (dropped by `clear_preview_overlay_internal`).
+    PreviewOutlines { dirty_glyphs: Vec<SmolStr> },
+    /// Committed compile with a compile-filter overlay (preserved by `clear_preview_overlay_internal`).
+    CompileFilter {
+        overlay_hash: u64,
+        dirty_glyphs: Vec<SmolStr>,
+        anchor_dirty_glyphs: Vec<SmolStr>,
+    },
+}
+
+impl CompiledTtfOverlayKind {
+    fn is_patchable_for(
+        &self,
+        dirty_glyph_names: Option<&[SmolStr]>,
+        overlay_is_compile_filter: bool,
+    ) -> bool {
+        match (self, dirty_glyph_names) {
+            (Self::Clean, _) | (Self::PreviewKerning, None) => true,
+            (Self::PreviewKerning, Some(_)) | (Self::PreviewOutlines { .. }, None) => false,
+            (Self::PreviewOutlines { dirty_glyphs }, Some(dirty)) => {
+                dirty_glyphs.iter().all(|g| dirty.contains(g))
+            }
+            (
+                Self::CompileFilter {
+                    dirty_glyphs,
+                    anchor_dirty_glyphs,
+                    ..
+                },
+                Some(dirty),
+            ) => {
+                !dirty.iter().any(|g| anchor_dirty_glyphs.contains(g))
+                    && (overlay_is_compile_filter
+                        || dirty_glyphs.iter().all(|g| dirty.contains(g)))
+            }
+            (
+                Self::CompileFilter {
+                    dirty_glyphs,
+                    anchor_dirty_glyphs,
+                    ..
+                },
+                None,
+            ) => anchor_dirty_glyphs.is_empty() && dirty_glyphs.is_empty(),
+        }
+    }
+
+    fn should_invalidate_for_compile_filter_overlay(
+        &self,
+        changed_glyphs: &HashSet<String>,
+        compute_incoming_hash: impl FnOnce() -> u64,
+    ) -> bool {
+        match self {
+            Self::Clean => false,
+            Self::PreviewKerning => true,
+            Self::PreviewOutlines { dirty_glyphs } => !dirty_glyphs
+                .iter()
+                .all(|g| changed_glyphs.contains(g.as_str())),
+            Self::CompileFilter {
+                overlay_hash,
+                dirty_glyphs,
+                anchor_dirty_glyphs,
+            } => {
+                if anchor_dirty_glyphs.is_empty()
+                    && dirty_glyphs
+                        .iter()
+                        .all(|g| changed_glyphs.contains(g.as_str()))
+                {
+                    return false;
+                }
+                *overlay_hash != compute_incoming_hash()
+            }
+        }
+    }
+}
+
 /// Cached last compiled TTF for surgical binary glyf/gvar/hmtx/HVAR patching (P2).
 struct CompiledTtfCacheEntry {
     subset_key: String,
@@ -111,24 +191,7 @@ struct CompiledTtfCacheEntry {
     glyph_order: Arc<Vec<SmolStr>>,
     name_to_gid: Arc<HashMap<SmolStr, u16>>,
     ttf_bytes: Arc<Vec<u8>>,
-    /// Non-empty when `ttf_bytes` was compiled from a preview overlay; a later
-    /// preview patch may reuse this base only if it overwrites every glyph listed here.
-    overlay_dirty_glyphs: Vec<SmolStr>,
-    /// True when `ttf_bytes` was compiled from a cold pure-kerning preview
-    /// (authoritative outlines, transient `GPOS`). Reusable by
-    /// `try_fast_patch_kerning_gpos`, rejected by outline splicing, and dropped
-    /// by `clear_preview_overlay_internal`.
-    has_kerning_overlay: bool,
-    /// Hash of the compile-filter overlay layers baked into `ttf_bytes` (0 when none).
-    compile_filter_overlay_hash: u64,
-    /// All glyphs whose drawings were modified by a compile-filter overlay in `ttf_bytes`.
-    /// A subsequent non-compile-filter preview may reuse this base only if it overwrites
-    /// every glyph listed here, preventing stale compile-filter outlines from leaking.
-    compile_filter_dirty_glyphs: Vec<SmolStr>,
-    /// Glyphs whose anchors were modified by a compile-filter overlay in `ttf_bytes`.
-    /// Live drags touching these glyphs bypass `fast_ttf_patch` so GPOS is recomputed
-    /// cleanly instead of reusing stale compile-filter GPOS.
-    compile_filter_anchor_glyphs: Vec<SmolStr>,
+    overlay: CompiledTtfOverlayKind,
 }
 
 fn build_glyph_name_to_gid_map(glyph_order: &[SmolStr]) -> HashMap<SmolStr, u16> {
@@ -370,10 +433,12 @@ fn clear_preview_overlay_internal() {
     // preview locks, and drop only preview-only TTF entries (leaving
     // authoritative committed entries intact).
     let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
-    if ttf_guard
-        .as_ref()
-        .is_some_and(|entry| !entry.overlay_dirty_glyphs.is_empty() || entry.has_kerning_overlay)
-    {
+    if ttf_guard.as_ref().is_some_and(|entry| {
+        matches!(
+            entry.overlay,
+            CompiledTtfOverlayKind::PreviewKerning | CompiledTtfOverlayKind::PreviewOutlines { .. }
+        )
+    }) {
         *ttf_guard = None;
     }
 }
@@ -3935,32 +4000,12 @@ fn lookup_patchable_ttf_base(
 ) -> Option<(Arc<Vec<u8>>, Arc<Vec<SmolStr>>, Arc<HashMap<SmolStr, u16>>)> {
     let ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     ttf_guard.as_ref().and_then(|entry| {
-        let overlay_compatible = match dirty_glyph_names {
-            Some(dirty) => {
-                !entry.has_kerning_overlay
-                    && entry.overlay_dirty_glyphs.iter().all(|g| dirty.contains(g))
-                    && !dirty
-                        .iter()
-                        .any(|g| entry.compile_filter_anchor_glyphs.contains(g))
-                    && (entry.compile_filter_overlay_hash == 0
-                        || overlay_is_compile_filter
-                        || entry
-                            .compile_filter_dirty_glyphs
-                            .iter()
-                            .all(|g| dirty.contains(g)))
-            }
-            None => {
-                entry.overlay_dirty_glyphs.is_empty()
-                    && entry.compile_filter_anchor_glyphs.is_empty()
-                    && (entry.compile_filter_overlay_hash == 0
-                        || overlay_is_compile_filter
-                        || entry.compile_filter_dirty_glyphs.is_empty())
-            }
-        };
         if entry.subset_key == prepared_subset_key
             && entry.base_font_cache_epoch == current_base_epoch
             && compiled_ttf_options_compatible(entry.options_compile_fp, current_compile_fp)
-            && overlay_compatible
+            && entry
+                .overlay
+                .is_patchable_for(dirty_glyph_names, overlay_is_compile_filter)
         {
             Some((
                 Arc::clone(&entry.ttf_bytes),
@@ -3973,21 +4018,12 @@ fn lookup_patchable_ttf_base(
     })
 }
 
-#[derive(Default)]
-struct CompiledTtfOverlayMeta {
-    overlay_dirty_glyphs: Vec<SmolStr>,
-    has_kerning_overlay: bool,
-    compile_filter_overlay_hash: u64,
-    compile_filter_dirty_glyphs: Vec<SmolStr>,
-    compile_filter_anchor_glyphs: Vec<SmolStr>,
-}
-
 fn store_last_compiled_ttf_with_overlay(
     subset_key: &str,
     base_font_cache_epoch: u64,
     options: &CompilationOptions,
     ttf_bytes: &[u8],
-    meta: CompiledTtfOverlayMeta,
+    overlay: CompiledTtfOverlayKind,
 ) {
     if options.skip_outlines {
         return;
@@ -4003,11 +4039,7 @@ fn store_last_compiled_ttf_with_overlay(
         glyph_order: Arc::new(glyph_order),
         name_to_gid: Arc::new(name_to_gid),
         ttf_bytes: Arc::new(ttf_bytes.to_vec()),
-        overlay_dirty_glyphs: meta.overlay_dirty_glyphs,
-        has_kerning_overlay: meta.has_kerning_overlay,
-        compile_filter_overlay_hash: meta.compile_filter_overlay_hash,
-        compile_filter_dirty_glyphs: meta.compile_filter_dirty_glyphs,
-        compile_filter_anchor_glyphs: meta.compile_filter_anchor_glyphs,
+        overlay,
     });
 }
 
@@ -4022,7 +4054,7 @@ fn store_last_compiled_ttf(
         base_font_cache_epoch,
         options,
         ttf_bytes,
-        CompiledTtfOverlayMeta::default(),
+        CompiledTtfOverlayKind::Clean,
     );
 }
 
@@ -4031,7 +4063,7 @@ fn store_preview_compiled_ttf_if_needed(
     base_font_cache_epoch: u64,
     options: &CompilationOptions,
     ttf_bytes: &[u8],
-    meta: CompiledTtfOverlayMeta,
+    overlay: CompiledTtfOverlayKind,
 ) {
     let requested_fp = options_compile_fingerprint(options);
     let should_store = {
@@ -4039,9 +4071,10 @@ fn store_preview_compiled_ttf_if_needed(
         !guard.as_ref().is_some_and(|e| {
             e.subset_key == subset_key
                 && e.base_font_cache_epoch == base_font_cache_epoch
-                && e.overlay_dirty_glyphs.is_empty()
-                && !e.has_kerning_overlay
-                && e.compile_filter_overlay_hash == meta.compile_filter_overlay_hash
+                && matches!(
+                    e.overlay,
+                    CompiledTtfOverlayKind::Clean | CompiledTtfOverlayKind::CompileFilter { .. }
+                )
                 && compiled_ttf_options_compatible(e.options_compile_fp, requested_fp)
         })
     };
@@ -4051,7 +4084,7 @@ fn store_preview_compiled_ttf_if_needed(
             base_font_cache_epoch,
             options,
             ttf_bytes,
-            meta,
+            overlay,
         );
     }
 }
@@ -8665,13 +8698,25 @@ fn apply_preview_layer_overlay_internal(
         changed_layer_ids.push(target.layer_id);
     }
 
-    let incoming_compile_filter_hash = if is_compile_filter {
-        hash_overlay_layers_iter(next_overrides.iter())
-    } else {
-        0
-    };
-
     let current_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+    // CW-05: acquire LAST_COMPILED_TTF_CACHE sequentially BEFORE moving
+    // `next_overrides` into PREVIEW_OVERLAY so we can hash lazily only when
+    // an existing `CompileFilter` entry requires a hash check (preserving
+    // `Clean` committed bases on frame #1 and avoiding per-frame JSON hashing).
+    if is_compile_filter {
+        let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+        let should_invalidate = ttf_guard.as_ref().is_some_and(|entry| {
+            entry.base_font_cache_epoch != current_epoch
+                || entry.overlay.should_invalidate_for_compile_filter_overlay(
+                    &changed_glyphs,
+                    || hash_overlay_layers_iter(next_overrides.iter()),
+                )
+        });
+        if should_invalidate {
+            *ttf_guard = None;
+        }
+    }
+
     {
         let mut preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
         let next_generation = preview_lock
@@ -8684,39 +8729,6 @@ fn apply_preview_layer_overlay_internal(
             layer_overrides: next_overrides,
             is_compile_filter,
         });
-    }
-
-    // CW-05: acquire LAST_COMPILED_TTF_CACHE sequentially after dropping PREVIEW_OVERLAY.
-    // Whenever a compile-filter overlay changes its drawing/anchor payload (even if
-    // COMPILE_FEATURE_OVERLAY text is unchanged), invalidate any stale cached TTF so
-    // subsequent live previews never splice against outdated compile-filter outlines/GPOS.
-    // CM-1: preserve a compatible drawing-only compile-filter base across consecutive
-    // live-drag frames when no compile-filter anchors were mutated and the incoming
-    // overlay covers every dirty/filter glyph in the cached TTF (so fast_ttf_patch
-    // re-splices all of them cleanly on frames #2..#N).
-    if is_compile_filter {
-        let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
-        let should_invalidate = ttf_guard.as_ref().is_some_and(|entry| {
-            if entry.compile_filter_overlay_hash == incoming_compile_filter_hash {
-                return false;
-            }
-            let safe_to_preserve_for_fast_patch = entry.base_font_cache_epoch == current_epoch
-                && !entry.has_kerning_overlay
-                && entry.compile_filter_anchor_glyphs.is_empty()
-                && !entry.compile_filter_dirty_glyphs.is_empty()
-                && entry
-                    .compile_filter_dirty_glyphs
-                    .iter()
-                    .all(|g| changed_glyphs.contains(g.as_str()))
-                && entry
-                    .overlay_dirty_glyphs
-                    .iter()
-                    .all(|g| changed_glyphs.contains(g.as_str()));
-            !safe_to_preserve_for_fast_patch
-        });
-        if should_invalidate {
-            *ttf_guard = None;
-        }
     }
 
     changed_layer_ids.sort();
@@ -11078,7 +11090,6 @@ fn get_or_build_subset_font(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn build_filtered_overlay_fallback(
     prepared_subset_key: &str,
     current_filter_epoch: u64,
@@ -11374,25 +11385,12 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options(
     // (overlay_dirty_glyphs tracks base glyf glyphs only).
     if !gpos_or_variation_mutated_by_preview {
         if let Some(dirty_glyphs) = preview_dirty_glyphs_for_cache {
-            let (cf_hash, cf_dirty) = if overlay_is_compile_filter {
-                (
-                    hash_overlay_layers_iter(overlay_layers.iter().map(|(t, v)| (t, v))),
-                    dirty_glyphs.clone(),
-                )
-            } else {
-                (0, Vec::new())
-            };
             store_preview_compiled_ttf_if_needed(
                 &prepared_subset_key,
                 current_base_epoch,
                 &fallback_compile_options,
                 &compiled,
-                CompiledTtfOverlayMeta {
-                    overlay_dirty_glyphs: dirty_glyphs,
-                    compile_filter_overlay_hash: cf_hash,
-                    compile_filter_dirty_glyphs: cf_dirty,
-                    ..Default::default()
-                },
+                CompiledTtfOverlayKind::PreviewOutlines { dirty_glyphs },
             );
         }
     } else if preview_dirty_glyphs_for_cache.is_none() && !kerning_overlay_entries.is_empty() {
@@ -11401,10 +11399,7 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options(
             current_base_epoch,
             &fallback_compile_options,
             &compiled,
-            CompiledTtfOverlayMeta {
-                has_kerning_overlay: true,
-                ..Default::default()
-            },
+            CompiledTtfOverlayKind::PreviewKerning,
         );
     }
     Ok(compiled)
@@ -11640,7 +11635,7 @@ fn drop_preview_kerning_ttf_cache() {
     let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     if ttf_guard
         .as_ref()
-        .is_some_and(|entry| entry.has_kerning_overlay)
+        .is_some_and(|entry| matches!(entry.overlay, CompiledTtfOverlayKind::PreviewKerning))
     {
         *ttf_guard = None;
     }
@@ -11791,13 +11786,10 @@ fn compile_cached_font_from_last_layout_closure_with_options(
             &compiled_font,
         );
     } else if overlay_is_compile_filter && !overlay_touches_feature_variation {
-        let compile_filter_overlay_hash =
-            hash_overlay_layers_iter(overlay_layers.iter().map(|(t, v)| (t, v)));
-        let compile_filter_dirty_glyphs = overlay_dirty_glyphs_for_cache
-            .clone()
-            .unwrap_or_default();
-        let compile_filter_anchor_glyphs = if overlay_mutates_anchors {
-            compile_filter_dirty_glyphs.clone()
+        let overlay_hash = hash_overlay_layers_iter(overlay_layers.iter().map(|(t, v)| (t, v)));
+        let dirty_glyphs = overlay_dirty_glyphs_for_cache.unwrap_or_default();
+        let anchor_dirty_glyphs = if overlay_mutates_anchors {
+            dirty_glyphs.clone()
         } else {
             Vec::new()
         };
@@ -11806,11 +11798,10 @@ fn compile_cached_font_from_last_layout_closure_with_options(
             current_cache_epoch,
             &compilation_options,
             &compiled_font,
-            CompiledTtfOverlayMeta {
-                compile_filter_overlay_hash,
-                compile_filter_dirty_glyphs,
-                compile_filter_anchor_glyphs,
-                ..Default::default()
+            CompiledTtfOverlayKind::CompileFilter {
+                overlay_hash,
+                dirty_glyphs,
+                anchor_dirty_glyphs,
             },
         );
     } else if !overlay_mutates_anchors && !overlay_touches_feature_variation {
@@ -11820,10 +11811,7 @@ fn compile_cached_font_from_last_layout_closure_with_options(
                 current_cache_epoch,
                 &compilation_options,
                 &compiled_font,
-                CompiledTtfOverlayMeta {
-                    overlay_dirty_glyphs: dirty_glyphs,
-                    ..Default::default()
-                },
+                CompiledTtfOverlayKind::PreviewOutlines { dirty_glyphs },
             );
         }
     }
@@ -20354,11 +20342,7 @@ mod tests {
             glyph_order: Arc::new(vec![SmolStr::from("A")]),
             name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[SmolStr::from("A")])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
-            overlay_dirty_glyphs: Vec::new(),
-            has_kerning_overlay: false,
-            compile_filter_overlay_hash: 0,
-            compile_filter_dirty_glyphs: Vec::new(),
-            compile_filter_anchor_glyphs: Vec::new(),
+            overlay: CompiledTtfOverlayKind::Clean,
         });
         let filter_epoch_before = FILTER_EPOCH.load(Ordering::Relaxed);
 
@@ -21574,11 +21558,7 @@ mod tests {
             glyph_order: Arc::new(vec![SmolStr::from("A")]),
             name_to_gid: Arc::new(build_glyph_name_to_gid_map(&[SmolStr::from("A")])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
-            overlay_dirty_glyphs: Vec::new(),
-            has_kerning_overlay: false,
-            compile_filter_overlay_hash: 0,
-            compile_filter_dirty_glyphs: Vec::new(),
-            compile_filter_anchor_glyphs: Vec::new(),
+            overlay: CompiledTtfOverlayKind::Clean,
         });
 
         // Re-seed existing glyph shard "gid-a" with no membership or component changes.
@@ -21642,9 +21622,8 @@ mod tests {
             epoch,
             &full_opts,
             &ttf,
-            CompiledTtfOverlayMeta {
-                overlay_dirty_glyphs: vec![SmolStr::from("A")],
-                ..Default::default()
+            CompiledTtfOverlayKind::PreviewOutlines {
+                dirty_glyphs: vec![SmolStr::from("A")],
             },
         );
         {
@@ -21654,7 +21633,11 @@ mod tests {
                 entry.options_compile_fp,
                 options_compile_fingerprint(&full_opts)
             );
-            assert_eq!(entry.overlay_dirty_glyphs, vec![SmolStr::from("A")]);
+            assert!(matches!(
+                &entry.overlay,
+                CompiledTtfOverlayKind::PreviewOutlines { dirty_glyphs }
+                    if dirty_glyphs == &[SmolStr::from("A")]
+            ));
         }
 
         // Now store a full committed entry; a compatible skip_features=true preview
@@ -21665,15 +21648,14 @@ mod tests {
             epoch,
             &skip_feat_opts,
             &ttf,
-            CompiledTtfOverlayMeta {
-                overlay_dirty_glyphs: vec![SmolStr::from("A")],
-                ..Default::default()
+            CompiledTtfOverlayKind::PreviewOutlines {
+                dirty_glyphs: vec![SmolStr::from("A")],
             },
         );
         {
             let guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
             let entry = guard.as_ref().expect("committed cache preserved");
-            assert!(entry.overlay_dirty_glyphs.is_empty());
+            assert!(matches!(entry.overlay, CompiledTtfOverlayKind::Clean));
             assert_eq!(
                 entry.options_compile_fp,
                 options_compile_fingerprint(&full_opts)
@@ -24246,11 +24228,9 @@ mod tests {
                 SmolStr::from("A"),
             ])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
-            overlay_dirty_glyphs: vec![SmolStr::from("A")],
-            has_kerning_overlay: false,
-            compile_filter_overlay_hash: 0,
-            compile_filter_dirty_glyphs: Vec::new(),
-            compile_filter_anchor_glyphs: Vec::new(),
+            overlay: CompiledTtfOverlayKind::PreviewOutlines {
+                dirty_glyphs: vec![SmolStr::from("A")],
+            },
         });
         clear_preview_overlay_internal();
         assert!(
@@ -24269,11 +24249,7 @@ mod tests {
                 SmolStr::from("A"),
             ])),
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
-            overlay_dirty_glyphs: Vec::new(),
-            has_kerning_overlay: false,
-            compile_filter_overlay_hash: 0,
-            compile_filter_dirty_glyphs: Vec::new(),
-            compile_filter_anchor_glyphs: Vec::new(),
+            overlay: CompiledTtfOverlayKind::Clean,
         });
         clear_preview_overlay_internal();
         assert!(
@@ -24646,11 +24622,7 @@ mod tests {
                 SmolStr::from("A"),
             ])),
             ttf_bytes: Arc::new(vec![0u8; 2048]),
-            overlay_dirty_glyphs: Vec::new(),
-            has_kerning_overlay: false,
-            compile_filter_overlay_hash: 0,
-            compile_filter_dirty_glyphs: Vec::new(),
-            compile_filter_anchor_glyphs: Vec::new(),
+            overlay: CompiledTtfOverlayKind::Clean,
         });
 
         let stats_json = get_cache_memory_stats().expect("get_cache_memory_stats");
@@ -24948,11 +24920,7 @@ mod tests {
             glyph_order: Arc::new(vec![SmolStr::from(".notdef"), SmolStr::from("a")]),
             name_to_gid: Arc::new(HashMap::new()),
             ttf_bytes: Arc::new(vec![1, 2, 3]),
-            overlay_dirty_glyphs: Vec::new(),
-            has_kerning_overlay: true,
-            compile_filter_overlay_hash: 0,
-            compile_filter_dirty_glyphs: Vec::new(),
-            compile_filter_anchor_glyphs: Vec::new(),
+            overlay: CompiledTtfOverlayKind::PreviewKerning,
         });
         assert!(
             lookup_patchable_ttf_base("a\u{1f}b", 7, fp, None, false).is_some(),
@@ -25658,11 +25626,11 @@ mod tests {
                 (SmolStr::from("A"), 1u16),
             ])),
             ttf_bytes: Arc::new(vec![0u8; 4]),
-            overlay_dirty_glyphs: Vec::new(),
-            has_kerning_overlay,
-            compile_filter_overlay_hash: 0,
-            compile_filter_dirty_glyphs: Vec::new(),
-            compile_filter_anchor_glyphs: Vec::new(),
+            overlay: if has_kerning_overlay {
+                CompiledTtfOverlayKind::PreviewKerning
+            } else {
+                CompiledTtfOverlayKind::Clean
+            },
         };
 
         // Preview-only kerning TTF entry must be cleared by clear_preview_kerning_overlay().
@@ -27509,10 +27477,17 @@ mod tests {
             let entry = guard
                 .as_ref()
                 .expect("committed compile-filter TTF must populate LAST_COMPILED_TTF_CACHE");
-            assert_ne!(entry.compile_filter_overlay_hash, 0);
-            assert!(entry
-                .compile_filter_anchor_glyphs
-                .contains(&SmolStr::from("acutecomb")));
+            match &entry.overlay {
+                CompiledTtfOverlayKind::CompileFilter {
+                    overlay_hash,
+                    anchor_dirty_glyphs,
+                    ..
+                } => {
+                    assert_ne!(*overlay_hash, 0);
+                    assert!(anchor_dirty_glyphs.contains(&SmolStr::from("acutecomb")));
+                }
+                _ => panic!("expected CompiledTtfOverlayKind::CompileFilter"),
+            }
             (entry.subset_key.clone(), entry.base_font_cache_epoch)
         };
         let fp = options_compile_fingerprint(&opts);
@@ -27621,11 +27596,18 @@ mod tests {
             let entry = guard
                 .as_ref()
                 .expect("committed compile-filter TTF must populate LAST_COMPILED_TTF_CACHE");
-            assert_ne!(entry.compile_filter_overlay_hash, 0);
-            assert!(entry.compile_filter_anchor_glyphs.is_empty());
-            assert!(entry
-                .compile_filter_dirty_glyphs
-                .contains(&SmolStr::from("X")));
+            match &entry.overlay {
+                CompiledTtfOverlayKind::CompileFilter {
+                    overlay_hash,
+                    dirty_glyphs,
+                    anchor_dirty_glyphs,
+                } => {
+                    assert_ne!(*overlay_hash, 0);
+                    assert!(anchor_dirty_glyphs.is_empty());
+                    assert!(dirty_glyphs.contains(&SmolStr::from("X")));
+                }
+                _ => panic!("expected CompiledTtfOverlayKind::CompileFilter"),
+            }
             (entry.subset_key.clone(), entry.base_font_cache_epoch)
         };
         let fp = options_compile_fingerprint(&opts);
@@ -27804,28 +27786,25 @@ mod tests {
         let compiled_1 =
             compile_filtered_with_feature_debug_context(filtered_1, &opts, "cm1_frame1")
                 .expect("frame 1 compile");
-        let cf_hash_1 =
-            hash_overlay_layers_iter(overlay_layers_1.iter().map(|(t, v)| (t, v)));
         store_preview_compiled_ttf_if_needed(
             subset_key,
             current_base_epoch,
             &opts,
             &compiled_1,
-            CompiledTtfOverlayMeta {
-                overlay_dirty_glyphs: dirty_1.clone(),
-                compile_filter_overlay_hash: cf_hash_1,
-                compile_filter_dirty_glyphs: dirty_1,
-                ..Default::default()
+            CompiledTtfOverlayKind::PreviewOutlines {
+                dirty_glyphs: dirty_1,
             },
         );
 
-        // Verify metadata is recorded (never hash=0) so non-filter previews reject it.
+        // Verify PreviewOutlines records `X` so non-filter previews missing `X` reject it.
         {
             let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
             let entry = guard.as_ref().expect("frame 1 cached TTF");
-            assert_eq!(entry.compile_filter_overlay_hash, cf_hash_1);
-            assert_ne!(entry.compile_filter_overlay_hash, 0);
-            assert!(entry.compile_filter_dirty_glyphs.contains(&SmolStr::from("X")));
+            assert!(matches!(
+                &entry.overlay,
+                CompiledTtfOverlayKind::PreviewOutlines { dirty_glyphs }
+                    if dirty_glyphs.contains(&SmolStr::from("X"))
+            ));
         }
         let fp = options_compile_fingerprint(&opts);
         assert!(
@@ -28044,13 +28023,13 @@ mod tests {
         )
         .expect("combined drawing + kerning preview compile");
 
-        // Must never cache a kerning-mutated TTF with `has_kerning_overlay: false`.
+        // Must never cache a kerning-mutated TTF as Clean or PreviewOutlines.
         {
             let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
             if let Some(entry) = guard.as_ref() {
                 assert!(
-                    entry.has_kerning_overlay,
-                    "CM-1: combined drawing + kerning preview must never cache TTF with has_kerning_overlay: false"
+                    matches!(entry.overlay, CompiledTtfOverlayKind::PreviewKerning),
+                    "CM-1: combined drawing + kerning preview must never cache TTF without PreviewKerning"
                 );
             }
         }
@@ -28073,5 +28052,137 @@ mod tests {
             "CM-1: combined drawing + kerning preview must match authoritative full compile byte-for-byte"
         );
         clear_font_cache();
+    }
+
+    #[test]
+    fn m56_cm1_clean_ttf_survives_first_compile_filter_overlay_with_lazy_hash_and_parity() {
+        use read_fonts::TableProvider;
+        clear_font_cache();
+        reset_ydoc_set();
+        set_compile_feature_overlay("");
+
+        // 1. Lazy-hash unit check: Clean and covered PreviewOutlines/CompileFilter never invoke the closure.
+        let changed_ax: HashSet<String> = ["A".to_string(), "X".to_string()].into_iter().collect();
+        assert!(
+            !CompiledTtfOverlayKind::Clean.should_invalidate_for_compile_filter_overlay(
+                &changed_ax,
+                || panic!("Clean entry must never hash incoming compile-filter overlay"),
+            )
+        );
+        assert!(
+            !CompiledTtfOverlayKind::PreviewOutlines {
+                dirty_glyphs: vec![SmolStr::from("A")],
+            }
+            .should_invalidate_for_compile_filter_overlay(&changed_ax, || {
+                panic!("PreviewOutlines must never hash incoming compile-filter overlay")
+            })
+        );
+        assert!(
+            !CompiledTtfOverlayKind::CompileFilter {
+                overlay_hash: 42,
+                dirty_glyphs: vec![SmolStr::from("X")],
+                anchor_dirty_glyphs: Vec::new(),
+            }
+            .should_invalidate_for_compile_filter_overlay(&changed_ax, || {
+                panic!("Covered drawing-only CompileFilter must skip hashing")
+            })
+        );
+
+        // 2. End-to-end: clean committed TTF must survive frame #1 of a drawing-only
+        //    compile-filter preview and hit `fast_ttf_patch` with 100% parity to full compile.
+        let mut font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let layer_id = font_json["glyphs"][0]["layers"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        font_json["glyphs"][0]["layers"][0]["width"] = serde_json::json!(600.0);
+        store_font(&font_json.to_string()).expect("store font");
+
+        let subset_glyphs = vec!["A".to_string()];
+        let subset_key = "m56-cm1-clean-cf";
+        prime_layout_closure_cache(subset_key, &serde_json::to_string(&subset_glyphs).unwrap())
+            .expect("prime main closure");
+        prime_preview_layout_closure_cache(
+            subset_key,
+            &serde_json::to_string(&subset_glyphs).unwrap(),
+        )
+        .expect("prime preview closure");
+
+        let opts = CompilationOptions::default();
+        let _clean = compile_cached_font_from_last_layout_closure_with_options(opts.clone())
+            .expect("clean committed compile");
+        assert!(matches!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE)
+                .as_ref()
+                .map(|e| &e.overlay),
+            Some(CompiledTtfOverlayKind::Clean)
+        ));
+
+        let mut cf_layer = font_json["glyphs"][0]["layers"][0].clone();
+        cf_layer["width"] = serde_json::json!(650.0);
+        let cf_overlay = serde_json::json!([{
+            "glyphName": "A",
+            "layerId": layer_id,
+            "layerData": cf_layer
+        }]);
+        let cf_meta = serde_json::json!({
+            "changedGlyphs": ["A"],
+            "nonGlyphChangeHints": ["compile-filter"],
+            "layerTargets": [{ "glyphName": "A", "layerId": layer_id }]
+        })
+        .to_string();
+        apply_preview_layer_overlay_internal(&cf_overlay.to_string(), &cf_meta)
+            .expect("stage frame #1 drawing-only compile-filter overlay");
+
+        assert!(
+            matches!(
+                lock_unpoisoned(&LAST_COMPILED_TTF_CACHE)
+                    .as_ref()
+                    .map(|e| &e.overlay),
+                Some(CompiledTtfOverlayKind::Clean)
+            ),
+            "CM-1: clean committed TTF must survive frame #1 drawing-only compile-filter overlay"
+        );
+
+        let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        let (overlay_layers, overlay_is_cf) =
+            snapshot_active_preview_layer_overrides_with_flags(base_epoch);
+        assert!(overlay_is_cf);
+        let skip_layers: HashSet<LayerTarget> =
+            overlay_layers.iter().map(|(t, _)| t.clone()).collect();
+        let patched = match try_fast_patch_or_build_filtered_overlay(
+            "A",
+            filter_epoch,
+            base_epoch,
+            &opts,
+            &subset_glyphs,
+            &overlay_layers,
+            &skip_layers,
+            false,
+            false,
+            overlay_is_cf,
+        )
+        .expect("frame #1 fast patch")
+        {
+            OverlayCompileOutcome::Patched(bytes) => bytes,
+            OverlayCompileOutcome::Filtered(_, _) => {
+                panic!("CM-1: frame #1 drawing-only compile-filter overlay must hit fast_ttf_patch against Clean base")
+            }
+        };
+
+        // Parity check against authoritative full compile with width=650.
+        let full = compile_cached_font_from_last_layout_closure_with_options(opts)
+            .expect("authoritative compile with compile-filter overlay");
+        let patched_ref = read_fonts::FontRef::new(&patched).unwrap();
+        let full_ref = read_fonts::FontRef::new(&full).unwrap();
+        let patched_hmtx = patched_ref.hmtx().unwrap();
+        let full_hmtx = full_ref.hmtx().unwrap();
+        let a_gid = read_fonts::types::GlyphId::new(1);
+        assert_eq!(patched_hmtx.advance(a_gid), full_hmtx.advance(a_gid));
+        assert_eq!(patched_hmtx.advance(a_gid), Some(650));
+
+        clear_font_cache();
+        reset_ydoc_set();
     }
 }

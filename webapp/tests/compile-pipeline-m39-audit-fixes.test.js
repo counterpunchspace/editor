@@ -63,11 +63,9 @@ describe('Mega-Round 39 compile-pipeline audit fixes (#1818.6, #1818.7)', () => 
             expect(res1.skipped).toBeUndefined();
             expect(posted).toHaveLength(1);
             // Stores compact fingerprint, not raw JSON string.
-            expect(fc.storeFontJsonState.kind).toBe('stored');
-            expect(fc.storeFontJsonState.fingerprint).not.toBe(payloadA);
-            expect(fc.storeFontJsonState.fingerprint.startsWith('fp:')).toBe(
-                true
-            );
+            expect(fc._storeFontJsonInFlight).toBeNull();
+            expect(fc._lastStoredFontFingerprint).not.toBe(payloadA);
+            expect(fc._lastStoredFontFingerprint.startsWith('fp:')).toBe(true);
 
             // Identical payload skips posting to worker.
             const res2 = await fc.sendMessage({
@@ -88,7 +86,8 @@ describe('Mega-Round 39 compile-pipeline audit fixes (#1818.6, #1818.7)', () => 
 
             // Resetting returns to idle and re-storing caches again.
             fc.resetStoreFontJsonState();
-            expect(fc.storeFontJsonState).toEqual({ kind: 'idle' });
+            expect(fc._lastStoredFontFingerprint).toBeNull();
+            expect(fc._storeFontJsonInFlight).toBeNull();
             const res4 = await fc.sendMessage({
                 type: 'storeFontJson',
                 babelfontJson: payloadB

@@ -320,7 +320,6 @@ window.autoCompileManager = {
     checkAndSchedule,
     setEnabled,
     setStartupBlocked,
-    scheduleCompilation: checkAndSchedule, // Alias for compatibility
     testDirtyCheck,
     forceTrigger,
     getStatus: () => ({

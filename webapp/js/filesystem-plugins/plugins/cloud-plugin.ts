@@ -510,7 +510,6 @@ export class CloudPlugin extends FilesystemPlugin {
         for (const [documentId, state] of this._glyphCatchUpStates) {
             if (
                 (state.kind === 'in-flight' ||
-                    state.kind === 'rerun-queued' ||
                     (state.kind === 'pending-retry' && state.queuedForRetry)) &&
                 documentId.startsWith('glyph:')
             ) {
@@ -545,7 +544,6 @@ export class CloudPlugin extends FilesystemPlugin {
         return (
             !!state &&
             (state.kind === 'in-flight' ||
-                state.kind === 'rerun-queued' ||
                 (state.kind === 'pending-retry' && state.queuedForRetry))
         );
     }

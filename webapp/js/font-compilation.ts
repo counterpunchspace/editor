@@ -723,41 +723,6 @@ export type QueuedWorkerDocumentReplace = {
     reader?: () => Uint8Array | null | undefined;
 };
 
-export type ReplaceFlushState =
-    | { kind: 'idle' }
-    | {
-          kind: 'flushing';
-          epoch: number;
-          replaceEpoch: number;
-          promise: Promise<unknown>;
-      };
-
-export type StoreFontJsonState =
-    | { kind: 'idle' }
-    | {
-          kind: 'storing';
-          requestId: number;
-          fingerprint: string;
-          promise: Promise<unknown>;
-          lastStoredFingerprint: string | null;
-      }
-    | { kind: 'stored'; fingerprint: string };
-
-export type WorkerDocSyncChainState =
-    | { kind: 'idle'; epoch: number }
-    | {
-          kind: 'syncing';
-          epoch: number;
-          pendingCount: number;
-          tail: Promise<void>;
-      }
-    | {
-          kind: 'failed';
-          epoch: number;
-          tail: Promise<void>;
-          reason: unknown;
-      };
-
 type WorkerDocumentMutationType =
     | 'storeFontJson'
     | 'seedYdoc'
@@ -780,15 +745,27 @@ export class FontCompilation {
         }
     >;
     compilationId: number;
-    private _storeFontJsonState: StoreFontJsonState;
+    private _lastStoredFontFingerprint: string | null;
+    private _storeFontJsonInFlight: {
+        requestId: number;
+        fingerprint: string;
+        promise: Promise<unknown>;
+    } | null;
     lastEditingSubsetKey: string | null;
     private _workerDocCacheState: WorkerDocCacheState;
-    private _docSyncChainState: WorkerDocSyncChainState;
+    private _docSyncEpoch: number;
+    private _docSyncPendingCount: number;
+    private _docSyncTail: Promise<void> | null;
+    private _docSyncFailedReason: unknown;
     private _queuedWorkerDocumentReplaces: Map<
         string,
         QueuedWorkerDocumentReplace
     >;
-    private _replaceFlushState: ReplaceFlushState;
+    private _replaceFlush: {
+        epoch: number;
+        replaceEpoch: number;
+        promise: Promise<unknown>;
+    } | null;
     compileFeatureOverlay: string;
 
     constructor(options?: { connectInterpolation?: boolean }) {
@@ -796,16 +773,20 @@ export class FontCompilation {
         this.connectInterpolation = options?.connectInterpolation ?? true;
         this.pendingCompilations = new Map();
         this.compilationId = 0;
-        this._storeFontJsonState = { kind: 'idle' };
+        this._lastStoredFontFingerprint = null;
+        this._storeFontJsonInFlight = null;
         this.lastEditingSubsetKey = null;
         this._workerDocCacheState = {
             kind: 'unseeded',
             epoch: 0,
             replaceEpoch: 0
         };
-        this._docSyncChainState = { kind: 'idle', epoch: 0 };
+        this._docSyncEpoch = 0;
+        this._docSyncPendingCount = 0;
+        this._docSyncTail = null;
+        this._docSyncFailedReason = undefined;
         this._queuedWorkerDocumentReplaces = new Map();
-        this._replaceFlushState = { kind: 'idle' };
+        this._replaceFlush = null;
         this.compileFeatureOverlay = '';
     }
 
@@ -873,9 +854,9 @@ export class FontCompilation {
         return this._workerRuntimeState;
     }
 
-    /** Current explicit state of the queued shard-replace flush loop. */
-    get replaceFlushState(): ReplaceFlushState {
-        return this._replaceFlushState;
+    /** Whether a queued shard-replace flush is currently in flight. */
+    get isReplaceFlushing(): boolean {
+        return this._replaceFlush !== null;
     }
 
     /** Thin projection of the active Web Worker instance. */
@@ -1035,7 +1016,7 @@ export class FontCompilation {
             // pre-seed replace or update so it cannot poison readiness or add
             // stale shard ids after this seed.
             this.clearQueuedWorkerDocumentReplaces();
-            this._replaceFlushState = { kind: 'idle' };
+            this._replaceFlush = null;
             this._workerDocCacheState = {
                 kind: 'seeding',
                 epoch: state.epoch,
@@ -1052,7 +1033,7 @@ export class FontCompilation {
             // regardless of prior state so any in-flight seedYdoc/replace/update
             // cannot inject stale shard ids or poison this store (CM-2).
             this.clearQueuedWorkerDocumentReplaces();
-            this._replaceFlushState = { kind: 'idle' };
+            this._replaceFlush = null;
             this._workerDocCacheState = {
                 kind: 'mutating',
                 epoch: state.epoch,
@@ -1196,41 +1177,28 @@ export class FontCompilation {
         this.poisonWorkerDocCacheState(state, nextInFlight, reason);
     }
 
-    /** Current explicit state of the `storeFontJson` dedup/in-flight lifecycle. */
-    get storeFontJsonState(): StoreFontJsonState {
-        return this._storeFontJsonState;
+    /** Whether a `storeFontJson` request is currently in flight. */
+    get isStoreFontJsonInFlight(): boolean {
+        return this._storeFontJsonInFlight !== null;
     }
 
-    /** Explicitly reset `storeFontJson` dedup and in-flight state to idle. */
+    /** Explicitly reset `storeFontJson` dedup and in-flight state. */
     resetStoreFontJsonState(): void {
-        this._storeFontJsonState = { kind: 'idle' };
+        this._lastStoredFontFingerprint = null;
+        this._storeFontJsonInFlight = null;
     }
 
-    /** Current explicit state of the tracked worker-document sync chain. */
-    get docSyncChainState(): WorkerDocSyncChainState {
-        return this._docSyncChainState;
-    }
-
-    private getLastStoredFontJsonFingerprint(): string | null {
-        const state = this._storeFontJsonState;
-        if (state.kind === 'stored') {
-            return state.fingerprint;
-        }
-        if (state.kind === 'storing') {
-            return state.lastStoredFingerprint;
-        }
-        return null;
+    /** Whether the tracked worker-document sync chain is latched in failure. */
+    hasFailedWorkerDocumentSync(): boolean {
+        return (
+            this._docSyncPendingCount === 0 &&
+            this._docSyncTail !== null &&
+            this._docSyncFailedReason !== undefined
+        );
     }
 
     private clearLastStoredFontJsonFingerprint(): void {
-        if (this._storeFontJsonState.kind === 'storing') {
-            this._storeFontJsonState = {
-                ...this._storeFontJsonState,
-                lastStoredFingerprint: null
-            };
-        } else {
-            this._storeFontJsonState = { kind: 'idle' };
-        }
+        this._lastStoredFontFingerprint = null;
     }
 
     /** Mark whether editing compiles may rely on the worker's current document cache. */
@@ -1282,10 +1250,7 @@ export class FontCompilation {
     ): Promise<void> {
         const startEpoch = this._workerDocCacheState.epoch;
         const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
-        const previous =
-            this._docSyncChainState.kind === 'idle'
-                ? Promise.resolve()
-                : this._docSyncChainState.tail;
+        const previous = this._docSyncTail ?? Promise.resolve();
         this.incrementQueuedMirrorCount();
         let handedOffToSend = false;
         const releaseQueuedMirror = () => {
@@ -1476,21 +1441,18 @@ export class FontCompilation {
     }
 
     hasPendingWorkerDocumentSync(): boolean {
-        return this._docSyncChainState.kind === 'syncing';
+        return this._docSyncPendingCount > 0;
     }
 
     trackWorkerDocumentSync(syncPromise: Promise<unknown>): Promise<unknown> {
         const startEpoch = this._workerDocCacheState.epoch;
         const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
-        const prevState = this._docSyncChainState;
+        const sameEpoch = this._docSyncEpoch === startEpoch;
         const sameEpochPrev =
-            prevState.epoch === startEpoch && prevState.kind !== 'idle'
-                ? prevState.tail.catch(() => undefined)
+            sameEpoch && this._docSyncTail
+                ? this._docSyncTail.catch(() => undefined)
                 : Promise.resolve();
-        const nextCount =
-            prevState.epoch === startEpoch && prevState.kind === 'syncing'
-                ? prevState.pendingCount + 1
-                : 1;
+        const nextCount = sameEpoch ? this._docSyncPendingCount + 1 : 1;
 
         let failureReason: unknown;
         const settledNext = Promise.resolve(syncPromise)
@@ -1512,50 +1474,49 @@ export class FontCompilation {
         // waits on it (the failed sender recovers by reseeding).
         nextTail.catch(() => undefined);
 
-        this._docSyncChainState = {
-            kind: 'syncing',
-            epoch: startEpoch,
-            pendingCount: nextCount,
-            tail: nextTail
-        };
+        this._docSyncEpoch = startEpoch;
+        this._docSyncPendingCount = nextCount;
+        this._docSyncTail = nextTail;
+        this._docSyncFailedReason = undefined;
 
         void nextTail.then(
             () => {
-                const cur = this._docSyncChainState;
-                if (cur.epoch !== startEpoch || cur.kind !== 'syncing') {
+                if (
+                    this._docSyncEpoch !== startEpoch ||
+                    this._docSyncPendingCount === 0
+                ) {
                     return;
                 }
-                const remaining = Math.max(0, cur.pendingCount - 1);
-                if (remaining === 0 && cur.tail === nextTail) {
-                    this._docSyncChainState = {
-                        kind: 'idle',
-                        epoch: startEpoch
-                    };
-                } else {
-                    this._docSyncChainState = {
-                        ...cur,
-                        pendingCount: remaining
-                    };
+                this._docSyncPendingCount = Math.max(
+                    0,
+                    this._docSyncPendingCount - 1
+                );
+                if (
+                    this._docSyncPendingCount === 0 &&
+                    this._docSyncTail === nextTail
+                ) {
+                    this._docSyncTail = null;
+                    this._docSyncFailedReason = undefined;
                 }
             },
             () => {
-                const cur = this._docSyncChainState;
-                if (cur.epoch !== startEpoch || cur.kind !== 'syncing') {
+                if (
+                    this._docSyncEpoch !== startEpoch ||
+                    this._docSyncPendingCount === 0
+                ) {
                     return;
                 }
-                const remaining = Math.max(0, cur.pendingCount - 1);
-                if (remaining === 0 && cur.tail === nextTail) {
-                    this._docSyncChainState = {
-                        kind: 'failed',
-                        epoch: startEpoch,
-                        tail: nextTail,
-                        reason: failureReason
-                    };
-                } else {
-                    this._docSyncChainState = {
-                        ...cur,
-                        pendingCount: remaining
-                    };
+                this._docSyncPendingCount = Math.max(
+                    0,
+                    this._docSyncPendingCount - 1
+                );
+                if (
+                    this._docSyncPendingCount === 0 &&
+                    this._docSyncTail === nextTail
+                ) {
+                    this._docSyncFailedReason =
+                        failureReason ??
+                        new Error('Worker document sync failed');
                 }
             }
         );
@@ -1564,15 +1525,10 @@ export class FontCompilation {
     }
 
     async awaitWorkerDocumentSync(): Promise<void> {
-        while (true) {
-            const state = this._docSyncChainState;
-            if (state.kind === 'idle') {
-                return;
-            }
-            const { tail } = state;
+        while (this._docSyncTail !== null) {
+            const tail = this._docSyncTail;
             await tail;
-            const nextState = this._docSyncChainState;
-            if (nextState.kind === 'idle' || nextState.tail === tail) {
+            if (this._docSyncTail === null || this._docSyncTail === tail) {
                 return;
             }
         }
@@ -1586,17 +1542,15 @@ export class FontCompilation {
      * in-flight seed/apply sync, not this loop.
      */
     private getCurrentEpochReplaceFlush(): Promise<unknown> | null {
-        if (this._replaceFlushState.kind !== 'flushing') {
-            return null;
-        }
+        const flush = this._replaceFlush;
         if (
-            this._replaceFlushState.epoch !== this._workerDocCacheState.epoch ||
-            this._replaceFlushState.replaceEpoch !==
-                this._workerDocCacheState.replaceEpoch
+            !flush ||
+            flush.epoch !== this._workerDocCacheState.epoch ||
+            flush.replaceEpoch !== this._workerDocCacheState.replaceEpoch
         ) {
             return null;
         }
-        return this._replaceFlushState.promise;
+        return flush.promise;
     }
 
     async awaitWorkerDocumentReadyForCompile(): Promise<void> {
@@ -1613,7 +1567,7 @@ export class FontCompilation {
                 await Promise.resolve();
                 continue;
             }
-            if (this._docSyncChainState.kind === 'syncing') {
+            if (this._docSyncPendingCount > 0) {
                 continue;
             }
             return;
@@ -1625,7 +1579,7 @@ export class FontCompilation {
     ): Promise<void> {
         await this.awaitWorkerDocumentReadyForCompile();
         while (
-            this._docSyncChainState.kind === 'syncing' ||
+            this._docSyncPendingCount > 0 ||
             this._queuedWorkerDocumentReplaces.size > 0 ||
             this.getCurrentEpochReplaceFlush() !== null
         ) {
@@ -1917,9 +1871,9 @@ export class FontCompilation {
         const flushEpoch = this._workerDocCacheState.epoch;
         const flushReplaceEpoch = this._workerDocCacheState.replaceEpoch;
         if (
-            this._replaceFlushState.kind === 'flushing' &&
-            this._replaceFlushState.epoch === flushEpoch &&
-            this._replaceFlushState.replaceEpoch === flushReplaceEpoch
+            this._replaceFlush &&
+            this._replaceFlush.epoch === flushEpoch &&
+            this._replaceFlush.replaceEpoch === flushReplaceEpoch
         ) {
             return;
         }
@@ -1991,11 +1945,8 @@ export class FontCompilation {
                     }
                 }
             } finally {
-                if (
-                    this._replaceFlushState.kind === 'flushing' &&
-                    this._replaceFlushState.promise === flush
-                ) {
-                    this._replaceFlushState = { kind: 'idle' };
+                if (this._replaceFlush?.promise === flush) {
+                    this._replaceFlush = null;
                 }
                 if (
                     isCurrentFlush() &&
@@ -2005,8 +1956,7 @@ export class FontCompilation {
                 }
             }
         })();
-        this._replaceFlushState = {
-            kind: 'flushing',
+        this._replaceFlush = {
             epoch: flushEpoch,
             replaceEpoch: flushReplaceEpoch,
             promise: flush
@@ -2479,11 +2429,15 @@ export class FontCompilation {
             epoch: nextEpoch,
             replaceEpoch: this._workerDocCacheState.replaceEpoch + 1
         };
-        this._docSyncChainState = { kind: 'idle', epoch: nextEpoch };
-        this._storeFontJsonState = { kind: 'idle' };
+        this._docSyncEpoch = nextEpoch;
+        this._docSyncPendingCount = 0;
+        this._docSyncTail = null;
+        this._docSyncFailedReason = undefined;
+        this._lastStoredFontFingerprint = null;
+        this._storeFontJsonInFlight = null;
         this.lastEditingSubsetKey = null;
         this.clearQueuedWorkerDocumentReplaces();
-        this._replaceFlushState = { kind: 'idle' };
+        this._replaceFlush = null;
     }
 
     handleWorkerError(e: ErrorEvent) {
@@ -2617,8 +2571,7 @@ export class FontCompilation {
             if (
                 !forceStore &&
                 storeFontJsonFingerprint &&
-                storeFontJsonFingerprint ===
-                    this.getLastStoredFontJsonFingerprint()
+                storeFontJsonFingerprint === this._lastStoredFontFingerprint
             ) {
                 timelineMark(
                     'fontCompilation.workerMessage.storeFontJson.skippedCached'
@@ -2634,14 +2587,13 @@ export class FontCompilation {
             if (
                 !forceStore &&
                 storeFontJsonFingerprint &&
-                this._storeFontJsonState.kind === 'storing' &&
                 storeFontJsonFingerprint ===
-                    this._storeFontJsonState.fingerprint
+                    this._storeFontJsonInFlight?.fingerprint
             ) {
                 timelineMark(
                     'fontCompilation.workerMessage.storeFontJson.joinedInFlight'
                 );
-                return this._storeFontJsonState.promise;
+                return this._storeFontJsonInFlight.promise;
             }
         }
 
@@ -2698,15 +2650,12 @@ export class FontCompilation {
                 mutationReplaceEpoch ===
                     this._workerDocCacheState.replaceEpoch &&
                 messageType === 'storeFontJson' &&
-                this._storeFontJsonState.kind === 'storing' &&
-                this._storeFontJsonState.requestId === requestId
+                this._storeFontJsonInFlight?.requestId === requestId
             ) {
-                const nextFp = succeeded
-                    ? storeFontJsonFingerprint
-                    : this._storeFontJsonState.lastStoredFingerprint;
-                this._storeFontJsonState = nextFp
-                    ? { kind: 'stored', fingerprint: nextFp }
-                    : { kind: 'idle' };
+                if (succeeded && storeFontJsonFingerprint) {
+                    this._lastStoredFontFingerprint = storeFontJsonFingerprint;
+                }
+                this._storeFontJsonInFlight = null;
             }
         };
 
@@ -2774,12 +2723,10 @@ export class FontCompilation {
         }
 
         if (messageType === 'storeFontJson' && storeFontJsonFingerprint) {
-            this._storeFontJsonState = {
-                kind: 'storing',
+            this._storeFontJsonInFlight = {
                 requestId,
                 fingerprint: storeFontJsonFingerprint,
-                promise: requestPromise,
-                lastStoredFingerprint: this.getLastStoredFontJsonFingerprint()
+                promise: requestPromise
             };
         }
 

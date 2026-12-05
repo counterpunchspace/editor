@@ -267,16 +267,7 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 })
             ).rejects.toThrow('DataCloneError');
 
-            expect(
-                compiler.storeFontJsonState.kind === 'storing'
-                    ? compiler.storeFontJsonState.promise
-                    : null
-            ).toBeNull();
-            expect(
-                compiler.storeFontJsonState.kind === 'storing'
-                    ? compiler.storeFontJsonState.fingerprint
-                    : null
-            ).toBeNull();
+            expect(compiler._storeFontJsonInFlight).toBeNull();
 
             // Retry with the exact same payload must post again rather than joining the failed promise.
             const retryRes = await compiler.sendMessage({
@@ -438,15 +429,12 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
             const fontManager = require('../js/font-manager').default;
             fontManager.lastAppliedLivePreviewRevision = 420;
             fontManager.lastAppliedEditingRevision = 425;
-            fontManager._fusedPreviewOverlayState = {
-                kind: 'staged',
-                overlay: {
-                    layerUpdates: [],
-                    changedGlyphs: ['a'],
-                    nonGlyphChangeHints: [],
-                    layerTargets: [],
-                    invalidateLayoutClosure: false
-                }
+            fontManager._fusedPreviewOverlay = {
+                layerUpdates: [],
+                changedGlyphs: ['a'],
+                nonGlyphChangeHints: [],
+                layerTargets: [],
+                invalidateLayoutClosure: false
             };
             fontManager._stagedLinkedPreview = {
                 updates: [],
@@ -457,9 +445,8 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
 
             expect(fontManager.lastAppliedLivePreviewRevision).toBe(-1);
             expect(fontManager.lastAppliedEditingRevision).toBe(-1);
-            expect(fontManager.fusedPreviewOverlayState).toEqual({
-                kind: 'empty'
-            });
+            expect(fontManager._fusedPreviewOverlay).toBeNull();
+            expect(fontManager.hasFusedPreviewOverlay).toBe(false);
             expect(fontManager._stagedLinkedPreview).toBeNull();
         });
     });

@@ -361,6 +361,7 @@ async function runBinaryFontExport(
     exportFeedbackReset = beginExportFeedback();
     try {
         const currentFont = getCurrentFont();
+        await window.fontManager?.hydrateAllLocalGlyphs?.();
         if (!(await confirmExportableGlyphs())) {
             return;
         }

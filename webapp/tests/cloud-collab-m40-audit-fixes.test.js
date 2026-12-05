@@ -543,7 +543,8 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
             expect(plugin.isGlyphCatchUpInFlight('unknown')).toBe(false);
 
             plugin._glyphCatchUpStates.set('glyph:gid-a', {
-                kind: 'rerun-queued',
+                kind: 'in-flight',
+                rerunAfter: true,
                 attempts: 0,
                 forceBody: false
             });

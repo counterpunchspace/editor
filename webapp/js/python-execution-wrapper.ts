@@ -152,13 +152,19 @@
             // Call before-execution hook (sync version - no await)
             let historyContext: Window['pythonExecutionHistoryContext'] = null;
             if (window.beforePythonExecution) {
-                const hookResult = window.beforePythonExecution(code);
+                const hookResult = (
+                    window.beforePythonExecution as (
+                        code?: string,
+                        options?: { sync?: boolean }
+                    ) => unknown
+                )(code, { sync: true });
                 if (
                     hookResult &&
                     typeof hookResult === 'object' &&
                     'beforeFontDataJson' in hookResult
                 ) {
-                    historyContext = hookResult;
+                    historyContext =
+                        hookResult as Window['pythonExecutionHistoryContext'];
                 } else if (
                     hookResult &&
                     typeof (hookResult as Promise<unknown>).then === 'function'

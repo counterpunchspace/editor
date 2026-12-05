@@ -98,10 +98,6 @@ export type SpaceKeyPreviewState =
     | { kind: 'preview-active' }
     | { kind: 'typed-before-release' };
 
-export type ShapingDeferralState =
-    | { kind: 'idle' }
-    | { kind: 'deferred'; since: number; timer: number | null };
-
 export class TextRunEditor {
     featuresManager: FeaturesManager;
     axesManager: AxesManager;
@@ -121,7 +117,8 @@ export class TextRunEditor {
     /** Codepoints typed on the keyboard whose editing compile is pending. */
     typedCodepointsAwaitingCompile: Set<number> = new Set();
     /** Shaping deferral gate while waiting for a typed character’s compile. */
-    private _shapingDeferral: ShapingDeferralState = { kind: 'idle' };
+    private _shapingDeferredSince: number | null = null;
+    private _shapingDeferralTimer: number | null = null;
     intrinsicGlyphAdvances: Map<string, number>;
     // GID→name map for the editing font (rebuilt when editing font changes)
     editingFontNameToGid: Map<string, number>;
@@ -1609,33 +1606,21 @@ export class TextRunEditor {
             return false;
         }
         const now = performance.now();
-        const since =
-            this._shapingDeferral.kind === 'deferred'
-                ? this._shapingDeferral.since
-                : now;
+        const since = this._shapingDeferredSince ?? now;
         const remaining = TYPED_SHAPING_WAIT_MS - (now - since);
         if (remaining <= 0) {
             this.stopWaitingForTypedCharacterCompile();
             return false;
         }
-        if (this._shapingDeferral.kind === 'idle') {
-            this._shapingDeferral = { kind: 'deferred', since, timer: null };
-        }
-        if (this._shapingDeferral.timer === null) {
+        this._shapingDeferredSince = since;
+        if (this._shapingDeferralTimer === null) {
             const timer = window.setTimeout(() => {
-                if (
-                    this._shapingDeferral.kind === 'deferred' &&
-                    this._shapingDeferral.timer === timer
-                ) {
-                    this._shapingDeferral = {
-                        kind: 'deferred',
-                        since: this._shapingDeferral.since,
-                        timer: null
-                    };
+                if (this._shapingDeferralTimer === timer) {
+                    this._shapingDeferralTimer = null;
                 }
                 this.shapeText();
             }, remaining);
-            this._shapingDeferral = { kind: 'deferred', since, timer };
+            this._shapingDeferralTimer = timer;
         }
         return true;
     }
@@ -1669,13 +1654,11 @@ export class TextRunEditor {
 
     private stopWaitingForTypedCharacterCompile(): void {
         this.typedCodepointsAwaitingCompile.clear();
-        if (
-            this._shapingDeferral.kind === 'deferred' &&
-            this._shapingDeferral.timer !== null
-        ) {
-            window.clearTimeout(this._shapingDeferral.timer);
+        if (this._shapingDeferralTimer !== null) {
+            window.clearTimeout(this._shapingDeferralTimer);
+            this._shapingDeferralTimer = null;
         }
-        this._shapingDeferral = { kind: 'idle' };
+        this._shapingDeferredSince = null;
     }
 
     reshapeAndRender(cursorMoveReason?: 'backspace') {
@@ -1691,7 +1674,7 @@ export class TextRunEditor {
 
         // While shaping waits for a typed character's compile, the caret
         // stays where it is drawn; the reshape after the compile moves it.
-        if (this._shapingDeferral.kind === 'idle') {
+        if (this._shapingDeferredSince === null) {
             this.updateCursorVisualPosition();
         }
 

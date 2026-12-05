@@ -13776,6 +13776,9 @@ export class Station extends ArrayElementBase {
 
     async reinterpolateDrawings(): Promise<void> {
         assertModelMutationAllowed();
+        if (typeof window !== 'undefined') {
+            await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
+        }
         const parentFont = this.parent();
         assertStationTopologyChangeAllowed(
             parentFont instanceof Font ? parentFont : null
@@ -16807,6 +16810,9 @@ export class Font extends ModelBase {
         options?: AddStationOptions
     ): Promise<Station | null> {
         assertModelMutationAllowed();
+        if (typeof window !== 'undefined') {
+            await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
+        }
         assertStationTopologyChangeAllowed(this);
         const clonedStation = this.clonePlainValue(
             station ?? this.buildDefaultStationRecord(options)
@@ -17019,6 +17025,9 @@ export class Font extends ModelBase {
         label: string = 'Add axis'
     ): Promise<void> {
         assertModelMutationAllowed();
+        if (typeof window !== 'undefined') {
+            await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
+        }
         if (plan.copies.length) {
             assertStationTopologyChangeAllowed(this);
         }
@@ -17163,6 +17172,9 @@ export class Font extends ModelBase {
 
     async removeStationsByIds(stationIds: string[]): Promise<boolean> {
         assertModelMutationAllowed();
+        if (typeof window !== 'undefined') {
+            await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
+        }
         assertStationTopologyChangeAllowed(this);
         const normalizedStationIds = Array.from(
             new Set(

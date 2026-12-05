@@ -193,13 +193,13 @@ function createScopedOrFullFontSnapshot(): {
  * On local sparse fonts, pre-hydrates any glyphs the script will access before
  * snapshotting and pausing live UI updates.
  */
-function beforePythonExecution(code?: string) {
+function beforePythonExecution(code?: string, options?: { sync?: boolean }) {
     console.log(
         '[PythonUISync]',
         '🔒 UI updates paused (Python execution starting)'
     );
     const manager = getLocalSparseFontManager();
-    if (manager?.isLocalSparseFont?.()) {
+    if (!options?.sync && manager?.isLocalSparseFont?.()) {
         return ensureLocalGlyphsHydratedForPython(code).then(() => {
             const historyContext = openPythonEditContext(code);
             window.pythonExecutionHistoryContext = historyContext;

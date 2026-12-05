@@ -342,36 +342,6 @@ async function seedAdapterWal(adapter, update, collaborationMessage) {
 }
 
 describe('CloudAdapter room worker defaults', () => {
-    it('defaults to localhost in development', () => {
-        const {
-            getDefaultRoomWorkerUrl
-        } = require('../js/cloud-adapter-support');
-        const originalIsDevelopment = window.isDevelopment;
-        window.isDevelopment = jest.fn(() => true);
-
-        try {
-            expect(getDefaultRoomWorkerUrl()).toBe('ws://localhost:8787');
-        } finally {
-            window.isDevelopment = originalIsDevelopment;
-        }
-    });
-
-    it('defaults to the production worker in production', () => {
-        const {
-            getDefaultRoomWorkerUrl
-        } = require('../js/cloud-adapter-support');
-        const originalIsDevelopment = window.isDevelopment;
-        window.isDevelopment = jest.fn(() => false);
-
-        try {
-            expect(getDefaultRoomWorkerUrl()).toBe(
-                'https://room.fonteditor.workers.dev'
-            );
-        } finally {
-            window.isDevelopment = originalIsDevelopment;
-        }
-    });
-
     it('holds a glyph-revision packet until the glyph rows it announces are acked', async () => {
         let pending = true;
         let onWalChange = null;

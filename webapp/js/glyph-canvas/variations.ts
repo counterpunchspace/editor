@@ -122,6 +122,7 @@ export class AxesManager {
     loopAnimationStates: Map<string, LoopAnimationState>;
     /** Drawing-location values disarmed for snap until the pointer leaves them. */
     private sliderSnapDisarmedValues: Map<string, number[]>;
+    private globalMouseUpBound: boolean;
 
     constructor() {
         this.variationSettings = {}; // Current variation settings
@@ -143,6 +144,7 @@ export class AxesManager {
         this.loopAnimationStopCallbacks = [];
         this.loopAnimationStates = new Map();
         this.sliderSnapDisarmedValues = new Map();
+        this.globalMouseUpBound = false;
 
         this.fontBytes = null; // To be set externally
         this.callbacks = {}; // Array of callbacks for each event
@@ -302,7 +304,7 @@ export class AxesManager {
         return userspaceLocation[axisTag] ?? designspaceValue;
     }
 
-    updateAxisSliders() {
+    updateAxisSliders(options: { refreshMarks?: boolean } = {}) {
         // Update axis slider positions to match current variationSettings
         if (!this.axesSection) return;
 
@@ -320,7 +322,8 @@ export class AxesManager {
                 const min = parseFloat(input.min);
                 const max = parseFloat(input.max);
                 const value = parseFloat(input.value);
-                const percent = ((value - min) / (max - min)) * 100;
+                const span = max - min;
+                const percent = span !== 0 ? ((value - min) / span) * 100 : 0;
                 input.style.setProperty('--value-percent', `${percent}%`);
                 const wrap = input.closest('.editor-axis-slider-wrap');
                 if (wrap instanceof HTMLElement) {
@@ -357,7 +360,9 @@ export class AxesManager {
                 );
             }
         });
-        this.refreshAllDrawingLocationMarks();
+        if (options.refreshMarks !== false) {
+            this.refreshAllDrawingLocationMarks();
+        }
     }
 
     /**
@@ -679,16 +684,19 @@ export class AxesManager {
 
                 const midpoint = (Number(axis.min) + Number(axis.max)) / 2;
                 const amplitude = (Number(axis.max) - Number(axis.min)) / 2;
-                const normalizedStart =
-                    (state!.startValue - midpoint) / amplitude;
-                const startPhase = Math.asin(
-                    Math.max(-1, Math.min(1, normalizedStart))
-                );
+                let value = midpoint;
+                if (amplitude !== 0) {
+                    const normalizedStart =
+                        (state!.startValue - midpoint) / amplitude;
+                    const startPhase = Math.asin(
+                        Math.max(-1, Math.min(1, normalizedStart))
+                    );
 
-                const sineValue = Math.sin(
-                    startPhase + (elapsed / wavelength) * 2 * Math.PI
-                );
-                const value = midpoint + sineValue * amplitude;
+                    const sineValue = Math.sin(
+                        startPhase + (elapsed / wavelength) * 2 * Math.PI
+                    );
+                    value = midpoint + sineValue * amplitude;
+                }
 
                 // Update slider and value label in current DOM
                 slider.value = value.toString();
@@ -697,7 +705,6 @@ export class AxesManager {
 
                 // Immediate update — no nested eased animation per tick
                 this.variationSettings[axis.tag] = value;
-                this.updateAxisSliders();
                 this.call('onSliderChange', axis.tag, value);
                 this.call('animationInProgress');
 
@@ -796,7 +803,10 @@ export class AxesManager {
 
                 // Clamp value to axis bounds
                 if (isNaN(value)) {
-                    value = initialValue;
+                    value =
+                        this.variationSettings[axis.tag] !== undefined
+                            ? Number(this.variationSettings[axis.tag])
+                            : initialValue;
                 } else {
                     value = Math.max(
                         Number(axis.min),
@@ -959,27 +969,30 @@ export class AxesManager {
 
         // Global mouseup handler to exit preview mode if slider was active
         // This catches cases where mouse is released outside the slider element
-        document.addEventListener('mouseup', () => {
-            console.log(
-                '[Variations] Global mouseup event, isSliderActive:',
-                this.isSliderActive
-            );
-            if (this.isSliderActive) {
-                this.isSliderActive = false;
-                // If animation is still running, defer sliderMouseUp until it completes
-                if (this.isAnimating) {
-                    console.log(
-                        '[Variations] Global mouseup: Animation still running, deferring'
-                    );
-                    this.pendingSliderMouseUp = true;
-                } else {
-                    console.log(
-                        '[Variations] Global mouseup: Calling sliderMouseUp'
-                    );
-                    this.call('sliderMouseUp');
+        if (!this.globalMouseUpBound) {
+            this.globalMouseUpBound = true;
+            document.addEventListener('mouseup', () => {
+                console.log(
+                    '[Variations] Global mouseup event, isSliderActive:',
+                    this.isSliderActive
+                );
+                if (this.isSliderActive) {
+                    this.isSliderActive = false;
+                    // If animation is still running, defer sliderMouseUp until it completes
+                    if (this.isAnimating) {
+                        console.log(
+                            '[Variations] Global mouseup: Animation still running, deferring'
+                        );
+                        this.pendingSliderMouseUp = true;
+                    } else {
+                        console.log(
+                            '[Variations] Global mouseup: Calling sliderMouseUp'
+                        );
+                        this.call('sliderMouseUp');
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     getStoredDrawingUserspaceValuesForAxis(
@@ -1247,16 +1260,16 @@ export class AxesManager {
 
         // Interpolate all axes
         for (const axisTag in this.animationTargetValues) {
-            const startValue =
-                Number(this.animationStartValues[axisTag]) ||
-                Number(this.animationTargetValues[axisTag]);
             const targetValue = Number(this.animationTargetValues[axisTag]);
+            const rawStart = this.animationStartValues[axisTag];
+            const startValue =
+                rawStart !== undefined ? Number(rawStart) : targetValue;
             this.variationSettings[axisTag] =
                 startValue + (targetValue - startValue) * easedProgress;
         }
 
-        // Update sliders during animation
-        this.updateAxisSliders();
+        // Update sliders during animation (skip rebuilding drawing marks per frame)
+        this.updateAxisSliders({ refreshMarks: false });
         // Skip rendering on frame 1 (just after setup) to prevent jitter
         // Frame 1 would show the target drawing at near-start position which causes a flash
         if (this.animationCurrentFrame > 1) {

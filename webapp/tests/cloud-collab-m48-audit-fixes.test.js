@@ -119,7 +119,6 @@ describe('Cycle 48 cloud-collab audit fixes', () => {
         const adapter = new CloudAdapter({
             assetId: 'asset-1',
             websiteBaseUrl: 'https://site.test',
-            roomWorkerBaseUrl: 'wss://rooms.test',
             documentId: 'font-core',
             refreshCredentials: async () => ({
                 token: staleToken,

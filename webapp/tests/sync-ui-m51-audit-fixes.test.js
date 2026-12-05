@@ -177,8 +177,10 @@ describe('Mega-Round 51 sync & UI audit fixes', () => {
             path.join(__dirname, '../js/glyph-overview.ts'),
             'utf8'
         );
-        expect(overviewSrc).toContain('export type ChangedGlyphRefreshState =');
-        expect(overviewSrc).toContain('export type TypeaheadState =');
+        expect(overviewSrc).toContain(
+            'private pendingChangedGlyphs = new Set<string>();'
+        );
+        expect(overviewSrc).toContain('private typeaheadBuffer = ');
         expect(overviewSrc).not.toContain('pendingChangedGlyphRefreshTimer');
         expect(overviewSrc).not.toContain('typeaheadClearTimer');
     });

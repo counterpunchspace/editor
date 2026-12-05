@@ -1300,29 +1300,49 @@ export function remapFeatureVariationAxisRules(
     return remapped;
 }
 
-function collectAxisRulesRemapChanges(
+function canonicalAxisRulesKey(rules: unknown[]): string {
+    return JSON.stringify(
+        rules.map((slot) => {
+            if (!slot || typeof slot !== 'object' || Array.isArray(slot)) {
+                return {};
+            }
+            const record = slot as Record<string, unknown>;
+            const sorted: Record<string, unknown> = {};
+            for (const key of Object.keys(record).sort()) {
+                sorted[key] = record[key];
+            }
+            return sorted;
+        })
+    );
+}
+
+export function collectAxisRulesRemapChanges(
     font: BabelfontModelFont,
     previousAxes: Babelfont.Axis[],
     nextAxes: Babelfont.Axis[]
 ): {
     changes: Array<{
+        op?: 'set' | 'remove';
         path: (string | number)[];
         oldValue: unknown;
         newValue: unknown;
     }>;
+    removedLayerKeys: Set<string>;
     applyLocal: () => void;
 } {
     const changes: Array<{
+        op?: 'set' | 'remove';
         path: (string | number)[];
         oldValue: unknown;
         newValue: unknown;
     }> = [];
+    const removedLayerKeys = new Set<string>();
     const localMutations: Array<() => void> = [];
     const axesOrderChanged =
         previousAxes.length !== nextAxes.length ||
         previousAxes.some((axis, i) => axis?.tag !== nextAxes[i]?.tag);
     if (!axesOrderChanged) {
-        return { changes, applyLocal: () => {} };
+        return { changes, removedLayerKeys, applyLocal: () => {} };
     }
 
     for (const glyph of font.glyphs ?? []) {
@@ -1339,6 +1359,16 @@ function collectAxisRulesRemapChanges(
                   }
               ).data.layers
             : [];
+        const entries: Array<{
+            layer: Record<string, unknown>;
+            layerId: string;
+            fsRecord: Record<string, unknown>;
+            attrs: Record<string, unknown>;
+            oldRules: unknown[];
+            nextRules: Record<string, unknown>[];
+            oldKey: string;
+            nextKey: string;
+        }> = [];
         for (const layer of rawLayers) {
             const layerId = layer?.id;
             if (typeof layerId !== 'string' || !layerId) {
@@ -1368,15 +1398,59 @@ function collectAxisRulesRemapChanges(
                 previousAxes,
                 nextAxes
             );
-            if (isDeepEqual(oldRules, nextRules)) {
+            entries.push({
+                layer,
+                layerId,
+                fsRecord,
+                attrs: attrs as Record<string, unknown>,
+                oldRules,
+                nextRules,
+                oldKey: canonicalAxisRulesKey(oldRules),
+                nextKey: canonicalAxisRulesKey(nextRules)
+            });
+        }
+
+        // Unchanged existing families claim their canonical axisRules key first.
+        const claimedFamilyByNextKey = new Map<string, string>();
+        for (const entry of entries) {
+            if (
+                entry.nextRules.length > 0 &&
+                isDeepEqual(entry.oldRules, entry.nextRules) &&
+                !claimedFamilyByNextKey.has(entry.nextKey)
+            ) {
+                claimedFamilyByNextKey.set(entry.nextKey, entry.oldKey);
+            }
+        }
+
+        const removedLayerIds = new Set<string>();
+        for (const entry of entries) {
+            const existingOwner = claimedFamilyByNextKey.get(entry.nextKey);
+            const isEmpty = entry.nextRules.length === 0;
+            const isCollision =
+                existingOwner !== undefined && existingOwner !== entry.oldKey;
+            if (isEmpty || isCollision) {
+                removedLayerIds.add(entry.layerId);
+                removedLayerKeys.add(`${glyphName}\u0000${entry.layerId}`);
+                changes.push({
+                    op: 'remove',
+                    path: ['glyphs', glyphName, 'layers', entry.layerId],
+                    oldValue: cloneJsonValue(entry.layer),
+                    newValue: undefined
+                });
                 continue;
             }
-            const oldFormatSpecific = cloneJsonValue(fsRecord);
+            if (existingOwner === undefined) {
+                claimedFamilyByNextKey.set(entry.nextKey, entry.oldKey);
+            }
+            if (isDeepEqual(entry.oldRules, entry.nextRules)) {
+                continue;
+            }
+            const oldFormatSpecific = cloneJsonValue(entry.fsRecord);
             const nextFormatSpecific: Record<string, unknown> = {
-                ...cloneJsonValue(fsRecord),
+                ...cloneJsonValue(entry.fsRecord),
                 [GLYPHS_FEATURE_VARIATION_ATTR_KEY]: {
-                    ...cloneJsonValue(attrs as Record<string, unknown>),
-                    axisRules: nextRules
+                    ...cloneJsonValue(entry.attrs),
+                    axisRules: entry.nextRules
                 }
             };
             changes.push({
@@ -1384,20 +1458,32 @@ function collectAxisRulesRemapChanges(
                     'glyphs',
                     glyphName,
                     'layers',
-                    layerId,
+                    entry.layerId,
                     'format_specific'
                 ],
                 oldValue: oldFormatSpecific,
                 newValue: nextFormatSpecific
             });
             localMutations.push(() => {
-                layer.format_specific = cloneJsonValue(nextFormatSpecific);
+                entry.layer.format_specific =
+                    cloneJsonValue(nextFormatSpecific);
+            });
+        }
+        if (removedLayerIds.size > 0) {
+            localMutations.push(() => {
+                for (let i = rawLayers.length - 1; i >= 0; i -= 1) {
+                    const id = rawLayers[i]?.id;
+                    if (typeof id === 'string' && removedLayerIds.has(id)) {
+                        rawLayers.splice(i, 1);
+                    }
+                }
             });
         }
     }
 
     return {
         changes,
+        removedLayerKeys,
         applyLocal: () => {
             for (const mutate of localMutations) {
                 mutate();
@@ -8119,7 +8205,8 @@ class FontInfoManager {
         }
     }
 
-    private removeSelectedAxisRecord() {
+    private async removeSelectedAxisRecord() {
+        await window.fontManager?.hydrateAllLocalGlyphs?.();
         const font = window.currentFontModel ?? undefined;
         const axes = font?.axes ?? [];
         if (axes.length === 0 || !this.assertAxisTopologyAllowed()) {
@@ -8162,6 +8249,18 @@ class FontInfoManager {
                 ];
                 const locationMutations: Array<() => void> = [];
 
+                const axisRuleRemap = font
+                    ? collectAxisRulesRemapChanges(
+                          font,
+                          previousAxes,
+                          clonedNextAxes
+                      )
+                    : {
+                          changes: [],
+                          removedLayerKeys: new Set<string>(),
+                          applyLocal: () => {}
+                      };
+
                 this.collectAxisLocationRewrites(
                     font,
                     (oldLoc) => {
@@ -8182,18 +8281,25 @@ class FontInfoManager {
                     locationMutations
                 );
 
-                const axisRuleRemap = font
-                    ? collectAxisRulesRemapChanges(
-                          font,
-                          previousAxes,
-                          clonedNextAxes
-                      )
-                    : { changes: [], applyLocal: () => {} };
-                changes.push(...axisRuleRemap.changes);
+                // Drop location rewrites for variation layers being removed atomically.
+                const filteredChanges =
+                    axisRuleRemap.removedLayerKeys.size > 0
+                        ? changes.filter(
+                              (c) =>
+                                  !(
+                                      c.path[0] === 'glyphs' &&
+                                      c.path[2] === 'layers' &&
+                                      axisRuleRemap.removedLayerKeys.has(
+                                          `${String(c.path[1])}\u0000${String(c.path[3])}`
+                                      )
+                                  )
+                          )
+                        : changes;
+                filteredChanges.push(...axisRuleRemap.changes);
 
                 this.commitMultipleFontPathChanges({
                     label: 'Remove axis',
-                    changes,
+                    changes: filteredChanges,
                     applyLocal: () => {
                         this.applyLocalAxesList(clonedNextAxes);
                         axisRuleRemap.applyLocal();
@@ -8211,7 +8317,8 @@ class FontInfoManager {
         });
     }
 
-    private reorderAxesList(fromIndex: number, insertionIndex: number) {
+    private async reorderAxesList(fromIndex: number, insertionIndex: number) {
+        await window.fontManager?.hydrateAllLocalGlyphs?.();
         if (!this.assertAxisTopologyAllowed()) {
             return;
         }
@@ -8286,7 +8393,11 @@ class FontInfoManager {
         });
     }
 
-    private commitAxisTagFieldValue(axisIndex: number, nextValue: string) {
+    private async commitAxisTagFieldValue(
+        axisIndex: number,
+        nextValue: string
+    ) {
+        await window.fontManager?.hydrateAllLocalGlyphs?.();
         const font = window.currentFontModel ?? undefined;
         const axis = font?.axes?.[axisIndex];
         if (!axis) {

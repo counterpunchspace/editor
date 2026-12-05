@@ -10533,13 +10533,16 @@ test.describe('cloud collaboration fuzz', () => {
                 }
                 const walRecovered = await o2Page.evaluate(() => {
                     const wal = (window as any).cloudPlugin?._liveSession?._wal;
+                    const fm = (window as any).fontManager;
                     return {
                         health: wal?.health ?? null,
                         unpersisted: wal?._unpersisted?.size ?? -1,
                         pendingDeletes: wal?._pendingDeletes?.size ?? -1,
-                        persistFailureKind:
-                            (window as any).fontManager
-                                ?.cloudPersistFailureState?.kind ?? null
+                        persistFailureKind: fm
+                            ? fm.hasCloudPersistFailure
+                                ? 'failed'
+                                : 'ok'
+                            : null
                     };
                 });
                 expect(
@@ -10677,13 +10680,16 @@ test.describe('cloud collaboration fuzz', () => {
                 }
                 const walAfterDeleteRecover = await o2Page.evaluate(() => {
                     const wal = (window as any).cloudPlugin?._liveSession?._wal;
+                    const fm = (window as any).fontManager;
                     return {
                         health: wal?.health ?? null,
                         unpersisted: wal?._unpersisted?.size ?? -1,
                         pendingDeletes: wal?._pendingDeletes?.size ?? -1,
-                        persistFailureKind:
-                            (window as any).fontManager
-                                ?.cloudPersistFailureState?.kind ?? null
+                        persistFailureKind: fm
+                            ? fm.hasCloudPersistFailure
+                                ? 'failed'
+                                : 'ok'
+                            : null
                     };
                 });
                 expect(
@@ -12329,6 +12335,254 @@ test.describe('cloud collaboration fuzz', () => {
                 expect(layer[2]?.slnt).toBeUndefined();
             }
 
+            // FG-2: Removing an axis that makes a variation's axisRules empty
+            // (`[]`) or collide with another surviving variation must
+            // atomically drop the orphaned/colliding variation layers so
+            // compilation succeeds with zero `axisRules: []` / duplicate `.VAR`
+            // collisions, and Undo must restore the axis, free-drawing
+            // location, and all variation layers cleanly across all 5 windows.
+            record(
+                'axis (FG-2): O2 adds slnt + empty/colliding variations + free drawing, removes slnt, then undoes'
+            );
+            try {
+                await reopenedSecond.evaluate(async () => {
+                    const w = window as any;
+                    w.fontInfoManager.commitNewAxis(
+                        {
+                            name: { dflt: 'Slant' },
+                            tag: 'slnt',
+                            min: -12,
+                            default: 0,
+                            max: 0
+                        },
+                        0
+                    );
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                await reopenedSecond.evaluate(async () => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    const pGlyph = font.findGlyph('p');
+                    if (pGlyph) {
+                        let freeDrawing = (pGlyph.drawings ?? []).find(
+                            (d: any) => d.master?.type === 'FreeFloating'
+                        );
+                        if (!freeDrawing) {
+                            freeDrawing = pGlyph.addFreeDrawing?.({
+                                wght: 500,
+                                slnt: -6
+                            });
+                        } else {
+                            bridge.beginTransaction(
+                                'Set FG-2 free drawing slnt location',
+                                null,
+                                {
+                                    compileChangeSource: 'font-info',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                freeDrawing.location = {
+                                    ...(freeDrawing.location ?? { wght: 500 }),
+                                    slnt: -6
+                                };
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                        }
+                        for (const existing of [
+                            ...(pGlyph.featureVariations ?? [])
+                        ]) {
+                            pGlyph.removeFeatureVariation(existing);
+                        }
+                        // Order 2-axis variations before 1-axis slnt-only
+                        // variation so GSUB specificity order matches model
+                        // order before removal. Removing `slnt` keeps #1 as
+                        // `[{ min: 650, max: 850 }]`, drops #2 (collides with
+                        // #1), and drops #3 (empty `axisRules: []`).
+                        pGlyph.addFeatureVariation([
+                            { min: 650, max: 850 },
+                            { min: -12, max: -8 }
+                        ]);
+                        pGlyph.addFeatureVariation([
+                            { min: 650, max: 850 },
+                            { min: -7, max: -4 }
+                        ]);
+                        pGlyph.addFeatureVariation([{}, { min: -3, max: -1 }]);
+                    }
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll(
+                    'FG-2 axis + empty/colliding variations + free drawing added'
+                );
+                expect(
+                    ((snapshot.font as any).axes ?? []).map(
+                        (axis: any) => axis[0]
+                    ),
+                    'FG-2: font has wght + slnt before removal'
+                ).toEqual(['wght', 'slnt']);
+
+                await reopenedSecond.evaluate(async () => {
+                    const w = window as any;
+                    const mgr = w.fontInfoManager;
+                    const origConfirm = mgr.showDeleteConfirmDialog;
+                    mgr.showDeleteConfirmDialog = (
+                        _msg: string,
+                        cb: (ok: boolean) => void
+                    ) => cb(true);
+                    try {
+                        const axes = w.currentFontModel?.axes ?? [];
+                        const slntIdx = axes.findIndex(
+                            (ax: any) => ax.tag === 'slnt'
+                        );
+                        if (slntIdx >= 0) {
+                            mgr.selectedAxisIndices = new Set([slntIdx]);
+                            mgr.removeSelectedAxisRecord();
+                        }
+                    } finally {
+                        mgr.showDeleteConfirmDialog = origConfirm;
+                    }
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll(
+                    'FG-2 axis removed with empty/colliding variations'
+                );
+                expect(
+                    ((snapshot.font as any).axes ?? []).map(
+                        (axis: any) => axis[0]
+                    ),
+                    'FG-2: only wght remains after slnt removal'
+                ).toEqual(['wght']);
+                const fg2AfterRemove = await mainPage.evaluate(() => {
+                    const w = window as any;
+                    const pGlyph = w.currentFontModel?.findGlyph?.('p');
+                    const rawLayers = Array.isArray(pGlyph?.data?.layers)
+                        ? pGlyph.data.layers
+                        : [];
+                    const emptyAxisRulesCount = rawLayers.filter(
+                        (layer: any) => {
+                            const rules =
+                                layer?.format_specific?.[
+                                    'com.schriftgestalt.Glyphs.attr'
+                                ]?.axisRules;
+                            return Array.isArray(rules) && rules.length === 0;
+                        }
+                    ).length;
+                    const freeLocations = rawLayers
+                        .filter(
+                            (layer: any) =>
+                                layer?.master?.type === 'FreeFloating'
+                        )
+                        .map((layer: any) => layer?.location ?? null);
+                    return {
+                        variationRules: (pGlyph?.featureVariations ?? []).map(
+                            (fv: any) => fv.axisRules
+                        ),
+                        emptyAxisRulesCount,
+                        freeLocations
+                    };
+                });
+                expect(
+                    fg2AfterRemove.emptyAxisRulesCount,
+                    'FG-2: zero layers retain empty axisRules: [] after slnt removal'
+                ).toBe(0);
+                expect(
+                    fg2AfterRemove.variationRules,
+                    'FG-2: colliding and empty variations removed, single surviving wght variation kept'
+                ).toEqual([[{ min: 650, max: 850 }]]);
+                for (const loc of fg2AfterRemove.freeLocations) {
+                    expect(
+                        loc?.slnt,
+                        'FG-2: free drawing slnt coordinate stripped on removal'
+                    ).toBeUndefined();
+                }
+
+                record('axis (FG-2): O2 undoes slnt removal');
+                await reopenedSecond.evaluate(async () => {
+                    const w = window as any;
+                    w.patchSyncEngine.undo();
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll('FG-2 axis removal undone');
+                expect(
+                    ((snapshot.font as any).axes ?? []).map(
+                        (axis: any) => axis[0]
+                    ),
+                    'FG-2: undo restores wght + slnt axes'
+                ).toEqual(['wght', 'slnt']);
+                const fg2AfterUndo = await mainPage.evaluate(() => {
+                    const w = window as any;
+                    const pGlyph = w.currentFontModel?.findGlyph?.('p');
+                    const rawLayers = Array.isArray(pGlyph?.data?.layers)
+                        ? pGlyph.data.layers
+                        : [];
+                    const freeLocations = rawLayers
+                        .filter(
+                            (layer: any) =>
+                                layer?.master?.type === 'FreeFloating'
+                        )
+                        .map((layer: any) => layer?.location ?? null);
+                    return {
+                        variationRules: (pGlyph?.featureVariations ?? []).map(
+                            (fv: any) => fv.axisRules
+                        ),
+                        freeLocations
+                    };
+                });
+                expect(
+                    fg2AfterUndo.variationRules,
+                    'FG-2: undo restores all 3 variations cleanly'
+                ).toEqual([
+                    [
+                        { min: 650, max: 850 },
+                        { min: -12, max: -8 }
+                    ],
+                    [
+                        { min: 650, max: 850 },
+                        { min: -7, max: -4 }
+                    ],
+                    [{}, { min: -3, max: -1 }]
+                ]);
+                expect(
+                    fg2AfterUndo.freeLocations.some(
+                        (loc: any) => loc?.slnt === -6
+                    ),
+                    'FG-2: undo restores free drawing slnt location'
+                ).toBe(true);
+            } finally {
+                // FH-49: always remove the temporary slnt axis before Phase 4c.
+                const removedCleanupAxis = await reopenedSecond.evaluate(
+                    async () => {
+                        const w = window as any;
+                        const mgr = w.fontInfoManager;
+                        const axes = w.currentFontModel?.axes ?? [];
+                        const slntIdx = axes.findIndex(
+                            (ax: any) => ax.tag === 'slnt'
+                        );
+                        if (slntIdx < 0) {
+                            return false;
+                        }
+                        const origConfirm = mgr.showDeleteConfirmDialog;
+                        mgr.showDeleteConfirmDialog = (
+                            _msg: string,
+                            cb: (ok: boolean) => void
+                        ) => cb(true);
+                        try {
+                            mgr.selectedAxisIndices = new Set([slntIdx]);
+                            mgr.removeSelectedAxisRecord();
+                        } finally {
+                            mgr.showDeleteConfirmDialog = origConfirm;
+                        }
+                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        return true;
+                    }
+                );
+                if (removedCleanupAxis) {
+                    snapshot = await checkAll('FG-2 cleanup slnt axis removed');
+                }
+            }
+
             // ── Phase 4c: instance reorder + rename + binary export parity ─
             record('instances: M reorders and renames named instance');
             await mainPage.evaluate(async () => {
@@ -12911,9 +13165,11 @@ test.describe('cloud collaboration fuzz', () => {
                         const noopState = await mainPage.evaluate(() => {
                             const w = window as any;
                             return {
-                                overlayKind:
-                                    w.fontManager?.fusedPreviewOverlayState
-                                        ?.kind ?? null,
+                                overlayKind: w.fontManager
+                                    ? w.fontManager.hasFusedPreviewOverlay
+                                        ? 'staged'
+                                        : 'empty'
+                                    : null,
                                 liveKerningKind:
                                     (
                                         w.glyphCanvas

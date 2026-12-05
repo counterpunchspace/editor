@@ -484,14 +484,6 @@ export type OutboundInFlightAck = {
     sentAt: number;
 };
 
-export type HeldUntilLoadedState =
-    | { kind: 'idle' }
-    | {
-          kind: 'holding';
-          messages: CloudLiveUpdateMessage[];
-          fullLoadRequested: boolean;
-      };
-
 export class CloudAdapter {
     private _assetId: string;
     private _websiteBaseUrl: string;
@@ -615,12 +607,8 @@ export class CloudAdapter {
      * load and then apply in order (rows the full load already carried are
      * skipped by log id). A socket close keeps them.
      */
-    private _heldUntilLoadedState: HeldUntilLoadedState = { kind: 'idle' };
-
-    /** Read-only view of the unloaded-document live-row hold state. */
-    get heldUntilLoadedState(): HeldUntilLoadedState {
-        return this._heldUntilLoadedState;
-    }
+    private _heldUntilLoaded: CloudLiveUpdateMessage[] = [];
+    private _heldFullLoadRequested = false;
 
     /** Count of outbound wire frames currently awaiting a durable ack. */
     get outboundInFlightAckCount(): number {
@@ -1623,7 +1611,8 @@ export class CloudAdapter {
         // They stay in the write-ahead log for the next connect.
         this._unsentRowsAwaitingRoomState = [];
         this._pendingInboundUpdates = [];
-        this._heldUntilLoadedState = { kind: 'idle' };
+        this._heldUntilLoaded = [];
+        this._heldFullLoadRequested = false;
         this._partedInbound.clear();
         this._transitionInitialSync({ kind: 'idle' });
         this._inboundFlushScheduled = false;
@@ -2257,9 +2246,7 @@ export class CloudAdapter {
         }
         this._outboundFlushScheduled = false;
         this._glyphRevisionFeedState.requestInFlight = false;
-        if (this._heldUntilLoadedState.kind === 'holding') {
-            this._heldUntilLoadedState.fullLoadRequested = false;
-        }
+        this._heldFullLoadRequested = false;
         // Held leading parts are not in the document: the cursor goes back
         // to the row before them, so the next sync replays them in order.
         // A cursor already cleared (rebaseline, unloaded document) stays
@@ -2680,7 +2667,7 @@ export class CloudAdapter {
         // pages already covered are skipped, the rest apply in log order.
         if (
             (this._pendingInboundUpdates.length ||
-                this._heldUntilLoadedState.kind === 'holding') &&
+                this._heldUntilLoaded.length) &&
             !this._inboundFlushScheduled
         ) {
             this._inboundFlushScheduled = true;
@@ -5184,21 +5171,13 @@ export class CloudAdapter {
         if (!messages.length) {
             return;
         }
-        if (this._heldUntilLoadedState.kind === 'idle') {
-            this._heldUntilLoadedState = {
-                kind: 'holding',
-                messages: [...messages],
-                fullLoadRequested: false
-            };
-        } else {
-            this._heldUntilLoadedState.messages.push(...messages);
-        }
+        this._heldUntilLoaded.push(...messages);
         pushCollabIntegrityEvent('delta-held-until-loaded', {
             documentId: this._documentId,
-            held: this._heldUntilLoadedState.messages.length
+            held: this._heldUntilLoaded.length
         });
-        if (!this._heldUntilLoadedState.fullLoadRequested) {
-            this._heldUntilLoadedState.fullLoadRequested = true;
+        if (!this._heldFullLoadRequested) {
+            this._heldFullLoadRequested = true;
             this._requestSocketClose(
                 this._ws,
                 CLIENT_RECONNECT_CLOSE_CODE,
@@ -5213,7 +5192,7 @@ export class CloudAdapter {
      */
     drainDeltasHeldUntilLoaded(): void {
         if (
-            this._heldUntilLoadedState.kind !== 'holding' ||
+            !this._heldUntilLoaded.length ||
             !documentIsLoaded(this._bridge, this._documentId)
         ) {
             return;
@@ -5226,9 +5205,7 @@ export class CloudAdapter {
 
     /** How many live rows wait for this document’s full load. */
     get heldUntilLoadedCount(): number {
-        return this._heldUntilLoadedState.kind === 'holding'
-            ? this._heldUntilLoadedState.messages.length
-            : 0;
+        return this._heldUntilLoaded.length;
     }
 
     private _queueInboundUpdate(msg: CloudLiveUpdateMessage): void {
@@ -5265,10 +5242,11 @@ export class CloudAdapter {
             this._holdUntilLoaded(messages);
             return;
         }
-        if (this._heldUntilLoadedState.kind === 'holding') {
+        if (this._heldUntilLoaded.length) {
             // Loaded now: what waited goes first, in log order.
-            messages = [...this._heldUntilLoadedState.messages, ...messages];
-            this._heldUntilLoadedState = { kind: 'idle' };
+            messages = [...this._heldUntilLoaded, ...messages];
+            this._heldUntilLoaded = [];
+            this._heldFullLoadRequested = false;
         }
         if (!messages.length) {
             return;
@@ -5371,7 +5349,7 @@ export class CloudAdapter {
             this._isInboundHalted() ||
             this._isStopped() ||
             this._pendingTerminalCloseDetail !== null ||
-            this._heldUntilLoadedState.kind === 'holding' ||
+            this._heldUntilLoaded.length > 0 ||
             !documentIsLoaded(this._bridge, this._documentId)
         ) {
             return;
