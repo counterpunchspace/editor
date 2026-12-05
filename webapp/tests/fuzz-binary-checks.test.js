@@ -3457,4 +3457,212 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
         );
         expect(cleanBurstResult.stateMachineIssues).toEqual([]);
     });
+
+    test('collectBinaryFacts marks decomposedNegativeDet on pure-component glyphs whose 2x2 transforms vary across stations (FH-154)', async () => {
+        const makePath = () => ({
+            closed: true,
+            nodes: [
+                { x: 1067, y: 39, nodetype: 'Line' },
+                { x: 1067, y: 77, nodetype: 'Line' },
+                { x: 1082, y: 77, nodetype: 'Line' },
+                { x: 1082, y: 39, nodetype: 'Line' }
+            ]
+        });
+        const makeDrawing = (masterId, transform) => {
+            const comp = {
+                reference: 'n',
+                transform,
+                getTransformedPaths: () => [makePath()]
+            };
+            return {
+                is_background: false,
+                station: { type: 'DefaultForMaster', master: masterId },
+                width: 500,
+                paths: [],
+                components: [comp],
+                anchors: [],
+                getAllPaths: () => [makePath()]
+            };
+        };
+        const mockHb = {
+            createBlob: () => ({ destroy: () => {} }),
+            createFace: () => ({
+                destroy: () => {},
+                referenceTable: () => null,
+                upem: 1000
+            }),
+            createFont: () => ({
+                destroy: () => {},
+                setVariations: () => {},
+                glyphName: () => '',
+                glyphToPath: () => '',
+                glyphExtents: () => null
+            }),
+            createBuffer: () => ({
+                destroy: () => {},
+                addText: () => {},
+                guessSegmentProperties: () => {},
+                setDirection: () => {},
+                setLanguage: () => {},
+                setScript: () => {},
+                json: () => []
+            }),
+            shape: () => {}
+        };
+        const mockWindow = {
+            __fuzzLastFreshCompiled: {
+                bySeedHash: new Map(),
+                last: {
+                    bytes: new Uint8Array(12),
+                    hash: 'stub',
+                    binary: {
+                        glyphNames: [],
+                        outlines: {},
+                        advances: {},
+                        kerning: {},
+                        marks: {},
+                        tables: {},
+                        names: {},
+                        metrics: {}
+                    }
+                }
+            },
+            glyphCanvas: { textRunEditor: { hb: mockHb } },
+            currentFontModel: {
+                upm: 1000,
+                axes: [
+                    {
+                        tag: 'wght',
+                        min: 100,
+                        default: 100,
+                        max: 900,
+                        hidden: false,
+                        map: []
+                    }
+                ],
+                stations: [
+                    { id: 'M1', location: { wght: 100 }, metrics: {} },
+                    { id: 'M2', location: { wght: 900 }, metrics: {} },
+                    { id: 'Mmid', location: { wght: 500 }, metrics: {} }
+                ],
+                instances: [],
+                glyphs: [
+                    {
+                        name: 'q',
+                        exported: true,
+                        codepoints: [],
+                        drawings: [
+                            makeDrawing('M1', {
+                                translation: [984, 82],
+                                rotation: -10,
+                                scale: [0.9, 1.15],
+                                skew: [0, 0],
+                                order: 'RestOfTheWorld'
+                            }),
+                            makeDrawing('M2', {
+                                translation: [1164, 73],
+                                rotation: 0,
+                                scale: [1, 1],
+                                skew: [0, 0],
+                                order: 'RestOfTheWorld'
+                            }),
+                            makeDrawing('Mmid', {
+                                translation: [1074, 77.5],
+                                rotation: -9.71238898038469,
+                                scale: [-0.05, 0.075],
+                                skew: [0, 0],
+                                order: 'RestOfTheWorld'
+                            })
+                        ],
+                        featureVariations: [],
+                        data: { layers: [] }
+                    },
+                    {
+                        name: 'q_translate_only',
+                        exported: true,
+                        codepoints: [],
+                        drawings: [
+                            makeDrawing('M1', {
+                                translation: [100, 0],
+                                rotation: 0,
+                                scale: [-1, 1],
+                                skew: [0, 0],
+                                order: 'RestOfTheWorld'
+                            }),
+                            makeDrawing('M2', {
+                                translation: [200, 0],
+                                rotation: 0,
+                                scale: [-1, 1],
+                                skew: [0, 0],
+                                order: 'RestOfTheWorld'
+                            }),
+                            makeDrawing('Mmid', {
+                                translation: [150, 0],
+                                rotation: 0,
+                                scale: [-1, 1],
+                                skew: [0, 0],
+                                order: 'RestOfTheWorld'
+                            })
+                        ],
+                        featureVariations: [],
+                        data: { layers: [] }
+                    }
+                ]
+            }
+        };
+
+        const prevFreshCache = global.window?.__fuzzLastFreshCompiled;
+        if (!global.window) {
+            global.window = {};
+        }
+        global.window.__fuzzLastFreshCompiled = {
+            bySeedHash: new Map(),
+            last: {
+                bytes: new Uint8Array(12),
+                hash: 'stub',
+                binary: {
+                    glyphNames: [],
+                    outlines: {},
+                    advances: {},
+                    kerning: {},
+                    marks: {},
+                    tables: {},
+                    names: {},
+                    metrics: {}
+                }
+            }
+        };
+        let res;
+        try {
+            res = await withWindowState(mockWindow, (page) =>
+                collectBinaryFacts(page, { reuseFreshCompile: true })
+            );
+        } finally {
+            if (prevFreshCache === undefined) {
+                delete global.window.__fuzzLastFreshCompiled;
+            } else {
+                global.window.__fuzzLastFreshCompiled = prevFreshCache;
+            }
+        }
+        const qGlyph = res.model.glyphs.find((g) => g.name === 'q');
+        expect(
+            qGlyph.stations.M1.paths[0].decomposedNegativeDet
+        ).toBeUndefined();
+        expect(
+            qGlyph.stations.M2.paths[0].decomposedNegativeDet
+        ).toBeUndefined();
+        expect(qGlyph.stations.Mmid.paths[0].decomposedNegativeDet).toBe(true);
+
+        // Translation-only pure-component glyph stays a TrueType composite in
+        // fontir and must NOT set decomposedNegativeDet (zero weakening).
+        const staticGlyph = res.model.glyphs.find(
+            (g) => g.name === 'q_translate_only'
+        );
+        expect(
+            staticGlyph.stations.M1.paths[0].decomposedNegativeDet
+        ).toBeUndefined();
+        expect(
+            staticGlyph.stations.Mmid.paths[0].decomposedNegativeDet
+        ).toBeUndefined();
+    });
 });

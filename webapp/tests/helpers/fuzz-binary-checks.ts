@@ -3289,31 +3289,51 @@ export async function collectBinaryFacts(
                     rtlPairs: Object.keys(kerningRtl)
                 };
             });
-            const transformDet = (transformRaw: unknown): number => {
+            const mul2x2 = (
+                m1: [number, number, number, number],
+                m2: [number, number, number, number]
+            ): [number, number, number, number] => [
+                m1[0] * m2[0] + m1[2] * m2[1],
+                m1[1] * m2[0] + m1[3] * m2[1],
+                m1[0] * m2[2] + m1[2] * m2[3],
+                m1[1] * m2[2] + m1[3] * m2[3]
+            ];
+            const linear2x2 = (
+                transformRaw: unknown
+            ): [number, number, number, number] => {
                 if (!transformRaw || typeof transformRaw !== 'object') {
-                    return 1;
+                    return [1, 0, 0, 1];
                 }
                 if (Array.isArray(transformRaw) && transformRaw.length >= 4) {
-                    const det =
-                        Number(transformRaw[0]) * Number(transformRaw[3]) -
-                        Number(transformRaw[1]) * Number(transformRaw[2]);
-                    return Number.isFinite(det) ? det : 1;
+                    const a = Number(transformRaw[0]);
+                    const b = Number(transformRaw[1]);
+                    const c = Number(transformRaw[2]);
+                    const d = Number(transformRaw[3]);
+                    return [a, b, c, d].every(Number.isFinite)
+                        ? [a, b, c, d]
+                        : [1, 0, 0, 1];
                 }
                 const rec = transformRaw as Record<string, unknown>;
                 if (Array.isArray(rec.coeffs) && rec.coeffs.length >= 4) {
-                    return transformDet(rec.coeffs);
+                    return linear2x2(rec.coeffs);
                 }
                 if ('a' in rec && 'b' in rec && 'c' in rec && 'd' in rec) {
-                    const det =
-                        Number(rec.a) * Number(rec.d) -
-                        Number(rec.b) * Number(rec.c);
-                    return Number.isFinite(det) ? det : 1;
+                    const a = Number(rec.a);
+                    const b = Number(rec.b);
+                    const c = Number(rec.c);
+                    const d = Number(rec.d);
+                    return [a, b, c, d].every(Number.isFinite)
+                        ? [a, b, c, d]
+                        : [1, 0, 0, 1];
                 }
                 if ('xx' in rec && 'yx' in rec && 'xy' in rec && 'yy' in rec) {
-                    const det =
-                        Number(rec.xx) * Number(rec.yy) -
-                        Number(rec.yx) * Number(rec.xy);
-                    return Number.isFinite(det) ? det : 1;
+                    const a = Number(rec.xx);
+                    const b = Number(rec.yx);
+                    const c = Number(rec.xy);
+                    const d = Number(rec.yy);
+                    return [a, b, c, d].every(Number.isFinite)
+                        ? [a, b, c, d]
+                        : [1, 0, 0, 1];
                 }
                 const scale = Array.isArray(rec.scale) ? rec.scale : [1, 1];
                 const skew = Array.isArray(rec.skew) ? rec.skew : [0, 0];
@@ -3323,14 +3343,74 @@ export async function collectBinaryFacts(
                 const sy = Number.isFinite(Number(scale[1]))
                     ? Number(scale[1])
                     : 1;
+                const rot = Number.isFinite(Number(rec.rotation))
+                    ? Number(rec.rotation)
+                    : 0;
                 const skx = Number.isFinite(Number(skew[0]))
                     ? Number(skew[0])
                     : 0;
                 const sky = Number.isFinite(Number(skew[1]))
                     ? Number(skew[1])
                     : 0;
-                const det = sx * sy * (1 - Math.tan(skx) * Math.tan(sky));
+                const cos = Math.cos(rot);
+                const sin = Math.sin(rot);
+                const R: [number, number, number, number] = [
+                    cos,
+                    sin,
+                    -sin,
+                    cos
+                ];
+                const S: [number, number, number, number] = [sx, 0, 0, sy];
+                const K: [number, number, number, number] = [
+                    1,
+                    Math.tan(sky),
+                    Math.tan(skx),
+                    1
+                ];
+                const out =
+                    rec.order === 'Glyphs'
+                        ? mul2x2(mul2x2(K, R), S)
+                        : mul2x2(mul2x2(R, S), K);
+                return out.every(Number.isFinite) ? out : [1, 0, 0, 1];
+            };
+            const transformDet = (transformRaw: unknown): number => {
+                const [a, b, c, d] = linear2x2(transformRaw);
+                const det = a * d - b * c;
                 return Number.isFinite(det) ? det : 1;
+            };
+            const willDecomposeComponents = (
+                drawingsList: Array<{ drawing: any }>,
+                hasDirect: boolean,
+                hasComps: boolean
+            ): boolean => {
+                if (!hasComps) {
+                    return false;
+                }
+                if (hasDirect) {
+                    return true;
+                }
+                if (drawingsList.length <= 1) {
+                    return false;
+                }
+                let baselineSig: string | null = null;
+                for (const entry of drawingsList) {
+                    const comps: any[] = entry.drawing?.components ?? [];
+                    const sig = comps
+                        .map((comp) => {
+                            const ref = String(comp?.reference ?? '');
+                            const [a, b, c, d] = linear2x2(
+                                plain(comp?.transform)
+                            );
+                            return `${ref}:${Math.round(a * 1e5)},${Math.round(b * 1e5)},${Math.round(c * 1e5)},${Math.round(d * 1e5)}`;
+                        })
+                        .join('|');
+                    if (baselineSig === null) {
+                        baselineSig = sig;
+                    } else if (sig !== baselineSig) {
+                        return true;
+                    }
+                }
+                return false;
             };
             const drawingFacts = (
                 drawing: any,
@@ -3427,12 +3507,16 @@ export async function collectBinaryFacts(
                             }
                         }
                     }
-                    const isMixedGlyph = hasComponents && hasDirectPaths;
+                    const willDecomposeInFontir = willDecomposeComponents(
+                        activeStationDrawings,
+                        hasDirectPaths,
+                        hasComponents
+                    );
                     for (const entry of activeStationDrawings) {
                         stationDrawings[entry.master] = drawingFacts(
                             entry.drawing,
                             entry.location,
-                            isMixedGlyph
+                            willDecomposeInFontir
                         );
                     }
                     // Free drawings from the stored layers: glyph.drawings lists
@@ -3508,12 +3592,16 @@ export async function collectBinaryFacts(
                                     });
                                 }
                             }
-                            const varIsMixed = varHasPaths && varHasComponents;
+                            const varWillDecompose = willDecomposeComponents(
+                                varDrawings,
+                                varHasPaths,
+                                varHasComponents
+                            );
                             for (const entry of varDrawings) {
                                 byStation[entry.id] = drawingFacts(
                                     entry.drawing,
                                     entry.location,
-                                    varIsMixed
+                                    varWillDecompose
                                 );
                             }
                             return {

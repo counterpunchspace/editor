@@ -6047,6 +6047,16 @@ export class PatchSyncEngine {
                 if (deleted === true) {
                     return;
                 }
+                // A resident shard whose `glyph` map is already cleared has
+                // been deleted even if its separate `catalog:*` tombstone
+                // packet is still in flight.
+                const residentShard = this._glyphShards.get(glyphId);
+                if (
+                    residentShard?.kind === 'live' &&
+                    residentShard.doc.getMap('glyph').size === 0
+                ) {
+                    return;
+                }
                 const rawName =
                     entry instanceof Y.Map
                         ? entry.get('name')
