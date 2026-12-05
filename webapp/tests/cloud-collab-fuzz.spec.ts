@@ -4931,14 +4931,24 @@ test.describe('cloud collaboration fuzz', () => {
                     const before = flatten(snapshot);
                     const offlineOutline = outlineEdit('o');
                     const offlineAnchor = anchorEdit('o');
+                    let afterOutline: Record<string, string> = before;
+                    let afterAnchor: Record<string, string> = before;
                     await ownerSecondContext.setOffline(true);
                     try {
                         await applyFuzzEdit(ownerSecondPage, offlineOutline, {
                             awaitCloud: false
                         });
+                        afterOutline = flatten(
+                            (await readFuzzConvergeState(ownerSecondPage))
+                                .snapshot
+                        );
                         await applyFuzzEdit(ownerSecondPage, offlineAnchor, {
                             awaitCloud: false
                         });
+                        afterAnchor = flatten(
+                            (await readFuzzConvergeState(ownerSecondPage))
+                                .snapshot
+                        );
                         await applyFuzzEdit(
                             ownerSecondPage,
                             {
@@ -4955,29 +4965,82 @@ test.describe('cloud collaboration fuzz', () => {
                         `after mid-loop micro-offline at step ${step}`,
                         { convergeTimeout: 180000 }
                     );
-                    const after = flatten(snapshot);
-                    const changed = changedKeys(before, after);
-                    if (changed.length) {
-                        const midStep = step + 0.5;
+                    const outlineChanged = changedKeys(before, afterOutline);
+                    const anchorChanged = changedKeys(
+                        afterOutline,
+                        afterAnchor
+                    );
+                    const o2Group: HistoryGroup = 'owner-second-browser';
+                    const midOutlineStep = step + 0.4;
+                    const midAnchorStep = step + 0.5;
+                    const midUndoStep = step + 0.6;
+                    const prevO2Redo = redoStacks.get(o2Group) ?? [];
+                    const nextO2Redo = prevO2Redo.filter(
+                        (undone) =>
+                            !(
+                                (outlineChanged.length > 0 &&
+                                    onSurface(
+                                        undone,
+                                        'o',
+                                        offlineOutline.master
+                                    )) ||
+                                (anchorChanged.length > 0 &&
+                                    onSurface(
+                                        undone,
+                                        'o',
+                                        offlineAnchor.master
+                                    ))
+                            )
+                    );
+                    if (outlineChanged.length) {
                         changeLog.push({
-                            step: midStep,
-                            keys: changed,
+                            step: midOutlineStep,
+                            keys: outlineChanged,
                             by: null
                         });
                         items.push({
-                            group: 'owner-second-browser',
+                            group: o2Group,
                             historyGlyph: 'o',
                             fontWide: false,
                             glyphWide: false,
                             master: offlineOutline.master,
                             description: `O2 mid-loop ${describeFuzzEdit(offlineOutline)}`,
-                            changed,
+                            changed: outlineChanged,
                             before,
-                            after,
-                            step: midStep,
+                            after: afterOutline,
+                            step: midOutlineStep,
                             undone: false
                         });
                     }
+                    if (anchorChanged.length) {
+                        const anchorItem: HistoryItem = {
+                            group: o2Group,
+                            historyGlyph: 'o',
+                            fontWide: false,
+                            glyphWide: false,
+                            master: offlineAnchor.master,
+                            description: `O2 mid-loop ${describeFuzzEdit(offlineAnchor)}`,
+                            changed: anchorChanged,
+                            before: afterOutline,
+                            after: afterAnchor,
+                            step: midAnchorStep,
+                            undone: true,
+                            undoneAt: midUndoStep
+                        };
+                        changeLog.push({
+                            step: midAnchorStep,
+                            keys: anchorChanged,
+                            by: null
+                        });
+                        items.push(anchorItem);
+                        changeLog.push({
+                            step: midUndoStep,
+                            keys: anchorChanged,
+                            by: anchorItem
+                        });
+                        nextO2Redo.push(anchorItem);
+                    }
+                    redoStacks.set(o2Group, nextO2Redo);
                 }
                 if (step === midLoopWsDropStep) {
                     record(
